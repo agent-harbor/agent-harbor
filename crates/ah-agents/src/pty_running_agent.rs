@@ -206,7 +206,9 @@ impl PtyRunningAgent {
     ///
     /// The child inherits the current process environment; then `extra_env`,
     /// then the redirect env, then the shim `LD_PRELOAD` (merged, not
-    /// overwritten) are layered on top.
+    /// overwritten) are layered on top. For a static agent, the keys
+    /// [`agentharborfs_static_preload_guard`] strips are left out of both the
+    /// inherited environment and `extra_env`.
     ///
     /// Unix-only. The Windows analogue requires a ConPTY-based spawn plus the
     /// `pre_exec`-less setup-controlling-terminal path — tracked separately
@@ -267,9 +269,10 @@ impl PtyRunningAgent {
 
         // SBI-M4b sibling — AgentHarborFS static-binary LEAK guard. When the agent is
         // LD_PRELOAD-immune and an agentharborfs-interpose preload was injected for it,
-        // that preload is a NO-OP and the agent's file writes would silently leak
-        // to the host FS. Either translate to the in-tracee H5 file interpose
-        // (hybrid) or fail loud (never leak). Dynamic agents → `None`, unchanged.
+        // explicitly or by inheritance, that preload is a NO-OP and the agent's file
+        // writes would silently leak to the host FS. Either translate to the in-tracee
+        // H5 file interpose (hybrid) or fail loud (never leak). Dynamic agents →
+        // `None`, unchanged.
         // @spec specs/Static-Binary-Command-Interception.md (SBI-M4b sibling)
         let agentharborfs_guard = agentharborfs_static_preload_guard(command.as_ref(), extra_env);
         if let Some(guard) = &agentharborfs_guard {
@@ -300,12 +303,18 @@ impl PtyRunningAgent {
         // Apply the AgentHarborFS static guard: skip the no-op preload / stale
         // AGENTHARBORFS_* markers it flagged for removal, and add the translated H5
         // in-tracee interpose env. For dynamic agents `agentharborfs_guard` is `None`
-        // and this loop is byte-identical to before.
+        // and these loops are byte-identical to before.
         let (guard_remove, guard_add): (&[String], &[(String, String)]) = match &agentharborfs_guard
         {
             Some(g) => (&g.remove_keys, &g.add_env),
             None => (&[], &[]),
         };
+        // A flagged key must not reach the child by inheritance either: `Command`
+        // passes this process's environment on unless the key is removed
+        // (https://doc.rust-lang.org/std/process/struct.Command.html#method.env_remove).
+        for k in guard_remove {
+            cmd.env_remove(k);
+        }
         for (k, v) in extra_env {
             if guard_remove.iter().any(|rk| rk == k) {
                 continue;
@@ -315,7 +324,19 @@ impl PtyRunningAgent {
         for (k, v) in guard_add {
             cmd.env(k, v);
         }
-        let base_preload = std::env::var(native_preload_var()).unwrap_or_default();
+        // The command-trace shim is merged onto this process's own preload. When
+        // the guard strips the native preload, the agentharborfs shim is dropped
+        // from that base as well, and the rest of the inherited preload is kept.
+        let inherited_preload = std::env::var(native_preload_var()).unwrap_or_default();
+        let base_preload = if guard_remove.iter().any(|k| k == native_preload_var()) {
+            let kept = without_agentharborfs_shim(&inherited_preload);
+            if !kept.is_empty() {
+                cmd.env(native_preload_var(), &kept);
+            }
+            kept
+        } else {
+            inherited_preload
+        };
         for (k, v) in command_redirect_agent_env(&redirect, &base_preload) {
             cmd.env(k, v);
         }
@@ -1064,11 +1085,35 @@ fn static_intercept_subcommand() -> &'static str {
 /// silently never loads and the static agent's writes LEAK to the host FS while
 /// the harness believes interposition is active.
 ///
-/// This inspects `extra_env` for that agentharborfs preload entry and, ONLY when the
-/// resolved agent binary is LD_PRELOAD-immune (mirroring
-/// `static_supervise_wrap`'s gate so dynamic agents are byte-identical),
-/// returns an [`AgentHarborFsStaticGuard`] describing what to do instead of silently
-/// leaking:
+/// This inspects the environment the agent is spawned with — this process's
+/// environment, which the child inherits, overridden by `extra_env` — for that
+/// interposition request and, ONLY when the resolved agent binary is
+/// LD_PRELOAD-immune (mirroring `static_supervise_wrap`'s gate so dynamic
+/// agents are byte-identical), returns an [`AgentHarborFsStaticGuard`]
+/// describing what to do instead of silently leaking. The inherited half
+/// matters because a task's variables now reach a launcher through its
+/// multiplexer pane's environment rather than its argv
+/// (`ah_core::agent_executor::AgentExecutor::agent_command_env`), and an
+/// `ah` running under the shim passes the shim on to what it starts.
+///
+/// Interposition counts as requested when either holds:
+///
+/// * `extra_env` sets a non-empty `AGENTHARBORFS_INTERPOSE_SOCKET`: the
+///   caller named the endpoint for this agent (`remote_agent_env`, the
+///   sandbox);
+/// * the agent's environment carries a non-empty
+///   `AGENTHARBORFS_INTERPOSE_SOCKET` **and** a library-insert variable
+///   ([`LIBRARY_INSERT_VARS`]: `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`) naming
+///   the agentharborfs-interpose shim, from either source. That pair is what
+///   interposes a dynamic agent: the shim connects to that socket, and without
+///   it the shim skips its handshake. An inherited socket alone requests
+///   nothing: hosts that run the AgentHarborFS daemon export it to every
+///   process as configuration (`nix/nixos-modules/agentharborfs-daemon.nix`,
+///   `environment.variables`), with no shim loaded.
+///
+/// Once interposition is requested, the keys the shim would have consumed are
+/// stripped wherever they come from ([`AgentHarborFsStaticGuard::remove_keys`]),
+/// and the socket and workspace root are taken from the same environment:
 ///
 /// * **hybrid method selected** (`AH_STATIC_SYSCALL_INTERCEPTION_METHOD=hybrid`):
 ///   the no-op preload is dropped and the AgentHarborFS socket is translated into the
@@ -1080,13 +1125,15 @@ fn static_intercept_subcommand() -> &'static str {
 ///   is set — the caller MUST fail loud rather than run the agent with a
 ///   silently-ignored preload (never leak).
 ///
-/// Returns `None` for a dynamic agent, or when no agentharborfs preload is present
+/// Returns `None` for a dynamic agent, or when no interposition is requested
 /// (nothing to guard) — both keep the byte-identical existing behavior.
 #[cfg(unix)]
 #[derive(Debug, Default)]
 pub struct AgentHarborFsStaticGuard {
-    /// Env entries to REMOVE from `extra_env` (the no-op preload + the remote
-    /// AGENTHARBORFS_* markers the shim would have consumed).
+    /// Env entries the agent must NOT receive (the no-op preload + the remote
+    /// AGENTHARBORFS_* markers the shim would have consumed), whether
+    /// `extra_env` sets them or the agent would inherit them: the spawn skips
+    /// them in `extra_env` and removes them from what the child inherits.
     pub remove_keys: Vec<String>,
     /// Env entries to ADD (the translated H5 in-tracee interpose config).
     pub add_env: Vec<(String, String)>,
@@ -1096,28 +1143,102 @@ pub struct AgentHarborFsStaticGuard {
     pub error: Option<String>,
 }
 
+/// The loader variables that insert a library into every process started with
+/// them: `LD_PRELOAD` for the ELF dynamic loader (ld.so(8),
+/// <https://man7.org/linux/man-pages/man8/ld.so.8.html>) and
+/// `DYLD_INSERT_LIBRARIES` for Apple's dyld (dyld(1),
+/// <https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man1/dyld.1.html>).
+///
+/// [`agentharborfs_static_preload_guard`] reads both on every platform: either
+/// one naming the agentharborfs-interpose shim is a request for interposition,
+/// and neither loads anything into a static agent.
+#[cfg(unix)]
+pub const LIBRARY_INSERT_VARS: [&str; 2] = ["LD_PRELOAD", "DYLD_INSERT_LIBRARIES"];
+
+/// The endpoint the agentharborfs-interpose shim connects to.
+#[cfg(unix)]
+const AGENTHARBORFS_INTERPOSE_SOCKET: &str = "AGENTHARBORFS_INTERPOSE_SOCKET";
+
+/// The AgentHarborFS keys only the shim consumes (`remote_agent_env` sets all
+/// three), which a static agent must not carry once its preload is dropped.
+#[cfg(unix)]
+const AGENTHARBORFS_SHIM_KEYS: [&str; 3] = [
+    AGENTHARBORFS_INTERPOSE_SOCKET,
+    "AGENTHARBORFS_INTERPOSE_REMOTE",
+    "AGENTHARBORFS_INTERPOSE_ALLOWLIST",
+];
+
+/// Whether a library-insert value names the agentharborfs-interpose shim
+/// (`libagentharborfs_interpose_shim.so`, `.dylib`, ...).
+#[cfg(unix)]
+fn names_agentharborfs_shim(value: &str) -> bool {
+    value.to_ascii_lowercase().contains("agentharborfs_interpose")
+}
+
+/// `preload` (a `:`-separated library-insert list) without the entries that name
+/// the agentharborfs-interpose shim, keeping every other library in its order.
+#[cfg(unix)]
+fn without_agentharborfs_shim(preload: &str) -> String {
+    preload
+        .split(':')
+        .filter(|entry| !entry.is_empty() && !names_agentharborfs_shim(entry))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// See [`AgentHarborFsStaticGuard`]. The agent's environment is this process's
+/// environment (which [`std::process::Command`] passes to a child unless told
+/// otherwise) overridden by `extra_env`.
 #[cfg(unix)]
 pub fn agentharborfs_static_preload_guard(
     program: &std::ffi::OsStr,
     extra_env: &[(String, String)],
 ) -> Option<AgentHarborFsStaticGuard> {
-    let preload_var = native_preload_var();
+    agentharborfs_static_preload_guard_with_inherited(program, extra_env, |key| {
+        std::env::var_os(key)
+    })
+}
 
-    // Is an AgentHarborFS-interpose preload present in the per-agent env? The socket
-    // is the authoritative signal that interposition is EXPECTED for this agent
-    // (`remote_agent_env` / sandbox both set `AGENTHARBORFS_INTERPOSE_SOCKET`).
-    let agentharborfs_socket = extra_env
-        .iter()
-        .find(|(k, _)| k == "AGENTHARBORFS_INTERPOSE_SOCKET")
-        .map(|(_, v)| v.clone());
-    let has_agentharborfs_preload = extra_env.iter().any(|(k, v)| {
-        k == preload_var && v.to_ascii_lowercase().contains("agentharborfs_interpose")
-    });
-    let agentharborfs_socket = match (agentharborfs_socket, has_agentharborfs_preload) {
-        (Some(sock), _) if !sock.is_empty() => sock,
-        // No agentharborfs interpose configured for this agent → nothing to guard.
-        _ => return None,
+/// [`agentharborfs_static_preload_guard`] with the inherited environment read
+/// through `inherited` (a lookup by name) instead of from this process.
+#[cfg(unix)]
+fn agentharborfs_static_preload_guard_with_inherited(
+    program: &std::ffi::OsStr,
+    extra_env: &[(String, String)],
+    inherited: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<AgentHarborFsStaticGuard> {
+    // An explicit entry is the one the guard has always read (the first of its
+    // name); it overrides the inherited value, as `Command::env` does.
+    let explicit = |key: &str| extra_env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+    // The value the agent receives for `key`, and whether it is inherited. An
+    // inherited value that is not UTF-8 is read lossily, as the guard's own
+    // fields are strings; the shim's name survives that.
+    let agent_value = |key: &str| -> Option<(String, bool)> {
+        match explicit(key) {
+            Some(value) => Some((value.to_string(), false)),
+            None => inherited(key).map(|value| (value.to_string_lossy().into_owned(), true)),
+        }
     };
+
+    // The library-insert variables that would load the shim into a dynamic agent.
+    let shim_inserts: Vec<(&str, bool)> = LIBRARY_INSERT_VARS
+        .iter()
+        .filter_map(|&key| {
+            agent_value(key)
+                .filter(|(value, _)| names_agentharborfs_shim(value))
+                .map(|(_, is_inherited)| (key, is_inherited))
+        })
+        .collect();
+    let (agentharborfs_socket, socket_inherited) =
+        match agent_value(AGENTHARBORFS_INTERPOSE_SOCKET).filter(|(sock, _)| !sock.is_empty()) {
+            // Set for this agent explicitly: interposition is EXPECTED (the
+            // caller names the endpoint only for an interposed agent).
+            Some((sock, false)) => (sock, false),
+            // Inherited: expected only together with the shim (see above).
+            Some((sock, true)) if !shim_inserts.is_empty() => (sock, true),
+            // No agentharborfs interpose configured for this agent → nothing to guard.
+            _ => return None,
+        };
 
     // Gate (mirrors `static_supervise_wrap`): only an LD_PRELOAD-immune agent is
     // at risk; dynamic agents load the shim normally → byte-identical, no guard.
@@ -1125,32 +1246,46 @@ pub fn agentharborfs_static_preload_guard(
         return None;
     }
 
-    // Keys the no-op preload path would have set; strip them so a static agent
-    // never carries a preload it silently ignores while we claim interposition.
-    let remove_keys: Vec<String> = extra_env
-        .iter()
-        .map(|(k, _)| k.clone())
-        .filter(|k| {
-            k == preload_var
-                || k == "AGENTHARBORFS_INTERPOSE_SOCKET"
-                || k == "AGENTHARBORFS_INTERPOSE_REMOTE"
-                || k == "AGENTHARBORFS_INTERPOSE_ALLOWLIST"
-        })
-        .collect();
+    // Keys the no-op preload path would have set; strip them, explicit or
+    // inherited, so a static agent never carries a preload it silently ignores
+    // while we claim interposition. An explicit native preload is stripped
+    // whatever it names, as before.
+    let native_preload_explicit = explicit(native_preload_var()).map(|_| native_preload_var());
+    let mut remove_keys: Vec<String> = Vec::new();
+    for key in native_preload_explicit
+        .into_iter()
+        .chain(shim_inserts.iter().map(|(key, _)| *key))
+        .chain(
+            AGENTHARBORFS_SHIM_KEYS
+                .iter()
+                .copied()
+                .filter(|&key| agent_value(key).is_some()),
+        )
+    {
+        if !remove_keys.iter().any(|k| k == key) {
+            remove_keys.push(key.to_string());
+        }
+    }
 
     // The interpose PREFIX confines which paths the in-tracee H5 policy
     // redirects. `remote_agent_env` uses `AGENTHARBORFS_INTERPOSE_ALLOWLIST=*` (all
-    // paths); the H5 policy needs a concrete prefix, so prefer an explicit
-    // workspace root if one was provided, else fall back to "/" (all absolute
-    // paths) to preserve the allowlist=* intent.
-    let prefix = extra_env
-        .iter()
-        .find(|(k, _)| {
-            k == "AGENTHARBORFS_INTERPOSE_WORKSPACE_ROOT" || k == "AH_H5_FS_INTERPOSE_PREFIX"
-        })
-        .map(|(_, v)| v.clone())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "/".to_string());
+    // paths); the H5 policy needs a concrete prefix, so prefer a workspace root
+    // if one was provided (an explicit one first), else fall back to "/" (all
+    // absolute paths) to preserve the allowlist=* intent.
+    const PREFIX_KEYS: [&str; 2] = [
+        "AGENTHARBORFS_INTERPOSE_WORKSPACE_ROOT",
+        "AH_H5_FS_INTERPOSE_PREFIX",
+    ];
+    let prefix = match extra_env.iter().find(|(k, _)| PREFIX_KEYS.contains(&k.as_str())) {
+        Some((_, value)) => Some(value.clone()),
+        None => PREFIX_KEYS.iter().find_map(|&key| {
+            inherited(key)
+                .map(|value| value.to_string_lossy().into_owned())
+                .filter(|value| !value.is_empty())
+        }),
+    }
+    .filter(|v| !v.is_empty())
+    .unwrap_or_else(|| "/".to_string());
 
     if static_intercept_subcommand() == "static-hybrid" {
         // Route the static agent's file mutations to the SAME endpoint via the
@@ -1171,17 +1306,27 @@ pub fn agentharborfs_static_preload_guard(
         // Supervisor default (or any non-hybrid method): the exec-only ptrace
         // supervisor cannot interpose file syscalls in-process, and the preload
         // is a no-op on a static binary. Refuse rather than leak to the host.
+        // Name what asked for interposition, and say so when the agent would
+        // only have inherited it: nothing on the launch command shows it then.
+        let mut requested_by = vec![AGENTHARBORFS_INTERPOSE_SOCKET];
+        requested_by.extend(shim_inserts.iter().map(|(key, _)| *key));
+        let inherited_note = if socket_inherited || shim_inserts.iter().any(|(_, i)| *i) {
+            ", inherited from the launching process's environment"
+        } else {
+            ""
+        };
         Some(AgentHarborFsStaticGuard {
             remove_keys,
             add_env: Vec::new(),
             error: Some(format!(
-                "AgentHarborFS file-interposition (AGENTHARBORFS_INTERPOSE_SOCKET set) was requested for a \
+                "AgentHarborFS file-interposition ({} set{inherited_note}) was requested for a \
                  static / LD_PRELOAD-immune agent ({program:?}), but LD_PRELOAD cannot load the \
                  agentharborfs-interpose shim into it — its file writes would LEAK to the host FS. \
                  The exec-only static supervisor cannot interpose file syscalls in-process. \
                  Re-run with `--static-syscall-interception-method hybrid` (or \
                  `AH_STATIC_SYSCALL_INTERCEPTION_METHOD=hybrid`) so the in-tracee H5 file \
-                 policy forwards the agent's file mutations to the AgentHarborFS endpoint."
+                 policy forwards the agent's file mutations to the AgentHarborFS endpoint.",
+                requested_by.join(", ")
             )),
         })
     }
@@ -1925,6 +2070,29 @@ mod tests {
         assert!(
             guard.is_none(),
             "dynamic agent must NOT be guarded (byte-identical agentharborfs path)"
+        );
+    }
+
+    /// Dropping the agentharborfs shim from an inherited preload keeps every other
+    /// library, in its order, and leaves nothing behind when the shim was all.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn without_agentharborfs_shim_keeps_other_preloads() {
+        assert_eq!(
+            without_agentharborfs_shim(
+                "/usr/lib/libfoo.so:/lib/libagentharborfs_interpose_shim.so:/opt/libbar.so"
+            ),
+            "/usr/lib/libfoo.so:/opt/libbar.so"
+        );
+        assert_eq!(
+            without_agentharborfs_shim("/lib/LibAgentHarborFS_Interpose_Shim.dylib"),
+            ""
+        );
+        assert_eq!(without_agentharborfs_shim(""), "");
+        assert_eq!(
+            without_agentharborfs_shim("::/usr/lib/libfoo.so:"),
+            "/usr/lib/libfoo.so"
         );
     }
 
