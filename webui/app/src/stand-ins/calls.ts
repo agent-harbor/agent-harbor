@@ -20,7 +20,10 @@ import type {
   Surface,
 } from '~/lib/voice/calls/rings';
 import type { CallEvent, CallServices, CallVerdict } from '~/lib/voice/calls/call';
-import type { VoiceCallRecord } from '@agent-harbor/rest-client';
+import type { VoiceCallRecord, VoiceUrgentMark } from '@agent-harbor/rest-client';
+import type { CallsPageServices } from '~/pages/calls/calls-page-vm';
+import { createFixtureHomeApi } from './home';
+import { createStandInWorkspaceSidebarServices } from './sidebar';
 
 /** An urgent call, as the hub lists it. */
 export const STORY_URGENT_RING: Ring = {
@@ -342,3 +345,36 @@ export const STORY_CALL_RECORDS: VoiceCallRecord[] = [
     situation: 'Five items wait for a decision.',
   },
 ];
+
+/** The `/calls` page's services over {@link STORY_CALL_RECORDS}, for stories and tests. */
+export function createStandInCallsPageServices(
+  options: {
+    records?: VoiceCallRecord[];
+    /** The list fails, as an unreachable hub. */
+    listFails?: boolean;
+    /** Each mark fails. */
+    markFails?: boolean;
+    navigate?: CallsPageServices['navigate'];
+    marks?: Array<[string, VoiceUrgentMark]>;
+  } = {},
+): CallsPageServices {
+  const navigate: CallsPageServices['navigate'] = options.navigate ?? (() => undefined);
+  return {
+    records: {
+      list: () =>
+        options.listFails
+          ? Promise.reject(new Error('the hub is unreachable'))
+          : Promise.resolve(options.records ?? STORY_CALL_RECORDS),
+      mark: (id, mark) => {
+        options.marks?.push([id, mark]);
+        return options.markFails ? Promise.reject(new Error('refused')) : Promise.resolve();
+      },
+    },
+    navigate,
+    sidebar: createStandInWorkspaceSidebarServices({
+      tree: createFixtureHomeApi(),
+      navigate: path => navigate(path),
+      pollMs: 0,
+    }),
+  };
+}
