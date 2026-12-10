@@ -215,7 +215,7 @@ belong in the View layer (not ViewModel) and should be co-located with the View 
 or in a shared `view/presentation/` directory:
 
 ```typescript
-// view/presentation/save-status-display.ts
+// components/task-details/save-status-display.ts (namespace `task-details`)
 import type { SaveStatusType } from '~/viewmodel/types';
 import { t } from '@agent-harbor/webui-shared/l10n'; // Localization.md § WebUI
 
@@ -251,7 +251,7 @@ export const getSaveStatusDisplay = (status: SaveStatusType): SaveStatusDisplay 
       };
     case 'error':
       return {
-        text: t('status.saveFailed'),
+        text: t('task-details-save-status-failed'),
         icon: '✗',
         colorClass: 'text-red-600',
         bgClass: 'bg-red-50',

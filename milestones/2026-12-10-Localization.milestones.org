@@ -56,7 +56,7 @@
 | L10N.T15f        | =l10n-T15f=          | cloud | cloud container (Node)          | L10N.T6                            | planned |
 | L10N.T15g        | =l10n-T15g=          | cloud | cloud container (Node)          | L10N.T6                            | planned |
 | L10N.T15h        | =l10n-T15h=          | cloud | cloud container (Node)          | L10N.T6                            | planned |
-| L10N.T22         | =l10n-T22=           | cloud | cloud container (Node)          | L10N.T6                            | planned |
+| L10N.T22         | =l10n-T22=           | cloud | cloud container (Node)          | L10N.T5, L10N.T6                   | planned |
 | L10N.T25.zh_Hans | =l10n-T25-zh-Hans=   | cloud | cloud container (Node)          | L10N.T7, L10N.T15a–h, L10N.T22     | planned |
 | L10N.T25.ja      | =l10n-T25-ja=        | cloud | cloud container (Node)          | L10N.T7, L10N.T15a–h, L10N.T22     | planned |
 | L10N.T25.de      | =l10n-T25-de=        | cloud | cloud container (Node)          | L10N.T7, L10N.T15a–h, L10N.T22     | planned |
@@ -234,6 +234,9 @@
     - test_name: l10n_area_b_lint_clean
       description: The literal-string rule and the direction check pass on every file of the area.
       status: pending
+    - test_name: just l10n-check
+      description: just l10n-check passes with the area's en catalog.
+      status: pending
     - test_name: l10n_area_b_existing_tests_unchanged
       description: The area's existing tests pass unchanged in en.
       status: pending
@@ -251,6 +254,9 @@
 *** Verification
     - test_name: l10n_area_c_lint_clean
       description: The literal-string rule and the direction check pass on every file of the area.
+      status: pending
+    - test_name: just l10n-check
+      description: just l10n-check passes with the area's en catalog.
       status: pending
     - test_name: l10n_area_c_existing_tests_unchanged
       description: The area's existing tests pass unchanged in en.
@@ -270,6 +276,9 @@
     - test_name: l10n_area_d_lint_clean
       description: The literal-string rule and the direction check pass on every file of the area.
       status: pending
+    - test_name: just l10n-check
+      description: just l10n-check passes with the area's en catalog.
+      status: pending
     - test_name: l10n_area_d_existing_tests_unchanged
       description: The area's existing tests pass unchanged in en.
       status: pending
@@ -287,6 +296,9 @@
 *** Verification
     - test_name: l10n_area_e_lint_clean
       description: The literal-string rule and the direction check pass on every file of the area, webui/admin included.
+      status: pending
+    - test_name: just l10n-check
+      description: just l10n-check passes with the area's en catalog.
       status: pending
     - test_name: l10n_area_e_existing_tests_unchanged
       description: The area's existing tests pass unchanged in en.
@@ -306,6 +318,9 @@
     - test_name: l10n_area_f_lint_clean
       description: The literal-string rule and the direction check pass on every file of the area.
       status: pending
+    - test_name: just l10n-check
+      description: just l10n-check passes with the area's en catalog.
+      status: pending
     - test_name: l10n_area_f_existing_tests_unchanged
       description: The area's existing tests pass unchanged in en.
       status: pending
@@ -323,6 +338,9 @@
 *** Verification
     - test_name: l10n_area_g_lint_clean
       description: The literal-string rule and the direction check pass on every file of the area.
+      status: pending
+    - test_name: just l10n-check
+      description: just l10n-check passes with the area's en catalog.
       status: pending
     - test_name: l10n_area_g_existing_tests_unchanged
       description: webui/shared's existing tests pass unchanged in en.
@@ -342,6 +360,9 @@
     - test_name: l10n_area_h_lint_clean
       description: The literal-string rule and the direction check pass on every file of the area.
       status: pending
+    - test_name: just l10n-check
+      description: just l10n-check passes with the area's en catalog.
+      status: pending
     - test_name: l10n_area_h_existing_tests_unchanged
       description: The area's existing tests pass unchanged in en.
       status: pending
@@ -349,7 +370,7 @@
 ** L10N.T22: Electron shell
    :PROPERTIES:
    :status: planned
-   :depends_on: L10N.T6
+   :depends_on: L10N.T5 L10N.T6
    :complexity: medium
    :END:
 

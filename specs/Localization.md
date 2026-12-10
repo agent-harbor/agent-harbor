@@ -9,11 +9,11 @@
 ## Overview
 
 Agent Harbor's user interface is English only today. There is no localization runtime,
-no message catalog and no locale setting. Several specs state intentions in passing (the
-WebUI PRD, the WebUI testing architecture, the docs-site status file, the VS Code
+no message catalog and no locale setting. Several specs mention localization in passing
+(the WebUI PRD, the WebUI testing architecture, the docs-site status file, the VS Code
 extension PRD, the TUI colour theme) and the TUI has an unused `KeyboardLocalization`
-stub. This spec replaces those intentions with one design. Each of them now agrees with
-this spec or links to it ([Related documents](#related-documents)).
+stub. This spec is the one design for localization; each of those documents agrees with
+it or links to it ([Related documents](#related-documents)).
 
 The operator chose the target languages on 2026-12-10 (D-L10N-1, option A). That choice
 is the one authoritative requirement here. Five more decisions are open: scope, quality
@@ -525,7 +525,9 @@ These stay English and byte-identical whatever the locale:
   NDJSON streams, exit codes, error codes and problem types;
 - logs, traces, session recordings and telemetry;
 - configuration keys and values, environment variables, command and flag names;
-- text Agent Harbor sends to agents (prompts, injected blocks, harness messages);
+- text Agent Harbor sends to agents (prompts, injected blocks, harness messages). This
+  is a design choice the owner has not confirmed and no D-L10N decision covers; it stays
+  an open item in [Prompt-Engineering.md § Open Items](Prompt-Engineering.md#open-items);
 - `repro` output;
 - the CLIs' human-readable output and `--help` (until D-L10N-2 C).
 
@@ -595,23 +597,24 @@ Serves: L10N-AREQ1.
 
 ## Related documents
 
-Each earlier statement about localization now agrees with this spec or links to it:
+What each related document states about localization:
 
 - [WebUI-PRD.md § Accessibility and i18n](WebUI-PRD.md#accessibility-and-i18n): its
   localization line links here.
 - [WebUI-Testing-Architecture.md](WebUI-Testing-Architecture.md): the presentation
-  helper example imports this spec's WebUI module instead of a hypothetical one.
+  helper example lives in `components/task-details/`, imports this spec's WebUI module
+  and uses `task-details-` message IDs ([Namespaces](#namespaces)).
 - [Docs-Site.status.md](../milestones/Docs-Site.status.md): the open i18n item points
   to [Docs site and agent-harbor.com](#docs-site-and-agent-harborcom) and L10N.T8.
 - [VS-Code-Extension-PRD.md § Compatibility](Editor-Support/VS-Code-Extension-PRD.md#compatibility):
-  the engine floor no longer cites `vscode.l10n`, which VS Code 1.73 already has.
+  localization sets no engine floor; `vscode.l10n` exists since VS Code 1.73.
 - [TUI-Color-Theme.md](TUI-Color-Theme.md): the spinner's `Alt` text is a `tui`
   message.
 - `crates/ah-tui/src/settings.rs`, `KeyboardLocalization`: cited in [TUI](#tui);
   replaced in L10N.F1.
-- [Prompt-Engineering.md § Open Items](Prompt-Engineering.md#open-items): the item
-  "Localization of injections for international teams" is removed, because text sent to
-  agents is never localized ([Never-localized outputs](#never-localized-outputs)).
+- [Prompt-Engineering.md § Open Items](Prompt-Engineering.md#open-items): localization
+  of injections is an open item there; this spec proposes keeping text sent to agents in
+  English ([Never-localized outputs](#never-localized-outputs)).
 
 The WebUI MVVM rule that ViewModels hold states, not display text
 ([WebUI-Testing-Architecture.md](WebUI-Testing-Architecture.md)), already agrees with
