@@ -1,0 +1,68 @@
+#+TITLE: ah extensions options rejects the documented --scope tenant (and default): the binary names that scope org
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/extensions/options.rs= (=OptionsScopeArg=, =OptionsArgs=)
+  :spec: =specs/CLI/extensions.md= "ah extensions options"
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  #+begin_example
+  pub enum OptionsScopeArg {
+      /// Org-wide (the broadest database tier) — the default.
+      #[default]
+      Org,
+      Team,
+      Workspace,
+      Repo,
+  }
+  ...
+  /// The scope the `--set` edits land in (default: org).
+  #[arg(long, value_enum, default_value_t = OptionsScopeArg::Org)]
+  pub scope: OptionsScopeArg,
+  #+end_example
+
+  (crates/ah-cli/src/extensions/options.rs:42-51 and 97-99@0abed1535a). The accepted values are
+  =org|team|workspace|repo=; =tenant= is refused. =OptionsArgs= also makes =--set= optional (no
+  =--set= prints the resolved options) and adds =--with=, =--resolve= and =--vault-passphrase=
+  (options.rs:94-116), none of which the CLI spec documents.
+
+* Expected
+
+  specs/CLI/extensions.md:96 and :108@0abed1535a ("ah extensions options"):
+
+  #+begin_example
+  ah extensions options <NAME> --set KEY=VALUE [OPTIONS]
+  ...
+  --scope <SCOPE>              Scope to update (tenant, team, workspace, repo; default: tenant)
+  #+end_example
+
+  The intro (extensions.md:22) and specs/Configuration.md:2162 also name the database scopes
+  =tenant | team | workspace | repo=. Either the CLI accepts =tenant= (perhaps as an alias of =org=),
+  or the spec says =org=.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Code reading of =OptionsScopeArg=; =crates/ah-local-db/src/config_fragments.rs:46= also names the
+  tier =FragmentScope::Org=. No issue or milestone records the naming. Inferred from code reading,
+  not run.
+
+* Related
+
+  - =2026-12-10-extensions-md-gives-add-and-remove-two-different-scope-sets.org=.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah extensions options repo-stats --set project=storefront --scope tenant= exits 2 ("invalid value
+  'tenant'"). The spec's own example (=--scope repo=, extensions.md:111) works.

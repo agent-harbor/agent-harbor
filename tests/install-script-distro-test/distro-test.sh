@@ -42,10 +42,8 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 #   REAL-RUN MATCH: text the real run's output must contain.
 #   DRY-RUN MATCH: text the --dry-run output must contain (exit 0 unless the
 #   outcome is refused).
-# Known failures, as of 2026-11-19 (production):
-#   - archlinux: https://arch.agent-harbor.com/x86_64/agent-harbor.db answers
-#     404, so `pacman -Syu` fails once the repository is added (IS-M3);
-#   - alpine: https://apk.agent-harbor.com/keys/agent-harbor.rsa.pub answers
+# Known failures (production):
+#   - alpine (as of 2026-11-19): https://apk.agent-harbor.com/keys/agent-harbor.rsa.pub answers
 #     404, so the key cannot be installed (IS-M3, the Alpine signing key).
 # alpine has no bash: --dry-run stops at the `apk add bash` it would run first.
 installed="Verified: agentharborfs-fuse --help"
@@ -60,7 +58,7 @@ EXPECTATIONS=(
   "rockylinux:9|installed|${installed}|${plan}"
   "almalinux:9|installed|${installed}|${plan}"
   "quay.io/centos/centos:stream9|installed|${installed}|${plan}"
-  "archlinux:latest|fails|Command failed: pacman -Syu --needed --noconfirm|${plan}"
+  "archlinux:latest|installed|${installed}|${plan}"
   "alpine:3.20|fails|Could not fetch https://apk.agent-harbor.com/keys/agent-harbor.rsa.pub|apk add bash"
   "opensuse/leap:15.6|refused|${routes}|${routes}"
   "gentoo/stage3:latest|refused|${routes}|${routes}"

@@ -57,7 +57,7 @@ type Phase =
   | { kind: 'done'; action: CallVerdictAction; text?: string | undefined; left: number };
 
 const button =
-  'inline-flex min-h-[3.75vw] items-center justify-center rounded-lg bg-surface-page px-[1.5vw] text-[1.667vw] font-semibold text-primary focus-ring focus-visible:ring-offset-[0.3vw] focus-visible:ring-offset-surface-page disabled:opacity-50';
+  'inline-flex min-h-[3.75vw] items-center justify-center gap-[0.5vw] rounded-lg bg-surface-page px-[1.5vw] text-[1.667vw] font-semibold text-primary focus-ring focus-visible:ring-offset-4 focus-visible:ring-offset-surface-page disabled:opacity-50';
 
 /** Confirm, the primary action: a thick brand edge and a check, never a fill. */
 const primary = `${button} border-[0.3vw] border-brand`;
@@ -220,7 +220,7 @@ export function LargeVerdictCard(props: LargeVerdictCardProps): JSX.Element {
                   }
                   data-testid="large-verdict-confirm"
                 >
-                  <span aria-hidden="true">✓ </span>Confirm
+                  <span aria-hidden="true">✓</span>Confirm
                 </button>
                 <button
                   type="button"
@@ -244,7 +244,7 @@ export function LargeVerdictCard(props: LargeVerdictCardProps): JSX.Element {
               onClick={() => finish('confirm')}
               data-testid="large-verdict-confirm"
             >
-              <span aria-hidden="true">✓ </span>Confirm
+              <span aria-hidden="true">✓</span>Confirm
             </button>
             <button
               type="button"

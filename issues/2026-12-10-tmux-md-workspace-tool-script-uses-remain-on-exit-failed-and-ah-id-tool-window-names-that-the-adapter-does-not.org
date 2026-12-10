@@ -1,0 +1,60 @@
+#+TITLE: tmux.md's workspace-tool script uses =remain-on-exit failed= and =ah-<id>-<tool>= window names, which the adapter does not
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-tui-multiplexer/src/workspace_tool_placement.rs (=workspace_tool_window_title=, =tool_pane_script=), crates/ah-mux/src/tmux.rs (=tmux_remain_on_exit_command=)
+  :spec: =specs/Terminal-Multiplexers/tmux.md= § Opening a Workspace Tool
+  :kind: stale
+  :severity: low
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  - Window name: =workspace_tool_window_title= returns =ah-{tool}-{session_id}=
+    (=crates/ah-tui-multiplexer/src/workspace_tool_placement.rs:52-53@6f500b6726=).
+  - Exit handling: every command the tmux adapter launches is wrapped as
+    =tmux set-option -p remain-on-exit on; <cmd>= (=crates/ah-mux/src/tmux.rs:539-540,1322,1427@6f500b6726=).
+    A tool's command is =/bin/sh -c <script>= whose first line turns the option back off for its
+    own pane (=workspace_tool_placement.rs:242-248@6f500b6726=), runs
+    =ah session run <id> --tty -- <tool>=, and on a non-zero status prints
+    =[<tool> exited with status N] press any key to close= and waits for one key (:226, :249-264).
+    No tmux version is read, and =remain-on-exit failed= is never set.
+  - The spec's =CMD= runs the tool directly; the adapter always wraps it in =ah session run=.
+
+  Impact: The spec's script and notes mislead anyone reproducing or debugging the tmux side;
+  behaviour for the user matches TUI-PRD.
+
+* Expected
+  =specs/Terminal-Multiplexers/tmux.md@6f500b6726=:
+  - :54 =TOOL_PANE=$(tmux new-window ... -n "ah-${TASK_ID}-${TOOL}" ... "$CMD")=
+  - :56-57 =tmux set-option -p -t "$TOOL_PANE" remain-on-exit failed=
+  - :70-71 "=remain-on-exit failed= (tmux 3.4+) keeps only a pane whose command failed. On older tmux
+    the adapter sets =remain-on-exit on= and closes the pane itself after a zero exit."
+  With =remain-on-exit failed= a failed tool shows tmux's own "Pane is dead" line, not the
+  "press any key to close" that =specs/TUI-PRD.md= § Task Window and Workspace Tools
+  ("When the tool exits") requires and the code implements.
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726. It was first read at 3ea0520f05; none of the files it cites changed
+  between the two commits, so its line numbers hold at 6f500b6726.
+  - =sed -n 40,60p specs/Terminal-Multiplexers/tmux.md=; =sed -n 67,74p specs/Terminal-Multiplexers/tmux.md=
+  - =sed -n 220,265p crates/ah-tui-multiplexer/src/workspace_tool_placement.rs=
+  - =rg -n 'remain-on-exit' crates/ah-mux/src crates/ah-tui-multiplexer/src= (no =failed=, no version check)
+
+* Suggested direction
+  Describe the hold script and the window name; drop the 3.4 version split (or make the adapter use
+  it). =workspace_tool_placement.rs= unit tests already pin the script's shape.
+
+* Related
+  - =specs/TUI-PRD.md= TWT-AREQ2 and "When the tool exits"
+  - =issues/2026-12-10-tmux-md-says-tmux-2-x-suffices-but-the-tmux-adapter-needs-3-0-pane-options-and-checks-no-version.org=
+
+* Confirmation
+  Not yet confirmed.
+
+  Under tmux, open the changes tool for session S with a =changes= command that exits 3: the window
+  is named =ah-changes-S= (not =ah-S-changes=) and shows the hold message, then closes on a key.

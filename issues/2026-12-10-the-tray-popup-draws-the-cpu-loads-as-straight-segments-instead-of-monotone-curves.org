@@ -1,0 +1,58 @@
+#+TITLE: The tray popup draws the CPU loads as straight segments instead of the monotone curves the summary settles for rates
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-background/src/fleet_popup/view_model.rs (=indicator_rows=), crates/ah-background/src/fleet_popup/plot.rs (=polyline=, =dashed_polyline=, =monotone=)
+  :spec: specs/Fleet-Balance/Fleet-Summary.md § Charts (Curves), § Design status for implementers (Chart rendering)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  In the tray's Fleet CPU indicator:
+  - the average and the highest load go through =plot::polyline=;
+  - the lowest load goes through =plot::dashed_polyline=.
+  Both are straight segments between the one-minute samples. Only the
+  burn uses =plot::monotone= (Fritsch–Carlson). The WebUI's =CpuLoadChart=
+  draws the same three loads as monotone curves (=smoothRunPath=), so the
+  tray's CPU indicator is angular where the strip and the dialog are
+  smooth.
+
+* Expected
+
+  Charts, Curves (lines 1927-1932): "Rates (tokens per second, CPU loads)
+  are monotone cubic curves (Fritsch–Carlson …)". Counts stay step lines.
+
+  Design status (line 66): "Chart rendering: … monotone curves for rates
+  … Settled … Draw the same way in Slint".
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =specs/Fleet-Balance/Fleet-Summary.md=: lines 66, 1927-1932
+  - =crates/ah-background/src/fleet_popup/view_model.rs=: lines 800-805 (burn: =plot::monotone=), 883-903 (CPU: =dashed_polyline= and =polyline=)
+  - =crates/ah-background/src/fleet_popup/plot.rs=: lines 96-102 (=polyline=), 196-202 (=dashed_polyline=), 217-277 (=monotone=)
+  - =webui/shared/src/components/charts/CpuLoadChart.tsx=: lines 132-140 (monotone per run)
+
+* Related
+
+  None found (searched issues/ for "monotone", "polyline"; audit-claim
+  check on =fleet_popup.slint=).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A =fleet_popup= test on the =overloaded= case asserting the CPU
+  indicator's average line contains cubic segments (=C= commands), as the
+  burn line does. It fails today (only =L= commands) and passes once the
+  loads go through =monotone=. A dashed monotone helper is needed for the
+  lowest load. Negative control: the sessions' lines stay step lines (no
+  =C=).

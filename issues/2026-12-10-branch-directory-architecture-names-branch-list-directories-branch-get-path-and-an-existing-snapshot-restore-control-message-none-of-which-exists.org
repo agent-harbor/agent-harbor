@@ -1,0 +1,54 @@
+#+TITLE: Branch-Directory-Architecture names branch.list_directories, branch.get_path and an "existing" snapshot.restore control message, none of which exists
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/agentharborfs-proto/src/messages.rs= (=Request= union)
+  :spec: =specs/AgentHarborFS/Branch-Directory-Architecture.md= (Control Plane Updates)
+  :kind: gap
+  :severity: low
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The SSZ =Request= union (=crates/agentharborfs-proto/src/messages.rs:20-358@3ea0520f05=)
+  has no list-directories, get-path or restore variant. A branch's path is
+  derived by convention (=<MOUNT>/branches/<16-hex id>=, =BranchId= =Display=,
+  =crates/agentharborfs-core/src/types.rs:228-233=). The branch list
+  (=branch.list=, version 1 and 2) carries ids, names and parents, but no paths.
+  Nothing restores a snapshot in place: a branch is created from it instead.
+
+  Severity: documentation drift: a client author would look for messages that do
+  not exist.
+
+* Expected
+
+  =specs/AgentHarborFS/Branch-Directory-Architecture.md:352-373@3ea0520f05=, under
+  "New Control Messages": =branch.list_directories= →
+  ={ branches: [{ id, path, name }] }= and =branch.get_path { id }= → ={ path }=.
+  Under "Existing Messages (Unchanged)": "=snapshot.create= / =snapshot.restore= -
+  Work as before". =AgentHarborFS-Control-Messages.md= § Operations, the owner of
+  the operation list, has none of the three. The milestone plan
+  (=milestones/AgentHarborFS/Branch-Directory-Architecture.plan.org= M8) does not
+  plan them.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  Proposed: drop the section, or move the two messages to Control-Messages as
+  planned operations. Drop =snapshot.restore= in either case.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =rg -n 'ListDirectories|GetPath|SnapshotRestore' crates/agentharborfs-proto= finds
+  nothing.

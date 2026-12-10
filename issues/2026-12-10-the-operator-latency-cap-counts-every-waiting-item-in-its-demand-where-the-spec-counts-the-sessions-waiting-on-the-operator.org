@@ -1,0 +1,64 @@
+#+TITLE: The operator latency cap counts every waiting item in its demand, where the spec counts the sessions waiting on the operator
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-fleet-balance/src/balance.rs (=compute=), crates/ah-fleet-balance/src/operator.rs (=operator_supply=)
+  :spec: specs/Fleet-Balance/Balance-Model.md § Operator supply O (the latency cap)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =compute= passes =operator_supply= the demand
+  =running_total + waiting_sum(waiting_total)=: the running sessions plus all
+  five =waiting_on_operator= kinds, specs awaiting approval, plans awaiting
+  review, initiatives and provisional issues included, not only the sessions
+  blocked in the inbox. With an =overwhelmed= verdict the cap
+  =demand × target_response / present_latency_p50= therefore grows with
+  documents and issues that are not sessions.
+  =test_latency_cap_demand_counts_every_waiting_kind= pins this reading. The
+  code comment derives it from Balance-Model.md lines 264-266 ("it is the
+  operator supply's demand").
+
+  No operator-signal source exists yet, so the verdict is never =overwhelmed=
+  on a real server today; the rule matters once one does.
+
+* Expected
+
+  Balance-Model.md lines 311-316: "=demand= is the running sessions plus the
+  sessions waiting on the operator, and scaling it by =target / p50= estimates
+  the load at which the operator's latency would meet the target." Either the
+  code counts the inbox sessions only, or the spec says the latency cap's
+  demand is every item waiting on the operator.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =specs/Fleet-Balance/Balance-Model.md=: lines 264-266, 280-289, 311-316
+  - =crates/ah-fleet-balance/src/balance.rs=: lines 295-304 (=demand= from every waiting kind)
+  - =crates/ah-fleet-balance/src/operator.rs=: lines 169-174 (the cap)
+  - =crates/ah-fleet-balance/tests/inputs_pools_and_rounding.rs=: line 66 (=test_latency_cap_demand_counts_every_waiting_kind=)
+
+* Related
+
+  - 2026-12-10-the-fleet-balance-never-counts-specs-plans-or-initiatives-waiting-on-the-operator
+    (draft, same audit): today those kinds are always 0, so the difference
+    shows only with provisional issues.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  In =crates/ah-fleet-balance/tests/inputs_pools_and_rounding.rs=: an
+  =overwhelmed= operator with =present_latency_p50_seconds = 1800=, the default
+  900 s target, an =O_fit= above 3, two running sessions and waiting
+  ={inbox: 1, issues: 3}=: expect =O = (2 + 1) × 900 / 1800 = 1.5=; today
+  =(2 + 4) × 0.5 = 3=. Negative control: waiting ={inbox: 1}= alone gives 1.5
+  before and after.

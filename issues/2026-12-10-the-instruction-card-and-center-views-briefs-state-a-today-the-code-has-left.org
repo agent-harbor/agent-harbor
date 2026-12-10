@@ -1,0 +1,41 @@
+#+TITLE: instruction-card.md and center-views.md describe a 'today' the code has left (hard-coded terminal colour, 540 px group threshold, 10 px Go)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =specs/Design-System/WebUI/instruction-card.md=, =specs/Design-System/WebUI/center-views.md=
+  :spec: =specs/Design-System/WebUI/instruction-card.md= § Measured today, CARD-10, CARD-14; =specs/Design-System/WebUI/center-views.md= § Code today, VIEW-4
+  :severity: low -- stale review baselines mislead the next review round
+  :END:
+
+* Observed
+
+  Code now: terminal colours from tokens (=bg-terminal=, =border-terminal-frame=,
+  webui/app/src/components/task-details/TerminalPanel.tsx:1367-1377@0abed1535a; no =0b0f14= anywhere in webui/app/src or webui/shared/src); the read-only strip
+  uses status tokens (webui/app/src/components/task-details/TerminalPanel.tsx:285-289); the group drops below a 440 px card
+  (webui/shared/src/components/task-details/InstructionsCard.tsx:602 =@min-[440px]:flex=); Go is =.btn-primary= 12 px (app.css:2520-2524); the
+  verbosity control is the [E] box in the GUI segment, not a native select.
+
+* Expected
+
+  specs/Design-System/WebUI/center-views.md:49-52@0abed1535a: "TUI — `TerminalPanel.tsx` (xterm.js, 13 px JetBrains Mono, background
+  hard-coded `#0b0f14`, the read-only reason strip `bg-amber-950/40 text-amber-200`";
+  specs/Design-System/WebUI/center-views.md:116-118 (VIEW-4): "Today it is a hard-coded `#0b0f14`".
+  specs/Design-System/WebUI/instruction-card.md:63-70@0abed1535a: the table's "**hidden**" at 1280 and "The Go label is 10 px mono ... the
+  verbosity control is a native `<select>`". specs/Design-System/WebUI/instruction-card.md:188-189 (CARD-14): "the spec's figures
+  (680 / 540 px) and the code's (960 / 740 / 600 / 540 px) must agree". Proposed: mark these
+  "Measured 2026-11-2x" or refresh them (the code's figures are now 960 / 740 / 600 / 440).
+
+* Evidence
+
+  =grep -rn "0b0f14" webui/app/src webui/shared/src= (no hits); code reading.
+
+* Reproduction / test idea
+
+  Spec edit only.
+
+* Related
+
+  campaign-results.md (center-views open on VIEW-27).

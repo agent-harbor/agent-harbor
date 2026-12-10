@@ -16,6 +16,12 @@
 //! And AWP2's `aws_daemon_teardown_tears_the_run_down_from_its_ledger`
 //! (`milestones/2026-11-25-AWS-Provisioning-Contract.milestones.org`), whose
 //! AWS endpoints are recording mock servers.
+//!
+//! And Agent Session Supervision M4 deliverable 9's
+//! `test_session_supervision_cloud_vm_outbox_launch_claims_no_ledger_row`,
+//! which uses the same mock cloud (and the file's `RecordingLauncher` as the
+//! router's unused local-VM leg) to show that a cloud launch claims no
+//! session obligation in its ledger.
 
 use std::sync::{Arc, Mutex};
 
@@ -1420,4 +1426,81 @@ async fn aws_daemon_teardown_tears_the_run_down_from_its_ledger() {
             "{id} reached no EC2 call"
         );
     }
+}
+
+/// Agent Session Supervision M4, deliverable 9 (the `CloudVmOutbox` part of
+/// `test_session_supervision_launch_inventory_surfaces_admitted_or_unmanaged`):
+/// a cloud session launch, which `PRODUCTION_LAUNCH_INVENTORY` records as
+/// `UnmanagedUntilRouted`, commits its lease and create operation and the
+/// operations worker creates the VM, and no session obligation is claimed in
+/// the same ledger ("A surface not yet routed stays unmanaged ... and claims
+/// no ledger row"). The cloud is this file's `MockCloudOrchestrator` (header:
+/// no network, no cloud bill); the launcher, the router the daemon installs,
+/// the operations worker and the ledger schema are the production ones. The
+/// agent itself would run inside the VM (`InVmExecuteAgent`), which this test
+/// does not boot.
+#[tokio::test]
+async fn test_session_supervision_cloud_vm_outbox_launch_claims_no_ledger_row() {
+    use ah_session_supervision::{
+        ProductionLaunchClassification, ProductionLaunchSurface, production_launch_entry,
+    };
+    let entry = production_launch_entry(ProductionLaunchSurface::CloudVmOutbox)
+        .expect("the surface is inventoried");
+    assert!(
+        matches!(
+            entry.classification,
+            ProductionLaunchClassification::UnmanagedUntilRouted { .. }
+        ),
+        "CloudVmOutbox is no longer recorded as unmanaged ({:?}); a routed surface claims a \
+         ledger row, so this test must change with it",
+        entry.classification
+    );
+
+    let db = Database::open_in_memory().await.expect("in-memory db");
+    let pool = db.pool().clone();
+    let jti = "unrouted-cloud-jti";
+    let lease_id = format!("lease-{jti}");
+    let session_id = format!("vm-session-session-vm-{jti}");
+    let obligations = || async {
+        sqlx::query_scalar::<_, String>("SELECT session_id FROM session_obligations")
+            .fetch_all(&pool)
+            .await
+            .expect("read session_obligations (the ledger table exists)")
+    };
+    assert!(
+        obligations().await.is_empty(),
+        "a fresh ledger holds no obligation"
+    );
+
+    let mock = MockCloudOrchestrator::new("aws-ec2", pool.clone(), lease_id.clone());
+    let cloud = CloudVmSessionLauncher::new(mock.clone(), pool.clone(), identity())
+        as Arc<dyn VmSessionLauncher>;
+    let router: Arc<dyn VmSessionLauncher> = RoutingVmSessionLauncher::with_cloud(
+        RecordingLauncher::new("vm") as Arc<dyn VmSessionLauncher>,
+        None,
+        Some(cloud),
+    );
+    let mut launch = spec("aws-ec2", jti);
+    launch.session_id = Some(session_id.clone());
+    router.launch(&launch).await.expect("cloud launch");
+    let mut orchs: std::collections::BTreeMap<String, Arc<dyn CloudOrchestrator>> =
+        std::collections::BTreeMap::new();
+    orchs.insert("aws-ec2".to_string(), mock.clone());
+    ah_cli::agent::operations_worker::drain_once(&pool, &orchs, "node-a", "deploy-test").await;
+
+    // The launch ran: its lease names the session, and the worker created
+    // the VM it records.
+    let lease = LeaseStore::new(&pool).get(&lease_id).await.unwrap().expect("the lease");
+    assert_eq!(lease.session_id.as_deref(), Some(session_id.as_str()));
+    let vm_id = lease.vm_id.clone().expect("the worker created the VM");
+    assert!(
+        mock.list_vms().unwrap().iter().any(|vm| vm.id == vm_id),
+        "the VM exists after the worker's create"
+    );
+
+    let rows = obligations().await;
+    assert!(
+        rows.is_empty(),
+        "an unrouted cloud launch claimed a ledger row: {rows:?}"
+    );
 }

@@ -1,0 +1,68 @@
+#+TITLE: The sudo broker's daemon backend asks for uid 0, which the daemon refuses, so approved commands fail wherever a daemon runs
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-sudo-broker/src/pty_exec.rs (=Backend::select=, =run_via_daemon=, =target_identity=); crates/ah-fs-snapshots-daemon/src/server.rs (=RegisterDecisionToken=, =authorize_requested_identity=)
+  :spec: specs/Sandboxing/Sudo-Broker.md § Credential / arming model, POSIX backend 1
+  :kind: divergence
+  :severity: high
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =Backend::select(use_daemon, ..)= picks the daemon backend whenever
+  the daemon socket path exists (an explicit path,
+  =AH_FS_SNAPSHOTS_DAEMON_SOCKET=, or the default socket of an installed
+  daemon). =run_via_daemon= maps =RunAsIdentity::Root= to =(0, 0)=
+  (=target_identity=) and first sends =RegisterDecisionToken= for uid 0.
+
+  The daemon authorises that request against the peer
+  (=refuse_unauthorized_identity= → =authorize_requested_identity=): a
+  non-root peer may name only its own uid. The broker runs in-process
+  in =ah agent start= as the user, so the registration is refused
+  ("RegisterDecisionToken refused: peer uid N cannot request uid 0"),
+  =run_via_daemon= returns an error, and nothing falls back to the
+  =sudo -n= backend. Every approved root command fails on a host where
+  the daemon is installed. Only =sudo -u <self>= reaches the daemon,
+  which is what the e2e test does (=e2e_broker_routes_approved_command_through_daemon=
+  runs =echo= as the current user).
+
+* Expected
+
+  Sudo-Broker.md:296-302: with the privileged daemon available, "the
+  approved command is sent to =ah-fs-snapshots-daemon= ... and runs the
+  command as root". The daemon's own authorisation (Privileged-Daemon.md,
+  "Requested identities are authorised against the peer") forbids exactly
+  that for a user peer, so the two specs contradict each other. One of
+  them must give: either a broker-authorised path to root in the daemon
+  (the decision token is the broker's capability, but nothing proves to
+  the daemon that a person approved it), or the broker uses the =sudo -n=
+  backend for root.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - specs/Sandboxing/Sudo-Broker.md:294-302.
+  - crates/ah-sudo-broker/src/pty_exec.rs:61-80 (=select=), :109-136 (=run_via_daemon=), :186-193 (=target_identity=).
+  - crates/ah-fs-snapshots-daemon/src/server.rs:2461-2474 (=RegisterDecisionToken=), :436-505 (=authorize_requested_identity=).
+  - crates/ah-sudo-broker/tests/daemon_backend.rs:85-140 (the only daemon e2e, running as the current user).
+
+* Related
+
+  - issues/2026-12-10-ah-agent-start-never-passes-sudo-use-daemon-to-the-in-process-broker-so-no-sudo-daemon-cannot-select-the-sudo-backend.org (the opt-out that would avoid this does not reach the broker).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  With a daemon running as root and its socket at the default path, as a
+  normal user run =ah agent start --allowed-sudo-commands 'id *'= and have
+  the agent run =sudo id -u=. Expect =0=; predicted: the shim reports
+  "daemon token registration failed". Negative control: the same with no
+  daemon socket present runs through =sudo -n=.

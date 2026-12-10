@@ -1,0 +1,84 @@
+#+TITLE: kitty =open_window= runs no init command and drops =env= and =focus: false=, so a task, attachment or tool opened in a new kitty tab gets only a shell
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux/src/kitty.rs (=open_window=)
+  :spec: =specs/Terminal-Multiplexers/Kitty.md= § Capabilities Summary ("Start commands per pane automatically"), § Launching Commands in Each Pane
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =open_window= (=crates/ah-mux/src/kitty.rs:720-753@6f500b6726=) runs
+  =kitty @ launch --type tab [--title T] [--cwd D]= with nothing after it, so kitty starts the
+  default shell in the new tab. =WindowOptions::init_command=, =env= and =profile= are never read.
+  =focus: true= calls =focus_window= afterwards (:748-750), but =focus: false= passes no
+  =--keep-focus=, and =launch= moves the focus to the new tab anyway.
+
+  The callers that depend on the init command:
+  - =ah task= and the dashboard build the kitty backend when they run inside kitty
+    (=crates/ah-tui-multiplexer/src/task_manager_init.rs:105-108,185-188@6f500b6726=;
+    =crates/ah-cli/src/task.rs:2126-2154@6f500b6726=). With the default split mode =none=
+    (=crates/ah-core/src/task_manager.rs:494@6f500b6726=) the session's pane is opened with
+    =open_window(init_command: <agent command>, env: <prepared env>)=
+    (=crates/ah-tui-multiplexer/src/lib.rs:547-564@6f500b6726=), then registered and logged as
+    "Task launched successfully" (=crates/ah-tui-multiplexer/src/session_launcher.rs:565-592@6f500b6726=).
+  - =ah session attach --split none= goes through the same =place_task_layout=
+    (=crates/ah-tui-multiplexer/src/attach_placement.rs:210-221@6f500b6726=).
+  - A workspace tool with =placement = new-window= (=crates/ah-tui-multiplexer/src/workspace_tool_placement.rs:151-158@6f500b6726=):
+    the tab is titled =ah-<tool>-<session>= but runs a shell, not =ah session run ... -- <tool>=.
+  - =ah editor-mux= with the kitty host (=crates/ah-cli/src/editor_mux.rs:122,186-221@6f500b6726=).
+  =split_pane= in the same file does pass =--cwd=, =--env= and the command after =--=
+  (=kitty.rs:798-822=).
+
+  The kitty tests open windows only with =init_command: None= (=kitty.rs:1788-1795=,
+  =1843-1850=, =2021-2028=), only =focus: true= is checked (=1866-1876=), and every test treats
+  =MuxError::CommandFailed= as a pass (e.g. =1799=, =1809=, =1817=).
+
+  Impact: Inside kitty (no tmux) =ah task= with the default split mode =none= registers the session
+  and logs it as launched while its agent never starts; attachments, =new-window= workspace tools
+  and =ah editor-mux= get an empty shell tab.
+
+* Expected
+  - =specs/Terminal-Multiplexers/Kitty.md:49@6f500b6726=: "Start commands per pane automatically:
+    Pass command after =launch ... -- <cmd>=; supports =--cwd=, =--env=, =--copy-env=". The task-tab
+    recipe opens the tab with its command (=:75-80=, =-- bash -lc '...'=); =:121=, =:132=: =--env KEY=VALUE=;
+    =:406=, =:433=: "=--keep-focus= prevents focus changes during pane creation".
+  - =crates/ah-mux-core/src/lib.rs:135-139@6f500b6726=: =init_command= is the "command to run when
+    window is created", =env= the variables "to inject into the new window".
+  - =specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md:301-302@6f500b6726=: the task window and
+    the workspace tools are placed "by =open_window= or =split_pane=".
+  - A launch whose agent did not start is not reported as launched.
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  Inferred from code reading, not executed. In kitty 0.47.0 as installed on the audit host,
+  =kitty/rc/launch.py= says of =launch='s arguments "use an empty list to run the default shell",
+  and =kitty/launch.py= documents =--keep-focus= as "Keep the focus on the currently active window
+  instead of switching to the newly opened window".
+  - =sed -n 720,753p crates/ah-mux/src/kitty.rs=
+  - =sed -n 545,584p crates/ah-tui-multiplexer/src/lib.rs=
+  - =git show 6f500b6726:crates/ah-cli/src/task.rs | sed -n 2120,2155p=
+
+* Related
+  - =issues/2026-12-10-inside-a-vim-or-neovim-terminal-or-emacs-vterm-ah-task-picks-an-editor-backend-that-never-starts-the-agent-and-reports-success.org=
+    (the same defect in the editor backends)
+  - =issues/2026-12-10-iterm2-open-window-sets-no-title-and-ignores-the-init-command-env-profile-and-focus-so-a-new-iterm2-tab-gets-only-a-shell.org=,
+    =issues/2026-12-10-windows-terminal-open-window-runs-no-init-command-and-neither-it-nor-split-pane-targets-a-window-with-w.org=
+  - =issues/2026-12-10-kitty-list-panes-returns-every-kitty-window-so-a-new-tab-is-recorded-and-focused-as-an-unrelated-window.org=
+    (the pane the launcher then records for the new tab)
+
+* Confirmation
+  Not yet confirmed.
+
+  Put a fake =kitty= on =PATH= that logs its argv and prints =7=. Call
+  =KittyMultiplexer::with_socket_path(..).open_window= with =init_command: Some("echo hi")=, =env:
+  Some(&[("A", "b")])= and =focus: false=. Today the log shows =@ --to unix:... launch --type tab
+  --title ... --cwd ...= only. Expected: =--env A=b=, =--keep-focus= and =-- /bin/sh -c 'echo hi'=.
+  In a real kitty, =ah task --agent <mock> "x"= from a kitty window with no tmux leaves a new tab at
+  a shell prompt, and no agent process runs.

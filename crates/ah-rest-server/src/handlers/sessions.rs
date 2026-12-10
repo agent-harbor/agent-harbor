@@ -1746,6 +1746,8 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::LlmUsageTiming(_) => "llm_usage_timing",
         SessionEvent::PreventedHalts(_) => "prevented_halts",
         SessionEvent::RunnerReport(_) => "runner_report",
+        SessionEvent::ProxyOverloadHold(_) => "proxy_overload_hold",
+        SessionEvent::OverloadResume(_) => "overload_resume",
         SessionEvent::SessionAccountHandoff(_) => "session_account_handoff",
         SessionEvent::CommandHandedToPerson(_) => "command_handed_to_person",
         SessionEvent::CommandReturned(_) => "command_returned",
@@ -2004,6 +2006,22 @@ fn event_label(event: &SessionEvent) -> String {
         // A runner's report to its daemon (Agent Session Supervision §3.3) is
         // never served; its content (PIDs, a cgroup path) is not shown.
         SessionEvent::RunnerReport(_) => "Runner report".to_string(),
+        SessionEvent::ProxyOverloadHold(event) => format!(
+            "Provider overload {}{}: {} hand-offs, held {} ms",
+            String::from_utf8_lossy(&event.phase),
+            if event.outcome.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", String::from_utf8_lossy(&event.outcome))
+            },
+            event.handoffs,
+            event.held_ms
+        ),
+        SessionEvent::OverloadResume(event) => format!(
+            "Overload resume {}: {}",
+            String::from_utf8_lossy(&event.state),
+            String::from_utf8_lossy(&event.reason)
+        ),
         SessionEvent::SessionSupervision(event) => {
             format!("Supervision: {}", String::from_utf8_lossy(&event.phase))
         }

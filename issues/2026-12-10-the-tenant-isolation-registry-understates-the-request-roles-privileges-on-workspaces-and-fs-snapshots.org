@@ -1,0 +1,88 @@
+#+TITLE: The tenant isolation registry understates the request role's privileges on workspaces and fs_snapshots
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 180492580f (spec-vs-implementation audit, code reading; not run)
+  :area: specs/Hosted-Tenant-Isolation.md (§ "Registry"); crates/ah-migrate/src/lib.rs (=WORKSPACES_REQUEST_PRIVILEGES=, =REQUEST_SIGNED_TENANT_TABLES=)
+  :spec: specs/Hosted-Tenant-Isolation.md § "Registry" (rows =workspaces=, =fs_snapshots=), § "The server's own filesystem"
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-4b, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  ah-migrate converges, and the real-hosted boot check asserts, wider
+  request-role privileges than the registry rows state:
+
+  - =workspaces=: table-level SELECT, INSERT and DELETE
+    (=WORKSPACES_REQUEST_PRIVILEGES=), column-level UPDATE of eleven columns
+    (=team_id= and the ten enrollment columns, =WORKSPACES_REQUEST_COLUMN_PRIVILEGES=),
+    and USAGE on =workspaces_id_seq=. The boot check expects exactly these
+    (=REAL_HOSTED_WORKSPACES_REQUEST_PRIVILEGES= ="DELETE,INSERT,SELECT"=,
+    the eleven-column list, and sequence ="USAGE"=). The code's comment says
+    why: the catalog API creates, enrolls, unenrolls and deletes workspaces
+    (=DELETE /api/v1/workspaces/{id}=).
+  - =fs_snapshots=: SELECT, INSERT and DELETE, with USAGE on its sequence
+    (=REQUEST_SIGNED_TENANT_TABLES=, boot list entry
+    =("fs_snapshots", "DELETE,INSERT,SELECT", "USAGE")=).
+
+  The code looks deliberate on both relations. The spec contradicts itself
+  on =fs_snapshots=.
+
+* Expected
+
+  § "Registry", row =workspaces=: =ah_request= "S + U(=team_id=)", note "no
+  grant on its sequence".
+
+  § "Registry", row =fs_snapshots=: =ah_request= "S/I".
+
+  § "The server's own filesystem" (same spec): the snapshot delete and
+  reclaim routes "remove its registry entry, which is why the request role
+  holds =DELETE= on =fs_snapshots=".
+
+  § "Design rules", rule 5 cites =workspaces.team_id= as the example of "a
+  column-only UPDATE where only one column changes".
+
+  The registry rows are the side to correct. They are what a reviewer
+  compares a grant against, and a row that shows no DELETE on =workspaces=
+  hides the one relation where the request login may delete organization
+  rows that the platform's team management also reads.
+
+* Evidence
+
+  - specs/Hosted-Tenant-Isolation.md at agents 180492580f: line 229 (=fs_snapshots=
+    row, S/I), line 245 (=workspaces= row, S + U(=team_id=), "no grant on its
+    sequence"), lines 1236-1242 (DELETE on =fs_snapshots=), lines 753-755
+    (rule 5).
+  - crates/ah-migrate/src/lib.rs at agents 180492580f: lines 1198-1218
+    (doc and =WORKSPACES_REQUEST_PRIVILEGES = "SELECT, INSERT, DELETE"=),
+    1227-1229 (=WORKSPACES_REQUEST_COLUMN_PRIVILEGES=, eleven columns),
+    line 558 (=("fs_snapshots", "SELECT, INSERT, DELETE")=).
+  - crates/ah-rest-server/src/dependencies.rs at agents 180492580f: lines
+    366-378 (=REAL_HOSTED_WORKSPACES_REQUEST_PRIVILEGES=, column and sequence
+    privileges), line 164 (the =fs_snapshots= boot entry).
+
+* Related
+
+  - The companion draft
+    =2026-12-10-the-tenant-isolation-registry-omits-51-tenant-relations-that-ah-migrate-converges.org=.
+  - specs/Organizations-and-Teams.md and specs/Workspace-Repositories.md
+    (the workspace catalog routes that need INSERT, DELETE and the enrollment
+    columns).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  After a =full-current= migration, query
+  =has_table_privilege('ah_request', 'workspaces', 'DELETE')=,
+  =has_table_privilege('ah_request', 'workspaces', 'INSERT')=,
+  =has_column_privilege('ah_request', 'workspaces', 'enrollment_state', 'UPDATE')=,
+  =has_sequence_privilege('ah_request', 'workspaces_id_seq', 'USAGE')= and
+  =has_table_privilege('ah_request', 'fs_snapshots', 'DELETE')=. Each is
+  expected true, where the registry rows say false. Negative control:
+  =has_table_privilege('ah_request', 'workspaces', 'UPDATE')= (table-wide) is
+  false, as the registry implies.

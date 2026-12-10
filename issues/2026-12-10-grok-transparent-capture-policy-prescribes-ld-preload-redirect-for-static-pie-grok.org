@@ -1,0 +1,47 @@
+#+TITLE: Grok-Build.md prescribes the native LD_PRELOAD connect-redirect shim for Grok capture, while other specs say grok is static-pie and is captured through HTTPS_PROXY
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit ah-3p-b, code reading)
+  :area: =crates/llm-api-proxy/src/main.rs= (=Redirector::inject=, =native_connect_redirect_env=)
+  :spec: =specs/3rd-Party-Agents/Grok-Build.md= § Monitoring Transport Policy vs =specs/3rd-Party-Agents/Grok-Recording-Notes.md= § Remote Sessions
+  :severity: low -- conflicting transport docs; which mechanism actually captures a static grok was not checked at runtime
+  :classification: CONTRADICTS
+  :END:
+
+* Observed
+  The native redirector injects the command-trace shim through =LD_PRELOAD= plus
+  =AH_CMDTRACE_CONNECT_REDIRECTS= (crates/llm-api-proxy/src/main.rs:5098-5113@0abed1535a). Its own
+  comment (:5131-5133) says "An image that drops the preload (a SIP-protected macOS binary, a static
+  executable) carries neither shim". The SBI-M4b gate in the same file (:4562-4566) treats grok as such
+  an image ("static-pie / Go — no `PT_INTERP`, so the command-trace shim `.so` never loads into it").
+
+* Expected (both sides)
+  - Grok-Build.md:1445-1448@0abed1535a: "`SSL_CERT_FILE` + `CURL_CA_BUNDLE` | Inject for transparent
+    capture | Rust/native path; paired with native connect redirection", "Native connect-redirection
+    shim | Use for Grok | Grok must not use the Node connect shim"; :1459
+    `transparent_capture = "raw_tls_mitm_http1_native_redirect"`; :1504 "Use Grok's native
+    connect-redirection / curl-style CA policy from M17".
+  - Grok-Recording-Notes.md:22-24: "`grok` is **static-pie linked** ... so `LD_PRELOAD` cannot load the
+    command-trace shim into it"; :39 "Provider MITM for grok is via `HTTP(S)_PROXY` (grok is static-pie)".
+  - Fault-Injection-and-Credential-Switching.md:238-239: "The installed Grok binary is static-pie
+    linked, so the probe also uses the same proxy environment and HTTP/1.1-only raw MITM path as
+    production transparent capture."
+  - Grok-Build.md:1039 itself: "**Routing:** `HTTPS_PROXY` + `SSL_CERT_FILE`."
+
+* Evidence
+  Inferred from code reading, not executed.
+  - =rg -n 'static-pie' specs/3rd-Party-Agents/=
+  - =sed -n 5098,5140p crates/llm-api-proxy/src/main.rs=; =sed -n 4560,4580p crates/llm-api-proxy/src/main.rs=
+
+* Reproduction / test idea
+  =file "$(readlink -f "$(command -v grok)")"= on the pinned grok; then a transparent-capture run
+  (crates/ah-command-trace-e2e-tests/tests/transparent_capture_ahr.rs Grok case, against the real
+  binary) with =HTTPS_PROXY= unset, to show whether the native redirect alone captures anything.
+  Update § Monitoring Transport Policy to the mechanism that does.
+
+* Related
+  milestones/Grok-Build-Integration.milestones.org:767 (M17 "validate native connect redirection");
+  specs/Static-Binary-Command-Interception.md.

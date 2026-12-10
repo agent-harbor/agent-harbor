@@ -1,0 +1,61 @@
+#+TITLE: On Windows, ah-url-handler unregister after a forced register deletes the app's own registration
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 180492580f (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-url-handler/src/register/windows.rs (=register=, =unregister=)
+  :spec: specs/Handling-AH-URL-Scheme.md AUL-AREQ6
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-4b, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Found by reading code; nothing was run, and not on Windows.
+
+  The desktop app registers itself with =app.setAsDefaultProtocolClient=, which
+  on Windows writes =HKCU\Software\Classes\agent-harbor=. =register --force=
+  over it writes the handler's four values into that same key, replacing the
+  app's command, and records nothing about what was there. =unregister= checks
+  only that the HKCU command now names =ah-url-handler=, then calls
+  =RegDeleteTreeW(HKEY_CURRENT_USER, "Software\Classes\agent-harbor")=. That
+  removes the whole key, including the app's registration and any values or
+  subkeys the app wrote there. Afterwards the scheme falls to the machine key
+  or to nothing until the app runs again and re-registers.
+
+  Linux and macOS do not have this problem. Linux removes only the handler's
+  =mimeapps.list= default and desktop entry. macOS removes only its own
+  bundle. On both, the app's own declaration stays.
+
+* Expected
+
+  AUL-AREQ6: "=unregister= removes what =register= made (and nothing else)";
+  observed: "=unregister= leaves the scheme to the handler it had before, or
+  to none".
+
+* Evidence
+
+  At agents 180492580f:
+  - crates/ah-url-handler/src/register/windows.rs:158-171 (=register= overwrites in place), 175-187 (=unregister= deletes the tree).
+  - electron-app/src/main/index.ts:143-151 (=setAsDefaultProtocolClient=).
+  - crates/ah-url-handler/src/register/linux.rs:236-266 (Linux removes only its own default and entry).
+  - specs/Handling-AH-URL-Scheme.md:321-325, 345-349.
+
+* Related
+
+  - issues/2026-12-04-on-windows-the-daemon-refuses-every-dashboard-and-viewer-registration-so-no-link-or-intent-reaches-a-viewer.org (another Windows link-path defect; different cause).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On Windows, with the app installed per user and started once, run
+  =ah-url-handler register --force= and then =ah-url-handler unregister=, and
+  do not start the app in between. Check: =reg query
+  HKCU\Software\Classes\agent-harbor\shell\open\command= still names
+  =Agent Harbor.exe=. Today the key is gone. Negative control: with no app
+  registration beforehand, =register= then =unregister= leaves no key, as
+  specified.

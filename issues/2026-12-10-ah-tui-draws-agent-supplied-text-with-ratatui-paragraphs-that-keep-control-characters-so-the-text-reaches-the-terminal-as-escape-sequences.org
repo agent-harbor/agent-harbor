@@ -1,0 +1,103 @@
+#+TITLE: ah-tui draws agent-supplied text with ratatui paragraphs that keep control characters, so the text reaches the terminal as escape sequences
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ f358c1fb7f
+  :area: crates/ah-tui/src/view/status_bar.rs, crates/ah-tui/src/model_names.rs, crates/ah-tui/src/view/dashboard_view.rs, crates/ah-tui/src/view_model/task_execution.rs
+  :kind: divergence
+  :severity: medium
+  :source: tm-ah-tui, threat-model audit, 2026-12-10
+  :class: security
+  :actor: a sandboxed or prompt-injected agent
+  :END:
+
+* Observed
+
+  ratatui 0.29's =Span= and =Paragraph= rendering keeps control characters:
+  =Span::styled_graphemes= filters only ="\n"=, and =Paragraph::render_text=
+  skips only zero-width symbols. Only =Buffer::set_stringn= drops control
+  characters. With =unicode-width= 0.2.0 (pinned =Cargo.toml:1027@f358c1fb7f=)
+  a C0 control has width 1 inside a string, so each control character becomes
+  a cell's symbol, and the crossterm backend prints cell symbols as they are
+  (=Print(cell.symbol())=). Adjacent changed cells are printed in one run, so
+  a control sequence in the text reaches the terminal intact.
+
+  Sinks that draw agent-controlled strings this way:
+
+  - On by default: the status bar's =model= widget, present in every default
+    template (=crates/ah-tui/src/view/status_bar.rs:286-300@f358c1fb7f=). It
+    shows =model_label(model)= (=status_bar.rs:1030-1031=;
+    =crates/ah-tui/src/model_names.rs:102-139@f358c1fb7f= lowercases and cases
+    words but keeps every control character) as a =Span= drawn by a
+    =Paragraph= (=status_bar.rs:1585,1720-1723=). The model is the one named by
+    the session's last main usage record, which for Claude Code is read from
+    the agent's own transcript
+    (=crates/ah-llm-usage/src/lib.rs:196-207@f358c1fb7f=,
+    =claude_transcript_usage_event=), a file in the agent's home that the
+    sandboxed agent can write to.
+  - Behind one key (=show_logs=, off by default at
+    =task_execution.rs:2913=): the dashboard task card's activity log draws
+    agent thoughts, file paths, tool names and question prompts
+    (=crates/ah-tui/src/view/dashboard_view.rs:1245-1300@f358c1fb7f=) with
+    =Paragraph::new(truncate_to_width(..))= (=:1351-1361=; =truncate_to_width=
+    at =:861= does not filter). The rows are stored unsanitized from
+    =SessionEvent= (=task_execution.rs:1996-2090@f358c1fb7f=).
+
+  The Agent Activity cards are not affected: their content area writes one
+  character per cell and a zero-width control is overwritten by the next
+  character (=crates/ah-tui/src/view/agent_session_view.rs:284-345@f358c1fb7f=).
+
+  Severity: medium; a security weakness: from inside the default viewer, an
+  agent's text can act on the operator's terminal (its title, links,
+  notifications and state) rather than being shown.
+
+* Expected
+
+  Text an agent controls is shown without its control characters: the
+  project's rule is that "an agent's words cannot drive the reader's
+  terminal" (=specs/CLI/session.md:769-772@f358c1fb7f=; =inert_text=,
+  =crates/ah-cli/src/session_report.rs:89-102@f358c1fb7f=). ah-tui already
+  applies it in places: plugin text goes through =sanitize_terminal_text=
+  (=crates/ah-tui/src/view_model/contributed_widgets.rs:106@f358c1fb7f=) and the
+  arena card's output through =sanitize_display_text=
+  (=crates/ah-tui/src/view_model/task_execution.rs:1273,1627,1640@f358c1fb7f=).
+  The threat model (=docs/Security-Review-Threat-Model.md@f358c1fb7f=) names no
+  terminal surface.
+
+* Evidence
+
+  Found by reading code at f358c1fb7f; nothing was run.
+
+  A second independent reader re-read the finding before it was filed. The
+  cited ah-tui and ah-llm-usage files are unchanged at agents b52caa772a. The
+  ratatui, unicode-width and crossterm behaviour was read in the pinned
+  dependency sources.
+
+* Suggested direction
+
+  Sanitize at the model boundary: run every agent- or remote-supplied string
+  that becomes UI text (model ids, activity rows, question prompts and
+  options, titles) through one shared sanitizer (=sanitize_terminal_text=
+  already strips C0, C1 and bidi controls) when it is stored, and add a
+  render-level guard (a =Buffer= pass that replaces control characters before
+  flush, or a newer ratatui that filters them) so a missed call site cannot
+  reach the terminal.
+
+* Related
+
+  - =docs/audits/2026-12-10-threat-audit-tm-ah-tui.md= (the audit ledger, finding 6).
+
+* Confirmation
+
+  Not yet confirmed. In =crates/ah-tui= (a unit test beside the status bar
+  and dashboard views), render the status bar with a =model= widget whose
+  model id contains an ESC and a BEL, and the dashboard task card with
+  =show_logs= on and an activity row containing the same, through ratatui's
+  =TestBackend=, then assert that no cell symbol in the buffer contains a
+  character in the C0 or C1 control ranges. Today both views keep them.
+  Control: the same ids without control characters render with the same
+  visible text before and after the fix (for example a known model id still
+  shows its display name). A second assertion stores a usage record from a
+  transcript entry whose model id holds control characters and checks the
+  stored label is already clean. Exact comparison; platform independent.

@@ -1,0 +1,31 @@
+#+TITLE: A withdrawn or expired question leaves no row in the feed
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/task-details/ActivityFeed.tsx=, =webui/shared/src/viewmodel/activity-timeline-vm.ts=
+  :spec: =specs/Design-System/WebUI/feedback.md= FB-21, § 2.4
+  :severity: medium -- a question vanishes from the session with no trace
+  :END:
+
+* Observed
+
+  =grep -rn "Question withdrawn" webui/app/src webui/shared/src= finds nothing; the feed has no row type for a withdrawn or expired request.
+
+* Expected
+
+  specs/Design-System/WebUI/feedback.md:207-208@0abed1535a (FB-21): "A withdrawn or expired question leaves a one-line muted system row ("Question withdrawn by <asker>: <title>")."
+
+* Evidence
+
+  grep as above. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  Story =pages-taskdetails--feedback-answered-in-feed= extended with a withdrawn request: expect one muted row with that text.
+
+* Related
+
+  FB-20's answered row is already tracked: milestones/2026-11-30-WebUI-Brief-Gaps.milestones.org WBG-M4 (does not cover FB-21).

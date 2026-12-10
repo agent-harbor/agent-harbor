@@ -1,0 +1,51 @@
+#+TITLE: Group-chat =/connect= Flow B always answers "No workspaces available" in production
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-rest-server/src/dependencies.rs, crates/ah-rest-server/src/channel_inbound.rs
+  :kind: divergence
+  :severity: high
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =crates/ah-rest-server/src/dependencies.rs:6535@3f2dea326c= sets
+  =chat_workspace_list: None=, and the inbound handler
+  (=crates/ah-rest-server/src/channel_inbound.rs=) then falls back to
+  =EmptyWorkspaceList=; only tests inject a list. Telegram-Chat M7 marks
+  Flow B done.
+
+  Severity: high. A feature marked done does not work.
+
+* Expected
+
+  =specs/External-Conversation-Routing.md= § Group chat onboarding, Flow B
+  (:319@3f2dea326c): =/connect= without a token offers the bound user a
+  workspace picker.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only.
+
+* Related
+
+  - =issues/2026-12-10-external-conversation-routing-calls-the-shipped-group-branch-future-work.org= (the spec still calls this branch future work).
+  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding ECR-1.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A test in =crates/ah-rest-server/tests/= that builds the server state
+  through the production dependency builder (=dependencies.rs=), not the
+  test harness that injects =FixedWorkspaceList=: bind a user privately,
+  then send =/connect= in a group as that user. Expected: a workspace
+  picker listing the user's workspaces. Today: "No workspaces available".
+  Control: the same sequence with a test-injected list (as
+  =crates/ah-rest-server/tests/chat_rooms.rs= does) shows the picker.

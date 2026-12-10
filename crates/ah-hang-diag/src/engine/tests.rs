@@ -866,7 +866,7 @@ fn test_engine_progress_events_are_escalation_steps() {
     let backend = MockBackend::new().with_process(ROOT, 1, "cmd").with_level(
         ROOT,
         DiagnosticLevel::L2,
-        finding(BlockedCategory::BusyLoop, 0.95),
+        finding(BlockedCategory::DeadlockOrContention, 0.95),
         Duration::ZERO,
     );
     let (engine, _) = build_engine(backend, EngineConfig::default());
@@ -904,7 +904,7 @@ fn test_engine_progress_events_are_escalation_steps() {
     assert!(
         matches!(
             events.last(),
-            Some(DiagnosisProgress::LevelCompleted { classification, .. }) if classification.category == BlockedCategory::BusyLoop
+            Some(DiagnosisProgress::LevelCompleted { classification, .. }) if classification.category == BlockedCategory::DeadlockOrContention
         ),
         "{log}"
     );
@@ -1066,4 +1066,328 @@ fn test_engine_prompt_in_output_raises_interactive_confidence() {
         bundle.levels.iter().any(|r| r.outcome.contains("configured maximum level")),
         "{log}"
     );
+}
+
+/// A command tree that uses `cpu_fraction` of one core and makes
+/// `syscalls_per_second`, read off the wall clock so that what the engine
+/// measures over its progress window does not depend on how long the levels
+/// take.
+struct CpuUser {
+    origin: Instant,
+    cpu_fraction: f64,
+    syscalls_per_second: u64,
+}
+
+impl CpuUser {
+    fn new(cpu_fraction: f64, syscalls_per_second: u64) -> Self {
+        Self {
+            origin: Instant::now(),
+            cpu_fraction,
+            syscalls_per_second,
+        }
+    }
+}
+
+impl crate::progress::ProgressSampler for CpuUser {
+    fn sample(&self, _pid: u32) -> Result<ProgressSample, crate::progress::SamplerError> {
+        let elapsed = self.origin.elapsed();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let cpu_us = (elapsed.as_micros() as f64 * self.cpu_fraction) as u64;
+        let syscalls = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+            * self.syscalls_per_second
+            / 1000;
+        Ok(ProgressSample::builder()
+            .cpu_time_us(cpu_us)
+            .syscall_count(Some(syscalls))
+            .build())
+    }
+}
+
+/// L2's findings with `threads` stack summaries: `(dominant share,
+/// similarity)` each, over five samples.
+fn stacks_finding(
+    category: BlockedCategory,
+    confidence: f32,
+    threads: &[(f32, f32)],
+) -> LevelFindings {
+    LevelFindings {
+        stacks: Some(crate::evidence::StackEvidence {
+            source: "scripted".to_string(),
+            pid: ROOT,
+            threads: threads
+                .iter()
+                .enumerate()
+                .map(
+                    |(index, (dominant_share, similarity))| crate::evidence::ThreadStackSummary {
+                        thread_id: 1 + index as u64,
+                        samples: 5,
+                        dominant_share: *dominant_share,
+                        similarity: *similarity,
+                        top_frames: vec!["fixture!spin".to_string()],
+                    },
+                )
+                .collect(),
+        }),
+        ..finding(category, confidence)
+    }
+}
+
+/// L2's findings when stack sampling could not run (`sample(1)` timed out):
+/// the earlier reading, carried, and the degradation.
+fn unsampled_finding(category: BlockedCategory, confidence: f32) -> LevelFindings {
+    LevelFindings {
+        degraded: vec![
+            "L2 unavailable: sample(1) did not finish within 2.999999958s and was killed"
+                .to_string(),
+        ],
+        ..finding(category, confidence)
+    }
+}
+
+/// A diagnosis of `backend`'s ROOT, progress-aware over a 200 ms window.
+fn diagnose_cpu_user(
+    log: &mut TestLog,
+    backend: MockBackend,
+) -> (DiagnosisOutcome, Arc<MockBackend>) {
+    let (engine, backend) = build_engine(
+        backend,
+        EngineConfig::default().with_progress_window(Duration::from_millis(200)),
+    );
+    let (outcome, _) = run(&engine, &DiagnosisRequest::new(ROOT));
+    let outcome = outcome.expect("diagnosis");
+    log.line(format!("{:#?}", outcome.bundle.classification));
+    log.line(format!("{:?}", outcome.bundle.progress));
+    (outcome, backend)
+}
+
+/// Evidence bundle 6141108e (m4, 2026-12-10): the session's own `ah agent
+/// monitor` on macOS, polling its database at 0% CPU (4 ms over 3437 ms,
+/// 748 system calls). L1 read the polling as `BusyLoop` (60%), `sample(1)`
+/// timed out at L2, and the reading stood: a "CPU-bound infinite loop" for a
+/// process that used no CPU. A busy loop uses all the CPU (the operator's
+/// ruling, 2026-12-10), so this one waits.
+#[test]
+fn test_a_polling_wait_at_no_cpu_is_not_a_busy_loop_bundle_6141108e() {
+    let mut log = TestLog::new("test_a_polling_wait_at_no_cpu_is_not_a_busy_loop_bundle_6141108e");
+    let backend = MockBackend::new()
+        .with_process(ROOT, 1, "ah")
+        .with_progress_sampler(CpuUser::new(0.0012, 218))
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L0,
+            finding(BlockedCategory::DeadlockOrContention, 0.45),
+            Duration::ZERO,
+        )
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L1,
+            finding(BlockedCategory::BusyLoop, 0.6),
+            Duration::ZERO,
+        )
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L2,
+            unsampled_finding(BlockedCategory::BusyLoop, 0.6),
+            Duration::ZERO,
+        );
+    let (outcome, _) = diagnose_cpu_user(&mut log, backend);
+    assert!(outcome.is_stalled(), "{log}");
+    assert_eq!(
+        outcome.bundle.classification.category,
+        BlockedCategory::WaitingForEvent,
+        "{log}"
+    );
+}
+
+/// A sleep-poll loop (`hang_busyloop_sleep`) at no CPU waits, even when
+/// L2's stacks show the same sleep call in every sample.
+#[test]
+fn test_a_zero_cpu_poller_with_a_steady_stack_is_not_a_busy_loop() {
+    let mut log = TestLog::new("test_a_zero_cpu_poller_with_a_steady_stack_is_not_a_busy_loop");
+    let backend = MockBackend::new()
+        .with_process(ROOT, 1, "poller")
+        .with_progress_sampler(CpuUser::new(0.01, 900))
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L1,
+            finding(BlockedCategory::BusyLoop, 0.6),
+            Duration::ZERO,
+        )
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L2,
+            stacks_finding(BlockedCategory::BusyLoop, 0.75, &[(1.0, 1.0)]),
+            Duration::ZERO,
+        );
+    let (outcome, _) = diagnose_cpu_user(&mut log, backend);
+    assert_eq!(
+        outcome.bundle.classification.category,
+        BlockedCategory::WaitingForEvent,
+        "{log}"
+    );
+}
+
+/// A real spin — a full core, no system calls, the same stack in every
+/// sample — is still a busy loop. However sure L1 is of it, the ladder goes
+/// on to L2, the only level that can show the stack.
+#[test]
+fn test_a_cpu_bound_spin_with_a_steady_stack_is_a_busy_loop() {
+    let mut log = TestLog::new("test_a_cpu_bound_spin_with_a_steady_stack_is_a_busy_loop");
+    let backend = MockBackend::new()
+        .with_process(ROOT, 1, "spin")
+        .with_progress_sampler(CpuUser::new(1.0, 0))
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L1,
+            finding(BlockedCategory::BusyLoop, 0.95),
+            Duration::ZERO,
+        )
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L2,
+            stacks_finding(BlockedCategory::BusyLoop, 0.95, &[(1.0, 1.0)]),
+            Duration::ZERO,
+        );
+    let (outcome, backend) = diagnose_cpu_user(&mut log, backend);
+    assert!(
+        backend.calls().contains(&(ROOT, DiagnosticLevel::L2)),
+        "{:?} {log}",
+        backend.calls()
+    );
+    assert_eq!(
+        outcome.bundle.classification.category,
+        BlockedCategory::BusyLoop,
+        "{log}"
+    );
+    assert!(outcome.bundle.classification.confidence >= 0.9, "{log}");
+}
+
+/// A spinner the host starves below a full core still wants one: it made no
+/// system call, so it never blocked, and its demand counts.
+#[test]
+fn test_a_starved_spinner_is_a_busy_loop_by_its_demand() {
+    let mut log = TestLog::new("test_a_starved_spinner_is_a_busy_loop_by_its_demand");
+    let backend = MockBackend::new()
+        .with_process(ROOT, 1, "spin")
+        .with_progress_sampler(CpuUser::new(0.3, 0))
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L2,
+            stacks_finding(BlockedCategory::BusyLoop, 0.9, &[(1.0, 1.0)]),
+            Duration::ZERO,
+        );
+    let (outcome, _) = diagnose_cpu_user(&mut log, backend);
+    assert_eq!(
+        outcome.bundle.classification.category,
+        BlockedCategory::BusyLoop,
+        "{log}"
+    );
+}
+
+/// A spin whose stacks were never seen (`sample(1)` timed out) is not
+/// concluded a busy loop: it stays undecided, at lower confidence.
+#[test]
+fn test_a_spin_without_sampled_stacks_stays_undecided() {
+    let mut log = TestLog::new("test_a_spin_without_sampled_stacks_stays_undecided");
+    let backend = MockBackend::new()
+        .with_process(ROOT, 1, "spin")
+        .with_progress_sampler(CpuUser::new(1.0, 0))
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L1,
+            finding(BlockedCategory::BusyLoop, 0.8),
+            Duration::ZERO,
+        )
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L2,
+            unsampled_finding(BlockedCategory::BusyLoop, 0.8),
+            Duration::ZERO,
+        );
+    let (outcome, _) = diagnose_cpu_user(&mut log, backend);
+    let classification = &outcome.bundle.classification;
+    assert_eq!(classification.category, BlockedCategory::Unknown, "{log}");
+    assert!(classification.confidence <= 0.4, "{log}");
+}
+
+/// Steady stacks are not enough: an idle thread parked in the same wait
+/// shows one stack in every sample too. Unless L2's stack classifier named a
+/// busy loop (it judges the hot thread), a busy tree stays undecided.
+#[test]
+fn test_steady_stacks_that_l2_did_not_name_a_busy_loop_leave_it_undecided() {
+    let mut log =
+        TestLog::new("test_steady_stacks_that_l2_did_not_name_a_busy_loop_leave_it_undecided");
+    let mut sampled = stacks_finding(BlockedCategory::BusyLoop, 0.8, &[(1.0, 1.0), (1.0, 1.0)]);
+    sampled.classification = None;
+    let backend = MockBackend::new()
+        .with_process(ROOT, 1, "spin")
+        .with_progress_sampler(CpuUser::new(1.0, 0))
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L1,
+            finding(BlockedCategory::BusyLoop, 0.8),
+            Duration::ZERO,
+        )
+        .with_level(ROOT, DiagnosticLevel::L2, sampled, Duration::ZERO);
+    let (outcome, _) = diagnose_cpu_user(&mut log, backend);
+    assert_eq!(
+        outcome.bundle.classification.category,
+        BlockedCategory::Unknown,
+        "{log}"
+    );
+}
+
+/// A confident busy-loop reading at L2 that the CPU does not bear out is set
+/// aside before L2 reports and before the stop decision, so the ladder still
+/// asks L3 its question about a command that waits.
+#[test]
+fn test_a_busy_loop_reading_set_aside_at_l2_still_goes_on_to_l3() {
+    let mut log = TestLog::new("test_a_busy_loop_reading_set_aside_at_l2_still_goes_on_to_l3");
+    let backend = MockBackend::new()
+        .with_process(ROOT, 1, "poller")
+        .with_progress_sampler(CpuUser::new(0.01, 900))
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L2,
+            stacks_finding(BlockedCategory::BusyLoop, 0.95, &[(1.0, 1.0)]),
+            Duration::ZERO,
+        );
+    let (outcome, backend) = diagnose_cpu_user(&mut log, backend);
+    assert_eq!(
+        outcome.bundle.classification.category,
+        BlockedCategory::WaitingForEvent,
+        "{log}"
+    );
+    assert!(
+        backend.calls().contains(&(ROOT, DiagnosticLevel::L3)),
+        "{:?} {log}",
+        backend.calls()
+    );
+    let l2 = outcome
+        .bundle
+        .levels
+        .iter()
+        .find(|record| record.level == DiagnosticLevel::L2)
+        .expect("L2 recorded");
+    assert_ne!(l2.category, Some(BlockedCategory::BusyLoop), "{log}");
+}
+
+/// Half a core with system calls is neither a busy loop nor a wait: it
+/// stays undecided.
+#[test]
+fn test_half_a_core_with_system_calls_stays_undecided() {
+    let mut log = TestLog::new("test_half_a_core_with_system_calls_stays_undecided");
+    let backend = MockBackend::new()
+        .with_process(ROOT, 1, "worker")
+        .with_progress_sampler(CpuUser::new(0.5, 200))
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L2,
+            stacks_finding(BlockedCategory::BusyLoop, 0.9, &[(1.0, 1.0)]),
+            Duration::ZERO,
+        );
+    let (outcome, _) = diagnose_cpu_user(&mut log, backend);
+    let classification = &outcome.bundle.classification;
+    assert_eq!(classification.category, BlockedCategory::Unknown, "{log}");
+    assert!(classification.confidence <= 0.4, "{log}");
 }

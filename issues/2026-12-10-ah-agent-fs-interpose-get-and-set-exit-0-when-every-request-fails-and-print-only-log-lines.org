@@ -1,0 +1,65 @@
+#+TITLE: ah agent fs interpose get and set exit 0 when every request fails, and print their results only as log lines
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/ah-cli/src/agent/fs.rs= (=interpose_get=, =interpose_set=, =InterposeCommands=)
+  :spec: =specs/AgentHarborFS/AgentHarborFS-CLI.md= (Command Overview: interpose set/get; Behavior and Core Mapping; Error Handling)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =interpose_get= (=crates/ah-cli/src/agent/fs.rs:1064-1099@3ea0520f05=) and
+  =interpose_set= (=fs.rs:1101-1189@3ea0520f05=) send one request per key. Every
+  outcome becomes a =tracing::info!(target: "ah-cli", ...)= line: a value, a
+  server =Response::Error= ("- enabled: Failed to set - ..."), an unexpected
+  reply and a transport failure ("Failed to query (...)") alike. Both functions
+  then return =Ok(())=, so =ah= exits 0. The lines go to the log stream (stderr
+  through =ah-logging=, or the log file), not to stdout, and =--log-level warn=
+  hides them. With no option given, =set= logs "No configuration options
+  specified to set" and also exits 0 (=fs.rs:1185-1188=).
+
+  The set flags are =--enabled <bool>=, =--max-copy-bytes= and
+  =--require-reflink= (=fs.rs:212-238=).
+
+  Severity: the commands do nothing today, since no server serves the request,
+  but a script that runs them is told that they succeeded.
+
+* Expected
+
+  =specs/AgentHarborFS/AgentHarborFS-CLI.md:47-51@3ea0520f05=:
+  =ah agent fs interpose set --forwarding=<eager_upperize|disabled> [--max-copy-bytes <BYTES>] [--require-reflink=<true|false>] --mount <MOUNT>=.
+  =:78-79=: "interpose set ... outputs success confirmation"; "interpose get ...
+  outputs ={ forwarding, max_copy_bytes, require_reflink }=".
+  =:127-130= (Error Handling): "non-zero exit code on failure"; "CLI maps to
+  readable messages; exit non-zero."
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  This depends on
+  =issues/2026-12-10-the-backstore-policy-snapshot-native-copy-active-and-interpose-control-operations-are-specified-but-no-server-serves-them.org=:
+  once a server serves =interpose.set=, these commands will still hide its
+  refusals.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Against any mounted AgentHarborFS, run =ah agent fs interpose set --mount <M> --max-copy-bytes 1; echo $?=.
+  It prints =0=, although the host answered =ENOTSUP=. Do the same with a
+  =--mount= that has no control file: still =0=.
+
+  Test idea: a CLI test with a stub control transport that answers
+  =Response::Error=, asserting a non-zero exit status and the error on stderr.
+  Assert that =get= prints a JSON object on stdout.

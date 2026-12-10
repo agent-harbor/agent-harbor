@@ -1,0 +1,65 @@
+#+TITLE: The release-tag migration check is silent when a push renames or deletes the genesis migration (an unregistered flatten passes)
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: scripts/hooks/check-migrations-append-only.py
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =release_tag_findings=
+  (=scripts/hooks/check-migrations-append-only.py:1330-1350@3f2dea326c=)
+  takes the genesis paths from the pushed head (=head.genesis(root)=) and
+  skips every tag whose tree lacks them
+  (=if not all(tagged.has(path) ...): continue=). A push that deletes or
+  renumbers =crates/ah-local-db/migrations='s genesis file (a plain
+  renumber, or an unregistered flatten with no =retired_geneses.toml=
+  entry) therefore makes no tag qualify, and the hook prints "checked 0
+  release tag(s) ... 0 finding(s)". The spec's "unless the tree is a
+  registered flatten" exception is never consulted. The existing flatten
+  scenario in =scripts/test_check_migrations_append_only.py= expects
+  silence, which an unregistered flatten also produces.
+
+  Severity: medium. Released databases can become unrecognized with no
+  warning.
+
+* Expected
+
+  =specs/Database-Promotion-Gates.md= § "Release refs outside the =dev=
+  gates" (:148-160@3f2dea326c): the check "reports each migration of such
+  a tag that the pushed tree renumbers, edits beyond comments or deletes
+  ... unless the tree is a registered flatten". The same section also says
+  a tag counts only if "its tree has the path of the ref's genesis
+  migration (the lowest version)", which is what lets the deletion
+  through: the spec should define qualification from the tag's genesis,
+  not the head's.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item DPG-1 in
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  - =issues/2026-12-10-the-notification-routing-postgresql-migrations-are-outside-every-migration-gate.org=
+    (DPG-2: a migration root the same hook does not govern).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test, in =ReleaseTagTests= of =scripts/test_check_migrations_append_only.py=:
+  add =repo.flatten(20261026000001, register=False)= and assert that
+  =--release-tags HEAD= reports =deleted= for the v0.1.0/v0.2.0 files.
+  Today it checks 0 tags and reports nothing. A second case renames
+  =20260921000001_genesis.*= to =...000002_genesis.*= and asserts a
+  renumber finding. Control: the existing registered-flatten scenario
+  stays silent.

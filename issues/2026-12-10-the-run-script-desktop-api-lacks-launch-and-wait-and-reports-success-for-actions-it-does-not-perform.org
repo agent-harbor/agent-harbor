@@ -1,0 +1,84 @@
+#+TITLE: The run-script desktop API lacks launch and wait, and the native (Appium) prelude reports success for actions it does not perform
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: crates/ah-cli/src/use_cmd/desktop/script_runner.rs (the generated =desktop= JS object), specs/Computer-Use/Agent-Cookbook.md
+  :spec: specs/Computer-Use/Agent-Cookbook.md § Multi-Step Workflow with Script; specs/Computer-Use/Skills/Desktop-Automation.md (rule 4, =desktop_run_script=)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The =desktop= object that =ah desktop run-script= / =desktop_run_script= injects into a script
+  (=script_runner.rs=, the JS prelude) has =getTree(opts)=, =findElements(filter)=,
+  =doAction(elementPath, action, opts)=, =type(text)=, =key(combo)=, =click(x, y, opts)= and
+  =screenshot(filename)=. It has no =launch= and no =wait=.
+
+  =doAction= finds the element by XPath, then handles exactly two actions: for ='click'= it POSTs
+  =/click=, and for ='set_value'= it POSTs =/value= with =text: opts && opts.value || ''=. For any
+  other action (=activate=, =expand=, =select=, =scroll=, a typo) it does nothing and still returns
+  ={ success: true, action }=. A value passed positionally, as the cookbook does
+  (=doAction(path, 'set_value', '/tmp/photo.jpg')=), is read as =opts=. A string has no =.value=,
+  so the field is set to the empty string, and the call reports success.
+
+  Scope (corrected 2026-12-10 after the Computer-Use.md audit): the unconditional success
+  above is the native (Appium) prelude. On the Linux default, the GuiAssert substrate,
+  =substrate_runner.rs= builds a different prelude whose =doAction= forwards to
+  =desktop_do_action=, which refuses an action it cannot map (=mapping::element_action=). There,
+  an unsupported action throws. Two defects hold on both preludes: there is no =launch= or =wait=,
+  and =doAction= reads the value only from =opts.value=, so a positional value is dropped.
+
+  The cookbook's script example therefore fails on its first line (=desktop.launch is not a
+  function=). Even with launch and wait removed, its =set_value= would clear the file-name field
+  instead of filling it, and =desktop.screenshot({ app: 'GIMP' })= would pass an object as a file
+  name.
+
+* Expected
+
+  Agent-Cookbook.md § Multi-Step Workflow with Script presents, as a working batched workflow,
+  =desktop.launch('gimp')=, =desktop.wait('element_exists(...)', 15)=,
+  =desktop.findElements({...})=, =desktop.doAction(path, 'click')=,
+  =desktop.doAction(path, 'set_value', '/tmp/photo.jpg')= and =desktop.screenshot({ app: 'GIMP' })=,
+  returning ={ text, screenshots }=. The skill file the cookbook seeds (Desktop-Automation.md rule 4)
+  tells agents to prefer =desktop_run_script= for multi-step workflows "for transactional control".
+  Independently of the cookbook: an automation API must not report success for an action it did
+  not perform. Not specified explicitly. Proposed: an unsupported action throws.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  At agents 3ea0520f:
+  - =specs/Computer-Use/Agent-Cookbook.md=: lines 436-472.
+  - =crates/ah-cli/src/use_cmd/desktop/script_runner.rs=: the prelude's function list (lines
+    287-406: =getTree=, =findElements=, =doAction=, =type=, =key=, =click=, =screenshot=);
+    =doAction= at lines 301-322 (the two handled actions and the unconditional
+    =return { success: true, action }=); =screenshot(filename)= at line 406.
+  - =specs/Computer-Use/Skills/Desktop-Automation.md=: lines 47-50.
+
+* Suggested direction
+
+  Make =doAction= throw on an action it does not map, and accept a positional string value as
+  well as =opts.value=. Add =launch= and =wait= (sharing =ElementFilter= / the wait grammar with
+  the CLI), and let =screenshot= take ={ app, region, filename }=. Then re-check the cookbook
+  example end to end, or trim it to the API that exists.
+
+* Related
+
+  - =issues/2026-12-10-desktop-wait-succeeds-at-once-for-any-condition-it-cannot-parse-including-every-condition-the-agent-cookbook-shows.org=
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A script-runner test against the crate's existing fake Appium endpoint (the =run-script= unit
+  tests already serve =getTree=): run =await desktop.doAction('/x', 'expand')= and expect a thrown
+  error. Today it returns ={success: true, action: 'expand'}= and the fake server sees no action
+  request. Second test: =doAction('/x', 'set_value', 'abc')= and check that the fake receives
+  =text: "abc"= (today =""=). Negative control: =doAction('/x', 'click')= produces exactly one
+  =/click= POST under both.
