@@ -2870,6 +2870,7 @@ slow-threshold = "1h"                       # every command
 monitor-rearm-min-interval = "5m"           # never two re-arms of one session within this
 monitor-rearm-max = 200                     # re-arms per session
 idle-backstop = "10s"                       # type a channel event at an idle prompt after this
+idle-backstop-window = 16                   # events the idle backstop looks ahead for a message
 
 [notifications.slow-threshold-per-command]
 review = "2h"                               # a slow-by-design command raises its own
@@ -2890,6 +2891,14 @@ review = "2h"                               # a slow-by-design command raises it
   TUI-injection decision. A malformed value is reported against the layer
   that set it. `0` means no grace: the event is typed as soon as the session
   is idle at its prompt.
+- `notifications.idle-backstop-window`: a whole number of events, default 16,
+  at least 1. How far ahead of TUI injection's position the idle backstop
+  looks for a due `session.messaged` event; it types that message together
+  with the events before it, in one paste. Resolved like `idle-backstop`.
+  The default keeps a paste to about 10 KB at most. A larger window is the
+  operator's setting, and its paste may exceed what an agent's composer
+  takes whole: compare it with the paste limits measured for each agent in
+  its `3rd-Party-Agents/` file. _Approved 2026-12-11 by ZK (notif-routing q16)._
 
 Flag / ENV mapping:
 
