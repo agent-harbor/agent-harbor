@@ -10,7 +10,8 @@
  *   (`here`; large-screen mode with `?display=large`, WCALL-AREQ9);
  * - answered on another device: its record, read again every few seconds,
  *   which the hub rewrites on each turn; this device has no audio (`elsewhere`);
- * - afterwards: its record (`ended`).
+ * - afterwards: its record (`ended`), whose verdict to confirm is answered
+ *   here through the call it names, as long as the hub keeps that call.
  *
  * The page never opens a ring stream or a call's event stream of its own: it
  * reads the shell's ({@link ShellCalls}), so an answer from here is the
@@ -22,13 +23,17 @@ import { createSignal, onCleanup, type Accessor } from 'solid-js';
 import type { VoiceCallRecord } from '@agent-harbor/rest-client';
 
 import type { ShellCalls } from '../../components/calls/shell-calls';
-import type { CallVM } from '../../lib/voice/calls/call';
+import type { CallVerdictAction, CallVM } from '../../lib/voice/calls/call';
 import { stillRinging, type LaterChoice, type ShownRing } from '../../lib/voice/calls/rings';
 
 export interface CallPageServices {
   /** The shell's calls; `undefined` outside a shell with calls. */
   shell: ShellCalls | undefined;
   records: { list(): Promise<VoiceCallRecord[]> };
+  /** Answers verdict `n` of call `callId` (API.md `POST /voice/calls/{callId}/verdicts/{n}`). */
+  verdicts: {
+    answer(callId: string, n: number, action: CallVerdictAction, text?: string): Promise<void>;
+  };
   /** How often a call that is not over is read again, in ms. */
   pollMs: number;
 }
@@ -85,6 +90,24 @@ export function createCallPageVM(services: CallPageServices, opts: CallPageOptio
     return loaded() ? 'missing' : 'loading';
   };
 
+  const [verdictBusy, setVerdictBusy] = createSignal<number | undefined>();
+  const [verdictError, setVerdictError] = createSignal<string | undefined>();
+  /** Answers the record's verdict `n`, then reads the record again for its new state. */
+  const answerVerdict = async (n: number, action: CallVerdictAction, text?: string) => {
+    const callId = record()?.callId;
+    if (!callId || verdictBusy() !== undefined) return;
+    setVerdictBusy(n);
+    setVerdictError(undefined);
+    try {
+      await services.verdicts.answer(callId, n, action, text);
+      await read();
+    } catch (error) {
+      setVerdictError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setVerdictBusy(undefined);
+    }
+  };
+
   const rings = () => services.shell?.rings;
   return {
     state,
@@ -99,6 +122,9 @@ export function createCallPageVM(services: CallPageServices, opts: CallPageOptio
     later: (choice: LaterChoice) => void rings()?.later(opts.id(), choice),
     textMe: () => void rings()?.textMe(opts.id()),
     retry: () => void read(),
+    answerVerdict,
+    verdictBusy,
+    verdictError,
   };
 }
 
