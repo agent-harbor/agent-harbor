@@ -42,11 +42,10 @@ vi.mock('@xterm/xterm', () => ({
 
 vi.mock('ah-tui-capture:index', () => ({
   themes: ['catppuccin-mocha', 'terminal-light'],
-  styles: ['bands', 'outlined'],
   scripts: ['default'],
   scenarios: ['demo'],
   loaders: {
-    'demo/bands/terminal-light/default': () =>
+    'demo/terminal-light/default': () =>
       Promise.resolve({
         theme: 'terminal-light',
         ui: 'activity',
@@ -67,7 +66,6 @@ describe('TuiCaptureView (WTA-AREQ15)', () => {
     render(() => (
       <TuiCaptureView
         scenario="demo"
-        cardStyle="bands"
         theme="terminal-light"
         palette="auto"
         script="default"
@@ -90,7 +88,6 @@ describe('TuiCaptureView (WTA-AREQ15)', () => {
     render(() => (
       <TuiCaptureView
         scenario="demo"
-        cardStyle="bands"
         theme="terminal-light"
         palette="solarized-light"
         script="default"
@@ -107,7 +104,6 @@ describe('TuiCaptureView (WTA-AREQ15)', () => {
     render(() => (
       <TuiCaptureView
         scenario="demo"
-        cardStyle="bands"
         theme="terminal-light"
         palette="auto"
         script="default"
@@ -120,7 +116,6 @@ describe('TuiCaptureView (WTA-AREQ15)', () => {
     render(() => (
       <TuiCaptureView
         scenario="demo"
-        cardStyle="bands"
         theme="catppuccin-mocha"
         palette="auto"
         script="default"
@@ -128,7 +123,7 @@ describe('TuiCaptureView (WTA-AREQ15)', () => {
       />
     ));
     expect((await screen.findByTestId('tui-capture-failed')).textContent).toContain(
-      'no TUI capture demo/bands/catppuccin-mocha/default',
+      'no TUI capture demo/catppuccin-mocha/default',
     );
   });
 });

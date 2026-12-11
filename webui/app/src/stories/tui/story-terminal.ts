@@ -59,6 +59,8 @@ export async function openStoryTerminal(
     rows: opts.rows,
     disableStdin: true,
     cursorBlink: false,
+    // Never focused (stdin disabled): no cursor, without writing DECTCEM into the stream.
+    cursorInactiveStyle: 'none',
     scrollback: 0,
     fontFamily: css.getPropertyValue('--font-mono').trim() || undefined,
     theme: storyTerminalTheme(opts.palette),

@@ -34,6 +34,35 @@ export const NATIVE_NOTES: Record<string, string> = {
   minimax:
     'Gradient block logo; the user prompt on a raised band; └ • tool rows with bold verbs; braille spinner at ~100 ms.',
   amp: 'An animated orange dither orb on the welcome tour (256-colour + truecolor); the full cast is mostly the tour.',
+  // Agents without an adapter (generic PTY driver, placeholder key).
+  pi: 'Pi 1.8.0: a two-line logo, prose without marks, a rule-framed input over the cwd and branch; edits as numbered diffs.',
+  kimi: 'Kimi Code 2.9.1: a rounded welcome box (directory, model, version), ● replies, a rounded input over a permission-mode line.',
+  muse: 'Muse Code 1.4.25 (Meta): a rule-framed ❯ prompt, ◆ marks on replies and tool rows, a model · effort · cwd footer.',
+  codebuddy:
+    'CodeBuddy Code 2.190.0 (Tencent): a rounded welcome panel with a block logo and tips, ● replies, a bypass-permissions footer.',
+  kilo: "Kilo Code CLI 7.8.40 (an OpenCode fork): OpenCode's half-block panels and ┃ input under a block wordmark; slow offline start.",
+  cline:
+    'Cline CLI 3.0.76: an ASCII-art welcome, * replies, editor(path) tool rows with ⎿ bodies, a Plan / Act toggle.',
+  omp: 'oh-my-pi 19.4.9 (a Pi fork): boxed tool cards (✎ Write, shell output) and a powerline status bar.',
+  maki: 'Maki 0.7.4: a full-screen dotted wave animates behind the welcome; you> / maki> transcript, [BUILD] footer.',
+  forge:
+    'Forge 2.14.0: a FIGlet banner, timestamped ● status lines, a powerline prompt bar with agent and model.',
+  jcode:
+    'jcode 1.5.0: a dashboard header (server and client names, commits, token overview) and numbered prompts.',
+  nanocoder:
+    'Nanocoder 1.32.0: a gradient block logo, You: blocks on a ┃ bar, a rounded input. Prompts are pasted: typed keys drop while it redraws.',
+  reasonix: 'Reasonix 2.61.0: ◆ headers, per-turn token accounting, a YOLO / mode status strip.',
+  aider:
+    'Aider 0.86.1: a line-oriented REPL, not full-screen; the model answers with whole files, shown as applied diffs.',
+  vibe: 'Mistral Vibe 3.2.1: a braille logo, a Textual UI with a framed input and a sessions footer.',
+  'command-code':
+    'Command Code 1.96.0: the sign-in screen first (left with ctrl+o, no account), a block wordmark, ❯ prompt, ✻ Worked-for footer.',
+  junie:
+    'Junie 26.11.4 (JetBrains): a slash-art logo, the final answer in a TASK RESULT panel, Brave mode in the footer.',
+  letta:
+    'Letta Code 0.34.97 (local backend): starts a Tutor agent, • replies, a rule-framed › input over agent · model.',
+  'every-code':
+    'Every Code 0.6.196 (just-every, a Codex fork): a boxed header and command list; shell-only, so its cast reads and runs but writes nothing.',
 };
 
 function paletteFor(picked: string) {

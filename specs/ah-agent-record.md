@@ -932,7 +932,7 @@ exception to LRK-AREQ1: while inbox navigation is available to the viewer
 (an inbox source is attached: the server's inbox order of
 [Inbox-Prioritization.md](Inbox-Prioritization.md)), they act without the
 leader, and the status bar's left group shows the bell with its count
-(`🔔 N`) and `Alt+] Next in inbox` of
+(`◉ N`) and `Alt+] Next in inbox` of
 [Agent-Activity-TUI-PRD.md → Inbox and Progress in the Status Line](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line);
 a click on `Next in inbox` does what `Alt+]` does, and Prev has no button
 (placed per [Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#segments),

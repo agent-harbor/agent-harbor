@@ -17,8 +17,6 @@ import type { TuiCapture } from './types';
 
 export interface TuiCaptureViewProps {
   scenario: string;
-  /** The card style (the `tuiCardStyle` global; AAT-AREQ3). */
-  cardStyle: string;
   /** The TUI theme (the `tuiTheme` global). */
   theme: string;
   /** The terminal palette (the `terminalPalette` global), or `auto`. */
@@ -35,7 +33,7 @@ export function paletteFor(theme: string, palette: string) {
 }
 
 export function TuiCaptureView(props: TuiCaptureViewProps): JSX.Element {
-  const ref = () => `${props.scenario}/${props.cardStyle}/${props.theme}/${props.script}`;
+  const ref = () => `${props.scenario}/${props.theme}/${props.script}`;
   const [capture] = createResource(ref, async (key): Promise<TuiCapture> => {
     const load = loaders[key];
     if (!load) throw new Error(`no TUI capture ${key} (ah-tui-capture:index lists them)`);
@@ -65,8 +63,8 @@ export function TuiCaptureView(props: TuiCaptureViewProps): JSX.Element {
               {shown => (
                 <>
                   <p class="mb-2 text-xs text-muted" data-testid="tui-capture-caption">
-                    {props.scenario} · {props.cardStyle} · {props.theme} · {shown().name} ·{' '}
-                    {current().cols}×{current().rows} · {current().ah}
+                    {props.scenario} · {props.theme} · {shown().name} · {current().cols}×
+                    {current().rows} · {current().ah}
                   </p>
                   <AnsiScreen
                     ansi={shown().ansi}

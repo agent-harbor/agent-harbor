@@ -44,7 +44,7 @@ import {
 import { WINDOW_CONTROLS_GLOBAL_TYPE, withWindowControls } from './window-controls';
 import { applyTheme, isThemeId, THEMES, themeLabel } from '@agent-harbor/webui-shared/lib/themes';
 import { startMotion } from '@agent-harbor/webui-shared/lib/motion';
-import { TUI_CARD_STYLES, TUI_THEMES } from '../src/stories/tui/types';
+import { TUI_THEMES } from '../src/stories/tui/types';
 import { SESSION_UIS } from '../src/stories/tui/session-uis';
 import { TERMINAL_PALETTES } from '../src/stories/tui/terminal-palettes';
 
@@ -249,18 +249,6 @@ export const globalTypes = {
       icon: 'browser',
       dynamicTitle: true,
       items: SESSION_UIS.map(ui => ({ value: ui.value, title: ui.title })),
-    },
-  },
-  tuiCardStyle: {
-    name: 'Card style',
-    description:
-      'The Agent Activity card style the TUI stories are captured in (Agent-Activity-TUI-PRD.md AAT-AREQ3)',
-    defaultValue: 'bands',
-    toolbar: {
-      title: 'Card style',
-      icon: 'component',
-      dynamicTitle: true,
-      items: TUI_CARD_STYLES.map(style => ({ value: style, title: style })),
     },
   },
   tuiTheme: {

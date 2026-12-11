@@ -279,6 +279,8 @@ def _sgr_color(c: Color, fg: bool) -> list[str]:
         return []
     if c == DEFAULT:
         return ["39" if fg else "49"]
+    if isinstance(c, int) and c >= 16:
+        return [f"{38 if fg else 48};5;{c}"]  # the 256-colour cube and grey ramp
     if isinstance(c, int):
         base = (30 if fg else 40) if c < 8 else (90 if fg else 100)
         return [str(base + c % 8)]
@@ -305,8 +307,9 @@ def sgr(st: Style) -> str:
 class CastWriter:
     """Diffs frames into an asciicast v2 stream; `region` lets a moved transcript scroll instead of redraw."""
 
-    def __init__(self, cols: int, rows: int, title: str):
+    def __init__(self, cols: int, rows: int, title: str, theme: Optional[dict] = None):
         self.cols, self.rows, self.title = cols, rows, title
+        self.theme = theme  # asciicast v2 "theme" ({fg, bg}): the colours a cell without one is drawn in
         self.prev: Optional[list] = None
         self.events: list = []
 
@@ -384,6 +387,8 @@ class CastWriter:
     def text(self) -> str:
         events = sorted(self.events, key=lambda e: (e[0], e[1] != "o"))
         head = {"version": 2, "width": self.cols, "height": self.rows, "title": self.title}
+        if self.theme:
+            head["theme"] = self.theme
         return json.dumps(head) + "\n" + "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in events)
 
     def dump(self, path: str) -> tuple[int, int]:
@@ -510,8 +515,8 @@ def rust_spans(line: str, r: Roles, base: Style) -> list[Span]:
 
 def run(render: Callable[[float], tuple[Canvas, Optional[tuple[int, int]]]], duration: float,
         marks: list[tuple[float, str]], path: str, title: str, motion: Motion,
-        cols: int = 120, rows: int = 40) -> int:
-    w = CastWriter(cols, rows, title)
+        cols: int = 120, rows: int = 40, theme: Optional[dict] = None) -> int:
+    w = CastWriter(cols, rows, title, theme)
     n = int(math.ceil(duration / motion.tick))
     for i in range(n + 1):
         t = round(i * motion.tick, 3)

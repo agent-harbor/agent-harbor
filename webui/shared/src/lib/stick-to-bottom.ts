@@ -19,7 +19,10 @@
  *   the first step of a smooth scroll up cannot meet), or on `resume`;
  * - the feed's own scrolls (`scrollToBottom`), content growth and layout
  *   never change the state: a scroll event counts only when the user's input
- *   caused it.
+ *   caused it;
+ * - when the feed itself gets shorter or taller (the composer under it grows
+ *   upwards or shrinks back, ds-composer-grow), the line at its bottom edge
+ *   stays there: the newest line while following.
  *
  * The one implementation for every feed (the task page's activity timeline,
  * the home page's conversation). Framework-free state with a Solid accessor.
@@ -213,6 +216,24 @@ export function createStickToBottom(options: StickToBottomOptions = {}): StickTo
     const onScrollEnd = () => {
       ownScrollSince = null;
     };
+    // The feed's own height changes (a composer under it grows upwards,
+    // ds-composer-grow): its bottom line stays at its bottom edge. Following,
+    // that is the newest line; otherwise the line the user was reading there.
+    let viewport = el.clientHeight;
+    const resized =
+      typeof ResizeObserver === 'undefined'
+        ? null
+        : new ResizeObserver(() => {
+            const next = el.clientHeight;
+            // Hidden (no height), or first laid out: nothing to keep.
+            if (next === 0) return;
+            const shrunk = viewport === 0 ? 0 : viewport - next;
+            viewport = next;
+            if (shrunk === 0) return;
+            if (following()) scrollToBottom();
+            else el.scrollTop += shrunk;
+          });
+    resized?.observe(el);
     el.addEventListener('wheel', onWheel, { passive: true });
     el.addEventListener('touchstart', onTouchStart, { passive: true });
     el.addEventListener('touchmove', onTouchMove, { passive: true });
@@ -225,6 +246,7 @@ export function createStickToBottom(options: StickToBottomOptions = {}): StickTo
     window.addEventListener('pointerup', onPointerUp);
     window.addEventListener('pointercancel', onPointerUp);
     return () => {
+      resized?.disconnect();
       el.removeEventListener('wheel', onWheel);
       el.removeEventListener('touchstart', onTouchStart);
       el.removeEventListener('touchmove', onTouchMove);

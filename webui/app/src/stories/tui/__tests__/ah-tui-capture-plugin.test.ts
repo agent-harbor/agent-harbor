@@ -30,9 +30,8 @@ import {
 const SCRIPTS = 'webui/app/src/stories/tui/scripts';
 
 /** The `demo` scenario's capture in `theme` (bands unless `style` says), default script. */
-const ref = (theme: string, style = 'bands') => ({
+const ref = (theme: string) => ({
   scenario: 'demo',
-  style,
   theme,
   script: 'default',
 });
@@ -132,23 +131,22 @@ describe('ah-tui-capture cache (WTA-AREQ15)', () => {
       expect.arrayContaining([
         '--ahr',
         join(recordingDir, 'session.ahr'),
-        '--card-style',
-        'bands',
         '--theme',
         'solarized-dark',
       ]),
     );
+    // One style (AAT-AREQ3 retired): the capture names none.
+    expect(args).not.toContain('--card-style');
 
     const again = fakeCapture();
     await cache(again).capture(ref('solarized-dark'));
     expect(again).not.toHaveBeenCalled();
   });
 
-  it('the card style, the theme, the key script and a rebuilt ah each change the key', () => {
+  it('the theme, the key script and a rebuilt ah each change the key', () => {
     const captures = cache(fakeCapture());
     const base = captures.key(ref('catppuccin-mocha'));
     expect(captures.key(ref('terminal-dark'))).not.toBe(base);
-    expect(captures.key(ref('catppuccin-mocha', 'outlined'))).not.toBe(base);
 
     script(['rest', 'open-one', 'full']);
     const edited = captures.key(ref('catppuccin-mocha'));
@@ -178,7 +176,6 @@ describe('ah-tui-capture cache (WTA-AREQ15)', () => {
   it('an unknown theme or card style and a recording without its .ahr are errors, not data', async () => {
     const captures = cache(fakeCapture());
     expect(() => captures.key(ref('neon'))).toThrow(/unknown TUI theme neon/);
-    expect(() => captures.key(ref('solarized-light', 'boxy'))).toThrow(/unknown card style boxy/);
     rmSync(join(recordingDir, 'session.ahr'));
     await expect(captures.capture(ref('solarized-light'))).rejects.toThrow(/has no session\.ahr/);
   });
