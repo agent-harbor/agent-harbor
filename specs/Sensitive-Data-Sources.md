@@ -651,21 +651,24 @@ network, what the source's LLM governance narrows. ☐ Not built (SDS29 in the
   [Local-Sandboxing-on-Linux.md § 5.2](Sandboxing/Local-Sandboxing-on-Linux.md).
   Wording agent-proposed, needs the SDS owner's acknowledgement.)_
 - The desktop's voice capture folder, `voice-captures/` in Agent Harbor's
-  directory of the user's cache directory, on every platform and at every
-  location the capturing process could resolve (on Linux
-  `$XDG_CACHE_HOME/agent-harbor/voice-captures` and
+  directory of the user's cache directory, on every platform, at the cache
+  directory the launch's environment selects and at the platform's default
+  one (on Linux `$XDG_CACHE_HOME/agent-harbor/voice-captures` and
   `~/.cache/agent-harbor/voice-captures`; on macOS
   `~/Library/Caches/agent-harbor/voice-captures`; on Windows
   `%LOCALAPPDATA%\agent-harbor\voice-captures` and
   `%USERPROFILE%\AppData\Local\agent-harbor\voice-captures`), hidden whole.
-  It holds the clips the desktop's hold-to-talk and always-on listener keep
-  (a clip whose transcription failed, for a retry, and with `save_audio` the
-  transcribed and sent ones): recordings of the user's voice that a
-  sandboxed agent of the same user could otherwise read. The cache directory
-  and Agent Harbor's other entries in it (a session's LLM request capture
-  directory) stay visible. On Linux, as for the other entries outside the
-  state roots, only a folder that exists when the sandbox starts is covered:
-  one the desktop creates during the session stays visible to it. _(#649; in
+  It holds the clips the desktop keeps (a hold-to-talk clip whose
+  transcription failed, for a retry, and with `save_audio` the transcribed
+  hold-to-talk clips and the sent always-on ones): recordings of the user's
+  voice that a sandboxed agent of the same user could otherwise read. The
+  cache directory and Agent Harbor's other entries in it (a session's LLM
+  request capture directory) stay visible. A folder at a cache directory
+  only the desktop's environment names (`XDG_CACHE_HOME` set for the desktop
+  session but not for the launching shell) is not covered. On Linux, as for
+  the other entries outside the state roots, only a folder that exists when
+  the sandbox starts is covered: one the desktop creates during the session
+  stays visible to it. _(#649; in
   the same set, `crates/ah-domain-types/src/voice_captures.rs`, joined in
   `agent_harbor_sensitive_paths`. Wording agent-proposed, needs the SDS
   owner's acknowledgement.)_
