@@ -2832,26 +2832,56 @@ list`, `search`, `show` and `status` (its record counts, storage totals
        adapter conversation and every chat-session record, by id, that the
        legacy tables list (`verify_copy`) and that the backup holds
        (`verify_backup_copied`, which reads only the backup's plaintext id
-       columns). The marker records the result: `sds3 copy verified`, or
+       columns), except a chat-session record removed on purpose (step 3).
+       The marker records the result: `sds3 copy verified`, or
        `sds3 copy unverified: …` with what is missing.
        - Only a verified copy removes the backup and its sidecars
          (`remove_pre_migration_backup`).
-       - An unverified copy keeps the backup. The check runs once per process
-         start, not on every open: the next start copies what is still
-         missing and checks again. A record that left `daemon.sqlite` on
-         purpose stays missing; the operator then deletes the backup,
-         accepting its loss, and the next start verifies the copy against
-         what is left.
-    3. **Hosts an older build migrated.** Such a host's marker reads
+       - Once a marker exists, nothing is copied again, whatever it records.
+         The store has served since, and the legacy tables keep every
+         record: a copy would bring back the sessions deleted since, and
+         take a new plaintext backup to do it.
+       - An unverified copy keeps the backup, and the check runs again once
+         per process start, not on every open. What is missing does not
+         arrive by itself, so the operator decides; the marker and the
+         daemon's log say what is missing. If it is still in the legacy
+         tables, deleting the marker has the next start copy it (step 3
+         keeps deleted and merged-away sessions out) and check again. If only
+         the backup holds it, deleting the backup accepts its loss, and the
+         next start verifies the copy against what is left.
+    3. **Records removed on purpose.** `history.sqlite` lists the
+       chat-session records removed on purpose in `chat_session_tombstones`,
+       one tombstone per session id. The copy does not bring back, and the
+       check does not count as missing, a record `history.sqlite` lacks whose
+       removal is accounted for (`session_record_removed`):
+       - by a tombstone the session index writes, in the same transaction,
+         when it removes an entry the store held
+         (`Fts5HistoryStore::delete_entry`: a deleted session, or a re-import
+         that rebuilds the entry, which makes the tombstone moot). A call
+         that removes nothing writes none;
+       - by the alias the chat-history sync writes in `daemon.sqlite`
+         (`chat_session_aliases`) when it merges the record into another
+         session and removes it;
+       - on a host an older build migrated (step 4), by a tombstone the first
+         check backfills (`backfill_session_tombstones`) for every
+         chat-session record that the legacy tables or the backup list and
+         `history.sqlite` lacks. That build's copy took every record over,
+         and its deletions recorded nothing, so such a record is taken as
+         deleted since; a record its copy missed is taken so as well.
+         Adapter conversations are not backfilled: nothing removes one from
+         `history.sqlite`.
+    4. **Hosts an older build migrated.** Such a host's marker reads
        `sds3 copy complete` and vouches for a copy nothing checked.
        - When the daemon opens `daemon.sqlite` at start, it tightens the
          backup to `0600` (`tighten_pre_migration_backup`).
-       - The first history open then checks the copy as in step 2, whether
-         the legacy tables are still there or were dropped (when they were
-         dropped, the backup is the only other copy). If the copy verifies,
-         the open removes the backup, logs the removal and records the copy
-         as verified. None of this is left to the operator.
-    4. `ah server maintenance drop-legacy-history` refuses until the copy is
+       - The first history open then backfills the tombstones (step 3) and
+         checks the copy as in step 2, whether the legacy tables are still
+         there or were dropped (when they were dropped, the backup is the
+         only other copy). It copies nothing. If the copy verifies, the open
+         removes the backup, logs the removal and records the copy as
+         verified, with no step left to the operator. If it does not, the
+         backup is kept and the operator decides, as in step 2.
+    5. `ah server maintenance drop-legacy-history` refuses until the copy is
        verified (`migration_recorded_beside` holds only for a verified
        marker), and so does `ah server encrypt-database`, which removes the
        backup.
