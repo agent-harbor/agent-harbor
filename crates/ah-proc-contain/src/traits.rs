@@ -507,4 +507,77 @@ mod tests {
         // This compiles only if ProcessContainer is object-safe
         fn _accepts_process_container(_: Box<dyn ProcessContainer>) {}
     }
+
+    /// The name a pause answers with and a supervisor records in the paused
+    /// state (`cgroup-freeze`, `signal-stop`, `job-suspend`) is the same in
+    /// [`PauseMechanism::as_str`], in its `Display` form and in its serialized
+    /// form, and [`PauseMechanism::from_name`] reads each one back, and
+    /// nothing else, so a resume undoes the mechanism the pause used.
+    #[test]
+    #[serial_test::parallel(process_state)]
+    fn a_pause_mechanism_round_trips_through_its_recorded_name() {
+        let expected = [
+            (PauseMechanism::CgroupFreeze, "cgroup-freeze"),
+            (PauseMechanism::SignalStop, "signal-stop"),
+            (PauseMechanism::JobSuspend, "job-suspend"),
+        ];
+        assert_eq!(
+            PauseMechanism::ALL.map(PauseMechanism::as_str),
+            expected.map(|(_, name)| name),
+            "every mechanism, in the order a controller prefers them"
+        );
+        for (mechanism, name) in expected {
+            assert_eq!(mechanism.as_str(), name);
+            assert_eq!(mechanism.to_string(), name);
+            assert_eq!(
+                serde_json::to_string(&mechanism).expect("serialize a mechanism"),
+                format!("\"{name}\"")
+            );
+            assert_eq!(PauseMechanism::from_name(name), Some(mechanism));
+        }
+        for unknown in ["", "freeze", "Cgroup-Freeze", "signal-stop ", "job_suspend"] {
+            assert_eq!(PauseMechanism::from_name(unknown), None, "{unknown:?}");
+        }
+    }
+
+    /// A containment that has no pause mechanism of its own (the trait's
+    /// default) refuses both halves with [`ContainError::FreezeNotSupported`]:
+    /// it never answers a pause it did not make, nor a resume of one.
+    #[test]
+    #[serial_test::parallel(process_state)]
+    fn the_default_pause_and_resume_report_that_there_is_no_mechanism() {
+        struct NoMechanism;
+        impl ContainedProcess for NoMechanism {
+            fn id(&self) -> ContainerId {
+                ContainerId::new("no-mechanism")
+            }
+            fn list_pids(&self) -> Result<Vec<u32>, ContainError> {
+                Ok(Vec::new())
+            }
+            fn freeze(&self) -> Result<(), ContainError> {
+                Err(ContainError::FreezeNotSupported)
+            }
+            fn thaw(&self) -> Result<(), ContainError> {
+                Err(ContainError::FreezeNotSupported)
+            }
+            fn kill(&self) -> Result<(), ContainError> {
+                Ok(())
+            }
+            fn wait_empty(&self, _timeout: Duration) -> Result<bool, ContainError> {
+                Ok(true)
+            }
+        }
+        let process = NoMechanism;
+        assert_eq!(
+            process.pause(Duration::from_secs(1)),
+            Err(ContainError::FreezeNotSupported)
+        );
+        for mechanism in PauseMechanism::ALL {
+            assert_eq!(
+                process.resume(mechanism, Duration::from_secs(1)),
+                Err(ContainError::FreezeNotSupported),
+                "{mechanism}"
+            );
+        }
+    }
 }
