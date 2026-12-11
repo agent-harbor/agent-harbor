@@ -646,9 +646,12 @@ mod tests {
     #[test]
     fn keep_last_is_a_suffix_within_both_caps() {
         let mut emission = ScanBudget::new(4, 3, 10).emission(Keep::Last);
-        // "c" evicts "a" by bytes (4 + 4 + 4 > 10), "e" evicts "b" by count.
-        for (item, bytes) in [("a", 4), ("b", 4), ("c", 4), ("d", 1), ("e", 4)] {
+        // "c" evicts "a" by bytes (4 + 4 + 4 > 10), "e" evicts "b" by count:
+        // the length after each push shows which cap made room.
+        let pushes = [("a", 4), ("b", 4), ("c", 4), ("d", 1), ("e", 4)];
+        for ((item, bytes), held) in pushes.into_iter().zip([1, 2, 2, 3, 3]) {
             assert!(emission.push(item, bytes));
+            assert_eq!(emission.len(), held, "after pushing {item:?}");
         }
         let (items, truncation) = emission.into_parts();
         assert_eq!(items, ["c", "d", "e"]);
@@ -659,6 +662,16 @@ mod tests {
             by_count.push(item, 1);
         }
         assert_eq!(by_count.into_parts().0, [3, 4]);
+        let mut by_bytes = ScanBudget::new(4, 100, 8).emission(Keep::Last);
+        for item in 0..5 {
+            by_bytes.push(item, 4);
+        }
+        let (items, truncation) = by_bytes.into_parts();
+        assert_eq!(items, [3, 4]);
+        assert_eq!(
+            (truncation.dropped_items, truncation.dropped_bytes),
+            (3, 12)
+        );
     }
 
     #[test]
