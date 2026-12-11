@@ -8,13 +8,15 @@
 //! non-reusable credential is `credstatus/{account}/{agent}/{credential}`,
 //! each sanitized to one filesystem-safe path component like every other
 //! object id. The two namespaces never share an id with each other or with
-//! the account's own `acct/` object.
+//! the account's own `acct/` object. A named service secret (Extras
+//! §"Credential Integration") has the logical id `svc/{name}/{service}`,
+//! which a provenance signature covers, and the sanitized object id of it.
 
 use std::path::PathBuf;
 
 use ah_vault::{
     CREDENTIAL_PREFIX, CREDENTIAL_STATUS_PREFIX, credential_object_id, credential_status_object_id,
-    object_id, validate_object_id,
+    object_id, secret_id, svc_object_id, svc_secret_id, validate_object_id,
 };
 
 fn log_file(test: &str) -> PathBuf {
@@ -67,4 +69,28 @@ fn status_ids_never_collide_with_entries_or_accounts() {
     );
 
     std::fs::write(&log, format!("{status}\n")).expect("log");
+}
+
+/// A named service secret has a logical id, `svc/{name}/{service}` (what a
+/// provenance signature covers and a person reads), and an object id that is
+/// its sanitized single-component form, parallel to an agent login's
+/// `acct/{account}/{agent}`.
+#[test]
+fn a_service_secrets_logical_id_and_object_id_correspond() {
+    let log = log_file("a_service_secrets_logical_id_and_object_id_correspond");
+    assert_eq!(svc_secret_id("figma-pat", "figma"), "svc/figma-pat/figma");
+    assert_eq!(svc_object_id("figma-pat", "figma"), "svc_figma-pat_figma");
+    assert_eq!(secret_id("work", "codex"), "acct/work/codex");
+    assert_eq!(object_id("work", "codex"), "acct_work_codex");
+
+    // A separator inside a name stays inside the logical id, and the object
+    // id is still one path component.
+    assert_eq!(svc_secret_id("team/pat", "figma"), "svc/team/pat/figma");
+    let object = svc_object_id("team/pat", "figma");
+    assert_eq!(object, "svc_team_pat_figma");
+    validate_object_id(&object).expect("one path component");
+
+    // The two namespaces never share a logical id.
+    assert_ne!(svc_secret_id("work", "codex"), secret_id("work", "codex"));
+    std::fs::write(&log, format!("{object}\n")).expect("log");
 }
