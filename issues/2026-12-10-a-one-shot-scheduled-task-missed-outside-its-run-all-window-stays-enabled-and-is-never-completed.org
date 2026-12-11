@@ -1,0 +1,74 @@
+#+TITLE: A one-shot scheduled task missed outside its run_all window stays Enabled and is never Completed
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-scheduled-tasks-runtime/src/runner.rs (Runner::misfire_reconcile, Runner::advance_next_fire_past)
+  :spec: =specs/Scheduled-Tasks.md= "One-shot trigger: =at=" (AQ5)
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =Runner::misfire_reconcile= handles =MisfirePolicy::RunAll= by recording
+  every missed fire older than the window as =Skipped(Misfire)=. When none is
+  inside the window it only advances the schedule
+  (=crates/ah-scheduled-tasks-runtime/src/runner.rs:1120@421bab188b=):
+
+  #+begin_example
+                      } else if let Some(last_at) = missed.last().copied() {
+                          ...
+                          self.advance_next_fire_past(&task, last_at).await;
+  #+end_example
+
+  =advance_next_fire_past= (line 1173) calls =next_fire_for_task=. For an =at=
+  trigger whose instant has passed, =base_next_fire= returns
+  =ScheduleError::Exhausted=
+  (=crates/ah-scheduled-tasks-parser/src/next_fire.rs:157@421bab188b=). The
+  function logs a warning, sets =next_fire_at = None= and writes the row back
+  through =ScheduledTasksStore::update_task=, which writes the task's =status=
+  unchanged (=Enabled=).
+
+  Only =ScheduledTasksStore::record_fire= (=crates/ah-local-db/src/scheduled_tasks.rs:1346@421bab188b=),
+  =complete_one_shot= (line 1511, called on a resume) and the REST =resume=
+  handler set =Completed=. None of them runs on this path.
+
+  The task is left =Enabled= with no next fire. It never fires again, but it
+  still accepts =pause=, =resume= and =trigger= and lists as an enabled task.
+
+* Expected
+  =specs/Scheduled-Tasks.md:243-249@421bab188b= ("One-shot trigger: =at="):
+  "a host that was down at the instant fires it once on return through the
+  misfire policy (=RunOnce= catches up the one missed fire, =RunAll= within its
+  window), never twice." and "When the instant is handled, whether the fire
+  ran, failed or was skipped by the concurrency policy, the Runner sets
+  =status = Completed= in the same write that records the fire." A missed
+  instant recorded =Skipped(Misfire)= has been handled. The spec also refuses
+  every lifecycle call on a =Completed= task (=409 scheduled_task_completed=,
+  line 252), and this task escapes that.
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  None found. Searched =issues/= at 421bab188b for "one-shot" and =at= trigger
+  terms, and the audit-claim ledger for "one.shot" and "Completed".
+  =issues/2026-11-30-the-scheduler-has-no-skip-misfire-policy-and-reconciles-missed-fires-only-at-startup.org=
+  is about the same reconciler but not about one-shot completion. A future
+  =Skip= policy would hit the same gap.
+
+* Confirmation
+  Not yet confirmed. A Runner test in =crates/ah-scheduled-tasks-runtime=:
+  create an =at= task 10 minutes ahead
+  with =misfire_policy = {"kind": "run_all", "catch_up_window_secs": 60}=.
+  Stop the Runner, advance the clock an hour, start the Runner. Expected: one
+  =Skipped(Misfire)= run and =status = Completed=. The code gives the skipped
+  run, =status = Enabled= and =next_fire_at = null=, and
+  =POST .../trigger= answers =200= where =409= is expected. Control: the same
+  task restarted while the missed instant is still inside the 60 s window
+  fires through =record_fire= and ends =Completed= today.

@@ -1,0 +1,79 @@
+#+TITLE: The =/quickspec=, =/deepspec= and =/refinespec= workflow commands, their =SPEC_*= variables and the spec feedback directives do not exist, though Spec-Writing.md describes them as implemented scripts
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: workflow commands (.agents/workflows/, ah-lib/workflows/); ah-lib/loops/rigid/spec-new.ts
+  :spec: =specs/Spec-Writing.md= "Workflow Commands", "User Feedback Integration", "CLI Integration"
+  :severity: low
+  :kind: gap
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  - There is no =.agents/workflows/= directory in the tree
+    (=git ls-tree -r origin/agents= lists no path under it) and no
+    =quickspec=, =deepspec= or =refinespec= script or text file anywhere.
+    The only spec workflow is =/spec= (ah-lib/workflows/spec.ts:22-25@56b0a9b1b7,
+    =name: '/spec'=, actions =new|refine|consolidate|status|bootstrap-index=).
+  - Outside specs, milestones and issues, the names occur only in comments:
+    packages/loop-driver/src/driver.ts:976@56b0a9b1b7 ("Triggers the
+    specification writing process (/quickspec or /deepspec)", in a stub that
+    logs and completes), crates/ah-rest-server/src/handlers/manager_agent.rs:300
+    and tests/e2e-tests/loop-modes/scenarios/spec-new-quick.yaml:5.
+  - =SPEC_SESSION_ID=, =SPEC_OUTPUT_DIR=, =SPEC_MODE=, =USE_DEEP_RESEARCH=
+    and =SPEC_FEEDBACK= are read or set by no code; =@agents-feedback=,
+    =[feedback:...]= markers and =Unresolved-Feedback.md= appear in no code;
+    neither =SpecNewArgs= (crates/ah-cli/src/spec.rs:167-269) nor the =/spec=
+    router takes a =--feedback= option.
+  - Workflow command resolution needs a script or text file under
+    =.agents/workflows/= or an executable on =PATH=, and the name listed in
+    =extra_workflow_executables= (specs/Workflows.md:42-49), so =/quickspec= in a
+    task description resolves to nothing.
+
+* Expected
+  specs/Spec-Writing.md:246-250@56b0a9b1b7: "The slash-commands below are the
+  WebUI/TUI workflow-command surface for the =ah spec= subcommands ...
+  =/quickspec= → =ah spec new --quick=, =/deepspec= → =ah spec new --deep=,
+  =/refinespec= → =ah spec refine=. They share one implementation".
+
+  :2563-2565 ("CLI Integration"): "The workflow commands are implemented as
+  scripts in =.agents/workflows/=: =.agents/workflows/quickspec=" (and
+  =deepspec=, :2603), each emitting =@agents-setup SPEC_SESSION_ID= / =SPEC_OUTPUT_DIR=
+  / =SPEC_MODE= lines; :2643-2651 lists those variables and =SPEC_FEEDBACK=.
+
+  :1003-1016 ("Feedback Mechanism"): "Users provide feedback through special
+  directives in task descriptions or via the CLI: =/quickspec "..." --feedback
+  "..."=, =@agents-feedback "..."=, ... [feedback:...] markers"; :1040-1045:
+  unresolved feedback "is recorded in =<Initiative>/Unresolved-Feedback.md=" and
+  "highlighted in final =Spec-Index.md=".
+
+  milestones/Spec-Writing.milestones.org:144 marks "=/quickspec= and
+  =/deepspec= workflow commands map onto =ah spec new=" done; its verification
+  (:146-155) tests only =ah spec new=.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+  =rg -n 'SPEC_SESSION_ID|agents-feedback|Unresolved-Feedback' --glob '!specs/**' --glob '!milestones/**' --glob '!issues/**'=
+  returns nothing.
+
+* Related
+  - A parallel audit (area ah-top-5) recorded the loop driver's SPEC_WRITING
+    stub ("the loop driver marks a task completed when the start-up agent picks
+    research or spec-writing and does no work"); that is the Manager path that
+    would trigger these commands, a different defect.
+  - Searched issues/ for "quickspec", "deepspec", "workflow command", "feedback":
+    none.
+
+* Confirmation
+  Not yet confirmed. A task description containing the line
+  =/quickspec "Add dark mode"= is processed by =ah agent get-task=; with no
+  =.agents/workflows/quickspec= and no =quickspec= on =PATH= it yields a
+  "workflow not found" diagnostic instead of the quickspec prompt. A test
+  asserting the expected expansion (the =@agents-setup SPEC_SESSION_ID= /
+  =SPEC_MODE= lines) fails today. Control: the same description with a
+  =/spec new ...= line resolves to the existing =/spec= workflow.

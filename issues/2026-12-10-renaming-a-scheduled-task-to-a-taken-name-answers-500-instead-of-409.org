@@ -1,0 +1,55 @@
+#+TITLE: Renaming a scheduled task to a name the tenant already uses answers 500 instead of 409
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/handlers/scheduled_tasks.rs (patch_scheduled_task)
+  :spec: =specs/Scheduled-Tasks.md= "Scheduled tasks (CRUD)"
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =patch_scheduled_task= copies a new =name= onto the row
+  (=crates/ah-rest-server/src/handlers/scheduled_tasks.rs:625@421bab188b=) and
+  calls =ScheduledTasksStore::update_task=. Every store error goes to the
+  generic handler:
+
+  #+begin_example
+          Err(e) => db_error(e),      // line 715
+  #+end_example
+
+  =db_error= (line 106) answers =500= with ="error": "store_error"=. The
+  =UNIQUE (org_id, name)= violation from the =UPDATE= lands there.
+
+  =create_scheduled_task= does check =is_duplicate_name(&e)= (line 275) and
+  answers =409 scheduled_task_duplicate_name= (=conflict=, line 260). The PATCH
+  handler never calls =is_duplicate_name=.
+
+* Expected
+  =specs/Scheduled-Tasks.md:605@421bab188b= ("Scheduled tasks (CRUD)"): "A
+  duplicate =name= within the tenant answers =409= with
+  ="error": "scheduled_task_duplicate_name"=". The table at line 569 makes
+  =name= "unique within the tenant", and line 553 lets =PATCH= take any field
+  of =NewScheduledTask=, =name= included.
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  None found. Searched =issues/= at 421bab188b for =duplicate_name= and
+  =duplicate name=, and the audit-claim ledger for "duplicate.name".
+
+* Confirmation
+  Not yet confirmed. A REST handler test in =crates/ah-rest-server=: create
+  tasks =a= and =b= in one
+  tenant, then =PATCH /api/v1/scheduled-tasks/{b}= with ={"name": "a"}=.
+  Expected =409= with =scheduled_task_duplicate_name=. The code answers =500=
+  with =store_error=, and a server-error warning is logged for a client
+  mistake. Control: a =POST= of a third task named =a= in the same tenant
+  answers =409 scheduled_task_duplicate_name= today.

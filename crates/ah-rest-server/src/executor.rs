@@ -1472,6 +1472,32 @@ fn manager_feed_launch_env(session: &Session) -> anyhow::Result<Vec<(String, Str
         .collect())
 }
 
+/// The variable an unseeded Manager session's `settings.modelFallback =
+/// false` stands for (`manager.model-fallback`): Claude Code fails a turn
+/// whose model is refused rather than continue on another. Honoured only on
+/// the Manager's own launches, as `managerFeed` is; empty for every other
+/// launch.
+fn manager_model_fallback_env(
+    session: &Session,
+    launched_by_manager: bool,
+) -> anyhow::Result<Vec<(String, String)>> {
+    use ah_domain_types::manager_feed_launch::{MODEL_FALLBACK_SETTING, NO_MODEL_FALLBACK_ENV};
+    match session.agent.settings.get(MODEL_FALLBACK_SETTING) {
+        None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(true)) => {
+            Ok(Vec::new())
+        }
+        Some(serde_json::Value::Bool(false)) => {
+            if !launched_by_manager {
+                anyhow::bail!(
+                    "settings.modelFallback is honoured only on the Manager's own launches"
+                );
+            }
+            Ok(vec![(NO_MODEL_FALLBACK_ENV.to_string(), "1".to_string())])
+        }
+        Some(_) => anyhow::bail!("settings.modelFallback must be a boolean"),
+    }
+}
+
 /// The words that resume Claude Code conversation `conversation`, as an
 /// `ah claude` launcher hands them to the agent after `--`: the passthrough
 /// rendering of the resume recipe of Claude Code's native CLI entry in
@@ -7992,6 +8018,10 @@ impl TaskExecutor {
         // The Manager's baseline conversation (`manager_feed_cli_args`):
         // after every other launcher argument, since it ends them with `--`.
         let launched_by_manager = contract_is_manager_launch(launch_context.contract.as_ref());
+        env_vars.extend(
+            manager_model_fallback_env(&internal_session.session, launched_by_manager)
+                .with_context(|| format!("refusing to launch session {session_id}"))?,
+        );
         extra_cli_args.extend(
             manager_feed_cli_args(
                 &internal_session.session,

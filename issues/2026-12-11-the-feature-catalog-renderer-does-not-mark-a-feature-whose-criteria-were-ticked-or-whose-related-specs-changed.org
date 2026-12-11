@@ -1,0 +1,65 @@
+#+TITLE: The feature catalog renderer does not mark a feature changed when the session only ticked an acceptance criterion or edited its Related Specs or =:reported_by:=
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: webui/shared/src/viewmodel/feature-catalog-vm.ts (diffCatalog, SCALAR_FIELDS)
+  :spec: =specs/Specialized-Spec-Renderers.md= "SSR-AREQ5: The session's change is shown inside the specialized view"; "SSR-AREQ13: The detail is the whole feature file" (SSR-AREQ5, SSR-AREQ13)
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  =diffCatalog= (webui/shared/src/viewmodel/feature-catalog-vm.ts:617-664@56b0a9b1b7)
+  decides which features the session changed. It compares
+  =SCALAR_FIELDS= (:599-610: name, status, priority, complexity, origin, milestone,
+  estimatedEffort, description, technical, notes) and two lists, the second being
+  the criteria's *text* only (:646-658):
+  #+begin_src typescript
+  ['acceptanceCriteria', (b.acceptanceCriteria ?? []).map(c => c.text), (f.acceptanceCriteria ?? []).map(c => c.text)],
+  #+end_src
+  =AcceptanceCriterion= also carries =done= (:53-56), and =FeatureEntry= carries
+  =relatedSpecs= and =reportedBy= (:75-82), but none of these is compared.
+
+  So a feature file the session changed only by ticking =- [ ]= to =- [X]=, by
+  editing =* Related Specs=, or by changing =:reported_by:= yields no entry in the
+  change map: the row gets no chip, "Changes only" hides it
+  (FeatureCatalog.tsx:366, =changes().has(f.id)=), and the "This session" line does
+  not count it, although the file is listed as modified and its Diff view shows the
+  lines.
+
+* Expected
+  specs/Specialized-Spec-Renderers.md:120-130@56b0a9b1b7 (SSR-AREQ5): "A renderer
+  shows what the session changed in its own terms ... each item the session
+  *added*, *changed* or *removed* carries a chip ... a changed item's detail lists
+  the fields that moved ... a header line sums it up ... a *Changes only* toggle
+  narrows the view to the changed items."
+
+  :307-313 (SSR-AREQ13): the detail shows "the acceptance criteria with their
+  checkboxes and the added ones marked ... the Technical Description, Related Specs
+  and Notes rendered from org; and =:reported_by:=" — the same fields the session
+  can change.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  - The Milestones renderer does count ticked deliverables
+    (milestones-source.ts:123-125), so the two renderers disagree on what a change is.
+  - Searched issues/ and the audit ledger for "diffCatalog", "SSR-AREQ5",
+    "acceptance criterion": none.
+
+* Confirmation
+  Not yet confirmed. Unit test idea (feature-catalog-vm.test.ts):
+  =diffCatalog([f], [{...f, acceptanceCriteria: [{text: 'x', done: true}]}])= with
+  =f.acceptanceCriteria = [{text: 'x', done: false}]= returns an empty map; expected
+  a =modified= entry naming the criterion ("1 criterion done", like the Milestones
+  renderer's "1 deliverable done"). Same for a changed =relatedSpecs= or
+  =reportedBy=. Control: the same call with a changed =status= (a
+  =SCALAR_FIELDS= entry) or a changed criterion text yields a =modified=
+  entry today, so the test fails only on the fields =diffCatalog= skips.
