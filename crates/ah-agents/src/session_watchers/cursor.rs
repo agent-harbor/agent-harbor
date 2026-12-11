@@ -667,7 +667,8 @@ impl CursorSessionWatcher {
         let running = Arc::clone(&watcher.running);
         let offset = Arc::clone(&watcher.offset);
         let path = watcher.session_path.clone();
-        let mut parser = IncrementalJsonlParser::new(0);
+        let mut parser = IncrementalJsonlParser::new(0)
+            .counting_skipped_lines_in(Arc::clone(&watcher.parse_failures), "CursorSessionWatcher");
         let mut buffer = vec![0u8; 8192];
         let mut file = loop {
             if !running.load(Ordering::Relaxed) {

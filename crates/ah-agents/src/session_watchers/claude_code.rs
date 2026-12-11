@@ -1105,7 +1105,8 @@ impl ClaudeCodeSessionWatcher {
         let held_records = Arc::clone(&watcher.held_records);
         let parse_failures = Arc::clone(&watcher.parse_failures);
 
-        let mut parser = IncrementalJsonlParser::new(0);
+        let mut parser = IncrementalJsonlParser::new(0)
+            .counting_skipped_lines_in(Arc::clone(&parse_failures), "ClaudeCodeSessionWatcher");
         let mut buffer = vec![0u8; 8192]; // Read buffer
         // Claude Code can write a turn's post-response batch before its
         // pre-response batch under load. Forwarding in file order would then

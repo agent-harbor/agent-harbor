@@ -512,7 +512,8 @@ impl CopilotSessionWatcher {
             parse_failures,
             tail_wake,
         } = progress;
-        let mut parser = IncrementalJsonlParser::new(0);
+        let mut parser = IncrementalJsonlParser::new(0)
+            .counting_skipped_lines_in(Arc::clone(&parse_failures), "CopilotSessionWatcher");
         let mut buffer = vec![0_u8; 8192];
         let mut seen_event_ids = HashSet::new();
         let mut consumed_tail = Vec::new();

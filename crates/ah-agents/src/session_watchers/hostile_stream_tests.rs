@@ -368,12 +368,30 @@ async fn complete_read_case(fixture: Fixture) {
     let hostile_path = hostile_dir.path().join(fixture.relative_path);
     let len = write_hostile_stream(&hostile_path, &fixture);
     note!("hostile stream: {len} bytes");
+    let watcher = (fixture.watcher)(hostile_path);
+    let failures = watcher
+        .entry_parse_failures()
+        .expect("every JSONL watcher counts the entries it rejects");
     let started = Instant::now();
-    let hostile = conversation(&read_all((fixture.watcher)(hostile_path)).await);
+    let hostile = conversation(&read_all(watcher).await);
     note!("hostile: {hostile:?} in {:?}", started.elapsed());
     assert_eq!(
         hostile, control,
         "the records around the hostile lines convert as without them"
+    );
+    // The gibibyte line follows the head records, one line each. Skipping
+    // it is no silent loss: it is a failed entry at its offset, which
+    // `ah session-file audit` reports.
+    let hostile_line_offset: u64 = fixture.records[..fixture.head]
+        .iter()
+        .map(|record| record.len() as u64 + 1)
+        .sum();
+    let rejected = failures.offsets();
+    note!("failed entries: {} at {rejected:?}", failures.count());
+    assert!(
+        rejected.contains(&hostile_line_offset),
+        "the skipped line at {hostile_line_offset} is counted as a failed entry; \
+         counted {rejected:?}"
     );
 }
 
@@ -437,6 +455,12 @@ async fn gemini_legacy_document_case() {
     let events = read.map(|events| conversation(&events)).unwrap_or_default();
     note!("one-shot read of the gibibyte document: {events:?}");
     assert!(events.is_empty(), "nothing is read from it");
+    let failures = watcher.entry_parse_failures().expect("Gemini counts failures");
+    assert_eq!(
+        (failures.count(), failures.offsets()),
+        (1, vec![0]),
+        "the document it does not read is one failed entry"
+    );
 
     let mut watcher = GeminiSessionWatcher::new(path.clone());
     let mut rx = watcher.start(false).await.expect("start");

@@ -889,7 +889,8 @@ impl AntiGravitySessionWatcher {
         let offset = watcher.offset.clone();
         let parse_failures = Arc::clone(&watcher.parse_failures);
 
-        let mut parser = IncrementalJsonlParser::new(0);
+        let mut parser = IncrementalJsonlParser::new(0)
+            .counting_skipped_lines_in(Arc::clone(&parse_failures), "AntiGravitySessionWatcher");
         let mut buffer = vec![0u8; 8192];
 
         let mut file = loop {

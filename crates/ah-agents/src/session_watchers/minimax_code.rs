@@ -378,7 +378,8 @@ impl MinimaxCodeSessionWatcher {
             parse_failures: Arc::clone(&parse_failures),
             shutdown_tx: None,
         };
-        let mut parser = IncrementalJsonlParser::new(0);
+        let mut parser = IncrementalJsonlParser::new(0)
+            .counting_skipped_lines_in(Arc::clone(&parse_failures), "MinimaxCodeSessionWatcher");
         let mut buffer = vec![0u8; 8192];
 
         let mut file = loop {

@@ -11,9 +11,12 @@
 //! - every watcher frames JSONL through the one [`IncrementalJsonlParser`]
 //!   here, which keeps at most [`JsonlFramingLimits::max_line_bytes`] of a
 //!   line ([`CappedLine`], the bound itself, which other line readers of
-//!   agent-controlled bytes reuse). A longer line is skipped with a warning,
-//!   and framing resumes at the next newline: the watch goes on, and the
-//!   records after the line convert as they would have without it;
+//!   agent-controlled bytes reuse). A longer line is skipped, and framing
+//!   resumes at the next newline: the watch goes on, and the records after
+//!   the line convert as they would have without it. The skipped line is
+//!   not lost silently: the watcher counts it as a failed entry, at its
+//!   offset ([`IncrementalJsonlParser::counting_skipped_lines_in`]), which
+//!   `ah session-file audit` reports with the lines that do not parse;
 //! - a watcher that reads more than its live tail (the prefix of a file it
 //!   starts at the end of, a document it parses whole, a file it checks
 //!   against another store) reads it through [`read_bounded`],
@@ -26,17 +29,26 @@
 //! `\n`-terminated (a `\r` before it is trimmed with the line's white space).
 
 use std::io::Read;
+use std::sync::Arc;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tracing::{debug, warn};
 
-use super::jsonl_record_text;
+use super::{EntryParseFailures, jsonl_record_text};
 
 /// The bounds of the session watchers' JSONL framing and reads.
 ///
 /// [`Self::SESSION_WATCHERS`] is what every watcher uses; a test that has to
 /// exceed a bound with a small input passes its own to
 /// [`IncrementalJsonlParser::with_limits`].
+///
+/// What each bound costs a session that exceeds it is meant, not a defect:
+/// `docs/guides/session-watcher-limits.md` lists it for users. In short, a line past
+/// the per-line maximum is skipped and counted as a failed entry; a watch
+/// that starts at the end of a file learns only the last
+/// [`Self::max_session_read_bytes`] of what came before; a legacy Gemini CLI
+/// document past the per-line maximum is not read; and a Goose JSONL file
+/// past the per-session budget is not checked against Goose's database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JsonlFramingLimits {
     /// Per line: the longest line the framing keeps, its `\n` excluded. A
@@ -57,7 +69,14 @@ pub struct JsonlFramingLimits {
 }
 
 impl JsonlFramingLimits {
-    /// The limits every session watcher frames and reads with.
+    /// The limits every session watcher frames and reads with: 32 MiB per
+    /// line, 1 MiB per read, 256 MiB per session outside the live tail.
+    ///
+    /// The values are the owner's to confirm (#680/#681): they were chosen
+    /// to sit far above any session met in use, not measured against a
+    /// fleet's sessions. The live tail itself has no total: a watch reads
+    /// an append-only file for as long as the agent writes it, and frames
+    /// it in memory bounded by the per-line maximum, not by the file.
     ///
     /// No record an agent writes in ordinary use comes near 32 MiB: the
     /// largest the watchers' tests have met are Codex `item_completed`
@@ -187,6 +206,27 @@ impl CappedLine {
     }
 }
 
+/// Why [`IncrementalJsonlParser`] skipped a line: the failure a watcher
+/// counts it as. It names sizes only, never the line's bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OverLongLine {
+    /// How much of the line had been seen when it went past the limit.
+    bytes_seen: usize,
+    /// The limit ([`JsonlFramingLimits::max_line_bytes`]).
+    max_line_bytes: usize,
+}
+
+impl std::fmt::Display for OverLongLine {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "skipping a JSONL line longer than the {} bytes a line may hold ({} bytes \
+             seen); framing resumes at its newline",
+            self.max_line_bytes, self.bytes_seen
+        )
+    }
+}
+
 /// What [`IncrementalJsonlParser::read_records_from`] read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoundedRead {
@@ -206,7 +246,8 @@ pub struct BoundedRead {
 /// until a later read brings its newline, but never more than
 /// [`JsonlFramingLimits::max_line_bytes`] of it ([`CappedLine`]): a longer
 /// line is skipped, with one warning, and the bytes up to its newline are
-/// passed over without being kept.
+/// passed over without being kept. A watcher counts each skipped line as a
+/// failed entry ([`Self::counting_skipped_lines_in`]).
 #[derive(Debug)]
 pub struct IncrementalJsonlParser {
     /// Current byte offset in the file
@@ -229,6 +270,10 @@ pub struct IncrementalJsonlParser {
     limits: JsonlFramingLimits,
     /// Lines skipped for being longer than the per-line maximum.
     skipped_lines: u64,
+    /// Where each skipped line is counted as a failed entry, and the name of
+    /// the watcher it is counted for
+    /// ([`Self::counting_skipped_lines_in`]).
+    skipped_line_failures: Option<(Arc<EntryParseFailures>, &'static str)>,
     /// Bytes the newline search has examined so far, so that a test can bound
     /// the framing's work by the input's size.
     #[cfg(test)]
@@ -256,11 +301,34 @@ impl IncrementalJsonlParser {
             resyncing: false,
             limits,
             skipped_lines: 0,
+            skipped_line_failures: None,
             #[cfg(test)]
             newline_scan_bytes: 0,
             #[cfg(test)]
             peak_buffered_bytes: 0,
         }
+    }
+
+    /// Count each line this parser skips for being longer than
+    /// [`JsonlFramingLimits::max_line_bytes`] as a failed entry of `watcher`
+    /// in `failures`, at the line's offset, instead of only warning about it.
+    ///
+    /// A watcher passes the counter its
+    /// [`SessionFileWatcher::entry_parse_failures`](super::SessionFileWatcher::entry_parse_failures)
+    /// returns, so that a reader that accounts for every record of a file
+    /// (`ah session-file audit`, `specs/Fleet-Session-Archive.md` §6) reports
+    /// the skipped line as a record the watcher rejected: skipping it
+    /// silently would hide the loss. The rest of a line a read started inside
+    /// ([`Self::resync_at_next_line`]) is not a record of this read, and is
+    /// not counted.
+    #[must_use]
+    pub fn counting_skipped_lines_in(
+        mut self,
+        failures: Arc<EntryParseFailures>,
+        watcher: &'static str,
+    ) -> Self {
+        self.skipped_line_failures = Some((failures, watcher));
+        self
     }
 
     /// The bounds this parser frames with.
@@ -363,14 +431,21 @@ impl IncrementalJsonlParser {
         // Past the limit: the line is let go, and its bytes up to the
         // newline are passed over, so the memory it takes is a read's, not
         // the line's.
-        warn!(
-            line_offset = self.line_start,
-            bytes_seen = seen,
-            max_line_bytes = self.limits.max_line_bytes,
-            "session watcher: skipping a JSONL line longer than the limit; \
-             framing resumes at its newline"
-        );
         self.skipped_lines += 1;
+        let error = OverLongLine {
+            bytes_seen: seen,
+            max_line_bytes: self.limits.max_line_bytes,
+        };
+        match &self.skipped_line_failures {
+            // Counted, and warned about unless the counter is quiet.
+            Some((failures, watcher)) => failures.record(watcher, Some(self.line_start), &error),
+            None => warn!(
+                line_offset = self.line_start,
+                bytes_seen = seen,
+                max_line_bytes = self.limits.max_line_bytes,
+                "session watcher: {error}"
+            ),
+        }
         false
     }
 
@@ -737,13 +812,17 @@ mod tests {
         input.extend_from_slice(b"\n{\"b\":2}\n");
         let b_offset = (input.len() - b"{\"b\":2}\n".len()) as u64;
         let exact_offset = (8 + over.len() + 1) as u64;
+        let z_offset = exact_offset + exact.len() as u64 + 1;
         let expected = vec![
             (0, "{\"a\":1}".to_string()),
             (exact_offset, exact.clone()),
             (b_offset, "{\"b\":2}".to_string()),
         ];
         for chunk in (1..=70).chain([999, 1000, 1001, input.len()]) {
-            let mut parser = IncrementalJsonlParser::with_limits(0, small(limit));
+            let failures = EntryParseFailures::new();
+            failures.set_quiet(true);
+            let mut parser = IncrementalJsonlParser::with_limits(0, small(limit))
+                .counting_skipped_lines_in(Arc::clone(&failures), "TestWatcher");
             let results = parse_in_chunks(&mut parser, &input, chunk);
             note(
                 &log,
@@ -759,6 +838,14 @@ mod tests {
             assert_eq!(
                 parser.skipped_lines(),
                 2,
+                "read size {chunk}; {}",
+                hint(&log)
+            );
+            // Each skipped line is a failed entry at its own offset, once,
+            // however many reads it spans: not lost silently.
+            assert_eq!(
+                (failures.count(), failures.offsets()),
+                (2, vec![8, z_offset]),
                 "read size {chunk}; {}",
                 hint(&log)
             );
@@ -823,7 +910,10 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn a_read_that_starts_inside_a_line_resynchronises_at_the_next_newline() {
-        let mut parser = IncrementalJsonlParser::new(40);
+        let failures = EntryParseFailures::new();
+        failures.set_quiet(true);
+        let mut parser = IncrementalJsonlParser::new(40)
+            .counting_skipped_lines_in(Arc::clone(&failures), "TestWatcher");
         parser.resync_at_next_line();
         assert!(parser.has_partial_line());
         assert_eq!(parser.complete_offset(), 40);
@@ -832,6 +922,7 @@ mod tests {
             vec![(45, "{\"b\":2}".to_string())]
         );
         assert_eq!(parser.skipped_lines(), 0);
+        assert_eq!(failures.count(), 0, "the rest of a line is no failed entry");
     }
 
     /// A gibibyte line with no newline, streamed through the watchers' own

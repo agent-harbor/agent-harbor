@@ -202,6 +202,19 @@ impl CodexSessionEventParser {
         }
     }
 
+    /// Count each record line the framing skips for its length as a failed
+    /// entry of `watcher` in `failures`
+    /// ([`IncrementalJsonlParser::counting_skipped_lines_in`]).
+    #[must_use]
+    pub fn counting_skipped_lines_in(
+        mut self,
+        failures: Arc<EntryParseFailures>,
+        watcher: &'static str,
+    ) -> Self {
+        self.jsonl = self.jsonl.counting_skipped_lines_in(failures, watcher);
+        self
+    }
+
     /// Project every complete JSONL record in `content`.
     ///
     /// Bytes after the final newline remain buffered. Call [`Self::finish`] only
@@ -1865,7 +1878,8 @@ impl CodexSessionWatcher {
             read_pause,
             tail_wake,
         } = mode;
-        let mut parser = CodexSessionEventParser::new(0);
+        let mut parser = CodexSessionEventParser::new(0)
+            .counting_skipped_lines_in(Arc::clone(&parse_failures), "CodexSessionWatcher");
         let mut buffer = vec![0u8; read_chunk_bytes];
 
         // Wait for file to exist

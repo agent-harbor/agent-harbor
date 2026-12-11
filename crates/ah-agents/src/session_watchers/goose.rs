@@ -995,7 +995,8 @@ impl GooseSessionWatcher {
             tail_wake: TailWake::polling(),
         };
 
-        let mut parser = IncrementalJsonlParser::new(0);
+        let mut parser = IncrementalJsonlParser::new(0)
+            .counting_skipped_lines_in(Arc::clone(&parse_failures), "GooseSessionWatcher");
         let mut buffer = vec![0u8; 8192];
         let mut line_count: u64 = 0; // Track line number for header detection
 

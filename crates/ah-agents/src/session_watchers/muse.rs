@@ -589,7 +589,8 @@ impl MuseSessionWatcher {
         start_from_end: bool,
     ) {
         let mut records = MuseRecordParser::new();
-        let mut parser = IncrementalJsonlParser::new(0);
+        let mut parser = IncrementalJsonlParser::new(0)
+            .counting_skipped_lines_in(Arc::clone(&parse_failures), "MuseSessionWatcher");
         let mut buffer = vec![0u8; 8192];
 
         let mut file = loop {
