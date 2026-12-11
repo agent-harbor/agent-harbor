@@ -150,6 +150,19 @@ fn retry_after_reads_seconds_and_http_dates() {
     );
 }
 
+/// A response's `Retry-After` is read from its headers: none without the
+/// header or with a malformed one, otherwise the wait it names.
+#[test]
+fn the_retry_after_of_a_response_is_read_from_its_headers() {
+    use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+    let mut headers = HeaderMap::new();
+    assert_eq!(retry_after_header(&headers), None);
+    headers.insert(RETRY_AFTER, HeaderValue::from_static("45"));
+    assert_eq!(retry_after_header(&headers), Some(Duration::from_secs(45)));
+    headers.insert(RETRY_AFTER, HeaderValue::from_static("soon"));
+    assert_eq!(retry_after_header(&headers), None);
+}
+
 #[test]
 fn failures_are_classed_by_what_they_say_about_the_hub() {
     for status in [500, 502, 503, 504, 429] {
@@ -218,6 +231,24 @@ fn a_poll_starts_within_its_period_and_backs_off_while_the_hub_fails() {
     }
 }
 
+/// While the hub keeps failing, a poll waits up to two minutes between
+/// attempts and no longer: a 30 s poll's step reaches its four periods, and
+/// a 60 s poll's stops at two minutes rather than at four periods.
+#[test]
+fn a_failing_hub_is_polled_up_to_two_minutes_apart_whatever_the_period() {
+    let mut rng = rng();
+    let two_minutes = Duration::from_secs(2 * 60);
+    for period in [PERIOD, Duration::from_secs(60)] {
+        let mut pacer = PollPacer::new(period);
+        let longest = (0..DRAWS)
+            .map(|_| pacer.failed(HubFailure::Failing, None, &mut rng))
+            .max()
+            .unwrap_or_default();
+        assert!(longest <= two_minutes, "{period:?}: {longest:?}");
+        assert!(longest > two_minutes * 9 / 10, "{period:?}: {longest:?}");
+    }
+}
+
 /// A long-period poll with a short first spread (the account view's hub
 /// fallback: every 5 minutes) reads once within the spread, then keeps its
 /// period: the first read moves earlier and no read is added.
@@ -272,6 +303,21 @@ fn a_stream_connects_first_within_three_seconds_and_backs_off_by_failure() {
     // spread, up to the minute.
     assert!((0..200).all(|_| pacer.ended(&mut rng) <= BACKOFF_CAP));
     assert!((0..200).any(|_| pacer.ended(&mut rng) > RECONNECT_SPREAD));
+}
+
+/// A stream the hub keeps refusing (a session it may never serve) is
+/// retried minutes apart: its waits reach up to five minutes, and no longer.
+#[test]
+fn a_refused_stream_is_retried_up_to_five_minutes_apart() {
+    let mut rng = rng();
+    let five_minutes = Duration::from_secs(5 * 60);
+    let mut pacer = StreamPacer::new();
+    let longest = (0..DRAWS)
+        .map(|_| pacer.failed(HubFailure::Refused, None, &mut rng))
+        .max()
+        .unwrap_or_default();
+    assert!(longest <= five_minutes, "{longest:?}");
+    assert!(longest > five_minutes * 9 / 10, "{longest:?}");
 }
 
 /// What the simulated hub does with a request at a time since its restart.
