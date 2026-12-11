@@ -225,6 +225,7 @@ impl Fleet {
                 // affinity is a hint like the others, honoured below the bound.
                 session_affinity_live: false,
                 native_session_affinity: hints.native_session_affinity,
+                forked_from_affinity: None,
                 associated_account: hints.associated_account,
                 exclude: &[],
                 alternates_only: false,

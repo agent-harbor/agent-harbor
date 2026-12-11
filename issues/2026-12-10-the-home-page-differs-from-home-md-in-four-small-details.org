@@ -1,0 +1,71 @@
+#+TITLE: The home page differs from home.md in four small details
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/pages/home/HomePageView.tsx= (the page notice, the =InstructionsCard= props, the "Sent from this page" rows), =webui/app/src/pages/home/home-page-vm.ts= (=setActionError=), =webui/shared/src/components/activity-feed/activity-feed.css=
+  :spec: =specs/Design-System/WebUI/home.md= HOME-20, HOME-43, HOME-45, HOME-48
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  Each item can be fixed and ticked off on its own. All lines @70a2eb2cae.
+
+  - [ ] *HOME-20: the reason a send failed is shown at the top of the column, not above the input.*
+    On failure the VM calls =setActionError(message(e))= and =setDraft({ text })=
+    (=webui/app/src/pages/home/home-page-vm.ts:402-409=). The draft returns, but the reason goes
+    to =vm.error()= (=:626=), which the view draws as a =PageNotice= at the top of the column
+    (=webui/app/src/pages/home/HomePageView.tsx:491-493=), far from the input.
+
+  - [ ] *HOME-43: Go shows no progress while a message is sent.*
+    The page passes =disabled={vm.sending()}= to =InstructionsCard=
+    (=HomePageView.tsx:637=) but no =submissionState=. The card's busy Go (spinner, "Sending…",
+    =aria-busy=, =webui/shared/src/components/task-details/InstructionsCard.tsx:256-257=, =:317=,
+    =:711=) only shows when =submissionState= is ='submitting'= or ='unconfirmed'=, so on the home
+    page Go just turns disabled.
+
+  - [ ] *HOME-45: new turns appear without a fade.*
+    =webui/shared/src/components/activity-feed/activity-feed.css= has no enter animation for
+    a new row (its keyframes are =af-pulse= only, =:792=, =:1600=); the feed's transitions are on
+    hover, expand and colour.
+
+  - [ ] *HOME-48: the "Sent from this page" rows are about 32 px high.*
+    Each row is =px-3 py-1.5 text-xs= (12 px of padding) holding a =h-5= (20 px) dismiss button
+    (=HomePageView.tsx:72=, =:133-141=), so a row is about 32 px.
+
+  Severity: low. Each item is a small feedback or motion delta.
+
+* Expected
+
+  - *HOME-20* (=specs/Design-System/WebUI/home.md:153-155=): "A message that could not be sent
+    comes back into the input with the reason as an inline alert above it".
+    (The spec's "=text-amber-300= 12 px" note is stale: there is no such class any more.)
+  - *HOME-43* (=home.md:259-261=): "while sending the input is read-only and Go shows progress".
+  - *HOME-45* (=home.md:278-280=): "a new turn fades in ≤ 150 ms, none under reduced motion".
+  - *HOME-48* (=home.md:262-271=): "Rows are 28 px high".
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Read the lines above at =70a2eb2cae=.
+  - Inferred from source, not measured.
+
+* Related
+
+  - =issues/2026-11-30-a-rapid-fire-retry-resends-without-its-first-attempts-idempotency-key-or-options.org=
+    (rapid fire's own retry).
+  - =issues/2026-12-10-home-md-still-describes-fixed-defects-and-asks-a-turn-size-the-feed-does-not-use.org=
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test ideas: a home-page test whose send rejects, expecting a =role="alert"= element directly
+    above the composer with the reason; a test that while =vm.sending()= the Go button has
+    =aria-busy="true"=; a story check that a "Sent from this page" row is 28 px.

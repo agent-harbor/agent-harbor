@@ -1,0 +1,78 @@
+#+TITLE: GNU screen =open_window= returns any window whose title contains the requested title instead of opening one, so "Open another" never opens a second window
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux/src/screen.rs (=open_window=, =list_windows=)
+  :spec: =specs/Terminal-Multiplexers/GNU-Screen.md= § Example: Agent Harbor Task Workflow (Opening a Task Window); =specs/TUI-PRD.md= § Task Window and Workspace Tools
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =open_window= (=crates/ah-mux/src/screen.rs:389-450@6f500b6726=) first asks
+  =list_windows(Some(title))= and, when that lists anything, returns the title as the new window's
+  id without creating, selecting or running anything (:400-404). =list_windows= keeps every window
+  whose title /contains/ the argument (:668-676); the exact lookup =list_windows_titled= exists
+  (:702-704) but is not used here. Without a title the argument is =ah-task= (:396), which every
+  =ah-task-<id>= window contains. =opts.init_command=, =opts.cwd= and =opts.focus= are ignored on
+  this path.
+
+  What callers see:
+  - "Open another ..." (=ToolOpeningMode::OpenNew=) skips the lookup and calls =open_window= with
+    the same title =ah-<tool>-<session>= (=crates/ah-tui-multiplexer/src/workspace_tool_placement.rs:139-158@6f500b6726=).
+    screen finds the first window and returns; =open_or_focus_workspace_tool= reports =Opened=
+    (:174-204), and the user gets neither a second window nor the first one in front.
+  - A click-opened file with the =new-window= placement opens a window titled =editor=
+    (=crates/ah-tui/src/agent_session_loop.rs:690-697@6f500b6726=). Once any window title contains
+    =editor= (the previous click's window, or the workspace editor tool's =ah-editor-<session>=),
+    nothing opens and the file is not shown.
+  - A placement whose exact title is not open but is contained in another title (=ah-attach-s-1=
+    while =ah-attach-s-10= is open; the dashboard numbers a launch's sessions =<task>-0=,
+    =<task>-1=, ..., =crates/ah-tui-multiplexer/src/session_launcher.rs:256-262@6f500b6726=): the
+    exact lookup of =find_marked_placement= finds nothing
+    (=crates/ah-tui-multiplexer/src/attach_placement.rs:149-156@6f500b6726=), so the caller asks
+    for a new window, and =open_window= returns the other session's title instead.
+
+  The tests check only the returned id, which is the requested title whether or not a window was
+  opened: =test_open_window_reuse_existing= and =test_open_window_idempotent= (:2355-2395, :2507-2547)
+  never count windows, and no test asks for a title that another title contains.
+
+  Impact: Under GNU screen the palette's "Open another terminal/changes viewer/editor" opens
+  nothing, a click-opened file in a new window opens nothing once any window title contains
+  =editor=, and a tool or attachment whose window title is part of another's never opens; every one
+  of them reports success.
+
+* Expected
+  - =specs/Terminal-Multiplexers/GNU-Screen.md:354-355@6f500b6726=: "Check if window already exists
+    (reuse if present) ... list_windows() and check for matching name": a matching name, not a
+    substring.
+  - =specs/TUI-PRD.md:144-148@6f500b6726=: pressing a tool's key again focuses the open tool, while
+    "Open another terminal" / "... changes viewer" / "... editor" "open another".
+  - =crates/ah-mux-core/src/lib.rs:224@6f500b6726=: =open_window= opens a new window.
+  The page's reuse rule contradicts "Open another": finding an open placement is already the
+  callers' job (exact title, =find_marked_placement=), so =open_window= should always open a
+  window and run its command, and the page should drop the reuse step (or limit it to an exact
+  title for callers that ask for it).
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  - =sed -n 389,450p crates/ah-mux/src/screen.rs=; =sed -n 658,704p crates/ah-mux/src/screen.rs=
+  - =sed -n 133,205p crates/ah-tui-multiplexer/src/workspace_tool_placement.rs=
+  - =sed -n 346,360p specs/Terminal-Multiplexers/GNU-Screen.md=
+
+* Related
+  - =issues/2026-12-07-apples-gnu-screen-4-00-03-lacks-q-and-layout-so-the-screen-backend-cannot-list-mark-or-refocus-windows.org=
+    (the opposite: without =-Q=, the lookup never finds a window)
+
+* Confirmation
+  Not yet confirmed.
+
+  In a private =SCREENDIR= session: =open_window= titled =ah-terminal-s-10=, then =open_window=
+  titled =ah-terminal-s-1= with an =init_command= that creates a file, then the same title twice
+  more (as "Open another" does). Count windows with =screen -Q windows=: today one window, and the
+  file never appears. Expected: four windows, the file created three times.

@@ -1,0 +1,62 @@
+#+TITLE: =ah agent command message --await= to an agent recipient returns at once instead of parking for the correlated reply
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= @ 0abed1535a29 (re-checked unchanged at 70a2eb2caeb7)
+  :area: crates/ah-rest-server/src/cross_agent_human.rs (dispatch_peer_agent); crates/ah-cli/src/agent/command.rs (MessageArgs::run)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =dispatch_peer_agent= (=crates/ah-rest-server/src/cross_agent_human.rs:501@0abed1535a29=)
+  delivers the message and, when =request.await_reply= is set, only changes the
+  note:
+
+  #+begin_example
+  "delivered to peer agent {id}; --await is not supported for peer-agent
+   recipients in M3 — the reply, if any, returns asynchronously as a peer
+   message rather than inline"
+  #+end_example
+
+  The doc comment at lines 494-499 states no park/resume registry exists for
+  agent sessions. =MessageArgs::run= (=crates/ah-cli/src/agent/command.rs=)
+  prints the note and exits 0, so the requesting agent continues without the
+  reply and nothing ties a later message to =correlation_id=. Asserted by
+  =test_peer_agent_await_is_explicit_not_silently_dropped=
+  (=crates/ah-rest-server/tests/cross_agent_server_m3.rs:794@0abed1535a29=).
+  The human path does park (=dispatch_human=, =publish_and_await=).
+
+  Severity: medium. The primary use case (ask the Windows builder and wait) does not wait; the reply arrives uncorrelated.
+
+* Expected
+  =specs/Cross-Agent-Messaging.md:182-187@0abed1535a29= (§ Request/response vs.
+  fire-and-forget): "*await a reply* (ask the Windows builder for test output
+  before continuing). When awaiting, the requester parks on the outstanding
+  request ... and the reply resumes it. A =correlation_id= ties reply to
+  request; timeouts and the requester's autonomy curve decide what happens if
+  no reply arrives." § To an agent recipient (line 165): the reply "is
+  delivered back to the requester the same way, correlated to the request."
+  The spec carries no status note excepting agent recipients.
+
+* Evidence
+  Read =dispatch_peer_agent= and its test. =park_and_await_reply= exists in
+  =crates/ah-running-agent/src/cross_agent.rs= and is exercised only by ah-running-agent's tests,
+  not by the server endpoint the CLI posts to. The M3 deliverable "--await
+  parks the sender ... resumed by the correlated reply" is checked in
+  milestones/Session-Sharing.milestones.org.
+
+* Related
+  - milestones/Session-Sharing.milestones.org M3.
+  - specs/Session-Lifecycle.md (Dormant awaiting input).
+
+* Confirmation
+  Not yet confirmed.
+
+  Test idea: invert
+  =test_peer_agent_await_is_explicit_not_silently_dropped= — the call must not
+  return until the peer replies with the correlation id (assert =reply= is the
+  peer's text), and must return the autonomy fallback after the timeout.

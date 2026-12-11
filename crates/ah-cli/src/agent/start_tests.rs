@@ -4262,6 +4262,7 @@ fn sandbox_environment_keeps_the_recorders_overload_declarations() {
             "3600000",
         ),
         ("AH_NOTIFICATION_OVERLOAD_HOLD", "/run/notify/events.sock"),
+        ("AH_NOTIFICATION_LOGIN_REJECTED", "/run/notify/events.sock"),
     ]
     .map(|(key, value)| (key.to_string(), value.to_string()));
     let environment: HashMap<String, String> =
@@ -4275,6 +4276,7 @@ fn sandbox_environment_keeps_the_recorders_overload_declarations() {
         Some("3600000")
     );
     assert!(environment.contains_key("AH_NOTIFICATION_OVERLOAD_HOLD"));
+    assert!(environment.contains_key("AH_NOTIFICATION_LOGIN_REJECTED"));
 }
 
 /// Exercise launch resolution, not just the native-policy helper.
@@ -16159,6 +16161,7 @@ async fn the_tui_injection_decision_is_handed_to_the_recorder_over_its_ipc_socke
         agent_version: Some("2.1.272".into()),
         boundary: Some(InjectionBoundary::NextTurn),
         reason: None,
+        idle_backstop: None,
     };
     let recorder = tokio::spawn(async move {
         let mut seen = Vec::new();

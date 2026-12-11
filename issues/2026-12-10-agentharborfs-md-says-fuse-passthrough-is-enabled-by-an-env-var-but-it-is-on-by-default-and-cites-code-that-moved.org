@@ -1,0 +1,66 @@
+#+TITLE: AgentHarborFS.md says FUSE passthrough is enabled by an environment variable and KBP is the default; passthrough is on by default, and the section cites code that has moved
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/agentharborfs-core/src/config.rs= (=CachePolicy::enable_passthrough=), =crates/agentharborfs-fuse-host/src/adapter.rs=
+  :spec: =specs/AgentHarborFS/AgentHarborFS.md= (§ Performance, "I/O Mode Deep Dive" 1, 3, 4; "Performance Comparison Table")
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - Passthrough is on unless switched off. =CachePolicy.enable_passthrough=
+    defaults to =true= (=default_enable_passthrough=,
+    =crates/agentharborfs-core/src/config.rs:110-131@3ea0520f05=). The FUSE
+    adapter reads =AGENTHARBORFS_FUSE_PASSTHROUGH= only as a kill switch:
+    "=0=" or "=false=" disables it, and anything else leaves the config in
+    charge (=crates/agentharborfs-fuse-host/src/adapter.rs:686-698=). The
+    snapshots daemon relies on that default
+    (=crates/ah-fs-snapshots-daemon/src/fuse_manager.rs:814-818=).
+  - =try_passthrough_open= is at =adapter.rs:1886= and =:2043= (two cfg
+    variants), not =:1389=.
+  - =crates/agentharborfs-interpose-shim/src/macos/mod.rs= does not exist.
+    The Unix shim (macOS and Linux) is
+    =crates/agentharborfs-interpose-shim/src/unix/mod.rs=.
+
+  Severity: documentation drift. A reader following the spec sets a variable
+  that changes nothing, and cannot find the cited code.
+
+* Expected
+
+  =specs/AgentHarborFS/AgentHarborFS.md@3ea0520f05=:
+  - =:398=: "AgentHarborFS FUSE adapter implements passthrough. Enable with
+    =AGENTHARBORFS_FUSE_PASSTHROUGH=1= environment variable."
+  - =:405=: "See =try_passthrough_open()= in
+    =crates/agentharborfs-fuse-host/src/adapter.rs:1389=."
+  - =:300= ("KBP ... The default mode") and the table row
+    "KBP (current) ... *Default*" (=:438=), with passthrough as a separate,
+    opt-in row (=:440=).
+  - =:431=: "See =crates/agentharborfs-interpose-shim/src/macos/mod.rs= for
+    the macOS implementation."
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  - Spec side. State that passthrough is negotiated by default on Linux
+    6.9+ with =CAP_SYS_ADMIN=, that =AGENTHARBORFS_FUSE_PASSTHROUGH=0=
+    turns it off, and that KBP is the fallback. Cite symbols rather than
+    line numbers.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =rg -n "AGENTHARBORFS_FUSE_PASSTHROUGH=1" specs/= should match nothing
+  once fixed. =test -e crates/agentharborfs-interpose-shim/src/macos/mod.rs=
+  fails today.

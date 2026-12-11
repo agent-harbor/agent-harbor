@@ -89,6 +89,7 @@ fn proxy_record(seq: u64, path: &str, status: u16) -> ProxyRequestRecord {
         response_bytes: 3400,
         latency_ms: 900,
         account: "work".to_string(),
+        login_rejected: false,
     }
 }
 

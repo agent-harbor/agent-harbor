@@ -216,8 +216,8 @@ OPTIONS
   --workspace <DIR>  The workspace root repository.
   --print-seed       Print the assembled seed as JSON (the script, the system
                      prompt, the allowed tools, the watches and the names of
-                     the inherited variables, never their values, and the
-                     sandbox) and launch nothing.
+                     the inherited variables, never their values, the
+                     sandbox and the model) and launch nothing.
   --no-sandbox       Run the Manager and every fork of it without a sandbox.
                      Default: the workspace's [manager_agent.seed] sandbox,
                      else the local sandbox with the network allowed.
@@ -233,15 +233,25 @@ OPTIONS
 
 The launch: S, the baseline, runs `ah claude --non-interactive` in the current
 directory with the seed in its feed spec. When S's ledger records
-`manager_seed_handoff`, the operator's fork of S replaces the command, attached
-to the terminal. A failed seed ends the command with the proxy's reason. The
+`manager_seed_handoff`, the command opens the Manager's conversations as chats
+in the terminal. It holds no Manager session of its own: each message the
+operator types goes through the turn router
+([Manager-Agent.md → The turn router](../Manager-Agent.md#the-turn-router)),
+and each conversation's fused stream is shown as its chat. No fork outlives its
+conversation's stickiness window. _Approved 2026-12-11 by ZK (FM27 Manager conversations)._ A failed seed ends
+the command with the proxy's reason. The
 state of each launch (feed state, the system prompt file, the captures with
 S's ledger) is under `<ah state>/manager-seed/<conversation>/`.
-S, the operator's fork and the event forks run on one stored account
+S and every fork of it run on one stored account
 (Manager-Agent.md § The seed script, "One account"): the command passes
-`--account` to S and the operator's fork and registers it in the launch
-configuration, so the event forks run on it too.
-S, the operator's fork and the event forks run in the local sandbox with the
+`--account` to S and registers it in the launch
+configuration, so every fork runs on it too.
+S and every fork of it run one model, the workspace's
+`manager.model` as the precedence chain resolves it there (Manager-Agent.md
+§ The seed script, "One model"): the command passes `--model` to S and
+registers it in the launch configuration. With
+`manager.model` unset, no process names a model.
+S and every fork of it run in the local sandbox with the
 network allowed unless the workspace (`sandbox = "none"`) or `--no-sandbox`
 turns it off (operator ruling 2026-12-04; Manager-Agent.md § The seed script,
 "The sandbox"). The command passes the posture to each process it starts and

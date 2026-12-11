@@ -1,0 +1,61 @@
+#+TITLE: =specs/CLI/system.md= says =ah system unmount-fskit= falls back to =umount -f=, which the command deliberately never does
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/system.rs= (=unmount_fskit=, =run_umount=), =scripts/cleanup-test-filesystems.sh=
+  :spec: =specs/CLI/system.md= § ah system unmount-fskit, lines 93-104 @0abed1535a
+  :kind: stale
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =unmount_fskit= (=crates/ah-cli/src/system.rs:720-781@0abed1535a=, macOS) runs a
+  plain =umount= (=run_umount=, system.rs:923-932). When it fails it prints
+  "WARNING: clean unmount of … failed; refusing to force-unmount (would leave a
+  zombie livefsd registration). A fskitd reset may be required.", then still
+  detaches the device named in =--device-file=, deletes =--remove-image=, and
+  exits 0. The comment at system.rs:727-732 explains why: a forced unmount of an
+  FSKit volume leaves a zombie livefsd registration (LiveFS error 516) and pins
+  the device. The command also removes the mount-point directory (system.rs:778),
+  which the spec does not mention.
+
+  =scripts/cleanup-test-filesystems.sh= (around line 246) still describes the
+  command as "unmount (with force fallback)".
+
+* Expected
+
+  =specs/CLI/system.md:99-104@0abed1535a=: "Tear down an FSKit volume. Runs
+  =umount= (with =-f= fallback), then — if =--device-file= is provided and
+  exists — reads the device path, detaches it via =hdiutil detach= … Idempotent
+  in every direction: a missing mount, missing device, or missing image is
+  treated as success."
+
+  The code's behaviour is the deliberate one; the spec (and the script comment)
+  should say that a busy mount is left mounted with a warning, that the command
+  still exits 0, and point to =ah system reset-fskitd= /
+  =recover-agentharborfs-wedge=.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading: =git show origin/agents:crates/ah-cli/src/system.rs | sed -n '720,781p;923,932p'=;
+  =git show origin/agents:scripts/cleanup-test-filesystems.sh | sed -n '244,250p'=.
+
+* Related
+
+  - =ah system reset-fskitd= and =ah system recover-agentharborfs-wedge=
+    (system.rs:146-158), which system.md does not document.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On macOS, with a process holding a file open under an FSKit test mount, run
+  =ah system unmount-fskit --mount-point <mp> --device-file <f>=: it prints the
+  refusal warning, exits 0, and the volume stays mounted.

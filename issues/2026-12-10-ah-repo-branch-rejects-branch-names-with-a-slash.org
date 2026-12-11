@@ -1,0 +1,47 @@
+#+TITLE: =ah repo branch create= refuses branch names with a slash, which every example in its spec uses
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/branch.rs= (=create_branch=), =crates/ah-repo/src/repo.rs= (=VcsRepo::valid_branch_name=)
+  :spec: =specs/CLI/repo.md= § "ah repo branch create", lines 202-217 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =create_branch= (=crates/ah-cli/src/branch.rs:551-555@0abed1535a=) first
+  checks =VcsRepo::valid_branch_name=, which is the regex
+  =^[A-Za-z0-9._-]+ (=crates/ah-repo/src/repo.rs:61-64=). =feature/new-ui=
+  fails with "Invalid branch name". That regex is the =ah task= rule
+  (=specs/CLI/task.md:767=), not git's.
+
+* Expected
+
+  =specs/CLI/repo.md:202-203@0abed1535a=: "Validates the branch name
+  against VCS rules"; examples lines 215-217:
+  =ah repo branch create feature/new-ui=,
+  =ah repo branch create hotfix/bug-123 --from main --checkout=. Lines 241
+  and 193 also use =feature/done=, =bugfix/fixed=, =feature/auth=.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading. =git check-ref-format --branch feature/new-ui=
+  accepts the name.
+
+* Related
+
+  =2026-12-10-ah-repo-branch-create-checks-out-the-new-branch-without-checkout.org=.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah repo branch create feature/new-ui= in a git repository: refused.
+  Expected: the branch is created.

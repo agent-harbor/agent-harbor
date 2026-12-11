@@ -1,0 +1,56 @@
+#+TITLE: Delegated-agent engagement filters fail open when inbound metadata is missing, and the spam check uses >= not >
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-delegated-agent-session/src/engagement.rs, crates/ah-rest-server/src/handlers/delegated_agent_inbound.rs
+  :kind: gap
+  :severity: medium
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =engagement.rs:453-540@3f2dea326c= skips each check when the inbound
+  field is None; the synthetic-inbound handler passes all such fields as
+  None (=delegated_agent_inbound.rs:262-270=), so the author, reputation,
+  follower, language and spam filters are all no-ops there. The spam
+  comparison is =score >= threshold= (:534).
+
+  Severity: medium (unspecified behaviour that matters).
+
+* Expected
+
+  Not specified for missing data. Proposed: the spec states it (fail open
+  or closed per filter); it already states fail-closed for quotas. The
+  spec's spam rule is "reject if score > threshold" (:241-247,
+  :1443-1446@3f2dea326c), which the =>== differs from. Milestone F.7
+  (:565) records skip-on-None as a design choice; the spec does not.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item DAL-10 of
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  The spam comparison has a test now, in the unit tests of
+  =crates/ah-delegated-agent-session/src/engagement.rs=: with
+  =spam_classifier_threshold = 0.5= an inbound scored exactly 0.5 is
+  accepted. It fails today (rejected). Control: 0.51 is rejected.
+
+  The missing-data half waits on the spec. Under the proposed fail-closed
+  answer: with =min_followers = 5=, =POST .../delegated-agents/{id}/inbound=
+  with a payload that carries no follower count is rejected with an
+  =engagement_reject= audit row. It fails today: it is accepted. Control:
+  the same agent with no =min_followers= accepts it.

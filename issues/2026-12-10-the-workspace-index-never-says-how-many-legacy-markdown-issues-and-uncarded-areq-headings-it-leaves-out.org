@@ -1,0 +1,76 @@
+#+TITLE: The workspace index never says how many legacy Markdown issues and uncarded AREQ headings it leaves out
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/pages/workspace-index/workspace-index-page-vm.ts= (=createWorkspaceIndexPageVM=); =webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx=
+  :spec: =specs/Design-System/WebUI/workspace-index.md= WSI-46 (§ 2.9 Page-level states)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  The page VM loads four resources only: =listIssues=, =listAreqs=
+  (=workspace-index-page-vm.ts:67-72@70a2eb2cae=), =getIssue= and =getAreq=
+  (=:126-133@70a2eb2cae=). It never loads the index summary
+  (=WorkspaceIndexSummary=), which is where the counts live:
+  =WorkspaceIssueCounts.legacy_markdown= and =WorkspaceAreqCounts.uncarded=
+  (=crates/ah-rest-api-contract/src/workspace_index.rs:141-154@70a2eb2cae=),
+  filled by the server (=crates/ah-rest-server/src/workspace_index.rs:582-588@70a2eb2cae=).
+
+  In =webui/app/src= the summary is read only by the workspace switcher's
+  counters (=WorkspaceSwitcher.tsx:78-90=, =lib/workspace-switcher-live.ts:38-44@70a2eb2cae=).
+  =git grep -n 'legacyMarkdown\|uncarded' origin/agents -- webui/= finds only
+  the fixture generator, the stand-in, the fixture JSON and a VM test; no view
+  shows them.
+
+  The spec's "Missing stories" note says the
+  =pages-workspace-index--legacy-and-uncarded= story waits on a fixture,
+  because "the generated index has no legacy or uncarded file to show"
+  (=workspace-index.md:609-611@70a2eb2cae=). That is no longer the blocker:
+  the generated fixture carries =legacyMarkdown: 13= and =7= for its two
+  workspaces (=webui/app/src/stories/fixtures/workspace-index.generated.json:18,2571@70a2eb2cae=).
+  The feature itself is missing.
+
+  Severity: medium. Files the index cannot list disappear silently, which
+  WSIX-AREQ5/6 exist to prevent; the server already counts them.
+
+* Expected
+
+  =specs/Design-System/WebUI/workspace-index.md:381-385@70a2eb2cae= (WSI-46):
+  "What the index does not list is visible, not silent (WSIX-AREQ5,
+  WSIX-AREQ6): when =legacyMarkdown > 0= the issues tab carries one muted line
+  at the end of the list (=7 legacy Markdown issue files are not listed=); when
+  =uncarded > 0= the AREQs tab carries one (=126 AREQ headings are not at the
+  ### card level and are not listed=)."
+
+  =specs/Workspace-Index.md:240@70a2eb2cae=: the number "is reported as
+  =uncarded=, so the gap is visible instead of silent."
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Read of the page VM and view, the contract and the server at =70a2eb2cae=;
+    the grep above.
+  - Inferred from source, not measured.
+
+* Related
+
+  - =specs/Design-System/WebUI/spec-audit.md:936-941= (records only that the
+    PRD names no surface for these counts).
+  - The "Missing stories" note at =workspace-index.md:609-611= should be
+    updated when this is built.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea: give the page services a summary with =legacyMarkdown: 7= and
+    =uncarded: 126=; expect the issues tab to end with
+    =7 legacy Markdown issue files are not listed= and the AREQs tab with the
+    =126 AREQ headings …= line; expect neither line when both are 0.

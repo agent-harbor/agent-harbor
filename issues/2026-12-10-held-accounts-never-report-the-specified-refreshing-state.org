@@ -1,0 +1,76 @@
+#+TITLE: The proxy's registration never reports the specified held_accounts state `refreshing`; a held login being refreshed reads `ok`
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 56b0a9b1b7
+  :area: =crates/llm-api-proxy/src/remote/custody.rs= (=state_of=, =CustodyTracker::snapshot=)
+  :spec: =specs/Remote-LLM-Proxy-Held-Login-Custody.md= § Sync of held logins ("The server records the holder")
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-8, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =state_of= derives a held login's registration state from the holder
+  record's =last_refresh_error= only: =""= is =Ok=, the three held codes map
+  to =NeedsLogin= / =ReuseDetected= / =RefreshUnavailable=, anything else to
+  =NeedsLogin= (crates/llm-api-proxy/src/remote/custody.rs:89-98@56b0a9b1b7).
+  =CustodyTracker::snapshot= (custody.rs:118-178@56b0a9b1b7) is the only
+  producer of =LlmProxyHeldAccount= in the proxy. =LlmProxyHeldState::Refreshing=
+  (crates/ah-rest-api-contract/src/llm_proxy.rs:375@56b0a9b1b7) is defined
+  and spelled "refreshing" but no non-test code constructs it
+  (`rg -n 'LlmProxyHeldState' crates --glob '!**/tests/**'`: only the enum,
+  =state_of= and an =Ok= in the server handler). The in-flight state of the
+  single-flight in =ah_credentials::held= (=HeldLogins=) is not consulted.
+  Side note: =remote_proxy_held_credential_trusted_device_required= falls
+  into the catch-all and is reported as =needs_login=.
+
+  Impact: a documented wire value of `held_accounts[].state` that `ah servers
+  proxy status` shows is never produced
+
+* Expected
+  =specs/Remote-LLM-Proxy-Held-Login-Custody.md:508-516@56b0a9b1b7=: for
+  each held login the registration carries `{agent, account, holder_device,
+  since, state, state_changed_at}`, "where `state` is `ok`, `refreshing`,
+  `refresh_unavailable`, `needs_login` or `reuse_detected`", and "The proxy
+  pushes it again when ... its state changes". `ah servers proxy status`
+  prints it on any device
+  (=specs/Remote-LLM-Proxy-Held-Logins.md:230-231@56b0a9b1b7=).
+
+* Evidence
+  Inferred from reading the specifications and the code at `agents` 56b0a9b1b7; nothing
+  was built or run (code reading during the ah-top-8 spec/implementation audit; not
+  measured in a process).
+
+  Reading above.
+
+* Related
+  Either the proxy reports `refreshing` from the held-login cache's
+  in-flight state (and re-pushes on the transition), or the spec and the
+  contract drop the value. A refresh normally lasts well under the
+  registration push interval, so dropping it is likely the cheaper fix.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: an integration test in
+  =crates/llm-api-proxy/tests/remote_held_logins.rs=. Test idea from the
+  audit: in =crates/llm-api-proxy/tests/remote_held_logins.rs=, hold the
+  simulator's answer to a refresh grant (as
+  =restart_mid_refresh_keeps_the_token_pair= does) and read
+  =GET /api/v1/llm-proxy/registration= meanwhile: the spec expects
+  `refreshing`, the code reports `ok`.
+  - Assertion 1: while the refresh grant is held, the held login's
+    =held_accounts[].state= is `refreshing`.
+  - Assertion 2: when the simulator answers, the proxy pushes the
+    registration again and the state returns to `ok` with a later
+    =state_changed_at=.
+  - Assertion 3 (side note in Observed): a holder record whose
+    =last_refresh_error= is
+    =remote_proxy_held_credential_trusted_device_required= is reported with a
+    state that names it rather than `needs_login`; the spec's state list has
+    no such value, so this assertion waits on the spec's answer.
+  Control: with no refresh in flight and an empty =last_refresh_error=, the
+  state is `ok`, and with =last_refresh_error= set to the reuse code it is
+  `reuse_detected`; both pass today. Platform-independent.

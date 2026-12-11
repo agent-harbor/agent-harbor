@@ -1,0 +1,55 @@
+#+TITLE: Auto-Daemonization's detached-launch "Implementation gap" says the local daemon is an M2 skeleton that launches nothing, contradicting the spec's own § Activity and § Graceful shutdown and the code
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Auto-Daemonization.md, crates/ah-cli/src/daemon/runtime.rs, crates/ah-rest-server/src/executor.rs
+  :kind: contradiction
+  :severity: medium
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Auto-Daemonization.md vs ah-cli daemon runtime
+  :END:
+
+* Observed
+  Spec, specs/Auto-Daemonization.md § Detached agent launches → Implementation gap, lines 2147–2151@0abed1535a:
+  "1. The local daemon answering session creation by launching an agent. `ah daemon serve` is still an M2 skeleton.
+  ... nothing local turns `POST /api/v1/sessions` into a running agent." Line 2160: "Until (1) lands, an agent caller
+  gets the intended shape from the daemon only against a real remote server". Line 2168ff justifies the re-exec
+  design by "(1) has not landed".
+
+  The same spec states the opposite elsewhere: § Activity and idle shutdown, line 1195: "A session the daemon's own
+  REST executor launched whose agent process is still running"; § Graceful shutdown, line 1289: "sessions the daemon
+  launched itself through its REST executor end with any daemon exit"; § Spawning model, line 1609: the daemon
+  serves `LaunchSupervisedSession` and "starts and owns the session's runner".
+
+  Code: the daemon hosts the REST server with its task executor and counts its launched sessions for idle shutdown —
+  crates/ah-cli/src/daemon/runtime.rs:3626@0abed1535a `idle_session_controller = state.task_controller.clone();`,
+  runtime.rs:4731–4737 (idle hold "a running session"), backed by
+  crates/ah-rest-server/src/executor.rs:4898 `running_session_count` ("How many sessions this executor launched whose
+  agent process is still running"); supervised launches are served by crates/ah-rest-server/src/supervised_launch.rs
+  and crates/ah-core/src/supervised_launch_wire.rs.
+
+* Expected
+  The gap list should state what is actually missing (if anything — e.g. the detached CLI path still re-execs rather
+  than calling the local daemon's `POST /api/v1/sessions` / `LaunchSupervisedSession`) without asserting the daemon
+  cannot launch agents.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read: spec lines 1180–1200, 1285–1300, 1600–1620,
+  2140–2194; runtime.rs 3600–3630 and 4713–4760; executor.rs 4890–4906.
+
+  Re-checked at f358c1fb7f: still present. =idle_session_controller= is at runtime.rs:3660, the "a running
+  session" idle hold at :4784, and =running_session_count= at executor.rs:4900.
+
+* Suggested direction
+  Fix the spec: rewrite item 1 as "the detached launch does not yet go through the local daemon's launch path
+  (REST executor / `LaunchSupervisedSession`)", drop the "M2 skeleton" claim, and re-justify (or retire) the
+  re-exec mechanism accordingly. Trade-off: if item 1 is meant narrowly (detached CLI → daemon), say so.
+
+* Related
+  specs/Agent-Session-Supervision.md §3.2; milestones/Agent-Session-Supervision.milestones.org (M4 P3).
+
+* Confirmation
+  Not yet confirmed. Existing coverage likely suffices: an integration test that POSTs `/api/v1/sessions` to a
+  locally auto-spawned daemon (stub agent) and asserts the session reaches `running` with a live agent pid would
+  falsify item 1 as written. Spec-only change otherwise.
