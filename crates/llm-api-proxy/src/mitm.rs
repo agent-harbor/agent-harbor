@@ -15,6 +15,9 @@
 //! when `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES` cannot interpose `connect(2)`.
 //! Configured provider hosts are intercepted; other CONNECT targets are carried
 //! as opaque TCP tunnels so enabling capture does not break unrelated traffic.
+//! A route may name a port ([`route_key`]), and the listener also serves a
+//! plain-HTTP/1.1 request, for an endpoint of a launch's own that serves plain
+//! HTTP; a plain request that no plain-HTTP route takes is relayed unread.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -786,7 +789,83 @@ pub(crate) fn decide_connect(
     target: &str,
     policy: ConnectPolicy,
 ) -> Result<ConnectDecision> {
-    decide_connect_with(|host| routes.contains_key(host), target, policy)
+    let port = authority_host_and_port(target).1;
+    decide_connect_with(
+        |host| lookup_route(routes, host, port).is_some(),
+        target,
+        policy,
+    )
+}
+
+/// The key a route is stored under: its host, lower-cased and without a
+/// trailing dot, and the port when the route names one (`127.0.0.1:8080`,
+/// `[::1]:9000`).
+///
+/// A launch with an endpoint of its own is captured with that endpoint as
+/// its upstream, and where the agent is redirected at the network its route
+/// covers the endpoint's host and port (specs/LLM-Request-Capture.md § "When
+/// capture runs: the default and the opt-outs", HL24). Keying such a route by
+/// host and port leaves the host's other ports, and a route for the host
+/// alone, as they were.
+pub fn route_key(host_or_authority: &str) -> String {
+    match authority_host_and_port(host_or_authority) {
+        (host, Some(port)) => host_and_port_key(&host, port),
+        (host, None) => host,
+    }
+}
+
+fn host_and_port_key(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Split a `Host` value, a `CONNECT` target or a route's host into the host,
+/// lower-cased and without a trailing dot, and the port when one is named.
+/// An IPv6 literal with a port is bracketed (`[::1]:9000`, RFC 3986 §3.2.2).
+pub(crate) fn authority_host_and_port(authority: &str) -> (String, Option<u16>) {
+    let authority = authority.trim();
+    let normalize = |host: &str| host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if let Some((host, tail)) = authority.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
+        let port = tail.strip_prefix(':').and_then(|port| port.parse().ok());
+        return (normalize(host), port);
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') => match port.parse() {
+            Ok(port) => (normalize(host), Some(port)),
+            Err(_) => (normalize(authority), None),
+        },
+        _ => (normalize(authority), None),
+    }
+}
+
+/// The route for a request to `host` (as [`authority_host_and_port`] gives
+/// it) on `port`: the route keyed by that host and port, else the one keyed
+/// by the host alone.
+pub(crate) fn lookup_route<'r>(
+    routes: &'r HashMap<String, MitmRoute>,
+    host: &str,
+    port: Option<u16>,
+) -> Option<&'r MitmRoute> {
+    port.and_then(|port| routes.get(&host_and_port_key(host, port)))
+        .or_else(|| routes.get(host))
+}
+
+/// Whether any route names `host`, on any port. A connection redirected by
+/// its destination address carries no port in its TLS SNI, so it is
+/// intercepted when its host has a route and the request inside is routed by
+/// its `Host`.
+fn route_host_is_routed(routes: &HashMap<String, MitmRoute>, host: &str) -> bool {
+    routes.keys().any(|key| authority_host_and_port(key).0 == host)
+}
+
+/// Whether `route` forwards to a plain-HTTP upstream. Only such a route takes
+/// a plain-HTTP request; a provider's production route (HTTPS) does not, so a
+/// plain request is never upgraded to a provider.
+fn route_upstream_is_plain_http(route: &MitmRoute) -> bool {
+    reqwest::Url::parse(&route.upstream_base_url).is_ok_and(|url| url.scheme() == "http")
 }
 
 /// [`decide_connect`] for a listener whose routed hosts are not a
@@ -852,8 +931,15 @@ impl MitmInterceptor {
             bail!("raw TLS MITM requires at least one route");
         }
 
-        let subject_names =
-            config.routes.keys().map(|host| normalize_host(host)).collect::<Vec<_>>();
+        // One name per host: a route with a port and the host's own route
+        // share a certificate name.
+        let mut subject_names = config
+            .routes
+            .keys()
+            .map(|host| authority_host_and_port(host).0)
+            .collect::<Vec<_>>();
+        subject_names.sort();
+        subject_names.dedup();
         let tls_config =
             single_ca_server_config(ca_cert_pem, ca_key_pem, &subject_names, config.enable_http2)?;
 
@@ -878,7 +964,7 @@ impl MitmInterceptor {
                     config
                         .routes
                         .into_iter()
-                        .map(|(host, route)| (normalize_host(&host), route))
+                        .map(|(host, route)| (route_key(&host), route))
                         .collect(),
                 ),
                 http_client,
@@ -947,8 +1033,15 @@ impl MitmInterceptor {
             bail!("raw TLS MITM requires at least one route");
         }
 
-        let subject_names =
-            config.routes.keys().map(|host| normalize_host(host)).collect::<Vec<_>>();
+        // One name per host: a route with a port and the host's own route
+        // share a certificate name.
+        let mut subject_names = config
+            .routes
+            .keys()
+            .map(|host| authority_host_and_port(host).0)
+            .collect::<Vec<_>>();
+        subject_names.sort();
+        subject_names.dedup();
         let tls_config = multi_ca_server_config(&subject_names, cas, config.enable_http2)?;
 
         let http_client = build_upstream_client(config.upstream_ca_cert_path.as_deref())?;
@@ -967,7 +1060,7 @@ impl MitmInterceptor {
                     config
                         .routes
                         .into_iter()
-                        .map(|(host, route)| (normalize_host(&host), route))
+                        .map(|(host, route)| (route_key(&host), route))
                         .collect(),
                 ),
                 http_client,
@@ -1398,10 +1491,14 @@ async fn handle_tcp_mitm_connection(
     if prefix[..read].starts_with(CONNECT_PREFIX) {
         return handle_connect_proxy_connection(stream, acceptor, context).await;
     }
+    // A TLS record starts with 0x16; an HTTP request line with its method.
+    if prefix[..read].first().is_some_and(u8::is_ascii_alphabetic) {
+        return handle_plain_http_connection(stream, context, deadline).await;
+    }
 
     if let Some(sni) = peek_client_hello_sni(&stream, deadline).await? {
         let host = normalize_host(&sni);
-        if !context.routes.contains_key(&host) {
+        if !route_host_is_routed(&context.routes, &host) {
             if let Some(guard) = &context.collection_mode {
                 guard.refuse_connect(&host);
                 return Ok(());
@@ -1413,15 +1510,89 @@ async fn handle_tcp_mitm_connection(
     handle_raw_tls_connection(stream, acceptor, context).await
 }
 
-/// Relay a raw TLS connection, unread, to `port` of `host`.
-async fn relay_unrouted_tls(mut downstream: TcpStream, host: &str, port: u16) -> Result<()> {
+/// One plain-HTTP/1.1 request on the local listener: an endpoint of a
+/// launch's own that serves plain HTTP, such as a local backend, is captured
+/// like any other (specs/LLM-Request-Capture.md § "When capture runs: the
+/// default and the opt-outs": "A plain-HTTP endpoint, such as a local
+/// backend, is proxied the same way").
+///
+/// The request comes from an environment proxy (`HTTP_PROXY`), with an
+/// absolute-form target (RFC 9112 §3.2.2), or from a connection redirected by
+/// its destination, with an origin-form target and a `Host`. Its host and
+/// port (80 when none is named) are read without consuming anything. When a
+/// route with a plain-HTTP upstream takes them, the request is served as a
+/// routed request and captured. Otherwise it is relayed unread to that host
+/// and port, as an unrouted `CONNECT` is tunnelled, so the agent's other
+/// plain-HTTP traffic still works; collection mode refuses it instead.
+async fn handle_plain_http_connection(
+    mut stream: TcpStream,
+    context: MitmProxyContext,
+    deadline: tokio::time::Instant,
+) -> Result<()> {
+    let mut head = vec![0_u8; MAX_HEADER_BYTES];
+    let read = peek_until(
+        &stream,
+        &mut head,
+        deadline,
+        "a plain HTTP request's head",
+        |bytes| find_header_end(bytes).is_some(),
+    )
+    .await?;
+    let (host, port) = plain_http_request_authority(&head[..read])
+        .ok_or_else(|| anyhow!("plain HTTP request names no host"))?;
+    let port = port.unwrap_or(80);
+    let routed =
+        lookup_route(&context.routes, &host, Some(port)).is_some_and(route_upstream_is_plain_http);
+    if !routed {
+        if let Some(guard) = &context.collection_mode {
+            guard.refuse_connect(&host);
+            return Ok(());
+        }
+        return relay_unrouted(stream, &host, port, "plain HTTP").await;
+    }
+    let mut request = read_http11_request(&mut stream).await?;
+    request.target = origin_form_target(&request.target);
+    request.host = host_and_port_key(&host, port);
+    handle_http11_request(&mut stream, request, context).await
+}
+
+/// The host and port a plain-HTTP request head names: the authority of an
+/// absolute-form `http://` target, else its `Host` header.
+fn plain_http_request_authority(head: &[u8]) -> Option<(String, Option<u16>)> {
+    let end = find_header_end(head)?;
+    let text = std::str::from_utf8(&head[..end]).ok()?;
+    let mut lines = text.split("\r\n");
+    let target = lines.next()?.split_whitespace().nth(1)?;
+    if let Some(rest) = target.strip_prefix("http://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+        return (!authority.is_empty()).then(|| authority_host_and_port(authority));
+    }
+    lines
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.trim().eq_ignore_ascii_case("host"))
+        .map(|(_, value)| authority_host_and_port(value))
+        .filter(|(host, _)| !host.is_empty())
+}
+
+/// Relay a connection of `kind`, unread, to `port` of `host`.
+async fn relay_unrouted(
+    mut downstream: TcpStream,
+    host: &str,
+    port: u16,
+    kind: &str,
+) -> Result<()> {
     let mut upstream = TcpStream::connect((host, port))
         .await
-        .with_context(|| format!("connect unrouted TLS host {host}:{port}"))?;
+        .with_context(|| format!("connect unrouted {kind} host {host}:{port}"))?;
     tokio::io::copy_bidirectional(&mut downstream, &mut upstream)
         .await
-        .with_context(|| format!("relay unrouted TLS connection to {host}:{port}"))?;
+        .with_context(|| format!("relay unrouted {kind} connection to {host}:{port}"))?;
     Ok(())
+}
+
+/// Relay a raw TLS connection, unread, to `port` of `host`.
+async fn relay_unrouted_tls(downstream: TcpStream, host: &str, port: u16) -> Result<()> {
+    relay_unrouted(downstream, host, port, "TLS").await
 }
 
 /// The largest ClientHello [`peek_client_hello_sni`] waits for: one TLS
@@ -3699,10 +3870,12 @@ where
         write_error_response(stream, 421, "Misdirected Request").await?;
         return Ok(());
     }
-    let route = context
-        .routes
-        .get(&origin_host)
-        .ok_or_else(|| anyhow!("no MITM route configured for host {}", origin_host))?;
+    let route = lookup_route(
+        &context.routes,
+        &origin_host,
+        authority_host_and_port(&request.host).1,
+    )
+    .ok_or_else(|| anyhow!("no MITM route configured for host {}", origin_host))?;
     let (mut upstream_url, inference_endpoint) =
         upstream_url_for_request(route, &origin_host, &request.method, &request.target)?;
     if let Some(hooks) = &context.upstream_hooks {
@@ -4185,10 +4358,12 @@ async fn handle_h2_request(
             .context("send h2 misdirected-request response")?;
         return Ok(());
     }
-    let route = context
-        .routes
-        .get(&origin_host)
-        .ok_or_else(|| anyhow!("no MITM route configured for host {}", origin_host))?;
+    let route = lookup_route(
+        &context.routes,
+        &origin_host,
+        authority_host_and_port(authority).1,
+    )
+    .ok_or_else(|| anyhow!("no MITM route configured for host {}", origin_host))?;
     let (mut upstream_url, inference_endpoint) =
         upstream_url_for_request(route, &origin_host, &method, target)?;
     if let Some(hooks) = &context.upstream_hooks {
@@ -10719,6 +10894,277 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn plain_route(upstream: &str) -> MitmRoute {
+        MitmRoute {
+            upstream_base_url: upstream.to_string(),
+            custom_backend_base_url: None,
+        }
+    }
+
+    /// A route may name a port (an endpoint of a launch's own, HL24): a
+    /// request to that host and port takes it, and any other port of the
+    /// host falls back to the route keyed by the host alone.
+    #[test]
+    fn a_route_with_a_port_is_taken_before_the_hosts_own_route() {
+        let routes = HashMap::from([
+            (
+                route_key("127.0.0.1:8080"),
+                plain_route("http://127.0.0.1:8080"),
+            ),
+            (
+                route_key("127.0.0.1"),
+                plain_route("https://api.anthropic.com"),
+            ),
+            (route_key("[::1]:9000"), plain_route("http://[::1]:9000")),
+            (
+                route_key("Inference.Test.:8443"),
+                plain_route("https://inference.test:8443"),
+            ),
+        ]);
+        let upstream = |host: &str, port: Option<u16>| {
+            lookup_route(&routes, host, port).map(|route| route.upstream_base_url.as_str())
+        };
+        assert_eq!(
+            upstream("127.0.0.1", Some(8080)),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(
+            upstream("127.0.0.1", Some(9000)),
+            Some("https://api.anthropic.com")
+        );
+        assert_eq!(
+            upstream("127.0.0.1", None),
+            Some("https://api.anthropic.com")
+        );
+        assert_eq!(upstream("::1", Some(9000)), Some("http://[::1]:9000"));
+        assert_eq!(
+            upstream("inference.test", Some(8443)),
+            Some("https://inference.test:8443")
+        );
+        assert_eq!(upstream("inference.test", Some(443)), None);
+        assert_eq!(upstream("inference.test", None), None);
+        assert!(route_host_is_routed(&routes, "inference.test"));
+        assert!(!route_host_is_routed(&routes, "other.test"));
+        assert_eq!(
+            authority_host_and_port("127.0.0.1:8080"),
+            ("127.0.0.1".into(), Some(8080))
+        );
+        assert_eq!(
+            authority_host_and_port("[::1]:9000"),
+            ("::1".into(), Some(9000))
+        );
+        assert_eq!(
+            authority_host_and_port("Example.COM"),
+            ("example.com".into(), None)
+        );
+    }
+
+    /// A `CONNECT` to the host and port of a route with a port is
+    /// intercepted; the same host on another port is tunnelled.
+    #[test]
+    fn connect_to_a_routes_host_and_port_is_intercepted() {
+        let routes = HashMap::from([(
+            route_key("inference.test:8443"),
+            plain_route("https://inference.test:8443"),
+        )]);
+        let decide = |target| decide_connect(&routes, target, ConnectPolicy::TunnelUnrouted);
+        assert_eq!(
+            decide("inference.test:8443").unwrap(),
+            ConnectDecision::Intercept
+        );
+        assert_eq!(
+            decide("inference.test:443").unwrap(),
+            ConnectDecision::Tunnel
+        );
+    }
+
+    /// A one-request HTTP/1.1 server on loopback: it answers `reply` and
+    /// hands back the request bytes it read.
+    async fn one_request_server(
+        reply: &'static str,
+    ) -> (SocketAddr, tokio::task::JoinHandle<Vec<u8>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind server");
+        let addr = listener.local_addr().expect("server address");
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut seen = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            loop {
+                let read = stream.read(&mut chunk).await.expect("read request");
+                seen.extend_from_slice(&chunk[..read]);
+                let text = String::from_utf8_lossy(&seen).to_string();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let length = text[..end]
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    if seen.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+                if read == 0 {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            stream.write_all(response.as_bytes()).await.expect("write response");
+            stream.shutdown().await.ok();
+            seen
+        });
+        (addr, task)
+    }
+
+    /// A capture listener with `routes` on loopback, and its capture feed.
+    async fn plain_http_capture_listener(
+        routes: HashMap<String, MitmRoute>,
+        temp: &Path,
+    ) -> (
+        SocketAddr,
+        broadcast::Receiver<MitmCapture>,
+        tokio::task::JoinHandle<Result<()>>,
+    ) {
+        let ca = generate_ca("plain-http-test-ca").expect("generate ca");
+        let (ca_cert_path, ca_key_path) = write_ca_to_dir(&ca, temp).expect("write ca");
+        let (capture_tx, capture_rx) = broadcast::channel(16);
+        let mitm = TlsMitmProxy::bind(TlsMitmConfig {
+            listen_addr: "127.0.0.1:0".parse().expect("listen addr"),
+            ca_cert_path,
+            ca_key_path,
+            routes,
+            upstream_ca_cert_path: None,
+            enable_http2: false,
+            capture_tx: Some(capture_tx),
+            event_tx: None,
+            request_shield_runtime: None,
+            response_rehydrator: None,
+            telemetry: None,
+            shield_event_tx: None,
+            pattern_event_tx: None,
+            allowlist: None,
+            plaintext_artifacts: None,
+            credential_broker: None,
+            request_record_tee: None,
+            capture_attribution: CaptureAttribution::default(),
+            account_cache: AccountCacheCapture::default(),
+            monitor_bootstrap: None,
+            spend_gate: None,
+            notification_injector: None,
+            task_tracker: None,
+            collection_mode: None,
+        })
+        .await
+        .expect("bind mitm");
+        let addr = mitm.local_addr().expect("mitm addr");
+        (addr, capture_rx, tokio::spawn(mitm.run()))
+    }
+
+    /// Send `request` to `listener` on a fresh connection and read the whole
+    /// answer.
+    async fn send_plain(listener: SocketAddr, request: String) -> String {
+        let mut stream = TcpStream::connect(listener).await.expect("connect listener");
+        stream.write_all(request.as_bytes()).await.expect("write request");
+        let mut answer = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            stream.read_to_end(&mut answer),
+        )
+        .await
+        .expect("answer timed out")
+        .expect("read answer");
+        String::from_utf8_lossy(&answer).to_string()
+    }
+
+    /// A plain-HTTP endpoint of a launch's own (LRC § "A launch with its own
+    /// endpoint is captured": "A plain-HTTP endpoint, such as a local
+    /// backend, is proxied the same way"): a request for its host and port
+    /// reaches the listener either as an environment proxy's absolute-form
+    /// request or as a redirected connection's origin-form one, is forwarded
+    /// to the endpoint and is captured.
+    #[tokio::test]
+    async fn a_plain_http_request_for_a_routed_endpoint_is_forwarded_and_captured() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let body = r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#;
+        for absolute_form in [true, false] {
+            let (endpoint, endpoint_task) = one_request_server(r#"{"id":"chatcmpl-1"}"#).await;
+            let routes = HashMap::from([(
+                route_key(&endpoint.to_string()),
+                plain_route(&format!("http://{endpoint}")),
+            )]);
+            let (listener, mut captures, mitm_task) =
+                plain_http_capture_listener(routes, temp.path()).await;
+            let target = if absolute_form {
+                format!("http://{endpoint}/v1/chat/completions")
+            } else {
+                "/v1/chat/completions".to_string()
+            };
+            let answer = send_plain(
+                listener,
+                format!(
+                    "POST {target} HTTP/1.1\r\nhost: {endpoint}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+            .await;
+            assert!(
+                answer.starts_with("HTTP/1.1 200"),
+                "absolute_form={absolute_form}: {answer}"
+            );
+            // The listener re-frames the endpoint's answer (chunked here), so the
+            // body is somewhere after the head, not necessarily at the end.
+            assert!(answer.contains(r#"{"id":"chatcmpl-1"}"#), "{answer}");
+            let seen = String::from_utf8(endpoint_task.await.expect("endpoint task")).unwrap();
+            assert!(
+                seen.starts_with("POST /v1/chat/completions HTTP/1.1"),
+                "{seen}"
+            );
+            assert!(seen.ends_with(body), "{seen}");
+            let capture = tokio::time::timeout(std::time::Duration::from_secs(5), captures.recv())
+                .await
+                .expect("capture timed out")
+                .expect("capture");
+            assert_eq!(capture.path, "/v1/chat/completions");
+            assert_eq!(capture.status, 200);
+            mitm_task.abort();
+        }
+    }
+
+    /// A plain-HTTP request for a host and port that no plain-HTTP route
+    /// names is relayed to it unchanged and not captured, as an unrouted
+    /// `CONNECT` is tunnelled: an environment proxy set for a plain endpoint
+    /// carries the agent's other plain-HTTP traffic too. A route whose
+    /// upstream is HTTPS (a provider's production host) does not take a
+    /// plain request: it is never upgraded to the provider.
+    #[tokio::test]
+    async fn a_plain_http_request_for_an_unrouted_host_is_relayed_unchanged() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (other, other_task) = one_request_server("other").await;
+        let routes = HashMap::from([(
+            route_key("127.0.0.1"),
+            plain_route("https://unused.invalid"),
+        )]);
+        let (listener, mut captures, mitm_task) =
+            plain_http_capture_listener(routes, temp.path()).await;
+        let request = format!("GET http://{other}/status HTTP/1.1\r\nhost: {other}\r\n\r\n");
+        let answer = send_plain(listener, request.clone()).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(answer.ends_with("other"), "{answer}");
+        let seen = String::from_utf8(other_task.await.expect("other task")).unwrap();
+        assert_eq!(seen, request);
+        assert!(
+            captures.try_recv().is_err(),
+            "an unrouted request is not captured"
+        );
+        mitm_task.abort();
     }
 
     #[tokio::test]
