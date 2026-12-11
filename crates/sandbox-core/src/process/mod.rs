@@ -199,6 +199,11 @@ struct LaunchOptions {
     /// namespace and a writable `cgroup2` mount, so a sandbox can run inside
     /// it (see [`ProcessManager::with_nested_cgroup_delegation`]).
     nested_cgroup: Option<NestedCgroupPlacement>,
+    /// This crate's unit tests only: the credential store whose hiding fails
+    /// as a failed mount would (see
+    /// [`ProcessManager::with_credential_hide_failure`]).
+    #[cfg(test)]
+    credential_hide_failure: Option<std::path::PathBuf>,
 }
 
 /// Everything computed in the parent before forking that the children need.
@@ -1382,6 +1387,20 @@ impl ProcessManager {
             launch_options: LaunchOptions::default(),
             workload_observer: None,
         }
+    }
+
+    /// This crate's unit tests only: make hiding the credential store at
+    /// `path` fail at the point where its mount is made, as a failed mount
+    /// would, so a test can prove that the launch then fails closed instead
+    /// of starting a workload that can read the store. A real failure cannot
+    /// be provoked on demand: the root of a fresh mount namespace can cover
+    /// any existing path. The setting travels to the setup helper with the
+    /// rest of the manager (see `setup_helper`), which is the same test
+    /// binary, so it exists on both sides.
+    #[cfg(test)]
+    pub(crate) fn with_credential_hide_failure(mut self, path: std::path::PathBuf) -> Self {
+        self.launch_options.credential_hide_failure = Some(path);
+        self
     }
 
     /// Let the workload start sandboxes of its own
@@ -2842,10 +2861,10 @@ impl ProcessManager {
         self.mount_private_dev_shm(&plan)?;
         let mounted_overlays = self.mount_ephemeral_overlays(&plan)?;
 
-        // Hide sensitive directories (SSH keys, credentials, etc.) by mounting
-        // empty tmpfs filesystems over them. This prevents processes inside the
-        // sandbox from accessing secrets that might exist on the host.
-        self.hide_sensitive_paths(child_env.get("HOME").map(std::ffi::OsStr::to_os_string))?;
+        // Hide the user's credential stores (SSH and GPG keys, cloud
+        // credentials) behind empty mounts, so the workload cannot read the
+        // secrets in them. A store that cannot be hidden aborts the launch.
+        self.hide_sensitive_paths(child_env.get("HOME"), &mounted_overlays)?;
 
         // Hide Agent Harbor's own state: databases, key files, recordings and
         // the vault (`Sensitive-Data-Sources.md` § "Session availability"),
@@ -3198,10 +3217,12 @@ impl ProcessManager {
         Ok(())
     }
 
-    /// Hide sensitive directories by mounting empty tmpfs filesystems over them.
-    ///
-    /// This prevents processes inside the sandbox from accessing secrets that might
-    /// exist on the host filesystem. The following paths are protected:
+    /// Hide the user's credential stores under `HOME` (SSH and GPG keys,
+    /// cloud CLI credentials) behind empty mounts: an empty tmpfs over a
+    /// directory, `/dev/null` over anything else ([`Self::hide_carrying`]),
+    /// carrying this sandbox's own mounts and `mounted_overlays` across, so
+    /// that a workspace inside a hidden directory stays reachable. The
+    /// stores are:
     /// - `~/.ssh` - SSH private keys and known_hosts
     /// - `~/.gnupg` - GPG keys
     /// - `~/.aws` - AWS credentials
@@ -3209,67 +3230,77 @@ impl ProcessManager {
     /// - `~/.kube` - Kubernetes credentials
     /// - `~/.docker` - Docker credentials
     ///
-    /// For each path that exists, we mount an empty tmpfs over it. This makes the
-    /// directory appear empty from inside the sandbox while preserving the original
-    /// contents on the host.
+    /// Only this sandbox's view is covered; the host's files are untouched.
+    ///
+    /// Fails closed (`Local-Sandboxing-on-Linux.md` § 5.2: "Default-deny
+    /// access to known sensitive locations"): a store that exists and cannot
+    /// be hidden aborts the launch with an error naming it, as
+    /// [`Self::hide_agent_harbor_state`] does for Agent Harbor's own state.
+    /// It used to be logged at debug level and skipped, which started a
+    /// workload that could read the store. A store that does not exist has
+    /// nothing to cover and is skipped.
     ///
     /// `home` is the caller's `HOME`, taken from the workload's starting
-    /// environment (see [`ChildEnv`]).
-    fn hide_sensitive_paths(&self, home: Option<std::ffi::OsString>) -> Result<()> {
-        use std::path::Path;
-
-        let Some(home) = home.and_then(|h| h.into_string().ok()) else {
-            debug!("HOME not set, skipping sensitive path protection");
+    /// environment (see [`ChildEnv`]); without an absolute one no store can
+    /// be named, and nothing is hidden.
+    fn hide_sensitive_paths(
+        &self,
+        home: Option<&std::ffi::OsStr>,
+        mounted_overlays: &[std::path::PathBuf],
+    ) -> Result<()> {
+        let Some(home) = home.map(std::path::Path::new).filter(|home| home.is_absolute()) else {
+            debug!("HOME is unset or relative; no credential store to hide");
             return Ok(());
         };
-
-        // List of sensitive directories relative to home
-        // These contain credentials, keys, and other secrets that should not
-        // be accessible inside the sandbox
-        let sensitive_paths = [
-            ".ssh",           // SSH keys
-            ".gnupg",         // GPG keys
-            ".aws",           // AWS credentials
-            ".config/gcloud", // Google Cloud credentials
-            ".kube",          // Kubernetes credentials
-            ".docker",        // Docker credentials
+        const CREDENTIAL_STORES: [&str; 6] = [
+            ".ssh",
+            ".gnupg",
+            ".aws",
+            ".config/gcloud",
+            ".kube",
+            ".docker",
         ];
-
-        let mut protected_count = 0;
-        for rel_path in &sensitive_paths {
-            let full_path = format!("{}/{}", home, rel_path);
-            let path = Path::new(&full_path);
-
-            // Only protect paths that exist
+        let mut carry = self.sandbox_mount_targets();
+        carry.extend(mounted_overlays.iter().cloned());
+        let mut hidden = 0usize;
+        for relative in CREDENTIAL_STORES {
+            let path = home.join(relative);
             if !path.exists() {
                 continue;
             }
-
-            // Mount an empty tmpfs over the sensitive directory
-            // This makes it appear empty from inside the sandbox
-            match mount(
-                Some("tmpfs"),
-                full_path.as_str(),
-                Some("tmpfs"),
-                MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
-                Some("size=1k,mode=0700"),
-            ) {
-                Ok(()) => {
-                    debug!("Protected sensitive path: {}", full_path);
-                    protected_count += 1;
-                }
-                Err(e) => {
-                    // Not a fatal error - some paths might fail if they're not directories
-                    debug!("Could not protect {}: {} (non-fatal)", full_path, e);
-                }
-            }
+            self.hide_credential_store(&path, &carry)?;
+            hidden += 1;
         }
-
-        if protected_count > 0 {
-            debug!("Protected {} sensitive directories", protected_count);
-        }
-
+        debug!(hidden, "credential stores hidden");
         Ok(())
+    }
+
+    /// Hide the credential store at `path` for
+    /// [`Self::hide_sensitive_paths`]; the error names the store.
+    fn hide_credential_store(
+        &self,
+        path: &std::path::Path,
+        carry: &[std::path::PathBuf],
+    ) -> Result<()> {
+        // This crate's unit tests only: the failure a test asked for, at the
+        // point where the mount would be made.
+        #[cfg(test)]
+        let hidden = if self.launch_options.credential_hide_failure.as_deref() == Some(path) {
+            Err(Error::Execution(
+                "mount failure injected by the test".to_string(),
+            ))
+        } else {
+            self.hide_carrying(path, "0700", carry)
+        };
+        #[cfg(not(test))]
+        let hidden = self.hide_carrying(path, "0700", carry);
+        hidden.map_err(|e| {
+            Error::Execution(format!(
+                "failed to hide the credential store {}: {e}; refusing to start a sandbox \
+                 that could read it",
+                path.display()
+            ))
+        })
     }
 
     /// Hide Agent Harbor's sensitive state
@@ -3296,10 +3327,10 @@ impl ProcessManager {
     /// that exists is covered on its own: directories by an empty tmpfs and
     /// files by `/dev/null`, carrying this sandbox's own mounts across, so
     /// the session's read-write `recordings/<session>/artifacts` directory
-    /// stays reachable while every other recording is hidden. Unlike the
-    /// `~/.ssh`-style list above, a failure here aborts the launch: running a
-    /// session that can read the history key is not an acceptable
-    /// degradation.
+    /// stays reachable while every other recording is hidden. As with the
+    /// credential stores ([`Self::hide_sensitive_paths`]), a failure here
+    /// aborts the launch: running a session that can read the history key is
+    /// not an acceptable degradation.
     fn hide_agent_harbor_state(
         &self,
         child_env: &ChildEnv,

@@ -786,6 +786,176 @@ fn test_sandbox_secrets_protection() {
     }
 }
 
+/// The process configuration of a full-sandbox test launch running
+/// `sh -c script`, with the defaults every launch test here uses.
+fn sandbox_test_config(script: String) -> ProcessConfig {
+    ProcessConfig {
+        command: vec!["sh".to_string(), "-c".to_string(), script],
+        working_dir: None,
+        env: vec![],
+        tmpfs_size: None,
+        net_isolation: true,
+        allow_internet: false,
+        agentharborfs_overlay: None,
+        agentharborfs_interpose_runtime_dir: None,
+        allow_containers: false,
+        init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
+    }
+}
+
+/// Every namespace a full sandbox unshares (the time namespace aside).
+fn sandbox_test_namespaces() -> NamespaceConfig {
+    NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: true,
+        ipc_ns: true,
+        net_ns: true,
+        time_ns: false,
+        uid_map: None,
+        gid_map: None,
+    }
+}
+
+/// What a launch run by [`run_capturing`] printed and how it ended.
+struct CapturedRun {
+    status: crate::Result<std::process::ExitStatus>,
+    stdout: String,
+    stderr: String,
+}
+
+impl CapturedRun {
+    fn succeeded(&self) -> bool {
+        self.status.as_ref().is_ok_and(std::process::ExitStatus::success)
+    }
+}
+
+impl std::fmt::Display for CapturedRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "status: {:?}\n--- stdout ---\n{}--- stderr ---\n{}",
+            self.status, self.stdout, self.stderr
+        )
+    }
+}
+
+/// Run `manager`'s command to completion with its standard output and error
+/// captured in (unlinked) files, so a test can tell a refused launch (one
+/// `agent-harbor sandbox: ...` line on stderr, the workload never started)
+/// from a workload that ran and failed.
+fn run_capturing(manager: &ProcessManager) -> CapturedRun {
+    use std::io::{Read as _, Seek as _};
+    use std::os::fd::AsRawFd as _;
+    let mut stdout = tempfile::tempfile().expect("stdout capture file");
+    let mut stderr = tempfile::tempfile().expect("stderr capture file");
+    let stdio = crate::process::ChildStdio {
+        stdin: None,
+        stdout: Some(stdout.as_raw_fd()),
+        stderr: Some(stderr.as_raw_fd()),
+    };
+    let status = manager.launch(&stdio).and_then(|launched| manager.reap(launched));
+    let read = |file: &mut std::fs::File| {
+        let mut text = String::new();
+        file.seek(std::io::SeekFrom::Start(0)).expect("rewind a capture file");
+        file.read_to_string(&mut text).expect("read a capture file");
+        text
+    };
+    let stdout = read(&mut stdout);
+    let stderr = read(&mut stderr);
+    CapturedRun {
+        status,
+        stdout,
+        stderr,
+    }
+}
+
+/// `Local-Sandboxing-on-Linux.md` § 5.2 ("Default-deny access to known
+/// sensitive locations"), the fail-closed half: when a credential store in
+/// the user's home cannot be hidden, the sandbox refuses to start. The
+/// workload never runs, so it never reads the store, and the refusal names
+/// the store on the sandbox's stderr (`agent-harbor sandbox: ...`). Before
+/// the fix a failed hide was logged at debug level and the workload ran with
+/// the store readable (issue
+/// `2026-12-10-the-linux-sandbox-hides-only-six-credential-directories-so-password-and-keyring-stores-and-plaintext-credential-files-stay-readable`).
+///
+/// The root of a fresh mount namespace can cover any existing path, so the
+/// failure is injected where the mount would be made
+/// ([`ProcessManager::with_credential_hide_failure`], this crate's tests
+/// only). The control is the same launch without the injected failure: it
+/// runs, and the store reads as empty in it, so the refusal is the injected
+/// failure's and not some other setup error's.
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_fails_closed_when_a_credential_hide_fails() {
+    let mut log = TestLog::new("test_sandbox_fails_closed_when_a_credential_hide_fails");
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let user_env = ScratchUserEnv::new();
+    let ssh = user_env.home().join(".ssh");
+    std::fs::create_dir_all(&ssh).expect("fixture ~/.ssh");
+    std::fs::write(ssh.join("id_fixture"), b"FIXTURE-KEY").expect("fixture key");
+    let script = format!(
+        "echo WORKLOAD-RAN; cat '{}' 2>/dev/null; exit 0",
+        ssh.join("id_fixture").display()
+    );
+    let manager = || {
+        ProcessManager::with_config(sandbox_test_config(script.clone()))
+            .with_namespace_config(sandbox_test_namespaces())
+    };
+
+    let control = run_capturing(&manager());
+    log.record(format_args!("control launch:\n{control}"));
+    assert!(
+        control.succeeded(),
+        "the control launch failed; see the test log"
+    );
+    assert!(
+        control.stdout.contains("WORKLOAD-RAN"),
+        "the control workload did not run; see the test log"
+    );
+    assert!(
+        !control.stdout.contains("FIXTURE-KEY"),
+        "{} is readable in the control launch; see the test log",
+        ssh.display()
+    );
+
+    let refused = run_capturing(&manager().with_credential_hide_failure(ssh.clone()));
+    log.record(format_args!(
+        "launch whose hide of {} fails:\n{refused}",
+        ssh.display()
+    ));
+    assert!(
+        !refused.succeeded(),
+        "the launch went on although {} could not be hidden; see the test log",
+        ssh.display()
+    );
+    assert!(
+        !refused.stdout.contains("WORKLOAD-RAN") && !refused.stdout.contains("FIXTURE-KEY"),
+        "the workload ran although {} could not be hidden; see the test log",
+        ssh.display()
+    );
+    let ssh_text = ssh.to_string_lossy();
+    assert!(
+        refused
+            .stderr
+            .lines()
+            .any(|line| line.starts_with("agent-harbor sandbox: ") && line.contains(&*ssh_text)),
+        "the refusal does not name {} on stderr; see the test log",
+        ssh.display()
+    );
+    // The store itself is untouched on the host.
+    assert_eq!(
+        std::fs::read(ssh.join("id_fixture")).expect("host read"),
+        b"FIXTURE-KEY"
+    );
+}
+
 /// SDS1: Agent Harbor's own state is hidden inside the sandbox
 /// (`Sensitive-Data-Sources.md` § "Session availability"). With `AH_HOME`
 /// pointing at a fixture state root, the daemon database and the history key
