@@ -4,7 +4,7 @@
   :PROPERTIES:
   :status: open
   :recorded: 2026-12-10
-  :observed_in: agent-harbor branch claude/minimax-mavis-region (fix ce5e0db53 on agents 3453e7f22)
+  :observed_in: agent-harbor agents 3453e7f22 with the fix "fix(ah-agents): set MAVIS_REGION from the account's region on every mcode run" and its review follow-up applied
   :area: crates/ah-credentials (account projection), crates/ah-rest-server/src/executor.rs, crates/ah-cli/src/agent_launchers.rs, crates/ah-agents/src/minimax_code.rs
   :kind: divergence
   :severity: medium
@@ -12,19 +12,23 @@
 
 * Observed
 
-  The MiniMax Code adapter now resolves each launch's region
-  (=MinimaxRegion::for_launch=) from =AH_MINIMAX_REGION=, in the launch's
-  =env_vars= first and then the launcher's own environment, and is =global=
-  when neither names one. From it, it sets =MAVIS_REGION= (=en= or =cn=) on
+  The MiniMax Code adapter now takes each launch's account region
+  (=MinimaxRegion::for_launch=) from =AH_MINIMAX_REGION= in the launch's own
+  =env_vars=, and only there: a value in the launcher's environment names no
+  account. With an account region it sets =MAVIS_REGION= (=en= or =cn=) on
   every =mcode= run and =--region= on =mcode login= / =mcode acp login=
-  (=prepare_login=).
+  (=prepare_login=, which nothing calls yet; M18 will). Without one it keeps
+  a launch-level =MAVIS_REGION=, then an inherited one, and sets =en= only
+  when neither exists.
 
   Nothing sets =AH_MINIMAX_REGION=. The account's region lives in its sealed
   companions (=region=, =ah_subscriptions::coding_plan::MINIMAX_REGION_COMPANION=,
   read by =KeyPlan::is_china_region= in =crates/ah-credentials/src/onboarding.rs=),
-  and no projection exports it. So every launch, including one for an account
-  sealed with =region=cn= (under =minimax-cn-coding-plan=), runs as =global=:
-  =MAVIS_REGION=en=, the international services.
+  and no projection exports it. So a launch for an account sealed with
+  =region=cn= (under =minimax-cn-coding-plan=) runs as =global=
+  (=MAVIS_REGION=en=, the international services, with a China key) unless
+  the operator sets =MAVIS_REGION=cn= themselves. Before the fix such a launch
+  reached China by accident, since unset meant China.
 
   Even an exported value would not reach the adapter on the recorded path:
   =crates/ah-cli/src/agent_launchers.rs= forwards only
@@ -81,4 +85,4 @@
     ("Acquisition (region-explicit browser login)"), whose login would call
     =MinimaxCodeAgent::prepare_login=.
   - The fix that made the adapter set =MAVIS_REGION=: "fix(ah-agents): set
-    MAVIS_REGION from the account's region on every mcode run" (ce5e0db53).
+    MAVIS_REGION from the account's region on every mcode run".
