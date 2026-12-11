@@ -3583,6 +3583,44 @@ test-zfs-test-delegation:
 test-zfs-privilege-fallback:
     @scripts/tests/test-zfs-privilege-fallback.sh
 
+# Verify that start-ah-fs-snapshots-daemon.sh gives the root test daemon the
+# fixed root PATH (root-owned system directories only), never the caller's
+# dev-shell PATH with the checkout's dev-bin, using stand-ins for sudo,
+# systemd-run and the daemon (Linux only; nothing is launched).
+test-root-daemon-path:
+    scripts/tests/test-root-daemon-path.sh
+
+# Verify that start-ah-fs-snapshots-daemon.sh sets an earlier run's leftovers
+# at the FUSE mount point aside without following symlinks planted under the
+# set-aside names or at the mount point, and, run as root, as the developer
+# (scripts/lib/stale-mount-point.sh; Linux only, in a temporary directory).
+test-stale-mount-point:
+    scripts/tests/test-stale-mount-point.sh
+
+# Verify that cleanup-test-filesystems.sh's root removal of the shared
+# $HOME/.cache/agent-harbor refuses a $HOME/.cache or cache directory that is,
+# or becomes while sudo waits, a symlink (scripts/lib/remove-cache-dir.sh; in
+# a temporary directory, with stand-ins for rm and sudo).
+test-remove-cache-dir:
+    scripts/tests/test-remove-cache-dir.sh
+
+# Verify that the sudoers installers' root steps (scripts/lib/root-owned-install.sh)
+# run no tool from the caller's PATH, and install, verify and remove the
+# root-owned copies as documented (in a temporary directory, with planted tools
+# and a sudo stand-in; the install cases need root and are skipped otherwise).
+test-root-owned-install:
+    scripts/tests/test-root-owned-install.sh
+
+# Verify that the daemon start/stop scripts, run as root the way the
+# agent-iteration sudoers drop-in runs their root-owned copies, never read,
+# write or signal anything named by a path in the developer's directories:
+# records live in root's state directory, developer-side steps run as the
+# developer, and only the installed daemon binary's root process is signalled
+# (in a temporary directory, with stand-ins for systemd-run, systemctl, sudo
+# and the daemon; needs root and is skipped otherwise; Linux only).
+test-root-daemon-records:
+    scripts/tests/test-root-daemon-records.sh
+
 # Verify that the test-suite wrapper hands Windows tests a PATH cmd.exe can
 # still search: duplicates and missing entries dropped, order and lookups
 # kept (scripts/lib/windows-search-path.sh). The identity elsewhere.
@@ -3895,37 +3933,55 @@ user-fuse-setup:
     {{ if os_family() == "windows" { "echo 'FUSE passthrough is Linux-only; no setup needed on Windows.'" } else { "cargo build --quiet --release -p ah-cli && " + target_dir + "/release/ah system check-fuse-passthrough" } }}
 
 # Install a worktree-scoped sudoers drop-in that lets the current user
-# (or, equivalently, an AI coding agent acting on their behalf) restart
-# the ah-fs-snapshots-daemon without re-entering their password.  The
-# drop-in name embeds this worktree's workspace identifier (the same
-# one the daemon uses for its socket path), so multiple worktrees can
-# co-exist with independent rules.
+# (or, equivalently, an AI coding agent acting on their behalf) start,
+# stop and restart this worktree's ah-fs-snapshots-daemon without
+# re-entering their password.  The drop-in names only root-owned copies
+# installed in /usr/local/libexec/agent-harbor/iteration-<workspace-id>/
+# (the lifecycle scripts, everything they source, and the release
+# binaries built here), never a file in the checkout or its build
+# directory, which any process running as you could rewrite.  The
+# drop-in and directory names embed this worktree's workspace identifier
+# (the one in the daemon's socket path), so worktrees keep independent
+# rules.  Asks for your password.
 #
-# After running this once, the following commands work without a
-# password prompt:
-#   sudo scripts/start-ah-fs-snapshots-daemon.sh
-#   sudo scripts/stop-ah-fs-snapshots-daemon.sh
-#   sudo scripts/restart-ah-fs-snapshots-daemon.sh
+# After running this, the following commands work without a password:
+#   sudo /usr/local/libexec/agent-harbor/iteration-<workspace-id>/ah-iteration-daemon start
+#   sudo /usr/local/libexec/agent-harbor/iteration-<workspace-id>/ah-iteration-daemon stop
+#   sudo /usr/local/libexec/agent-harbor/iteration-<workspace-id>/ah-iteration-daemon restart
+# They run the build installed here: rerun this recipe after rebuilding
+# the daemon (that password prompt approves the new build).
 #
-# Use `just disable-agent-iteration-on-daemon` to remove the drop-in.
+# Use `just disable-agent-iteration-on-daemon` to remove the drop-in and
+# the copies.
+#
+# NOT YET A SECURITY BOUNDARY: the root daemon this starts still lets any
+# process running as you get root through its own socket API (a FUSE mount
+# request that chowns any directory to you; a symlinked FUSE runtime
+# directory). Until the daemon confines mount points and runtime
+# directories in dev mode too, this drop-in amounts to passwordless root for
+# every process running as you.
+# See issues/2026-12-11-the-root-test-snapshots-daemon-writes-and-mounts-at-paths-in-the-developers-directories.org.
 enable-agent-iteration-on-daemon:
-    @cargo build --quiet --release -p ah-fs-snapshots-daemon
+    @cargo build --quiet --release --package ah-fs-snapshots-daemon --bins
+    @cargo build --quiet --release --package agentharborfs-fuse-host --features fuse
     @scripts/manage-agent-iteration-sudoers.sh enable
 
 # Remove the worktree-scoped sudoers drop-in installed by
-# `enable-agent-iteration-on-daemon`.  Idempotent.
+# `enable-agent-iteration-on-daemon`, then its root-owned copies.
+# Idempotent.
 disable-agent-iteration-on-daemon:
     @scripts/manage-agent-iteration-sudoers.sh disable
 
 # Install a sibling worktree-scoped sudoers drop-in granting
-# passwordless sudo for a narrow set of BPF / kernel-tracing tools —
-# `bpftrace`, `perf`, `bpftool`, `trace-cmd`, plus read-only `cat`,
-# `ls`, `dmesg` for `/proc/*` introspection.  Enables an AI coding
-# agent to attach kernel probes to the running `agentharborfs-fuse-host`
-# without re-authenticating for every probe attach, while keeping the
-# grant scoped to read-only kernel tracing.  See
-# `docs/contributors/how-to-debug-fuse-passthrough.md` for the
-# concrete probes used to debug the HostFs+passthrough EIO race.
+# passwordless use of a root-owned copy of scripts/ah-tracefs-kprobe.sh
+# (installed in /usr/local/libexec/agent-harbor/bpf-debug-<workspace-id>/;
+# kprobes on allowlisted FUSE functions only, reading no memory) and of
+# `dmesg` without arguments.  Lets an AI coding agent attach the kprobes
+# `docs/contributors/how-to-debug-fuse-passthrough.md` uses on the
+# running `agentharborfs-fuse-host` without re-authenticating for every
+# probe.  bpftrace, perf, bpftool, trace-cmd, cat and ls are not
+# granted: with open arguments each runs commands or reads any file as
+# root.  Run them with an interactive sudo.  Asks for your password.
 #
 # Complementary to `enable-agent-iteration-on-daemon`: that one lets
 # the agent restart the daemon; this one lets it inspect what the
@@ -3936,9 +3992,16 @@ enable-bpf-debug-on-daemon:
     @scripts/manage-bpf-debug-sudoers.sh enable
 
 # Remove the BPF-debug sudoers drop-in installed by
-# `enable-bpf-debug-on-daemon`.  Idempotent.
+# `enable-bpf-debug-on-daemon`, then its root-owned helper.  Idempotent.
 disable-bpf-debug-on-daemon:
     @scripts/manage-bpf-debug-sudoers.sh disable
+
+# Verify that the generated agent-iteration and BPF-debug sudoers drop-ins
+# name only root-owned installed copies with fixed arguments and keep no
+# environment (scripts/check_sudoers_dropins.py), and that the kprobe helper
+# refuses probes outside its allowlist. Needs no root; nothing is installed.
+test-sudoers-dropins:
+    python3 -m unittest scripts/test_check_sudoers_dropins.py
 
 # Run basic filesystem smoke tests against a mounted FUSE filesystem
 # Usage: just test-fuse-basic /mnt/agentharborfs
