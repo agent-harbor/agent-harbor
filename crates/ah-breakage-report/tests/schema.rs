@@ -478,3 +478,124 @@ fn test_bi1_field_rules_registry_and_consistency() {
         Err(rejection) => assert_eq!(rejection.reason(), RejectionReason::TimestampOutOfRange),
     }
 }
+
+/// A reason renders as its wire code (spec § Reject, never strip: the 422
+/// body names the reason code, and the client writes that code to its local
+/// log), so `Display` and `as_str` agree for every reason, and the codes are
+/// the snake_case spellings the spec lists.
+#[test]
+fn test_bi1_rejection_reasons_display_as_their_codes() {
+    let mut log = TestLog::create("test_bi1_rejection_reasons_display_as_their_codes");
+    for reason in RejectionReason::ALL {
+        let shown = reason.to_string();
+        log.line(format!("{reason:?}: {shown}"));
+        assert_eq!(shown, reason.as_str(), "{reason:?}; see {}", log.location());
+        assert!(
+            !shown.is_empty() && shown.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+            "{reason:?} is a snake_case code; see {}",
+            log.location()
+        );
+    }
+    // The rendered refusal carries the code too.
+    let rejection = refusal(&json!({"schema_version": 1}));
+    assert!(
+        rejection.to_string().contains(rejection.reason().as_str()),
+        "see {}",
+        log.location()
+    );
+}
+
+/// A negative or very large integer is still an integer (spec § Allow-list
+/// validation step 2: "a wrong JSON type … `invalid_type` (`1.0` is not an
+/// integer)"; "an integer `schema_version` other than `1` is
+/// `schema_version_unsupported`"; "`occurrences` outside 1, 10, 100, 1000 is
+/// `occurrences_out_of_range`"). Such values are refused for their value, not
+/// their type, while `1.0` stays a type error.
+#[test]
+fn test_bi1_integers_of_any_sign_or_size_are_judged_by_value() {
+    let mut log = TestLog::create("test_bi1_integers_of_any_sign_or_size_are_judged_by_value");
+    let cases = [
+        (
+            "schema_version",
+            json!(-1),
+            RejectionReason::SchemaVersionUnsupported,
+        ),
+        (
+            "schema_version",
+            json!(u64::MAX),
+            RejectionReason::SchemaVersionUnsupported,
+        ),
+        (
+            "occurrences",
+            json!(-10),
+            RejectionReason::OccurrencesOutOfRange,
+        ),
+        (
+            "occurrences",
+            json!(u64::MAX),
+            RejectionReason::OccurrencesOutOfRange,
+        ),
+        ("occurrences", json!(10.0), RejectionReason::InvalidType),
+    ];
+    for (member, value, expected) in cases {
+        let mut report = example_value();
+        report[member] = value.clone();
+        let rejection = refusal(&report);
+        log.line(format!(
+            "{member}={value}: {} at {:?}",
+            rejection.reason(),
+            rejection.pointer()
+        ));
+        assert_eq!(
+            rejection.reason(),
+            expected,
+            "{member}={value}; see {}",
+            log.location()
+        );
+        assert_eq!(
+            rejection.pointer(),
+            format!("/{member}"),
+            "see {}",
+            log.location()
+        );
+    }
+}
+
+/// String length bounds are inclusive (spec § Fields and § Registry: a
+/// version has at most three digits per component, so the longest release
+/// version, `999.999.999-alpha.99`, is 20 bytes; subsystem ids match
+/// `^[a-z][a-z0-9-]{0,31}$`, at most 32 bytes). A value at its bound is
+/// judged by its grammar and the registry; one byte over is `field_too_long`.
+#[test]
+fn test_bi1_string_length_bounds_are_inclusive() {
+    let mut log = TestLog::create("test_bi1_string_length_bounds_are_inclusive");
+    // The longest release version is a valid `app_version`.
+    let mut report = example_value();
+    report["client"]["app_version"] = json!("999.999.999-alpha.99");
+    let accepted = validate_value(&report);
+    log.line(format!(
+        "20-byte app_version: {:?}",
+        accepted.as_ref().err()
+    ));
+    assert!(accepted.is_ok(), "see {}", log.location());
+    // A 32-byte subsystem id fits the grammar: it is refused only because no
+    // such subsystem is registered. 33 bytes is too long.
+    let at_bound = format!("{}x", "invented-subsystem-at-the-bound");
+    let over = format!("{at_bound}y");
+    assert_eq!((at_bound.len(), over.len()), (32, 33));
+    for (subsystem, expected) in [
+        (at_bound, RejectionReason::UnregisteredSubsystem),
+        (over, RejectionReason::FieldTooLong),
+    ] {
+        let mut report = example_value();
+        report["subsystem"] = json!(subsystem);
+        let rejection = refusal(&report);
+        log.line(format!(
+            "{}-byte subsystem: {}",
+            subsystem.len(),
+            rejection.reason()
+        ));
+        assert_eq!(rejection.reason(), expected, "see {}", log.location());
+        assert_eq!(rejection.pointer(), "/subsystem");
+    }
+}
