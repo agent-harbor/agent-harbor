@@ -1250,4 +1250,108 @@ mod tests {
         let b = StallIncident::open("s", "deadlock");
         assert_ne!(a.intervention_id, b.intervention_id);
     }
+
+    /// Every event is stamped with the wall-clock time it was made at, in
+    /// Unix seconds. The bounds are read from the system clock here rather
+    /// than from the module's own helper, so a helper that stopped reading
+    /// the clock could not agree with itself.
+    #[test]
+    fn test_events_are_stamped_with_the_wall_clock() {
+        let unix_now = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("the clock is after the epoch")
+                .as_secs()
+        };
+        let before = unix_now();
+        let events = [
+            AntiHaltingEvent::diagnostic_started(123, 1),
+            AntiHaltingEvent::stall_detected("analysis_paralysis", 300),
+            StallIncident::open("sess", "interactive").resume_confirmed(),
+        ];
+        let after = unix_now();
+        for event in &events {
+            assert!(
+                (before..=after).contains(&event.timestamp()),
+                "{} stamped {}, outside the wall clock's {before}..={after}",
+                event.event_type(),
+                event.timestamp()
+            );
+        }
+    }
+
+    /// A broadcast is active while any of its destinations is, and inactive
+    /// once none is — including when it was given none at all.
+    #[test]
+    fn test_broadcast_emitter_is_inactive_once_every_destination_is() {
+        let (open_tx, open_rx) = mpsc::channel(1);
+        let open: Arc<dyn EventEmitter> = Arc::new(ChannelEventEmitter::new(open_tx));
+        let (closed_tx, closed_rx) = mpsc::channel(1);
+        drop(closed_rx);
+        let closed: Arc<dyn EventEmitter> = Arc::new(ChannelEventEmitter::new(closed_tx));
+
+        assert!(!BroadcastEventEmitter::new(Vec::new()).is_active());
+        assert!(!BroadcastEventEmitter::new(vec![Arc::clone(&closed)]).is_active());
+
+        let mut broadcast = BroadcastEventEmitter::new(vec![closed]);
+        broadcast.add_emitter(open);
+        assert!(broadcast.is_active(), "one destination is still open");
+        drop(open_rx);
+        assert!(!broadcast.is_active(), "every destination is gone");
+    }
+
+    /// The behavioural forwarder hands the channel the detectors' events and
+    /// nothing else: a resolution reaches it as one, while a ladder event, or
+    /// a detection the monitor did not conclude, publishes nothing. Once the
+    /// channel's receiver is gone the forwarder says so.
+    #[test]
+    fn test_behaviour_forwarder_carries_only_behavioural_events() {
+        let (forwarder, mut receiver) = BehaviourEventForwarder::channel();
+        assert!(forwarder.is_active());
+
+        forwarder.emit(AntiHaltingEvent::diagnostic_started(123, 1));
+        forwarder.emit(AntiHaltingEvent::loop_detected(
+            "command_loop",
+            5,
+            "git status",
+        ));
+        forwarder.emit(AntiHaltingEvent::LoopCleared {
+            pattern_type: "command_loop".to_string(),
+            timestamp_secs: 1,
+        });
+        forwarder.emit(AntiHaltingEvent::StallCleared {
+            stall_type: "analysis_paralysis".to_string(),
+            timestamp_secs: 2,
+        });
+
+        assert_eq!(receiver.try_recv().ok(), Some(BehaviourEvent::LoopResolved));
+        assert_eq!(
+            receiver.try_recv().ok(),
+            Some(BehaviourEvent::StallResolved)
+        );
+        assert!(receiver.try_recv().is_err(), "nothing else was forwarded");
+
+        drop(receiver);
+        assert!(!forwarder.is_active());
+    }
+
+    /// The logging emitter writes every event it is given to the log, at
+    /// `info`, tagged with the event's type.
+    #[test]
+    fn test_logging_emitter_logs_every_event_with_its_type() {
+        let logged = crate::anti_halting::tests::capture_logs(|| {
+            let emitter = LoggingEventEmitter;
+            emitter.emit(AntiHaltingEvent::diagnostic_started(123, 1));
+            emitter.emit(AntiHaltingEvent::stall_detected("analysis_paralysis", 300));
+        });
+        let logged: Vec<_> =
+            logged.iter().map(|event| (event.level, event.field("event_type"))).collect();
+        assert_eq!(
+            logged,
+            vec![
+                (tracing::Level::INFO, Some("diagnostic_started")),
+                (tracing::Level::INFO, Some("stall_detected")),
+            ]
+        );
+    }
 }
