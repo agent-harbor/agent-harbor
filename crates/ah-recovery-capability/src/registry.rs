@@ -2224,6 +2224,11 @@ fn antigravity_cli_native() -> RecoveryCapability {
         Backend::NativeCli,
         IdentityKind::HybridConversation,
     );
+    // r2 (2026-12-11): the sources no longer cite `ah-cli resume_launch.rs
+    // RESUME_OPTION` (`--resume <id>`), a constant gone since M2 P2 and never
+    // this entry's recipe. A launch that probed 1.3.5 recorded r1, so r1
+    // migrates to r2 by an explicit pair.
+    entry.revision = 2;
     entry.key.versions = VersionRange::tested("1.3.5", "1.3.5");
     entry.state_authority = StateAuthority::Hybrid;
     let store = "~/.gemini/antigravity-cli/conversations/<id>.db";
@@ -2286,7 +2291,6 @@ fn antigravity_cli_native() -> RecoveryCapability {
             "specs/3rd-Party-Agents/AntiGravity.md § Session continuation, § Live-upgrade declaration",
         ),
         s("ah-core session_forker.rs agent_restore_support (Stateless: no fork writes the store)"),
-        s("ah-cli resume_launch.rs RESUME_OPTION (`--resume <id>`)"),
         s("ah-agents antigravity.rs launcher (--model, --dangerously-skip-permissions)"),
     ];
     entry
@@ -2299,13 +2303,16 @@ fn antigravity_cli_native() -> RecoveryCapability {
 /// cell of the native resume history matrix (2026-11-15). What the lab
 /// measured on 1.3.5 only (the wake evidence, and the live-upgrade quit,
 /// watcher classes, re-arm, resume behaviour and quirks) is not measured on
-/// 1.2.3.
+/// 1.2.3. r2 (2026-12-11) is r1 without the classification's stale
+/// `resume_launch.rs` source; a launch that probed 1.2.3 recorded r1, so r1
+/// migrates to r2 by an explicit pair.
 fn antigravity_cli_native_1_2_3() -> RecoveryCapability {
     let mut entry = native_id_version_entry(
         antigravity_cli_native(),
         "1.2.3",
         supported_by_native_resume_history_matrix(),
     );
+    entry.revision = 2;
     entry.wake_evidence =
         Declared::undeclared("resume_behavior is measured on 1.3.5 only; unmeasured on 1.2.3");
     let declaration = &mut entry.live_upgrade;

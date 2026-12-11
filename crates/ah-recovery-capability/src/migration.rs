@@ -147,14 +147,15 @@ const RESUME_OPTION_SOURCE_REMOVED: &str = "The entry no longer lists \"ah-cli \
 /// stated directly rather than chained.
 ///
 /// The removal of the stale `resume_launch.rs` source (2026-12-11) bumped
-/// each entry that cited it. The Copilot CLI 1.0.40 entry's r1 was recorded
-/// from M2 P6 (1c320ce1b7) up to that removal, which made it r2; the
-/// Cursor CLI 2026.9.28 entry's r2 from M2 P7 up to it, which made it r3;
-/// and the Muse Code 1.4.14 entry's r1 from M2 P7 up to it, which made it
-/// r2.
-/// An entry it bumped that declares no tested range needs no pair: no probe
-/// ever selected one (SS-7), and recovery refuses a launch whose selection
-/// was refused, whatever this table lists (SS-8).
+/// each entry that cited it. Up to that removal, builds recorded the
+/// Copilot CLI 1.0.40 entry's r1 from M2 P6 (1c320ce1b7); the Cursor CLI
+/// 2026.9.28 entry's r2, the Muse Code 1.4.14 entry's r1 and the
+/// AntiGravity CLI 1.2.3 entry's r1 from M2 P7; and the AntiGravity CLI
+/// 1.3.5 entry's r1, unchanged since M2 P1, from c8c607caf6. The removal
+/// made the Cursor CLI entry r3 and each of the others r2. An entry it
+/// bumped that declares no tested range needs no pair: no probe ever
+/// selected one (SS-7), and recovery refuses a launch whose selection was
+/// refused, whatever this table lists (SS-8).
 ///
 /// A pair is listed only when the two revisions agree on every field a
 /// resume reads (the resume argv, identity discovery, state authority,
@@ -236,6 +237,16 @@ pub const COMPATIBLE_MIGRATIONS: &[CompatibleMigration<'static>] = &[
     CompatibleMigration {
         from: "muse/native_cli@1.4.14..=1.4.14#r1+sha256:01e2a8c7d4b606808f83bbad850e05df88df00b07c052e48188fef118dbd0819",
         to: "muse/native_cli@1.4.14..=1.4.14#r2+sha256:e3672481261c9c9da58931053b91bb38a4cdc590040009cbcf143939d84b922a",
+        justification: RESUME_OPTION_SOURCE_REMOVED,
+    },
+    CompatibleMigration {
+        from: "agy/native_cli@1.3.5..=1.3.5#r1+sha256:fa2bccaf64f91d1da19512c492e91edc1730976f278378b4ddfea574beee23e1",
+        to: "agy/native_cli@1.3.5..=1.3.5#r2+sha256:d68798bef78a9bbc8028741e880412f63b84dfe6a90053f243aa7338353348d8",
+        justification: RESUME_OPTION_SOURCE_REMOVED,
+    },
+    CompatibleMigration {
+        from: "agy/native_cli@1.2.3..=1.2.3#r1+sha256:518d7fce32efe5293bcb571b67f31b76f1234d04e3ebcc973e89add8a9eff832",
+        to: "agy/native_cli@1.2.3..=1.2.3#r2+sha256:e9ca5b6548c2e341f3934a5ac97049eedf2d02ac17b2a7a2371d767c2f2e2726",
         justification: RESUME_OPTION_SOURCE_REMOVED,
     },
 ];

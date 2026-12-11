@@ -1133,6 +1133,12 @@ const COPILOT_R1: &str = "copilot/native_cli@1.0.40..=1.0.40#r1+sha256:2040db64e
 /// removal of its stale resume_launch.rs source made it r2.
 const MUSE_R1: &str = "muse/native_cli@1.4.14..=1.4.14#r1+sha256:01e2a8c7d4b606808f83bbad850e05df88df00b07c052e48188fef118dbd0819";
 
+/// The AntiGravity CLI revisions builds recorded until the removal of their
+/// stale resume_launch.rs source made each r2: 1.3.5's r1, unchanged since
+/// M2 P1, from c8c607caf6, and 1.2.3's r1 from M2 P7.
+const AGY_1_3_5_R1: &str = "agy/native_cli@1.3.5..=1.3.5#r1+sha256:fa2bccaf64f91d1da19512c492e91edc1730976f278378b4ddfea574beee23e1";
+const AGY_1_2_3_R1: &str = "agy/native_cli@1.2.3..=1.2.3#r1+sha256:518d7fce32efe5293bcb571b67f31b76f1234d04e3ebcc973e89add8a9eff832";
+
 /// The live-upgrade sub-agent report Claude Code r1 declared (62a30b2450^).
 const CLAUDE_R1_SUB_AGENT_REPORT: &str = "Agent tool: PreToolUse (matcher Agent) at the call, SubagentStop at the end (verified, 2.1.312)";
 
@@ -1173,11 +1179,12 @@ fn rebuilt_revision(
 
 /// SS-8: every revision production builds recorded for Claude Code (r1, r2,
 /// r3), Qwen Code (r1, r2), Grok Build (r1, r2), Cursor CLI 2026.9.28 (r1,
-/// r2), Copilot CLI 1.0.40 (r1) and Muse Code 1.4.14 (r1) recovers under the
-/// entry's current revision through its own explicit pair, because the
-/// revisions differ from the current one in declarations only (operator
-/// rule, 2026-11-14: a pair is listed when the resume argv, identity
-/// discovery, state authority and completion evidence are identical).
+/// r2), Copilot CLI 1.0.40 (r1), Muse Code 1.4.14 (r1) and AntiGravity CLI
+/// 1.3.5 and 1.2.3 (r1 each) recovers under the entry's current revision
+/// through its own explicit pair, because the revisions differ from the
+/// current one in declarations only (operator rule, 2026-11-14: a pair is
+/// listed when the resume argv, identity discovery, state authority and
+/// completion evidence are identical).
 ///
 /// The test proves the "only" itself: putting back exactly the declarations
 /// each step changed (Claude Code: the disposition, the matrix source and
@@ -1186,9 +1193,9 @@ fn rebuilt_revision(
 /// and compaction reason of M2 P5, the bare mode of M2 P3; Grok Build: the
 /// structured_context mode of M2 P7, the bare mode of M2 P3; Cursor CLI: the
 /// stale resume_launch.rs source removed on 2026-12-11, the Unproven
-/// disposition of M2 P7; Copilot CLI and Muse Code: that source) reproduces
-/// each recorded digest from the current entry, so every resume-relevant
-/// field is byte-for-byte the recorded one. A resume-relevant change (the resume
+/// disposition of M2 P7; Copilot CLI, Muse Code and AntiGravity CLI: that
+/// source) reproduces each recorded digest from the current entry, so every
+/// resume-relevant field is byte-for-byte the recorded one. A resume-relevant change (the resume
 /// recipe, the identity format) on top refuses every old revision, and pairs
 /// do not chain.
 #[test]
@@ -1228,12 +1235,21 @@ fn test_session_supervision_recorded_revisions_migrate_to_current() {
             &semver::Version::new(1, 4, 14),
         )
         .expect("the muse 1.4.14 entry");
+    let agy_entry = |version: semver::Version| {
+        registry
+            .entry_for_version(AgentSoftware::AntiGravity, Backend::NativeCli, &version)
+            .unwrap_or_else(|refusal| panic!("the agy {version} entry: {refusal:?}"))
+    };
+    let agy_1_3_5 = agy_entry(semver::Version::new(1, 3, 5));
+    let agy_1_2_3 = agy_entry(semver::Version::new(1, 2, 3));
     let r4 = claude.revision_id();
     let qwen_r3 = qwen.revision_id();
     let grok_r3 = grok.revision_id();
     let cursor_r3 = cursor.revision_id();
     let copilot_r2 = copilot.revision_id();
     let muse_r2 = muse.revision_id();
+    let agy_1_3_5_r2 = agy_1_3_5.revision_id();
+    let agy_1_2_3_r2 = agy_1_2_3.revision_id();
     log.line(format!(
         "grok current={grok_r3}\ncursor current={cursor_r3}"
     ));
@@ -1245,6 +1261,12 @@ fn test_session_supervision_recorded_revisions_migrate_to_current() {
     ));
     if copilot.revision != 2 || muse.revision != 2 {
         fail(format!("copilot is {copilot_r2}, muse is {muse_r2}"));
+    }
+    log.line(format!(
+        "agy 1.3.5 current={agy_1_3_5_r2}\nagy 1.2.3 current={agy_1_2_3_r2}"
+    ));
+    if agy_1_3_5.revision != 2 || agy_1_2_3.revision != 2 {
+        fail(format!("agy is {agy_1_3_5_r2} and {agy_1_2_3_r2}"));
     }
     log.line(format!("claude current={r4}\nqwen current={qwen_r3}"));
     if claude.revision != 4 || !claude.supervision_promised() {
@@ -1310,6 +1332,14 @@ fn test_session_supervision_recorded_revisions_migrate_to_current() {
         (
             MUSE_R1,
             rebuilt_revision(muse, 1, |value| revert_resume_option(value, 1)),
+        ),
+        (
+            AGY_1_3_5_R1,
+            rebuilt_revision(agy_1_3_5, 1, |value| revert_resume_option(value, 2)),
+        ),
+        (
+            AGY_1_2_3_R1,
+            rebuilt_revision(agy_1_2_3, 1, |value| revert_resume_option(value, 2)),
         ),
         (
             GROK_R2,
@@ -1462,6 +1492,18 @@ fn test_session_supervision_recorded_revisions_migrate_to_current() {
             copilot_r2.as_str(),
         ),
         (AgentSoftware::Muse, MUSE_R1, "1.4.14", muse_r2.as_str()),
+        (
+            AgentSoftware::AntiGravity,
+            AGY_1_3_5_R1,
+            "1.3.5",
+            agy_1_3_5_r2.as_str(),
+        ),
+        (
+            AgentSoftware::AntiGravity,
+            AGY_1_2_3_R1,
+            "1.2.3",
+            agy_1_2_3_r2.as_str(),
+        ),
     ] {
         let tag = decide(registry, software, recorded, version, COMPATIBLE_MIGRATIONS);
         log.line(format!("{recorded}: {tag}"));
@@ -1484,6 +1526,8 @@ fn test_session_supervision_recorded_revisions_migrate_to_current() {
         (CURSOR_R2, cursor_r3.as_str()),
         (COPILOT_R1, copilot_r2.as_str()),
         (MUSE_R1, muse_r2.as_str()),
+        (AGY_1_3_5_R1, agy_1_3_5_r2.as_str()),
+        (AGY_1_2_3_R1, agy_1_2_3_r2.as_str()),
         (CLAUDE_R1, r4.as_str()),
         (CLAUDE_R2, r4.as_str()),
         (CLAUDE_R3, r4.as_str()),
@@ -1576,6 +1620,18 @@ fn test_session_supervision_recorded_revisions_migrate_to_current() {
                 muse,
                 vec![MUSE_R1, muse_r2.as_str()],
                 "1.4.14",
+            ),
+            (
+                AgentSoftware::AntiGravity,
+                agy_1_3_5,
+                vec![AGY_1_3_5_R1, agy_1_3_5_r2.as_str()],
+                "1.3.5",
+            ),
+            (
+                AgentSoftware::AntiGravity,
+                agy_1_2_3,
+                vec![AGY_1_2_3_R1, agy_1_2_3_r2.as_str()],
+                "1.2.3",
             ),
         ] {
             let mut changed = original.clone();
