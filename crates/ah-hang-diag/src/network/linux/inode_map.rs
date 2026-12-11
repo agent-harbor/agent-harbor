@@ -260,4 +260,47 @@ mod tests {
         assert!(result.contains(12345));
         assert!(!result.contains(67890));
     }
+
+    /// A descriptor whose link cannot be read is counted in `errors` and
+    /// skipped, and the scan still finds the process's sockets: `errors` is the
+    /// "Number of file descriptors that couldn't be read", and a failed
+    /// `read_link` ("Could be permission denied, or fd was closed") moves on to
+    /// the next descriptor (`build_inode_set`). The unreadable descriptors are
+    /// a directory and a file whose absolute paths exceed `PATH_MAX`, so the
+    /// kernel cannot render their `/proc/self/fd` links (`ENAMETOOLONG`).
+    #[test]
+    fn build_inode_set_counts_unreadable_fds_and_still_finds_sockets() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::net::UnixStream;
+
+        // Each level is created through the previous level's descriptor, so no
+        // path handed to the kernel is long while the absolute path grows past
+        // PATH_MAX (4096 bytes).
+        let root = tempfile::tempdir().expect("create a temp dir");
+        let name = "d".repeat(100);
+        let mut dir = fs::File::open(root.path()).expect("open the temp dir");
+        for _ in 0..50 {
+            let child = format!("/proc/self/fd/{}/{name}", dir.as_raw_fd());
+            fs::create_dir(&child).expect("create a nested directory");
+            dir = fs::File::open(child).expect("open the nested directory");
+        }
+        let leaf = format!("/proc/self/fd/{}/leaf", dir.as_raw_fd());
+        let _deep_file = fs::File::create(leaf).expect("create a file past PATH_MAX");
+
+        let (socket, _peer) = UnixStream::pair().expect("create a socket pair");
+        let socket_link = format!("/proc/self/fd/{}", socket.as_raw_fd());
+        let inode = fs::metadata(socket_link).expect("stat our socket").ino();
+
+        let result = build_inode_set(std::process::id(), None).expect("scan our own fds");
+        assert!(
+            result.errors >= 2,
+            "the deep directory and file must both count as unreadable"
+        );
+        assert!(
+            result.contains(inode),
+            "socket {inode} missing from {:?}",
+            result.inodes
+        );
+    }
 }

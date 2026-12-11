@@ -476,4 +476,19 @@ mod tests {
         assert_eq!(parse_retransmits("FFFFFFFF"), 1);
         assert_eq!(parse_retransmits("invalid"), 0);
     }
+
+    /// An IPv6 address from `/proc/net/tcp6` is decoded word by word, each
+    /// 32-bit word filling the next four bytes, and rendered as `[addr]:port`
+    /// (the IPv6 form `SocketInfo::local` documents). Every word here is four
+    /// equal bytes, so the expected text holds whichever byte order a word is
+    /// read in.
+    #[test]
+    fn parse_address_places_each_ipv6_word_in_order() {
+        let addr = parse_address(
+            "01010101020202020303030304040404:0050",
+            AddressFamily::Inet6,
+        );
+        let expected = "[101:101:202:202:303:303:404:404]:80";
+        assert_eq!(addr.as_deref(), Some(expected));
+    }
 }

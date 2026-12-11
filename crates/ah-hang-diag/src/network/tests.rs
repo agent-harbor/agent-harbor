@@ -624,3 +624,379 @@ fn test_socket_info_summary() {
     assert!(summary.contains("10.0.0.1:443"));
     assert!(summary.contains("retrans=2"));
 }
+
+// =============================================================================
+// Helpers for the behaviour tests below
+// =============================================================================
+
+/// A TCP/IPv4 socket in `state` that has retransmitted `retransmits` times.
+fn tcp_socket(state: TcpState, retransmits: u32) -> SocketInfo {
+    SocketInfo::new(AddressFamily::Inet, Protocol::Tcp)
+        .with_state(state)
+        .with_retransmits(retransmits)
+}
+
+/// The `key=count` fields of `diagnostics.summary()`, sorted, so a test checks
+/// what the summary reports without pinning the order it lists it in.
+fn sorted_summary_fields(diagnostics: &NetworkDiagnostics) -> Vec<String> {
+    let summary = diagnostics.summary();
+    let mut fields: Vec<String> = summary.split(',').map(|f| f.trim().to_owned()).collect();
+    fields.sort();
+    fields
+}
+
+/// A classifier that answers every `diagnose` with the same sockets, or the
+/// same error, so the [`NetworkClassifierExt`] helpers can be driven without
+/// a live process.
+struct CannedClassifier {
+    answer: Result<Vec<SocketInfo>, NetworkDiagError>,
+}
+
+impl CannedClassifier {
+    fn answering(answer: Result<Vec<SocketInfo>, NetworkDiagError>) -> Self {
+        Self { answer }
+    }
+}
+
+impl NetworkClassifier for CannedClassifier {
+    fn diagnose(&self, _pid: u32) -> Result<NetworkDiagnostics, NetworkDiagError> {
+        self.answer.clone().map(NetworkDiagnostics::new)
+    }
+
+    fn max_entries(&self) -> usize {
+        100
+    }
+
+    fn time_budget(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(1)
+    }
+}
+
+// =============================================================================
+// Test: classification traits answer like the inherent methods
+// =============================================================================
+
+/// Generic code classifying states through [`TcpStateClassification`] gets the
+/// same answers as `TcpState`'s own methods: the trait's methods "are also
+/// implemented directly on `TcpState`" and the trait exists "for generic
+/// programming patterns" (`network/classify.rs`). In particular a handshake in
+/// progress is "an ongoing connection attempt" through the trait too.
+#[test]
+fn tcp_state_classification_trait_answers_like_the_inherent_methods() {
+    fn through_trait<T: TcpStateClassification>(state: &T) -> [bool; 4] {
+        [
+            state.indicates_network_hang(),
+            state.is_connecting(),
+            state.is_closing(),
+            state.is_established(),
+        ]
+    }
+
+    let states = [
+        TcpState::Established,
+        TcpState::SynSent,
+        TcpState::SynRecv,
+        TcpState::FinWait1,
+        TcpState::FinWait2,
+        TcpState::TimeWait,
+        TcpState::Close,
+        TcpState::CloseWait,
+        TcpState::LastAck,
+        TcpState::Listen,
+        TcpState::Closing,
+        TcpState::Unknown,
+    ];
+    for state in states {
+        let inherent = [
+            state.indicates_network_hang(),
+            state.is_connecting(),
+            state.is_closing(),
+            state.is_established(),
+        ];
+        assert_eq!(through_trait(&state), inherent, "{state}");
+    }
+
+    assert!(TcpStateClassification::is_connecting(&TcpState::SynSent));
+    assert!(TcpStateClassification::is_connecting(&TcpState::SynRecv));
+    assert!(!TcpStateClassification::is_connecting(
+        &TcpState::Established
+    ));
+}
+
+/// [`ClassificationHelpers`] flags exactly the sockets `SocketInfo` itself
+/// flags: its `looks_stuck` defers to `SocketInfo::looks_stuck` "for the full
+/// detection logic" (`network/classify.rs`), so generic code sees a `SYN_SENT`
+/// socket with 5 retransmits as stuck and a quiet connection as healthy.
+#[test]
+fn classification_helpers_trait_flags_the_same_sockets_as_socket_info() {
+    fn through_trait<T: ClassificationHelpers>(socket: &T) -> (bool, bool) {
+        (socket.looks_stuck(), socket.has_high_retransmits())
+    }
+
+    let stuck = tcp_socket(TcpState::SynSent, 5);
+    let quiet = tcp_socket(TcpState::Established, 1);
+    assert_eq!(through_trait(&stuck), (true, true));
+    assert_eq!(through_trait(&quiet), (false, false));
+}
+
+// =============================================================================
+// Test: socket analysis and severity
+// =============================================================================
+
+/// `analyze_sockets` is more confident the more sockets corroborate a hang: it
+/// calculates "confidence based on evidence strength" (`network/classify.rs`),
+/// so two stalled `ESTABLISHED` connections (high retransmits, no `SYN_SENT`)
+/// weigh more than one, and its description counts the stuck sockets.
+#[test]
+fn analyze_sockets_is_more_confident_when_more_sockets_are_stuck() {
+    let stalled = tcp_socket(TcpState::Established, 8);
+    let healthy = tcp_socket(TcpState::Established, 0);
+    let one = [stalled.clone(), healthy.clone()];
+    let two = [stalled.clone(), stalled, healthy];
+
+    let (one_stuck, one_confidence, one_description) = classify::analyze_sockets(&one);
+    let (two_stuck, two_confidence, two_description) = classify::analyze_sockets(&two);
+
+    assert!(one_stuck, "{one_description}");
+    assert!(two_stuck, "{two_description}");
+    assert!(
+        two_confidence > one_confidence,
+        "two stuck sockets ({two_confidence}) must outweigh one ({one_confidence})"
+    );
+    assert!((0.0..=1.0).contains(&one_confidence));
+    assert!((0.0..=1.0).contains(&two_confidence));
+    assert!(
+        one_description.starts_with("1 of 2 sockets"),
+        "{one_description}"
+    );
+    assert!(
+        two_description.starts_with("2 of 3 sockets"),
+        "{two_description}"
+    );
+}
+
+/// `assess_severity` keeps a small minority of stuck sockets at `Warning` and
+/// calls a larger share `Critical`: a "single stuck socket, or less than 10% of
+/// sockets stuck" is a warning, while `Critical` means "multiple sockets are
+/// stuck; network issues likely" (`network/classify.rs`).
+#[test]
+fn assess_severity_warns_under_ten_percent_stuck_and_is_critical_from_there() {
+    fn with_stuck(stuck: usize, total: usize) -> Vec<SocketInfo> {
+        let mut sockets = vec![tcp_socket(TcpState::SynSent, 5); stuck];
+        sockets.resize(total, tcp_socket(TcpState::Established, 0));
+        sockets
+    }
+
+    // 2 of 30 stuck (under 10%): a warning.
+    assert_eq!(
+        classify::assess_severity(&with_stuck(2, 30)),
+        classify::NetworkHealthSeverity::Warning
+    );
+    // 5 of 20 stuck (25%): critical.
+    assert_eq!(
+        classify::assess_severity(&with_stuck(5, 20)),
+        classify::NetworkHealthSeverity::Critical
+    );
+    // 2 of 20 is exactly 10%, which is not "less than 10%".
+    assert_eq!(
+        classify::assess_severity(&with_stuck(2, 20)),
+        classify::NetworkHealthSeverity::Critical
+    );
+}
+
+// =============================================================================
+// Test: diagnostics counts and summary
+// =============================================================================
+
+/// `listening_count` counts every `LISTEN` socket in the result and nothing
+/// else ("Returns the number of listening sockets", `network/diagnostics.rs`):
+/// two listeners count two, and a result without one counts zero.
+#[test]
+fn listening_count_counts_every_listening_socket_and_nothing_else() {
+    let listener = tcp_socket(TcpState::Listen, 0);
+    let peer = tcp_socket(TcpState::Established, 0);
+
+    let two = NetworkDiagnostics::new(vec![listener.clone(), peer.clone(), listener]);
+    assert_eq!(two.listening_count(), 2);
+    let none = NetworkDiagnostics::new(vec![peer]);
+    assert_eq!(none.listening_count(), 0);
+}
+
+/// A diagnostics summary reports the total, the count of each socket kind that
+/// is present and the stuck count when sockets are stuck, and leaves out what
+/// is absent, so a result with no UDP socket and nothing stuck never reads
+/// `udp=0` or `stuck=0`; a truncated result also says how many sockets it shows
+/// (`NetworkDiagnostics::summary`: "a summary string for logging").
+#[test]
+fn diagnostics_summary_reports_what_is_present_and_omits_what_is_absent() {
+    let sockets = vec![
+        tcp_socket(TcpState::Established, 0),
+        tcp_socket(TcpState::Listen, 0),
+        SocketInfo::new(AddressFamily::Unix, Protocol::Unix),
+    ];
+    let healthy = NetworkDiagnostics::new(sockets);
+    let healthy_fields = ["tcp=2", "total=3", "unix=1"];
+    assert_eq!(sorted_summary_fields(&healthy), healthy_fields);
+
+    let shown = vec![
+        tcp_socket(TcpState::SynSent, 5),
+        SocketInfo::new(AddressFamily::Inet, Protocol::Udp),
+    ];
+    let truncated = NetworkDiagnostics::with_truncation(shown, 5);
+    let truncated_fields = ["shown=2", "stuck=1", "tcp=1", "total=5", "udp=1"];
+    assert_eq!(sorted_summary_fields(&truncated), truncated_fields);
+}
+
+// =============================================================================
+// Test: classifier extension helpers
+// =============================================================================
+
+/// `has_stuck_sockets` answers from the diagnosis: "`Ok(true)` if stuck sockets
+/// are found, `Ok(false)` if not, or an error if diagnosis fails", and
+/// `diagnose_stuck` keeps only the stuck sockets (`network/traits.rs`).
+#[test]
+fn classifier_ext_reports_stuck_sockets_only_when_the_diagnosis_has_them() {
+    let sockets = vec![
+        tcp_socket(TcpState::Established, 0),
+        tcp_socket(TcpState::Listen, 0),
+    ];
+    let healthy = CannedClassifier::answering(Ok(sockets));
+    assert_eq!(healthy.has_stuck_sockets(7), Ok(false));
+    assert_eq!(healthy.diagnose_stuck(7), Ok(Vec::new()));
+
+    let stuck = tcp_socket(TcpState::SynSent, 5);
+    let mixed = vec![stuck.clone(), tcp_socket(TcpState::Established, 0)];
+    let troubled = CannedClassifier::answering(Ok(mixed));
+    assert_eq!(troubled.has_stuck_sockets(7), Ok(true));
+    assert_eq!(troubled.diagnose_stuck(7), Ok(vec![stuck]));
+
+    let gone = CannedClassifier::answering(Err(NetworkDiagError::ProcessNotFound(7)));
+    assert_eq!(
+        gone.has_stuck_sockets(7),
+        Err(NetworkDiagError::ProcessNotFound(7))
+    );
+}
+
+// =============================================================================
+// Test: error conversion
+// =============================================================================
+
+/// Converting an I/O error keeps what went wrong: `NotFound` becomes an
+/// `IoError` whose message still says "not found" (the conversion cannot tell
+/// a vanished process from a missing file, so it leaves that to the caller,
+/// `network/error.rs`), `PermissionDenied` stays a permission error, and any
+/// other kind becomes an `IoError` carrying the original message.
+#[test]
+fn io_errors_convert_to_network_errors_that_keep_their_kind() {
+    use std::io::{Error, ErrorKind};
+
+    let missing = NetworkDiagError::from(Error::new(ErrorKind::NotFound, "/proc/42/fd"));
+    let NetworkDiagError::IoError(message) = &missing else {
+        panic!("a NotFound I/O error must convert to IoError, got {missing:?}");
+    };
+    assert!(message.contains("not found"), "{message}");
+    assert!(message.contains("/proc/42/fd"), "{message}");
+
+    let denied = Error::new(ErrorKind::PermissionDenied, "/proc/42/fd");
+    assert_eq!(
+        NetworkDiagError::from(denied),
+        NetworkDiagError::PermissionDenied("/proc/42/fd".to_owned())
+    );
+
+    let interrupted = Error::new(ErrorKind::Interrupted, "read cut short");
+    assert_eq!(
+        NetworkDiagError::from(interrupted),
+        NetworkDiagError::IoError("read cut short".to_owned())
+    );
+}
+
+// =============================================================================
+// Test: address family, protocol and TCP state vocabulary
+// =============================================================================
+
+/// Only a Unix-domain family is "a local (Unix domain) socket" and only the IP
+/// families are IP; only TCP and Unix streams are reliable ("TCP and Unix
+/// stream sockets guarantee delivery order and reliability"), and only TCP has
+/// connection states (`network/types.rs`).
+#[test]
+fn address_family_and_protocol_predicates_hold_only_for_their_kinds() {
+    let families = [
+        (AddressFamily::Inet, false, true),
+        (AddressFamily::Inet6, false, true),
+        (AddressFamily::Unix, true, false),
+        (AddressFamily::Unknown, false, false),
+    ];
+    for (family, local, ip) in families {
+        assert_eq!(family.is_local(), local, "{family}");
+        assert_eq!(family.is_ip(), ip, "{family}");
+    }
+
+    let protocols = [
+        (Protocol::Tcp, true, true),
+        (Protocol::Udp, false, false),
+        (Protocol::Unix, true, false),
+        (Protocol::Unknown, false, false),
+    ];
+    for (protocol, reliable, stateful) in protocols {
+        assert_eq!(protocol.is_reliable(), reliable, "{protocol}");
+        assert_eq!(protocol.has_connection_state(), stateful, "{protocol}");
+    }
+}
+
+/// `TcpState::from_macos_state` decodes each BSD `TCPS_*` / `TSI_S_*` value
+/// (`<netinet/tcp_fsm.h>`, `<sys/proc_info.h>`: 0 `CLOSED` through 10
+/// `TIME_WAIT`) to its state, and anything else to `Unknown`
+/// (`network/types.rs`).
+#[test]
+fn from_macos_state_decodes_the_bsd_tcp_state_numbering() {
+    let bsd_states = [
+        (0, TcpState::Close),
+        (1, TcpState::Listen),
+        (2, TcpState::SynSent),
+        (3, TcpState::SynRecv),
+        (4, TcpState::Established),
+        (5, TcpState::CloseWait),
+        (6, TcpState::FinWait1),
+        (7, TcpState::Closing),
+        (8, TcpState::LastAck),
+        (9, TcpState::FinWait2),
+        (10, TcpState::TimeWait),
+    ];
+    for (value, state) in bsd_states {
+        assert_eq!(TcpState::from_macos_state(value), state, "{value}");
+    }
+    for value in [-1, 11, i32::MAX] {
+        assert_eq!(
+            TcpState::from_macos_state(value),
+            TcpState::Unknown,
+            "{value}"
+        );
+    }
+}
+
+/// Each state's name is the kernel's `TCP_*` state name without the prefix
+/// (`include/net/tcp_states.h`, the numbering `from_linux_state` documents),
+/// or `UNKNOWN`, and `Display` prints the same name: L3 evidence such as "…
+/// retransmits in SYN_SENT" is built from it (`TcpState::name`, "a
+/// human-readable name for this state").
+#[test]
+fn tcp_state_names_are_the_kernel_state_names() {
+    let names = [
+        (TcpState::Established, "ESTABLISHED"),
+        (TcpState::SynSent, "SYN_SENT"),
+        (TcpState::SynRecv, "SYN_RECV"),
+        (TcpState::FinWait1, "FIN_WAIT1"),
+        (TcpState::FinWait2, "FIN_WAIT2"),
+        (TcpState::TimeWait, "TIME_WAIT"),
+        (TcpState::Close, "CLOSE"),
+        (TcpState::CloseWait, "CLOSE_WAIT"),
+        (TcpState::LastAck, "LAST_ACK"),
+        (TcpState::Listen, "LISTEN"),
+        (TcpState::Closing, "CLOSING"),
+        (TcpState::Unknown, "UNKNOWN"),
+    ];
+    for (state, name) in names {
+        assert_eq!(state.name(), name);
+        assert_eq!(state.to_string(), name);
+    }
+}

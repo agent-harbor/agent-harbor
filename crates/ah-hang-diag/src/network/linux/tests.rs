@@ -464,3 +464,51 @@ fn test_socket_sorting() {
         "Stuck socket should be first after sorting"
     );
 }
+
+// =============================================================================
+// Test: the process's own sockets are reported and counted
+// =============================================================================
+
+/// Diagnosing our own process reports every TCP listener it owns, and with
+/// nothing truncated `total_count` equals the number of sockets shown:
+/// `diagnose` "enumerates all sockets owned by the process"
+/// (`network/traits.rs`), `total_count` is the "Total number of sockets found
+/// before truncation" (`network/diagnostics.rs`), and the L3 loop keeps each
+/// socket the target owns until its entry cap (`specs/Agent-Anti-Halting.md`
+/// § "Linux: sock_diag Netlink"). Two idle loopback listeners give this
+/// process sockets of its own in `/proc/net/tcp`.
+#[test]
+fn diagnose_reports_and_counts_the_listeners_this_process_owns() {
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let listeners = [
+        TcpListener::bind("127.0.0.1:0").expect("bind a loopback listener"),
+        TcpListener::bind("127.0.0.1:0").expect("bind a second loopback listener"),
+    ];
+    // Limits no test host reaches, so nothing of ours is cut off or timed out.
+    let config = NetworkDiagConfig::new()
+        .with_max_entries(100_000)
+        .with_time_budget(Duration::from_secs(60));
+    let diagnostics = LinuxNetworkClassifier::new(config)
+        .diagnose(std::process::id())
+        .expect("diagnose our own process");
+
+    for listener in &listeners {
+        let port = listener.local_addr().expect("listener address").port();
+        let local = format!("127.0.0.1:{port}");
+        let found = diagnostics.sockets.iter().find(|s| s.local.as_ref() == Some(&local));
+        let Some(socket) = found else {
+            panic!("{local} not reported: {}", diagnostics.summary());
+        };
+        assert_eq!(socket.state, TcpState::Listen, "{}", socket.summary());
+        assert!(socket.remote.is_none(), "{}", socket.summary());
+    }
+    assert!(!diagnostics.truncated, "{}", diagnostics.summary());
+    assert_eq!(
+        diagnostics.total_count,
+        diagnostics.sockets.len(),
+        "{}",
+        diagnostics.summary()
+    );
+}
