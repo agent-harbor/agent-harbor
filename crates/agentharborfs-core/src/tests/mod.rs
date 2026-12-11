@@ -4,8 +4,16 @@
 use super::*;
 use crate::config::{BackstoreMode, CopyUpMode, InterposeConfig, OverlayConfig};
 
+/// A branch archive holds each file's whole content, however the storage hands it back.
+mod archive_piecewise_reads;
+/// Changes a failed commit gives back are owed to the store again.
+mod failed_commit_changes;
 #[cfg(unix)]
 mod interpose_store;
+/// Where file bytes live on the backing device for kernel-assisted I/O (bump, device allocator).
+mod kernel_io_extents;
+/// The host tree under an overlay: host paths, lookups of missing names, path normalization.
+mod lower_host_tree;
 mod object_tables;
 // Every platform: the persistent store is what the REST server's snapshot
 // service and an executor's hosted-workspace snapshots run on, Windows
