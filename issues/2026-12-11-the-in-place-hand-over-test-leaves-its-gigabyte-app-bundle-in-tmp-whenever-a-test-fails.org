@@ -1,0 +1,41 @@
+#+TITLE: The in-place hand-over test leaves its gigabyte app bundle in /tmp whenever a test fails
+#+DATE: 2026-12-11
+#+STATUS: open
+
+* Observed
+
+=crates/ah-cli/tests/daemon_exec_in_place.rs= gives each test a scratch root,
+=Env::new=, at =/tmp/ahei-<pid>-<micros>= (a hardcoded =/tmp=, not
+=std::env::temp_dir()= or =TMPDIR=). The root holds an =Agent Harbor.app=
+bundle whose daemon binary is a copy of this build's =ah=
+(=in_place_handover::update_bundle_in_place=), which a debug build makes
+gigabyte-sized, plus the daemon's homes, sockets and logs.
+
+=Env= has no =Drop=. The root is removed only by a
+=let _ = std::fs::remove_dir_all(&env.root);= as the last statement of each
+test (16 sites, from line 452 to line 1985 at the time of writing). So a
+failed assertion, a panic, a nextest timeout or a killed run leaves the whole
+root behind. On 2026-12-11 arch's RAM-backed =/tmp= held two of them, about
+5.5 GB in all (main-manager via ah-status-row); a RAM-backed =/tmp= at its
+quota is what turned into inference outages on arch on 2026-12-10
+(=issues/2026-12-09-the-local-request-capture-keeps-two-full-copies-of-every-request-body-in-tmp-and-fills-a-hosts-ram.org=).
+
+* Expected
+
+The scratch root is removed however the test ends, and lives where the test
+environment puts temporary files.
+
+* Fix
+
+- A guard owns the root: =impl Drop for Env= removes =root= (best effort,
+  logging a failure), and the per-test =remove_dir_all= calls go away. A
+  daemon the test started is stopped first (=Daemon= already has a =Drop=;
+  declare it after =Env= so it drops first, or hold the root in a separate
+  guard that outlives it).
+- The root is created under =std::env::temp_dir()= (honours =TMPDIR=), with
+  =tempfile::Builder::new().prefix("ahei-").tempdir()= or the same name
+  scheme. Check the Unix socket path length: =run/ctl.sock= under a long
+  =TMPDIR= may exceed =sun_path= (104 bytes on macOS, 108 on Linux); keep a
+  short prefix, or fall back to =/tmp= only for the socket directory.
+- A regression check: a test that builds an =Env=, panics inside
+  =catch_unwind=, and asserts the root no longer exists.
