@@ -6735,6 +6735,30 @@ impl<'a> FeedbackRequestStore<'a> {
     ) -> crate::Result<Option<FeedbackRequestRecord>> {
         let exploration_json = serde_json::to_string(exploration)?;
         let mut tx = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        // Take the write lock before the read. The update below is
+        // conditional on what this transaction reads, so it must not read
+        // first: on SQLite (WAL) a transaction that has read cannot wait for
+        // the write lock, because another writer's commit makes its snapshot
+        // stale, and SQLite answers SQLITE_BUSY_SNAPSHOT ("database is
+        // locked") at once, whatever the busy timeout. A write as the first
+        // statement is retried under the busy timeout with a fresh snapshot,
+        // as `BEGIN IMMEDIATE` would be
+        // (<https://www.sqlite.org/rescode.html#busy_snapshot>). On
+        // PostgreSQL it takes the row lock, so two explorers are ordered.
+        let lock = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE feedback_requests SET updated_at = updated_at \
+                 WHERE id = ? AND org_id = {org_expression}"
+            ),
+        );
+        sqlx::query(&lock)
+            .bind(id.0)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?;
         let current = self
             .get_on(tx.as_mut(), id)
             .await?
@@ -6743,8 +6767,6 @@ impl<'a> FeedbackRequestStore<'a> {
             let _ = tx.rollback().await;
             return Ok(None);
         }
-        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
-        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
         let json_expression = if is_postgres { "CAST(? AS JSONB)" } else { "?" };
         let timestamp_expression = if is_postgres {
             "CAST(? AS TIMESTAMPTZ)"

@@ -163,8 +163,8 @@ impl HandoffFeedbackRelay {
         Self { ctx }
     }
 
-    /// One relay pass for the hand-off of `source_task_id` to
-    /// `remote_task_id` on `target_rest_url`.
+    /// One relay pass for the hand-off `source_session_id` (a session of
+    /// `source_task_id`) made to `remote_task_id` on `target_rest_url`.
     ///
     /// Idempotent: a remote request is mirrored at most once (the relay key is
     /// unique), and settling only moves a mirror that is still pending. A
@@ -175,6 +175,7 @@ impl HandoffFeedbackRelay {
         dispatcher: &dyn RemoteRestTaskDispatcher,
         tenant: &TenantContext,
         source_task_id: &str,
+        source_session_id: &str,
         target_rest_url: &str,
         remote_task_id: &str,
     ) -> anyhow::Result<RelaySyncReport> {
@@ -189,7 +190,7 @@ impl HandoffFeedbackRelay {
                 remote_task_id: remote_task_id.to_string(),
                 remote_feedback_id: item.id.clone(),
             };
-            match self.sync_one(tenant, source_task_id, &relayed, item).await {
+            match self.sync_one(tenant, source_task_id, source_session_id, &relayed, item).await {
                 Ok(Change::Mirrored) => report.mirrored += 1,
                 Ok(Change::Settled) => report.settled += 1,
                 Ok(Change::None) => {}
@@ -213,6 +214,7 @@ impl HandoffFeedbackRelay {
         &self,
         tenant: &TenantContext,
         source_task_id: &str,
+        source_session_id: &str,
         relayed: &RelayedFeedback,
         remote: &FeedbackResponse,
     ) -> ServerResult<Change> {
@@ -221,7 +223,15 @@ impl HandoffFeedbackRelay {
         let mirror = store.find_by_relay_key(&key).await?;
         match (mirror, remote.status) {
             (None, FeedbackStatus::Pending) => {
-                self.mirror(tenant, source_task_id, relayed, &key, remote).await
+                self.mirror(
+                    tenant,
+                    source_task_id,
+                    source_session_id,
+                    relayed,
+                    &key,
+                    remote,
+                )
+                .await
             }
             // Never mirrored and already over: nobody needs to be asked.
             (None, _) => Ok(Change::None),
@@ -237,6 +247,7 @@ impl HandoffFeedbackRelay {
         &self,
         tenant: &TenantContext,
         source_task_id: &str,
+        source_session_id: &str,
         relayed: &RelayedFeedback,
         key: &str,
         remote: &FeedbackResponse,
@@ -275,9 +286,15 @@ impl HandoffFeedbackRelay {
                 .map(|attachments| encode(serde_json::to_value(attachments), "attachments"))
                 .transpose()?,
             context: remote.context.clone(),
-            // The asking session runs on the other server; nothing here can
-            // deliver to it except through the relay.
-            session_id: None,
+            // Every feedback request names its session, so it is an inbox
+            // item of that session (`specs/REST-Service/API.md` § "Create a
+            // feedback request"). The agent that asked runs on the other
+            // server; here it is the session that handed the task off, which
+            // stands for that agent on this server. The answer still goes to
+            // the agent through the relay: a relayed request is answered by
+            // forwarding before its session is considered
+            // (`handlers::feedback::respond_to_feedback`).
+            session_id: Some(source_session_id.to_string()),
             content_dir: remote.content_dir.clone(),
             timeout: remote.timeout.clone(),
             expires_at: remote.expires_at.clone(),

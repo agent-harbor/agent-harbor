@@ -414,6 +414,14 @@ pub struct CaptureSessionParams {
     /// a request without it is the one a proxy older than Q119 accepts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub continues_native_session: Option<String>,
+    /// The parent's AH session id when the session is a fork child: the
+    /// proxy binds the child to the account the parent's affinity record
+    /// holds now, after any runtime switch the device's row does not follow
+    /// (`specs/Remote-LLM-Proxy-Account-Selection.md` step 2, ABG-M1). Never
+    /// sent when `None`, so a request without it is the one a proxy older
+    /// than ABG-M1 accepts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<String>,
     /// The Manager's proxy-fed baseline feed stage for this session
     /// (`specs/Manager-Agent.md` FM-AREQ36): the proxy answers the baseline's
     /// journal-feed turns itself. Never sent when `None`; a proxy that does
