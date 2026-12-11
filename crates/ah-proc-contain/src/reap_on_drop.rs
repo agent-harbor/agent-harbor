@@ -130,3 +130,81 @@ impl Drop for ReapOnDrop {
         }
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    /// How long a check waits for a state the kernel reaches promptly (an
+    /// exit, a reap); only a broken handle ever exhausts it.
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    /// The state letter of `/proc/<pid>/stat` (proc(5), field 3: `Z` for a
+    /// zombie), or `None` once no process has the pid (it was reaped). The
+    /// command name may hold spaces, so the fields are counted after its `)`.
+    fn state(pid: u32) -> Option<char> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat.rsplit_once(')')?.1.split_whitespace().next()?.chars().next()
+    }
+
+    /// Wait until `pid`'s state satisfies `reached`, or fail naming `what`.
+    fn wait_for(pid: u32, what: &str, reached: impl Fn(Option<char>) -> bool) {
+        let deadline = Instant::now() + PATIENCE;
+        while !reached(state(pid)) {
+            assert!(
+                Instant::now() < deadline,
+                "pid {pid}: {what} did not happen within {PATIENCE:?} (state {:?})",
+                state(pid)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A child that exited and was never waited for is a zombie; dropping its
+    /// handle reaps it, so it does not stay one until this process exits.
+    #[test]
+    // Exclusive: a test that reaps any child of this process
+    // (`waitpid(-1)`) must not take the zombie this one waits on.
+    #[serial_test::serial(process_state)]
+    fn dropping_the_handle_of_an_exited_child_reaps_it() {
+        let child =
+            ReapOnDrop::spawn(Command::new("true").stdin(Stdio::null()).stdout(Stdio::null()))
+                .expect("spawn true");
+        let pid = child.id();
+        wait_for(pid, "the exit", |state| state == Some('Z'));
+        drop(child);
+        wait_for(pid, "the reap", |state| state.is_none());
+    }
+
+    /// Dropping the handle of a running child neither kills it nor waits for
+    /// it: the child keeps running on its own, and once it exits it is reaped
+    /// (by the handle's reaper thread) rather than left a zombie.
+    #[test]
+    // Exclusive: a test that reaps any child of this process
+    // (`waitpid(-1)`) must not take the zombie this one waits on.
+    #[serial_test::serial(process_state)]
+    fn a_child_dropped_while_running_keeps_running_and_is_reaped_when_it_exits() {
+        let mut child = ReapOnDrop::spawn(
+            // Runs until its stdin is closed.
+            Command::new("cat").stdin(Stdio::piped()).stdout(Stdio::null()),
+        )
+        .expect("spawn cat");
+        let pid = child.id();
+        let mut stdin = child.stdin.take().expect("the child's stdin");
+        drop(child);
+        // Still running, and still reading what it is sent: the drop
+        // returned without killing it.
+        stdin.write_all(b"still here\n").expect("the child still reads its stdin");
+        let running = state(pid);
+        assert!(
+            matches!(running, Some(state) if state != 'Z'),
+            "pid {pid} was ended by the drop (state {running:?})"
+        );
+        // Its end of input ends it; the reaper thread then reaps it.
+        drop(stdin);
+        wait_for(pid, "the exit and reap", |state| state.is_none());
+    }
+}
