@@ -760,3 +760,42 @@ fn context_files_a_multiedit_names_its_file_and_its_edits_strings() {
         file.fragments.iter().any(|f| f == "one") && file.fragments.iter().any(|f| f == "four")
     );
 }
+
+/// A content search run with context lines (`rg -n -C 1`) prints the lines
+/// around each match as `path-N-text` (ripgrep's and grep's context-line
+/// form, with `--` between groups). Those lines of a file named on a match
+/// line are in the context too, so they join its ranges (`split_search_line`:
+/// `path-12-text` is a context line; LRC-AREQ4 "File attribution": the line
+/// ranges still present, Codex's `rg -n` output).
+#[test]
+fn context_files_codex_search_context_lines_join_the_files_ranges() {
+    let mut log = TestLog::new("context_files_codex_search_context_lines");
+    // Line N of the fixture project's `src/b.rs` is `pub fn beta_N() -> u32 { 3N }`.
+    let output = [
+        "src/b.rs-4-pub fn beta_4() -> u32 { 12 }",
+        "src/b.rs:5:pub fn beta_5() -> u32 { 15 }",
+        "src/b.rs-6-pub fn beta_6() -> u32 { 18 }",
+        "--",
+        "src/b.rs-24-pub fn beta_24() -> u32 { 72 }",
+        "src/b.rs:25:pub fn beta_25() -> u32 { 75 }",
+        "src/b.rs-26-pub fn beta_26() -> u32 { 78 }",
+    ]
+    .join("\n");
+    let request = serde_json::json!({
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Show beta_5 and beta_25 with their neighbours."}]},
+            {"type": "function_call", "name": "exec_command", "arguments": serde_json::json!({"cmd": "rg -n -C 1 'beta_5|beta_25' src", "workdir": PROJECT}).to_string(), "call_id": "call_1"},
+            {"type": "function_call_output", "call_id": "call_1",
+             "output": format!("Chunk ID: 5c1e0a\nWall time: 0.0000 seconds\nProcess exited with code 0\nOriginal token count: 72\nOutput:\n{output}\n")}
+        ]
+    });
+    let extraction = run(Agent::Codex, &request);
+    log.line(format!("{extraction:#?}"));
+    let b = file(&extraction, "src/b.rs");
+    assert_eq!(access(b), ["search"]);
+    assert_eq!(
+        ranges(b),
+        [(4, 6), (24, 26)],
+        "the matches 5 and 25, each with the context line on either side"
+    );
+}
