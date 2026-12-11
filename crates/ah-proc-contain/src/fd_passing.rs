@@ -267,3 +267,170 @@ pub fn recv_fds<S: AsRawFd>(
 
     Ok((received_fds, data_len))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::File;
+    use std::io::{PipeReader, PipeWriter, Write as _};
+    use std::os::unix::io::IntoRawFd as _;
+    use std::os::unix::net::UnixStream;
+
+    /// A pipe whose ends close on exec, so that no child another test starts
+    /// meanwhile holds one open.
+    fn pipe() -> (PipeReader, PipeWriter) {
+        std::io::pipe().expect("pipe")
+    }
+
+    /// The next `length` bytes of `reader`, as text. Exactly that many are
+    /// read, never to end-of-file: a received descriptor is not
+    /// close-on-exec, and a child another test starts while one is open
+    /// would hold the pipe open past this test.
+    fn read_text(reader: &mut impl std::io::Read, length: usize) -> String {
+        let mut bytes = vec![0u8; length];
+        reader.read_exact(&mut bytes).expect("read the pipe");
+        String::from_utf8(bytes).expect("text")
+    }
+
+    /// The received descriptors, once there are exactly `expected` of them.
+    ///
+    /// Any other number means `recv_fds` returned integers that were never
+    /// sent as descriptors. Those are leaked, not closed, before the test
+    /// fails: closing them could close a descriptor another test owns.
+    fn exactly(received: Vec<OwnedFd>, expected: usize) -> Vec<File> {
+        let count = received.len();
+        if count != expected {
+            let numbers: Vec<RawFd> = received.into_iter().map(|fd| fd.into_raw_fd()).collect();
+            panic!("{count} descriptors received, not {expected}: {numbers:?}");
+        }
+        received.into_iter().map(File::from).collect()
+    }
+
+    /// The descriptors received are new descriptors for the same open files:
+    /// bytes written through a received write end come out of the original
+    /// read end, in the order the descriptors were sent; the data sent with
+    /// them arrives too.
+    #[test]
+    fn descriptors_and_their_data_arrive_as_new_descriptors_for_the_same_files() {
+        let (sender, receiver) = UnixStream::pair().expect("socket pair");
+        let (mut first_read, first_write) = pipe();
+        let (mut second_read, second_write) = pipe();
+        let sent = send_fds(
+            &sender,
+            &[first_write.as_raw_fd(), second_write.as_raw_fd()],
+            b"two pipes",
+        )
+        .expect("send two descriptors");
+        assert_eq!(sent, b"two pipes".len());
+        drop((first_write, second_write));
+
+        let mut data = [0u8; 64];
+        let (received, length) = recv_fds(&receiver, 2, &mut data).expect("receive them");
+        let mut received = exactly(received, 2).into_iter();
+        assert_eq!(&data[..length], b"two pipes");
+        let (mut first, mut second) = (received.next().unwrap(), received.next().unwrap());
+        first.write_all(b"one").expect("write through the first");
+        second.write_all(b"two").expect("write through the second");
+        assert_eq!(read_text(&mut first_read, 3), "one");
+        assert_eq!(read_text(&mut second_read, 3), "two");
+    }
+
+    /// With no data, one byte is sent all the same, since the kernel delivers
+    /// a descriptor only with at least one byte of data.
+    #[test]
+    fn a_descriptor_without_data_is_sent_with_one_byte() {
+        let (sender, receiver) = UnixStream::pair().expect("socket pair");
+        let (_read, write) = pipe();
+        assert_eq!(
+            send_fds(&sender, &[write.as_raw_fd()], b"").expect("send"),
+            1
+        );
+        let mut data = [0xffu8; 8];
+        let (received, length) = recv_fds(&receiver, 1, &mut data).expect("receive");
+        exactly(received, 1);
+        assert_eq!((length, data[0]), (1, 0));
+    }
+
+    /// Up to [`MAX_FDS_PER_MESSAGE`] descriptors go in one message and all of
+    /// them arrive; one more, or none, is refused before anything is sent.
+    #[test]
+    fn at_most_the_per_message_limit_is_sent() {
+        let (sender, receiver) = UnixStream::pair().expect("socket pair");
+        let pipes: Vec<(PipeReader, PipeWriter)> =
+            (0..=MAX_FDS_PER_MESSAGE).map(|_| pipe()).collect();
+        let ends: Vec<RawFd> = pipes.iter().map(|(_, write)| write.as_raw_fd()).collect();
+
+        let too_many = send_fds(&sender, &ends, b"x").expect_err("one more than the limit");
+        assert_eq!(too_many.kind(), io::ErrorKind::InvalidInput, "{too_many}");
+        let none = send_fds(&sender, &[], b"x").expect_err("no descriptor");
+        assert_eq!(none.kind(), io::ErrorKind::InvalidInput, "{none}");
+
+        send_fds(&sender, &ends[..MAX_FDS_PER_MESSAGE], b"x").expect("exactly the limit");
+        let mut data = [0u8; 8];
+        // More may be asked for; at most the limit is ever received.
+        let (received, length) =
+            recv_fds(&receiver, MAX_FDS_PER_MESSAGE + 8, &mut data).expect("receive");
+        exactly(received, MAX_FDS_PER_MESSAGE);
+        assert_eq!(length, 1);
+        // Nothing of the refused sends reached the socket.
+        receiver.set_nonblocking(true).expect("non-blocking");
+        let again = recv_fds(&receiver, 1, &mut data).expect_err("nothing more was sent");
+        assert_eq!(again.kind(), io::ErrorKind::WouldBlock, "{again}");
+    }
+
+    /// Only `SCM_RIGHTS` messages carry descriptors. A receiver that asked
+    /// for the sender's credentials (`SO_PASSCRED`) also gets an
+    /// `SCM_CREDENTIALS` message, whose pid, uid and gid are not descriptors.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_credentials_message_is_not_taken_for_descriptors() {
+        let (sender, receiver) = UnixStream::pair().expect("socket pair");
+        let on: libc::c_int = 1;
+        // SAFETY: `on` is a live c_int whose size is passed with it.
+        let set = unsafe {
+            libc::setsockopt(
+                receiver.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PASSCRED,
+                (&on as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(set, 0, "SO_PASSCRED: {}", io::Error::last_os_error());
+        let (mut read, write) = pipe();
+        send_fds(&sender, &[write.as_raw_fd()], b"x").expect("send");
+        drop(write);
+
+        let mut data = [0u8; 8];
+        // Room for every descriptor the limit allows, so that the credentials
+        // fit beside the one descriptor and are delivered.
+        let (received, _) = recv_fds(&receiver, MAX_FDS_PER_MESSAGE, &mut data).expect("receive");
+        let mut received = exactly(received, 1);
+        received[0].write_all(b"the pipe").expect("write through it");
+        assert_eq!(read_text(&mut read, 8), "the pipe");
+    }
+
+    /// The receiver needs room for at least one byte of data; a peer that has
+    /// gone sends nothing (no descriptor, no data); and a descriptor that is
+    /// not a socket is an error, not a message.
+    #[test]
+    fn a_receive_that_cannot_carry_a_message_says_so() {
+        let (sender, receiver) = UnixStream::pair().expect("socket pair");
+        let no_room = recv_fds(&receiver, 1, &mut []).expect_err("an empty data buffer");
+        assert_eq!(no_room.kind(), io::ErrorKind::InvalidInput, "{no_room}");
+
+        drop(sender);
+        let mut data = [0u8; 8];
+        let (received, length) = recv_fds(&receiver, 1, &mut data).expect("the peer's end");
+        exactly(received, 0);
+        assert_eq!(length, 0);
+
+        let (read, _write) = pipe();
+        let not_a_socket = recv_fds(&read, 1, &mut data).expect_err("a pipe is not a socket");
+        assert_eq!(
+            not_a_socket.raw_os_error(),
+            Some(libc::ENOTSOCK),
+            "{not_a_socket}"
+        );
+    }
+}
