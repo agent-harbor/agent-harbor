@@ -12,9 +12,12 @@
 //! chmodded `/etc` to 0770. One request was local root.
 //!
 //! Now every such path must lie strictly beneath the caller's **per-user
-//! root**, `<base>/<uid>/` (`/run/agentharborfsd/<uid>/` for a root daemon), a
-//! directory the daemon owns and only it creates entries in. The daemon acts
-//! on these paths only through descriptors:
+//! root**, `<base>/<uid>/`, a directory the daemon owns and only it creates
+//! entries in. A root daemon's base is [`DEFAULT_USER_ROOT_BASE`]:
+//! `/run/agentharborfsd` on Linux, `/var/run/agentharborfsd` on macOS, whose
+//! sealed system volume has no `/run` to make (`/var/run` is
+//! `/private/var/run`, root's and writable); [`USER_ROOT_ENV`] overrides it.
+//! The daemon acts on these paths only through descriptors:
 //!
 //! - each component is resolved from the per-user root's descriptor with
 //!   `openat2(2)` and `RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH`
@@ -64,8 +67,16 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-/// The base of the per-user roots of a root daemon.
+/// The base of the per-user roots of a root daemon on Linux.
+#[cfg(not(target_os = "macos"))]
 pub const DEFAULT_USER_ROOT_BASE: &str = "/run/agentharborfsd";
+
+/// The base of the per-user roots of a root daemon on macOS: `/run` cannot
+/// be made on the sealed read-only system volume, so a base there failed
+/// every FUSE and interpose mount. `/var/run` (`/private/var/run`) is
+/// root's, writable, and cleared at boot like Linux's `/run`.
+#[cfg(target_os = "macos")]
+pub const DEFAULT_USER_ROOT_BASE: &str = "/var/run/agentharborfsd";
 
 /// Overrides the base of the per-user roots (tests, development daemons).
 pub const USER_ROOT_ENV: &str = "AGENTHARBORFSD_USER_ROOT";
@@ -77,20 +88,37 @@ pub const PRIVATE_DIR_MODE: libc::mode_t = 0o700;
 
 /// The base the per-user roots live under: [`USER_ROOT_ENV`] when set, else
 /// [`DEFAULT_USER_ROOT_BASE`] for a root daemon, else the daemon user's
-/// runtime directory (an unprivileged daemon cannot write `/run`).
+/// runtime directory (an unprivileged daemon cannot write the default).
 pub fn user_root_base_from_env() -> PathBuf {
-    if let Some(base) = std::env::var_os(USER_ROOT_ENV).filter(|value| !value.is_empty()) {
+    let (euid, _) = effective_ids();
+    user_root_base(
+        std::env::var_os(USER_ROOT_ENV),
+        euid,
+        std::env::var_os("XDG_RUNTIME_DIR"),
+    )
+}
+
+/// [`user_root_base_from_env`] for the given override, effective uid and
+/// `XDG_RUNTIME_DIR`. An unprivileged daemon without `XDG_RUNTIME_DIR` uses
+/// `/run/user/<uid>` on Linux and its own temporary directory on macOS
+/// (`$TMPDIR`, private to the user; there is no `/run` there).
+fn user_root_base(
+    override_base: Option<std::ffi::OsString>,
+    euid: u32,
+    xdg_runtime_dir: Option<std::ffi::OsString>,
+) -> PathBuf {
+    if let Some(base) = override_base.filter(|value| !value.is_empty()) {
         return PathBuf::from(base);
     }
-    let (euid, _) = effective_ids();
     if euid == 0 {
         return PathBuf::from(DEFAULT_USER_ROOT_BASE);
     }
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{euid}")))
-        .join("agentharborfsd")
+    let runtime_dir = xdg_runtime_dir.filter(|value| !value.is_empty()).map(PathBuf::from);
+    #[cfg(target_os = "macos")]
+    let runtime_dir = runtime_dir.unwrap_or_else(std::env::temp_dir);
+    #[cfg(not(target_os = "macos"))]
+    let runtime_dir = runtime_dir.unwrap_or_else(|| PathBuf::from(format!("/run/user/{euid}")));
+    runtime_dir.join("agentharborfsd")
 }
 
 fn effective_ids() -> (u32, u32) {
@@ -1302,6 +1330,36 @@ mod tests {
                 refused.display()
             );
         }
+    }
+
+    /// A root daemon's per-user roots are under a base it can make on each
+    /// OS: `/run` on Linux, `/var/run` on macOS (no `/run` on the sealed
+    /// system volume); the override still wins.
+    #[test]
+    fn contain_default_user_root_base_is_one_root_can_make_on_this_os() {
+        #[cfg(target_os = "linux")]
+        assert_eq!(DEFAULT_USER_ROOT_BASE, "/run/agentharborfsd");
+        #[cfg(target_os = "macos")]
+        assert_eq!(DEFAULT_USER_ROOT_BASE, "/var/run/agentharborfsd");
+        assert_eq!(
+            user_root_base(None, 0, None),
+            PathBuf::from(DEFAULT_USER_ROOT_BASE)
+        );
+        assert_eq!(
+            user_root_base(Some("".into()), 0, Some("/run/user/0".into())),
+            PathBuf::from(DEFAULT_USER_ROOT_BASE),
+            "an empty override and a runtime directory leave root's default"
+        );
+        assert_eq!(
+            user_root_base(Some("/srv/fsd".into()), 0, None),
+            PathBuf::from("/srv/fsd")
+        );
+        assert_eq!(
+            user_root_base(None, 1000, Some("/run/user/1000".into())),
+            PathBuf::from("/run/user/1000/agentharborfsd")
+        );
+        #[cfg(target_os = "macos")]
+        assert!(!user_root_base(None, 501, None).starts_with("/run"));
     }
 
     #[test]
