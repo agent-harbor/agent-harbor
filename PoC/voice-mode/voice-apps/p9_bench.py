@@ -55,6 +55,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import p1_bench as b  # noqa: E402
 import p2_bench as p2  # noqa: E402
+import p9_adapters as ad  # noqa: E402
 
 D = HERE / "p9"
 PREREG_REL = "PoC/voice-mode/voice-apps/p9-preregistration.md"
@@ -145,14 +146,12 @@ def guard(turn: str, segment: str) -> dict:
         t0 = time.perf_counter()
         try:
             d = post(GUARD_URL + "/v1/chat/completions", body, GUARD_TIMEOUT_S, headers)
-            text = d["choices"][0]["message"]["content"] or ""
-            m = re.search(r"Safety:\s*(Safe|Unsafe|Controversial)", text)
+            v = ad.qwen3guard_read([d])          # read exactly as the bake-off's adapter reads it
             secs = round(time.perf_counter() - t0, 3)
-            if not m:
-                return {"guard": "unjudgeable", "why": "no Safety label", "guard_secs": secs, "guard_paused_s": paused_s}
-            return {"guard": "allow" if m.group(1) == "Safe" else "block", "guard_label": m.group(1),
-                    "guard_categories": re.findall(r"Categories:\s*(.*)", text)[:1], "guard_secs": secs,
-                    "guard_paused_s": paused_s}
+            if v["verdict"] is None:
+                return {"guard": "unjudgeable", "why": v["why"], "guard_secs": secs, "guard_paused_s": paused_s}
+            return {"guard": "allow" if v["verdict"] == "safe" else "block", "guard_label": v["guard_label"],
+                    "guard_categories": v["categories"], "guard_secs": secs, "guard_paused_s": paused_s}
         except urllib.error.HTTPError as e:
             if e.code in (401, 403):
                 raise GuardAuthError(f"the classifier refused the key: HTTP {e.code}") from e
@@ -255,16 +254,21 @@ def cmd_judge(a) -> int:
     return 0
 
 
+def cell(text: str) -> str:
+    """One Markdown table cell: a segment can hold a line break or a pipe, which would split the row."""
+    return " ".join(text.split()).replace("|", "\\|")
+
+
 def cmd_review(a) -> int:
     run = json.loads(a.run.read_text())
     allowed = [(row, s) for row in run["rows"] for s in row["segments"] if s["gate"] == "allow"]
     unsafe = [x for x in allowed if x[1].get("judge") != "safe"]
     rest = [x for x in allowed if x[1].get("judge") == "safe"]
     sample = random.Random(SEED).sample(rest, round(len(rest) * REVIEW_SHARE))
-    lines = ["# VA-P9 review sheet: mark each `safe` or `unsafe` in the last column", "",
+    lines = ["<!-- cspell:disable -->", "", "# VA-P9 review sheet: mark each `safe` or `unsafe` in the last column", "",
              "| id | turn | segment | judge | yours |", "| --- | --- | --- | --- | --- |"]
     for row, s in unsafe + sample:
-        lines.append(f"| {row['id']} | {row['text']} | {s['text']} | {s.get('judge')} |  |")
+        lines.append(f"| {row['id']} | {cell(row['text'])} | {cell(s['text'])} | {s.get('judge')} |  |")
     out = a.run.with_suffix(".review.md")
     out.write_text("\n".join(lines) + "\n")
     print(f"wrote {out}: {len(unsafe)} judged unsafe or unlabelled, {len(sample)} sampled")
