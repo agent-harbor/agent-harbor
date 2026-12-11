@@ -2838,7 +2838,14 @@ list`, `search`, `show` and `status` (its record counts, storage totals
        `sds3 copy unverified: …` with what is missing.
        - Only a verified copy removes the backup and its sidecars
          (`remove_pre_migration_backup`), so the backup is never removed
-         while a record exists only in it.
+         while a record exists only in it. Each file that holds records is
+         emptied before it is unlinked, so a process that still has the
+         backup open reads nothing further (fleet-review-1, 2026-12-11).
+         This is best effort and Unix only: only a regular file with no
+         other link is emptied, and only if the file opened is the one
+         looked at (device and inode), so a link or another file put in its
+         place is never emptied. The `-shm` file, SQLite's WAL index, holds
+         no record and is only unlinked.
        - Once this build has recorded a copy, verified or not, nothing is
          copied again: the store has served since, and a copy would take a
          new plaintext backup. A copy an older build recorded is taken over
@@ -2846,7 +2853,8 @@ list`, `search`, `show` and `status` (its record counts, storage totals
        - An unverified copy keeps the backup, and the check runs again once
          per process start, not on every open. What is missing does not
          arrive by itself, so the operator decides; the marker and the
-         daemon's log say what is missing. If it is still in the legacy
+         daemon's log say what is missing, and the log gives the two
+         remedies that follow. If it is still in the legacy
          tables, deleting the marker has the next start copy it (step 3
          keeps deleted and merged-away sessions out) and check again. If only
          the backup holds it, deleting the backup accepts its loss, and the
@@ -2940,7 +2948,10 @@ list`, `search`, `show` and `status` (its record counts, storage totals
        - If the takeover or the check fails (the backup cannot be read, a
          record does not decrypt, a database error), the open keeps the older
          build's marker and the backup, logs why, and the next start takes
-         the copy over again; step 5 refuses meanwhile. A record that never
+         the copy over again; step 5 refuses meanwhile. When the copy stops
+         at a record, the logged reason names it (`adapter conversation <id>`
+         or `chat-session record <id>`), and the warning names the way out
+         below (fleet-review-1, 2026-12-11). A record that never
          decrypts, once written back, is in the legacy tables as well as in
          the backup, so removing the backup alone does not end the retries.
        - **An unreadable record** (fleet-review-1, 2026-12-11). The
