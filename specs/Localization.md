@@ -154,9 +154,11 @@ writes XLIFF 2 that round-trips; the TUI's and the launcher's Rust catalogs are 
 pass the same checker's Fluent rules; and no Fluent dependency is reachable from the
 WebUI's bundle.
 
-### L10N-AREQ5: Pseudo-locales behave the same in every product `[status:approved]`
+### L10N-AREQ5: Pseudo-locales behave the same in every product `[status:proposed]`
 
-_Source: campaign manager's ruling D-L10N-PSEUDO, 2026-12-11._ ◐ Implemented in `ah-l10n`.
+_Source: the campaign manager's ruling D-L10N-PSEUDO, 2026-12-11, not an operator
+decision; it awaits the operator's confirmation._ ◐ Implemented in `ah-l10n` and the
+Slint launcher.
 
 The `en-XA` and `ar-XB` pseudo-locales produce the same text in every product that
 implements them, so one set of vectors checks all of them byte for byte. `en-XA` replaces
