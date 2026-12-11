@@ -1,16 +1,22 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! What a passphrase change that fails before its commit tells its caller
-//! (CRED-AREQ12; `specs/Credential-Automation.md` § The Vault Passphrase on a
-//! Device → Changing the passphrase; `ah_vault::passphrase_change`): the
-//! failure, and whether the change was rolled back or the next command that
-//! reads the store rolls it back. The message is what the CLI shows the user,
-//! so it names the failure and never a content.
+//! A passphrase change as its caller drives it (CRED-AREQ12;
+//! `specs/Credential-Automation.md` § The Vault Passphrase on a Device →
+//! Changing the passphrase; `ah_vault::passphrase_change`): the change lock,
+//! a regular file in `vault/` that is refused when anything else is there;
+//! the recovery the caller runs under it, which finds nothing to do when there
+//! is no journal; and what a change that fails before its commit tells its
+//! caller: the failure, and whether the change was rolled back or the next
+//! command that reads the store rolls it back. The message is what the CLI
+//! shows the user, so it names the failure and never a content.
 
 use std::path::PathBuf;
 
-use ah_vault::{ChangeFailed, ChangeLock, ChangeStage, StagedItem, VaultPaths};
+use ah_vault::passphrase_change::{JOURNAL_FILE, LOCK_FILE};
+use ah_vault::{
+    ChangeFailed, ChangeLock, ChangeStage, Recovery, StagedItem, VaultError, VaultPaths,
+};
 use zeroize::Zeroizing;
 
 fn log_file(test: &str) -> PathBuf {
@@ -178,4 +184,62 @@ fn a_change_that_cannot_check_for_a_leftover_writes_nothing() {
     );
     assert_eq!(std::fs::read(&item).expect("read"), b"old fake wrapping");
     std::fs::write(&log, format!("{failed}\n")).expect("log");
+}
+
+/// The caller recovers right after it takes the lock, before it commits; with
+/// no journal on disk (the usual case) the recovery finds nothing to do and
+/// changes nothing.
+#[test]
+fn recovering_a_store_with_no_journal_finds_nothing() {
+    let log = log_file("recovering_a_store_with_no_journal_finds_nothing");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = VaultPaths::new(dir.path().join("credentials"));
+    std::fs::create_dir_all(paths.vault_dir()).expect("vault dir");
+    let item = paths.umk_file();
+    std::fs::write(&item, b"old fake wrapping").expect("write the item");
+
+    let lock = ChangeLock::try_acquire(&paths).expect("lock").expect("not held");
+    let recovery = lock.recover().expect("no journal is nothing to recover");
+    assert_eq!(recovery, Recovery::Nothing);
+    assert_eq!(
+        std::fs::read(&item).expect("read the item"),
+        b"old fake wrapping",
+        "the item is untouched"
+    );
+    assert!(!paths.vault_dir().join(JOURNAL_FILE).exists());
+    std::fs::write(&log, format!("{recovery:?}\n")).expect("log");
+}
+
+/// The change lock is a regular file in `vault/`. A symlink in its place, to
+/// a file outside the store or to nothing, is refused before anything is
+/// opened through it, so taking the lock never writes or creates a file
+/// elsewhere.
+#[cfg(unix)]
+#[test]
+fn a_symlink_in_place_of_the_lock_file_is_refused() {
+    let log = log_file("a_symlink_in_place_of_the_lock_file_is_refused");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = VaultPaths::new(dir.path().join("credentials"));
+    std::fs::create_dir_all(paths.vault_dir()).expect("vault dir");
+    let lock_path = paths.vault_dir().join(LOCK_FILE);
+    let refused = |what: &str| match ChangeLock::try_acquire(&paths) {
+        Err(VaultError::Io { path, .. }) => assert_eq!(path, lock_path, "{what}"),
+        other => panic!("{what} must be refused, got {other:?}"),
+    };
+
+    let outside = dir.path().join("outside.txt");
+    std::fs::write(&outside, b"not the store's").expect("write the outside file");
+    std::os::unix::fs::symlink(&outside, &lock_path).expect("symlink to a file");
+    refused("a symlink to a file outside the store");
+    assert_eq!(
+        std::fs::read(&outside).expect("read the outside file"),
+        b"not the store's"
+    );
+
+    std::fs::remove_file(&lock_path).expect("remove the symlink");
+    let nowhere = dir.path().join("nowhere.lock");
+    std::os::unix::fs::symlink(&nowhere, &lock_path).expect("dangling symlink");
+    refused("a dangling symlink");
+    assert!(!nowhere.exists(), "the symlink's target is not created");
+    std::fs::write(&log, "symlinked lock files refused\n").expect("log");
 }
