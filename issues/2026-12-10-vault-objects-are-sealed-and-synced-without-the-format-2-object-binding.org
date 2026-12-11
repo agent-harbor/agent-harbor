@@ -96,12 +96,18 @@
     every read path, and for an id swap and a tombstone replay.
   - =ff565f45e0=: the counter walk is bounded per pass
     (=DEFAULT_WALK_PUTS_PER_PASS=, =SyncReport::walk_pending=).
-  - The enrollment-grant marker (decision 4), behind one switch: the
-    approving device seals its format into the grant
+  - =58a5263a81=: the enrollment-grant marker (decision 4), behind one
+    switch: the approving device seals its format into the grant
     (=EnrollmentGrant::format_marker=, under the UMK with the vault id and
     the joining device's id in its associated data), and a joiner of a
     migrated vault writes the completed marker as it joins. A grant without
     it is refused while =ENROLLMENT_FORMAT_MARKER_REQUIRED= (on).
+  - =57a8f9fc6f=: relay content is recorded before the object is written
+    (a seal of relay content, a snapshot install, a pull install), so a
+    write that stops part way leaves the object counted.
+  - =1c05ee6edd=: the client's conflict and shared-gate docs, and the
+    spec's account of a shared remote winner below the acknowledged
+    version (still installed at the relay's version).
 
   Not done (this issue stays open):
   - Nothing in the product runs the migration step, so no vault is in
@@ -330,11 +336,18 @@
     =format_downgrades=, =migration_required= or =deferred=, and the claim's
     =push_objects= (=vault_accounts.rs:1432=) drops its alerts.
   - =publish= writes back what =overlay_relay= took from the relay through
-    =seal_personal_with_id=, as the device's own content. With
-    =684672afcd= an entry written back unchanged stays recorded as relay
-    content; an entry the overlay took from the relay and the publish
-    changes is the device's own. =publish= should seal the entries it took
-    from the relay with =Vault::seal_relay_content_with_id=.
+    =seal_personal_with_id= (=seal= in =vault_accounts.rs=, seven call
+    sites), as the device's own content. The overlay only reads the
+    relay's copy, so that content is not at rest: a write-back of it,
+    changed or not, differs from the content at rest, and the vault then
+    clears the object's relay-content record (it keeps an object recorded
+    only when the content written equals the content at rest, or when the
+    caller says it is relay content). The step would then certify relay
+    content as the device's own. =overlay_relay= should return the ids it
+    took from the relay, and =seal= should write those with
+    =Vault::seal_relay_content_with_id= (an entry merged from the relay's
+    and this device's is relay content too, as in the client's conflict
+    merge). Not in the patch: it changes =ah-cli=, which is not built here.
   - Adoption's =newer_on_relay= (=adoption.rs:389-410=) and
     =without_stored_handovers= (=sync.rs:761=) read the listing without
     the floors.
