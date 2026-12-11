@@ -36,20 +36,41 @@
   Other sessions filling the pool never deny a session's exec check, the
   requirement SEC-640 set; only that session's own share being spent may.
 
-* Suggested direction
+* Plan
 
-  One of:
+  Send these checks without a handshake, as the shim's allowlist request
+  already does. No marker and no protocol change are needed.
 
-  - mark these one-shot connections at the handshake (for example with a
-    distinct version, through the client builder's =handshake_version=,
-    =lib.rs:106=), and have the server admit a marked connection outside the
-    pool for exactly one request;
-  - send these checks without a handshake, as the allowlist request does.
+  1. =ah-command-trace-client=: add a constructor beside
+     =CommandTraceClient::connect= (=lib.rs:333=) that opens a connection
+     without the handshake, for a client that sends one request and reads
+     one answer.
+  2. =ah-command-trace-shim/src/exec_veto.rs:352= and
+     =ah-recorder/src/safety_prompt_gate.rs:598= use it for their exec
+     checks. How each handles a failed connection or answer is unchanged.
+  3. =ah-command-trace-server= needs no change. A served connection
+     answers an exec check whatever came before it (the dispatcher judges
+     it by the session's policy). At a full pool the server already judges
+     an exec check sent as a connection's first frame (=answer_refused=,
+     =Refusal::ProcessPool=). Over the session's own share the check is
+     still denied "trace server busy", so only the session's own share
+     being spent denies its checks.
+  4. Tests: in the client crates, a veto and a gate check against a server
+     whose pool is full get a verdict from the session's policy. The
+     server's =at_the_pool_capacity_another_sessions_exec_checks_are_still_judged=
+     already sends its check the way these clients then will.
 
-  Either way, the server's half is in =ah-command-trace-server=, and its
-  full-pool test =at_the_pool_capacity_another_sessions_exec_checks_are_still_judged=
-  (=tests/sessions_share_a_connection_pool.rs=) should then send its exec
-  check after a real handshake.
+  What stays bounded at a full pool: those checks are answered on the
+  refusal path, at most 64 at a time per session and each within 2 s
+  (=MAX_REFUSALS_IN_FLIGHT=, =REFUSAL_TIMEOUT=); a check past that is
+  closed unanswered and fails closed. The process-wide refusal cap
+  (issues/2026-12-11-the-command-trace-server-caps-refusals-in-flight-per-session-not-per-process.org)
+  bounds the same path across sessions.
+
+  Not chosen: marking the handshake one-shot (a distinct version through
+  the client builder's =handshake_version=, =lib.rs:106=). It needs the
+  same client changes, a protocol convention and a server change, to reach
+  the same refusal path.
 
 * Related
 
