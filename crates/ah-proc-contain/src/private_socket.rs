@@ -180,4 +180,20 @@ mod tests {
         }
         let _ = (one, own);
     }
+
+    /// Where the kernel knows no peer, there is no pid and no user: a socket
+    /// that was never connected answers `SO_PEERCRED` with pid 0 and uid -1,
+    /// and neither is taken for a process or for this user.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_socket_without_a_peer_names_no_pid_and_no_user() {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        // SAFETY: creates a descriptor, owned right below.
+        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        assert!(fd >= 0, "socket: {}", io::Error::last_os_error());
+        // SAFETY: a fresh descriptor that nothing else owns.
+        let unconnected = UnixStream::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        assert_eq!(peer_pid(&unconnected), None);
+        assert!(!peer_is_this_user(&unconnected));
+    }
 }

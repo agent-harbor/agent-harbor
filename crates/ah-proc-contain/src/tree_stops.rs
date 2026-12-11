@@ -342,6 +342,16 @@ mod tests {
         assert!(!directory.exists(), "the record goes with its owner");
     }
 
+    /// A write the kernel refuses is reported with the kernel's reason, not
+    /// as a short entry.
+    #[test]
+    fn a_refused_write_reports_the_kernels_reason() {
+        let read_only = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let error = note_raw(read_only.as_raw_fd(), 1, libc::SIGTERM)
+            .expect_err("a descriptor open only for reading");
+        assert_eq!(error.raw_os_error(), Some(libc::EBADF), "{error}");
+    }
+
     /// An empty variable names no record.
     #[test]
     #[serial_test::serial(env)]
