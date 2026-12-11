@@ -31,6 +31,19 @@
 //!   that turns each platform invalidation into a `pull`, reconnecting with
 //!   backoff when the stream drops (M14).
 //! - [`interval`] — a reusable background-sync interval driver for the daemon.
+//! - [`integrity`] — the relay-integrity floor: every push, pull and preview
+//!   refuses each object the relay rolled back below, or dropped at, the
+//!   version it acknowledged, and each write it acknowledges at another
+//!   version than the one asked for (`specs/Credential-Threat-Model.md`
+//!   control 8), recording a typed alert ([`RelayIntegrityViolation`]) in
+//!   [`SyncReport::relay_integrity`];
+//!   [`VaultSyncClient::accept_relay_loss`] is the explicit user action that
+//!   accepts a relay which really lost data.
+//! - [`floors`] — where those floors are kept: per configured relay vault
+//!   ([`RelayIdentity`]: the configured server origin and vault, never a
+//!   token claim), in a locked store beside the ledger where a floor only
+//!   rises; a token naming another identity refuses the pass
+//!   ([`SyncError::RelayIdentityChanged`]).
 //!
 //! See `specs/Platform-Login-and-Credential-Sync.md` (§"Sync Protocol").
 
@@ -40,6 +53,8 @@
 pub mod client;
 pub mod conflict;
 pub mod error;
+pub mod floors;
+pub mod integrity;
 pub mod interval;
 pub mod merge;
 pub mod objectkind;
@@ -50,6 +65,8 @@ pub mod wire;
 pub use client::{SyncDirection, SyncReport, VaultSyncClient};
 pub use conflict::{Candidate, Winner, resolve};
 pub use error::{Result, SyncError};
+pub use floors::{IdentityChange, RelayIdentity};
+pub use integrity::{RelayIntegrityViolation, accept_relay_loss};
 pub use interval::run_interval;
 pub use merge::{ConflictDecision, ObjectMerger, PullDecision};
 pub use objectkind::WireObject;
