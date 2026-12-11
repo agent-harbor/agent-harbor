@@ -400,4 +400,23 @@ mod tests {
     fn comments_are_dropped() {
         assert_eq!(words("cat a # not a word\n"), ["cat", "a"]);
     }
+
+    /// Inside double quotes a backslash keeps its special meaning only before
+    /// `$`, `` ` ``, `"`, `\` and a newline (POSIX Shell Command Language
+    /// §2.2.3, the quoting this module implements); before any other
+    /// character it is literal and stays in the word, so a pattern quoted for
+    /// `grep` keeps its escapes. A backslash-newline there is a line
+    /// continuation (§2.2.1) and leaves nothing.
+    #[test]
+    fn inside_double_quotes_a_backslash_escapes_only_what_posix_lists() {
+        assert_eq!(
+            words(r#"grep -n "beta_1\|beta_2" src/b.rs"#),
+            ["grep", "-n", r"beta_1\|beta_2", "src/b.rs"]
+        );
+        assert_eq!(
+            words(r#"echo "\$HOME \`pwd\` \\ \"q\"""#),
+            ["echo", r#"$HOME `pwd` \ "q""#]
+        );
+        assert_eq!(words("echo \"one\\\ntwo\""), ["echo", "onetwo"]);
+    }
 }

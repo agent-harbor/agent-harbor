@@ -861,4 +861,45 @@ mod tests {
         assert_eq!(attachment.dimensions, Some((1, 1)));
         assert_eq!(attachment.media_type, "image/png");
     }
+
+    /// A Responses `reasoning` item handed back in `input` carries the model's
+    /// summary of its reasoning as text: it is read as the assistant's text in
+    /// its place in the conversation, as an Anthropic thinking block's text is
+    /// (one shape for every provider dialect), so the breakdown counts it in
+    /// `messages` (`specs/LLM-Request-Capture.md` LRC-AREQ4, "Parts":
+    /// everything else the conversation carries).
+    #[test]
+    fn a_responses_reasoning_summary_is_read_as_the_assistants_text() {
+        let summary = "**Reading the sources**\n\nI'll print src/b.rs before patching beta_2.";
+        let request = json!({
+            "model": "gpt-5",
+            "instructions": "You are a coding agent running in the Codex CLI.",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Inspect the sources and patch beta_2."}]},
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": summary}], "content": null, "encrypted_content": "gAAAAABpQ2lwaGVydGV4dA=="},
+                {"type": "function_call", "name": "exec_command", "arguments": "{\"cmd\":\"cat src/b.rs\"}", "call_id": "call_52d24fa5ab7d4744"},
+                {"type": "function_call_output", "call_id": "call_52d24fa5ab7d4744", "output": "pub fn beta_2() -> u32 { 6 }\n"}
+            ],
+            "reasoning": {"summary": "auto"},
+            "include": ["reasoning.encrypted_content"],
+            "store": false
+        });
+        let sections =
+            RequestSections::from_request(UsageDialect::OpenAiResponses, &request).unwrap();
+        assert_eq!(
+            sections.items[1],
+            Item {
+                turn: 1,
+                kind: ItemKind::Text {
+                    role: Role::Assistant,
+                    text: summary.to_string(),
+                },
+            },
+            "the summary follows the user's message, in its turn"
+        );
+        assert!(matches!(
+            &sections.items[2].kind,
+            ItemKind::ToolCall { name, .. } if name == "exec_command"
+        ));
+    }
 }
