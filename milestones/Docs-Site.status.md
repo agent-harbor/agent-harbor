@@ -28,7 +28,7 @@ Test results: not run (docs site build/search tests not yet wired into CI for th
 - [x] Search pipeline: ensure `just docs-site-build` runs Pagefind, treats stale `_pagefind` artifacts as failures, and publishes search assets with static export.
 - [x] Deployment (Cloudflare Pages + PR previews): CI deployment configured via `.github/workflows/deploy-site.yml` reusable workflow; `deploy-sites` job in `ci.yml` deploys docs site to Cloudflare Pages with PR preview comments. Deploys on PRs (preview) and main branch (production) with commit hash and branch tracking.
 - [ ] Version surfacing: use Nextra versions (as supported) to label the active version and link to prior Cloudflare deployment permalinks; ensure “current vs previous” is visible.
-- [ ] i18n: define URL scheme (e.g., `/en/`, `/fr/`), ensure navigation/search/version links work per locale, keep localized pages in the static export without runtime translation dependencies, and rely on Nextra/Next i18n defaults where sufficient.
+- [ ] i18n: specified in [Localization.md § Docs site and agent-harbor.com](../specs/Localization.md#docs-site-and-agent-harborcom) (English keeps its unprefixed URLs, other locales under `/<locale>/`, built statically; navigation, search and version links stay within the locale) and planned as L10N.T8 in [the Localization milestones](2026-12-10-Localization.milestones.org). L10N.T8 waits on D-L10N-2, whose proposal (A) translates the docs later.
 
 ### Key Source Files (current scaffold)
 

@@ -2256,6 +2256,30 @@ pub async fn materialize_cloud_login(
     Ok(Some(materialized))
 }
 
+/// The held-login lock of the cloud account `account_name`: the lock
+/// [`materialize`] holds while it refreshes and writes the login. A provider
+/// action sent with the login that must not race a refresh of it, the claim
+/// of a banked reset (Claude-Code-Web.md CLD-AREQ17, milestone CLD-M11),
+/// runs while holding it. `Ok(None)` when the credential registry has no
+/// Claude account of that name (the login is then the operator's directory,
+/// and the caller locks its file instead).
+pub async fn lock_cloud_login(
+    config: &CredentialsConfig,
+    account_name: &str,
+) -> Result<Option<crate::storage::CredentialFileLock>, FullLoginError> {
+    let registry = load_registry(config).await.map_err(FullLoginError::store)?;
+    let Some(entry) = registry
+        .find_account_by_name_and_agent(account_name, &AgentSoftware::Claude)
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    lock_account_credentials(config, &entry)
+        .await
+        .map(Some)
+        .map_err(FullLoginError::store)
+}
+
 #[cfg(test)]
 #[path = "claude_full_login_tests.rs"]
 pub(crate) mod tests;

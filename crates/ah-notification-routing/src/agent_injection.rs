@@ -147,6 +147,9 @@ pub struct InjectionReader {
     pub floors: &'static [&'static str],
     /// The most events one batch holds.
     pub batch: usize,
+    /// Claims for the idle backstop ([`BatchClaim::backstop`]): the
+    /// session's monitor does not refuse them.
+    pub backstop: bool,
 }
 
 /// Where a claimer claims.
@@ -400,6 +403,7 @@ impl InjectionClaimer {
             expected: batch.cursor,
             start: batch.start,
             to: batch.last(),
+            backstop: self.reader.backstop,
         };
         match &self.route {
             InjectionRoute::Database {
