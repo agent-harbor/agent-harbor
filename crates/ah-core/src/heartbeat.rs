@@ -377,4 +377,58 @@ mod tests {
             "Short OK is suppressed at heartbeat level, before reporter"
         );
     }
+
+    /// `run` ("Run the heartbeat loop. Blocks until the shutdown signal is received."): an
+    /// enabled scheduler runs one check per interval, the first one interval after it starts,
+    /// until shutdown is signalled; a disabled one runs none. The paused tokio clock jumps from
+    /// one timer to the next, so the intervals are exact and nothing waits in real time.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::parallel(env)]
+    async fn run_checks_once_per_interval_until_shutdown_and_never_when_disabled() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const INTERVAL: Duration = Duration::from_secs(60);
+        // Three and a half intervals: the checks due at 60 s, 120 s and 180 s come first.
+        const SHUTDOWN_AFTER: Duration = Duration::from_secs(210);
+        for (enabled, expected_checks) in [(true, 3), (false, 0)] {
+            let checks = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&checks);
+            let scheduler = HeartbeatScheduler::new(
+                HeartbeatConfig {
+                    interval_secs: INTERVAL.as_secs(),
+                    enabled,
+                    ..Default::default()
+                },
+                test_reporter(),
+                Box::new(move || {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    HeartbeatResult::Ok(String::new())
+                }),
+            );
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let started = tokio::time::Instant::now();
+            let running = async {
+                scheduler.run(shutdown_rx).await;
+                started.elapsed()
+            };
+            let shutting_down = async {
+                tokio::time::sleep(SHUTDOWN_AFTER).await;
+                // `send` would fail once a disabled scheduler has returned and dropped its
+                // receiver; `send_replace` does not.
+                shutdown_tx.send_replace(true);
+            };
+            let (returned_after, ()) = tokio::join!(running, shutting_down);
+            assert_eq!(
+                checks.load(Ordering::SeqCst),
+                expected_checks,
+                "checks run with enabled = {enabled}"
+            );
+            if enabled {
+                assert_eq!(
+                    returned_after, SHUTDOWN_AFTER,
+                    "returns when shutdown is signalled"
+                );
+            }
+        }
+    }
 }
