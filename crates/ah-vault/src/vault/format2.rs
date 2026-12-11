@@ -47,6 +47,30 @@ pub const PERSONAL_VAULT_ID_PREFIX: &str = "personal:";
 /// installs and pushes nothing for the vault (`vault/format-2-seen.json`).
 const FORMAT_2_SEEN_FILE: &str = "format-2-seen.json";
 
+/// The file, beside the ledger, that names the personal objects whose content
+/// at rest a relay served ([`Vault::relay_content`]). Never synced.
+const RELAY_CONTENT_FILE: &str = "relay-content.json";
+
+/// The record in [`RELAY_CONTENT_FILE`].
+#[derive(Serialize, Deserialize)]
+struct RelayContent {
+    objects: BTreeSet<String>,
+}
+
+/// Where the content a personal write seals came from
+/// ([`Vault::relay_content`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ContentOrigin {
+    /// Content this device produced. An object recorded as holding relay
+    /// content stays recorded when the content sealed is the content it holds
+    /// (a re-seal of what a relay served, such as a snapshot written back
+    /// unchanged), and leaves the record otherwise.
+    Own,
+    /// Content a relay served, or content merged with a relay's copy: the
+    /// object is recorded as holding relay content.
+    Relay,
+}
+
 /// `vault/format-markers.json`: this device's markers, by vault id, each a
 /// hex [`seal_format_marker`] blob. Replaced whole, never synced.
 #[derive(Serialize, Deserialize)]
@@ -141,9 +165,11 @@ pub struct FormatMigration {
     pub refused: Vec<(String, String)>,
     /// The format-1 objects it left for the relay's format-2 copies, on a
     /// device that had seen the vault migrated by another device
-    /// ([`Vault::format_2_seen`]). Each was in sync with a relay, so its
-    /// content may be what a relay served this device (format 1 binds
-    /// nothing), and the step certifies none of it. A pull replaces each with
+    /// ([`Vault::format_2_seen`]). Each was in sync with a relay, or holds
+    /// content a relay served that this device only re-wrapped, re-sealed or
+    /// merged since ([`Vault::relay_content`]), so its content may be what a
+    /// relay served this device (format 1 binds nothing), and the step
+    /// certifies none of it. A pull replaces each with
     /// the relay's format-2 copy once one opens
     /// ([`Vault::objects_awaiting_relay_format_2`]); until then the device
     /// refuses it.
@@ -403,7 +429,8 @@ impl Vault {
         self.write_object(&pulled.object)?;
         let mut state = self.read_sync_state()?;
         state.mark_synced(&pulled.object_id, pulled.version);
-        self.write_sync_state(&state)
+        self.write_sync_state(&state)?;
+        self.record_relay_content(&pulled.object_id, true)
     }
 
     /// The copy of the personal object `object_id` a push presents at
@@ -544,9 +571,10 @@ impl Vault {
     /// The objects this device awaits the relay's format-2 copies of: those it
     /// holds as personal objects in format 1 at rest, on a vault it migrated,
     /// with the vault unlocked (the step left them for the relay,
-    /// [`FormatMigration::left_for_relay`]). A pull fetches each of them even
-    /// at the version the ledger holds, so that a format-2 copy that opens
-    /// under the relay's labels replaces it. A handover object, which stays
+    /// [`FormatMigration::left_for_relay`]). A pull fetches each of them at
+    /// any version from the one the relay acknowledged, also the version the
+    /// ledger holds, so that a format-2 copy that opens under the relay's
+    /// labels replaces it. A handover object, which stays
     /// in format 1, is never among them; neither is any object of a locked
     /// vault, whose marker cannot be opened.
     ///
@@ -565,6 +593,86 @@ impl Vault {
             })
             .map(|(id, _)| id)
             .collect())
+    }
+
+    /// The personal objects whose content at rest came from a relay: a copy a
+    /// pull installed, or content sealed from or merged with one
+    /// ([`Vault::seal_relay_content_with_id`]), that this device has not
+    /// replaced with content of its own since. A re-wrap (a UMK rotation) or
+    /// a re-bind leaves an object's content as it was, and so its record; so
+    /// does a re-seal of the same content.
+    ///
+    /// The migration step on a device that saw the vault migrated elsewhere
+    /// certifies none of them ([`FormatMigration::left_for_relay`]): a write
+    /// the relay never acknowledged is not this device's own content when it
+    /// re-wrapped, re-sealed or merged what a relay served. Without a record
+    /// (a vault written before it existed), or with one that does not parse,
+    /// every object a relay ever confirmed counts: the record fails closed.
+    pub fn relay_content(&self) -> Result<BTreeSet<String>> {
+        let path = self.paths.vault_dir().join(RELAY_CONTENT_FILE);
+        match fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<RelayContent>(&bytes) {
+                Ok(record) => Ok(record.objects),
+                Err(_) => self.relay_content_by_ledger(),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.relay_content_by_ledger(),
+            Err(e) => Err(VaultError::io(&path, e)),
+        }
+    }
+
+    /// Every object a relay ever confirmed: [`Self::relay_content`] for a
+    /// vault without a readable record.
+    fn relay_content_by_ledger(&self) -> Result<BTreeSet<String>> {
+        Ok(self
+            .read_sync_state()?
+            .objects
+            .iter()
+            .filter(|(_, entry)| entry.synced_version.is_some())
+            .map(|(id, _)| id.clone())
+            .collect())
+    }
+
+    /// Record whether the content of `object_id` at rest came from a relay
+    /// ([`Self::relay_content`]). The caller holds the ledger lock.
+    pub(super) fn record_relay_content(&self, object_id: &str, from_relay: bool) -> Result<()> {
+        let path = self.paths.vault_dir().join(RELAY_CONTENT_FILE);
+        let mut objects = self.relay_content()?;
+        let changed = if from_relay {
+            objects.insert(object_id.to_string())
+        } else {
+            objects.remove(object_id)
+        };
+        if !changed && path.is_file() {
+            return Ok(());
+        }
+        write_private(
+            &path,
+            &serde_json::to_vec_pretty(&RelayContent { objects })?,
+        )
+    }
+
+    /// Whether a personal write of `plaintext` as `id` from `origin` leaves
+    /// the object holding relay content ([`ContentOrigin`]). Asked before the
+    /// write, while the content it replaces is at rest. A copy at rest that
+    /// does not open keeps the record (it fails closed); a missing one is
+    /// replaced by new content.
+    pub(super) fn holds_relay_content_after(
+        &mut self,
+        id: &str,
+        plaintext: &[u8],
+        origin: ContentOrigin,
+    ) -> Result<bool> {
+        if origin == ContentOrigin::Relay {
+            return Ok(true);
+        }
+        if !self.relay_content()?.contains(id) {
+            return Ok(false);
+        }
+        Ok(match self.open_object(id) {
+            Ok(current) => Zeroizing::new(current).as_slice() == plaintext,
+            Err(VaultError::ObjectNotFound(_)) => false,
+            Err(_) => true,
+        })
     }
 
     /// The object a relay presented in format 2 on this vault, which this
@@ -636,7 +744,14 @@ impl Vault {
         // device migrated it. This device's format-1 objects in sync with a
         // relay can be what a relay fed it (format 1 binds nothing: an older
         // copy relabelled as the current one), so they are not certified here.
+        // Neither are those whose unacknowledged write only re-wrapped,
+        // re-sealed or merged content a relay served ([`Self::relay_content`]).
         let migrated_elsewhere = self.format_2_seen()?.is_some();
+        let relay_content = if migrated_elsewhere {
+            self.relay_content()?
+        } else {
+            BTreeSet::new()
+        };
         self.write_format_marker(&umk, &vault_id, MigrationStep::Running, verdict)?;
         let mut state = self.read_sync_state()?;
         let mut report = FormatMigration::default();
@@ -647,7 +762,9 @@ impl Vault {
             }
             if migrated_elsewhere
                 && object.format() == ObjectFormat::Format1
-                && state.get(&id).is_some_and(|entry| !entry.changed_since_sync())
+                && state
+                    .get(&id)
+                    .is_some_and(|entry| !entry.changed_since_sync() || relay_content.contains(&id))
             {
                 report.left_for_relay.push(id);
                 continue;
@@ -1100,5 +1217,91 @@ mod tests {
 
         vault.lock();
         assert!(vault.objects_awaiting_relay_format_2().expect("awaiting").is_empty());
+    }
+
+    /// **A write that only re-wrapped, re-sealed or merged relay content is
+    /// not this device's own.** Four objects are installed as a relay's
+    /// copies. A UMK re-wrap then bumps every version (as a revocation does);
+    /// one object gets new content of the device's own, one is sealed again
+    /// with the content it holds (a snapshot written back unchanged), one is
+    /// sealed with content merged with the relay's copy. Each write is
+    /// unacknowledged, yet on a device that saw the vault migrated elsewhere
+    /// the step certifies only the object with the device's own content, and
+    /// one the device sealed itself and never synced.
+    #[test]
+    fn relay_content_is_not_certified_as_the_devices_own_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut vault = Vault::open(dir.path().join("credentials"));
+        vault.create("passphrase").expect("create the vault");
+        vault.unlock("passphrase").expect("unlock the vault");
+        let [rewrapped, own, resealed, merged, never_synced] =
+            ["a", "b", "c", "d", "e"].map(|name| crate::object::object_id(name, "claude"));
+        for id in [&rewrapped, &own, &resealed, &merged, &never_synced] {
+            vault.seal_personal_with_id(id, br#"{"token":"1"}"#).expect("seal");
+        }
+        assert!(vault.relay_content().expect("record").is_empty());
+        for id in [&rewrapped, &own, &resealed, &merged] {
+            let copy = vault.read_sealed_object(id).expect("read").expect("held");
+            vault.write_sealed_object(&copy, 3).expect("installed as a relay's copy");
+        }
+        let umk = vault.unlocked().expect("unlocked").umk.clone();
+        vault.rewrap_all_objects(&umk, &umk).expect("re-wrap");
+        vault.seal_personal_with_id(&own, br#"{"token":"2"}"#).expect("own content");
+        vault
+            .seal_personal_with_id(&resealed, br#"{"token":"1"}"#)
+            .expect("the same content");
+        vault
+            .seal_relay_content_with_id(&merged, br#"{"token":"1","merged":true}"#)
+            .expect("merged content");
+        let state = vault.read_sync_state().expect("ledger");
+        for id in [&rewrapped, &own, &resealed, &merged, &never_synced] {
+            assert!(state.get(id).expect("entry").changed_since_sync(), "{id}");
+        }
+        assert_eq!(
+            vault.relay_content().expect("record"),
+            BTreeSet::from([rewrapped.clone(), resealed.clone(), merged.clone()])
+        );
+
+        vault.record_format_2_seen(&own).expect("seen migrated elsewhere");
+        let step = vault.migrate_to_format_2().expect("the step");
+        let left: BTreeSet<_> = step.left_for_relay.iter().cloned().collect();
+        let certified: BTreeSet<_> = step.resealed.iter().cloned().collect();
+        assert_eq!(
+            left,
+            BTreeSet::from([rewrapped.clone(), resealed.clone(), merged.clone()]),
+            "{step:?}"
+        );
+        assert_eq!(certified, BTreeSet::from([own, never_synced]), "{step:?}");
+        let at_rest = vault.read_sealed_object(&merged).expect("read").expect("held");
+        assert_eq!(at_rest.format(), ObjectFormat::Format1, "not certified");
+    }
+
+    /// **The record fails closed.** Without a record, or with one that does
+    /// not parse, every object a relay ever confirmed counts as relay content.
+    #[test]
+    fn a_missing_or_unreadable_relay_content_record_counts_every_synced_object() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut vault = Vault::open(dir.path().join("credentials"));
+        vault.create("passphrase").expect("create the vault");
+        vault.unlock("passphrase").expect("unlock the vault");
+        let synced = crate::object::object_id("work", "claude");
+        let local = crate::object::object_id("home", "claude");
+        vault.seal_personal_with_id(&synced, br#"{"token":"1"}"#).expect("seal");
+        vault.seal_personal_with_id(&local, br#"{"token":"1"}"#).expect("seal");
+        vault.set_object_version(&synced, 2).expect("acknowledged at 2");
+        let path = vault.paths.vault_dir().join(RELAY_CONTENT_FILE);
+        assert!(path.is_file(), "a seal writes the record");
+        assert!(vault.relay_content().expect("record").is_empty());
+
+        fs::remove_file(&path).expect("remove the record");
+        assert_eq!(
+            vault.relay_content().expect("record"),
+            BTreeSet::from([synced.clone()])
+        );
+        fs::write(&path, b"not json").expect("an unreadable record");
+        assert_eq!(
+            vault.relay_content().expect("record"),
+            BTreeSet::from([synced])
+        );
     }
 }

@@ -800,15 +800,33 @@ therefore fixed:
   that holds objects of the vault at rest keeps the rule above: on a format-2
   object it pauses and asks its user to run the step.
 - **A device that saw the vault migrated elsewhere certifies only its own
-  writes.** A format-1 object that such a device holds in sync with a relay
+  content.** A format-1 object that such a device holds in sync with a relay
   (no local write since a relay acknowledged it) may be what a relay fed it,
   since format 1 binds nothing: an older copy relabelled as the current one.
-  Its step leaves each such object in format 1, for the relay's format-2 copy,
-  and certifies only the device's writes that no relay has acknowledged and the
-  objects that never sync. Each pull fetches a left object again at the version
-  the ledger holds, and installs the relay's format-2 copy once one opens under
-  its labels; until then the device refuses the object, and its user can adopt
-  it.
+  So may an object whose only writes since a relay served it re-wrapped it (a
+  UMK rotation on a revocation), sealed the same content again (a snapshot
+  written back unchanged) or merged it with the device's own entry: a write
+  no relay acknowledged is not the device's own content. The vault records
+  which objects hold relay content (`vault/relay-content.json`, beside the
+  ledger, never synced): a pull's install, and a seal of content taken from
+  or merged with a relay's copy, enter an object; only a seal of other
+  content of the device's own removes it. Without a record that parses, every
+  object a relay ever confirmed counts. The step leaves each such object in
+  format 1, for the relay's format-2 copy, and certifies only the device's
+  own content that no relay has acknowledged and the objects that never
+  sync. Each pull fetches a left object again at any version from the one
+  the relay acknowledged (also below an unacknowledged write of relay
+  content, which the install then drops), and installs the relay's format-2
+  copy once one opens under its labels; until then the device refuses the
+  object.
+- **A rollout race is expected, not an attack.** A device that has not
+  migrated can write an object and have its format-1 copy acknowledged
+  before a migrated device's step push of that object lands. The migrated
+  device then refuses the relay's copy as a downgrade, and the writer's step
+  leaves the object for the relay (it is in sync), so no device holds it in
+  format 2 and both report a downgrade on each pass until one adopts it.
+  Adoption (`envelope::adopt_object`) has no vault or `ah` command over it
+  yet; it belongs with the command that runs the step.
 - **Open.** A relay that withholds every format-2 object of a migrated vault
   from a new device's first pass keeps the device in format 1, which binds
   nothing, until it serves one; the device's step would then certify what it

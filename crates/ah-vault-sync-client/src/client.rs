@@ -1075,7 +1075,7 @@ impl VaultSyncClient {
         from: u64,
         report: &mut SyncReport,
     ) -> Result<()> {
-        vault.seal_personal_with_id(id, plaintext)?;
+        vault.seal_relay_content_with_id(id, plaintext)?;
         let Some(sealed) = vault.read_object(id)? else {
             return Err(SyncError::Malformed(format!(
                 "{id}: the content taken from the relay was not stored"
@@ -1269,7 +1269,7 @@ impl VaultSyncClient {
                     return Ok(());
                 }
                 ConflictDecision::Push(merged) => {
-                    vault.seal_personal_with_id(id, &merged)?;
+                    vault.seal_relay_content_with_id(id, &merged)?;
                     let Some(sealed) = vault.read_object(id)? else {
                         return Err(SyncError::Malformed(format!(
                             "{id}: the merged object was not stored"
@@ -1384,8 +1384,10 @@ impl VaultSyncClient {
         let list = self.transport.list_objects().await?;
         let refused = integrity::record_listing(report, &floors, &list.objects);
         // The objects the migration step left in format 1 for the relay's
-        // format-2 copies: each is fetched at the version the ledger holds
-        // too. Asked once per pass, as the answer reads every object at rest.
+        // format-2 copies: each is fetched at any version from the one the
+        // relay acknowledged, also below a local write that only re-wrapped,
+        // re-sealed or merged relay content (`Vault::relay_content`). Asked
+        // once per pass, as the answer reads every object at rest.
         let awaiting = vault.objects_awaiting_relay_format_2()?;
         let mut fetched = Vec::new();
         for summary in list.objects {
@@ -1395,7 +1397,8 @@ impl VaultSyncClient {
                 continue;
             }
             let local_version = Self::local_version(vault, &id)?;
-            let awaited = summary.version as u64 == local_version && awaiting.contains(&id);
+            let awaited = awaiting.contains(&id)
+                && summary.version as u64 >= Self::acknowledged_version(vault, &id)?;
             if (summary.version as u64) <= local_version && local_version != 0 && !awaited {
                 if !report.pushed.contains(&id) && !report.pulled.contains(&id) {
                     report.unchanged.push(id.clone());
@@ -1586,7 +1589,7 @@ impl VaultSyncClient {
             return Ok(());
         }
         if let PullDecision::InstallThenSeal(merged) = decision {
-            vault.seal_personal_with_id(&id, &merged)?;
+            vault.seal_relay_content_with_id(&id, &merged)?;
             note(&mut report.merged, &id);
         }
         note(&mut report.pulled, &id);

@@ -769,6 +769,75 @@ async fn a_lagging_device_certifies_nothing_a_relay_fed_it() {
     assert_eq!(relay.puts(), puts, "B still pushed nothing");
 }
 
+/// **A lagging device's re-seal of what a relay fed it is not its own
+/// write.** As in `a_lagging_device_certifies_nothing_a_relay_fed_it`, the
+/// relay feeds the lagging device B A's old format-1 copy relabelled as 3,
+/// then pauses it. B then seals the object again with the content it holds
+/// (a snapshot written back unchanged, as a publish does), a write no relay
+/// acknowledged. B's step still leaves the object for the relay, B pushes
+/// none of it, and B installs A's format-2 copy at the version the relay
+/// acknowledged once the relay serves it, below B's unacknowledged write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lagging_devices_reseal_of_relay_content_is_not_its_own_write() {
+    let log = TestLog::new("a_lagging_devices_reseal_of_relay_content_is_not_its_own_write");
+    let (url, relay) = start_relay().await;
+    let mut a = Device::new(&url);
+    a.seal(&object(), "first");
+    ok(a.sync(SyncDirection::Push).await);
+    let (_, old) = relay.get(&object()).expect("stored");
+    let mut b = a.copy(&url);
+    a.seal(&object(), "second");
+    a.seal(&other_object(), "other");
+    ok(a.sync(SyncDirection::Push).await);
+    a.vault.migrate_to_format_2().expect("A's step");
+    ok(a.sync(SyncDirection::Push).await);
+    let (version, genuine) = relay.get(&object()).expect("stored");
+    assert_eq!(version, 3);
+    let (other_version, other_copy) = relay.get(&other_object()).expect("stored");
+
+    relay.set(&object(), 3, &old);
+    relay.remove(&other_object());
+    let report = ok(b.sync(SyncDirection::Pull).await);
+    log.line(format!("B is fed the old copy as 3: {report:?}"));
+    assert_eq!(b.local(&object()), ("first".to_string(), 3, Some(3)));
+    relay.set(&other_object(), other_version, &other_copy);
+    let report = ok(b.sync(SyncDirection::Pull).await);
+    log.line(format!("B meets a format-2 copy: {report:?}"));
+    assert_eq!(report.migration_required, Some(other_object()));
+
+    b.seal(&object(), "first");
+    assert_eq!(b.local(&object()), ("first".to_string(), 4, Some(3)));
+    let migration = b.vault.migrate_to_format_2().expect("B's step");
+    log.line(format!("B's step: {migration:?}"));
+    assert_eq!(migration.left_for_relay, vec![object()]);
+    assert!(migration.resealed.is_empty(), "{migration:?}");
+    let at_rest = b.vault.read_sealed_object(&object()).expect("read").expect("held");
+    assert_eq!(at_rest.format(), ObjectFormat::Format1, "not certified");
+
+    let puts = relay.puts();
+    let report = ok(b.sync(SyncDirection::Both).await);
+    log.line(format!(
+        "B's pass while the relay serves the old copy: {report:?}"
+    ));
+    assert!(report.pushed.is_empty(), "{report:?}");
+    assert_eq!(relay.puts(), puts, "B pushes nothing");
+    assert_eq!(relay.get(&object()).expect("stored"), (3, old.clone()));
+
+    relay.set(&object(), 3, &genuine);
+    let report = ok(b.sync(SyncDirection::Both).await);
+    log.line(format!(
+        "B's pass once the relay serves A's copy: {report:?}"
+    ));
+    assert_eq!(report.pulled, vec![object()]);
+    assert_eq!(b.local(&object()), ("second".to_string(), 3, Some(3)));
+    let at_rest = b.vault.read_sealed_object(&object()).expect("read").expect("held");
+    assert_eq!(
+        (at_rest.format(), at_rest.bound_version),
+        (ObjectFormat::Format2, Some(3))
+    );
+    assert_eq!(relay.puts(), puts, "B still pushed nothing");
+}
+
 /// **A relay loss never lowers the ledger.** A migrated device pushes its
 /// object at 1, 2 and 3; the relay loses it, and the device's user accepts
 /// the loss. The next push walks the relay's counter back up to 3 (each copy

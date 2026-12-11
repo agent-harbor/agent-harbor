@@ -43,6 +43,7 @@ use crate::unlock::{
 use ah_vault_crypto::SymmetricKey;
 use ah_vault_crypto::envelope::{unwrap_dek, wrap_dek};
 use ah_vault_crypto::wrap::{RecipientPublicKey, wrap_to_recipient};
+use format2::ContentOrigin;
 pub use format2::{FormatMigration, PERSONAL_VAULT_ID_PREFIX, PulledObject};
 use rand_core::{OsRng, RngCore};
 use std::fs;
@@ -1331,7 +1332,7 @@ impl Vault {
         agent: &str,
         plaintext: &[u8],
     ) -> Result<String> {
-        self.seal_personal_object(object_id(account, agent), plaintext)
+        self.seal_personal_object(object_id(account, agent), plaintext, ContentOrigin::Own)
     }
 
     /// Seal `plaintext` as a personal object under the explicit id `id` (UMK
@@ -1339,7 +1340,20 @@ impl Vault {
     /// Used to replace a handover object with a tombstone under its own id.
     pub fn seal_personal_with_id(&mut self, id: &str, plaintext: &[u8]) -> Result<String> {
         validate_object_id(id)?;
-        self.seal_personal_object(id.to_string(), plaintext)
+        self.seal_personal_object(id.to_string(), plaintext, ContentOrigin::Own)
+    }
+
+    /// Seal `plaintext`, content a relay served or content merged with a
+    /// relay's copy, as the personal object `id`: as
+    /// [`seal_personal_with_id`](Self::seal_personal_with_id), but the object
+    /// is recorded as holding relay content ([`Self::relay_content`]), which
+    /// the migration step does not certify on a device that saw the vault
+    /// migrated elsewhere. The sync client seals this way a pulled copy merged
+    /// with the device's own entry, a conflict's merge, and a conflict's
+    /// remote content it takes as a local write.
+    pub fn seal_relay_content_with_id(&mut self, id: &str, plaintext: &[u8]) -> Result<String> {
+        validate_object_id(id)?;
+        self.seal_personal_object(id.to_string(), plaintext, ContentOrigin::Relay)
     }
 
     /// Seal `plaintext` (a registry credential envelope) as a **handover
@@ -1446,7 +1460,7 @@ impl Vault {
         service: &str,
         plaintext: &[u8],
     ) -> Result<String> {
-        self.seal_personal_object(svc_object_id(name, service), plaintext)
+        self.seal_personal_object(svc_object_id(name, service), plaintext, ContentOrigin::Own)
     }
 
     /// Retrieve a previously sealed **named service credential** back to its
@@ -1696,13 +1710,19 @@ impl Vault {
     /// 1, or 1 for a new object), which the version is worked out for before
     /// sealing, under the ledger lock. The object file is written whole before
     /// the ledger.
-    fn seal_personal_object(&mut self, id: String, plaintext: &[u8]) -> Result<String> {
+    fn seal_personal_object(
+        &mut self,
+        id: String,
+        plaintext: &[u8],
+        origin: ContentOrigin,
+    ) -> Result<String> {
         // Clone the UMK so we don't hold a borrow of `self.session` across the
         // subsequent `&mut self` filesystem writes.
         let umk = {
             let unlocked = self.unlocked()?;
             unlocked.umk.clone()
         };
+        let from_relay = self.holds_relay_content_after(&id, plaintext, origin)?;
         let _ledger = self.lock_ledger()?;
         let mut state = self.read_sync_state()?;
         let version = self.next_write_version(&state, &id)?;
@@ -1718,6 +1738,7 @@ impl Vault {
             entry.version = bound;
         }
         self.write_sync_state(&state)?;
+        self.record_relay_content(&id, from_relay)?;
 
         Ok(id)
     }
@@ -1831,7 +1852,7 @@ impl Vault {
         let mut state = self.read_sync_state()?;
         state.mark_synced(&object.id, version);
         self.write_sync_state(&state)?;
-        Ok(())
+        self.record_relay_content(&object.id, true)
     }
 
     /// Set the recorded version for an object id without rewriting ciphertext.
