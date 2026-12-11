@@ -768,9 +768,28 @@ in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inb
   on its task's page, where the parts that need a session (the activity feed, the
   instructions composer, the terminal) are empty or absent and its form works as usual.
   _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)._
+  ☐ Proposed (ah-manager-questions q8, gaps found building the item; not built):
+  - **A request the session is held on is listed once.** A blocking question that
+    arrived as a feedback request is parked under the request's id
+    ([Agent-Question-Automation.md → Delivering to a held question](Agent-Question-Automation.md#delivering-to-a-held-question)),
+    so the session's wait already lists it as a `blocked_question` whose `requestId`
+    names it. That request is not listed again as an `async_feedback` item.
+  - **Two items of one session never share an id.** When a request's
+    `<sessionId>@<createdAt ms>` is already the id of another item of that session
+    (its wait, or a request created in the same millisecond), the later one's
+    milliseconds move forward one at a time until the id is free, as for the session's
+    other items. The id keeps its form, so `item_session` still reads the session.
+  - **A request past its `expiresAt` is not listed**, even before it is marked
+    `expired`: it has expired, and an answer to it is refused.
+  - **It is listed where its request is stored.** A server lists the requests it
+    holds, and a fleet's inbox carries them as any other item. An item whose agent
+    keeps working is not a waiting session, so it does not count as one where the
+    server counts its waiting sessions.
+
   ☐ An item the Manager owns while its reframed question is open is not listed; the
   reframed question takes its place, with its priority and entry time
   ([Manager-Agent.md → A sub-agent's question](Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55)).
+
 - **Entered time.** The first park of the wait; the item's id is the session and
   that time, so it stays the same while the wait is refined.
 - **Time.** The server's warmth clock (`CacheWarmthTracker::clock`), so tests move
