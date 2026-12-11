@@ -1,6 +1,6 @@
 # Agent Harbor Packaging
 
-<!-- cspell:words LASTEXITCODE lsregister msiexec NAVIMATICS WDAC accesspointd dearmored espeak followerd GGML ggml gpasswd gpgcheck HKLM Intune Kokoro lessac libclang libonnxruntime onnxruntime phonemize postupgrade preremove preun preupgrade SLES soname Zorin pullable NSPR ALSA Pango Xcomposite Xdamage Xext Xfixes Xrandr alsa MSIRESTARTMANAGERCONTROL UPGRADINGPRODUCTCODE osslsigncode csops tzdata Rekor libcudart libcublas libcublasLt libnvblas cccl libnvjpeg ctranslate cuSPARSELt cuobjdump nvdisasm ptxas NVTX NCCL torchvision -->
+<!-- cspell:words LASTEXITCODE lsregister msiexec NAVIMATICS WDAC accesspointd dearmored espeak followerd GGML ggml gpasswd gpgcheck gpgkey HKLM Intune Kokoro lessac libclang libonnxruntime onnxruntime phonemize postupgrade preremove preun preupgrade SLES soname Zorin pullable NSPR ALSA Pango Xcomposite Xdamage Xext Xfixes Xrandr alsa MSIRESTARTMANAGERCONTROL UPGRADINGPRODUCTCODE osslsigncode csops tzdata Rekor libcudart libcublas libcublasLt libnvblas cccl libnvjpeg ctranslate cuSPARSELt cuobjdump nvdisasm ptxas NVTX NCCL torchvision rpmsign addsign rpmkeys EPEL optdepend optdepends -->
 
 ## Overview
 
@@ -1592,8 +1592,10 @@ Zahary Karadjov; PKG-AREQ10).
 A component is a **soft dependency** when its absence disables a specific feature but does
 not prevent Agent Harbor from functioning. Soft dependencies are:
 
-- Listed as `Recommends:` (deb/rpm) in package metadata. nFPM writes no Arch
-  `optdepends:`, so on Arch a soft dependency is either hard or not declared
+- Listed as `Recommends:` (deb/rpm) in package metadata, and as an `optdepend` on Arch
+  (nFPM writes one for each `recommends:`), except the rows marked "hard on Arch" in
+  [System Dependencies](#system-dependencies). The `.apk` has no weak dependency, so
+  there a soft dependency is not declared
 - Installed automatically in Nix (where all dependencies are managed declaratively)
 - Detected at runtime; missing components trigger a clear warning with install instructions
 
@@ -1605,6 +1607,7 @@ not prevent Agent Harbor from functioning. Soft dependencies are:
 | Desktop session tools (`wtype`, `at-spi2-core`, `dbus-send`, `grim`, `wf-recorder`, `ffmpeg`, `tesseract`) | Desktop automation, recording, OCR                                                                                                | `which <tool>`; `ah health`       |
 | `chromium`                                                                                                 | A real system Chromium for `--browser chromium` and interactive login surfaces; otherwise the bundled Electron app is the browser | `which chromium chromium-browser` |
 | `nodejs`                                                                                                   | claude-code-acp, MCP servers                                                                                                      | `which node`                      |
+| `ripgrep` (Arch: `optdepends`; Alpine: not declared)                                                       | Fast text and file search for the bundled Codex ([System Dependencies](#system-dependencies), "`agent-harbor-ai-tools`")          | `which rg`; `ah health`           |
 | `zellij`                                                                                                   | Alternative terminal multiplexer                                                                                                  | `which zellij`                    |
 | `screen`                                                                                                   | Alternative terminal multiplexer                                                                                                  | `which screen`                    |
 | GUI test tools                                                                                             | Xvfb, mesa, wl-screenrec                                                                                                          | `which Xvfb`                      |
@@ -1618,13 +1621,13 @@ reproducible, complete environments.
 
 ### Soft Dependency Support Across Package Formats
 
-| Format                  | Mechanism         | Behavior                                                                                                              |
-| ----------------------- | ----------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `.deb` (APT)            | `Recommends`      | Installed by default; skippable with `--no-install-recommends`                                                        |
-| `.rpm` (DNF)            | `Recommends`      | Installed by default (since RPM 4.12 / Fedora 24+)                                                                    |
-| `.pkg.tar.zst` (pacman) | none from nFPM    | nFPM writes no `optdepends`, so a soft dependency is hard or undeclared ([System Dependencies](#system-dependencies)) |
-| `.apk` (Alpine)         | _(not supported)_ | No recommends concept — only hard `depends`                                                                           |
-| Nix flake               | Nix closure       | All dependencies installed automatically                                                                              |
+| Format                  | Mechanism         | Behavior                                                                                                                  |
+| ----------------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `.deb` (APT)            | `Recommends`      | Installed by default; skippable with `--no-install-recommends`                                                            |
+| `.rpm` (DNF)            | `Recommends`      | Installed by default (since RPM 4.12 / Fedora 24+)                                                                        |
+| `.pkg.tar.zst` (pacman) | `optdepends`      | Listed after the install, never installed; the rows "hard on Arch" are hard ([System Dependencies](#system-dependencies)) |
+| `.apk` (Alpine)         | _(not supported)_ | No recommends concept — only hard `depends`                                                                               |
+| Nix flake               | Nix closure       | All dependencies installed automatically                                                                                  |
 
 ---
 
@@ -2173,11 +2176,52 @@ recommendations (APT, DNF), and `--no-install-recommends` (or
 | `zellij`, `screen`                                                                                    | Soft                             | Alternative multiplexers, used when available                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | GUI test tools                                                                                        | Soft                             | Xvfb, mesa, wl-screenrec, for test recording                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
-On Arch, nFPM writes no `optdepends`, so the rows marked "hard on Arch" are hard
-there, and the other soft dependencies are not declared. The `.apk` declares neither
+On Arch, the rows marked "hard on Arch" are hard, and the other soft dependencies are
+optional dependencies (`optdepend`) under their Arch names: nFPM writes one for each
+`recommends:`, as one rule for every format (operator decision, Zahary Karadjov,
+2026-12-10). The `.apk` declares neither
 the Electron libraries nor the desktop stack. The bundled Electron is a glibc build and
 does not run on musl, so on Alpine `ah` reports browser automation and the GUI as
 unsupported.
+
+**`agent-harbor-ai-tools`** declares two system dependencies, both for the bundled Codex.
+`bubblewrap` is hard: Codex runs its own command sandbox with it. `ripgrep` is soft in
+every format, as one rule for all of them (operator decision, Zahary Karadjov,
+2026-12-10): a hard dependency made the package uninstallable on RHEL 9 and its rebuilds
+(Rocky Linux, AlmaLinux, CentOS Stream), which ship `ripgrep` only in EPEL, and the install
+script does not enable EPEL.
+
+| Format         | Declared as           | Installed by default                                                       |
+| -------------- | --------------------- | -------------------------------------------------------------------------- |
+| `.deb`         | `Recommends: ripgrep` | Yes: APT installs recommendations unless told not to                       |
+| `.rpm`         | `Recommends: ripgrep` | Where a repository provides it (Fedora); not on RHEL 9 without EPEL        |
+| `.pkg.tar.zst` | `optdepend = ripgrep` | No: pacman lists optional dependencies after the install and installs none |
+| `.apk`         | nothing               | No: apk has no weak dependencies                                           |
+
+nFPM writes an Arch `optdepend` for each `recommends:` and `suggests:` from v2.48.0
+([nfpm#1131](https://github.com/goreleaser/nfpm/pull/1131)). nixpkgs provides 2.46.3, so
+`nix/devshell.nix` applies that upstream fix to it, beside the APK fix it already
+carries, until nixpkgs provides a release with both.
+
+Without `rg` nothing fails:
+
+- Codex itself calls `rg` only to search its own session history, and searches the files
+  itself when `rg` is missing. The commands Codex's model runs prefer `rg`, and Codex's
+  instructions to the model say to use other tools (`grep`, `find`) when `rg` is not
+  found; those searches are slower on a large tree.
+- The user is told twice, each time with the fix for the host's distribution: the install
+  script prints a note after it installs the packages when `rg` is not on `PATH`, and
+  `ah health` adds the same note to its Codex entry while Codex is installed and `rg` is
+  not on `PATH`. The fix it names is `apt-get install ripgrep` on Debian and Ubuntu,
+  `dnf install ripgrep` on Fedora, enabling EPEL and then `dnf install ripgrep` on RHEL 9
+  and its rebuilds, `pacman -S ripgrep` on Arch and `apk add ripgrep` on Alpine, and
+  "install ripgrep" elsewhere.
+
+_Approved 2026-12-10 by ZK (ripgrep soft everywhere; recommends as Arch optdepends)._
+Implemented 2026-12-10: the package relations and the nFPM fix
+(`tests/nfpm_package_relations_test.py`), the install script's note
+(`tests/install-script-verify-test`) and `ah health`'s note (`ripgrep_note` in
+`crates/ah-cli/src/health/agents/codex.rs`). ☐ Not yet in a release.
 
 A headless host that will not run browser or desktop automation installs the CLI
 without the desktop stack with `apt-get install --no-install-recommends agent-harbor`
@@ -2406,7 +2450,9 @@ The three portable approaches solve this differently:
 All repositories are static files hosted on Cloudflare R2 (zero egress fees, global CDN).
 The root URL of the Arch and Alpine repositories is not a page and answers 404; the index
 files that clients and probes read are listed in
-[Public Release Channels](#public-release-channels). Packages are GPG-signed. Alpine uses
+[Public Release Channels](#public-release-channels). Packages are GPG-signed: APT through
+its signed `Release` file, YUM through its signed metadata and a signature on each `.rpm`
+([RPM package signatures](#rpm-package-signatures)). Alpine uses
 RSA keys (not GPG) per apk conventions. The release workflow currently builds the Arch and
 Alpine repositories unsigned (see [Observed state](#observed-state-2026-11-13)).
 
@@ -2446,6 +2492,47 @@ so the old package's final-removal script runs: the snapshot daemon's socket mus
 be enabled again, and the login units registered again. No user has the package,
 so no migration is provided. The install script does not name or remove it
 ([Native Installation Flow](#native-installation-flow), step 5).
+
+#### RPM package signatures
+
+_Approved 2026-12-10 by ZK (RPM package signatures)._ Corrected after approval, and
+accepted by the operator the same day: the repository job does not run in a dry run, so CI
+exercises the signing step through `just test-yum-repo-rpm-signing` (the approved text
+said a dry run signs). Implemented 2026-12-10;
+☐ not yet in a release, so [the published RPMs still carry no signature](../issues/2026-11-19-the-installers-dnf-and-yum-path-requires-package-signatures-that-the-published-rpms-do-not-carry.org).
+
+Every `.rpm` the YUM repository serves carries an OpenPGP signature of its own, made with
+the release key: the key that signs `repodata/repomd.xml` and is served as
+`gpg-key.asc`. A DNF or YUM client therefore checks the metadata (`repo_gpgcheck=1`) and
+each package (`gpgcheck=1`) against the one key it imported. DNF refuses an unsigned
+package under `gpgcheck=1`
+([dnf.conf(5)](https://dnf.readthedocs.io/en/latest/conf_ref.html)).
+
+- `build-and-upload-repos` signs each `.rpm` with `rpmsign --addsign`, with `%_gpg_name`
+  set to `GPG_KEY_ID` and SHA-256 as the digest (`%_gpg_digest_algo sha256`), because
+  RHEL 9 rejects SHA-1 signatures. It signs after `scripts/check-repo-package-names.py`
+  and before the repository metadata is built, so the checksums in `primary.xml` are
+  those of the signed files. A republish signs the release's packages the same way. The
+  repository job does not run in a dry run, so CI exercises the step instead:
+  `just test-yum-repo-rpm-signing` signs a real nFPM package with a throwaway key through
+  the same scripts.
+- Before anything is uploaded, the job checks every `.rpm` against an RPM database that
+  holds only `gpg-key.asc` (`scripts/check-rpm-signatures.sh`), and stops the release on
+  a package whose signature is missing or does not verify. `rpmkeys -K` alone passes an
+  unsigned package ("digests OK", exit 0), so the check requires "signatures OK".
+- The install script ([Native Installation Flow](#native-installation-flow), step 4), the
+  published `agent-harbor.repo` and the release's YUM check (`scripts/verify-yum-repo.sh`)
+  all set `gpgcheck=1` and `repo_gpgcheck=1` with
+  `gpgkey=${YUM_REPO_URL}/gpg-key.asc`, so the check installs with the configuration
+  users get.
+- Signing the RPMs adds no key. The job signs with the key it already imports
+  (`GPG_SIGNING_KEY`, `GPG_PASSPHRASE`, `GPG_KEY_ID`), which is the key `gpg-key.asc`
+  serves: today the previous release key, `49A05F0A96A838FA15CA27831E1251FF0C8CD19D`,
+  held only in this repository's secrets. infra's `release-gpg-key-mint` has minted its
+  successor and sealed it with agenix (infra, `release-gpg-signing` in the governance
+  root's secret inventory). Moving to it is a rotation with a transition, because every
+  installed host trusts only the previous key
+  ([issue](../issues/2026-12-10-the-release-signing-key-must-move-to-the-agenix-sealed-key-with-a-transition-because-installed-hosts-trust-only-the-previous-key.org)).
 
 ### Linux Hot-Upgrade Requirements
 
@@ -3847,8 +3934,9 @@ Every host that is not NixOS takes this flow ([Installation Method Selection](#i
      `/etc/apt/sources.list.d/agent-harbor.list` holds
      `deb [signed-by=/etc/apt/keyrings/agent-harbor.gpg] ${APT_REPO_URL} stable main`.
    - DNF/YUM: `rpm --import ${YUM_REPO_URL}/gpg-key.asc`, then
-     `/etc/yum.repos.d/agent-harbor.repo` with `repo_gpgcheck=1` and `gpgcheck=0`: the repository
-     metadata is signed (`repodata/repomd.xml.asc`) and the packages are not.
+     `/etc/yum.repos.d/agent-harbor.repo` with `repo_gpgcheck=1` and `gpgcheck=1`: the repository
+     metadata is signed (`repodata/repomd.xml.asc`), and so is each package
+     ([RPM package signatures](#rpm-package-signatures)).
    - Pacman: an `[agent-harbor]` section with `Server = ${ARCH_REPO_URL}/$arch` in
      `/etc/pacman.conf`, and the key `${ARCH_REPO_URL}/gpg-key.asc` added with `pacman-key`.
    - APK: `${APK_REPO_URL}/v3.19/main` in `/etc/apk/repositories`, and the key

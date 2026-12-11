@@ -14,6 +14,7 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
+import { createSignal } from 'solid-js';
 
 import { CallsSettings } from '../CallsSettings';
 
@@ -67,5 +68,27 @@ describe('Settings → Calls (WCALL-AREQ8)', () => {
   it('a browser without notifications says so', () => {
     render(() => <CallsSettings notifications={undefined} />);
     expect(screen.getByTestId('calls-notify-unsupported')).toBeTruthy();
+  });
+
+  it('turns large-screen mode on for this device (WCALL-AREQ8)', async () => {
+    const set = vi.fn(async (_on: boolean) => undefined);
+    const [enabled, setEnabled] = createSignal(false);
+    render(() => (
+      <CallsSettings
+        notifications={fake('default')}
+        largeScreen={{
+          enabled,
+          set: async on => {
+            setEnabled(on);
+            await set(on);
+          },
+        }}
+      />
+    ));
+    const toggle = screen.getByTestId('calls-large-screen-toggle') as HTMLInputElement;
+    expect(toggle.checked).toBe(false);
+    fireEvent.click(toggle);
+    await waitFor(() => expect(set).toHaveBeenCalledWith(true));
+    expect(toggle.checked).toBe(true);
   });
 });

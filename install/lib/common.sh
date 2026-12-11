@@ -686,6 +686,32 @@ verify_installation() {
   done < <(verify_commands "$family")
 }
 
+# ripgrep_fix_hint FAMILY: how to install ripgrep on a host of this family.
+# RHEL 9 and its rebuilds ship it only in EPEL
+# (https://docs.fedoraproject.org/en-US/epel/getting-started/).
+ripgrep_fix_hint() {
+  case "$1" in
+  debian) echo "sudo apt-get install ripgrep" ;;
+  fedora) echo "sudo dnf install ripgrep" ;;
+  rhel) echo "enable EPEL (https://docs.fedoraproject.org/en-US/epel/getting-started/), then: sudo dnf install ripgrep" ;;
+  arch) echo "sudo pacman -S ripgrep" ;;
+  alpine) echo "sudo apk add ripgrep" ;;
+  *) echo "install ripgrep" ;;
+  esac
+}
+
+# note_missing_ripgrep FAMILY: after an install, tell a host without `rg` on
+# PATH that nothing fails and how to install it. ripgrep is a soft dependency
+# of agent-harbor-ai-tools in every format (specs/Packaging.md § System
+# Dependencies, "agent-harbor-ai-tools"), so a host whose repositories lack it
+# (RHEL 9 without EPEL) or that skipped weak dependencies installs without it.
+# A dry run installs nothing and prints nothing.
+note_missing_ripgrep() {
+  [[ "$DRY_RUN" == "true" ]] && return 0
+  has_cmd rg && return 0
+  warn "ripgrep (rg) is not installed. Nothing fails without it: the bundled Codex searches with grep and find instead, which is slower on a large tree. To install it: $(ripgrep_fix_hint "$1")"
+}
+
 # print_unsupported_routes REASON: stop, before any change, on a host the
 # native packages do not serve, and name the routes that do exist.
 print_unsupported_routes() {
