@@ -795,3 +795,27 @@ fn the_span_starts_at_the_first_usage_event() {
         (300_000, 600_000)
     );
 }
+
+/// `tui.status-bar.cost` spellings: both figures parse (surrounding
+/// whitespace ignored) and read back as themselves, `other` toggles between
+/// them, the default is the real cost, and anything else is not a choice.
+#[test]
+fn cost_choice_parses_its_configuration_spellings() {
+    for choice in [CostChoice::Real, CostChoice::ApiEquivalent] {
+        assert_eq!(
+            CostChoice::parse(choice.as_str()),
+            Some(choice),
+            "{choice:?}"
+        );
+        assert_ne!(choice.other(), choice);
+        assert_eq!(choice.other().other(), choice);
+    }
+    assert_eq!(CostChoice::parse("real"), Some(CostChoice::Real));
+    assert_eq!(
+        CostChoice::parse("  api-equivalent\n"),
+        Some(CostChoice::ApiEquivalent)
+    );
+    assert_eq!(CostChoice::default(), CostChoice::Real);
+    assert_eq!(CostChoice::parse("cheapest"), None);
+    assert_eq!(CostChoice::parse(""), None);
+}

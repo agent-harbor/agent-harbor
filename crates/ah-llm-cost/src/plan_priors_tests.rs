@@ -588,3 +588,84 @@ fn derived_series_keep_their_rows_cache_share() {
         "{plus:?}"
     );
 }
+
+/// One weekly `[[prior]]` row of Claude Max for `class`, with the percentiles
+/// `(low, median, high)` of K, in force from `effective_from`.
+fn claude_max_weekly_row(
+    class: &str,
+    (low, median, high): (u32, u32, u32),
+    effective_from: &str,
+) -> String {
+    format!(
+        r#"
+[[prior]]
+provider = "anthropic"
+plan = "claude-max"
+plan_price_usd_month = 100
+model_class = "{class}"
+window = "weekly"
+low = {low}
+median = {median}
+high = {high}
+basis = "reported"
+confidence = "medium"
+cache_mix = "~92%"
+cache_share = 0.92
+model_mix = "{class}"
+effective_from = "{effective_from}"
+"#
+    )
+}
+
+/// A plan has one series per model class, each at the row in force on the
+/// day (`specs/Credentials-Management.md` § Plan cost, "Series": a series is
+/// one model class in one speed mode, and a plan has one for each row in
+/// force). A limit change is a new dated row of the same class: it replaces
+/// that class's prior from its day and adds no second series, and the plan's
+/// other class keeps its own series.
+#[test]
+fn a_plan_has_one_series_per_class_at_the_row_in_force() {
+    let text = format!(
+        "version = \"t\"\nresearched = \"t\"\n{}{}{}",
+        claude_max_weekly_row("opus", (520, 775, 1316), "2026-10-30"),
+        // The provider raised the plan's Opus limits on 2026-12-01.
+        claude_max_weekly_row("opus", (600, 900, 1500), "2026-12-01"),
+        claude_max_weekly_row("sonnet", (300, 450, 700), "2026-10-30"),
+    );
+    let priors = PlanPriors::from_toml_str(&text).expect("the rows are valid");
+    let table = crate::PriceTable::builtin().unwrap();
+    let series_on = |on: &str| -> Vec<Series> {
+        prior_series(
+            &priors,
+            &table,
+            "anthropic",
+            "claude-max",
+            "weekly",
+            day(on),
+        )
+        .into_iter()
+        .map(|series| (series.class, series.mode, series.prior, series.derived))
+        .collect()
+    };
+    let standard = |class: &str, prior: (f64, f64, f64)| -> Series {
+        (class.to_string(), STANDARD_MODE, prior, false)
+    };
+    for (on, opus) in [
+        ("2026-11-15", (520.0, 775.0, 1316.0)),
+        ("2026-12-15", (600.0, 900.0, 1500.0)),
+    ] {
+        let series = series_on(on);
+        assert_eq!(series.len(), 2, "{on}: {series:?}");
+        for expected in [
+            standard("opus", opus),
+            standard("sonnet", (300.0, 450.0, 700.0)),
+        ] {
+            assert!(
+                series.contains(&expected),
+                "{on}: {expected:?} is not in {series:?}"
+            );
+        }
+    }
+    // Before the plan's first row took effect, it has no series.
+    assert!(series_on("2026-10-29").is_empty());
+}
