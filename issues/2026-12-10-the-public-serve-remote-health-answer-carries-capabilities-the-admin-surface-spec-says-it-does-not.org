@@ -1,0 +1,66 @@
+#+TITLE: The public serve-remote health answer carries a capabilities object that Remote-LLM-Proxy.md says it does not
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 56b0a9b1b7
+  :area: =crates/llm-api-proxy/src/remote/observability.rs= (=health_body=)
+  :spec: =specs/Remote-LLM-Proxy.md= § Observability: the admin surface, Routes ("Liveness"); =specs/Remote-LLM-Proxy-Account-Selection.md= § How a strategy name travels
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-8, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =health_body= (crates/llm-api-proxy/src/remote/observability.rs:1338@56b0a9b1b7)
+  answers the public =GET /.well-known/agent-harbor/health= with
+  ={"status":"ok","service":"serve-remote","ca":{"sha256","not_after"},"capabilities":{"selection_strategies":[...]}}=.
+  The route is served before any credential check
+  (=serve_admin_route=, crates/llm-api-proxy/src/remote/server.rs:1505@56b0a9b1b7).
+
+  Impact: the extra field is public, non-secret data; the defect is that two
+  specs disagree about what the unauthenticated route may answer
+
+* Expected
+  The two specs disagree:
+  - specs/Remote-LLM-Proxy.md:397-400@56b0a9b1b7 (§ Routes): "**Liveness**
+    answers ={"status":"ok", ...}=; on =serve-remote= it also carries the CA's
+    =sha256= and =not_after= ... Nothing else is public."
+  - specs/Remote-LLM-Proxy-Account-Selection.md:363-366@56b0a9b1b7: "a host
+    that serves strategies advertises the capability =selection_strategies=
+    with the names, in the =capabilities= of its public
+    =GET /.well-known/agent-harbor/health=."
+  The code follows the Account-Selection spec. Remote-LLM-Proxy.md should
+  either list =capabilities= as a public field, or say what kind of field
+  may be added to the public liveness answer (capability advertisements:
+  yes; anything about accounts, sessions or load: no). As written, the rule
+  "Nothing else is public" can't be used to review the next field someone
+  adds there.
+
+* Evidence
+  Inferred from reading the specifications and the code at `agents` 56b0a9b1b7; nothing
+  was built or run (code reading during the ah-top-8 spec/implementation audit; not
+  measured in a process).
+
+  - =rg -n "Nothing else is public" specs/Remote-LLM-Proxy.md= gives line 400.
+  - =rg -n selection_strategies specs= finds only the Account-Selection spec.
+  - =health_body= in observability.rs adds =capabilities=.
+
+* Related
+  - Decision Q110 (admin surface), ASTR-AREQ1 (selection strategies).
+
+* Confirmation
+
+  Not yet confirmed. This is a contradiction between two specifications; the
+  code follows Account-Selection. Test idea from the audit: the admin-surface
+  test (=crates/llm-api-proxy/tests/admin_surface.rs=) asserts the exact set of
+  top-level keys of the public health answer, so the next field added there
+  has to change the spec and the test together.
+  - Assertion: per Remote-LLM-Proxy.md § Routes ("Nothing else is public"),
+    an unauthenticated =GET /.well-known/agent-harbor/health= on
+    =serve-remote= answers exactly the keys =status=, =service= and =ca=
+    (with =sha256= and =not_after=). Fails today: =capabilities= is present.
+  Control: the same request on the local proxy (no =ca=) and an
+  authenticated admin route are unaffected; the =ca= fields match the
+  fleet CA's metadata today. Platform-independent.

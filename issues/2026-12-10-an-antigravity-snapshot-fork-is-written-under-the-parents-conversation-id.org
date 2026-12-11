@@ -1,10 +1,13 @@
 #+TITLE: An AntiGravity snapshot fork is written under the parent's conversation id, and over any file already there
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
+  :observed_in: agent-harbor agents @ 0abed1535a29 (spec-vs-implementation audit, code reading; not run)
   :area: =specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md= (§ Event Collection Strategies, reconstruction steps 3-4); =fork_session_metadata= and =SessionForker::fork_session= in =crates/ah-core/src/session_forker.rs=
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-3p-c, spec-vs-implementation audit, 2026-12-10
   :END:
 
 * Observed
@@ -34,14 +37,21 @@
 
 * Evidence
 
+  Inferred from reading at 0abed1535a29 (re-checked at 70a2eb2caeb7); nothing was run.
+
   - =grep -n -A25 'AgentType::AntiGravity => {' crates/ah-core/src/session_forker.rs=
   - =grep -n -A18 'fn fork_session_metadata' crates/ah-core/src/session_forker.rs=
-  - Test idea: fork an AntiGravity timeline from a snapshot and assert the
-    written path's conversation id differs from the parent's, and that a
-    pre-existing file at the parent's path is untouched.
 
   Severity: low.
 
 * Related
 
-  - Audit ledger =Measurements/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+  - Audit ledger =docs/audits/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: fork an AntiGravity timeline from a snapshot and assert the
+  written path's conversation id differs from the parent's, and that a
+  pre-existing file at the parent's path is untouched.

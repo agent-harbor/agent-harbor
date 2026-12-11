@@ -1,0 +1,112 @@
+#+TITLE: On Tart a VM recipe stage runs as the SSH user in its home and is killed after ten minutes, whatever its user and timeout_secs say
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 421bab188b
+  :area: =crates/ah-vm/src/backends/tart.rs= (=TartOrchestrator::exec=), =crates/ah-vm-recipe/src/driver.rs= (=run_stage_idempotence_contract=, the per-stage =ExecOptions=), =crates/ah-cli/src/vm/mod.rs= (=pick_primary_for_recipe=)
+  :spec: =specs/Project-VM-Recipes.md= "Build driver semantics" step 7; =[[stage]]= =user= and =timeout_secs=
+  :kind: divergence
+  :severity: high
+  :source: audit-ah-top-7, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The recipe driver builds one =ExecOptions= per stage with the stage's
+  user, its tempdir as cwd and its timeout
+  (crates/ah-vm-recipe/src/driver.rs:1185-1191@421bab188):
+
+  #+begin_src rust
+  let cwd = format!("/tmp/ah-vm-build-{}", stage.name);
+  let exec_opts = ExecOptions {
+      cwd: Some(cwd.as_str()),
+      env: env_borrowed,
+      user: Some(user.as_str()),
+      timeout: stage_exec_timeout(stage.timeout_secs),
+  };
+  #+end_src
+
+  and runs every action through =orch.exec= (driver.rs:2264-2306,
+  =run_stage_idempotence_contract=). Tart is the backend =ah vm build=
+  picks for =macos-*= recipes (crates/ah-cli/src/vm/mod.rs:602-606).
+
+  =TartOrchestrator::exec= (crates/ah-vm/src/backends/tart.rs:837-879@421bab188)
+  reads only =opts.env=. It never reads =opts.user=, =opts.cwd= or
+  =opts.timeout=; the SSH command line is =<env prefix><quoted argv>= and
+  the call is bounded by a fixed ten minutes:
+
+  #+begin_src rust
+  let res = run_with_timeout(
+      Command::new(&self.sshpass_cmd).args(&arg_refs),
+      Duration::from_secs(600),
+  );
+  #+end_src
+
+  So on Tart every stage (and =check=/=repair=/=verify=) runs as the
+  backend's SSH login user, in that user's home rather than
+  =/tmp/ah-vm-build-<stage>/=, and is killed at 600 s. The spec's own
+  example stage (=timeout_secs = 7200=) cannot finish, and
+  =timeout_secs = 0= ("run until completion") is also cut at 600 s. The
+  QEMU and Lima backends switch to the stage user with =sudo -u= (=build_remote_command=,
+  qemu_kvm.rs:3465-3497; =build_shell_command=, lima.rs:1655-1677).
+
+* Expected
+
+  specs/Project-VM-Recipes.md:872-874@421bab188, step 7.2:
+
+  #+begin_example
+  2. Opens a fresh SSH session as the user named by `user` (default
+     per the platform-aware rule in §"Stage groups and legacy `[[stage]]`
+     entries").
+  #+end_example
+
+  and :345-349 / :956-958: the per-stage timeout defaults to 1800 s, a
+  stage may raise it, and =timeout_secs = 0= disables it. The stage's
+  working directory is its tempdir (step 7.4-7.6).
+
+* Evidence
+
+  Inferred from reading the specifications and the code at =agents=
+  421bab188; nothing was built or run. The reading: the per-stage
+  =ExecOptions= (driver.rs:1185-1191@421bab188), =TartOrchestrator::exec=
+  (tart.rs:837-879@421bab188), and for comparison =build_remote_command=
+  (qemu_kvm.rs:3465-3497) and =build_shell_command= (lima.rs:1655-1677).
+
+* Suggested direction
+
+  Build the Tart remote command the way =build_remote_command= does
+  (=cd=, =sudo -u=, =env=) and pass =opts.timeout= (no deadline for
+  =None=) to =run_with_timeout=.
+
+* Related
+
+  - milestones/AH-Server-Consolidation.plan.org SC4 (status =planned=)
+  - crates/ah-vm/src/backends/qemu_kvm.rs =build_remote_command=
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it:
+
+  - A unit test in =crates/ah-vm/src/backends/tart.rs= (any host) that
+    drives =TartOrchestrator::exec= against a stub =sshpass= that records
+    its argv and sleeps. With =ExecOptions= =user: Some("agent")=,
+    =cwd: Some("/tmp/ah-vm-build-s")= and =timeout: None=, assert that the
+    recorded remote command switches to =agent= and changes to
+    =/tmp/ah-vm-build-s= (as =build_remote_command= does), and that a stub
+    sleeping past 600 s is not killed; with =timeout: Some(2 s)=, assert
+    the call ends at about 2 s. Today the argv has neither the user nor
+    the directory, and the call is bounded at 600 s whatever the options
+    say.
+  - End to end on a macOS host: a recipe with one stage whose script is
+    =id -un; pwd; sleep 700= and =user = "agent"=, =timeout_secs = 0=, built
+    with =ah vm build --backend tart=. Expected output =agent=,
+    =/tmp/ah-vm-build-<stage>=, and success, per
+    specs/Project-VM-Recipes.md:872-874 and :345-349; today the code gives
+    the SSH user, its home, and a timeout after 600 s.
+
+  Control: the same unit test pattern against the QEMU backend's
+  =build_remote_command= already shows =sudo -u agent= and the =cd=, and a
+  Tart stage that runs as the SSH user and finishes within 600 s succeeds,
+  before and after the fix.

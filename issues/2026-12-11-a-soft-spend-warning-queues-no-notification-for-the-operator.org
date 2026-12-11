@@ -1,0 +1,78 @@
+#+TITLE: A soft spend warning queues no notification for the operator
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/llm-api-proxy/src/spend_gate.rs (send_signals); crates/ah-tui/src/record.rs (session_event_from_spend_signal); crates/ah-rest-server/src/budget_pause.rs
+  :spec: =specs/Spend-Circuit-Breakers.md= "Boundary 1: llm-api-proxy and ah-active-proxy Turn Gate" (item 3, "Post-turn settlement"); "Overview"
+  :severity: low
+  :kind: gap
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  A settled turn that first crosses =soft_warn_percent= becomes a
+  =SpendSignal::Warning=. The proxy forwards it on the notification socket
+  (=send_signals=, =crates/llm-api-proxy/src/spend_gate.rs:253-284@56b0a9b1b7=).
+  The recorder turns kind 0 into =SessionEvent::SpendWarning=
+  (=session_event_from_spend_signal=, =crates/ah-tui/src/record.rs:3252-3270@56b0a9b1b7=).
+  That event is the whole operator-facing result.
+
+  No code publishes a notification for it. In =crates/ah-rest-server/src= the
+  event appears only as event-kind names (=gateway_event_ingest.rs:413=,
+  =executor.rs:1144=, =handlers/sessions.rs:1710=) and a timeline line
+  (=handlers/sessions.rs:1855=). =crates/ah-notification-routing/src= never
+  names it. =InboxItemKind= has =BudgetApprovalRequired= and nothing for a
+  warning. Outside =crates/=, =git grep spend_warning= at =origin/agents=
+  finds only =public-repo/api/openapi.json= and the spec. Compare the hard
+  trip, which publishes a =QuotaExceeded= page through the
+  =NotificationRouter= (=crates/ah-rest-server/src/budget_pause.rs:73-76=,
+  =escalate= at line 517).
+
+  The Manager does get the warning (=sdk.budget().warning= and its decision
+  prompt, Boundary 2 item 2). The operator hears nothing until the cap trips.
+
+* Expected
+  =specs/Spend-Circuit-Breakers.md:550-553@56b0a9b1b7= (§ "Boundary 1",
+  item 3): "If utilization crosses =soft_warn_percent= (e.g., 80%) for the
+  first time in the current window/override epoch, emit
+  =SessionEvent::SpendWarning= and queue a soft-warning notification."
+
+  Lines 63-66 (§ "Overview"): "Configurable soft warnings (default =80%=) that
+  notify the operator and inject a wrap-up hint to the Manager Agent". The
+  spec marks neither as planned. Its Status line counts "the dispatch gate
+  and soft warnings" (M4) as done.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+  Latent today for proxied turns, because no production proxy has a gate
+  installed.
+
+* Related
+  - =issues/2026-12-07-no-production-session-has-a-spend-gate-installed-in-its-proxy.org=
+    (open).
+  - =issues/2026-11-30-the-otel-budget-utilization-gauge-is-listed-but-nothing-produces-it.org=
+    (open): another missing consumer of the same utilization.
+  - =milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org= M3
+    deliverable 3 and M4: they cover the event and the Manager notice. Neither
+    covers an operator notification.
+  - Searched =issues/= and the milestone for "soft-warning notification",
+    "warning notification" and "notify the operator". Searched the audit claim
+    ledger for =soft.warning notif|SpendWarning.*notif=.
+
+* Confirmation
+  Not yet confirmed. Test idea: with a gate installed in a real
+  proxy and a notification store attached to the server, settle a turn that
+  takes a role's daily cap from 70 % to 85 %.
+  - Expected: a stored notification (or inbox item) for the session's
+    operator that names the scope, window and use.
+  - Actual: only the =SpendWarning= session event. =GET
+    /api/v1/notifications= is empty.
+  Control: in the same setup a turn that crosses the hard cap publishes the
+  =QuotaExceeded= page through the =NotificationRouter=, and the
+  =SpendWarning= event is recorded, so the store and the signal path work.

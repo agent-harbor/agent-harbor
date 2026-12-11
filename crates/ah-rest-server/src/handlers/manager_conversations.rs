@@ -13,14 +13,15 @@
 use std::collections::HashMap;
 
 use ah_rest_api_contract::areq_ledger::{
-    AreqStage, Conversation, ConversationListResponse, ConversationOrigin, ConversationState,
-    ConversationSummary, ConversationTurn, ConversationTurnsResponse, CreateConversationRequest,
-    MarkConversationReadRequest, PostTurnRequest, RenameConversationRequest,
-    SettleConversationRequest, TurnAuthor,
+    AreqStage, Conversation, ConversationLineage, ConversationListResponse, ConversationOrigin,
+    ConversationState, ConversationSummary, ConversationTurn, ConversationTurnsResponse,
+    CreateConversationRequest, LineageRole, MarkConversationReadRequest, PostTurnRequest,
+    RenameConversationRequest, SettleConversationRequest, TurnAuthor,
 };
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
+use axum::response::sse::{KeepAlive, Sse};
 use axum::{Extension, Json};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -30,6 +31,7 @@ use ah_rest_api_contract::FeedbackListResponse;
 
 use crate::data_auth::DataPrincipal;
 use crate::error::{ServerError, ServerResult};
+use crate::manager_conversation_stream::Cursor;
 use crate::manager_conversations::ListFilter;
 use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::state::AppState;
@@ -152,7 +154,8 @@ pub async fn create_conversation(
     acting: Option<Extension<AuthenticatedTenantPrincipal>>,
     Json(mut request): Json<CreateConversationRequest>,
 ) -> ServerResult<(StatusCode, Json<Conversation>)> {
-    let author = match caller(&state, principal.as_deref()).await? {
+    let who = caller(&state, principal.as_deref()).await?;
+    let author = match &who {
         Caller::Operator => {
             if request.origin.is_some_and(|o| o != ConversationOrigin::Operator) {
                 return Err(ServerError::Forbidden(
@@ -176,6 +179,21 @@ pub async fn create_conversation(
             .config
             .manager_conversations
             .create(&tenant, request, author, Utc::now())?;
+    // A conversation the Manager opens is served, for its opening turn, by the
+    // session that opened it: the stream's first routing decision.
+    if let Caller::Manager { session_id } = who {
+        state.config.manager_conversations.record_lineage(
+            Some(&tenant),
+            &conversation.summary.id,
+            ConversationLineage {
+                session_id,
+                role: LineageRole::Reply,
+                for_turn: 1,
+                reused: false,
+                at: Utc::now(),
+            },
+        )?;
+    }
     // The operator's first message is answered by a Manager fork (FM-AREQ47);
     // a conversation the Manager started waits for the operator.
     if author == TurnAuthor::Operator {
@@ -297,6 +315,32 @@ pub async fn list_turns(
         query.after_seq,
     )?;
     Ok(Json(ConversationTurnsResponse { items }))
+}
+
+/// `GET /api/v1/manager/conversations/{id}/events`: the conversation's fused
+/// stream (`crate::manager_conversation_stream`), from the `from` query or the
+/// `Last-Event-ID` header on, following it live.
+pub async fn stream_conversation_events(
+    State(state): State<AppState>,
+    tenant: Option<Extension<TenantContext>>,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: axum::http::HeaderMap,
+) -> ServerResult<Sse<crate::handlers::sessions::SessionSseStream>> {
+    let tenant = tenant_of(tenant);
+    // Another tenant's conversation is a 404 before anything else is said.
+    if !state.config.manager_conversations.exists(Some(&tenant), &id) {
+        return Err(ServerError::NotFound(format!("no conversation `{id}`")));
+    }
+    let cursor = Cursor::from_request(
+        query.get("from").map(String::as_str),
+        headers.get("last-event-id").and_then(|value| value.to_str().ok()),
+    )
+    .map_err(ServerError::BadRequest)?;
+    let frames = crate::manager_conversation_stream::follow(state, tenant, id, cursor);
+    Ok(Sse::new(frames).keep_alive(
+        KeepAlive::new().interval(std::time::Duration::from_secs(15)).text("keep-alive"),
+    ))
 }
 
 /// `POST /api/v1/manager/conversations/{id}/turns`

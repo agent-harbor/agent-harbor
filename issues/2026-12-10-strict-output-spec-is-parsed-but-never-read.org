@@ -1,0 +1,40 @@
+#+TITLE: --strict-output-spec is parsed but never read, so an unsupported output format always falls back silently
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit ah-3p-b, code reading)
+  :area: =crates/ah-cli/src/agent/start.rs= (=strict_output_spec= field of the start args); =crates/ah-agents/src/gemini.rs= (=prepare_launch= output-format match); =crates/ah-rest-api-contract/src/types.rs= (=OutputConfig=)
+  :spec: =specs/Output-Modes.md= § Strict mode; =specs/3rd-Party-Agents/Gemini-CLI.md= § Agent Harbor Output Options Mapping
+  :severity: medium -- a documented CLI flag and REST field have no effect; callers asking for a hard failure get a fallback instead
+  :classification: MISSING
+  :END:
+
+* Observed
+  start.rs:3929-3935@0abed1535a declares =#[arg(long)] pub strict_output_spec: bool= with the doc comment
+  "the agent will fail immediately if the requested output configuration is not supported".
+  =rg strict_output_spec crates= finds only that declaration and =strict_output_spec: false= in struct
+  literals (common_agent_flags.rs:1159, vm_provisioning.rs:278, start_tests.rs). Nothing reads it.
+  In Gemini's launcher, =OutputFormat::StreamJson= only warns and passes =--output-format json=, and
+  =BasicText= passes =--output-format text= (gemini.rs:1352-1371). Neither path can see a strict flag.
+  The REST =OutputConfig= (types.rs:2116-2125) has no =strict= field.
+
+* Expected
+  Output-Modes.md:48@0abed1535a: "Callers that want to fail loudly instead can pass `--strict-output-spec`
+  (CLI) or `"output.strict": true` (REST) — the launcher returns a non-zero exit code / `400 Bad Request`
+  if the exact combination cannot be honoured."
+  Gemini-CLI.md:382: "Use `--strict-output-spec` to fail instead of falling back".
+  The same line is in OpenCode.md:389, Goose.md:263, OpenAI-Codex-CLI.md:197 and GitHub-Copilot-CLI.md:319.
+
+* Evidence
+  Inferred from code reading, not executed.
+  : rg -n 'strict_output_spec' crates --type rust | grep -v 'strict_output_spec: false'
+  : rg -n 'strict' crates/ah-rest-api-contract/src/types.rs
+
+* Reproduction / test idea
+  In =crates/ah-cli/src/agent/start_tests.rs=: run =ah agent start --agent gemini --output-format stream-json
+  --strict-output-spec= against the fake agent. Expect a non-zero exit before launch. Today it launches with =-o json=.
+
+* Related
+  specs/CLI/server.md:2525, 2772 (flag documented); every 3rd-party agent spec's output-mapping section.

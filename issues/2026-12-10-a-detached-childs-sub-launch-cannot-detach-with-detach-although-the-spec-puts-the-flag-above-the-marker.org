@@ -1,0 +1,61 @@
+#+TITLE: A sub-launch inside a detached child cannot detach even with --detach: resolve_detach ranks the inherited AH_DETACHED_CHILD above the flag, while the spec says the flag is above the marker
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Auto-Daemonization.md, crates/ah-cli/src/common_agent_flags.rs, crates/ah-cli/src/detach.rs
+  :kind: contradiction
+  :severity: medium
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Auto-Daemonization.md vs ah-cli::common_agent_flags
+  :END:
+
+* Observed
+  Spec, specs/Auto-Daemonization.md § Detached agent launches → Choosing foreground or detached, lines
+  2115–2121@0abed1535a: "A detached child is marked with `AH_DETACHED_CHILD`, which sits above the whole chain: the
+  child must do the work rather than spawn a third process. One consequence is deliberate — a detached child's own
+  sub-launches inherit the marker and stay in that child's foreground ... A grandchild that genuinely wants its own
+  detached run asks for it with `--detach`, which is above the marker's layer for exactly that reason."
+  The two sentences conflict: "above the whole chain" (whose top is CLI flags, line 2066) vs "`--detach` ... is
+  above the marker's layer".
+
+  Code: crates/ah-cli/src/common_agent_flags.rs:1872–1875@0abed1535a `resolve_detach`:
+  `if inputs.detached_child { return false; }` precedes the `flag_detach` check. `detached_child` is
+  `this_process_is_a_detached_child()` (crates/ah-cli/src/detach.rs:353–355), true whenever `AH_DETACHED_CHILD` is in
+  the environment, and the marker is not scrubbed for sub-launches (`rg -n 'DETACHED_CHILD_ENV|AH_DETACHED_CHILD'
+  crates/ah-cli/src` finds it only being set, at detach.rs:471 and :743, and read; it is absent from
+  `INTERNAL_ENV_VARS` in crates/ah-cli/src/agent/start.rs:4640ff). The unit test
+  `the_detached_child_never_detaches_again` (detach.rs:3629) pins `flag_detach: true` → no detach. The doc comment
+  on `this_process_is_a_detached_child` (detach.rs:345–351) repeats the spec's "`--detach`, which sits above the
+  marker's layer" — the code contradicts its own documentation.
+
+  Effect: an agent running inside a detached run (e.g. `ah task --detach` whose agent calls `ah claude --detach`)
+  gets a foreground run instead of the coordinates it asked for, and blocks its own turn.
+
+* Expected
+  Spec line 2121: an explicit `--detach` in a grandchild detaches. The re-exec'd child itself must still never
+  detach again (line 2116).
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read: common_agent_flags.rs 1840–1900, detach.rs 140–160,
+  320–360, 3625–3650; agent/start.rs 4627–4680.
+
+  Re-checked at f358c1fb7f: still present. AH_DETACHED_CHILD is still absent from INTERNAL_ENV_VARS
+  (agent/start.rs:4640).
+
+* Suggested direction
+  Distinguish "this process is the re-exec'd child" from "an ancestor was": e.g. remove `AH_DETACHED_CHILD` from the
+  environment once the child has read it (it already pins the session via `DETACHED_SESSION_ID_ENV`, which is
+  scrubbed), so a grandchild sees no marker and its `--detach` works; keep the child's own guard. Alternatively
+  drop the grandchild sentence from the spec and the doc comment, and say "above the whole chain" only.
+
+* Related
+  issues/2026-11-14-the-launcher-detach-e2e-tests-fail-since-a-rest-target-skips-the-detach-decision.org (different
+  defect: REST target skips the decision).
+
+* Confirmation
+  Not yet confirmed. Unit test in crates/ah-cli/src/detach.rs tests: model a grandchild (marker inherited, not the
+  re-exec'd process) with `flag_detach: true` and assert `resolve_detach(...) == true`; keep
+  `the_detached_child_never_detaches_again` for the re-exec'd child. E2E (crates/ah-cli/tests/
+  detached_launch_without_a_terminal.rs style): run `ah claude --detach` with `AH_DETACHED_CHILD=1` in the
+  environment and a stub agent; expected: the coordinate block on stdout; actual today: foreground run. Unix.

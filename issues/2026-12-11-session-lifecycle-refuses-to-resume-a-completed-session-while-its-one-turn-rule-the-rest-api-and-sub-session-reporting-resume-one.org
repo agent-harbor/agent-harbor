@@ -1,0 +1,101 @@
+#+TITLE: Session-Lifecycle refuses to resume a completed session, while its one-turn rule, the REST API and Sub-Session-Reporting resume one
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Session-Lifecycle.md (Unified Delivery); crates/ah-local-db/src/session_delivery_operations.rs (resume reservation on enqueue)
+  :spec: =specs/Session-Lifecycle.md= "Session State", "Unified Delivery"
+  :severity: medium
+  :kind: contradiction
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  The specification says both that a =completed= session is never resumed
+  and that the most common =completed= session, a one-turn launch, is
+  resumed by its next prompt.
+
+  One side, =specs/Session-Lifecycle.md:100@56b0a9b1b7= ("Session State",
+  =Dormant=): "It is resumed under its own id only while its status ends just
+  the execution; a status that ends the work is never resumed". And
+  =specs/Session-Lifecycle.md:235-236@56b0a9b1b7= ("Unified Delivery"): "If
+  =Dormant= and its work has ended (=completed=, =failed=, =cancelled=,
+  =finished=, =reclaimed=) -- nothing resumes it, so the delivery is refused
+  with the status as its cause."
+
+  The other side:
+  - =specs/Session-Lifecycle.md:268-271@56b0a9b1b7=: "a one-turn
+    =--non-interactive= launcher registers no structured consumer, and a
+    follow-up prompt or a feedback answer for such a session is delivered
+    over its terminal at its prompt boundary, or by resume once the launcher
+    has exited, rather than refused." Lines 284-286 describe that relaunch.
+  - =specs/REST-Service/API.md:4537-4538@56b0a9b1b7=: "A session created
+    through =POST /api/v1/tasks= runs its agent for one turn (the one-turn
+    launcher), so a later prompt resumes it."
+  - =specs/Sub-Session-Reporting.md:120-122@56b0a9b1b7=: "a =--print=
+    session that hits a blocker ends with =outcome: blocked=, and you answer
+    it once by resuming it with the help it names (=ah session resume <id>=,
+    then =ah session prompt <id>=)".
+  - =specs/Session-Activity-States.md:105-107@56b0a9b1b7=: =stopped=,
+    =completed=, =failed= and =finished= are "the final statuses that only
+    say the process ended"; an open question outlives them.
+
+  A one-turn launch that exits 0 is =completed=: the executor's settlement
+  writes =SessionStatus::Completed= for =outcome.success=
+  (=crates/ah-rest-server/src/executor.rs:9942-9949@56b0a9b1b7=). So the
+  follow-up these passages promise is the delivery lines 100 and 235-236
+  refuse.
+
+  The code follows the second side, and goes further. The durable inbox
+  reserves a resume for every one of these statuses, including =cancelled=
+  and =reclaimed=, which even Session-Activity-States treats as ending the
+  session for good: "a follow-up prompt to a session whose work ended must
+  reserve a resume rather than be delivered to an agent that is gone"
+  (=crates/ah-local-db/src/session_delivery_operations.rs:954-978@56b0a9b1b7=).
+  =Session::route_delivery= then resumes any =Dormant= session without a
+  status check (=crates/ah-running-agent/src/session.rs:907-922@56b0a9b1b7=).
+
+  The credential rule follows the first side, so the two halves of the code
+  disagree too: a task's LLM credential is forgotten when the session
+  completes, fails or is cancelled (=status_ends_the_credential=,
+  =crates/ah-rest-server/src/session_credentials.rs:241-247@56b0a9b1b7=;
+  =specs/Session-Lifecycle.md:390-391=). A follow-up prompt to a completed
+  one-turn task with its own =llmProvider= is resumed, but after a server
+  restart its relaunch finds no vault entry and is refused.
+
+* Expected
+  One rule. Either a status that ends the work is never resumed (then a
+  one-turn launch must end in a status that only ends the execution, and
+  REST-Service/API.md, Sub-Session-Reporting and Session-Lifecycle lines
+  268-271 change), or a =completed= / =failed= / =finished= session is
+  resumed by its next prompt (then lines 100 and 235-236 change, and the
+  Glossary's Terminal Status with them). Either way the passages should say
+  what happens to =cancelled= and =reclaimed=, which the code resumes today.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Comparison of the quoted lines at =56b0a9b1b7=; no program was run.
+
+* Related
+  - =issues/2026-11-29-session-lifecycle-calls-an-ended-session-dormant-and-resumable-at-any-time-while-the-glossary-says-completed-failed-and-cancelled-end-the-work.org=
+    records the code against lines 100 and 235-236 and proposes that the
+    Glossary governs; it does not weigh the one-turn, REST and
+    Sub-Session-Reporting passages above, which that resolution would break.
+  - Searched =issues/= for "one-turn", "never resumed", "work has ended" and
+    the cross-session ledger; no other record.
+
+* Confirmation
+  Not yet confirmed. The specs contradict each other, so the asserted
+  behaviour waits on the owner's choice of rule. Test
+  idea once decided: =POST /api/v1/tasks= with a one-turn agent, wait for
+  =completed=, then =POST /api/v1/sessions/{id}/prompt=. Under lines 235-236
+  the answer is a refusal naming =completed=; under REST-Service/API.md the
+  session resumes and takes the prompt. Today it resumes. Control: the same
+  prompt to a =Paused= (execution-only) session resumes under either rule.
+  A second case for the credential split: a completed one-turn task with its
+  own =llmProvider=, server restarted, then prompted, should behave as the
+  chosen rule says; by the code its relaunch is refused for a missing vault
+  entry.

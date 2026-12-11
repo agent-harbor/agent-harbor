@@ -31,9 +31,12 @@
 //! in an overlay applies from its next use, with no rebuild or release.
 //!
 //! The one data kind defined today is the provider model catalog
-//! ([`provider_models`], schema `provider-models`).
+//! ([`provider_models`], schema `provider-models`). Its freshness check
+//! ([`freshness`]) reports a catalog holding a fact older than the catalog's
+//! refresh interval; it never refuses one.
 
 mod date;
+pub mod freshness;
 pub mod provider_models;
 
 use std::fmt;
@@ -41,6 +44,7 @@ use std::fmt;
 use ah_lib_loader::{AhLib, AssetTier};
 
 pub use date::FactDate;
+pub use freshness::{StaleCatalog, StaleFact, check_provider_catalog_freshness, stale_facts};
 pub use provider_models::{
     ModelPrice, ModelTier, PROVIDER_MODELS_SCHEMA, PROVIDERS_DIR, ProviderCatalog, ProviderModel,
     TierModels, load_provider_catalog, provider_catalog_asset, provider_catalogs,

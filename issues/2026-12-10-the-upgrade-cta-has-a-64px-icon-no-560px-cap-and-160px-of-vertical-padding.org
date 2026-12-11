@@ -1,0 +1,40 @@
+#+TITLE: The upgrade CTA has a 64 px icon, no 560 px width cap, 160 px of vertical padding and two sentences of copy
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/platform/UpgradeCTA.tsx= (=UpgradeCTA=)
+  :spec: =specs/Design-System/WebUI/auth.md= AUTH-60, § 2.7 Gates
+  :severity: medium -- the §8 anti-pattern "an upgrade CTA with ~200 px of empty padding" still holds
+  :END:
+
+* Observed
+
+  =UpgradeCTA= (webui/app/src/components/platform/UpgradeCTA.tsx:19-65@0abed1535a): the card is
+  =rounded-lg border ${SESSION_CARD_SURFACE} p-8= with no =max-w=; its body adds =py-12= (32+48 px on each side:
+  160 px of vertical padding before the =mt-6=/=mt-2=/=mt-8= gaps); the icon circle is =h-16 w-16= (64 px); the
+  body is two sentences ("<b>X</b> is available with Agent Harbor Platform. Upgrade to unlock this and other
+  commercial features."); the button reads "Learn More".
+
+* Expected
+
+  specs/Design-System/WebUI/auth.md:204-210@0abed1535a (AUTH-60): "a card (one bordered level, SET-4) centred in the
+  content area, max 560 px: a 40–48 px icon in a brand-tinted circle, heading "This feature requires Agent Harbor
+  Platform" (18–20 px 600), one sentence naming the feature in bold (≤ 65 ch), a primary "Learn more" button with
+  an external-link icon (label ≥ 4.5:1, SET-20). Vertical padding ≤ 96 px total". The heading, the external-link
+  icon and the primary button are met. The spec's own "today" note records the padding; the width, icon size and
+  copy are not recorded.
+
+* Evidence
+
+  Read of UpgradeCTA.tsx. Inferred from code reading.
+
+* Reproduction / test idea
+
+  Story =platform-upgradecta--default= at 1920: measure the card width (≤ 560 px) and the padding above the icon + below the button (≤ 96 px total); vitest: icon circle 40–48 px, button text "Learn more".
+
+* Related
+
+  AUTH-62 (PlatformOnly fallback size), spec-audit.md AUTH-61.

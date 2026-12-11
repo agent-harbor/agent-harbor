@@ -1,0 +1,46 @@
+#+TITLE: ah browser and ah desktop have no --verbose, so an auto-created entity's ID is never printed outside --json
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-cli/src/browser.rs, crates/ah-cli/src/use_cmd/desktop/session.rs
+  :kind: divergence
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Automation-Session-Lifecycle.md vs ah browser / ah desktop per-target commands
+  :END:
+
+* Observed
+  =specs/Automation-Session-Lifecycle.md= § "Auto-creation rules for per-target commands"
+  (line 230@0abed1535a): "Auto-created entities print their ID only when =--json= is set (the
+  envelope's =<entity>_id= field) or when the user passes =--verbose=."
+
+  The implicit auto-create branches print nothing: =BrowserCommandRun::prepare=
+  (=crates/ah-cli/src/browser.rs:2250-2268@0abed1535a=, "Implicit auto-creation keeps the
+  per-command Electron") and =resolve_or_create_target_session=
+  (=crates/ah-cli/src/use_cmd/desktop/session.rs:1889-1899@0abed1535a=). No =--verbose= flag
+  exists on these commands: =rg -n verbose crates/ah-cli/src/browser.rs
+  crates/ah-cli/src/use_cmd/desktop/session.rs= returns nothing, and the top-level
+  =crates/ah-cli/src/main.rs:769-773= =--verbose= handling covers only =ah ask= / =ah research=
+  log levels.
+
+* Expected
+  A =--verbose= (or global =-v=) on the per-target commands prints the auto-created entity's ID
+  to stderr, as the spec says; or the spec drops the =--verbose= clause.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read the two auto-create paths and
+  searched for a verbose flag as above.
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Either add the flag (stderr line "Created browser instance: <id>" as for =--new=) or remove the
+  =--verbose= clause from the spec; the =--json= envelope already carries the id.
+
+* Related
+  None.
+
+* Confirmation
+  Not yet confirmed. Test idea (=crates/ah-cli/tests/desktop_session.rs=, mock backend, empty
+  registry): run =ah desktop tree --verbose=; assert exit 0 and stderr contains
+  "Created desktop session:" (substring). At 0abed1535a clap is expected to reject =--verbose=.

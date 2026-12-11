@@ -1,0 +1,39 @@
+#+TITLE: Gemini-CLI.md says ah agent models uses a known-model list and a Vertex AI catalog query; it returns one catalog entry
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit ah-3p-b, code reading)
+  :area: =crates/ah-core/src/agent_catalog.rs= (Gemini =AgentMetadata=); =crates/ah-cli/src/agent/models.rs= (=AgentModelsArgs::list_models=)
+  :spec: =specs/3rd-Party-Agents/Gemini-CLI.md= § Model Selection, "Programmatic Model Discovery"
+  :severity: low -- stale integration claim; =ah agent models --agent gemini= shows a single model
+  :classification: DIFFERS
+  :END:
+
+* Observed
+  The Gemini catalog entry has =acp_stdio_launch_command: None= and
+  =supported_models: vec![model_defaults::agent_model(AgentSoftware::Gemini).unwrap_or("default")]=
+  (agent_catalog.rs:500-522@0abed1535a). That is one model, =GOOGLE = "gemini-3.1-pro-preview"=
+  (ah-domain-types model_defaults.rs:21). =default_model= is ="default"=, which is not in that list, so no
+  entry is marked as the default.
+  =list_models= (models.rs:88-180) only probes ACP or reads the catalog. No code queries Vertex AI
+  (=rg -i vertex crates/ah-cli/src/agent/models.rs crates/ah-core/src/agent_catalog.rs= finds nothing).
+
+* Expected
+  Gemini-CLI.md:408-411@0abed1535a: "Gemini CLI doesn't provide a model listing API. Agent Harbor uses:
+  - Known model list from Google documentation - Query Vertex AI model catalog (for enterprise users)".
+  The spec shows =ah agent models --agent gemini= as the entry point (Gemini-CLI.md:417).
+
+* Evidence
+  Inferred from code reading, not executed.
+  : sed -n 499,523p crates/ah-core/src/agent_catalog.rs
+  : rg -n -i vertex crates/ah-cli/src/agent/models.rs
+
+* Reproduction / test idea
+  =ah agent models --agent gemini --output-format json=. Expect the documented known list
+  (gemini-2.5-pro, gemini-2.5-flash, ...) with a default marked.
+  Add an assertion in a models.rs unit test that the Gemini result has more than one model and exactly one =is_default=.
+
+* Related
+  Claude-Code.md model-discovery counterpart claimed by 3p-a (models.rs:88).

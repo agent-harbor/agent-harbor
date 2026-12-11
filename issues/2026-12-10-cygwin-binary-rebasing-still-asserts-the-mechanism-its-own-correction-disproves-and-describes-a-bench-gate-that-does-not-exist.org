@@ -1,0 +1,90 @@
+#+TITLE: Cygwin-Binary-Rebasing.md still asserts the WinFsp-allocation mechanism its own correction disproves, treats the built per-process device map as future work, and describes a bench pre-flight gate that does not exist
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =specs/AgentHarborFS/Cygwin-Binary-Rebasing.md=; =scripts/winfsp-rebase-check.sh=; =scripts/winfsp-rebaseall.bat=; =Justfile= (=winfsp-rebaseall=); =crates/agentharborfs-e2e-tests/tests/winfsp_cygwin_fork.rs=; =bench/ah_bench.py=
+  :spec: =specs/AgentHarborFS/Cygwin-Binary-Rebasing.md= (Correction (2026-09-16); What rebaseall does; Relationship to the broader AgentHarborFS spec)
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The 2026-09-16 correction (=Cygwin-Binary-Rebasing.md:97-170@3ea0520f05=) proves
+  that nothing WinFsp allocates can sit in a client's address space, and says
+  the superseded text was retained only because "two other places in the tree"
+  reason from it — the WinFsp host's =VolumeParams= comment and the overhead log
+  O4 (=:73-80=). The host comment was updated ("THE RATIONALE BELOW IS WRONG",
+  =crates/agentharborfs-winfsp-host/src/main.rs:6183-6215=). What still asserts
+  the mechanism:
+
+  - The spec's own unmarked section "What =rebaseall= does": addresses "well above
+    the range WinFsp uses for its kernel-side allocations" (=:176-178=) and
+    "regardless of what WinFsp has allocated, so the section-replay invariant
+    holds" (=:186-188=).
+  - =scripts/winfsp-rebase-check.sh:5-8= ("the Cygwin factory ImageBase that
+    collides with WinFsp's kernel-side per-IRP allocations") and its success
+    message "WinFsp + Cygwin fork should be deterministic on this host" (=:111=).
+  - =scripts/winfsp-rebaseall.bat:5-9= ("Deterministic fix ... no longer collide
+    with WinFsp's kernel-side per-IRP allocations").
+  - The =Justfile= recipe comment (=Justfile:10458-10460=, "so its preferred
+    ImageBase no longer overlaps WinFsp's kernel-side per-IRP allocations").
+  - The e2e test's module doc (=crates/agentharborfs-e2e-tests/tests/winfsp_cygwin_fork.rs:24-55=:
+    "collides with WinFsp's kernel-side per-IRP allocations"; WinFsp references
+    "can occupy the child's address space").
+
+  The per-process DOS device map the document waits for is built:
+  =AgentHarborFS-Per-process-FS-mounts.md:141-143= ("The implementation today uses
+  the *per-process DOS device map* mechanism") and
+  =Local-Sandboxing-on-Windows.md= § 5.8. Yet =Cygwin-Binary-Rebasing.md:17-20=
+  says the permanent fix "is tracked in [[AgentHarborFS-WinFsp-Adapter]] under the
+  per-process DOS device map work" (that spec has no such item; its isolation
+  section still offers drive letters per branch or junctions,
+  =AgentHarborFS-WinFsp-Adapter.md:176-180=), and =:262-281= keeps "Today
+  (provisional)" / "After per-process DOS device map: revisit". No record of the
+  revisit or of the discriminating experiment (=:156-165=) exists.
+
+  The bench gate is absent: =:274-278= says "The =just winfsp-rebase-check= recipe
+  gates the bench pre-flight; if it fails, the bench harness should refuse to
+  run the WinFsp configuration with a clear error message". =git grep -i
+  'rebase\|imagebase'= over =bench/= at the tip finds nothing; only the e2e test
+  skips when the DLL is at the factory base.
+
+  Severity: documentation and developer tooling; it keeps steering readers to
+  the explanation the document itself says is impossible.
+
+* Expected
+
+  After the correction, the document and the tooling should not assert that
+  rebasing works because it moves =msys-2.0.dll= away from WinFsp's allocations;
+  the observation (rebasing made the failure go away) can stand, labelled as an
+  observation. The device-map state should match
+  =AgentHarborFS-Per-process-FS-mounts.md=, and the bench gate should either exist
+  or be removed from the text.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run. A run needs Windows.
+
+  - Minor, same script: =winfsp-rebase-check.sh= documents exit 2 for "could
+    not locate", but an unparsable PE header makes =read_image_base= return 1
+    under =set -e= (=:51-83=), which reads as "NOT rebased".
+  - Fix sides: spec (sections 172-188 and 252-281), the two scripts' headers and
+    messages, the =Justfile= comment and the test doc; the bench gate is a code
+    decision.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Read side by side. For the gate: on a Windows host with an un-rebased Git Bash,
+  run the WinFsp bench cell; today it starts and fails with the Cygwin fork
+  error instead of refusing up front.

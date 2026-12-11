@@ -1,0 +1,56 @@
+#+TITLE: The Instructions Card's model chip shows no provider mark
+# cspell:ignore taskdetails
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/pages/task-details/TaskDetailsPageView.tsx= (=modelSegment=), =webui/shared/src/components/activity-feed/marks.tsx= (=ModelMark=)
+  :spec: =specs/Design-System/WebUI/instruction-card.md= CARD-12 (Model)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  =modelSegment= (=TaskDetailsPageView.tsx:910-943@70a2eb2cae=) renders only the friendly name, as a button
+  when the server lists models and as plain text otherwise:
+  : <span class="truncate">{name()}</span>
+  (=:922= and =:939=). There is no mark before it. The feed's mark exists and is exported
+  (=ModelMark=, =marks.tsx:171-200@70a2eb2cae=: 18 px, provider glyph, tier ring, =data-provider=), but
+  nothing outside the feed uses it (=git grep -n ModelMark origin/agents -- webui= finds only
+  =activity-feed/marks.tsx=).
+
+  The rest of CARD-12 holds: the tooltip gives the name, the id and "Change the session's model" (=:929=),
+  the chip truncates at =max-w-40= (160 px), and an unlisted model is plain text (=:916-924=).
+
+  Severity: low. The chip names the model in words; only the visual link to
+  the feed's marks is missing.
+
+* Expected
+
+  =specs/Design-System/WebUI/instruction-card.md:172-177@70a2eb2cae= (CARD-12): "**Model**: the friendly name
+  ('GPT 5.1 Codex'), with the provider/model mark of activity-feed.md (FEED-11) at 12–16 px before it".
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  Read from the source at =70a2eb2cae=; not exercised.
+
+* Related
+
+  - =specs/Design-System/WebUI/spec-audit.md:475-482= (FEED-11, CARD-12: one glyph set shared by the feed
+    and the chip; recorded as a product-spec gap, not as an implementation gap).
+  - The feed-mark issues of audit ah-ds-a (glyphs for Meta, Mistral, DeepSeek and Qwen; the Gemini tier;
+    the tooltip) apply to the chip too once it uses =ModelMark=.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: in a task page component test (or =pages-taskdetails--default=), assert that =usage-model=
+  contains an element with =data-testid="activity-model-mark"= whose =data-provider= matches the session's
+  model, and that its box is 12–16 px.

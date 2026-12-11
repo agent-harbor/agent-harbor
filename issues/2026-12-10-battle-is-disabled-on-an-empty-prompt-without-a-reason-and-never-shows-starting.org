@@ -1,0 +1,36 @@
+#+TITLE: Battle! is disabled on an empty prompt without saying why, and never shows "Starting…"
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/pages/arena/ArenaPageView.tsx= (=ArenaPageView=), =webui/app/src/pages/arena/arena-page-vm.ts= (=onBattle=)
+  :spec: =specs/Design-System/WebUI/arena-leaderboard.md= ARENA-3, ARENA-82, § 2.1 and § 6
+  :severity: low -- missing disabled reason and busy state on the page's primary
+  :END:
+
+* Observed
+
+  webui/app/src/pages/arena/ArenaPageView.tsx:210-223@0abed1535a: =disabled={!canSubmit()}= with
+  =title={props.battle.phase === 'idle' ? undefined : ...}=, so in =idle= with an empty prompt the button is
+  disabled with no tooltip or helper text. =createArenaPageVM.onBattle= (arena-page-vm.ts:47-63) moves straight to
+  =streaming=; the button has no busy label or =aria-busy=.
+
+* Expected
+
+  arena-leaderboard.md:77-78@0abed1535a (ARENA-3): "Battle! is disabled with the reason ("Type a question") while the
+  prompt is empty." arena-leaderboard.md:238-239 (ARENA-82): "Disabled Battle! and vote buttons show their reason
+  (SET-21). Busy: Battle! shows "Starting…" until the stream opens."
+
+* Evidence
+
+  Read of the View and VM. Inferred from code reading.
+
+* Reproduction / test idea
+
+  Story =pages-arena--empty-state=: the disabled Battle! has =title= (or =aria-describedby= text) "Type a question"; with a never-resolving =startBattle= stand-in, the button reads "Starting…".
+
+* Related
+
+  ARENA-7 vote-row reason (separate draft).

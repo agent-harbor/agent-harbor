@@ -1,0 +1,128 @@
+#+TITLE: Desktop session metadata and GuiAssert's state default to a fixed directory in the shared /tmp that is used whoever created it (security)
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: crates/ah-cli/src/use_cmd/desktop/session.rs (=metadata_dir=, =save_metadata=, =load_metadata_raw=), crates/ah-cli/src/use_cmd/desktop/substrate.rs (=binding=, the default state directory), crates/ah-cli/src/use_cmd/desktop/convenience.rs (=apply_target_environment=), crates/ah-cli/src/use_cmd/desktop/session_remote_view.rs (=session_display_handle=)
+  :spec: specs/Computer-Use/GuiAssert-Substrate.md § The session registry and GuiAssert's state directory, § Inputs that differ between transports (human cadence), § Configuration and selection (=AH_GUIASSERT_STATE_DIR=)
+  :kind: gap
+  :severity: high
+  :class: security
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =session::metadata_dir()= is =AH_DESKTOP_SESSION_METADATA_DIR= or, by default,
+  =std::env::temp_dir().join("ah-desktop-session-metadata")=: on Linux with =TMPDIR= unset, the
+  fixed path =/tmp/ah-desktop-session-metadata= in the directory every local user shares.
+  =save_metadata= creates it with =create_dir_all= and writes =<sessionId>.json= with
+  =std::fs::write=. Neither checks who owns the directory or its mode, and the file gets the
+  umask's mode (typically =0644=). =load_metadata_raw= reads whatever is at =<sessionId>.json=,
+  following a symbolic link, with no ownership check.
+
+  GuiAssert's state directory defaults to =metadata_dir().join("guiassert")=
+  (=substrate::binding=, =teardown_binding=, =owner_binding=, =capture_blocks::guiassert_config=).
+  GuiAssert creates it if missing and =chmod=s it to =0700= (=ensurePrivateDir= in its
+  =state_store.nim=); it does not check the owner of the directory or of its parent. Only Agent
+  Harbor's own =guiassert-ah/= directory is checked (=substrate_session::private_state_dir=: a
+  real directory, owned by this user, mode without group or other bits).
+
+  So another local user who creates =/tmp/ah-desktop-session-metadata= first, which is possible
+  after every boot that clears =/tmp=, owns the directory the victim's =ah= then uses:
+  - With mode =0777=, they can list and read the victim's metadata (session ids, display and bus
+    handles, platform account bindings), and delete and replace it, as the owner of the directory.
+    Agent Harbor acts on what it reads back: on the native substrate =ah desktop launch= builds
+    the launched application's =DISPLAY=, =WAYLAND_DISPLAY=, =DBUS_SESSION_BUS_ADDRESS= and
+    =AT_SPI_BUS_ADDRESS= from it (=apply_target_environment=), and the screenshot and record verbs
+    their capture environment (=DesktopCaptureEnv::for_target=). A replaced file therefore starts
+    the victim's application, under the victim's uid and profile, on a display the other user
+    controls. On both substrates the RustDesk remote view attaches its host to the metadata's
+    =displayHandle= (=session_display_handle=), so a replaced handle shares another display of the
+    victim's, such as their own desktop, as the session's remote view.
+  - Whatever the mode, a =guiassert= entry the other user put there (their own directory, or a
+    symbolic link to one) makes GuiAssert's =chmod= fail, so every GuiAssert verb of the victim
+    that needs the state directory fails on the Linux default substrate. A =guiassert-ah= entry of
+    theirs makes =private_state_dir= return =None=, which silently turns off the owner records
+    that stop the desktops of killed lifecycle hosts.
+
+  macOS is not affected in the usual case (its =TMPDIR= is per-user).
+
+* Expected
+
+  Not specified. GuiAssert-Substrate.md places GuiAssert's state directory "under Agent Harbor's
+  desktop session metadata directory" (§ The session registry and GuiAssert's state directory;
+  § Configuration and selection, =AH_GUIASSERT_STATE_DIR=), and for Agent Harbor's own private
+  directory beside it requires that it be "created =0700= and used only when it is a directory
+  this user owns" (§ Inputs that differ between transports). No specification states where the
+  metadata directory is or how it is protected, although its contents decide which display and
+  buses Agent Harbor's processes use.
+
+  Proposed: the metadata directory, and with it GuiAssert's default state directory, is private
+  to the user: by default under =XDG_RUNTIME_DIR= (or a per-user directory such as
+  =/tmp/ah-desktop-session-metadata-<uid>=), created =0700=, and refused (not used) when it is not
+  a real directory owned by this user with no group or other permission bits, the same rule
+  =private_state_dir= applies. Metadata files are written =0600= without following links.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  Inferred from reading the code and the specification at agents 3ea0520f; nothing was run.
+  - =specs/Computer-Use/GuiAssert-Substrate.md=: lines 251-253, lines 600-604, line 674.
+  - =crates/ah-cli/src/use_cmd/desktop/session.rs=: lines 340-345 (=metadata_dir=), lines 364-374
+    (=load_metadata_raw=), lines 456-466 (=save_metadata=).
+  - =crates/ah-cli/src/use_cmd/desktop/substrate.rs=: lines 189, 361 and 378 (the default state
+    directory); =crates/ah-cli/src/use_cmd/desktop/capture_blocks.rs=: line 158.
+  - =crates/ah-cli/src/use_cmd/desktop/substrate_session.rs=: lines 375-406
+    (=private_state_dir= and its doc comment, which notes "the metadata directory's default is
+    under the shared temporary directory" and checks owner and mode for this one directory only).
+  - =crates/ah-cli/src/use_cmd/desktop/convenience.rs=: lines 674-702 (=apply_target_environment=
+    removes the caller's display and bus variables and takes them from the metadata).
+  - =crates/ah-cli/src/use_cmd/desktop/capture.rs=: line 253 (=DesktopCaptureEnv::for_target=).
+  - =crates/ah-cli/src/use_cmd/desktop/session_remote_view.rs=: lines 623-641
+    (=session_display_handle=, used for the RustDesk host).
+  - The GuiAssert source in the local Nix store (=/nix/store/2rgs8asqm2vg3x46ljbzwggxvglwb57k-source=,
+    a =guiassert-0.1.0= build; its revision against =flake.lock='s =09ce0ce= was not established):
+    =src/gui_assert/state_store.nim= lines 72-82 (=ensurePrivateDir=: =createDir=, then
+    =setFilePermissions= 0700; no owner check).
+  - =issues/2026-10-27-guiassert-writes-tool-output-under-the-state-directory.org= records the
+    default as =$TMPDIR/ah-desktop-session-metadata/guiassert=.
+  - The remote-view registry (=remote_view_registry::registry_dir=, =/tmp/ah-desktop-remote-views=)
+    defaults to the shared temporary directory the same way; it was not examined further here.
+
+* Suggested direction
+
+  Give =metadata_dir= one checked constructor, as =private_state_dir= already has, and use it for
+  the default GuiAssert state directory too. A directory that fails the check is an error naming
+  =AH_DESKTOP_SESSION_METADATA_DIR=, not a silent fallback. Moving the default under
+  =XDG_RUNTIME_DIR= removes the race entirely where that variable is set; the fixed path remains
+  only as a per-uid fallback.
+
+* Related
+
+  - =issues/2026-10-27-guiassert-writes-tool-output-under-the-state-directory.org=: the same
+    directory, a different defect (what GuiAssert writes there).
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: an integration test in =crates/ah-cli/tests/=
+  that needs two local users (root in a disposable VM, or a user namespace that maps two uids).
+  User B creates =$TMPDIR/ah-desktop-session-metadata= with mode =0777=; user A, with =TMPDIR=
+  pointing at the same parent and no =AH_DESKTOP_SESSION_METADATA_DIR=, runs
+  =ah desktop --substrate native session new=. Then:
+  1. B lists the directory and reads A's =<sessionId>.json=. Today both succeed.
+  2. B replaces A's file with one whose =displayHandle= names B's display (an =Xvfb= B runs), and A
+     runs =ah desktop --substrate native launch <a stub that records DISPLAY>=. Today the stub
+     records B's display; with the fix A's command refuses the directory.
+  3. B creates =ah-desktop-session-metadata/guiassert= as B's own directory; A's
+     =ah desktop --substrate guiassert session new= then fails with GuiAssert's "cannot create the
+     state directory". Today it does; with the fix A's default directories are A's own and B's
+     entry has no effect on A.
+  Negative control: the same run where A created the directory first (mode =0755=, owned by A):
+  B's replacement in step 2 fails, and the stub records A's own display.
+  A single-user approximation: a unit test that creates the directory as a symbolic link to a
+  directory the test owns, or with mode =0777=, and expects =save_metadata= to refuse it; today
+  it writes into it.

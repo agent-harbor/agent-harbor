@@ -542,6 +542,11 @@ impl WaitFold {
         activity.state = Some(state.as_str().to_owned());
         activity.state_source = source;
         activity.state_since = since;
+        // The wait's reason, named as its inbox item's kind (§ An expired
+        // login); only a wait has one.
+        activity.state_reason = (state == SessionState::WaitingOnOperator)
+            .then(|| waiting.map(|waiting| waiting.kind.as_str().to_owned()))
+            .flatten();
     }
 
     /// Whether `event` can change the fold (the others are not buffered).
@@ -765,6 +770,7 @@ impl WaitFold {
             SessionEvent::SessionAwaitingInputKind(wait) => {
                 let kind = match wait.kind {
                     AwaitingInputKind::QuestionPending => Kind::BlockedQuestion,
+                    AwaitingInputKind::LoginExpired => Kind::LoginExpired,
                     AwaitingInputKind::TurnEnded | AwaitingInputKind::Unknown => Kind::EndedTurn,
                 };
                 self.park(event, kind, None);
@@ -983,7 +989,8 @@ impl WaitFold {
 }
 
 /// Whether a wait of `kind` outlives the agent: an open question, permission
-/// prompt or login request, which only the operator answers
+/// prompt, login request or expired login, which only the operator (or
+/// credential rotation) answers
 /// (`specs/Session-Activity-States.md` § A question outlives its agent). A
 /// turn end does not.
 fn outlives_agent(kind: ah_inbox::InboxItemKind) -> bool {
@@ -992,6 +999,7 @@ fn outlives_agent(kind: ah_inbox::InboxItemKind) -> bool {
         ah_inbox::InboxItemKind::BlockedQuestion
             | ah_inbox::InboxItemKind::PermissionGate
             | ah_inbox::InboxItemKind::LoginRequest
+            | ah_inbox::InboxItemKind::LoginExpired
             | ah_inbox::InboxItemKind::ApprovalRequest
     )
 }
@@ -1081,6 +1089,9 @@ fn specificity(kind: ah_inbox::InboxItemKind) -> u8 {
         ah_inbox::InboxItemKind::BlockedQuestion => 1,
         ah_inbox::InboxItemKind::PermissionGate => 2,
         ah_inbox::InboxItemKind::LoginRequest => 3,
+        // An expired login is what ended the turn, so it says more than the
+        // turn end's own park that may come before or after its refinement.
+        ah_inbox::InboxItemKind::LoginExpired => 3,
         ah_inbox::InboxItemKind::ApprovalRequest => 3,
         ah_inbox::InboxItemKind::BudgetApprovalRequired => 4,
         // An AREQ approval does not stop the agent: like an async feedback
@@ -1141,6 +1152,13 @@ pub struct InboxTracker {
     /// The inbox cursors' moves, announced on the inbox streams of each
     /// cursor's owner (FES-M13, [`crate::inbox_cursors`]).
     cursor_moves: crate::inbox_cursors::CursorMoves,
+    /// What credential rotation did about each `login_expired` item, by item
+    /// id ([`crate::login_rotation`]). Kept in memory: a restarted server
+    /// rotates an item again, which moves nothing a refused switch did not.
+    rotations: Arc<std::sync::Mutex<HashMap<String, ah_rest_api_contract::InboxLoginRotation>>>,
+    /// The login requests credential rotation raised, by request id: the
+    /// session and the item each renews ([`crate::login_rotation`]).
+    rotation_logins: Arc<std::sync::Mutex<HashMap<String, (String, String)>>>,
 }
 
 /// A session's budget trip as the store published it.
@@ -1236,6 +1254,52 @@ impl SessionEventObserver for InboxTracker {
 }
 
 impl InboxTracker {
+    /// The rotation of the `login_expired` item `item_id`: what rotation
+    /// recorded, or `rotating` before it has an outcome.
+    pub fn rotation_of(&self, item_id: &str) -> ah_rest_api_contract::InboxLoginRotation {
+        self.rotations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(item_id)
+            .cloned()
+            .unwrap_or_else(|| ah_rest_api_contract::InboxLoginRotation {
+                outcome: "rotating".to_string(),
+                reason: None,
+                login_request_id: None,
+                actions: Vec::new(),
+            })
+    }
+
+    /// Remember that rotation raised login request `request_id` to renew the
+    /// login of `session_id`, whose wait is `item_id`.
+    pub fn expect_rotation_login(&self, request_id: &str, session_id: &str, item_id: &str) {
+        self.rotation_logins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                request_id.to_string(),
+                (session_id.to_string(), item_id.to_string()),
+            );
+    }
+
+    /// The session and item of the rotation login request `request_id`,
+    /// forgotten as they are returned; `None` for any other request.
+    pub fn take_rotation_login(&self, request_id: &str) -> Option<(String, String)> {
+        self.rotation_logins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(request_id)
+    }
+
+    /// Record what rotation did about `item_id`, and wake the inbox's readers.
+    pub fn set_rotation(&self, item_id: &str, rotation: ah_rest_api_contract::InboxLoginRotation) {
+        self.rotations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(item_id.to_string(), rotation);
+        self.changed.notify_waiters();
+    }
+
     /// A tracker with `settings`.
     pub fn new(settings: InboxSettings) -> Self {
         Self {
@@ -1487,6 +1551,8 @@ struct ItemContext {
     /// The session's Manager role, when it is one of the Manager's own
     /// ([`crate::manager_session::MANAGER_ROLE_LABEL`]).
     manager_role: Option<String>,
+    /// The credential rotation of a `login_expired` item.
+    rotation: Option<ah_rest_api_contract::InboxLoginRotation>,
     /// The session's `manager` block, when the read holds it.
     manager: Option<ah_rest_api_contract::ManagerRequest>,
     /// The budget approval of a `budget_approval_required` item.
@@ -1831,6 +1897,7 @@ fn note_item(note: crate::voice_notes::NoteRecord) -> (InboxCandidate, ItemConte
             surface: note.surface,
         }),
         call: None,
+        rotation: None,
     };
     (candidate, context)
 }
@@ -1979,6 +2046,7 @@ fn caller_call_verdicts(
                     n: verdict.n,
                     title,
                 }),
+                rotation: None,
             };
             (candidate, context)
         })
@@ -2582,6 +2650,10 @@ async fn rank_waiting_sessions(
             crate::roster::manager_of(&topics, &session.id).map(|manager| (*manager).clone())
         });
         let id = waiting.item_id(&session.id);
+        // An expired login goes to credential rotation (NI-AREQ3), whose
+        // outcome the item carries.
+        let rotation = (waiting.kind == ah_inbox::InboxItemKind::LoginExpired)
+            .then(|| state.inbox.rotation_of(&id));
         candidates.push(InboxCandidate {
             id: id.clone(),
             session_id: Some(session.id.clone()),
@@ -2613,6 +2685,7 @@ async fn rank_waiting_sessions(
                     .flatten(),
                 note: None,
                 call: None,
+                rotation,
             },
         );
     }
@@ -2679,6 +2752,7 @@ async fn rank_waiting_sessions(
                 last_message: None,
                 note: None,
                 call: None,
+                rotation: None,
             },
         );
     }
@@ -2780,6 +2854,7 @@ fn budget_item(
             cache_expires_in_secs,
             spend,
         }),
+        rotation: None,
     };
     (candidate, context)
 }
@@ -2831,6 +2906,7 @@ pub(crate) fn wire_kind(kind: ah_inbox::InboxItemKind) -> InboxItemKind {
         ah_inbox::InboxItemKind::EndedTurn => InboxItemKind::EndedTurn,
         ah_inbox::InboxItemKind::PermissionGate => InboxItemKind::PermissionGate,
         ah_inbox::InboxItemKind::LoginRequest => InboxItemKind::LoginRequest,
+        ah_inbox::InboxItemKind::LoginExpired => InboxItemKind::LoginExpired,
         ah_inbox::InboxItemKind::ApprovalRequest => InboxItemKind::ApprovalRequest,
         ah_inbox::InboxItemKind::AsyncFeedback => InboxItemKind::AsyncFeedback,
         ah_inbox::InboxItemKind::BudgetApprovalRequired => InboxItemKind::BudgetApprovalRequired,
@@ -2936,6 +3012,7 @@ fn wire_item(item: RankedItem, context: ItemContext) -> InboxItem {
         cache_warmth: context.cache_warmth,
         budget: context.budget,
         server: None,
+        server_origin: None,
         request_id: context.request_id,
         manager: context.manager,
         manager_role: context.manager_role,
@@ -2947,6 +3024,7 @@ fn wire_item(item: RankedItem, context: ItemContext) -> InboxItem {
         note: context.note,
         last_message: context.last_message,
         manager_disposition: None,
+        rotation: context.rotation,
     }
 }
 
@@ -2957,6 +3035,7 @@ pub(crate) fn inbox_kind(kind: InboxItemKind) -> ah_inbox::InboxItemKind {
         InboxItemKind::EndedTurn => ah_inbox::InboxItemKind::EndedTurn,
         InboxItemKind::PermissionGate => ah_inbox::InboxItemKind::PermissionGate,
         InboxItemKind::LoginRequest => ah_inbox::InboxItemKind::LoginRequest,
+        InboxItemKind::LoginExpired => ah_inbox::InboxItemKind::LoginExpired,
         InboxItemKind::ApprovalRequest => ah_inbox::InboxItemKind::ApprovalRequest,
         InboxItemKind::AsyncFeedback => ah_inbox::InboxItemKind::AsyncFeedback,
         InboxItemKind::BudgetApprovalRequired => ah_inbox::InboxItemKind::BudgetApprovalRequired,
@@ -3539,6 +3618,29 @@ pub(crate) async fn with_fleet(state: &AppState, local: InboxResponse) -> InboxR
     merge_fleet_inboxes(local, reads)
 }
 
+/// A connected server's `serverOrigin`: its catalog `url` as a base URL a
+/// browser opens an item under (`specs/REST-Service/API.md` § Inbox;
+/// approved 2026-12-10). Scheme, host, port and any path prefix are kept;
+/// userinfo, query, fragment and a trailing `/` are dropped. The catalog
+/// already lists the URL so (`GET /api/v1/fleet/servers`); it is parsed again
+/// here so that no credential can reach a client through this field whatever
+/// the catalog holds. A URL a browser could not open (not `http`/`https`, no
+/// host, unparseable) gives none rather than a link that leads nowhere.
+///
+/// URL parsing follows the WHATWG URL Standard (<https://url.spec.whatwg.org/>),
+/// which also lowercases the scheme and host and drops a default port.
+pub(crate) fn server_origin(url: &str) -> Option<String> {
+    let mut parsed = url::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
+        return None;
+    }
+    parsed.set_username("").ok()?;
+    parsed.set_password(None).ok()?;
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    Some(parsed.as_str().trim_end_matches('/').to_string())
+}
+
 /// Every connected server's inbox, read side by side, each within
 /// [`FLEET_INBOX_TIMEOUT`], or the reason it could not be read.
 async fn read_fleet_inboxes(
@@ -3550,7 +3652,16 @@ async fn read_fleet_inboxes(
             let read =
                 tokio::time::timeout(FLEET_INBOX_TIMEOUT, upstream.inbox(&server.name)).await;
             let result = match read {
-                Ok(Ok(inbox)) => Ok(inbox),
+                Ok(Ok(mut inbox)) => {
+                    // Each of the server's items opens under its base URL;
+                    // whatever the server itself set is replaced, as `server`
+                    // is in the merge.
+                    let origin = server_origin(&server.url);
+                    for item in &mut inbox.items {
+                        item.server_origin.clone_from(&origin);
+                    }
+                    Ok(inbox)
+                }
                 Ok(Err(error)) => Err(crate::error::ServerError::from(error).to_string()),
                 Err(_) => Err(format!(
                     "its inbox did not answer within {} s",

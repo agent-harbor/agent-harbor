@@ -1,0 +1,55 @@
+#+TITLE: Cards and buttons carry Tailwind shadow utilities, and several popups use =shadow-md=/=shadow-lg= instead of =--shadow-popup=, although shadows are for popups only
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src= and =webui/shared/src= components (see list)
+  :spec: =specs/Design-System/Design-System.md= (no id), § Component Patterns → Cards & Surfaces; § Borders rule 3, =--border-popup= row
+  :severity: low -- cosmetic; theme-independent shadows (black/slate) on cards and buttons, and popups whose shadow does not follow the theme's =--shadow-popup=
+  :END:
+
+* Observed
+
+  Non-popup elements with a shadow (21 shadow utilities in total: shadow-lg 9, shadow-sm 7,
+  shadow-md 4, shadow-2xl 1 (drop-shadow); =shadow-popup= appears once):
+  - Cards: webui/shared/src/components/sign-in/SignInShell.tsx:52@0abed1535a
+    (=`rounded-lg border ${SESSION_CARD_SURFACE} p-6 shadow-sm sm:p-8 [:root.light_&]:shadow-md`=);
+    webui/app/src/components/common/AppErrorBoundary.tsx:32 (=... bg-surface-card p-6 ... shadow-sm=);
+    webui/app/src/pages/admin/AdminDashboardPageView.tsx:34 (=rounded-lg bg-surface-overlay ... shadow-sm=).
+  - Controls: webui/app/src/components/portal/SupportTicketForm.tsx:234, :267 (selects, =shadow-sm=);
+    webui/app/src/components/admin/TenantList.tsx:397 and AuditLogViewer.tsx:637 (pagers, =shadow-sm=);
+    webui/app/src/pages/notes/NewNotePageView.tsx:26 (record button, =shadow-lg=);
+    webui/app/src/components/changes-sidebar/SelectionComment.tsx:300 (=btn btn-primary btn-sm fixed z-50 shadow-lg shadow-black/30=).
+  - Popups with a palette shadow instead of =--shadow-popup=: webui/app/src/components/calls/RingToast.tsx:218,
+    calls/IncomingCall.tsx:203 (menu), call/IncomingCall.tsx:35, layout/InstallAppBanner.tsx:30 (=shadow-lg=);
+    shared/src/components/charts/TimeSeriesChart.tsx:410, CpuBars.tsx:246, CpuProfile.tsx:299 (tooltips, =shadow-md=);
+    shared/src/components/task-details/BranchInsertionPoint.tsx:152 (=shadow-lg shadow-black/20=).
+
+* Expected
+
+  specs/Design-System/Design-System.md:252@0abed1535a (§ Cards & Surfaces): "- Shadow:
+  theme-dependent (see theme files); popups only."
+  Design-System.md:85-86 (border rule 3): "popups, menus and modals (`.popup-surface`), which
+  also carry the popup shadow." Design-System.md:158: =--border-popup= "Popup, menu and modal
+  edge (with `--shadow-popup`)".
+
+  Proposed: drop the shadow on cards, selects, pagers and buttons; give popups =.popup-surface=
+  (or =shadow-[var(--shadow-popup)]=).
+
+* Evidence
+
+  =grep -rnE '\bshadow-(sm|md|lg|xl|2xl)\b' webui/app/src webui/shared/src= (excluding tests and
+  stories) and =grep -n -- '--shadow-popup' webui/app/src/app.css= (defined per theme). Inferred
+  from code reading.
+
+* Reproduction / test idea
+
+  Architecture test: fail on =shadow-(sm|md|lg|xl|2xl)= in app/src and shared/src outside an
+  allow-list (=.popup-surface= users); Storybook play on SignInShell / AppErrorBoundary asserting
+  =getComputedStyle(card).boxShadow === 'none'=.
+
+* Related
+
+  modals-and-popups.md (POP-*) for the popup look; Theme-Dark-NeonCyan.md / Theme-Light-Figma.md shadow values.

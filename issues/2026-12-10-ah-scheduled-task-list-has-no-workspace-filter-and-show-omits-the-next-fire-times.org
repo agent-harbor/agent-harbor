@@ -1,0 +1,50 @@
+#+TITLE: =ah scheduled-task list= has no =--workspace= filter, and =show= omits the next five fire times, though the server offers both
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/scheduled_task.rs= (=ListArgs=, =IdArgs::run=)
+  :spec: =specs/CLI/task.md= § "ah scheduled-task", lines 361-373 @0abed1535a
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =ListArgs= (=crates/ah-cli/src/scheduled_task.rs:50-62@0abed1535a=) has
+  =--include-disabled=, =--paused=, =--include-retired= and no
+  =--workspace=; the server's =ListScheduledTasksQuery= accepts
+  =workspace_id= (=crates/ah-rest-server/src/handlers/scheduled_tasks.rs:350-352=).
+  =show= is a bare =GET /api/v1/scheduled-tasks/{id}=
+  (=scheduled_task.rs:380-382=); it never calls
+  =GET /api/v1/scheduled-tasks/{id}/next-fires= (served by
+  =handlers/scheduled_tasks.rs= =next_fires=, default count 5), so the
+  output has no upcoming fire times.
+
+* Expected
+
+  =specs/CLI/task.md:361@0abed1535a=: =ah scheduled-task list
+  [--workspace <NAME>] [--paused <BOOL>] [--include-disabled]=; lines
+  372-373: "=show= includes the next 5 computed fire times in the
+  configured timezone."
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading of the CLI and the REST handler.
+
+* Related
+
+  =specs/Scheduled-Tasks.md:1326-1329= notes the server ignored the
+  =workspace_id= filter earlier; the handler now reads it.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah scheduled-task list --workspace w= -> =unexpected argument=;
+  =ah scheduled-task show <id>= JSON has no next-fire list.

@@ -1,0 +1,54 @@
+#+TITLE: =ah session list= has no =--workspace= or =--repo= filter, which its reference lists
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec/implementation audit; not measured)
+  :area: =crates/ah-cli/src/session_cmd.rs= (=SessionListArgs=, =session_list_filters=, line 6488); =crates/ah-rest-api-contract/src/types.rs= (=FilterQuery=)
+  :spec: =specs/CLI/session.md= § "ah session list", lines 229-248 @0abed1535a
+  :severity: medium
+  :END:
+
+* Observed
+
+  =SessionListArgs= (=crates/ah-cli/src/session_cmd.rs:346-384@0abed1535a=)
+  defines =--status=, =--agent=, =--project-id=, =--tenant-id=, =--task=,
+  =--page=, =--per-page=, =--all=, =--runner-behind=, =--upgrade-pending=,
+  =--handle= and =--manager=, plus the =RestTargetArgs= target flags. There
+  is no =--workspace= and no =--repo=. The REST query it builds
+  (=FilterQuery=, =crates/ah-rest-api-contract/src/types.rs@0abed1535a=) has
+  no workspace or repository field either, so the filter is absent end to
+  end. The global =ah --repo= (=crates/ah-cli/src/lib.rs:355-356=) is not
+  =global = true=, so =ah session list --repo X= is a clap
+  "unexpected argument" error rather than a filter.
+
+* Expected
+
+  =specs/CLI/session.md:229-230@0abed1535a=: "List sessions, optionally
+  filtered by status, workspace, or repository." The OPTIONS block lists
+  =--workspace <...>  Filter by workspace= (line 247) and
+  =--repo <...>  Filter by repository= (line 248). The section is not
+  marked planned; the planned rename (line 38) says "The existing options
+  of =ah session list= are kept", implying they exist.
+
+* Evidence
+
+  Inferred from code reading: =awk '/pub struct SessionListArgs /,/^}/'= over
+  =session_cmd.rs= at =0abed1535a= shows no =workspace= or =repo= field;
+  =git grep -n -E '\-\-repo|\-\-workspace' origin/agents -- crates/ah-cli/src/session_cmd.rs=
+  finds only a comment about the global =ah --repo=.
+
+* Reproduction
+
+  =ah session list --repo agent-harbor= and =ah session list --workspace /src/x=:
+  expected a filtered list; clap should currently refuse both as unexpected
+  arguments. A clap parse test over =SessionListArgs= would pin it.
+
+* Related
+
+  - =specs/REST-Service/API.md= § List Sessions (no repository or workspace
+    query parameter is specified either; the fix needs one, or the spec
+    drops the two options).
+  - The planned =ah sessions --repo <URL|NAME>= filter
+    (=specs/CLI/session.md:29=, FOBS-AREQ6 plan).

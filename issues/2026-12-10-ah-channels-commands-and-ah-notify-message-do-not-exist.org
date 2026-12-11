@@ -1,0 +1,74 @@
+#+TITLE: =ah channels list|test|preferences|history= and =ah notify "<text>" --channel --urgency= do not exist, and the second clashes with =ah notify='s subcommands
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a29
+  :area: crates/ah-cli/src/lib.rs (Commands), crates/ah-cli/src/notify_cmd.rs; specs/Communication-Channels.md § Crate Architecture / CLI Integration
+  :kind: gap
+  :severity: low
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =ah= has no =channels= command. The only channel listing is
+  =ah manager channels=, from =crates/ah-cli/src/manager.rs=. =ah notify= is
+  =Commands::Notify(notify_cmd::NotifyArgs)= (=crates/ah-cli/src/lib.rs:699@0abed1535a29=),
+  a subcommand group. =NotifyCommands= (=crates/ah-cli/src/notify_cmd.rs:37@0abed1535a29=)
+  contains only =show=, =ack= and =source-token=. It takes no free-text
+  message and has no =--channel= or =--urgency= flags.
+
+  The module layout the spec gives, =crates/ah-core/src/channels/mod.rs= with
+  =cli=, =webui=, =rest=, =slack=, =email= and =voice= submodules, also does
+  not exist. The trait, the built-in channels and the router are all in
+  =crates/ah-core/src/communication.rs=. Slack and Telegram live in the
+  chat-network crates.
+
+  Severity: the CLI commands are documented but do not exist; no data or
+  security impact.
+
+* Expected
+
+  =specs/Communication-Channels.md:1209-1226@0abed1535a29= § CLI Integration:
+
+  #+begin_example
+  ah channels list
+  ah channels test slack --message "Hello from Agent Harbor"
+  ah channels preferences
+  ah notify "Deployment complete" --channel slack --urgency high
+  ah channels history --since "2 hours ago"
+  #+end_example
+
+  § Implementation in =ah-core= (lines 1193-1206) gives the =channels/mod.rs=
+  layout. The spec carries no planned or status marker on either section.
+
+  specs/Notification-Routing.md defines =ah notify= as a subcommand group.
+  A positional message under the same command name, as this spec has it,
+  cannot share that name with the group, so the two specs have to agree on
+  one form.
+
+* Evidence
+
+  Found by reading code at 0abed1535a29; nothing was run. Re-checked unchanged
+  at 3ea0520f0533.
+
+  I grepped =crates/ah-cli/src= for a =channels= command name and read
+  =NotifyCommands=. =ls crates/ah-core/src/channels= fails. No program was
+  run.
+
+  The fix is either to implement these commands or to rewrite the section to
+  describe what exists (=ah manager channels=, the =ah notify= subcommands,
+  =communication.rs=).
+
+* Related
+
+  - Session =ah-cli-b= records the =ah manager join= forms.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: =ah channels list --help= and =ah notify "x" --channel cli
+  --urgency low= should both parse. Today clap rejects both.

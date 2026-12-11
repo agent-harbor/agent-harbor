@@ -1,0 +1,59 @@
+#+TITLE: Codex skill files are written into the user's real ~/.codex/skills on host-home launches, including through a projection's link, and never removed
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading in a spec-vs-implementation audit; not measured)
+  :area: crates/ah-agents/src/codex.rs (`CodexAgent::prepare_launch`, skill install loop; `host_launch_codex_home`)
+  :spec: specs/3rd-Party-Agents/Codex.md § Skill Files ("Agent Harbor delivery")
+  :severity: medium -- session-scoped skills persist in the user's own Codex home and show up in every later Codex session
+  :END:
+
+* Observed
+
+  `prepare_launch` writes every `config.skill_files` entry to
+  `codex_home.join("skills/<name>")/SKILL.md`
+  (crates/ah-agents/src/codex.rs:2385-2399@0abed1535a). Skills come from
+  `--use-desktop-skill` (crates/ah-cli/src/agent/start.rs:11061-11063@0abed1535a)
+  and Extensions (crates/ah-agents/src/extensions_translate.rs:638@0abed1535a).
+
+  For a host-home launch without `--llm-api`, `codex_home` is
+  `host_launch_codex_home`: the launch's `CODEX_HOME` or
+  `<caller home>/.codex` (codex.rs:659-662@0abed1535a), i.e. the user's real
+  Codex home. With a stored account it is the projection's `.codex`, in which
+  `link_host_codex_config` links every entry of the caller's directory except
+  `auth.json` (crates/ah-cli/src/agent/start_host_home_projection.rs:172-231@0abed1535a);
+  when the caller has a `skills/` directory, `create_dir_all` + `write` go
+  through that link into the caller's real `~/.codex/skills/`. Nothing removes
+  the files after the session.
+
+* Expected
+
+  specs/3rd-Party-Agents/Codex.md:575@0abed1535a: "The launcher writes each
+  skill ... to `$CODEX_HOME/skills/<name>/SKILL.md` in the `CODEX_HOME` the
+  session runs with. That home is session-owned in every launch that relocates
+  it, ... so the deprecated location is the session-private one. If Codex drops
+  it, the launcher must ... report the skill unsupported on host-home launches."
+
+  start_host_home_projection.rs:213@0abed1535a: "Agent Harbor writes nothing
+  through the links".
+
+  The projection relocates `CODEX_HOME` but its `skills` entry is the user's.
+  A plain host-home launch does not relocate at all, and the spec gives no
+  delivery for it; the code writes into the user's home.
+
+* Evidence
+
+  Code reading. Reproduction: scratch HOME with `.codex/skills/.system/`, a stored
+  Codex account, then `ah codex --home-isolation host --account A` with an
+  Extension that contributes a skill (or `--with-desktop --use-desktop-skill` on
+  Linux). Afterwards `<scratch>/.codex/skills/<name>/SKILL.md` exists; a correct
+  launcher leaves the caller's directory unchanged (e.g. un-link `skills` in the
+  projection and give it its own directory, or refuse skills on plain host-home).
+
+* Related
+
+  - issues/2026-10-16-host-home-launches-and-tests-still-write-into-the-users-real-agent-homes.org
+  - the MCP counterpart drafted in this audit:
+    2026-12-10-codex-mcp-launch-overwrites-the-users-real-codex-config-toml.org

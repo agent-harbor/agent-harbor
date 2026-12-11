@@ -1,0 +1,48 @@
+#+TITLE: The per-platform =auto= score table in CLI-FS-Snapshot-Provider-Selection contradicts the AgentHarborFS probe and FS-Snapshots-Overview (Linux and macOS rows)
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a29
+  :area: specs/CLI-FS-Snapshot-Provider-Selection.md § Selection; crates/ah-fs-snapshots/src/agentharborfs.rs (AgentHarborFsProvider::detect_capabilities)
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =AgentHarborFsProvider::detect_capabilities= (=crates/ah-fs-snapshots/src/agentharborfs.rs:1562@0abed1535a29=), with =experimental_flag_enabled()= hard-wired to =true= (=:1306=):
+  - Linux: 80 when a FUSE mount contains the path (=:1592=); otherwise 80 when the ah-fs-snapshots daemon socket exists ("FUSE host launchable on demand", =:1605-1614=); otherwise *0* (=:1635=), not 5. So with the daemon running and no pre-existing mount, =auto= picks AgentHarborFS over Git (10).
+  - macOS: always 70 (=:1703=), including on macOS 15.4+ with FSKit available; the 80-for-FSKit branch (=:1682=) sits in the =else= of a flag that is always true and is dead.
+  The code comment at =:1626-1633= cites FS-Snapshots-Overview as the rule it follows.
+
+  Severity: documentation tells Linux users =auto= picks Git when it picks
+  AgentHarborFS whenever the snapshots daemon runs.
+
+* Expected
+
+  =specs/CLI-FS-Snapshot-Provider-Selection.md:56-64@0abed1535a29= (Algorithm § 3 Selection, score table): "Linux | 80 if AgentHarborFS FUSE mount already discovered, else 5 | 10 | AgentHarborFS if mount exists, else Git"; "macOS 15.4+ | 80 (FSKit …)"; and "On Linux the AgentHarborFS FUSE path still requires the daemon to be pre-mounted, so Git remains the auto-selected default there."
+  The other spec says otherwise: =specs/FS-Snapshots/FS-Snapshots-Overview.md:391@0abed1535a29= (Provider Selection (Auto), item 3): AgentHarborFS "scores as preferred when its host can be brought up for the path, and below Git otherwise". Error semantics (line 192 of the same spec) also say a 0 score is unusable, which the code uses where the table says 5.
+
+* Evidence
+
+  Found by reading code at 0abed1535a29; nothing was run. Re-checked unchanged
+  at 3ea0520f0533.
+
+  Read =detect_capabilities= and =experimental_flag_enabled=; compared with both specs. The ordering/tie-break (=lib.rs:160= probe_providers: ZFS, Btrfs, AgentHarborFS, Git) matches the spec. Not run.
+  Fix is a spec edit (Linux row: "80 if a mount exists or the snapshots daemon can launch a host, else 0"; drop the "Git remains the default" sentence; macOS score 70) or a code change if 80/5 is intended. A unit test over =detect_capabilities= on Linux with a fake daemon socket asserting the documented score would pin whichever is chosen.
+
+* Related
+
+  specs/FS-Snapshots/FS-Snapshots-Overview.md § Provider Selection (Auto); issues/2026-11-20-session-views-select-only-zfs-and-never-agentharborfs-or-btrfs.org (mentions the scores, not this spec contradiction).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: it is documentation text the code has
+  moved past. It is confirmed by an independent reader re-checking the quotes
+  in * Observed against the cited code at the current tip, and closed by the
+  edit to the document.

@@ -12,8 +12,10 @@
 //!   stability is what makes it certain).
 //! - **CPU-active with system calls** — working, not blocked.
 //! - **Idle but waking up** — under [`IDLE_CPU_FRACTION`] of a CPU yet at
-//!   least [`POLLING_SYSCALL_RATE`] system calls per second: a polling loop
-//!   that sleeps between checks (`BusyLoop`, 0.6).
+//!   least [`POLLING_SYSCALL_RATE`] system calls per second: a polling wait
+//!   that sleeps between checks (`WaitingForEvent`, 0.6). It uses no CPU, so
+//!   it is not a busy loop (`specs/Agent-Anti-Halting.md` § "What a busy
+//!   loop is").
 //! - **Fully quiescent** — no CPU and no system calls: the descriptor reading
 //!   from L0 ([`super::l0_basic::blocked_reading`]) is confirmed across the
 //!   interval and gains 0.05–0.1 of confidence.
@@ -88,13 +90,13 @@ pub fn classify_interval(first: &ProcessSnapshot, second: &ProcessSnapshot) -> C
             .with_evidence(observed)
             .with_evidence("busy and making system calls: working rather than blocked")
             .with_threads(thread_entries(second, BlockedCategory::Unknown)),
-        ActivityKind::Polling => Classification::new(BlockedCategory::BusyLoop, 0.6)
+        ActivityKind::Polling => Classification::new(BlockedCategory::WaitingForEvent, 0.6)
             .with_evidence(observed)
             .with_evidence(
-                "idle yet waking up repeatedly: a polling loop that sleeps between checks of a \
-                 condition that does not change",
+                "idle yet waking up repeatedly: a polling wait that sleeps between checks of a \
+                 condition; it uses no CPU, so it is not a busy loop",
             )
-            .with_threads(thread_entries(second, BlockedCategory::BusyLoop)),
+            .with_threads(thread_entries(second, BlockedCategory::WaitingForEvent)),
         ActivityKind::Quiescent if second.all_threads_blocked() => {
             let (category, confidence, evidence) = blocked_reading(second);
             // The reading held across the whole interval with no CPU and no

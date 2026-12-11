@@ -19,6 +19,7 @@ pub mod chat_history;
 pub mod chat_history_keys;
 pub mod chat_history_lock;
 pub mod chat_install_resolvers;
+pub mod claude_reset_claims;
 pub mod cloud_launcher;
 pub mod cloud_session_watch;
 pub mod cloud_sessions;
@@ -33,6 +34,7 @@ pub mod conversation_dispatches;
 pub mod coordination_mode;
 pub mod crash_recovery;
 pub mod credential_pool_claims;
+pub mod daemon_channels;
 pub mod daemon_db_conversion;
 pub mod daemon_db_key;
 pub mod db_status;
@@ -53,8 +55,10 @@ pub mod executor_epoch;
 pub mod executor_features;
 pub mod executor_gateways;
 pub mod executor_policy;
+pub mod executor_session_routes;
 pub mod executor_team_authorizations;
 pub mod extension_owner_grants;
+pub mod fleet_remedies;
 pub mod fork_sessions;
 pub mod group_commit;
 pub mod history;
@@ -87,6 +91,7 @@ pub mod recording_generations;
 pub mod recording_summaries;
 pub mod repository_fetcher;
 pub mod resource_intents;
+pub mod restore_barriers;
 pub mod safety_action_store;
 pub mod scheduled_tasks;
 pub mod schema;
@@ -363,6 +368,11 @@ pub use account_standings::AccountStandingStore;
 /// which the cache-warmth estimate fits a surface's lifetime
 /// (specs/Inbox-Prioritization.md).
 pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
+/// The claim log of Claude's banked resets (CLD-AREQ17, CLD-M11).
+pub use claude_reset_claims::{
+    NewResetClaim, ResetClaimAnswer, ResetClaimRow, ResetClaimState, ResetClaimStore,
+    ResetClaimTrigger, ResetReserveOutcome,
+};
 /// The cloud-session launcher's account records and launch log
 /// (Claude-Code-Web.md § Design: preflight, launcher and depletion policy, CLD-M3).
 pub use cloud_launcher::{
@@ -433,6 +443,11 @@ pub use pending_drafts::{
 
 pub use approval_front_ends::{
     ApprovalFrontEnd, ApprovalFrontEnds, Enrolled as FrontEndEnrolled, MAX_FRONT_END_NAME_LEN,
+};
+/// The Fleet Balance remedies, their snoozes and standing rules (FBAL-M4).
+pub use fleet_remedies::{
+    FleetRemedies, RemedyInserted, RemedyListFilter, RemedyModified, RemedyReplaced, RemedyRow,
+    RemedyRule, RemedySnooze,
 };
 /// The passkeys people register to confirm themselves on a hosted deployment
 /// (APR-AREQ6).
@@ -721,12 +736,16 @@ pub use shards::{
 /// The explicit write-coordination mode of a deployment and one replica's
 /// identity in it (Durable-HA M14's selector, pulled forward by FHA-M8).
 pub use coordination_mode::{CoordinationMode, ReplicaIdentity, ReplicaIdentityError};
+pub use daemon_channels::{DaemonChannelOwner, DaemonChannelStore};
+pub use executor_session_routes::{ExecutorSessionRoute, ExecutorSessionRouteStore};
+pub use restore_barriers::RestoreBarrierStore;
 
 /// Database leases with fencing terms for the jobs one hub replica runs at a
 /// time (FHA-M8 G5, FHA-AREQ8) and Durable-HA M17's single inventory worker
 /// per cloud account.
 pub use singleton_leases::{
-    InventoryLeaseStore, InventoryScope, LeaseTerm, PrewarmClaimStore, SingletonLeaseStore,
+    EffectClaimStore, FencedClaim, FencingToken, InventoryLeaseStore, InventoryScope, LeaseTerm,
+    PrewarmClaimStore, SingletonLeaseStore,
 };
 
 /// Which hub replica owns each session (Durable-Execution-State-and-HA § 10,

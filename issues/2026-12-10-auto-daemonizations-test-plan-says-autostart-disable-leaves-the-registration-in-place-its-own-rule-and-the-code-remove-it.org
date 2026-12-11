@@ -1,0 +1,52 @@
+#+TITLE: Auto-Daemonization's test plan says `ah server autostart disable` leaves the registration in place; its own rule and the code remove it
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Auto-Daemonization.md, crates/ah-cli/src/daemon/modes.rs, crates/ah-core/src/resident/autostart.rs
+  :kind: contradiction
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Auto-Daemonization.md § Testing vs § Toggling afterwards
+  :END:
+
+* Observed
+  specs/Auto-Daemonization.md § Testing, "Resident modes", lines 3465–3470@0abed1535a: "`disable` sets
+  `run_at_startup: false` and leaves the registration in place, and the service's own `ExecStart` then exits 0
+  without starting a daemon".
+
+  The same spec, § Toggling afterwards, lines 2672–2679@0abed1535a: "`ah server autostart disable` sets
+  `daemon.autostart = false` and removes the login registrations, the daemon's and the Background Process's with it
+  (the one "Start at startup" toggle, operator, 2026-11-18, replacing the earlier rule that the daemon's service
+  stays registered and exits at login)."
+
+  The code follows § Toggling. crates/ah-cli/src/daemon/modes.rs, doc comment of the =autostart= verbs
+  (lines 246–256@0abed1535a): "`disable` writes `daemon.autostart = false` and removes the login registrations".
+  =AutostartEngine::disable= is at crates/ah-core/src/resident/autostart.rs line 2198@0abed1535a.
+  crates/ah-cli/tests/fleet_connect_m4.rs (around line 385@0abed1535a) asserts that the registration "really was
+  written and removed".
+
+* Expected
+  The test plan describes the operator's 2026-11-18 rule: disable removes the login registrations. The
+  "`ExecStart` exits 0" step then applies only to a registration an installer owns, which `disable` leaves alone
+  (lines 2680–2686).
+
+* Evidence
+  Read both spec passages, modes.rs and fleet_connect_m4.rs at 0abed1535a; nothing was run.
+
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Rewrite the Resident-modes test bullet: disable removes AH's own registration; an installer-owned registration
+  stays and its `--at-startup` service exits 0.
+
+* Related
+  audit claim (ah-top-10) on specs/User-Onboarding.md:855, the same stale "stays registered" rule in that spec;
+  issues/2026-12-08-ah-server-autostart-disable-stops-the-running-daemon-unit-on-linux.org (open; a different
+  defect of `disable`).
+
+* Confirmation
+  Not yet confirmed. The existing fleet_connect_m4.rs test already asserts the removal. The confirmation is that a
+  test written from § Testing as worded (assert the registration file still exists after =disable=) fails against
+  =AutostartEngine::disable= with an injected command runner and =AutostartPaths::for_test= (Linux; exact file
+  existence check).

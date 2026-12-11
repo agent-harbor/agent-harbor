@@ -1331,6 +1331,7 @@ pub(crate) fn refuse_posture_with_disabled_sandbox(
         (status = 201, description = "Task created successfully", body = CreateTaskResponse),
         (status = 400, description = "Invalid request"),
         (status = 409, description = "Fleet requirements cannot be satisfied"),
+        (status = 423, description = "The vault is locked, so the task's one-off provider key cannot be held for recovery (code `vault-locked`); nothing was created"),
         (status = 500, description = "Internal server error")
     )
 )]
@@ -1359,12 +1360,15 @@ pub async fn create_task(
 /// starting point a scratch workspace (Self-Hosted-Fleet M14,
 /// [`ah_core::scratch_workspace`]): `<scratch root>/<task id>`, created now,
 /// run in place (there is nothing to isolate it from). A task that names any
-/// of them is left as it is.
-fn allocate_scratch_workspace(request: &mut CreateTaskRequest, task_id: &str) -> ServerResult<()> {
+/// of them is left as it is. Returns the workspace when it gave one.
+fn allocate_scratch_workspace(
+    request: &mut CreateTaskRequest,
+    task_id: &str,
+) -> ServerResult<Option<PathBuf>> {
     let names_workspace =
         request.workspace_path.as_deref().is_some_and(|path| !path.trim().is_empty());
     if names_workspace || request.repo.url.is_some() || request.from_snapshot.is_some() {
-        return Ok(());
+        return Ok(None);
     }
     let root = ah_core::scratch_workspace::scratch_workspaces_root();
     let path =
@@ -1381,7 +1385,46 @@ fn allocate_scratch_workspace(request: &mut CreateTaskRequest, task_id: &str) ->
     );
     request.workspace_path = Some(path.to_string_lossy().into_owned());
     request.working_copy_mode = Some("in_place".to_string());
-    Ok(())
+    Ok(Some(path))
+}
+
+/// Undo what a local native task creation wrote before its sessions were
+/// refused because the vault locked after the creation checked it (Agent
+/// Session Supervision §3.1 rule 3: a refused creation leaves no task,
+/// session, obligation, workspace or process). No session exists: the
+/// session store seals every session's credential before it creates any
+/// (`DatabaseSessionStore::create_sessions_bound`). Removed here: the task
+/// row (its origin and launch envelope are columns of it), its registered
+/// context files, and the scratch workspace this creation made, only while
+/// it is still empty (`remove_dir`), so nothing anyone wrote is deleted.
+/// Kept: the execution contract, the admission record a retry with the same
+/// idempotency key finishes the launch under, as it does for any launch that
+/// stopped after persisting it; and the task's in-memory placement envelope,
+/// which nothing reads for a task that does not exist. A failure is logged;
+/// the refusal is answered regardless.
+async fn abandon_unstarted_task(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+    scratch_workspace: Option<&std::path::Path>,
+) {
+    if let Err(error) = TaskStore::for_database(state.db.as_ref(), tenant_ctx)
+        .delete(&TaskId(task_id.to_string()))
+        .await
+    {
+        tracing::error!(task_id, %error, "could not remove the task row of a refused task creation");
+    }
+    state.task_context_files.remove(task_id).await;
+    if let Some(workspace) = scratch_workspace {
+        if let Err(error) = std::fs::remove_dir(workspace) {
+            tracing::warn!(
+                task_id,
+                workspace = %workspace.display(),
+                %error,
+                "could not remove the scratch workspace of a refused task creation"
+            );
+        }
+    }
 }
 
 /// Create `request` on the connected server `server` through the daemon's
@@ -2072,6 +2115,20 @@ pub(crate) async fn create_task_from_body(
         None
     };
 
+    // Agent Session Supervision §3.1 rule 3: a launch with a one-off provider
+    // key is refused, before anything starts, when the vault is locked. It is
+    // checked here, after every check of the request and before the first
+    // write (the execution contract, the placement envelope, the scratch
+    // workspace, the task row), so the refusal (`423 Locked`, `vault-locked`)
+    // leaves no task, session, obligation, workspace or process. Only a
+    // session this server creates itself holds the key in its vault: a hosted
+    // placement refuses a key above, and the orchestrated engines create no
+    // session from it. The vault can still lock between this check and the
+    // seal; that later refusal is taken back below (`abandon_unstarted_task`).
+    if executor_engine == TaskExecutorEngineConfig::Native && hosted_byo_executor_id.is_none() {
+        state.session_store.check_one_off_key_can_be_held(&request).await?;
+    }
+
     // Generate a unique task ID (used as a logical grouping for sessions),
     // unless this finishes a launch whose contract already names its task.
     let task_id = recovered_task_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -2119,12 +2176,14 @@ pub(crate) async fn create_task_from_body(
     // no repository, no working directory and no starting point gets a scratch
     // workspace of its own instead of a placeholder path that does not exist.
     // A placed task is left alone: its executor creates one on its own disk.
-    if session_execution == crate::hosted_placement::SessionExecution::Local
+    let scratch_workspace = if session_execution == crate::hosted_placement::SessionExecution::Local
         && executor_engine == TaskExecutorEngineConfig::Native
         && hosted_byo_executor_id.is_none()
     {
-        allocate_scratch_workspace(&mut request, &task_id)?;
-    }
+        allocate_scratch_workspace(&mut request, &task_id)?
+    } else {
+        None
+    };
     let workspace_path = request
         .workspace_path
         .clone()
@@ -2260,14 +2319,37 @@ pub(crate) async fn create_task_from_body(
                 // one claimed before its task was known would launch without
                 // the task's execution contract (no grant re-check, no
                 // prepared workspace).
-                state
+                let created = state
                     .session_store
                     .create_task_sessions(&request, active_team.as_ref(), &task_id)
-                    .await
-                    .map_err(|e| {
-                    tracing::error!(error = %e, task_id = %task_id, "Failed to create sessions");
-                    ServerError::Internal(format!("Failed to create sessions: {}", e))
-                })?
+                    .await;
+                match created {
+                    Ok(session_ids) => session_ids,
+                    Err(error) => {
+                        let locked = error.chain().find_map(|cause| {
+                            cause.downcast_ref::<crate::session_credentials::VaultLocked>()
+                        });
+                        if let Some(locked) = locked {
+                            // The vault locked after the check above:
+                            // refused as that check refuses, and the task
+                            // written since is taken back, so the refusal
+                            // still leaves nothing.
+                            let refusal = ServerError::from(locked.clone());
+                            abandon_unstarted_task(
+                                &state,
+                                &tenant_ctx,
+                                &task_id,
+                                scratch_workspace.as_deref(),
+                            )
+                            .await;
+                            return Err(refusal);
+                        }
+                        tracing::error!(error = %error, task_id = %task_id, "Failed to create sessions");
+                        return Err(ServerError::Internal(format!(
+                            "Failed to create sessions: {error}"
+                        )));
+                    }
+                }
             }
         }
         TaskExecutorEngineConfig::AgentHarbor => {
@@ -7671,6 +7753,353 @@ mod tests {
                 "{session_id} must name its task when it becomes runnable"
             );
         }
+        Ok(())
+    }
+
+    /// The production daemon (`DefaultServerDependencies`, its executor
+    /// included) over an in-memory database, serving its real HTTP router on
+    /// a loopback port, its session store keeping one-off keys in
+    /// `credentials`. Returns the base URL, the daemon's state, and what to
+    /// abort when the test ends.
+    async fn serve_daemon_with_session_credentials(
+        credentials: crate::session_credentials::SharedSessionCredentials,
+    ) -> anyhow::Result<(String, AppState, Vec<tokio::task::AbortHandle>)> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let config = crate::config::ServerConfig {
+            bind_addr: addr,
+            session_credentials: Some(credentials),
+            acp: crate::config::AcpConfig {
+                enabled: false,
+                bind_addr: "127.0.0.1:0".parse()?,
+                ..crate::config::AcpConfig::default()
+            },
+            ..crate::config::ServerConfig::default()
+        };
+        let (state, mut aborts) =
+            crate::dependencies::DefaultServerDependencies::new(config.clone())
+                .await?
+                .into_state_with_abort_handles();
+        let server = crate::server::Server::with_state(config, state.clone()).await?;
+        let server = server.bind_with_listener(listener).await?;
+        aborts.push(
+            tokio::spawn(async move {
+                let _ = server.serve().await;
+            })
+            .abort_handle(),
+        );
+        let base_url = format!("http://{addr}");
+        let client = reqwest::Client::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let healthy = client
+                .get(format!("{base_url}/api/v1/healthz"))
+                .send()
+                .await
+                .is_ok_and(|response| response.status().is_success());
+            if healthy {
+                break;
+            }
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "the daemon never became healthy"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        Ok((base_url, state, aborts))
+    }
+
+    /// A vault in a fresh directory, created with `pass` and locked.
+    fn one_off_key_vault(pass: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut vault = ah_vault::Vault::open(dir.path());
+        vault.create(pass).expect("create the vault");
+        vault.lock();
+        dir
+    }
+
+    /// A task that names no repository and no working directory, so its
+    /// creation would give it a scratch workspace, with a one-off provider
+    /// key and `count` sessions of one agent.
+    fn one_off_key_task(key: &str, count: usize) -> serde_json::Value {
+        serde_json::json!({
+            "prompt": "a task with its own provider key",
+            "repo": { "mode": "none" },
+            "runtime": { "type": "local" },
+            "agents": [{
+                "agent": { "software": "claude", "version": "latest" },
+                "model": "",
+                "count": count,
+            }],
+            "output": { "format": "text", "flavor": "native" },
+            "llmProvider": { "baseUrl": "http://127.0.0.1:9/v1", "apiKey": key },
+        })
+    }
+
+    /// What a refused creation must not leave in the daemon's database.
+    async fn rows_of(state: &AppState, table: &str) -> anyhow::Result<i64> {
+        Ok(
+            sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM {table}"))
+                .fetch_one(state.db.pool())
+                .await?,
+        )
+    }
+
+    /// The entries of the scratch workspaces root.
+    fn scratch_entries(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+        match std::fs::read_dir(root) {
+            Ok(entries) => entries.flatten().map(|entry| entry.path()).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Agent Session Supervision §3.1 rule 3 and `specs/REST-Service/API.md`
+    /// § "Create Task / Session: a one-off provider key" (manager decision
+    /// 2026-12-10): over REST, a task whose one-off provider key cannot be
+    /// held because the vault is locked is answered `423 Locked`, a
+    /// problem document (`application/problem+json`) with the code
+    /// `vault-locked` and the unlock message, free of the key; and the vault
+    /// is checked before the task row is written, so nothing of the task
+    /// exists afterwards: no task row, execution contract, session,
+    /// obligation, scratch workspace, launcher process or vault entry.
+    ///
+    /// No mocks: the production daemon and its executor, its HTTP router and
+    /// handler, a real vault in a temporary directory opened with the wrong
+    /// passphrase (as `supervised_launch`'s locked-vault test does), and the
+    /// real database. The task names no repository, so a creation that got
+    /// past the check would make its scratch workspace under the root this
+    /// test points `AH_SCRATCH_WORKSPACES_DIR` at.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(env)]
+    async fn test_session_supervision_rest_locked_vault_answers_423_before_the_task_exists()
+    -> anyhow::Result<()> {
+        const KEY: &str = "sk-rest-one-off-6d0b21e4a9";
+        let mut log = TestLog::new("rest-locked-vault-423");
+        let _env = crate::test_env::EnvSnapshot::take();
+        let scratch = tempfile::tempdir()?;
+        std::env::set_var(
+            ah_core::scratch_workspace::SCRATCH_WORKSPACES_DIR_ENV,
+            scratch.path(),
+        );
+        assert_eq!(
+            ah_core::scratch_workspace::scratch_workspaces_root(),
+            scratch.path(),
+            "vacuity guard: a scratch workspace would be made where this test looks"
+        );
+        let vault_dir = one_off_key_vault("the-vault-pass");
+        let locked: crate::session_credentials::SharedSessionCredentials =
+            Arc::new(crate::session_credentials::VaultSessionCredentials::new(
+                vault_dir.path().to_path_buf(),
+                Some("not-the-vault-pass".to_string()),
+            ));
+        let (base_url, state, aborts) =
+            serve_daemon_with_session_credentials(locked.clone()).await?;
+
+        let response = reqwest::Client::new()
+            .post(format!("{base_url}/api/v1/tasks"))
+            .json(&one_off_key_task(KEY, 1))
+            .send()
+            .await?;
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let text = response.text().await?;
+        writeln!(
+            log.file,
+            "POST /api/v1/tasks -> {status} {content_type} {text}"
+        )?;
+        assert_eq!(status, reqwest::StatusCode::LOCKED, "{text}");
+        assert_eq!(content_type, "application/problem+json", "{text}");
+        let body: serde_json::Value = serde_json::from_str(&text)?;
+        assert_eq!(body["code"], "vault-locked", "{text}");
+        assert_eq!(body["status"], 423, "{text}");
+        assert_eq!(
+            body["type"], "https://docs.agent-harbor.com/errors/vault-locked",
+            "{text}"
+        );
+        assert_eq!(body["title"], "Vault locked", "{text}");
+        let detail = body["detail"].as_str().unwrap_or_default();
+        assert!(
+            detail.contains("the vault is locked") && detail.contains("unlock the vault"),
+            "the body carries the unlock message: {text}"
+        );
+        assert!(!text.contains(KEY), "the refusal holds no secret: {text}");
+
+        let effects = state.side_effects.snapshot();
+        let sessions = state.session_store.list_sessions(&Default::default()).await?;
+        // The executor's own poll finds nothing to launch.
+        let counts = (
+            rows_of(&state, "tasks").await?,
+            rows_of(&state, "execution_contracts").await?,
+            rows_of(&state, "sessions").await?,
+            rows_of(&state, "task_launch_params").await?,
+            rows_of(&state, "session_obligations").await?,
+        );
+        for aborted in aborts {
+            aborted.abort();
+        }
+        writeln!(log.file, "rows {counts:?} effects {effects:?}")?;
+        assert_eq!(
+            counts,
+            (0, 0, 0, 0, 0),
+            "(tasks, execution_contracts, sessions, task_launch_params, session_obligations)"
+        );
+        assert!(sessions.is_empty(), "no session: {sessions:?}");
+        assert_eq!(effects.task_creations, 0, "no task was created");
+        assert_eq!(
+            effects.script_executions, 0,
+            "no launcher process was started"
+        );
+        assert_eq!(
+            scratch_entries(scratch.path()),
+            Vec::<std::path::PathBuf>::new(),
+            "no workspace was made"
+        );
+        assert_eq!(
+            locked.held_sessions().map_err(anyhow::Error::msg)?,
+            Vec::<String>::new(),
+            "no vault entry"
+        );
+        Ok(())
+    }
+
+    /// A vault that unlocks for the creation's check and for the first seal,
+    /// and is locked for every seal after it: the vault locking between the
+    /// check and the seals (the check-then-seal race of §3.1 rule 3). Both
+    /// halves are real vaults: one opened with its passphrase, the other the
+    /// same vault opened with a wrong one. A double rather than a real lock
+    /// because nothing else can place the lock at that instant.
+    #[derive(Debug)]
+    struct LocksAfterTheFirstSeal {
+        unlocked: crate::session_credentials::VaultSessionCredentials,
+        locked: crate::session_credentials::VaultSessionCredentials,
+        seals: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::session_credentials::SessionCredentials for LocksAfterTheFirstSeal {
+        fn store(
+            &self,
+            session_id: &str,
+            secret: &str,
+        ) -> Result<(), crate::session_credentials::StoreFailure> {
+            if self.seals.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                self.unlocked.store(session_id, secret)
+            } else {
+                self.locked.store(session_id, secret)
+            }
+        }
+        fn load(&self, session_id: &str) -> Result<zeroize::Zeroizing<String>, String> {
+            self.unlocked.load(session_id)
+        }
+        fn remove(&self, session_id: &str) -> Result<bool, String> {
+            self.unlocked.remove(session_id)
+        }
+        fn held_sessions(&self) -> Result<Vec<String>, String> {
+            self.unlocked.held_sessions()
+        }
+        fn check_unlocks(&self) -> Result<(), crate::session_credentials::StoreFailure> {
+            self.unlocked.check_unlocks()
+        }
+    }
+
+    /// §3.1 rule 3, the check-then-seal race: when the vault locks after the
+    /// creation checked it, the seal still refuses, over REST as the check
+    /// does (`423`, `vault-locked`), and the refusal still leaves nothing: the
+    /// store seals every session's key before it creates any session, so a
+    /// task of two sessions whose second seal is refused has no session, and
+    /// the task row and scratch workspace written after the check are taken
+    /// back. The first session's sealed entry is removed too.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(env)]
+    async fn test_session_supervision_rest_a_vault_locked_after_the_check_leaves_nothing()
+    -> anyhow::Result<()> {
+        const KEY: &str = "sk-rest-one-off-race-81c4f0d2";
+        const PASS: &str = "the-vault-pass";
+        let mut log = TestLog::new("rest-vault-locked-after-check");
+        let _env = crate::test_env::EnvSnapshot::take();
+        let scratch = tempfile::tempdir()?;
+        std::env::set_var(
+            ah_core::scratch_workspace::SCRATCH_WORKSPACES_DIR_ENV,
+            scratch.path(),
+        );
+        let vault_dir = one_off_key_vault(PASS);
+        let racing = Arc::new(LocksAfterTheFirstSeal {
+            unlocked: crate::session_credentials::VaultSessionCredentials::new(
+                vault_dir.path().to_path_buf(),
+                Some(PASS.to_string()),
+            ),
+            locked: crate::session_credentials::VaultSessionCredentials::new(
+                vault_dir.path().to_path_buf(),
+                Some("not-the-vault-pass".to_string()),
+            ),
+            seals: Default::default(),
+        });
+        let (base_url, state, aborts) =
+            serve_daemon_with_session_credentials(racing.clone()).await?;
+
+        let response = reqwest::Client::new()
+            .post(format!("{base_url}/api/v1/tasks"))
+            .json(&one_off_key_task(KEY, 2))
+            .send()
+            .await?;
+        let status = response.status();
+        let text = response.text().await?;
+        writeln!(log.file, "POST /api/v1/tasks -> {status} {text}")?;
+        let seals = racing.seals.load(std::sync::atomic::Ordering::SeqCst);
+        let effects = state.side_effects.snapshot();
+        let counts = (
+            rows_of(&state, "tasks").await?,
+            rows_of(&state, "sessions").await?,
+            rows_of(&state, "task_launch_params").await?,
+            rows_of(&state, "session_obligations").await?,
+        );
+        let sessions = state.session_store.list_sessions(&Default::default()).await?;
+        for aborted in aborts {
+            aborted.abort();
+        }
+        writeln!(
+            log.file,
+            "seals {seals} rows {counts:?} effects {effects:?}"
+        )?;
+        assert_eq!(
+            seals, 2,
+            "vacuity guard: the first seal succeeded, the second was refused"
+        );
+        assert_eq!(
+            effects.task_creations, 1,
+            "vacuity guard: the task row was written before the refused seal"
+        );
+        assert_eq!(status, reqwest::StatusCode::LOCKED, "{text}");
+        let body: serde_json::Value = serde_json::from_str(&text)?;
+        assert_eq!(body["code"], "vault-locked", "{text}");
+        assert!(!text.contains(KEY), "the refusal holds no secret: {text}");
+        assert_eq!(
+            counts,
+            (0, 0, 0, 0),
+            "(tasks, sessions, task_launch_params, session_obligations)"
+        );
+        assert!(sessions.is_empty(), "no session: {sessions:?}");
+        assert_eq!(
+            effects.script_executions, 0,
+            "no launcher process was started"
+        );
+        assert_eq!(
+            scratch_entries(scratch.path()),
+            Vec::<std::path::PathBuf>::new(),
+            "the scratch workspace was taken back"
+        );
+        use crate::session_credentials::SessionCredentials as _;
+        assert_eq!(
+            racing.held_sessions().map_err(anyhow::Error::msg)?,
+            Vec::<String>::new(),
+            "the first session's sealed entry was removed"
+        );
         Ok(())
     }
 }

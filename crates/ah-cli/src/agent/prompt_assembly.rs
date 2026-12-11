@@ -100,6 +100,16 @@ impl AgentStartArgs {
         Ok(self.resolved_prompt.snapshot.get_or_init(|| (inputs, resolved)).1.clone())
     }
 
+    /// Whether this launch runs one of Agent Harbor's provider-session
+    /// adapters ([`crate::acp::is_provider_session_adapter`]).
+    pub(crate) fn provider_session_adapter(&self) -> bool {
+        self.agent == ah_domain_types::AgentSoftware::Acp
+            && self
+                .acp_agent_cmd
+                .as_deref()
+                .is_some_and(crate::acp::is_provider_session_adapter)
+    }
+
     fn prompt_inputs(&self) -> PromptInputs {
         PromptInputs {
             agent: self.agent,
@@ -113,6 +123,14 @@ impl AgentStartArgs {
             return read_snapshot(path).map(Some);
         }
         let role = self.role.as_deref().map(str::trim);
+        // A provider-session adapter's agent runs in the provider's cloud,
+        // with no Agent Harbor tools, workspace or gates, so the base prompt
+        // would mislead it (cloud-mgr's decision of 2026-12-10,
+        // Claude-Code-Web.md § "Prompts and the sandbox"). An explicit
+        // `--role` is still assembled.
+        if role.is_none() && self.provider_session_adapter() {
+            return Ok(None);
+        }
         if let Some(snapshot) = take_handoff(role.unwrap_or_default())? {
             return Ok(Some(snapshot));
         }

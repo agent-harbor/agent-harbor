@@ -1,0 +1,57 @@
+#+TITLE: The Agent Activity TUI's collapsed-height settings (agent-activity-collapsed-terminal-height, -diffs-height) are read nowhere
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Activity-TUI-PRD.md, crates/ah-tui/src/settings.rs, crates/ah-tui/src/view/agent_session_view.rs
+  :kind: divergence
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Activity-TUI-PRD.md vs crates/ah-tui
+  :END:
+
+* Observed
+  specs/Agent-Activity-TUI-PRD.md § Configuration → Activity Display Settings
+  (lines 700-710@0abed1535a):
+
+  #+begin_src toml
+  # Number of visible terminal output rows when collapsed
+  agent-activity-collapsed-terminal-height = 5
+  agent-activity-collapsed-diffs-height = 5
+  #+end_src
+
+  Neither key exists in code: =rg -n 'collapsed-terminal-height|collapsed_terminal_height|collapsed-diffs-height|collapsed_diffs_height' crates/=
+  finds nothing, nor does it in specs/configuration-keys-inventory.md or
+  specs/Configuration.md. The tool card renders a single =last_line= of output
+  (=AgentActivityRow::ToolUse { last_line, .. }=,
+  crates/ah-tui/src/view/agent_session_view.rs:1004-1090@0abed1535a), and the
+  shared presentation table that sets output clamps for the WebUI
+  (assets/activity-presentation.json =levels[].outputLines=: 0/4/20/all) is not
+  read by the TUI (=rg -n 'output_lines|outputLines' crates/ah-tui/src=: only
+  unrelated terminal-state helpers).
+
+* Expected
+  The two documented keys set how many output and diff rows a collapsed card
+  shows, default 5; or the PRD points to where that is configured now.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Unchanged at
+  origin/agents e7c6710207. Not in milestones/Agent-Activity-TUI-*.plan.org or
+  Activity-View-Fidelity.milestones.org (AF-M3 covers long tool output, not
+  these keys).
+
+* Suggested direction
+  Since 2026-11-19 the clamps are per GUI style in the shared table
+  (Activity-Feed-Presentation.md AFP-AREQ4, ETS-AREQ15 personal overrides).
+  Replace the PRD's two keys with a pointer to that, and make the TUI read the
+  table's =outputLines=; or implement the keys and add them to the inventory.
+
+* Related
+  - specs/Activity-Feed-Presentation.md AFP-AREQ4; specs/Executive-Turn-Summary.md ETS-AREQ15.
+
+* Confirmation
+  Not yet confirmed. Test idea: a TUI settings test that loads a config with
+  =agent-activity-collapsed-terminal-height = 2= and a render test of a
+  ToolUse card with 10 output lines asserting exactly 2 visible output rows
+  plus an expand marker (today the key is ignored and one line shows). Exact;
+  all platforms.

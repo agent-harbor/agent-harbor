@@ -1,0 +1,58 @@
+#+TITLE: The account limits spec says POST /account-limits/refresh always answers 202, but it answers 503 on a server with no scheduler or an unreadable registry
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Account-Limits-Dashboard.md, crates/ah-rest-server/src/handlers/account_limits.rs, crates/ah-rest-server/src/account_limits/manual.rs
+  :kind: contradiction
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Account-Limits-Dashboard.md vs ah-rest-server account_limits handlers
+  :END:
+
+* Observed
+  The spec contradicts itself about the status codes of the refresh-all route:
+  - specs/Account-Limits-Dashboard.md § REST API, route table, line 5406@0abed1535a:
+    "`POST /account-limits/refresh` | Manual refresh of all accounts, under the same pacing. Always
+    `202 {refresh_id, accounts, skipped: [...]}`."
+  - specs/Account-Limits-Dashboard.md § Refresh scheduler (manual refresh), line 3004@0abed1535a:
+    "A server has no scheduler, so its refresh routes answer `503`."
+
+  The code follows line 3004, not the table:
+  - crates/ah-rest-server/src/account_limits/manual.rs:375@0abed1535a, =ManualRefresh::refresh_all=:
+    =self.scheduler().ok_or(RefreshError::NoScheduler)?= and, at :377,
+    =scheduler.account_ids().await.map_err(|_| RefreshError::AccountsUnavailable)?=.
+  - crates/ah-rest-server/src/handlers/account_limits.rs:3212-3233@0abed1535a, =refresh_response=:
+    both =NoScheduler= and =AccountsUnavailable= become =ServerError::ServiceUnavailable= (503).
+  - Its utoipa block, :3277-3289@0abed1535a (=refresh_all_account_limits=), documents
+    =400=, =401=, =403= and =503= next to =202=.
+
+* Expected
+  The spec's own route table should give the same statuses as § Refresh scheduler and the OpenAPI
+  document: 202 when the refresh runs; 503 on a server that runs no scheduler, or when the
+  registry cannot be loaded; and 400/401/403 for a malformed body or an unauthorized caller.
+
+* Evidence
+  Inferred from reading the code at 0abed1535a. Nothing was run. Read: the spec lines above,
+  =manual.rs= =refresh_all=, and =handlers/account_limits.rs= =refresh_all_account_limits= and
+  =refresh_response=.
+
+  Re-checked at f358c1fb7f: still present. At the tip the 503 arms of ~refresh_response~ are handlers/account_limits.rs:3492-3497; manual.rs:375-377 unchanged; spec line 5406 unchanged.
+
+* Suggested direction
+  Fix the spec. Replace "Always `202`" in the table with "`202 {…}`; `503` on a server (no
+  scheduler) or when the registry cannot be read". The code and the OpenAPI document are
+  already right.
+
+* Related
+  specs/Account-Limits-Dashboard.md § Refresh scheduler; milestone AL11 in
+  milestones/2026-10-21-Account-Limits-Dashboard.milestones.org.
+
+* Confirmation
+  Not yet confirmed. Test idea, in crates/ah-rest-server/tests (a REST test in the style of the
+  existing account-limits API tests):
+  - Start a =RestHarness= server built without an account limits scheduler (the server/hub
+    configuration).
+  - =POST /api/v1/account-limits/refresh= with body ={}= and a valid data credential.
+  - Assert the status is exactly 503, not 202.
+  Runs on every platform.

@@ -1,0 +1,103 @@
+#+TITLE: The default agentic =ah spec refine= applies findings with the supervisor's own edits and stops on its own judgment, so the gutting floor, consolidation and the convergence gate never run
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: ah-lib/workflows/subagent-spec-refinement.md (driver prompt), crates/ah-cli/src/spec.rs (SpecRefineArgs::supervisor_campaign_exec_args, run_review_only_with_query, agentic_completion_probe), ah-lib/loops/agentic/spec-refine.ts
+  :spec: =specs/Spec-Writing.md= "Execution model", "The refinement loop (per subsystem, per round)", "The gutting floor", "Convergence gate (normative)"
+  :severity: medium
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  =--loop agentic= is the default (=SpecRefineArgs::loop_mode=,
+  crates/ah-cli/src/spec.rs:281@56b0a9b1b7). It renders
+  =subagent-spec-refinement.md= for the supervisor
+  (ah-lib/loops/agentic/spec-refine.ts:67-116@56b0a9b1b7). That playbook tells
+  the supervisor to edit the specs itself and not to use the guarded apply tool:
+  - ah-lib/workflows/subagent-spec-refinement.md:155-161@56b0a9b1b7: "Apply
+    accepted findings DIRECTLY: edit the spec files in place with your own file
+    tools. ... Do NOT call =ah spec refine --apply-findings= in this default
+    flow".
+  - :73 and :151: the ledger "is NOT a stop signal"; :244 "END YOUR TURN
+    NATURALLY".
+  - The prompt (:88-277) has no consolidation step. "consolidate" appears only
+    in the description of =--loop rigid= (:26, :306).
+
+  Consequences in code:
+  1. The gutting floor and the voice lint live only in the guarded apply paths
+     (=apply_findings_with_agent=, spec.rs:2733-2801@56b0a9b1b7, and
+     =enforceEditGuardrails= in ah-lib/loops/refinement.ts). The supervisor's own
+     edits pass through neither. Nothing snapshots the documents before it edits.
+  2. The stop is the supervisor's turn-end. =agentic_completion_probe= returns
+     =None= for =Agentic= (spec.rs:5113-5115@56b0a9b1b7), and
+     =completionProbeFor= returns ={ kind: 'none' }= for anything but =smart=
+     (ah-lib/loops/refinement.ts:104-109@56b0a9b1b7).
+     =supervisor_campaign_exec_args= (spec.rs:1781-1838@56b0a9b1b7) forwards
+     neither =--until-converged= nor =--rounds=; the round cap reaches the
+     supervisor only as prose in its guidance (spec.rs:623-632).
+  3. The ledger round is written by =--review-only= before any apply, with a
+     literal =0= for contradictions and no checkpoint
+     (=run_review_only_with_query=, spec.rs:2544-2555@56b0a9b1b7):
+     =LedgerRoundRecord::review_round(read_reviewers.clone(), findings.len(), frame_open_challenges, 0, ...)=.
+     So every agentic round records =:contradictions_introduced: 0= and
+     =:checkpoint_commit: none=, even when the supervisor then edited and
+     committed the specs.
+
+* Expected
+  specs/Spec-Writing.md "Execution model", :78-83@56b0a9b1b7: the supervisor
+  "runs the loop below and *calls rigid tools* for every mechanical step".
+
+  "The refinement loop (per subsystem, per round)", :98-125: "every numbered step
+  is a rigid tool call the supervisor makes and verifies: ... 4. *Apply* ...
+  *commit* the round. 5. *Consolidate* (every _N_ rounds, and before declaring
+  convergence) ... 6. *Update the ledger and gate* — ... mark the subsystem
+  =converged= only under the strict test below, else queue another round."
+
+  "The gutting floor", :878-881: "Every document an apply or a consolidation
+  pass could have edited is snapshotted before the step and re-read after it, and
+  is refused when what came back is shorter than *one quarter*".
+
+  "The round record", :216-217 and :226-227: =:contradictions_introduced:= is
+  what "this round's apply step created"; =:checkpoint_commit:= is "the commit
+  this round's applied edits landed in, or =none= when the round applied nothing".
+
+  "Convergence gate (normative)", :241-242: "=ah spec refine= stops a subsystem
+  when it converges and continues the others; =--until-converged= (default) runs
+  to the gate".
+
+  The same section also calls =--loop smart= "reserved" (:84-85), but it is the
+  fixed loop with a Manager heartbeat (spec.rs:1517-1527@56b0a9b1b7).
+  specs/CLI/ai-workflow.md:452-460 already documents the agentic loop as one that
+  "ends its own turn"; Spec-Writing.md was not updated when commit 4c06b3d993
+  (2026-07-17, "agentic loop ends on natural turn-end + direct-apply workflow")
+  changed the playbook.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  - milestones/Spec-Writing.milestones.org M5 (:246-249) and M6 (:271) are
+    marked completed and still describe the rigid-tool loop and consolidation
+    "every N rounds and before declaring convergence".
+  - issues/2026-12-10-the-uniform-command-shape-paragraph-promises-loop-modes-no-lifecycle-command-offers.org
+    (loop-mode wording in ai-workflow.md; a different defect).
+  - Searched issues/ for "gutting", "apply directly", "natural turn",
+    "until-converged", "agentic": no issue covers this.
+
+* Confirmation
+  Not yet confirmed. Test idea: run =ah spec refine --project-name P=
+  (default loop) with a scripted supervisor that applies a finding by replacing a
+  2,000-line spec with a two-line summary and then ends its turn. Expected per
+  spec: the apply is refused by the gutting floor and the round fails. Actual:
+  nothing checks the edit, the command exits 0, and the ledger round for that
+  bundle shows =:checkpoint_commit: none= and =:contradictions_introduced: 0=.
+  =ah spec refine --dry-run= also shows the driver prompt telling the supervisor
+  not to call =--apply-findings=. Control: the same gutting edit fed through
+  =ah spec refine --apply-findings= (=apply_findings_with_agent=) is refused
+  by the floor today, so the test isolates the agentic flow's bypass.
