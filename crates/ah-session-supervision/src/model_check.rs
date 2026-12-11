@@ -914,4 +914,245 @@ mod tests {
             );
         }
     }
+
+    /// A positive configuration passes only on TLC's canonical success line,
+    /// printed exactly once (Agent Session Supervision §12.4: a check is
+    /// credible "only when the positive models pass"; the runner is
+    /// fail-closed). Exit code 0 with no `Error:` record is not that line, and
+    /// neither is output that repeats it or mentions it inside another line.
+    ///
+    /// Kills `model_check.rs:529:5: replace has_exactly_one_line -> bool with
+    /// true`: with it every refused output below is accepted as a success.
+    #[test]
+    fn rejects_success_without_exactly_one_canonical_marker() {
+        let marker = "Model checking completed. No error has been found.";
+        let accepted = format!("{}{marker}\n{}", prelude(), statistics_and_finish());
+        let refused = [
+            (
+                "missing",
+                format!("{}{}", prelude(), statistics_and_finish()),
+            ),
+            (
+                "duplicated",
+                format!(
+                    "{}{marker}\n{marker}\n{}",
+                    prelude(),
+                    statistics_and_finish()
+                ),
+            ),
+            (
+                "not-a-whole-line",
+                format!(
+                    "{}Progress: {marker} (partial)\n{}",
+                    prelude(),
+                    statistics_and_finish()
+                ),
+            ),
+        ];
+        let log = test_log(
+            "rejects_success_without_exactly_one_canonical_marker",
+            &format!("accepted={accepted:?}\nrefused={refused:#?}\n"),
+        );
+        let outcome = |stdout: &str| {
+            validate_case_outcome(
+                case(ExpectedModelOutcome::Success),
+                Some(0),
+                stdout,
+                "",
+                "SPECIFICATION Spec\n",
+                &log,
+            )
+        };
+
+        // Positive control: the same output with the marker exactly once is
+        // accepted, so each refusal below is the marker's and nothing else's.
+        assert_eq!(
+            outcome(accepted.as_str()).map_err(|error| format!("{error:#}")),
+            Ok((Some(3825), Some(1234))),
+            "the canonical success output was refused; log={}",
+            log.display()
+        );
+        for (label, stdout) in &refused {
+            let error = outcome(stdout.as_str()).err().unwrap_or_else(|| {
+                panic!(
+                    "{label} success marker was accepted as a passing model; log={}",
+                    log.display()
+                )
+            });
+            assert!(
+                error.to_string().contains("missing or duplicate canonical success marker"),
+                "{label} success marker was refused for another reason: {error:#}; log={}",
+                log.display()
+            );
+        }
+    }
+
+    /// A run counts only if its final state statistics show an exploration:
+    /// zero generated states or zero distinct states is refused, whatever the
+    /// exit code and the verdict line say (Agent Session Supervision §12.4:
+    /// TLC must exhaust the configured finite state spaces, and the runner
+    /// records the explored-state statistics as the run's evidence).
+    ///
+    /// Kills `model_check.rs:443:26: replace || with && in
+    /// validate_case_outcome`: with it only a run where both counts are zero
+    /// is refused, so each one-zero run below passes as a success.
+    #[test]
+    fn rejects_final_statistics_with_either_state_count_zero() {
+        let success_with = |statistics: &str| {
+            format!(
+                "{}Model checking completed. No error has been found.\n\
+                 {statistics}\n\
+                 Finished in 01s at (fixture)\n",
+                prelude()
+            )
+        };
+        let accepted = success_with(
+            "3,825 states generated, 1,234 distinct states found, 0 states left on queue.",
+        );
+        let refused = [
+            (
+                "no-distinct-states",
+                success_with(
+                    "3,825 states generated, 0 distinct states found, 0 states left on queue.",
+                ),
+            ),
+            (
+                "no-generated-states",
+                success_with(
+                    "0 states generated, 1,234 distinct states found, 0 states left on queue.",
+                ),
+            ),
+            (
+                "no-states",
+                success_with(
+                    "0 states generated, 0 distinct states found, 0 states left on queue.",
+                ),
+            ),
+        ];
+        let log = test_log(
+            "rejects_final_statistics_with_either_state_count_zero",
+            &format!("accepted={accepted:?}\nrefused={refused:#?}\n"),
+        );
+        let outcome = |stdout: &str| {
+            validate_case_outcome(
+                case(ExpectedModelOutcome::Success),
+                Some(0),
+                stdout,
+                "",
+                "SPECIFICATION Spec\n",
+                &log,
+            )
+        };
+
+        // Positive control: the same output with both counts non-zero is
+        // accepted, so each refusal below is the statistics' and nothing else's.
+        assert_eq!(
+            outcome(accepted.as_str()).map_err(|error| format!("{error:#}")),
+            Ok((Some(3825), Some(1234))),
+            "a run that explored states was refused; log={}",
+            log.display()
+        );
+        for (label, stdout) in &refused {
+            let error = outcome(stdout.as_str()).err().unwrap_or_else(|| {
+                panic!(
+                    "{label}: a run with a zero state count was accepted; log={}",
+                    log.display()
+                )
+            });
+            assert!(
+                error.to_string().contains("TLC explored no states"),
+                "{label}: refused for another reason: {error:#}; log={}",
+                log.display()
+            );
+        }
+    }
+
+    /// A `\*` comment line or a blank line in a TLC configuration is not a
+    /// declaration. A temporal control must declare only its named property
+    /// (Agent Session Supervision §12.4: every negative control "fails for its
+    /// named invariant or temporal property"). A comment or a blank line in
+    /// its `PROPERTIES` section does not make it declare a second property,
+    /// and a commented-out property does not count as declared.
+    ///
+    /// Kills `model_check.rs:595:28: replace || with && in
+    /// parse_config_section`: with it no line is skipped, so the comment and
+    /// the blank lines become `PROPERTIES` entries and both accepted
+    /// configurations below are refused.
+    #[test]
+    fn config_comments_and_blank_lines_are_not_declarations() {
+        let temporal = format!(
+            "{}Error: Temporal properties were violated.\n\
+             Error: The following behavior constitutes a counter-example:\n\
+             State 1: <Initial predicate>\n\
+             State 2: Stuttering\n{}",
+            prelude(),
+            statistics_and_finish()
+        );
+        let accepted = [
+            (
+                "comment",
+                concat!(
+                    "SPECIFICATION Spec\n",
+                    "\n",
+                    "PROPERTIES\n",
+                    "    \\* The control disables healing, so this property must fail.\n",
+                    "    EventuallyLive\n",
+                ),
+            ),
+            (
+                "blank-lines",
+                concat!(
+                    "SPECIFICATION Spec\n",
+                    "\n",
+                    "PROPERTIES\n",
+                    "\n",
+                    "    EventuallyLive\n",
+                    "\n",
+                ),
+            ),
+        ];
+        let commented_out = concat!(
+            "SPECIFICATION Spec\n",
+            "\n",
+            "PROPERTIES\n",
+            "    \\* EventuallyLive\n",
+            "    OtherProperty\n",
+        );
+        let log = test_log(
+            "config_comments_and_blank_lines_are_not_declarations",
+            &format!("accepted={accepted:#?}\ncommented_out={commented_out:?}\n"),
+        );
+        let outcome = |config: &str| {
+            validate_case_outcome(
+                case(ExpectedModelOutcome::TemporalViolation {
+                    property: "EventuallyLive",
+                }),
+                Some(13),
+                &temporal,
+                "",
+                config,
+                &log,
+            )
+        };
+
+        for (label, config) in accepted {
+            assert_eq!(
+                outcome(config).map_err(|error| format!("{error:#}")),
+                Ok((Some(3825), Some(1234))),
+                "{label}: the control declares only its property but was refused; log={}",
+                log.display()
+            );
+        }
+        let error = outcome(commented_out).err().unwrap_or_else(|| {
+            panic!(
+                "a commented-out property was taken as declared; log={}",
+                log.display()
+            )
+        });
+        assert!(
+            error.to_string().contains("configuration must declare only PROPERTIES entry"),
+            "commented-out property refused for another reason: {error:#}; log={}",
+            log.display()
+        );
+    }
 }
