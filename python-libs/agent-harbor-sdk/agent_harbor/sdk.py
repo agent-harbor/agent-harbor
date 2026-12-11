@@ -32,6 +32,32 @@ class SdkScopeViolation(SdkError):
     """Raised when an SDK token is rejected by the task-scoped allowlist."""
 
 
+class FeedbackSessionRequired(ValueError):
+    """A feedback request was about to be created with no session to name.
+
+    Every feedback request names the session that asks it, so an async request
+    is an inbox item of that session, and the server refuses one without
+    ``sessionId`` with ``400`` (``specs/Agent-Feedback.md`` § "Wire
+    contract"). The SDK refuses it first, without calling the server, when
+    neither the request, the ``session_id`` argument nor ``AH_SESSION_ID``
+    names one.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "a feedback request must name the session that asks it: pass sessionId "
+            "(on the request or as the SDK's session_id) or run inside a session "
+            "(AH_SESSION_ID)"
+        )
+
+
+def _non_blank_session(value: Any) -> str | None:
+    """A non-blank session id, stripped, or ``None``."""
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
 class LoopStateConflict(SdkError):
     """Raised when a loop-state write loses an ETag race."""
 
@@ -503,11 +529,23 @@ class FeedbackClient:
         self._sdk = sdk
 
     def queue(self, request: Any) -> Any:
+        """Create a feedback request naming the session that asks it.
+
+        The session is the request's own ``sessionId``, else the SDK's
+        (``session_id``, else ``AH_SESSION_ID``). With none,
+        :class:`FeedbackSessionRequired` is raised before the server is
+        called.
+        """
+        body = dict(request or {})
+        session_id = _non_blank_session(body.get("sessionId")) or self._sdk.session_id
+        if session_id is None:
+            raise FeedbackSessionRequired()
+        body["sessionId"] = session_id
         task_id = self._sdk.task_id()
         return self._sdk.request(
             f"/tasks/{quote(task_id, safe='')}/feedback",
             method="POST",
-            body=request,
+            body=body,
         )
 
     def ask(self, request: Any) -> Any:
@@ -544,8 +582,12 @@ class TaskOrchestrationSDK:
         base_url: str | None = None,
         token: str | None = None,
         task_id: str | None = None,
+        session_id: str | None = None,
         timeout: float = 30.0,
     ):
+        """``session_id`` is the session this SDK runs in, which every feedback
+        request it creates names; it defaults to ``AH_SESSION_ID``, the
+        variable every session's processes inherit."""
         base_url = base_url or os.environ.get("AH_SDK_BASE_URL")
         token = token or os.environ.get("AH_SDK_TOKEN")
         if not base_url:
@@ -556,6 +598,9 @@ class TaskOrchestrationSDK:
         self.token = token
         self.timeout = timeout
         self._task_id = task_id
+        self.session_id = _non_blank_session(
+            session_id if session_id is not None else os.environ.get("AH_SESSION_ID")
+        )
         self.memory = MemoryClient(self)
         self.channels = ChannelClient(self)
         self.context_files = ContextFilesClient(self)

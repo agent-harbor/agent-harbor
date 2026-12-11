@@ -1,0 +1,51 @@
+#+TITLE: Agent Session Supervision names ah server serve as the daemon a Windows service must supervise, but no such command exists
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Session-Supervision.md, crates/ah-cli/src/server/mod.rs, crates/ah-cli/src/daemon/mod.rs
+  :kind: stale
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Session-Supervision.md vs ah-cli command tree
+  :END:
+
+* Observed
+  - =specs/Agent-Session-Supervision.md= § 9.2 "Startup, restart, and upgrade", lines
+    2565-2567@0abed1535a: "Windows uses a service or scheduled/background mechanism that supervises
+    =ah server serve=, not merely executor enrollment."
+  - Code: =crates/ah-cli/src/server/mod.rs=, =enum ServerCommands= (line 143@0abed1535a) has
+    =Start=, =ExecutorGateway=, =EnrollmentAgent=, ..., =Autostart=, =Status=, and no =Serve=
+    variant. The per-user daemon is =ah daemon serve= (=crates/ah-cli/src/daemon/mod.rs=,
+    =DaemonSubcommands::Serve=, line 285@0abed1535a), run hidden as
+    =ah daemon serve --daemon-child= by the on-demand spawn (specs/Auto-Daemonization.md AD-AREQ7,
+    line 296). =rg -n 'server serve' specs docs= finds the phrase only in this spec.
+  - The milestone's own gap table names the right command:
+    =milestones/Agent-Session-Supervision.milestones.org= "Gap summary", Services row: "the Windows
+    service code manages the enrollment daemon rather than =ah daemon serve=."
+
+* Expected
+  The spec should name the command the Windows service is to supervise as the per-user daemon
+  actually runs: =ah daemon serve= (or the autostart registration of
+  specs/Auto-Daemonization.md), so the M7w implementer does not look for a command that does not
+  exist.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read: § 9.2 of the spec,
+  =crates/ah-cli/src/server/mod.rs= (=ServerCommands=), =crates/ah-cli/src/daemon/mod.rs=,
+  specs/Auto-Daemonization.md AD-AREQ7, the milestone gap table.
+  Re-checked at f358c1fb7f: still present. The sentence is at line 2580 of the tip;
+  =ServerCommands= still has no =Serve= variant and =DaemonSubcommands::Serve= is at line 286.
+
+* Suggested direction
+  Fix the spec text: "supervises the per-user daemon (=ah daemon serve=, Auto-Daemonization.md)".
+  The Windows autostart itself is planned work (M7w) and is not what this issue is about.
+
+* Related
+  specs/Auto-Daemonization.md AD-AREQ7; milestones/Agent-Session-Supervision.milestones.org M7w.
+
+* Confirmation
+  Not yet confirmed. Check: run =ah server serve --help= on a build at 0abed1535a; expected per
+  the spec: a command; actual (from the clap tree): "unrecognized subcommand". A CLI parse test in
+  =crates/ah-cli= asserting =Cli::try_parse_from(["ah","daemon","serve","--help"])= succeeds and
+  the spec's spelling fails would pin it (exact, all platforms).

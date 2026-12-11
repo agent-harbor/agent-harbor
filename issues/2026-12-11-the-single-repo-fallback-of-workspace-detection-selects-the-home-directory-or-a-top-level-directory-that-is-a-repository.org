@@ -1,0 +1,89 @@
+#+TITLE: The single-repo fallback of workspace detection selects the home directory, the temporary directory or a top-level directory that is a repository
+# cspell:ignore etckeeper
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b7b7b366b
+  :area: crates/ah-core/src/workspace.rs (=detect_workspace=, =find_single_vcs_root=, =is_system_root_or_child=)
+  :spec: specs/Workspaces.md § Auto-Detection Algorithm
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  =detect_workspace= (=crates/ah-core/src/workspace.rs:203-241@b7b7b366b=)
+  tries the =.ah-workspace= marker, then the highest grouping ancestor,
+  then the nearest repository. The first two walks stop at
+  =is_system_root_or_child= (=:401-431=): the filesystem root and its
+  direct children, the system temporary directory and the user's home
+  directory. The third does not. =find_single_vcs_root= (=:434-443=):
+
+  #+begin_example
+  while let Some(dir) = current {
+      if is_vcs_root(&dir) {
+          return Some(dir);
+      }
+      current = dir.parent().map(|p| p.to_path_buf());
+  }
+  #+end_example
+
+  So when the home directory is itself a Git repository (dotfiles kept as
+  =~/.git=), every command run in a directory below it that is not inside
+  another repository resolves the whole home directory as its workspace,
+  with a path-derived identity, and =~/.ah/= as its workspace state
+  directory. The same holds for a top-level directory under version
+  control, such as =/etc= kept by etckeeper, and for the temporary
+  directory. The comment on =is_system_root_or_child= gives the reason the
+  first two walks stop there: "the user's home directory ... Treat it as a
+  hard boundary so a project deep under =~= never gets mis-detected as
+  living under a "workspace" rooted at =~=".
+
+  The unit tests of the module (=:518-700=) cover a single repository, a
+  multi-repository root, the marker, =.ah/= and an empty directory; none
+  places a repository at the home or temporary directory.
+
+* Expected
+
+  =specs/Workspaces.md:49@b7b7b366b=: "The upward walk never considers the
+  filesystem root or its direct children, the user's home directory, or
+  the system temporary directory, so unrelated repositories beside them
+  never join a workspace." Rule 4 (=:68-70=): "If no VCS root is found at
+  all, there is no workspace and AH reports an error where one is
+  required."
+
+  So a directory whose only enclosing repository is the home directory,
+  the temporary directory or a top-level directory has no workspace.
+
+* Evidence
+
+  Found by reading code at =b7b7b366b=; nothing was run.
+
+  - =grep -n 'is_system_root_or_child' crates/ah-core/src/workspace.rs=:
+    called by =find_ancestor_with= and =find_top_most_vcs_parent= only.
+  - Inferred from code, not measured.
+
+* Related
+
+  - specs/CLI-Repository-Selection.md (the repository a command operates on is chosen after detection)
+  - issues/2026-11-29-a-materialized-workspace-tree-has-no-place-for-its-enrolled-identity-so-discovery-inside-it-finds-per-repository-workspaces.org (another detection case)
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a unit test in
+  =crates/ah-core/src/workspace.rs= that points the home directory
+  (=HOME=, which =dirs::home_dir= reads on Unix) at a temporary directory
+  holding a =.git= directory, creates a plain subdirectory in it, and
+  asserts =detect_workspace(subdirectory)= is =None=. It fails today with
+  =Some= of the home directory. A second case does the same with the
+  directory =std::env::temp_dir= answers. Linux and macOS.
+
+  Reproduction (inferred): =git init "$HOME"=, =mkdir "$HOME/scratch"=,
+  =cd "$HOME/scratch"=, =ah workspace show=. Expected: no workspace detected.
+  The code reports the home directory, detection =SingleRepoFallback=.
+
+  Control: a plain subdirectory of a repository at =$HOME/project= resolves
+  to =$HOME/project= by the same rule, today and after the fix.

@@ -525,7 +525,10 @@ Then, per lease:
   with a terminal lease is reaped under that lease (`desired=terminated`),
   not quarantined as unknown.
 - **lease `running`, session gone/abandoned** (no live executor within the
-  salvage window, §6) → `desired=terminated`; reap.
+  salvage window, §6; on a hub of several replicas the executor's own
+  `executor_gateways` row, `(cell_id, executor_id, org_id)`, live in
+  database time on any replica counts as live, § 4 "Requests for a
+  connection another hub replica holds") → `desired=terminated`; reap.
 - **`session_instance` lease past its hard deadline** (§2, K2b) →
   `desired=terminated` and every SVID issued for the lease
   (`issued_svids.lease_id`) revoked, whether or not its executor is live, and
@@ -581,13 +584,89 @@ any replica serves (the restore tooling writes it as part of the restore
 itself): `restore_id`, the restored horizon, per-account inventory
 progress, and a `deletion_enabled` generation. Every worker that would
 delete or stop a provider resource (the reaper, the unknown-resource
-quarantine, the operations worker for a destructive operation, the
-safety-action importer) reads the barrier in the same transaction as its
-claim and makes no destructive provider call while it is closed. Only the
+quarantine, the operations worker for a destructive operation) reads the
+barrier in the same transaction as its claim and makes no destructive
+provider call while it is closed. The safety-action importer makes no
+provider call; its `desired=terminated` follow-on is held back by the
+reaper, which is gated. Only the
 audited operator approval of step 5, recorded with the `restore_id` once
 steps 2-4 are complete, opens it by advancing `deletion_enabled`; a
 replica that starts while it is closed runs quarantine-only whatever its
 local configuration says.
+
+**The barrier row and its lifecycle (plan milestone M20; approved by the operator (relayed
+by agent-upgrades), 2026-12-10, with its exclude and exit-code addenda).** The barrier is a
+`restore_barriers` row: `restore_id` (the key), `restored_horizon` (`latest`,
+or RFC-3339 UTC with microseconds, fixed width), `raised_at`,
+`inventory_progress` (one entry per provider account/region: inventoried,
+deferred with the last deferral's reason, or excluded by an operator with
+who and the note; each with when), `reconciled_at`,
+`approved_by`, `approved_at`, and the `deletion_enabled` generation, which
+starts at 0 and advances when the row is approved. The barrier is **closed**
+while any row has no `approved_at`, and open when every row has one; no row
+at all is the normal, open state. That is safe only because the restore hook
+gates leadership: the database manager runs `raise` on the restored, promoted
+database before the node takes the leader key, so no hub reaches a restored
+database before its row exists. A deployment that restores without that hook
+gets no barrier at all, and must not rely on "no row" meaning a restore was
+reconciled.
+
+- **Raise.** The restore tooling runs `ah server restore-barrier raise`
+  ([CLI/server.md](CLI/server.md)) against the restored database before any
+  replica serves. It first applies the hub's normal migrations, the ones a
+  server start applies, so a backup taken before the barrier table existed
+  can still be raised (otherwise it would stay out of service). It then
+  writes the row closed. The horizon is the restored point in time, or
+  `latest` when every archived change was replayed (then no resource counts
+  as newer than the horizon). The hook passes the point in time as the
+  restore's recovery target names it, so `raise` reads it with PostgreSQL's
+  `timestamptz` input rules (`2026-12-01 10:15:00+00` as well as RFC 3339)
+  and records it in UTC; two spellings of one instant are the same horizon.
+  The database manager may run the hook again
+  after a failure: raising the same `restore_id` with the same horizon
+  changes nothing, with another horizon it is refused, and raising another
+  restore while one is closed is refused, naming the open one.
+- **Reconcile.** While the barrier is closed, the reconciler's singleton
+  holder runs steps 2-4 instead of a destructive pass (§ 10 FHA-AREQ8 keeps
+  it to one replica): it inventories every provider account/region it
+  resolves, records each one's progress in the row, compares creation times
+  with the restored horizon and reconstructs the leases it can prove. A
+  deferred account is recorded with the deferral's reason and logged at
+  warn with the account and the reason. When every account it resolves is
+  inventoried or excluded, it sets `reconciled_at`. A replica restarted
+  halfway resumes from the recorded progress.
+- **Exclude.** An account that cannot be inventoried keeps the restore
+  unreconciled, whatever the reason. That includes an orchestrator that
+  resolves only to its built-in default endpoint (`nomad-job` without
+  `NOMAD_ADDR`): the restore ignores the lease gate that skips it in a
+  normal pass, because a lease made after the horizon is exactly what the
+  restored database lacks, so "no lease names it" cannot excuse it. When the
+  operator knows the deployment has nothing there, `ah server
+restore-barrier exclude` records the account as excluded on the closed
+  row, with the operator, the time and a note. An excluded account counts
+  toward `reconciled_at` and stays excluded on later passes. Exclusion is
+  the operator's decision, recorded on the row like the approval; nothing
+  excludes an account by default. It is refused for a restore id that is
+  not the closed row, once the row is approved, and for an account the
+  reconciler has not recorded on the row; excluding an account that was
+  inventoried changes nothing.
+- **Approve.** `ah server restore-barrier approve` records the operator
+  (step 5) with the `restore_id`, refuses while `reconciled_at` is unset (so
+  while any account is deferred and not excluded), and
+  in one transaction sets `approved_by`, `approved_at`, the note and
+  advances `deletion_enabled`. The row is the approval's durable audit
+  record (`approved_by`, `approved_at`, `approval_note`); the hub keeps no
+  separate audit table for operator approvals, and the command also logs
+  the approval as an `ah_audit` event on its stderr. Normal reaping resumes
+  on each worker's next claim.
+- **Workers read it in the claim's transaction.** The reaper, the
+  unknown-resource quarantine's deletion and the operations worker for a
+  destructive operation read the barrier in the same transaction as their
+  claim; while it is closed they make no destructive provider call and
+  report the claim deferred by the barrier. Creating, starting and renewing
+  are not destructive and continue. The safety-action importer is not among
+  them: it makes no provider call, and the `desired=terminated` it records
+  is acted on only by the reaper, which is gated.
 
 This is the operational counterpart of the `db_restore_with_live_cloud_resources`
 release gate in the milestones.
@@ -968,6 +1047,93 @@ library + its tests guarantee the mechanism is correct and ready, not that it is
 on the hot path. This is the intended staging, not a
 gap. Either way, the **no-client-`307`** invariant holds: the first-release path
 never redirects clients across replicas.
+
+**Requests for a connection another hub replica holds (§10, FHA-AREQ7;
+plan milestone FHA-M9).** Writes need no owner routing, but a daemon's reverse
+stream and an executor's QUIC connection end on one replica, and a request on
+another replica that needs them must reach that one. In a hub's `db-claimed`
+mode ([CLI/server.md](CLI/server.md) § "ENVIRONMENT (hub replicas)") the
+owner routing above is therefore on the live path for those requests, keyed
+by a **presence row** rather than a shard:
+
+- **Presence rows.** An executor's connection is its `executor_gateways`
+  lease (axis 2 below), renewed by the gateway that terminates it. A daemon's
+  reverse stream
+  ([Auto-Daemonization.md § Daemon as local proxy](Auto-Daemonization.md#daemon-as-local-proxy-and-fleet-connection-broker-for-connected-servers),
+  item 6) is a `daemon_channels` row `(org_id, device_id, owner_node,
+generation, lease_deadline)`: written when the stream opens, replacing the
+  row of an older stream as the stream replaces it; renewed at the node
+  lease's cadence (a third of `AH_NODE_LEASE_TTL_SECS`) while the stream
+  stays open; deleted when the stream closes if the row is still its
+  generation. A row whose `lease_deadline` has passed in database time names
+  no connection.
+- **Route rows name a session's executor.** A session that runs on an
+  executor is routed by the replica that terminates the executor's
+  connection, which records the route as an `executor_session_routes` row
+  `(session_id, org_id, executor_id, executor_session_id)`. The replica's
+  router writes the row whenever it routes the session to an executor,
+  replacing the session's earlier row (an executor that reconnects to
+  another replica re-registers its routes there, overwriting the rows a
+  dead replica left), and deletes it when the route is dropped; the
+  session's end and the reconciler's reap of its lease delete it too, so a
+  row never outlives its session. A route row names only the executor,
+  never a replica: which replica holds the executor is decided by the
+  executor's own live `executor_gateways` row, and a route row whose
+  executor has no live gateway row is answered `503 origin_unreachable` at
+  once, never forwarded to a replica that is gone. A replica serving a
+  forwarded pull RPC serves it only when the route row's `org_id` is the
+  forwarded caller's organization. A route registered without an organization has no `org_id`;
+  it is served only to a forwarded caller that has none either, which is a
+  single-owner hub's case. An absent organization never matches a present
+  one, in either direction.
+- **Calls with a deadline are forwarded.** A request answered within the
+  client's call (attaching to a session, its diff, logs, files,
+  participants, snapshots, a prompt or a claim relayed to the daemon, and
+  an executor's pull RPCs) is forwarded to the replica the presence row
+  names, at the internal endpoint it registered in `server_nodes.endpoint`,
+  over mutual TLS. That replica serves it as it serves a local request and
+  streams the answer back, an attachment for as long as it lasts. When the
+  named replica no longer holds
+  the connection (it moved), the caller reads the row again and retries
+  once.
+- **What a replica trusts in a forward.** It accepts a forward only on its
+  internal listener, and only from a peer that presents a certificate the
+  deployment's internal CA signed (mutual TLS); nothing forwarded is
+  accepted on the public listener. The forward carries the original
+  caller's authorization context, which the receiving replica treats as the
+  caller's identity: it applies the same organization scoping as to a local
+  request from that caller, and re-checks a destructive action against the
+  database as above, never trusting a forwarded role.
+- **Commands go through the durable queue.** A command to an executor that
+  is not answered within the call is enqueued as an M5 `commands` row on
+  whichever replica receives it, for every executor, not only BYO ones; the
+  gateway holding the connection dispatches it (below).
+- **A daemon's answer finds its request, and only its request.** The
+  daemon answers on `POST /api/v1/daemon-channel/{requestId}`, which can
+  reach any replica. The replica that receives an answer authenticates the
+  posting device as for any request, before it forwards anything. The
+  request id names the replica awaiting it, and a replica that receives an
+  answer it is not awaiting forwards it there, with the posting
+  `(org_id, device_id)`. The awaiting replica accepts it only when that
+  request id was issued to that `(org_id, device_id)` and is still pending,
+  and refuses anything else. The id is unguessable: it names a replica, but
+  knowing it grants nothing, and an answer from another device, even one
+  of the same organization, never reaches the request.
+- **No live row: unreachable at once.** A request whose daemon or executor
+  has no live presence row is answered `503 origin_unreachable` as on a
+  single node; nothing waits for a reconnect.
+- **The reconciler counts a peer's connection.** An executor is live for
+  the reconciler's salvage rule (§3) when its own `executor_gateways` row,
+  the lease's `(cell_id, executor_id, org_id)`, is live in database time,
+  whichever replica holds it, as well as when this replica's own presence
+  registry says so. Another executor's row, even one of the same
+  organization, says nothing about it. A reconciler therefore never reaps
+  an executor connected to a peer while that executor's own row is live.
+- **A dead replica's connections move.** Its daemons and executors
+  reconnect through the hub's address to a surviving replica, which takes
+  the presence row over: a daemon's at once, by its newer generation; an
+  executor's when the dead replica's gateway lease expires (axis 2). A
+  request in flight on the dead replica fails, and its client retries it.
 
 ```sql
 CREATE TABLE server_nodes (             -- replica registry + liveness

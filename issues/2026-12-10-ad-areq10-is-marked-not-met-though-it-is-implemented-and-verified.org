@@ -1,0 +1,64 @@
+#+TITLE: AD-AREQ10 is headed "☐ Not met" although the run/task-manager socket and its transition are implemented and every listed verification test exists
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Auto-Daemonization.md, crates/ah-core/src/task_manager_wire.rs, crates/ah-cli/src/daemon/runtime.rs, crates/ah-server/src/pidfile.rs
+  :kind: stale
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Auto-Daemonization.md vs ah-core task_manager_wire / ah-cli daemon runtime
+  :END:
+
+* Observed
+  specs/Auto-Daemonization.md § "AD-AREQ10: An `AH_HOME` daemon's task-manager socket is in its own directory in
+  `$AH_HOME/run/` ..." opens with "☐ Not met. Decided by the operator on 2026-11-25" (line 425@0abed1535a).
+  The same section's _Verification_ list (lines 528-618) names about 35 tests. Every one of them exists at
+  0abed1535a (for each, =rg -n "fn <name>\b" crates tests= finds it). Examples:
+  - =test_a_sandboxed_recorded_acp_launch_reaches_an_ah_home_daemons_own_socket= (tests/e2e-tests/launcher-commands/tests/launcher_acp_recorded_route.rs:355)
+  - =the_task_manager_socket_directory_is_created_private_and_a_loose_one_is_refused= (crates/ah-core/src/task_manager_wire.rs:5006)
+  - =an_ah_home_daemon_with_a_loose_run_directory_serves_the_transition_path_and_reports= (crates/ah-cli/tests/daemon_exec_in_place.rs:1670)
+  - =a_leaving_daemon_removes_its_socket_but_never_the_run_directory= (crates/ah-cli/tests/daemon_live_upgrade_m2.rs:1244)
+  - =the_daemon_check_reports_a_refused_run_socket_directory= (crates/ah-cli/src/health/daemon_check.rs:137)
+
+  The behaviour is in place:
+  - =AH_HOME_TASK_MANAGER_SOCKET_DIR = "run/task-manager"= and =task_manager_socket_path= (crates/ah-core/src/task_manager_wire.rs:2216-2234).
+  - =DaemonPidFile::task_manager_run_sock= / =task_manager_run_sock_problem= / =task_manager_socks= (crates/ah-server/src/pidfile.rs:44-57, 124).
+  - The refusal is published by the daemon (crates/ah-cli/src/daemon/runtime.rs:1672-1688).
+  - The health finding id =daemon.task-manager-run-socket-refused= (crates/ah-cli/src/health/daemon_check.rs:117).
+
+  The commit that wrote AD-AREQ10 and implemented it is the same: =be576f55a9= (2026-11-25, "feat(daemon): bind the
+  task-manager socket in AH_HOME/run/task-manager"), found with =git log -L= on the heading.
+  milestones/Native-Session-Migration.milestones.org:39-41 records it as landed: "AD-AREQ10: the task-manager socket of an
+  =AH_HOME= daemon moved to =$AH_HOME/run/task-manager/=, reported by =ah daemon status= and the health check
+  (=be576f55a91=, =acdedcca001=)". The issue the requirement resolved was removed, as the requirement says.
+
+* Expected
+  An AREQ whose implementation has landed and whose verification tests exist carries the met marker
+  (compare AD-AREQ6 and AD-AREQ7, "✓ Met (<tests>)"). As it stands, the spec tells a reader, a reviewer and the
+  AREQ ledger tooling that the requirement is still open.
+
+* Evidence
+  I inferred this from reading at 0abed1535a. Nothing was run. I read specs/Auto-Daemonization.md lines 423-618,
+  milestones/Native-Session-Migration.milestones.org lines 35-45, the code locations above, and the =rg= results
+  for each test name in the Verification list.
+
+  Re-checked at f358c1fb7f: still present. The heading is still "☐ Not met" (line 425); the five example tests
+  are at the same lines.
+
+* Suggested direction
+  Change the marker to "✓ Met" and cite the main tests, as AD-AREQ7 does. If the operator means a residual
+  part to stay open (for example the macOS sandbox admitting other handed sockets,
+  issues/2026-11-25-the-macos-sandbox-admits-no-connect-to-the-recorder-command-trace-and-safety-prompt-sockets-it-hands-the-workload.org),
+  say which part.
+
+* Related
+  milestones/Native-Session-Migration.milestones.org (residual work, AD-AREQ10);
+  issues/2026-11-25-the-macos-sandbox-admits-no-connect-to-the-recorder-command-trace-and-safety-prompt-sockets-it-hands-the-workload.org.
+
+* Confirmation
+  Not yet confirmed. Run the Verification list at 0abed1535a on Linux
+  (=just test-rust-package-focused ah-core task_manager_socket=, ah-server =exec_handover=, ah-cli
+  =daemon_exec_in_place= / =daemon_live_upgrade_m2=, and the launcher-commands e2e test). Expected: all
+  pass, which shows the marker is stale. Actual: the spec says "☐ Not met". If one of them fails, the
+  marker is right and this issue should be closed.

@@ -1,0 +1,67 @@
+#+TITLE: An opened spec document in the Specs tab does not reload when the record's new patch has the same length as the old one, so a re-prioritised feature keeps showing the earlier value
+# cspell:ignore prioritised Prioritising
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: webui/app/src/components/changes-sidebar/spec-renderers/SpecDocumentView.tsx (docSignature, SpecDocumentView)
+  :spec: =specs/Specialized-Spec-Renderers.md= "SSR-AREQ4: An opened document switches between its renderer, the diff and the source"; "SSR-AREQ10: Prioritising writes the file at once, with conflicts handled" (SSR-AREQ4, SSR-AREQ10)
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  The opened document is loaded by a resource keyed on a signature of its files
+  (webui/app/src/components/changes-sidebar/spec-renderers/SpecDocumentView.tsx:55-58@56b0a9b1b7):
+  #+begin_src typescript
+  function docSignature(doc: SpecDocument): string {
+    return doc.files.map(f => `${f.path}:${f.status}:${f.patch?.length ?? 0}`).join('|');
+  }
+  #+end_src
+  and =createResource(signature, ...)= (:67-72) reloads only when that string
+  changes. The patch's *length* stands in for its content.
+
+  The review record's patch is the session's whole change to the file, so a
+  feature first moved =:priority: P3= → =P4= and later =P3= → =P5= gives two
+  patches of identical length (one changed digit). The poll's new record keeps
+  the signature, nothing is re-read, and the renderer keeps showing P4 and
+  "P3 → P4". The same holds for any single-character or equal-length edit.
+
+  The catalog editor depends on the reload: =reconcile= (catalog-edits.ts:219-242)
+  runs only when =input().features= changes (FeatureCatalogRenderer.tsx:75-83), and
+  it is what turns a =saved= edit into a =conflict= when the agent later overwrote
+  it. An overwrite of the same length is therefore never flagged.
+
+* Expected
+  specs/Specialized-Spec-Renderers.md:114-117@56b0a9b1b7 (SSR-AREQ4): "The opened
+  document follows the poll: a new record reloads it only when its files' patches
+  changed, and the renderer keeps its state ... across the reload."
+
+  :230-234 (SSR-AREQ10): the row shows "on a conflict (the agent changed the same
+  field since the catalog was read, or overwrote the edit afterwards) the value the
+  file holds, what the operator set, *Re-apply* and *Keep*".
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading. Comparing the patch text (or a hash of
+  it) instead of its length fixes both symptoms.
+
+* Related
+  - issues/2026-12-10-an-operator-edit-to-a-finished-sessions-file-shows-saved-but-lands-in-a-workspace-nothing-will-commit.org
+    (UI actions on a finished session; different defect).
+  - The UI action route itself is not built yet (spec status note, :15-18), so the
+    overwrite half is latent; the stale view is live today.
+
+* Confirmation
+  Not yet confirmed. Test idea (SpecRenderers.test.tsx): render the
+  sidebar with a record whose =offline-mode.org= patch is =-:priority: P3= /
+  =+:priority: P4=, open the catalog, then poll a record whose patch is
+  =-:priority: P3= / =+:priority: P5= and whose file route returns P5. Expected:
+  the row shows P5 and "P3 → P5". Actual: it keeps P4, because the signature
+  =<path>:modified:<n>= did not change. Control: the same sequence with a
+  second patch of a different length (=+:priority: P10=) reloads and shows the
+  new value today, so the test fails only on the equal-length case.

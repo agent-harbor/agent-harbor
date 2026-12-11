@@ -1,0 +1,46 @@
+#+TITLE: AAH-AREQ5's gap note says =ah agent ask-user=, the item, the timer suspension, the monitor event and the PTY reference are not built, while the spec's own section and the code show them built
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Anti-Halting.md, crates/ah-background-proc/src/handover.rs, crates/ah-cli/src/agent/background.rs
+  :kind: stale
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Anti-Halting.md vs ah-background-proc / ah-cli
+  :END:
+
+* Observed
+  =specs/Agent-Anti-Halting.md= AAH-AREQ5 (lines 128-130@0abed1535a):
+
+  #+begin_quote
+  Gap (2026-12-03): the subcommand, the item, the timer suspension, the monitor event and the PTY stream reference are
+  not built (no Rust yet); the WebUI's card is built over a recorded terminal in its stand-in.
+  #+end_quote
+
+  The same spec, § "Handing a command to a person" (lines 1943-1951@0abed1535a): "the recorder's half is built (ICH1
+  D2, =ah_background_proc::handover=), with its fallback routing (ICH1 D3) ... the two session events (ICH1 D0),
+  =ah agent ask-user= itself (ICH1 D1) ... the block's =ASK THE USER= section (ICH1 D4) ... the monitor event (ICH1
+  D5), and the REST routes ... with the command's PTY stream (ICH1 D6)".
+
+  Code agrees with the later section: =AgentAskUserArgs= (=crates/ah-cli/src/agent/background.rs:297@0abed1535a=,
+  dispatched at =main.rs:1288=); =handover.rs= (=FALLBACK_REASON=, =SECRET_PROMPT_PATTERNS=, =EXIT_REPORT_GRACE=);
+  =AntiHaltBlock= renders =ASK THE USER= (=block.rs:192-199@0abed1535a=); =ControlOp::AskUser=.
+
+* Expected
+  The AREQ's gap note states what is still missing (per § "Handing a command to a person": the inbox's folding of the
+  events into an =interactive_command= item), not the state of 2026-12-03.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run.
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Update the gap note to the remaining gap and the "Observed (☐ not yet)" end-to-end check.
+
+* Related
+  =specs/Inbox-Prioritization.md= § Inbox Items; =specs/CLI/server.md= § =ah agent ask-user=.
+
+* Confirmation
+  Not yet confirmed. Spec text check only: the AREQ5 gap paragraph must not list built deliverables;
+  =ah agent ask-user --help= exits 0 at this commit.

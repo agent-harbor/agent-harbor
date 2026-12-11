@@ -1,0 +1,51 @@
+#+TITLE: =ah server remote-tasks enable|disable --json= carries no =action= field, which the spec's =--json= contract promises
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =crates/ah-cli/src/daemon/modes.rs= (=RemoteTasksReport=, =run_remote_tasks=)
+  :spec: =specs/CLI/server.md= § ah server autostart / ah server remote-tasks, OPTIONS =--json=, lines 1246-1250 @0abed1535a
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =RemoteTasksReport= (crates/ah-cli/src/daemon/modes.rs:129@0abed1535a)
+  serializes =mode=, =state=, =configured=, =config_file= (when written),
+  =enrollments=, =reconciled= (when produced), =notes= and =mode_status=. It
+  has no =action= member, and =run_remote_tasks= (line 559) records none for
+  =enable= or =disable=. =AutostartReport= (line 76) does carry =action=
+  (absent for =status=).
+
+* Expected
+
+  specs/CLI/server.md:1246-1250@0abed1535a, OPTIONS shared by both commands:
+  "=--json= ... The JSON carries the mode, the action that was performed (absent
+  for =status=), the platform registration status, and the shared =mode_status=
+  shape the onboarding front-ends consume." For =remote-tasks=, a front-end or
+  script reading =.action= after =enable= gets nothing. (The "platform
+  registration status" clause has no meaning for =remote-tasks=, which has no
+  registration. The spec could also scope that clause to =autostart=.)
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run. First seen at
+  0abed1535a; the cited paths are unchanged since.
+
+  Inferred from code reading of the =RemoteTasksReport= struct and its
+  construction at modes.rs:677-686.
+
+* Related
+
+  - specs/Auto-Daemonization.md § Resident modes
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah server remote-tasks enable --json | jq .action= prints =null=;
+  =ah server autostart enable --json | jq .action= prints the action.

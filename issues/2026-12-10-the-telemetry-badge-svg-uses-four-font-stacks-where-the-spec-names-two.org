@@ -1,0 +1,71 @@
+#+TITLE: The telemetry badge SVG uses four font stacks where the spec names two
+# cspell:ignore Menlo
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 421bab188b
+  :area: =crates/ah-rest-server/src/telemetry_badge_svg.rs= (=SANS=, =TITLE_SANS=, =MONO=, =SUBTITLE_MONO=, =render_badge_svg=, =write_row=)
+  :spec: =specs/Public-Telemetry-Badges.md= § "SVG Visual Layout Specification"
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-7, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  crates/ah-rest-server/src/telemetry_badge_svg.rs:54-60@455b51665 defines four stacks:
+
+  #+begin_example
+  const SANS: &str = "ui-sans-serif, system-ui, sans-serif";
+  const TITLE_SANS: &str = "ui-sans-serif, system-ui, -apple-system, sans-serif";
+  const MONO: &str = "ui-monospace, SFMono-Regular, monospace";
+  const SUBTITLE_MONO: &str = "ui-monospace, SFMono-Regular, Menlo, monospace";
+  #+end_example
+
+  Card labels use =SANS= (no =-apple-system=, :584) and the header subtitle
+  uses =SUBTITLE_MONO= (adds =Menlo=, :651). The unit test
+  =the_full_card_matches_the_reference_asset= pins this to a reference design.
+
+* Expected
+
+  specs/Public-Telemetry-Badges.md:1068-1070@455b51665: the card is a
+  "self-contained SVG document using only system monospace and sans-serif font
+  stacks (=ui-sans-serif, system-ui, -apple-system, sans-serif= and
+  =ui-monospace, SFMono-Regular, monospace=)".
+
+  Both are system-only stacks, so the privacy and no-fetch intent holds; only
+  the literal list differs. Either the spec names the four stacks of the
+  reference design, or the renderer uses the two the spec names.
+
+* Evidence
+
+  Inferred from reading the specifications and the code at =agents=
+  455b516656 (line numbers without a commit suffix refer to it); nothing
+  was built or run. The cited files are unchanged between 421bab188b and
+  455b516656.
+
+* Related
+
+  - crates/ah-rest-server/tests/telemetry_badge_svg.rs
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it (the reproduction recorded
+  with the finding):
+  =curl -s <server>/badges/users/<handle>/telemetry.svg | grep -o 'font-family="[^"]*"' | sort -u=
+  prints four distinct stacks. As a test: in
+  =crates/ah-rest-server/tests/telemetry_badge_svg.rs=, render a full card
+  and a compact card with =render_badge_svg= and assert that the set of
+  distinct =font-family= values is exactly the spec's two stacks,
+  =ui-sans-serif, system-ui, -apple-system, sans-serif= and
+  =ui-monospace, SFMono-Regular, monospace=. It fails today: card labels
+  use the stack without =-apple-system= and the header subtitle the one
+  with =Menlo=.
+
+  Control: every =font-family= value in the rendered SVG names only system
+  fonts (no =@font-face=, no =url(=), which holds today and is the spec's
+  privacy and no-fetch intent. If the decision is to keep the reference
+  design instead, the same test asserts the spec lists all four stacks.
+  Platform-independent; exact string comparison.

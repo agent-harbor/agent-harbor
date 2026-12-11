@@ -1,0 +1,62 @@
+#+TITLE: ah branch create ignores the fs-snapshots and working-copy configuration keys
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/rest_branch_cmd.rs= (=RestBranchCreateArgs::run_local=)
+  :spec: =specs/CLI/snapshot.md= § ah branch, "Provider & working-copy selection", line 91 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =RestBranchCreateArgs::run_local=
+  (=crates/ah-cli/src/rest_branch_cmd.rs:1463-1464=@0abed1535a) takes:
+
+  : let working_copy = self.working_copy.unwrap_or(WorkingCopyMode::Isolated);
+  : let fs_snapshots = self.fs_snapshots.unwrap_or(FsSnapshotsType::Auto);
+
+  When the flags are absent it uses these hard-coded defaults. It never
+  reads =config.fs_snapshots()= (=crates/ah-cli/src/config.rs:1157=, which
+  holds =provider= and =working_copy=), nor
+  =continuous_snapshots::configured_fs_snapshots()=. =WorkspacePrepareArgs::prepare_inner=
+  (=crates/ah-cli/src/agent/workspace.rs:957=) uses the values it is given.
+  So a configured =fs-snapshots = "btrfs"= or =working-copy = "worktree"=
+  (from a file or =AH_FS_SNAPSHOTS=) has no effect on a direct
+  =ah branch create=. By contrast, =ah snapshot create= falls back to
+  =configured_fs_snapshots= (=crates/ah-cli/src/snapshot_cmd.rs:358=).
+
+* Expected
+
+  =specs/CLI/snapshot.md:88-92=@0abed1535a: "=--fs-snapshots= picks the
+  snapshot provider ...; =--working-copy= picks the isolation mode ... Both
+  default to =auto= and fall back to the =fs-snapshots= / =working-copy=
+  config keys." The keys are documented in =specs/Configuration.md:5108-5109=.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading. =grep -n "fs_snapshots()\|configured_fs_snapshots" crates/ah-cli/src/rest_branch_cmd.rs=
+  finds no match.
+
+* Related
+
+  - =issues/2026-11-20-three-call-sites-each-build-the-ah-branch-create-command-line.org=
+    (the launchers build their own =--fs-snapshots= / =--working-copy=
+    arguments, though not uniformly: the CLI launch omits =--working-copy=
+    when it is =isolated=; this issue concerns a direct =ah branch create=).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Put =fs-snapshots = "git"= and =working-copy = "worktree"= in the user
+  config on a ZFS- or Btrfs-backed repository, then run
+  =ah branch create --json=. Expected: =provider= is =git= and
+  =working_copy= is =worktree=. Predicted: the auto-detected CoW provider
+  is used.

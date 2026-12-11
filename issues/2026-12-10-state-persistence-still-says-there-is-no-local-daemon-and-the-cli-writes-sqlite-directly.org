@@ -1,0 +1,51 @@
+#+TITLE: State-Persistence still says there is no local daemon and the CLI writes SQLite directly; the daemon is now its only writer
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/State-Persistence.md, specs/Auto-Daemonization.md
+  :kind: contradiction
+  :severity: medium
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Auto-Daemonization.md § Effect on related specs vs specs/State-Persistence.md
+  :END:
+
+* Observed
+  specs/State-Persistence.md § Relationship to Prior Drafts, line 56@0abed1535a: "Earlier drafts described PID‑like
+  JSON session records and a local daemon. These are no longer part of the design. The SQLite database is the sole
+  local source of truth; the CLI talks directly to it."
+
+  specs/Auto-Daemonization.md § Effect on related specs, lines 3365–3369@0abed1535a, requires this exact passage to
+  change: "must be revised. The local daemon is back, but in a different role: SQLite remains the canonical source
+  of truth; the daemon is the **sole writer** to it. CLI processes that previously wrote directly now do so via the
+  daemon's RPC." The same spec records that this has been built (§ Work that runs once per host, lines
+  3249–3252@0abed1535a): "Since RA-M1b and RA-M7b, only the daemon writes `daemon.sqlite` while it answers. Wrappers
+  and proxies hold no writable pool … they write the file themselves only when no daemon answers, or when an older
+  daemon declines as version skew". milestones/2026-11-25-Single-Instance-Work.milestones.org RA-M1b ("Only the
+  daemon writes daemon.sqlite") is =completed=.
+
+  The other required updates in that list were made: Local-Mode.md line 13, Remote-Mode.md lines 117–126, ACP.md
+  line 15, Agent-Harbor-GUI.md lines 26–29 and REST-Service/API.md (metrics and recording endpoints). Only
+  State-Persistence.md was not.
+
+* Expected
+  State-Persistence.md describes the daemon as the database's writer, with the fallback for when no daemon answers,
+  as Auto-Daemonization requires.
+
+* Evidence
+  Read both passages, the related specs named above and the RA-M1b entry at 0abed1535a; nothing was run.
+
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Replace the paragraph with the daemon-as-writer rule and its fallback, linking Auto-Daemonization § Work that runs
+  once per host and RA-M1b. As it stands, an implementer following State-Persistence would add direct CLI writes,
+  which is what RA-M1b removed.
+
+* Related
+  milestones/2026-11-25-Single-Instance-Work.milestones.org RA-M1b, RA-M7b; specs/Auto-Daemonization.md AD-AREQ9.
+
+* Confirmation
+  Not yet confirmed. Spec-only check: =rg -n 'the CLI talks directly to it' specs/State-Persistence.md= finds the
+  line today and should find nothing once it is revised. The behaviour can be checked with RA-M1b's own test
+  (=bench/idle-sessions/descriptors.sh=: with a daemon up, a wrapper holds no descriptor on daemon.sqlite).

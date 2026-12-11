@@ -1,0 +1,49 @@
+#+TITLE: STACKABLE_HOOKS_LOG=1 does nothing in release builds, and in debug builds any value that starts with "1" turns the hook log on
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/stackable-hooks/src/ld_preload.rs=, =crates/stackable-hooks/src/dyld_insert_libraries.rs= (=debug_logging_enabled=)
+  :severity: low
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =debug_logging_enabled= (crates/stackable-hooks/src/ld_preload.rs:37-50 and
+  crates/stackable-hooks/src/dyld_insert_libraries.rs:51-64, both
+  @0abed1535a) is compiled only under =#[cfg(debug_assertions)]=, and so are
+  its call sites in the hook macros (ld_preload.rs:764,
+  dyld_insert_libraries.rs:1015@455b516656). A release build has no hook-layer
+  log at all. The check reads only the first byte of the value
+  (=*val == b'1'=), so =10=, =1x= or =1false= also turn the log on.
+
+* Expected
+
+  specs/LLM-Request-Capture.md:472-476@0abed1535a (§ The wrapper's own log):
+  "=STACKABLE_HOOKS_LOG=1= those of its interpose-hook layer. Unset, =0= or any
+  other value is silence". No build profile is excluded.
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged at 455b516656 (re-checked at 455b516656; code read,
+  not run). No test covers the variable's values.
+
+* Related
+
+  [[file:2026-11-06-live-upgrades-m3-fails-when-the-debug-command-trace-shim-logs-into-the-agents-terminal.org]]
+  (the same log drawn in an agent's terminal under the test suite).
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it, in =crates/stackable-hooks=:
+  - A unit test of the value parser that accepts exactly =1= and rejects =10=, =1x= and
+    =1false=. It fails today on =10=. Control: =0= and an unset variable are rejected today
+    and stay rejected.
+  - In a release build, a launch with =STACKABLE_HOOKS_LOG=1= that expects the hook layer's
+    lines on stderr. Today a release build prints none. Control: the same launch in a debug
+    build prints them. Both on Linux (=LD_PRELOAD=) and macOS (=DYLD_INSERT_LIBRARIES=).
+  Alternatively the spec states that the hook log exists only in debug builds, and only the
+  parser test remains.

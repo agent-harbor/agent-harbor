@@ -1,0 +1,78 @@
+#+TITLE: The models dropdown has no "Arena modes" section, and the draft card has a "⚔ ARENA" toggle instead of the arena badge
+# cspell:ignore drafttaskcardview modelsdropdown
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/shared/src/components/common/ModelsDropdown.tsx= (=isArenaMode=, the option list); =webui/shared/src/components/task-feed/draft/DraftTaskCardView.tsx= (the arena button)
+  :spec: =specs/Design-System/WebUI/arena-leaderboard.md= ARENA-40, ARENA-41, ARENA-42, ARENA-43 (§ 2.3 Arena-mode picker and badge)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  - Picker: arena modes are ordinary entries of =availableModels= marked by a
+    =⚔= prefix (=ModelsDropdown.tsx:37=: "Arena options should be prefixed with
+    ⚔"; =:59=: =const isArenaMode = (model: string) => model.startsWith('⚔')=).
+    They render in the same list as the models (=:448=). There is no "Arena
+    modes" section label and no divider:
+    =git grep -n -i 'arena modes' origin/agents -- webui/shared/src webui/app/src=
+    finds only a fixture comment, a story comment and a test name.
+  - Badge: the draft card has a toggle button labelled =⚔ ARENA=
+    (=DraftTaskCardView.tsx:163-168@70a2eb2cae=, =aria-label="Toggle arena
+    mode"=), not a chip naming the mode and count, and no 24 px
+    "Exit arena mode" clear button.
+
+  The brief records this itself: "Today the dropdown lists the arena options
+  (=⚔=) among the models without a section of their own: ARENA-40 to
+  ARENA-43 are not met yet" (=arena-leaderboard.md:161-163@70a2eb2cae=). No
+  issue, milestone or test tracks it.
+
+  Severity: medium. Workflow 5, picking an arena mode for a task, has no
+  section, line icons, selected state or clear button; the brief's stop
+  criteria require it.
+
+* Expected
+
+  =arena-leaderboard.md:168-185@70a2eb2cae=:
+  - ARENA-40: "The section sits at the top of the models dropdown … with a
+    section label "Arena modes" (11–12 px, 600 …) and a divider before the
+    individual models."
+  - ARENA-41: "a 16 px line icon (SVG …), the label "Arena High Effort /
+    Balanced / Low Cost / Random" (14 px 500), the description (12 px …)".
+  - ARENA-42: selected with a brand-tinted fill and a check, rows 44–48 px,
+    "Arrow keys move, Enter/Space selects, selecting the selected one deselects."
+  - ARENA-43: "Badge. "Arena: Balanced ×2" … as a chip per SET-35 with a brand
+    border, the crossed-swords as a line icon, and a 24×24 px clear button with
+    the name "Exit arena mode"".
+
+  =specs/WebUI-PRD.md:1356@70a2eb2cae=: "Arena modes at the top of the
+  dropdown, separated by a divider".
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Reads of the cited lines at =70a2eb2cae=; the grep above.
+  - Inferred from source, not exercised.
+  - Repro: stories =common-modelsdropdown--arena-mode= and
+    =components-drafttaskcardview--arena-mode= (the § 9 captures).
+
+* Related
+
+  - =arena-leaderboard.md:310-314= (stop criteria: "the picker meets ARENA-40–ARENA-43").
+  - =issues/2026-12-10-campaign-results-md-reports-states-workspace-index-and-states-arena-leaderboard-as-exited-while-their-hard-gates-fail.org=.
+  - =specs/ArenaMode.md= § "arena options in the model picker".
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea: render =ModelsDropdown= with arena and model entries, open it,
+    and expect a group labelled "Arena modes" before a separator and the models
+    after it; select "Arena Balanced" with count 2 and expect a chip
+    "Arena: Balanced ×2" with a button named "Exit arena mode".
