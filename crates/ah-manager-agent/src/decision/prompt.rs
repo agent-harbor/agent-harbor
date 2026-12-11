@@ -666,4 +666,53 @@ mod tests {
         // Non-UPPER_SNAKE braces in prose are ignored.
         assert!(find_unfilled_placeholder("use {{lower}} text").is_none());
     }
+
+    /// Braces in an implementer's question that are not a template variable
+    /// (an empty pair, a one-letter name, a template expression) are kept
+    /// verbatim and do not stop the prompt from being assembled.
+    #[test]
+    fn a_question_quoting_other_braces_is_assembled_verbatim() {
+        let question = "Should {{}} stay, and is {{x}} or {{ user.name }} the field?";
+        let dp = DecisionPoint::parked("fr-9", question, vec![]);
+        let ctx = DecisionContext::neutral("/repo/specs/Public");
+        let assembled = assembler()
+            .assemble(&dp, &ctx, &ConsentBoundary::conservative())
+            .expect("assemble");
+        assert!(assembled.full.contains(question), "{}", assembled.full);
+    }
+
+    /// An evaluation the prompt-cache deadline scheduled tells the Manager
+    /// how long the cached prefix has left, with the lifetime and the
+    /// confidence the deadline was computed with; an evaluation on the
+    /// elapsed-time schedule says that instead.
+    #[test]
+    fn the_cache_deadline_tells_the_manager_how_long_the_prefix_has_left() {
+        use crate::decision::timing::{DeadlineConfidence, DeadlineEvaluation};
+        use std::time::Duration;
+
+        let dp = DecisionPoint::parked("fr-3", "Which database?", vec![]);
+        let mut ctx = DecisionContext::neutral("/repo/specs/Public");
+        let elapsed = assembler()
+            .assemble(&dp, &ctx, &ConsentBoundary::conservative())
+            .expect("assemble");
+        assert!(
+            elapsed.full.contains("(none: this evaluation is on the elapsed-time schedule)"),
+            "{}",
+            elapsed.full
+        );
+
+        ctx.cache_deadline = Some(DeadlineEvaluation {
+            remaining: Duration::from_secs(42),
+            lifetime: Duration::from_secs(300),
+            confidence: DeadlineConfidence::Estimated,
+        });
+        let deadline = assembler()
+            .assemble(&dp, &ctx, &ConsentBoundary::conservative())
+            .expect("assemble");
+        assert!(
+            deadline.full.contains("(300 s lifetime, estimated) expires in 42 s"),
+            "{}",
+            deadline.full
+        );
+    }
 }

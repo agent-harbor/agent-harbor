@@ -495,4 +495,26 @@ mod tests {
             crate::decision::ManagerActionKind::Continue
         );
     }
+
+    /// The sender's resolved scope reaches the prompt beside their identity,
+    /// as its stable wire tag, for every scope the dispatcher resolves.
+    #[test]
+    fn the_senders_authorization_scope_reaches_the_prompt() {
+        let shared = ChannelSharedContext::with_spec_root("/repo/specs/Public");
+        for (scope, tag) in [
+            (AuthorizationScope::Admin, "admin"),
+            (AuthorizationScope::Operator, "operator"),
+            (AuthorizationScope::Viewer, "viewer"),
+            (AuthorizationScope::Deny, "deny"),
+        ] {
+            assert_eq!(scope.tag(), tag);
+            let mut c = workspace_pinned_classification();
+            c.authorization_scope = scope;
+            let prompt = assembler().assemble_channel(&c, &shared).expect("assemble");
+            assert!(
+                prompt.full.contains(&format!("alice (tg:12345) / {tag}\n")),
+                "{scope:?} is not shown beside the sender"
+            );
+        }
+    }
 }
