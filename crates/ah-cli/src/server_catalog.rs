@@ -1158,6 +1158,7 @@ mod tests {
                 last_failure: None,
                 last_error: error.map(str::to_string),
                 stopped_uploads: 0,
+                open_streams: Default::default(),
             }
         };
         let table = format_server_connections_table(&[
@@ -1220,6 +1221,7 @@ mod tests {
             last_failure: None,
             last_error: None,
             stopped_uploads: 0,
+            open_streams: Default::default(),
         };
         let running = server_connections_json(Some(std::slice::from_ref(&row)));
         assert_eq!(running["daemon"], "running");

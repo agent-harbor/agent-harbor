@@ -287,6 +287,37 @@ carry different policies. A partition is addressed as `<kind>:<partition>`, wher
 the partition is the provider account or mailbox (`llm-chat-history:gemini:alice@corp.example`).
 A partition inherits its source's policy and may only narrow it.
 
+### Who holds the history vault's keys
+
+The history of the `llm-chat-history` source is readable wherever the keys
+that open it are held. The holders:
+
+- **Each host's own keys.** A host's history key and daemon key stay in its
+  OS store, or in the key file its policy allows
+  ([Encrypted-Chat-History-Database.md § Key storage](Encrypted-Chat-History-Database.md#key-storage),
+  [§ Who loads the daemon key](Encrypted-Chat-History-Database.md#who-loads-the-daemon-key)).
+  They never leave the host.
+- **Every device of the user's vault.** Each device enrolled in the vault
+  holds the UMK, which unwraps the vault's identity keys, so each can open a
+  history bundle sealed to the vault
+  ([Encrypted-Chat-History-Database.md § Moving history between devices](Encrypted-Chat-History-Database.md#-moving-history-between-devices-ah-chat-history-export--import),
+  "Recipient: the vault, not a device").
+- **The hub, as a device of the vault** (HSS-AREQ10,
+  [Hub-Synced-Session-Search.md](Hub-Synced-Session-Search.md#hss-areq10-the-hub-joins-the-history-vault-as-a-device)).
+  A hub that indexes synced chats holds the vault's identity keys, opens the
+  sealed bundles it is sent and indexes their chats in plaintext, so it can
+  read every chat synced to it. It refuses a bundle of another vault, and
+  every bundle while its vault is locked or absent, and then writes
+  nothing. At rest the chats it stores are protected only by its disk
+  encryption (LUKS2 under HA). The reads of those chats on the hub are
+  governed as every read of the source is, by authentication, budgets,
+  masking and audit (below). _Approved 2026-12-08 by ZK (does the hub
+  join the history vault as a device)._
+
+Each database key, the hub's included, needs an escrow outside its
+database's directory before any at-rest conversion runs
+([SDS-AREQ15](Encrypted-Chat-History-Database.md#sds-areq15-a-database-key-is-escrowed-outside-its-databases-directory-before-a-conversion-runs)).
+
 ### History adapters on the conversation model
 
 Agent Harbor already models live conversations across networks:

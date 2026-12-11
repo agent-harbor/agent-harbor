@@ -275,6 +275,7 @@ async fn popup_outcome(fixture: &Fixture, log: &mut TestLog, org: &str) -> Strin
         IntentLine::Answer { result, .. } => result.error.map(|e| e.code).unwrap_or_default(),
         IntentLine::Deliver { .. } => "deliver".to_string(),
         IntentLine::DeliverSession { .. } => "deliver-session".to_string(),
+        IntentLine::SwitchAccount { .. } => "switch".to_string(),
         IntentLine::Drop => "drop".to_string(),
     }
 }

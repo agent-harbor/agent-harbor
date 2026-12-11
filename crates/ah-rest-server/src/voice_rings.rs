@@ -53,6 +53,20 @@ pub struct Surface {
     pub label: String,
 }
 
+/// The conversation or session that raises a call request or urgent call,
+/// where the user's confirmed verdict comes back (`specs/Voice-Channel.md`
+/// § The Prepared Call; API.md `origin`): `{ "conversation": "<id>" }` or
+/// `{ "session": "<id>" }`, exactly one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallOrigin {
+    /// A Manager conversation: the confirmed verdict is posted there as a
+    /// Manager turn.
+    Conversation(String),
+    /// A session: the confirmed verdict goes to its owning manager.
+    Session(String),
+}
+
 /// What rings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -109,6 +123,8 @@ pub struct RingDraft {
     pub first_question: Option<String>,
     /// The call brief, kept for the call (Voice-Channel § The call brief).
     pub brief: Option<String>,
+    /// Where the confirmed verdict goes back, when the caller named it.
+    pub origin: Option<CallOrigin>,
 }
 
 /// How a ring ended.
@@ -160,6 +176,14 @@ pub enum RingEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         by: Option<Surface>,
     },
+    /// A call to show on `surface` as its companion display (Show on…,
+    /// WebUI-PRD.md WCALL-AREQ9): the page subscribed as that surface opens it.
+    #[serde(rename_all = "camelCase")]
+    Display {
+        call_id: String,
+        title: String,
+        surface: String,
+    },
 }
 
 /// A change, with the tenant it belongs to.
@@ -206,21 +230,24 @@ struct Ended {
     call_id: Option<String>,
 }
 
-/// The call an answer opened: its ring, its tenant and its surface.
+/// The call an answer opened: its ring, its tenant and its surface, and what
+/// its verdict needs: the ring's title and origin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnsweredCall {
     pub tenant: String,
     pub ring_id: String,
     pub call_id: String,
     pub surface: Surface,
+    pub title: String,
+    pub origin: Option<CallOrigin>,
 }
 
 #[derive(Debug)]
 struct Record {
     ring: Ring,
-    // The brief is held for the call engine (VCP-M1b).
-    #[allow(dead_code)]
+    // The brief is held for the call engine (VCP-M1b) and the call's record.
     brief: Option<String>,
+    origin: Option<CallOrigin>,
     ended: Option<Ended>,
 }
 
@@ -293,6 +320,7 @@ impl RingStore {
                 Record {
                     ring: ring.clone(),
                     brief: draft.brief,
+                    origin: draft.origin,
                     ended: None,
                 },
             );
@@ -359,14 +387,29 @@ impl RingStore {
     }
 
     /// The call the answer to `ring_id` opened, if it was answered.
+    /// The call brief `ring_id` was placed with, if any.
+    pub fn brief(&self, tenant: &str, ring_id: &str) -> Option<String> {
+        let tenants = self.lock();
+        tenants.get(tenant)?.records.get(ring_id)?.brief.clone()
+    }
+
+    /// Where the confirmed verdict of `ring_id` goes back, if it named that.
+    pub fn origin(&self, tenant: &str, ring_id: &str) -> Option<CallOrigin> {
+        let tenants = self.lock();
+        tenants.get(tenant)?.records.get(ring_id)?.origin.clone()
+    }
+
     pub fn answered(&self, tenant: &str, ring_id: &str) -> Option<AnsweredCall> {
         let tenants = self.lock();
-        let ended = tenants.get(tenant)?.records.get(ring_id)?.ended.as_ref()?;
+        let record = tenants.get(tenant)?.records.get(ring_id)?;
+        let ended = record.ended.as_ref()?;
         Some(AnsweredCall {
             tenant: tenant.to_string(),
             ring_id: ring_id.to_string(),
             call_id: ended.call_id.clone()?,
             surface: ended.by.clone()?,
+            title: record.ring.title.clone(),
+            origin: record.origin.clone(),
         })
     }
 
@@ -404,6 +447,19 @@ impl RingStore {
 
     /// A receiver of every change of every tenant's rings (the engine
     /// bridge follows the ends of the rings it prepared).
+    /// Tells the tenant's ring stream to show `call_id` on `surface` (Show on…).
+    /// A surface that is not subscribed now does not get it later.
+    pub fn announce_display(&self, tenant: &str, call_id: &str, title: &str, surface: &str) {
+        let _ = self.events.send(TenantRingEvent {
+            tenant: tenant.to_string(),
+            event: RingEvent::Display {
+                call_id: call_id.to_string(),
+                title: title.to_string(),
+                surface: surface.to_string(),
+            },
+        });
+    }
+
     pub fn changes(&self) -> broadcast::Receiver<TenantRingEvent> {
         self.events.subscribe()
     }
@@ -509,6 +565,7 @@ mod tests {
             why_now: None,
             first_question: None,
             brief: None,
+            origin: None,
         }
     }
 
@@ -655,6 +712,28 @@ mod tests {
             receiver.try_recv().is_err(),
             "the snapshot's ring is not sent again"
         );
+    }
+
+    #[test]
+    fn an_origin_names_exactly_one_conversation_or_session() {
+        assert_eq!(
+            serde_json::from_value::<CallOrigin>(serde_json::json!({ "conversation": "c" })).ok(),
+            Some(CallOrigin::Conversation("c".into()))
+        );
+        assert_eq!(
+            serde_json::from_value::<CallOrigin>(serde_json::json!({ "session": "s" })).ok(),
+            Some(CallOrigin::Session("s".into()))
+        );
+        for refused in [
+            serde_json::json!({}),
+            serde_json::json!({ "conversation": "c", "session": "s" }),
+            serde_json::json!({ "task": "t" }),
+        ] {
+            assert!(
+                serde_json::from_value::<CallOrigin>(refused.clone()).is_err(),
+                "{refused} is refused"
+            );
+        }
     }
 
     #[test]

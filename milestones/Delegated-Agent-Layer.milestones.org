@@ -1464,6 +1464,9 @@
     - [ ] A migration adds the unique partial index =delegated_agent_sessions_live_scope= over live rows (=Provisioning=, =Active=, =Awaiting:*=).
     - [ ] Steps 4-5 of the session lifecycle (lookup, =session_max_concurrent=, =Provisioning= insert) run in one transaction; a request losing the insert appends its inbound to the winner's queue.
     - [ ] The reaper marks a session =Failed= that stays =Provisioning= past the provisioning timeout and hands its queued inbounds to a fresh session.
+    - [ ] That transaction first locks the delegated agent's row (=SELECT … FOR UPDATE= on PostgreSQL, =BEGIN IMMEDIATE= on SQLite), so two new scopes of one agent cannot both pass =session_max_concurrent=.
+    - [ ] Inbounds are stored durably in =delegated_agent_inbounds=, unique on =(delegated_agent_id, delivery_id)=, and marked processed when their turn ends; one server process processes a session's queue under a lease on the session row (=lease_holder=, =lease_expires_at=), and another takes the session over once the lease expires.
+    - [ ] The =Provisioning= row is inserted before step 6 allocates anything: a migration makes =sandbox_handle=, =workspace_path=, =executor_id= and =expires_at= of =delegated_agent_sessions= nullable with the =CHECK= that only a =Provisioning= or =Failed= row may lack them, =DelegatedAgentSession= carries them as =Option=, and step 6 records each resource on the row as it is allocated ([[file:../specs/Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Session lock serialization"]], the paragraph on the =Provisioning= row). Today =get_or_create_session= materializes and provisions first and inserts afterwards, so the scope is not claimed while it provisions. The reaper releases, for a failed =Provisioning= row, exactly the resources it records.
     - [ ] =session_max_messages= is enforced in the same transaction: the accepted inbound increments =message_count= only below the cap; a further inbound is held for the scope, the full session ends with =TerminationReason::MaxMessagesReached= once its queue is drained, and the held inbounds go to a fresh session. Today =reuse_session= increments =message_count= and never compares it, and =MaxMessagesReached= (=crates/ah-delegated-agent-session/src/error.rs=) is never constructed.
 
 *** Verification
@@ -1472,4 +1475,13 @@
       status: pending
     - test_name: session_max_messages_caps_one_session_and_hands_the_rest_to_a_fresh_one
       description: Spec verification point 46. With session_max_messages = 3, five inbounds on one scope (three of them delivered at once) are processed three by session A, which ends with max_messages_reached, and two by a fresh session B. Control: three inbounds leave session A live.
+      status: pending
+    - test_name: concurrent_first_inbounds_on_two_scopes_respect_the_cap
+      description: Spec verification point 47. With one slot left under session_max_concurrent, first inbounds on two new scope_keys released together through two SessionManager instances over one database provision one session; the other inbound is held or refused. Control: with two slots left both provision.
+      status: pending
+    - test_name: the_scope_is_claimed_before_anything_is_provisioned
+      description: With an executor double that blocks in provisioning, a first inbound leaves a Provisioning row for its scope with no executor, sandbox, workspace or expiry while provisioning is under way, and a second inbound on the scope joins its queue. A row with state Active and a NULL sandbox_handle is refused by the database. Killing the process after the sandbox is provisioned and before the workspace is materialized leaves a row the reaper fails, terminating that sandbox and touching no workspace. Control: an uninterrupted first inbound reaches Active with all four fields set.
+      status: pending
+    - test_name: one_lease_holder_processes_an_established_session
+      description: Spec verification point 48. Inbounds for one established session delivered to two SessionManager instances are processed one at a time under one lease; a redelivered delivery_id is processed once; when the holder stops renewing, the other instance takes over after the lease expires. Control: inbounds on two sessions are processed concurrently.
       status: pending

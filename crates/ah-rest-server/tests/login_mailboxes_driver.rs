@@ -79,7 +79,10 @@ impl LoginTransport for ForwardingMailProvider {
             // The provider "mails" its one-time link; the filter forwards it
             // a moment later, so the driver polls an empty mailbox first.
             let link = format!("{}/email/verify?token=mock-email-token", self.provider_base);
-            let mail = login_mail(CLAUDE_SENDER, &link);
+            // The mock provider mails a generic `/email/verify` link, so the
+            // mail comes from a sender with no link shape (Claude's sender
+            // yields only `/magic-link`).
+            let mail = login_mail(NEUTRAL_SENDER, &link);
             let (server, address, forwarded) = (
                 Arc::clone(&self.server),
                 self.address.clone(),
@@ -135,7 +138,7 @@ async fn e2e_email_login_driver_over_login_mailboxes() {
     let request = EmailLoginRequest {
         login_url: format!("{provider_base}/email/login"),
         username: "subscriber@example.test".to_string(),
-        profile: "claude".to_string(),
+        profile: "cursor".to_string(),
         ttl: Some(Duration::from_secs(120)),
         poll_interval: Duration::from_millis(200),
     };

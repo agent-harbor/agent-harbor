@@ -22,7 +22,7 @@ pub mod runtime;
 pub mod watchdog;
 
 pub use context::{
-    CheckpointMode, Instrumented, PERF_TARGET, TaskContext, append_step_histogram,
+    CheckpointMode, Instrumented, PERF_TARGET, TaskContext, append_step_histogram, in_background,
     record_append_step, record_db_checkpoint, record_db_commit, record_fold_commit, record_job,
     record_pool_acquire, record_pool_acquire_timeout, register_collector, set_group_commit_totals,
     time_job,

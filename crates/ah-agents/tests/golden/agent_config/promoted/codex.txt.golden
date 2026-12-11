@@ -1,0 +1,71 @@
+launch arguments:
+  -c
+  model_context_window=200000
+  -c
+  history.persistence="none"
+  -c
+  tools.experimental_request_user_input.enabled=false
+  -c
+  features.multi_agent=false
+  -c
+  web_search="disabled"
+  -c
+  shell_environment_policy.inherit="core"
+  -c
+  shell_environment_policy.exclude=["GITHUB_TOKEN"]
+  --add-dir
+  /opt/shared
+  -c
+  tui.vim_mode_default=true
+  -c
+  hide_agent_reasoning=false
+  -c
+  tui.show_tooltips=false
+  -c
+  tui.collapse_turn_details=true
+  --sandbox
+  workspace-write
+  -c
+  default_permissions="agent-harbor"
+  -c
+  permissions={"agent-harbor" = {"extends" = ":workspace", "filesystem" = {":workspace_roots" = {"**/.env" = "deny"}}}}
+  -c
+  sandbox_workspace_write.network_access=false
+environment:
+files:
+managed-home settings merged key by key:
+report:
+  disabled-tools web-fetch | unsupported | weakening: the bare `deny` rule web-fetch the removal falls back to: bare-tool rules: Codex's rules match shell command prefixes only
+  checkpointing | unsupported | `features.undo` was removed and `ghost_snapshot` is a legacy no-op
+  compaction.threshold | unsupported | the agent takes it as tokens of the launch model's context window, and that window is not recorded for this launch's model
+  compaction.auto | unsupported | Codex has no automatic-compaction switch
+  context-window | delivered | `-c model_context_window=200000`
+  max-turns | unsupported | Codex has no turn limit
+  headless-timeout | unsupported | Codex has no run time limit
+  session-retention-days | unsupported | Codex has no session retention setting
+  prompt-history | delivered | `-c history.persistence="none"`
+  session-titles | unsupported | Codex has no session-title switch
+  ask-user | delivered | `-c tools.experimental_request_user_input.enabled=false`
+  output-style | unsupported | Codex's `personality` is deprecated and no longer selects a style
+  context.read-other-agents | unsupported | Codex has no switch for other agents' files
+  subagent-delegation | delivered | `-c features.multi_agent=false`
+  web-search | delivered | `-c web_search="disabled"`
+  shell | unsupported | Codex has no shell setting
+  shell-timeout-secs | unsupported | Codex has no shell timeout setting
+  tool-environment.inherit | delivered | `-c shell_environment_policy.inherit="core"`
+  tool-environment.exclude | delivered | `-c shell_environment_policy.exclude=["GITHUB_TOKEN"]`
+  additional-directories /opt/shared | delivered | `--add-dir /opt/shared`
+  dangerous-command-guard | unsupported | Codex has no destructive-command confirmation
+  ui.vim-mode | delivered | `-c tui.vim_mode_default=true`
+  ui.show-thinking | delivered | `-c hide_agent_reasoning=false`
+  ui.show-costs | unsupported | Codex has no cost display setting
+  ui.tips | delivered | `-c tui.show_tooltips=false`
+  ui.screen | delivered | holds with no setting: the launcher keeps the session inline
+  ui.transcript-detail | delivered | `-c tui.collapse_turn_details=true`
+  agent-sandbox.enabled | delivered | `--sandbox workspace-write`
+  agent-sandbox.filesystem | delivered | holds with no setting: carried by `--sandbox workspace-write` on the `enabled` line
+  agent-sandbox.denied-paths | delivered | a `[permissions.agent-harbor]` profile (`-c default_permissions="agent-harbor"`, `-c permissions={…}`) with each path `deny`
+  agent-sandbox.network | partial | network allow-list → off: whether a `[permissions]` domain table denies unlisted hosts was not established; `-c sandbox_workspace_write.network_access=false`
+  agent-sandbox.allowed-domains | unsupported | the domains have no form while the network is delivered as off (the agent stays stricter than asked)
+  lsp.enabled | unsupported | Codex has no language-server support
+  lsp.servers.rust-analyzer | unsupported | Codex has no language-server support

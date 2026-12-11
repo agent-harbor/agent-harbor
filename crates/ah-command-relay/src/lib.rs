@@ -52,4 +52,4 @@ pub mod stdio;
 pub mod testing;
 
 pub use protocol::{DetachedIo, OUTPUT_TAIL_BYTES};
-pub use server::{Detachment, TakeoverRefused, TakeoverServer};
+pub use server::{Detachment, TakenOverExit, TakeoverRefused, TakeoverServer};

@@ -87,6 +87,10 @@ mkdir -p "$bin" "${work}/dist"
 cat >"${bin}/rclone" <<'FAKE'
 #!/usr/bin/env bash
 # Fake rclone: records "copyto <dest> <headers...>" and the uploaded content.
+# `lsf` (the script's existence check) lists an empty bucket; the
+# forward-only rule itself is tested against a real rclone tree by
+# tests/windows_update_publish_test.
+for a in "$@"; do [[ "$a" == lsf ]] && exit 0; done
 src="" dst="" headers=()
 for a in "$@"; do
   case "$a" in

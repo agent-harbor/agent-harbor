@@ -611,6 +611,158 @@ async fn a_continued_native_conversation_keeps_the_account_that_served_it() {
     );
 }
 
+/// The opening of a fork child: its own AH session id, the parent's in
+/// `forked_from`, and the device row's inherited `associated_account`.
+fn fork_of(id: &str, parent: &str, hint: &str) -> serde_json::Value {
+    serde_json::json!({
+        "ah_session_id": id, "agent": "claude", "associated_account": hint,
+        "forked_from": parent
+    })
+}
+
+/// ABG-M1 (spec § Which account a session gets, step 2; § Affinity): a fork
+/// child follows its parent's *current* account. A parent bound to `alpha`
+/// is switched to `beta` by a far usage limit; a fork of it, whose device
+/// row still names `alpha` (the row does not follow proxy-side switches),
+/// names the parent in `forked_from` and is bound to `beta` with reason
+/// `session_affinity`, and is served there. Control: a fork of a parent that
+/// never switched lands on that parent's `gamma`, by the same step. (The
+/// control has its own account: with no limit data the gate is unavailable,
+/// so a hint is honoured only below min(cap, 2) live sessions, and the
+/// control's two sessions would otherwise fill `alpha`.)
+#[tokio::test]
+async fn a_fork_after_a_switch_starts_on_the_parents_current_account() {
+    let mut log = TestLog::new("a_fork_after_a_switch_starts_on_the_parents_current_account");
+    let work = tempfile::tempdir().expect("tempdir");
+    let script = Arc::new(Mutex::new(LimitScript::default()));
+    let mut provider =
+        ProviderSim::start_with(work.path(), limited_provider_responder(script.clone())).await;
+    // Each scenario binds at most two sessions to one account, so no hint
+    // here meets its bound (min(cap, 2) while the gate has no limit data).
+    let setup = setup_with(
+        work.path(),
+        &provider,
+        &["alpha", "beta", "gamma"],
+        "[credentials.selection]\nmax-concurrent-per-account = 10\n\
+         [credentials.switching]\nwait-out-session-limit-up-to = \"15m\"\n",
+    )
+    .await;
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+
+    // ---- control: the parent never switched ----
+    let steady = open(&proxy, &ca_pem, hinted_session("fork-steady", "gamma")).await;
+    log.check(
+        steady.account() == "gamma",
+        format!("the steady parent is bound to gamma: {}", steady.json),
+    );
+    let steady_child = open(
+        &proxy,
+        &ca_pem,
+        fork_of("fork-steady-child", "fork-steady", "gamma"),
+    )
+    .await;
+    log.check(
+        steady_child.status == 201
+            && steady_child.account() == "gamma"
+            && steady_child.reason() == "session_affinity",
+        format!(
+            "a fork of a parent that never switched lands on gamma from the parent's record: {} {}",
+            steady_child.status, steady_child.json
+        ),
+    );
+
+    // ---- the parent is switched from alpha to beta ----
+    let parent = open(&proxy, &ca_pem, hinted_session("fork-parent", "alpha")).await;
+    log.check(
+        parent.account() == "alpha",
+        format!("the parent is bound to alpha: {}", parent.json),
+    );
+    script.lock().expect("script").limits.insert(key_of("alpha"), (1, 7200));
+    log.check(
+        call(&proxy, &ca_pem, &parent.auth()).await.status == 200
+            && served_accounts(&mut provider) == vec!["alpha".to_string(), "beta".to_string()],
+        "the parent's far limit on alpha switched it to beta",
+    );
+
+    let child = open(
+        &proxy,
+        &ca_pem,
+        fork_of("fork-parent-child", "fork-parent", "alpha"),
+    )
+    .await;
+    log.check(
+        child.status == 201 && child.account() == "beta" && child.reason() == "session_affinity",
+        format!(
+            "the fork starts on the parent's current account beta, not the device hint's alpha: \
+             {} {}",
+            child.status, child.json
+        ),
+    );
+    log.check(
+        call(&proxy, &ca_pem, &child.auth()).await.status == 200
+            && served_accounts(&mut provider) == vec!["beta".to_string()],
+        "the fork is served on beta",
+    );
+}
+
+/// ABG-M1 mixed rollout, the proxy's side: an opening that carries a field
+/// this proxy does not know (what a proxy older than `forked_from` sees) is
+/// refused `400 remote_proxy_invalid_capture_session_request` before anything
+/// is issued: no capture session is created, so no binding counts against any
+/// account's bound. Control: the same opening without the field is issued.
+#[tokio::test]
+async fn an_opening_with_an_unknown_field_is_refused_and_opens_nothing() {
+    let mut log = TestLog::new("an_opening_with_an_unknown_field_is_refused_and_opens_nothing");
+    let work = tempfile::tempdir().expect("tempdir");
+    let provider = ProviderSim::start(work.path()).await;
+    let setup = setup_with(work.path(), &provider, &["alpha"], "").await;
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+    let sessions_dir = setup.state_dir.join("capture-sessions");
+    let count = || std::fs::read_dir(&sessions_dir).map(|dir| dir.count()).unwrap_or(0);
+    let before = count();
+
+    let refused = open(
+        &proxy,
+        &ca_pem,
+        serde_json::json!({
+            "ah_session_id": "from-a-newer-device", "agent": "claude",
+            "associated_account": "alpha", "a_field_from_the_future": "parent-1"
+        }),
+    )
+    .await;
+    log.check(
+        refused.status == 400
+            && refused.json["error"] == "remote_proxy_invalid_capture_session_request",
+        format!(
+            "an unknown field is refused as invalid: {} {}",
+            refused.status, refused.json
+        ),
+    );
+    log.check(
+        count() == before,
+        format!(
+            "the refused opening created no capture session ({before} before, {} after)",
+            count()
+        ),
+    );
+
+    let issued = open(
+        &proxy,
+        &ca_pem,
+        hinted_session("from-a-newer-device", "alpha"),
+    )
+    .await;
+    log.check(
+        issued.status == 201 && count() == before + 1,
+        format!(
+            "control: the same opening without the field is issued: {}",
+            issued.json
+        ),
+    );
+}
+
 /// A base-URL Messages request of the conversation `conversation` whose
 /// body is `body`.
 async fn call_in_conversation_with(
@@ -3243,4 +3395,87 @@ async fn a_limit_without_a_permitted_alternate_is_passed_on_and_counted() {
         format!("metrics has {line:?}"),
     );
     check_build(&mut log, &status);
+}
+
+/// Move `capture_session_id`'s issue time in its `session.json` back by
+/// `hours`, as if the session had been issued that long ago.
+fn backdate_issue(setup: &ProxySetup, capture_session_id: &str, hours: i64) {
+    let path = setup
+        .state_dir
+        .join("capture-sessions")
+        .join(capture_session_id)
+        .join("session.json");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("session.json")).expect("json");
+    let issued: chrono::DateTime<chrono::Utc> =
+        serde_json::from_value(record["created_at"].clone()).expect("created_at");
+    record["created_at"] =
+        serde_json::to_value(issued - chrono::Duration::hours(hours)).expect("created_at");
+    std::fs::write(&path, serde_json::to_vec_pretty(&record).expect("json")).expect("write");
+}
+
+/// A non-inference request through `auth`'s capture session (the provider's
+/// model list): it binds, and after a restart reloads, the session, and is
+/// no inference.
+async fn call_models(proxy: &ProxyProcess, ca_pem: &str, auth: &str) -> HttpResponse {
+    let request = format!(
+        "GET /p/{PROVIDER_HOST}/v1/models HTTP/1.1\r\nHost: {PUBLIC_NAME}\r\nProxy-Authorization: {auth}\r\nx-api-key: {PLACEHOLDER}\r\n\r\n"
+    );
+    fetch(proxy.addr(), ca_pem, &request).await
+}
+
+/// EWS14 `test_last_inference_at_survives_a_restart` (MAS-AREQ10): a
+/// restarted proxy that reloads a session counts it by its persisted last
+/// inference, not by the reload. Both sessions were issued 5 hours ago (past
+/// the 30-minute grace); one made an inference before the restart, the
+/// other only non-inference requests. After the restart both are reloaded by
+/// a non-inference request: only the first is live load. (Before EWS14 both
+/// counted: a reload is a use.)
+///
+/// Mocks: the simulated provider (`ProviderSim`), as in every test of this
+/// file; the proxy, its state directory and the restart are real.
+#[tokio::test]
+async fn test_last_inference_at_survives_a_restart() {
+    let mut log = TestLog::new("test_last_inference_at_survives_a_restart");
+    let work = tempfile::tempdir().expect("tempdir");
+    let provider = ProviderSim::start(work.path()).await;
+    let mut setup = setup_with(work.path(), &provider, &["alpha"], "").await;
+    enable_admin_surface(&mut setup, work.path());
+    let proxy = setup.start(&mut log, "first").await;
+    let ca_pem = setup.ca_pem();
+    let live_line = |n: u32| {
+        format!("ah_llm_proxy_account_live_sessions{{agent=\"claude\",account=\"alpha\"}} {n}")
+    };
+
+    let working = open(&proxy, &ca_pem, session("infer-1")).await;
+    let waiting = open(&proxy, &ca_pem, session("infer-2")).await;
+    log.check(
+        working.status == 201 && waiting.status == 201 && working.account() == "alpha",
+        "both sessions are issued on alpha",
+    );
+    log.check(
+        call(&proxy, &ca_pem, &working.auth()).await.status == 200,
+        "the working session's inference is answered",
+    );
+    let models = call_models(&proxy, &ca_pem, &waiting.auth()).await;
+    log.line(format!("non-inference answer: {}", models.status));
+
+    drop(proxy);
+    backdate_issue(&setup, &working.id(), 5);
+    backdate_issue(&setup, &waiting.id(), 5);
+    let proxy = setup.start(&mut log, "second").await;
+    for opened in [&working, &waiting] {
+        let answer = call_models(&proxy, &ca_pem, &opened.auth()).await;
+        log.check(
+            answer.status != 407 && answer.status != 401,
+            format!("reloaded by a non-inference request: {}", answer.status),
+        );
+    }
+    let metrics = admin_get(&proxy, &ca_pem, "metrics").await;
+    let text = metrics.body_text();
+    log.line(format!("metrics:\n{text}"));
+    log.check(
+        text.lines().any(|line| line == live_line(1)),
+        "only the session whose inference survived the restart is live load",
+    );
 }

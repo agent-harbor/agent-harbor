@@ -170,11 +170,8 @@ async fn the_packaged_cms_policy_passes_reads_refuses_deletion_and_holds_publica
         ),
     };
 
-    let interceptor = Interceptor::new(
-        "cms-social-publisher",
-        policy.clone(),
-        Some(SESSION.to_string()),
-    );
+    let interceptor =
+        Interceptor::new("cms-social-publisher", policy.clone(), SESSION).expect("a session");
     let (mut agent_writes, proxy_reads) = tokio::io::duplex(1 << 20);
     let (proxy_writes, agent_reads) = tokio::io::duplex(1 << 20);
     let arguments = [

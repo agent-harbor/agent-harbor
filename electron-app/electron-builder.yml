@@ -69,7 +69,7 @@ afterPack: ./build-resources/afterPack.cjs
 # CLI on the Path of the install scope (WQ8).
 # `.cjs` because electron-app/package.json is `type: module` and the hook is
 # CommonJS. This key is ignored by every non-MSI target.
-msiProjectCreated: ./build-resources/msiWinFsp.cjs
+msiProjectCreated: ./build-resources/msiProject.cjs
 
 # macOS configuration
 # We build arch-specific bundles (one for arm64, one for x64) rather than
@@ -451,6 +451,17 @@ win:
       to: cli/ah-mcp-connector.exe
       filter:
         - '**/*'
+    # The updater's helper (BPP-M2u; specs/Packaging.md, "Windows Updates"):
+    # the app runs it from here to check channel 3 and to stage a private
+    # copy of itself, which applies the update from outside this directory.
+    - from: ../target/x86_64-pc-windows-msvc/release/ah-update-helper.exe
+      to: cli/ah-update-helper.exe
+      filter:
+        - '**/*'
+    - from: ../target/aarch64-pc-windows-msvc/release/ah-update-helper.exe
+      to: cli/ah-update-helper.exe
+      filter:
+        - '**/*'
     - from: ../target/x86_64-pc-windows-msvc/release/agentharborfs-winfsp-host.exe
       to: cli/agentharborfs-winfsp-host.exe
       filter:
@@ -507,8 +518,10 @@ msi:
   oneClick: false
   createDesktopShortcut: always
   createStartMenuShortcut: true
-  # WinFsp prerequisite detection is injected into the WiX project by the
-  # top-level `msiProjectCreated: build-resources/msiWinFsp.cjs` hook above.
+  # WinFsp prerequisite detection, the CLI on Path and the package guard
+  # (MSIRESTARTMANAGERCONTROL=Disable and AhRefuseWhileRunning, BPP-M2u) are
+  # injected into the WiX project by the top-level
+  # `msiProjectCreated: build-resources/msiProject.cjs` hook above.
   # The MSI cannot reference a custom .wxs directly (electron-builder uses a
   # fixed template), so the hook patches the generated project.wxs at build
   # time. The check is non-fatal — it warns the user with the winfsp.dev URL

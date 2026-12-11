@@ -278,6 +278,9 @@ fn build_agy_env_and_cmd(
         ah_bin.display().to_string(),
         "agent".into(),
         "start".into(),
+        // Unsandboxed, as `ah agent start` was by default before Sandbox
+        // Profiles SBP-M3: this test compares screens, not sandboxes.
+        "--no-sandbox".into(),
         "--agent".into(),
         "agy".into(),
         "--model".into(),

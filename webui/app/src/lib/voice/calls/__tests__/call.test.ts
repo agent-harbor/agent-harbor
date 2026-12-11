@@ -199,12 +199,49 @@ describe('createCallVM', () => {
     dispose();
   });
 
+  it("reads a verdict's confidence as the engine sends it: its level and its turns", () => {
+    expect(
+      parseCallEvent(
+        'verdict',
+        '{"n":1,"state":"to_confirm","text":"v","confidence":{"level":"medium","turns":[1,3]}}',
+      ),
+    ).toMatchObject({ event: 'verdict', confidence: 'medium', confidenceTurns: [1, 3] });
+  });
+
   it('a later verdict for the same item replaces the earlier one', () => {
     const { call, vm, dispose } = vmOver({ events: [] });
     call.emit({ event: 'verdict', n: null, state: 'written', text: 'first' });
     call.emit({ event: 'verdict', n: null, state: 'confirmed', text: 'first' });
     call.emit({ event: 'verdict', n: 2, state: 'written' });
     expect(vm.verdicts().map(v => `${v.n}:${v.state}`)).toEqual(['null:confirmed', '2:written']);
+    dispose();
+  });
+
+  it('vcp_1e_answers_a_verdict_and_keeps_the_hubs_answer', async () => {
+    const { call, vm, dispose } = vmOver({ events: [] });
+    call.emit({ event: 'verdict', n: 1, state: 'to_confirm', text: 'Hold the branch.' });
+    await vm.answerVerdict(1, 'confirm');
+    expect(call.log).toContain('verdict call-1 1 confirm');
+    expect(vm.verdicts()).toEqual([{ n: 1, state: 'confirmed', text: 'Hold the branch.' }]);
+    expect(vm.verdictBusy()).toBeUndefined();
+    dispose();
+  });
+
+  it('vcp_1e_an_edited_verdict_is_sent_with_its_text', async () => {
+    const { call, vm, dispose } = vmOver({ events: [] });
+    call.emit({ event: 'verdict', n: 1, state: 'to_confirm', text: 'Hold.' });
+    await vm.answerVerdict(1, 'confirm', 'Hold until Monday.');
+    expect(call.log).toContain('verdict call-1 1 confirm edited');
+    expect(vm.verdicts()[0]).toEqual({ n: 1, state: 'confirmed', text: 'Hold until Monday.' });
+    dispose();
+  });
+
+  it('a refused answer leaves the verdict as it was, and says why', async () => {
+    const { call, vm, dispose } = vmOver({ events: [], verdictAnswerFails: true });
+    call.emit({ event: 'verdict', n: 1, state: 'to_confirm', text: 'Hold.' });
+    await vm.answerVerdict(1, 'discard');
+    expect(vm.verdicts()[0]?.state).toBe('to_confirm');
+    expect(vm.verdictError()).toBe('The hub did not answer.');
     dispose();
   });
 

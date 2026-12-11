@@ -88,17 +88,14 @@ on the cheap stages.
 
 To run an agent in it, see
 [how-to-run-codex-in-the-agent-harbor-vm.md](how-to-run-codex-in-the-agent-harbor-vm.md).
-The image is also reachable directly:
+To poke at the image directly, open a shell in a throwaway clone of it
+([`ah vm shell`](../../specs/CLI/vm.md#ah-vm-shell-sc4)); the clone is
+deleted when the shell exits, so the image itself is never modified:
 
 ```sh
-tart run --no-graphics ah-macos-tahoe-agent-harbor &
-sleep 30
-TART_IP=$(tart ip ah-macos-tahoe-agent-harbor)
-sshpass -p admin ssh \
-  -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-  admin@${TART_IP} \
-  "cd ~/agent-harbor && nix develop --command which cargo"
-tart stop ah-macos-tahoe-agent-harbor
+ah vm shell ah-macos-tahoe-agent-harbor --user admin
+# inside the VM:
+cd ~/agent-harbor && nix develop --command which cargo
 ```
 
 ## Troubleshooting

@@ -1,0 +1,70 @@
+#+TITLE: The Subcrates-Pattern spec teaches ah-fs-snapshots facade crates that were removed in May
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-fs-snapshots/ (ah_fs_snapshots crate, its zfs / btrfs features)
+  :spec: =specs/Subcrates-Pattern.md= "Facade Crate Usage", "Automatic Feature Resolution"
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  There are no facade crates for =ah-fs-snapshots=. Commit =6dd30e2c07=
+  (2026-05-01, "refactor(fs-snapshots): remove per-provider facade crates")
+  deleted =crates/ah-fs-snapshots-zfs/=, =crates/ah-fs-snapshots-btrfs/= and
+  =crates/ah-fs-snapshots-git/=. Its message says "All consumers now import
+  directly from ah-fs-snapshots".
+
+  Today the monolith alone carries the backends, gated by its own features
+  (=crates/ah-fs-snapshots/Cargo.toml= =[features]=: =zfs = []=,
+  =btrfs = []=). =crates/ah-fs-snapshots/src/lib.rs:121@421bab188b= exports
+  =ZfsProvider= from the monolith under =#[cfg(all(feature = "zfs", unix))]=.
+  Consumers turn the features on directly, e.g.
+  =crates/ah-cli/Cargo.toml:342@421bab188b=
+  (=zfs = ["ah-fs-snapshots/zfs", ...]=).
+
+  The workspace version is =0.6.19= (=Cargo.toml:544@421bab188b=), not =0.1=.
+
+* Expected
+  =specs/Subcrates-Pattern.md:51-62@421bab188b= ("Facade Crate Usage") tells a
+  reader to depend on =ah-fs-snapshots-zfs = "0.1"= and to write
+  =use ah_fs_snapshots_zfs::ZfsProvider;=.
+  =specs/Subcrates-Pattern.md:65-78@421bab188b= ("Automatic Feature
+  Resolution") shows =ah-fs-snapshots-zfs= and =ah-fs-snapshots-btrfs=
+  enabling the monolith's features.
+
+  The spec was last changed on 2026-09-18, after the crates were removed. It
+  still uses them as its only worked example. =milestones/R4.status.md:64=
+  also still says the =ah-fs-snapshots-*= crates were restructured as
+  monolith + facades.
+
+  Either the spec's example moves to a family that still has facades (the
+  =ah-agents= monolith with =ah-agent-claude= / =ah-agent-codex=, see
+  =crates/ah-agent-claude/Cargo.toml=), or it records that =ah-fs-snapshots=
+  dropped its facades and why.
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  None found. Searched =issues/= for "facade" and "Subcrates" and the
+  =audit-claim= ledger for "facade|Subcrates". Milestones that still cite the
+  facades: =milestones/MVP.status.md:92=, =milestones/R4.status.md:64=.
+
+* Confirmation
+  Not yet confirmed. To reproduce:
+  - =ls crates | grep fs-snapshots= lists only =ah-fs-snapshots=,
+    =ah-fs-snapshots-daemon= and =ah-fs-snapshots-traits=.
+  - Add =ah-fs-snapshots-zfs = { path = "crates/ah-fs-snapshots-zfs" }= to a
+    scratch crate, as the spec shows. =cargo metadata= fails: no such package.
+  - =git show --stat 6dd30e2c07= shows the deletion.
+  As a doc check: every crate named in a dependency line or =use= path of
+  =specs/Subcrates-Pattern.md= must be a workspace member; it fails today on
+  =ah-fs-snapshots-zfs= and =ah-fs-snapshots-btrfs=. Control: the monolith
+  =ah-fs-snapshots= and the =ah-agent-claude= facade pass the same check.

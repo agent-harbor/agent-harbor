@@ -910,6 +910,14 @@ secretsFile = lib.mkOption {
 };
 ```
 
+> [!WARNING]
+> The init-script and `EnvironmentFile` steps below do not give a role a
+> password: nothing turns the environment file into the
+> `app.agent_harbor_password` setting, and a role that already exists is never
+> updated. The application role needs no password. The module's design is
+> [`nix/nixos-modules/README.md` § PgBouncer authentication](../nix/nixos-modules/README.md#pgbouncer-authentication),
+> which also covers TCP roles and password rotation.
+
 Update init script to use secrets:
 
 ```sql
@@ -1433,6 +1441,13 @@ This NixOS module is **NOT approved for production deployment** in its current s
 ## Appendix A: Remediation Patch
 
 ### Quick Fix Patch for Critical Issues
+
+> [!WARNING]
+> The PgBouncer and PostgreSQL authentication hunks below are not a complete
+> login path: the pool gets `scram-sha-256` with no verifier source, and the
+> application role has no password. Do not apply them. The module's
+> authentication design is
+> [`nix/nixos-modules/README.md` § PgBouncer authentication](../nix/nixos-modules/README.md#pgbouncer-authentication).
 
 ```diff
 diff --git a/nix/nixos-modules/ah-postgresql.nix b/nix/nixos-modules/ah-postgresql.nix

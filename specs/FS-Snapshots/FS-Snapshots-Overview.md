@@ -15,7 +15,10 @@ Adaptations vs the legacy plan:
 - AgentHarborFS provides copy-on-write branches and path-preserving views
   on Linux (FUSE), macOS (FSKit) and Windows (WinFsp). On Linux, ZFS and
   Btrfs are also native CoW providers, and path preservation uses mount
-  namespaces and binds. ZFS on macOS is experimental (§ "Providers by
+  namespaces and binds for all three: an AgentHarborFS branch made through
+  the kernel transport is bound over the source path as a ZFS or Btrfs clone
+  is, so a direct launch's agent and the session's workspace tools see it at
+  the repository's own path. ZFS on macOS is experimental (§ "Providers by
   platform").
 
 ## Abstractions
@@ -117,7 +120,7 @@ Decided by Zahary Karadjov on 2026-11-20.
 | ------------------------------------ | ------------------ | -------------------------------------- | ------------------ |
 | ZFS (through the snapshots daemon)   | supported          | experimental, hidden (explicit opt-in) | not available      |
 | Btrfs (through the snapshots daemon) | supported          | not available                          | not available      |
-| AgentHarborFS, kernel transport      | supported (FUSE)   | supported (FSKit; FUSE-T fallback)     | supported (WinFsp) |
+| AgentHarborFS, kernel transport      | supported (FUSE)   | supported (FSKit); FUSE experimental   | supported (WinFsp) |
 | AgentHarborFS, interpose mode        | experimental       | experimental                           | experimental       |
 | Git                                  | supported (no CoW) | supported (no CoW)                     | supported (no CoW) |
 
@@ -128,7 +131,11 @@ covers agent workspaces, starting points, and session subsets
 An experimental cell is never picked by `auto` unless this section says so.
 Interpose is used only when named
 (`--fs-snapshots agentharborfs-interpose`), or on macOS as the transport
-when FSKit is unavailable.
+when FSKit is unavailable. On macOS, FUSE (FUSE-T or macFUSE) is an
+experimental transport for differential diagnosis and performance
+comparisons only: it is used only when named
+(`--fs-snapshots agentharborfs-fuse`), it is not part of the product for end
+users, and its test coverage may be more limited (operator, 2026-12-07).
 
 Two execution environments change what `auto` selects. Both were approved by
 Zahary Karadjov on 2026-11-21 (G6 v5, D7″ and D10).
@@ -295,6 +302,31 @@ REST executor tells an agent it launches `--continuous-snapshots off` when it
 names a provider only to prepare an overlay (`--continuous-snapshots on|off`
 is a hidden orchestrator override on `ah agent start`).
 
+The decision is recorded on the session's workspace record as
+`continuousSnapshots` (`on` or `off`;
+[CLI/README.md § Session Workspace Recording](../CLI/README.md#session-workspace-recording)).
+A launcher records its own launch's decision, the one it exports as
+`AH_CONTINUOUS_SNAPSHOTS`, only when the record holds none yet; the REST server
+records it for a session it creates from a request, `on` when the request
+names a provider in `snapshot_provider`, and the agent its executor then
+launches (`--continuous-snapshots off`, which only keeps the agent's own hook
+quiet) does not overwrite it. A record with no `continuousSnapshots` key is
+off.
+
+For the REST server's automatic per-event snapshots, `on` is necessary, not
+sufficient: the server takes them only for a session it created itself from a
+request whose record says `on`. A session whose launch recorded its own
+workspace — a direct launch on ZFS, Btrfs or AgentHarborFS, a `--branch`
+launch, an ACP launch in place or in a clone — takes its continuous snapshots
+through its own hook when it opted in, and the server takes none for it.
+Whether the server created a session is a fact of the session, persisted with
+it; a session persisted without it counts as not created by the server. The
+server never infers the decision from the recorded `snapshotProvider`, which
+names the provider that made the workspace
+(`zfs|btrfs|agentharborfs|git|disable`), so a session whose provider was
+selected only to prepare its workspace (an `auto` that picked one) is not
+snapshotted.
+
 What an opted-out launch does, and does not do:
 
 - It installs **no per-tool-call snapshot hook**. The turn-boundary hooks
@@ -355,8 +387,8 @@ Auto detection evaluates all available providers and picks the highest‑scoring
    enabled.
 2. Btrfs subvolume: cow-overlay through subvolume snapshot + bind. Linux
    only.
-3. AgentHarborFS: cow-overlay on Linux (FUSE), macOS (FSKit, FUSE-T
-   fallback) and Windows (WinFsp). It scores as preferred when its host can
+3. AgentHarborFS: cow-overlay on Linux (FUSE), macOS (FSKit) and Windows
+   (WinFsp). It scores as preferred when its host can
    be brought up for the path, and below Git otherwise. Interpose mode is
    experimental on all three, and on a host and in a VM guest it is
    considered only when named. In a devcontainer it is the provider of the
@@ -393,9 +425,10 @@ The trait intentionally omits loosely‑typed `opts` maps. Common behavior is ca
 Before launching a local agent session, AH writes session workspace information to the local state DB (see State Persistence):
 
 - Selected `provider` (zfs|btrfs|agentharborfs|git|disable) and `workingCopy` mode
-- `workspace_path` (when applicable)
+- `workspace_path` (when applicable): where the agent's processes run — the source path for a working copy bound over it, with the working copy's own path recorded beside it
+- `continuousSnapshots` (`on|off`), the launch's opt-in decision (§"Continuous snapshots are opt-in")
 - `cleanup_token` (for robust teardown)
-- Provider details in metadata JSON; for Git this includes the shadow repo/worktree base directory
+- Provider details in metadata JSON; for Git this includes the shadow repo/worktree base directory; for AgentHarborFS, the branch id and the `transport` the branch was made through
 
 This record is created before the agent process starts and updated as snapshots/branches are created (rows in `fs_snapshots`).
 
@@ -571,6 +604,11 @@ The paths below show **production** locations (no `AH_DEV_MODE`). In dev mode, a
     The socket is `root:agent-harbor` mode `0660` in a `root`-owned `0750` directory:
     connecting grants root-level snapshot, clone and mount operations on the daemon's
     allowlisted datasets, so only members of the dedicated `agent-harbor` group may.
+  - Every member may use every allowlisted dataset. Scoping each allowlisted dataset
+    to the users and groups that may use it, identified by the socket's peer
+    credentials, is planned in
+    [Privileged-Daemon.md § Per-principal ZFS dataset scoping](../Sandboxing/Privileged-Daemon.md#per-principal-zfs-dataset-scoping)
+    `[status:approved]`; the group stays the gate for connecting.
   - Deliberately not `/run/agent-harbor`, which the enrollment daemon owns.
 - Daemon socket (user-started daemon): `/run/user/{uid}/agentharborfsd/ah-fs-snapshots-daemon`
   - Or: `$XDG_RUNTIME_DIR/agentharborfsd/ah-fs-snapshots-daemon`

@@ -1,0 +1,98 @@
+#+TITLE: =ah spec|plan|research refine= and =consolidate= take no =--detach= and publish no =session.finished= for the campaign
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor @ 5147f92abbd3
+  :area: crates/ah-cli/src/spec.rs (SpecRefineArgs), crates/ah-cli/src/plan.rs, crates/ah-cli/src/research_cmd.rs, crates/ah-cli/src/exec_cmd.rs, specs/CLI/ai-workflow.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign batch s31001 (cluster cov-agent-harbor-ah-lib-skills, snapshot c396eaabe5a8), 2026-12-06
+  :END:
+
+* Observed
+
+  The =new= forms and =ah implement= are launching commands: they carry
+  =DetachFlags= and run through =crate::detach::run_detachable=, which stores
+  the run's report and publishes one =session.finished= for the run, detached or
+  not (=crates/ah-cli/src/detach.rs= module documentation: "the stored report,
+  one `session.finished`, branch collection, and teardown").
+
+  The lifecycle subcommands =refine= and =consolidate= of =ah spec=, =ah plan=
+  and =ah research= all reach =SpecRefineArgs::run= (through =into_spec_refine=
+  for plan and research). =SpecRefineArgs= has no =detach= field, and its run
+  hands the campaign to =crate::exec_cmd::ExecArgs::for_workflow=, which never
+  calls =run_detachable= and never publishes =session.finished=. A supervisor
+  that launches =ah spec refine= therefore gets no completion notification for
+  the campaign, only for the inner reviews it runs, while
+  =ah-lib/skills/agentic-development/Phase-Workflows.md= sends every phase
+  command's caller to the notification channel.
+
+* Expected
+
+  =specs/CLI/ai-workflow.md=, the =--detach / --no-detach= entry of =ah
+  research=, =ah spec= and =ah plan=: "`refine` and `consolidate` take the same
+  flags; `status`, a read-only query, never detaches. A run in either mode
+  publishes one `session.finished` for the whole campaign once its report is
+  stored."
+
+* Evidence
+
+  Measured by search at =5147f92abbd3= (=origin/agents=):
+
+  #+begin_example
+  $ awk 'NR>274 && /^}/ {print NR; exit}' crates/ah-cli/src/spec.rs   # end of SpecRefineArgs
+  462
+  $ awk 'NR>=274 && NR<=462' crates/ah-cli/src/spec.rs | grep -c -i detach
+  0
+  $ grep -n "run_detachable" -r crates/ah-cli/src
+  crates/ah-cli/src/implement.rs:344:        crate::detach::run_detachable(work, self.run_in_this_process(repo_root, config, ah_lib))
+  crates/ah-cli/src/spec.rs:1387:        crate::detach::run_detachable(work, self.run_in_this_process(config, ah_lib)).await
+  crates/ah-cli/src/agent_launchers.rs:3927:        crate::detach::run_detachable_or_view(
+  crates/ah-cli/src/task.rs:1631:        crate::detach::run_detachable(
+  crates/ah-cli/src/plan.rs:737:        crate::detach::run_detachable(work, self.run_in_this_process(config, ah_lib)).await
+  $ grep -c "session.finished\|run_detachable\|publish_finished" crates/ah-cli/src/exec_cmd.rs
+  0
+  $ ah --version
+  ah 0.6.22-dev (channel release)
+  $ ah spec refine --help | grep -c -- '--detach'
+  0
+  $ ah spec new --help | grep -c -- '--detach'
+  2
+  #+end_example
+
+  =spec.rs:1387= is =SpecNewArgs::run=; =plan.rs:737= is the =new= form of =ah
+  plan=. =SpecRefineArgs::run= (=spec.rs= from line 1463) calls
+  =ExecArgs::for_workflow= at its lines 128 and 156 of that block.
+
+  The finding was checked by an independent reader at the same commit, who
+  upheld it for =refine= and noted that =new= and =implement= are covered.
+
+* Suggested direction
+
+  Thread =DetachFlags= through =SpecRefineArgs= and the two =into_spec_refine=
+  wrappers (not =status=), and run the campaign through =run_detachable= so it
+  registers its session, stores its report and publishes the one
+  =session.finished=. This is the follow-up
+  =milestones/2026-10-01-agentic-ux-improvements.milestones.org= names under
+  "Known testing limitations" ("Left as follow-up rather than done badly").
+
+* Related
+
+  - =milestones/2026-10-01-agentic-ux-improvements.milestones.org= (M4, Known
+    testing limitations: the lifecycle subcommands do not carry the flags).
+  - =specs/Auto-Daemonization.md= § "Choosing foreground or detached".
+
+* Confirmation
+
+  Demonstrated by the search above (the subcommands have no flag and no
+  completion publisher). The regression test owed by the fix: in
+  =tests/e2e-tests/launcher-commands/tests/launcher_detach.rs=, extend the
+  twelve-command matrix with =ah spec refine --detach=, =ah plan refine
+  --detach= and =ah research refine --detach= against a stub workflow that
+  converges in one round, and assert that each prints detached coordinates and
+  that the launching queue receives exactly one =session.finished= for the
+  campaign's session after its report is stored; the control is =ah spec new
+  --detach= in the same harness. Today =--detach= is not an option of the three
+  subcommands (the =--help= count above).

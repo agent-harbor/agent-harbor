@@ -1,0 +1,57 @@
+#+TITLE: ah extensions install has no --force flag; it also enables the Extension, which the spec does not say
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/extensions/commands.rs= (=ExtensionsCommands::Install=)
+  :spec: =specs/CLI/extensions.md= "ah extensions install"
+  :kind: gap
+  :severity: medium
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =Install= (crates/ah-cli/src/extensions/commands.rs:215-233@0abed1535a) declares =spec=,
+  =--from=, =--marketplace=, =--scope= (default =user=) and =--yes=. There is no =--force=. The
+  dispatch (commands.rs:357-383@0abed1535a) calls =manage::install_extra(&config.paths, &spec, from,
+  scope.into(), marketplace, &policy)= and reports "installed and added to" the default set at the
+  scope, i.e. install also enables the Extension in the config file of =--scope=.
+
+* Expected
+
+  specs/CLI/extensions.md:117-126@0abed1535a ("ah extensions install"):
+
+  #+begin_example
+  ah extensions install <NAME[@VERSION]> [OPTIONS]
+    Fetch a signed Extension from the Marketplace registry, verify its signature against
+    configured trust anchors, and add it to the local cache.
+  OPTIONS
+    --from <PATH>                Install from a local source package or directory
+    --force                      Re-download and build even if already present in cache
+  #+end_example
+
+  The spec documents =--force= and says install adds to the local cache only; it documents neither
+  =--marketplace=, =--scope=, =--yes= nor the enablement side effect.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  =grep -n 'force' crates/ah-cli/src/extensions/commands.rs= returns nothing. No issue or milestone
+  records it. Inferred from code reading, not run.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah extensions install NAME --force= exits 2 ("unexpected argument '--force'"). Pin
+  =ah extensions install= in =COMMANDS= of =crates/ah-cli/tests/cli_doc_flag_parity.rs=; it fails
+  on =--force= (documented, not accepted) and on =--marketplace=/=--scope=/=--yes= (accepted, not
+  documented).

@@ -639,6 +639,9 @@ struct Parent {
 }
 
 async fn parent(env: &Env, log: &mut FailureLog) -> Parent {
+    // The real import output: `ah session import` writes the account
+    // handoff of a session with no account as frame 2 (FM2 Spec Changes
+    // record 24), so the parent is seeded from as converted.
     let (native, ahr, import) = import_parent(env, log);
     let server = start_server().await;
     let id = archived_session_fixture::upload_imported(

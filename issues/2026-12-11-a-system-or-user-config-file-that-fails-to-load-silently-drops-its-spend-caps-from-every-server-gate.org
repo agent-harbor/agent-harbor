@@ -1,0 +1,84 @@
+#+TITLE: A system or user config file that fails to load silently drops its spend caps from every server gate
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/spend_dispatch.rs (scope_caps); crates/ah-rest-server/src/budget.rs (spend_file_documents)
+  :spec: =specs/Spend-Circuit-Breakers.md= "Layered Precedence and Monotonic Tightening" (item 1, strict schema validation)
+  :severity: high
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  - =spend_file_documents= (=crates/ah-rest-server/src/budget.rs:1408-1447@56b0a9b1b7=)
+    reads each file layer with =config_core::loader::read_layer=. When a
+    layer does not load it only adds a note and skips the document:
+    =Err(error) => notes.push(format!("{}: NOT READ ({error:?})", layer.label()))=
+    (line 1438).
+  - =read_layer= (=crates/config-core/src/loader.rs:171-174@56b0a9b1b7=) runs
+    the schema check of =parse_layer= (lines 183-220). Any schema fault in the
+    file makes the whole layer =Invalid=: a misspelled =[spend]= key (the
+    schema carries the typed =spend= section), a retired =[extras]= key, or any
+    other invalid key.
+  - =scope_caps= (=crates/ah-rest-server/src/spend_dispatch.rs:455-464@56b0a9b1b7=),
+    the one place the server resolves the caps of every gate, discards those
+    notes: =let (mut documents, _notes) = budget::spend_file_documents(&paths);=.
+    The skipped layer's =[spend]= caps, =[spend.departments.*]= caps and
+    =[[org.roles]]= budgets are then absent, and resolution succeeds with
+    whatever the other layers set.
+  - =scope_caps= feeds the dispatch gate (=admit_dispatch=, line 1022), the
+    approval's policy ceiling (=policy_ceiling=, line 1091),
+    =session_turn_gate= (line 1206), the release worker
+    (=budget_release::blocking_cap=,
+    =crates/ah-rest-server/src/budget_release.rs:83-115@56b0a9b1b7=, via
+    =session_turn_gate=), the paused-process retirer
+    (=budget_pause.rs:417=) and the breaker escalator
+    (=workspace_breaker_escalation.rs:697=).
+  - Only task creation refuses such a layer
+    (=refuse_misspelled_spend_policy=, =budget.rs:1736-1751=, =400=).
+
+* Expected
+  =specs/Spend-Circuit-Breakers.md:292-297@56b0a9b1b7= (§ Layered Precedence
+  and Monotonic Tightening, item 1): "Just as =TaskBudget= ... refuses
+  misspelled keys so a typo never silently produces an uncapped task, a
+  malformed =[spend]= block refuses config resolution rather than falling
+  back to unlimited spend."
+
+  A layer that cannot be read must fail the admission closed, as the
+  module's own doc says for the database layers ("A layer that cannot be
+  read fails the admission closed", =spend_dispatch.rs:24=). Instead the
+  dispatch is admitted against fewer caps. When the dropped layer held the
+  cap a session is paused on, =blocking_cap= finds no blocking cap and the
+  release worker resumes the session within 30 seconds (§ "Release when no
+  cap blocks").
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  - =issues/2026-12-07-no-production-session-has-a-spend-gate-installed-in-its-proxy.org=
+    (the turn gate is not installed yet, so today the effect is on the
+    dispatch gate and on the release of paused sessions).
+  - None found for the dropped layer. Searched =issues/= for spend issues
+    mentioning a layer that is not read, dropped or fails open; the audit
+    claim ledger for =spend_file_documents= and =scope_caps=.
+
+* Confirmation
+  Not yet confirmed. Reproduction idea on a single-user daemon:
+  1. Put =[spend]\ndaily_usd = 1.0= in the user config and spend past it, so
+     a session is =paused_by_budget= on =org daily=.
+  2. Edit the user config to add a typo anywhere the schema rejects, for
+     example =daily_usdd = 1.0= beside it.
+  3. Expected: dispatches into existing tasks are refused, and the paused
+     session stays paused. Actual (from the code): =scope_caps= reads no user
+     layer, the org has no daily cap, a =spawnSession= into an existing task
+     is admitted, and the release worker clears the pause with
+     =BudgetConstraintExpired=.
+  Control: before step 2 the same =spawnSession= is refused and the session
+  stays paused, and after it task creation is refused with =400= by
+  =refuse_misspelled_spend_policy=.

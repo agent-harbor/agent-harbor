@@ -7,7 +7,8 @@
 Mocks: the hub is a stub (`http.server` on loopback). The script exists to
 ask a *staging* hub how it answers, and a test cannot depend on one; the stub
 plays the two hubs the script must tell apart: one that predates record
-numbers (items deny unknown fields, so `seq` is a `400` without `code`) and
+numbers (items deny unknown fields, so `seq` is a `400` without `code`, or,
+as production hub hff13 answers, a `422` with a plain-text body) and
 acknowledges a replayed or gapped observation batch, and one that answers
 otherwise (takes `seq`, refuses a replay `409`). It checks the wire shapes
 the script sends against the member names of the contract types
@@ -16,7 +17,8 @@ the script sends against the member names of the contract types
 here and not first on staging.
 
 What is checked:
-  - against the older hub every row is OK and the exit status is 0;
+  - against the older hub every row is OK and the exit status is 0, in both
+    forms of its refusal of `seq`;
   - against the other hub rows (a) and (c) are NO and the exit status is 1,
     and a `400` for `seq` that carries a `code` is NO for (a);
   - the token travels only as `Authorization: Bearer <token>` and never
@@ -72,9 +74,14 @@ OBSERVATION_REQUIRED = {
 class StubHub:
     """A loopback hub; `takes_seq` and `refuses_replay` pick which hub it plays."""
 
-    def __init__(self, takes_seq: bool, refuses_replay: bool, seq_code: str | None = None):
+    def __init__(
+        self, takes_seq: bool, refuses_replay: bool, seq_code: str | None = None, seq_as_text_422: bool = False
+    ):
         self.takes_seq = takes_seq
         self.seq_code = seq_code
+        # hff13's form (observed on staging, 2026-12-05): axum's `Json`
+        # extractor answers `422` with a plain-text body.
+        self.seq_as_text_422 = seq_as_text_422
         self.refuses_replay = refuses_replay
         self.requests: list[tuple[str, str, dict, object]] = []
         self.stored: dict[int, str] = {}
@@ -85,9 +92,10 @@ class StubHub:
                 pass
 
             def answer(self, status: int, body: object) -> None:
-                raw = json.dumps(body).encode()
+                text = isinstance(body, str)
+                raw = body.encode() if text else json.dumps(body).encode()
                 self.send_response(status)
-                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Type", "text/plain; charset=utf-8" if text else "application/json")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
@@ -130,6 +138,9 @@ class StubHub:
             unknown = set(item) - (USAGE_ITEM_KEYS if self.takes_seq else USAGE_ITEM_KEYS - {"seq"})
             if unknown:
                 # The older hub's serde `deny_unknown_fields`: no `code`.
+                if self.seq_as_text_422:
+                    field = sorted(unknown)[0]
+                    return 422, f"Failed to deserialize the JSON body into the target type: items[0].{field}: unknown field `{field}`"
                 return self.bad_request(f"unknown field `{sorted(unknown)[0]}`", code=self.seq_code)
             if not USAGE_ITEM_REQUIRED <= set(item) or not RECORD_REQUIRED <= set(item["record"]):
                 return self.bad_request("missing field", code="llm_usage_item_invalid")
@@ -162,8 +173,10 @@ class PinStagingCheckTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
 
-    def hub(self, takes_seq: bool, refuses_replay: bool, seq_code: str | None = None) -> StubHub:
-        hub = StubHub(takes_seq, refuses_replay, seq_code)
+    def hub(
+        self, takes_seq: bool, refuses_replay: bool, seq_code: str | None = None, seq_as_text_422: bool = False
+    ) -> StubHub:
+        hub = StubHub(takes_seq, refuses_replay, seq_code, seq_as_text_422)
         self.addCleanup(hub.close)
         return hub
 
@@ -193,6 +206,14 @@ class PinStagingCheckTest(unittest.TestCase):
         self.assertIn("400 keys=detail,status,title,type", result.stdout)
         self.assertNotIn("unknown field", result.stdout)
         self.assertIn("hub version: 0.1.0-dev+abc1234 (git abc1234) [/api/v1/version]", result.stdout)
+
+    def test_an_older_hub_answering_a_plain_text_422_passes_every_check(self):
+        hub = self.hub(takes_seq=False, refuses_replay=False, seq_as_text_422=True)
+        result = self.run_script(hub.url, token_file(self.tmp.name))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.rows(result.stdout), {"(a)": "yes", "(b)": "yes", "(c)": "yes", "(d)": "yes"})
+        self.assertIn("422 keys=-", result.stdout)
+        self.assertNotIn("unknown field", result.stdout)
 
     def test_a_hub_that_takes_seq_and_refuses_a_replay_fails_a_and_c(self):
         hub = self.hub(takes_seq=True, refuses_replay=True)

@@ -694,6 +694,16 @@ The agent's HTML therefore cannot, in practice, exfiltrate user
 credentials or impersonate the user — even if the agent itself is
 compromised. The parent (WebUI) brokers every interaction with the API.
 
+The iframe runs the agent's scripts, so a message from it shows which frame
+sent it, never that a person acted. A response is therefore committed only
+in the parent: an `ah.feedback.submit` is a proposal, which the parent renders
+in a commit control outside the iframe, where the agent's page cannot draw
+or script (the request's title, the proposed answer in the form of the
+request's `type`, and a Commit button). Only the user's action on that control
+posts the response, and it posts exactly the proposal the control showed; a
+later proposal from the iframe replaces the one on display and needs its own
+commit. A proposal the user does not commit is never sent.
+
 ### CSP applied to served content
 
 Every response from `GET /api/v1/tasks/{taskId}/feedback/{feedbackId}/content/*`
@@ -734,13 +744,13 @@ interface AhFeedbackEnvelope {
 
 ### Iframe → parent messages
 
-| `type`               | Payload                                                     | Meaning                                                                                                                                                                                                                                        |
-| -------------------- | ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ah.feedback.ready`  | `{ }`                                                       | The page has finished loading and is ready to receive `init`.                                                                                                                                                                                  |
-| `ah.feedback.resize` | `{ width?: number, height?: number }`                       | Request a new viewport size. The parent may honour or cap it.                                                                                                                                                                                  |
-| `ah.feedback.submit` | `{ response: unknown, annotations?: FeedbackAnnotation[] }` | The user has submitted a response. The parent forwards it to `POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/respond` with `response` as the body. `annotations`, when present, are merged into `response.annotations` (see "Annotations"). |
-| `ah.feedback.cancel` | `{ }`                                                       | The user cancelled. The parent closes the iframe without submitting. (The feedback request stays `pending`; the user can re-open it later.)                                                                                                    |
-| `ah.feedback.log`    | `{ level: "info"\|"warn"\|"error", message: string }`       | For agent diagnostics. The parent may surface in a dev console.                                                                                                                                                                                |
+| `type`               | Payload                                                     | Meaning                                                                                                                                                                                                                                                                                                                                                      |
+| -------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ah.feedback.ready`  | `{ }`                                                       | The page has finished loading and is ready to receive `init`.                                                                                                                                                                                                                                                                                                |
+| `ah.feedback.resize` | `{ width?: number, height?: number }`                       | Request a new viewport size. The parent may honour or cap it.                                                                                                                                                                                                                                                                                                |
+| `ah.feedback.submit` | `{ response: unknown, annotations?: FeedbackAnnotation[] }` | The iframe proposes a response. It is not an answer: the parent shows the proposal in its own commit control (below) and posts it to `POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/respond`, with `response` as the body, only when the user commits it there. `annotations`, when present, are merged into `response.annotations` (see "Annotations"). |
+| `ah.feedback.cancel` | `{ }`                                                       | The user cancelled. The parent closes the iframe without submitting. (The feedback request stays `pending`; the user can re-open it later.)                                                                                                                                                                                                                  |
+| `ah.feedback.log`    | `{ level: "info"\|"warn"\|"error", message: string }`       | For agent diagnostics. The parent may surface in a dev console.                                                                                                                                                                                                                                                                                              |
 
 An `ah.feedback.submit` whose `annotations` is present but malformed — not an
 array, an unknown mark kind, a coordinate outside `[0, 1]` — is dropped like any
@@ -975,7 +985,8 @@ text) needs no fork.
         │                           │  For structured types: native controls.      │
         │                           │  For custom_form (or any with contentDir):   │
         │                           │  iframe = /content/index.html                │
-        │                           │  postMessage(submit) → POST /respond         │
+        │                           │  postMessage(submit) → proposal → Commit     │
+        │                           │  (parent control) → POST /respond            │
         │                           └─────────────────────┬────────────────────────┘
         │                                                 │
         │  (SSE feedback_responded event fires; agent's    │
@@ -990,7 +1001,8 @@ text) needs no fork.
 **Delivery on the originating channel.** Creation records the request's
 origin: the channel its task arrived on, copied from the task (or given
 explicitly as `origin`). A request with neither is refused, never defaulted.
-The server then delivers the request on that channel — in full when the
+When the request is published (at creation, or after its staged content is
+uploaded; §2 below) the server delivers it on that channel — in full when the
 channel has every capability the request needs, otherwise as an announcement
 that names what is missing and links to a surface that serves the request
 (the WebUI / Agent Harbor app task page) — and records the delivery on the
@@ -1068,9 +1080,11 @@ FeedbackExploration
 → 200 FeedbackResponse   (the request, carrying the stored exploration)
 ```
 
-Only an `options` request can be explored: its options are the candidate
-answers, which is what makes "the answer excludes this direction" decidable.
-Every write is checked before it is stored:
+Only an `options` request with top-level `options` can be explored: its
+options are the candidate answers, which is what makes "the answer excludes
+this direction" decidable. A request that asks `questions` cannot be explored,
+because it has no top-level options to explore; every write of an exploration
+for it is refused (`400`). Every write is checked before it is stored:
 
 - **Against the request** (`400`). Every explored answer is one of the request's
   options, answer and session ids are distinct, an `exploring` or `kept` answer
@@ -1169,10 +1183,30 @@ and the first violations when it does not.
 [Communication-Channels.md §Channel Symmetry](Communication-Channels.md#channel-symmetry);
 a task with no recorded origin and a request without `origin` is `400`.
 
-☐ `sessionId` is required (operator, 2026-11-27; proposed, not built): every feedback request
+✓ `sessionId` is required (operator, 2026-11-27): every feedback request
 names the session that asks it, so an async request is an inbox item of that session, and
-a request without it is refused with `400`. The TypeScript and Python wrappers take the
-session id, and their callers pass the session they run in.
+a request without it is refused with `400`. The TypeScript and Python wrappers send the
+session they are given, else `AH_SESSION_ID`, and with neither refuse before calling the
+server.
+
+☐ Two requests are raised by the server itself rather than sent to this endpoint
+(ah-manager-questions q6):
+
+- A request mirrored from a task handed off to another server names the session that
+  handed the task off. The agent that asked runs on the other server; here the hand-off
+  session stands for it, and the answer still reaches the agent through the relay.
+- A human-response wait's request ([Graph-Workflows.md](Graph-Workflows.md)) names no
+  session, because whoever starts a wait may run in none (a workflow node, an `ah exec`
+  script). So may any other request the server raises outside a session.
+
+_Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)._
+
+☐ A request that names no session is still an inbox item (operator, 2026-12-04, q6:
+"They need to reach the inbox"). It is listed and answered like any other, and opens on
+its task's page. There the parts that need a session (the agent activity feed, the
+instructions composer, the terminal) are empty or absent, and the request's form works
+as usual ([Inbox-Prioritization.md → How the server serves it](Inbox-Prioritization.md#how-the-server-serves-it)).
+_Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)._
 
 ### 2. Upload content files (optional, remote agents)
 
@@ -1189,6 +1223,18 @@ Content-Type: <mime>
 `{path}` is path-traversal-safe (no `..`, no absolute prefixes). The
 server creates parent directories as needed. `PUT` is idempotent and
 fully replaces the file.
+
+**Content is sealed when the request is published.** A request created with
+`"staged": true` is neither delivered nor answerable until
+`POST /api/v1/tasks/{tid}/feedback/{fid}/publish`; its content can be uploaded
+and deleted only while it is staged. A request created without it is published
+at creation. Publishing records a manifest of the content (each path with its
+SHA-256, and a digest over the manifest), then delivers the request. From then
+on `PUT` and `DELETE` of its content are refused with `409`
+`feedback_content_sealed`, and the server serves only files that match the
+manifest, so content changed on disk in filesystem-direct mode is refused, not
+shown. A response records the manifest digest it answered. To change what the
+person sees, the agent withdraws the request and creates a new one.
 
 ```
 GET    /api/v1/tasks/{tid}/feedback/{fid}/content/             # 200, lists files (JSON) when Accept: application/json; otherwise serves index.html
@@ -1221,8 +1267,12 @@ so a live session with no registered structured-prompt consumer still receives
 the answer over the PTY that wraps its TUI, and the row reaches `answered` in
 the same transaction. The answer therefore arrives twice by design when the
 agent is both blocked on the row _and_ reachable on a transport: once as the
-row it is polling, and once as input in its session. Nothing requires the agent
-to consume the transport copy.
+row it is polling, and once as input in its session. The row is the answer
+the agent acts on. The session copy is a notice of that same answer, not a
+new instruction: it is framed as the answer to the request, naming the
+request's `feedbackId` and its question, so an agent that has already acted
+on the row recognises it and does nothing more. Nothing requires the agent to
+consume the session copy.
 
 ### 4. Read the response
 
@@ -1334,11 +1384,13 @@ if 'sidebar' in result['selectedOptions']:
 
 ### Both SDKs share these behaviors
 
-1. They create the request via `POST .../feedback`, capturing the id.
+1. They create the request via `POST .../feedback`, capturing the id. If
+   `contentDir` is set, they create it staged (`"staged": true`).
 2. If `contentDir` is set, they walk the directory and upload each file
    via `PUT .../content/{rel_path}` in parallel (4-way concurrency by
-   default). Filesystem-direct mode is detected via a server capability
-   probe and skips the upload.
+   default), then publish the request (`POST .../feedback/{fid}/publish`).
+   Filesystem-direct mode is detected via a server capability probe and
+   skips the upload, not the publish.
 3. They wait for the response — SSE if the SDK has an event bus
    subscription, otherwise polling at 2 s intervals.
 4. They convert the JSON response to the language-native shape (e.g.
@@ -1387,16 +1439,16 @@ durable audit trail; the database row is the index.
 ** 2026-05-12T10:00:00Z  Request fb-01HVZ6...
    Type: options
    Question: Which dashboard layout should we implement?
-   Content: .ah/feedback/{tid}/fb-01HVZ6.../
+   Content: .ah/feedback/{tid}/fb-01HVZ6.../ (manifest sha256:4c1e…)
 ** 2026-05-12T10:05:00Z  Response by user@acme.dev
    selectedOptions: [sidebar]
    Comment: Looks good, ship it.
 ```
 
-☐ **A reframed question** is a request a Manager's event fork creates while it evaluates
-an inbox item. The server stamps it with `reframes` (`inboxItemId`, `sessionId`,
-`requestId`), naming that item, and refuses a `reframes` naming any other
-([REST-Service/API.md → Feedback](REST-Service/API.md#feedback)).
+**A reframed question** is a request a Manager creates for an inbox item. It carries
+`reframes` (`inboxItemId`, `sessionId`, `requestId`), which the Manager sends and the server
+checks names an item waiting in the organization's inbox; it is raised as the Manager's own
+session ([REST-Service/API.md → Feedback](REST-Service/API.md#feedback)).
 
 A subsequent agent session that reads the milestone file sees the full
 history; the supervisor can quote it in its prompt; the WebUI can render

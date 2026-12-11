@@ -1178,6 +1178,120 @@ async fn default_capture_ahr_records_llm_request_without_opt_in_env() {
     );
 }
 
+/// HL24 (`specs/LLM-Request-Capture.md` § "When capture runs": "A launch with
+/// its own endpoint is captured, and its traffic goes to that endpoint"): a
+/// Claude launch whose `ANTHROPIC_BASE_URL` names a local provider-shaped
+/// endpoint, with no capture variable set, is wrapped by default; its
+/// inference request reaches that endpoint (there is no route to any other
+/// upstream) and is recorded as one token-bearing `LlmRequest`. The same
+/// launch with `AH_REQUEST_CAPTURE=0` reaches the endpoint directly and
+/// records none (the control).
+#[cfg(unix)]
+#[tokio::test]
+async fn own_endpoint_capture_forwards_to_the_named_endpoint() {
+    let ah = ah_path();
+    let proxy = llm_api_proxy_path();
+    let shim = ah_command_trace_e2e_tests::find_shim_path();
+    let helper = https_origin_client_path();
+    let case = TRANSPARENT_AHR_CASES
+        .iter()
+        .find(|case| case.agent == "claude")
+        .copied()
+        .expect("the claude capture case");
+
+    for captured in [true, false] {
+        let temp = tempdir().expect("tempdir");
+        let ca = generate_ca("agent-harbor-hl24-endpoint-ca").expect("generate ca");
+        let leaf = issue_server_certificate(
+            &ca.cert_pem,
+            &ca.key_pem,
+            &[LOOPBACK_UPSTREAM_HOST.to_string()],
+        )
+        .expect("issue endpoint leaf");
+        let ca_path = temp.path().join("endpoint-ca.pem");
+        std::fs::write(&ca_path, ca.cert_pem.as_bytes()).expect("write endpoint ca");
+        let mut endpoint = start_upstream_https(ca, leaf, case.response_body.as_bytes()).await;
+        let base_url = format!("https://{LOOPBACK_UPSTREAM_HOST}:{}", endpoint.addr.port());
+
+        let mut env: Vec<(&str, std::ffi::OsString)> = vec![
+            ("AH_LLM_API_PROXY_BIN", proxy.clone().into_os_string()),
+            ("AH_CMDTRACE_SHIM_PATH", shim.clone().into_os_string()),
+            ("ANTHROPIC_BASE_URL", base_url.clone().into()),
+            // The wrapper trusts the endpoint's CA to forward to it.
+            (
+                "AH_REQUEST_CAPTURE_UPSTREAM_CA_CERT",
+                ca_path.clone().into_os_string(),
+            ),
+            // Hermetic: the production route's origin is not resolved.
+            ("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:9".into()),
+        ];
+        if !captured {
+            env.push(("AH_REQUEST_CAPTURE", "0".into()));
+            // Uncaptured, the stand-in talks to the endpoint itself and
+            // trusts its CA where it would trust the MITM's.
+            env.push(("AH_RAW_TLS_MITM_CA_CERT", ca_path.clone().into_os_string()));
+        }
+        let label = if captured {
+            "own-endpoint"
+        } else {
+            "own-endpoint-control"
+        };
+        let launch = run_recorded_host_home_launch(
+            &ah,
+            &STAND_IN_CLAUDE,
+            label,
+            &env,
+            &["LLM_API_PROXY"],
+            Some(&helper),
+        )
+        .await;
+        let context = format!("captured={captured}; log={}", launch.log_path.display());
+
+        let mut heads = Vec::new();
+        for _ in 0..2 {
+            let (request, _) = endpoint
+                .receive_request()
+                .await
+                .unwrap_or_else(|error| panic!("{error}; {context}"));
+            heads.push(request.head);
+        }
+        assert!(
+            heads.iter().any(|head| head.starts_with("POST /v1/messages HTTP/1.1")),
+            "the inference request reached the launch's own endpoint: {heads:?}; {context}"
+        );
+        assert!(
+            heads
+                .iter()
+                .any(|head| head.starts_with("POST /agent-harbor/non-llm-probe HTTP/1.1")),
+            "the probe reached the launch's own endpoint too: {heads:?}; {context}"
+        );
+
+        let llm_events = llm_request_events(&launch.events);
+        if captured {
+            assert_eq!(
+                monitoring_capabilities(&launch.events)["llm_request_capture"],
+                true,
+                "an own-endpoint launch is captured by default; {context}"
+            );
+            assert_eq!(
+                llm_events.len(),
+                1,
+                "one LlmRequest, the inference; {context}"
+            );
+            let usage = llm_events[0]
+                .usage
+                .as_ref()
+                .unwrap_or_else(|| panic!("the LlmRequest carries no token usage; {context}"));
+            assert_token_usage(case, usage);
+        } else {
+            assert!(
+                llm_events.is_empty(),
+                "capture off records nothing; {context}"
+            );
+        }
+    }
+}
+
 /// A **sandboxed** launch's captured requests reach the recorder
 /// (`specs/LLM-Request-Capture.md` § "The notification sink").
 ///

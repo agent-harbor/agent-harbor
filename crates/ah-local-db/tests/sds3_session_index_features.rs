@@ -49,8 +49,8 @@ use ah_local_db::history::{
     Fts5HistoryStore, HistoryIndexFeature, HistoryIndexFeatures, PgSessionIndex, SessionIndexStore,
 };
 use ah_local_db::{
-    Database, IndexedTurnKind, SessionIndexAppend, SessionIndexDocument, SessionIndexEntry,
-    SessionIndexMetadata, SessionIndexQuery, SessionIndexSearch,
+    Database, IndexedTurnKind, MatchTier, SessionIndexAppend, SessionIndexDocument,
+    SessionIndexEntry, SessionIndexMetadata, SessionIndexQuery, SessionIndexSearch,
 };
 use ah_vault_crypto::SymmetricKey;
 use sqlx::Row as _;
@@ -236,6 +236,19 @@ fn ids(found: &SessionIndexSearch) -> BTreeSet<String> {
 
 fn set(items: &[&str]) -> BTreeSet<String> {
     items.iter().map(|item| (*item).to_string()).collect()
+}
+
+/// `found` with its hits in id order and their scores zeroed: the backends
+/// agree on the hits and each hit's details, not on their order or scores
+/// (SDS-AREQ17, operator decision 2026-12-05: SQLite ranks with FTS5's
+/// `bm25()`, PostgreSQL with `ts_rank_cd`; see
+/// `issues/2026-12-01-history-search-scores-differ-between-sqlite-and-postgresql-because-bm25-ranks-over-different-candidate-sets.org`).
+fn hit_set(mut found: SessionIndexSearch) -> SessionIndexSearch {
+    for hit in &mut found.hits {
+        hit.score = 0.0;
+    }
+    found.hits.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+    found
 }
 
 async fn write_corpus(
@@ -618,7 +631,7 @@ async fn sqlite_and_postgres_answer_every_read_the_same_for_each_feature_set() {
                     for query in QUERIES {
                         let l = search(&lite.store, &mut lc, tenant, query).await;
                         let p = search(&pg_index, &mut pc, tenant, query).await;
-                        assert_eq!(l, p, "{label} {stage}: search {query:?}");
+                        assert_eq!(hit_set(l), hit_set(p), "{label} {stage}: search {query:?}");
                     }
                     for id in ["s-camel", "s-snake", "s-plain", "s-other"] {
                         assert_eq!(
@@ -671,6 +684,99 @@ async fn sqlite_and_postgres_answer_every_read_the_same_for_each_feature_set() {
         lite.store.delete_session_index(&mut lc, &org, "s-snake").await.expect("delete");
         pg_index.delete_session_index(&mut pc, &org, "s-snake").await.expect("delete");
         compare("deleted").await;
+    }
+}
+
+/// SDS-AREQ17 (`specs/Encrypted-Chat-History-Database.md` § "One ranking
+/// for chat-history and coding-session search"), on both backends: the same
+/// word, once each, in a pull-request call (created text), a user message
+/// (authored) and tool output (observed) ranks created, authored, observed,
+/// although the observed session is the most recent and the created one the
+/// oldest: the class weights (4, 2, 1) decide before recency. Two equal
+/// entries order by recency, then id. Each hit still reports its tier.
+#[tokio::test]
+async fn session_search_ranks_by_class_weighted_score_then_recency_on_both_backends() {
+    use IndexedTurnKind::*;
+    let pg = postgres().await;
+    let org = uuid::Uuid::new_v4().to_string();
+    let features = HistoryIndexFeatures::default();
+    let lite = sqlite(features).await;
+    let pg_index = PgSessionIndex::with_features(features);
+    let mut lc = lite.daemon.pool().acquire().await.expect("conn");
+    let mut pc = pg.pool().acquire().await.expect("conn");
+    let docs = vec![
+        doc(
+            &org,
+            "s-created",
+            &[(PullRequestCall, "gh pr create --title pelicanfix")],
+            1,
+        ),
+        doc(
+            &org,
+            "s-authored",
+            &[(UserMessage, "please write the pelicanfix")],
+            2,
+        ),
+        doc(
+            &org,
+            "s-observed",
+            &[(ToolResult, "open pull requests: pelicanfix")],
+            3,
+        ),
+        doc(&org, "s-tie-b", &[(UserMessage, "the albatross landed")], 4),
+        doc(&org, "s-tie-a", &[(UserMessage, "the albatross landed")], 4),
+        doc(
+            &org,
+            "s-tie-new",
+            &[(UserMessage, "the albatross landed")],
+            5,
+        ),
+    ];
+    write_corpus(&lite.store, &mut lc, &docs).await;
+    write_corpus(&pg_index, &mut pc, &docs).await;
+    for (backend, found) in [
+        (
+            "sqlite",
+            search(&lite.store, &mut lc, &org, "pelicanfix").await,
+        ),
+        (
+            "postgres",
+            search(&pg_index, &mut pc, &org, "pelicanfix").await,
+        ),
+    ] {
+        let order: Vec<&str> = found.hits.iter().map(|hit| hit.session_id.as_str()).collect();
+        assert_eq!(
+            order,
+            ["s-created", "s-authored", "s-observed"],
+            "{backend}: {found:?}"
+        );
+        let tiers: Vec<MatchTier> = found.hits.iter().map(|hit| hit.tier).collect();
+        assert_eq!(
+            tiers,
+            [MatchTier::Created, MatchTier::Authored, MatchTier::Observed],
+            "{backend}"
+        );
+        assert!(
+            found.hits.windows(2).all(|pair| pair[0].score > pair[1].score),
+            "{backend}: the scores decide: {found:?}"
+        );
+    }
+    for (backend, found) in [
+        (
+            "sqlite",
+            search(&lite.store, &mut lc, &org, "albatross").await,
+        ),
+        (
+            "postgres",
+            search(&pg_index, &mut pc, &org, "albatross").await,
+        ),
+    ] {
+        let order: Vec<&str> = found.hits.iter().map(|hit| hit.session_id.as_str()).collect();
+        assert_eq!(
+            order,
+            ["s-tie-new", "s-tie-a", "s-tie-b"],
+            "{backend}: {found:?}"
+        );
     }
 }
 
@@ -733,13 +839,13 @@ async fn an_entry_past_the_tsvector_limit_is_indexed_and_found_whole() {
             let l = search(&lite.store, &mut lc, &org, query).await;
             let p = search(&pg_index, &mut pc, &org, query).await;
             assert_eq!(ids(&p), set(&["s-big"]), "{label}: {query} on PostgreSQL");
-            assert_eq!(l, p, "{label}: {query}");
+            assert_eq!(hit_set(l), hit_set(p), "{label}: {query}");
         }
         let both = search(&pg_index, &mut pc, &org, "heronlantern").await;
         assert_eq!(ids(&both), set(&["s-big", "s-small"]), "{label}");
         assert_eq!(
-            both,
-            search(&lite.store, &mut lc, &org, "heronlantern").await,
+            hit_set(both),
+            hit_set(search(&lite.store, &mut lc, &org, "heronlantern").await),
             "{label}"
         );
         let rows: i64 = sqlx::query(

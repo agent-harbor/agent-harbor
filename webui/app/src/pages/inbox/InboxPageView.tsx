@@ -17,7 +17,12 @@
 import { Match, Show, Switch, createEffect, createMemo, onCleanup, type JSX } from 'solid-js';
 import { PriorityChip, WarmthChip } from '@agent-harbor/webui-shared/components/inbox/InboxChips';
 import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdown';
-import { inboxSessionTitle, liveExplanation } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
+import {
+  hasSession,
+  inboxItemExplanation,
+  inboxItemKey,
+  inboxItemTitle,
+} from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
 
 import { BrowsePageFrame } from '../../components/browse-page/BrowsePageFrame';
 import {
@@ -54,7 +59,11 @@ function CardChips(props: { card: InboxCard; serverNowMs: number; compact?: bool
 function ItemCard(props: { card: InboxCard; vm: InboxPageVM }): JSX.Element {
   const vm = props.vm;
   const item = () => props.card.item;
-  const key = () => item().session.id;
+  const key = () => inboxItemKey(item());
+  const sessionItem = () => {
+    const current = item();
+    return hasSession(current) ? current : undefined;
+  };
   return (
     <div class={`flex min-w-0 flex-col gap-2 text-sm ${props.card.waiting ? '' : 'text-muted'}`}>
       <div class="flex min-w-0 items-center gap-2">
@@ -73,24 +82,27 @@ function ItemCard(props: { card: InboxCard; vm: InboxPageVM }): JSX.Element {
             vm.open(key());
           }}
         >
-          {inboxSessionTitle(item().session)}
+          {inboxItemTitle(item())}
         </a>
         <Show when={item().server}>
           {server => <span class="flex-none font-mono text-xs text-muted">on {server()}</span>}
         </Show>
         <span class="ml-auto flex flex-none items-center gap-1">
-          <button
-            type="button"
-            class="btn btn-ghost btn-sm focus-ring"
-            aria-expanded={vm.peek() === key()}
-            data-testid="inbox-card-peek-toggle"
-            onClick={event => {
-              event.stopPropagation();
-              vm.togglePeek(key());
-            }}
-          >
-            Peek
-          </button>
+          {/* Peek shows a session's latest activity; an item no session raised has none. */}
+          <Show when={sessionItem()}>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm focus-ring"
+              aria-expanded={vm.peek() === key()}
+              data-testid="inbox-card-peek-toggle"
+              onClick={event => {
+                event.stopPropagation();
+                vm.togglePeek(key());
+              }}
+            >
+              Peek
+            </button>
+          </Show>
           <Show when={!vm.isAnswered(key())}>
             <button
               type="button"
@@ -108,21 +120,25 @@ function ItemCard(props: { card: InboxCard; vm: InboxPageVM }): JSX.Element {
         </span>
       </div>
       <InboxCardBody vm={vm} card={props.card} />
-      <Show when={vm.peek() === key()}>
-        <InboxPeek vm={vm} item={item()} />
+      <Show when={vm.peek() === key() && sessionItem()}>
+        {session => <InboxPeek vm={vm} item={session()} />}
       </Show>
     </div>
   );
 }
 
-/** The right sidebar: the focused item, then its session's changes. */
+/** The right sidebar: the focused item, then its session's changes (when a session raised it). */
 function Contents(props: { vm: InboxPageVM }): JSX.Element {
   const vm = props.vm;
+  const focusedKey = () => {
+    const focused = vm.focused();
+    return focused ? inboxItemKey(focused.item) : undefined;
+  };
   return (
     <Show
-      // Keyed on the session, so a refresh updates the item in place and
-      // the changes sidebar is built once per focused session.
-      when={vm.focused()?.item.session.id}
+      // Keyed on the item, so a refresh updates the item in place and the
+      // changes sidebar is built once per focused session.
+      when={focusedKey()}
       fallback={
         <section class="px-4 py-3" aria-label="Contents" data-testid="inbox-page-detail">
           <Show when={vm.loaded()}>
@@ -132,20 +148,24 @@ function Contents(props: { vm: InboxPageVM }): JSX.Element {
       }
       keyed
     >
-      {sessionId => (
+      {key => (
         <section
           class="flex h-full min-h-0 flex-col"
           aria-label="Contents"
           data-testid="inbox-page-detail"
         >
-          <Show when={vm.cardFor(sessionId)}>{card => <FocusedItem vm={vm} card={card()} />}</Show>
+          <Show when={vm.cardFor(key)}>{card => <FocusedItem vm={vm} card={card()} />}</Show>
           {/* The session's changes, as the task page's right sidebar shows them. */}
-          <ChangesSidebar
-            class="min-h-0 flex-1"
-            api={vm.changes}
-            scope={{ kind: 'branch', sessionId }}
-            onOpenSession={id => vm.openSessionId(id)}
-          />
+          <Show when={vm.cardFor(key)?.item.session?.id}>
+            {sessionId => (
+              <ChangesSidebar
+                class="min-h-0 flex-1"
+                api={vm.changes}
+                scope={{ kind: 'branch', sessionId: sessionId() }}
+                onOpenSession={id => vm.openSessionId(id)}
+              />
+            )}
+          </Show>
         </section>
       )}
     </Show>
@@ -160,11 +180,12 @@ function FocusedItem(props: { vm: InboxPageVM; card: InboxCard }): JSX.Element {
     <article
       class="flex max-h-[50%] flex-none flex-col gap-2 overflow-y-auto border-b border-bdr-subtle px-4 py-3"
       data-testid="inbox-page-item"
-      data-session-id={item().session.id}
+      data-session-id={item().session?.id}
+      data-item-key={inboxItemKey(item())}
     >
       <CardChips card={props.card} serverNowMs={vm.serverNow()} />
       <h2 class="text-base font-semibold leading-snug text-heading">
-        {inboxSessionTitle(item().session)}
+        {inboxItemTitle(item())}
         <Show when={item().server}>
           {server => (
             <span class="ml-2 font-mono text-xs font-normal text-muted">on {server()}</span>
@@ -182,7 +203,7 @@ function FocusedItem(props: { vm: InboxPageVM; card: InboxCard }): JSX.Element {
           onClick={() => vm.openSession(item())}
           data-testid="inbox-page-open-session"
         >
-          Open session
+          {item().kind === 'unreviewed_note' ? 'Review the note' : 'Open session'}
         </button>
       </div>
     </article>
@@ -193,8 +214,10 @@ function InboxExplanation(props: { vm: InboxPageVM; card: InboxCard }): JSX.Elem
   return (
     <p class="text-xs text-secondary">
       {props.card.waiting
-        ? `${props.card.item.position}. in the inbox · ${liveExplanation(props.card.item, props.vm.serverNow())}`
-        : 'No longer waiting: answered, or the session ended.'}
+        ? `${props.card.item.position}. in the inbox · ${inboxItemExplanation(props.card.item, props.vm.serverNow())}`
+        : props.card.item.kind === 'unreviewed_note'
+          ? 'No longer waiting: the note was reviewed or deleted.'
+          : 'No longer waiting: answered, or the session ended.'}
     </p>
   );
 }
@@ -203,7 +226,7 @@ export function InboxPageView(props: { vm: InboxPageVM }): JSX.Element {
   const vm = props.vm;
   const total = () => vm.cards().filter(card => card.waiting).length;
   const indexing = createMemo(() => (vm.loaded() ? indexingText(vm.completeness()) : null));
-  const cardByKey = createMemo(() => new Map(vm.cards().map(c => [c.item.session.id, c])));
+  const cardByKey = createMemo(() => new Map(vm.cards().map(c => [inboxItemKey(c.item), c])));
 
   // After an answer the keyboard moves to the next card's first control
   // (INBP-10), once that card is drawn.
@@ -344,7 +367,10 @@ export function InboxPageView(props: { vm: InboxPageVM }): JSX.Element {
           card={key => (
             <Show when={cardByKey().get(key)}>{card => <ItemCard card={card()} vm={vm} />}</Show>
           )}
-          cardAttributes={key => ({ 'data-session-id': key })}
+          cardAttributes={key => {
+            const session = cardByKey().get(key)?.item.session?.id;
+            return { 'data-item-key': key, ...(session ? { 'data-session-id': session } : {}) };
+          }}
         />
       </div>
     </section>

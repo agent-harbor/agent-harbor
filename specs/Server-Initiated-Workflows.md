@@ -3,7 +3,7 @@
 <!-- cspell:words fixpoint -->
 
 > **Status:** ☐ Proposed `agents` → `dev` promotion workflow and persistent-agent
-> lifecycle. A generic level-triggered controller framework is deferred.
+> lifecycle.
 
 ## Overview
 
@@ -25,8 +25,9 @@ They reuse ordinary task creation, [Session Lifecycle](Session-Lifecycle.md),
 
 Periodic re-evaluation by a schedule plus an idempotent workflow gives the
 level-triggered property this needs — a lost or duplicated notification cannot
-lose or duplicate work — without a separate controller framework. Such a
-framework is deferred (see [below](#deferred-generic-level-triggered-controllers)).
+lose or duplicate work — without a separate controller framework. A condition
+that needs a reaction faster than a schedule is a level-triggered trigger
+binding ([Trigger Bindings → Level-triggered campaigns](Trigger-Bindings.md#level-triggered-campaigns)).
 
 ## Goals [status:proposed]
 
@@ -220,18 +221,6 @@ which no agent driver has today.
   reopening.
 - Persistent-agent acceptance criteria are those of
   [Persistent Agents](Persistent-Agents.md#acceptance-criteria).
-
-## Deferred: Generic Level-Triggered Controllers
-
-☐ A general controller — declared condition, durable binding, fenced lease,
-generation, launch intent — would let any Extension maintain an arbitrary
-condition reactively instead of periodically. It is deferred until a use case
-needs lower latency than a schedule provides. [Trigger Bindings](Trigger-Bindings.md)
-and [Graph Workflows](Graph-Workflows.md) are the expected home for it: bind
-conditions and actions to pinned graph or program workflow revisions, with the
-shared operation API supplying observations, durable waits and effect receipts.
-The promotion and persistent-agent rules above remain authoritative if that
-happens; per-event and scheduled runs keep separate identities.
 
 ## Planned Changes: Shared Execution Profile
 

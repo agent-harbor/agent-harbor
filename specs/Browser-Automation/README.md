@@ -511,3 +511,39 @@ webviews as the primary onboarding and re-auth surface. The window can be hidden
 profiles and shown when the provider requires user action. For multiple alternative credentials,
 each account/profile pair should map to a distinct Electron session partition or `session.fromPath`
 root, so cookies and provider account state do not bleed across accounts.
+
+### The `submitResearchBrief` result
+
+`ah ask`, `POST /api/v1/ask` and `ah spec`'s review create their chats through
+the Electron automation host's `submitResearchBrief` JSON-RPC method
+(`electron-app/src/main/automation-rpc.ts`, `SubmitResearchBriefResponse`;
+called by `query_chat_service`, `crates/ah-cli/src/cloud_coding.rs`). Its
+result, when streaming is off, is:
+
+| Field               | Meaning                                                                                                                     |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `sessionId`         | The automation session that served the brief                                                                                |
+| `content`           | The complete answer                                                                                                         |
+| `model`             | The model that answered, when the service shows it                                                                          |
+| `durationMs`        | How long the answer took                                                                                                    |
+| `conversationId`    | The service's own conversation id, from the page URL after the submit; absent for a temporary chat or a service without one |
+| `notices`           | Capabilities the request asked for that the account did not offer, and what was used instead                                |
+| `providerAccountId` | The provider's account id of the signed-in session                                                                          |
+| `accountEmail`      | The account's email, when the provider reports one (a label only)                                                           |
+| `accountIdCheck`    | Present only when `providerAccountId` is absent: the check that failed                                                      |
+
+- **How the host obtains `providerAccountId`.** When it opens the session for
+  the brief, before it submits, the host establishes the id by the
+  provider's rule of
+  [Chat-History-Sync-State.md §4.1.2](../Chat-History-Sync-State.md#412-account-ids-per-provider),
+  from the same request or page data and with the same validation as for the
+  backfill's reads (§4.1.1). It is the id the backfill keys the account by,
+  so the chat and a later backfill of it name the same account.
+- **Without it the chat is not recorded.** When the session gives no id, or
+  the id fails its validation, the host still returns the answer: the result
+  has no `providerAccountId`, and `accountIdCheck` names the failed check as
+  the `-32007` error's `data.check` does for the backfill. The caller does
+  not record the chat in the chat-session store and does not send it to the
+  hub; there is no fallback to an email or a profile name
+  ([Hub-Synced-Session-Search.md → "Browser-automation chats are indexed when they are created"](../Hub-Synced-Session-Search.md#browser-automation-chats-are-indexed-when-they-are-created)).
+  _Approved 2026-12-08 by session-search-mgr (design; fsa-mgr may object)._

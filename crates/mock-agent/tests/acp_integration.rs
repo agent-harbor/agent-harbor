@@ -735,6 +735,8 @@ sys.exit(0)
                     status: None,
                     tool_execution: None,
                     meta: None,
+                    verbatim: false,
+                    capture: None,
                 },
                 meta: None,
             }

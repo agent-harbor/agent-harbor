@@ -198,6 +198,13 @@ pub struct Session {
     /// push path when this flag is set. Cleared by every resume/deliver that
     /// resolves it.
     awaiting_input: bool,
+    /// What the wait [`Self::awaiting_input`] marks is: a question the session
+    /// is blocked on (`QuestionPending`), the agent's turn end (`TurnEnded`),
+    /// or not known (`Unknown`). A Manager delivery that resolves the wait
+    /// records it after its `SessionResumed` (`SessionResumedKind`, Session-
+    /// Analytics M7 D2), which is what tells the prevented-halts metric's
+    /// `manager.answer` from `manager.continue`.
+    awaiting_kind: ah_rest_api_contract::AwaitingInputKind,
     /// In-memory set of participant ids that have already joined the roster in
     /// this process, so [`Session::deliver_as`] emits a `Joined` transition on a
     /// participant's first delivery and `Active` thereafter. The *durable*
@@ -226,6 +233,7 @@ impl Session {
             inbox: None,
             resumer: None,
             awaiting_input: false,
+            awaiting_kind: ah_rest_api_contract::AwaitingInputKind::Unknown,
             roster_seen: std::collections::HashSet::new(),
             preamble_injected: false,
         }
@@ -241,6 +249,7 @@ impl Session {
             inbox: None,
             resumer: None,
             awaiting_input: false,
+            awaiting_kind: ah_rest_api_contract::AwaitingInputKind::Unknown,
             roster_seen: std::collections::HashSet::new(),
             preamble_injected: false,
         }
@@ -344,8 +353,36 @@ impl Session {
     /// (a turn-end steer target). The delivery wiring sets it from the
     /// originating decision point so a live-but-awaiting continuation still emits
     /// `SessionResumed{deliverer}` — see [`Session::deliver`].
+    ///
+    /// It records no kind for the wait: a Manager delivery that resolves it
+    /// records none, and the metric counts it as the continuation the resume
+    /// proves (`manager.continue`). A caller that knows what the session waits
+    /// for uses [`Session::set_awaiting`].
     pub fn set_awaiting_input(&mut self, awaiting: bool) {
         self.awaiting_input = awaiting;
+        self.awaiting_kind = ah_rest_api_contract::AwaitingInputKind::Unknown;
+    }
+
+    /// Mark the session **awaiting user action to continue**, as
+    /// [`Session::set_awaiting_input`]`(true)` does, and say what it waits
+    /// for: a question it is blocked on (`QuestionPending`) or the direction
+    /// it asked for when it ended its turn (`TurnEnded`). A Manager delivery
+    /// that resolves the wait records this kind after its `SessionResumed`
+    /// (`SessionResumedKind`), so the prevented-halts metric counts it as
+    /// `manager.answer` or `manager.continue` (Session-Analytics M7 D2).
+    pub fn set_awaiting(&mut self, kind: ah_rest_api_contract::AwaitingInputKind) {
+        self.awaiting_input = true;
+        self.awaiting_kind = kind;
+    }
+
+    /// What the session's current wait is for (`Unknown` when it is not
+    /// awaiting input, or when the wait was marked without a kind).
+    pub fn awaiting_kind(&self) -> ah_rest_api_contract::AwaitingInputKind {
+        if self.awaiting_input {
+            self.awaiting_kind
+        } else {
+            ah_rest_api_contract::AwaitingInputKind::Unknown
+        }
     }
 
     /// Restore participant-framing state from the durable session history.
@@ -421,7 +458,7 @@ impl Session {
     /// agrees with the in-memory liveness while the session is parked.
     pub fn await_input(&mut self, request: impl Into<String>) {
         self.mark_dormant();
-        self.awaiting_input = true;
+        self.set_awaiting(ah_rest_api_contract::AwaitingInputKind::QuestionPending);
         self.persist_status(SessionStatus::Paused);
         for event in SessionEvent::awaiting_input_pair(
             request,
@@ -460,7 +497,7 @@ impl Session {
     ) {
         let request = request.into();
         self.mark_dormant();
-        self.awaiting_input = true;
+        self.set_awaiting(ah_rest_api_contract::AwaitingInputKind::QuestionPending);
         self.persist_status(SessionStatus::Paused);
         // Emit the generic park signal first (so consumers that only key off
         // SessionAwaitingInput still see the park), then the first-class
@@ -510,7 +547,7 @@ impl Session {
     ) {
         let request_id = request_id.into();
         self.mark_dormant();
-        self.awaiting_input = true;
+        self.set_awaiting(ah_rest_api_contract::AwaitingInputKind::QuestionPending);
         self.persist_status(SessionStatus::Paused);
         // Emit the generic park signal first (so consumers that only key off
         // SessionAwaitingInput still see the park), then the first-class
@@ -554,7 +591,7 @@ impl Session {
     ) {
         let request_id = request_id.into();
         self.mark_dormant();
-        self.awaiting_input = true;
+        self.set_awaiting(ah_rest_api_contract::AwaitingInputKind::QuestionPending);
         self.persist_status(SessionStatus::Paused);
         for event in SessionEvent::awaiting_input_pair(
             request_id.clone(),
@@ -582,9 +619,34 @@ impl Session {
     /// continuations (`deliverer = Manager`).
     pub fn resume(&mut self, deliverer: SessionDeliverer) {
         self.mark_resuming();
-        self.awaiting_input = false;
         self.persist_status(SessionStatus::Resuming);
-        self.emit(SessionEvent::session_resumed(deliverer, now_millis()));
+        self.emit_resumed(SessionEvent::session_resumed(deliverer, now_millis()));
+    }
+
+    /// Emit `resumed` (a `SessionResumed`) for the delivery that resolves the
+    /// current wait, and clear the wait. A Manager continuation is followed by
+    /// the `SessionResumedKind` of the wait it ended when that is known
+    /// ([`Session::set_awaiting`]), so the prevented-halts metric tells a
+    /// question it answered (`manager.answer`) from a turn end it followed
+    /// (`manager.continue`); without a known kind the resume is emitted alone
+    /// and counts as `manager.continue`, the continuation it proves
+    /// (Session-Analytics M7 D2). Other deliverers' resumes are emitted alone:
+    /// they are no prevented halt, so their kind decides nothing.
+    fn emit_resumed(&mut self, resumed: SessionEvent) {
+        let kind = self.awaiting_kind();
+        self.awaiting_input = false;
+        self.awaiting_kind = ah_rest_api_contract::AwaitingInputKind::Unknown;
+        let manager = matches!(
+            &resumed,
+            SessionEvent::SessionResumed(event) if event.deliverer == SessionDeliverer::Manager
+        );
+        if manager && kind != ah_rest_api_contract::AwaitingInputKind::Unknown {
+            for event in SessionEvent::session_resumed_pair(resumed, kind) {
+                self.emit(event);
+            }
+        } else {
+            self.emit(resumed);
+        }
     }
 
     /// Participant-aware variant of [`Session::resume`]: emits a
@@ -593,9 +655,8 @@ impl Session {
     /// See `specs/Multi-Participant-Sessions.md` (M0).
     fn resume_from(&mut self, participant: &Participant) {
         self.mark_resuming();
-        self.awaiting_input = false;
         self.persist_status(SessionStatus::Resuming);
-        self.emit(SessionEvent::session_resumed_from(
+        self.emit_resumed(SessionEvent::session_resumed_from(
             participant,
             now_millis(),
         ));
@@ -782,7 +843,18 @@ impl Session {
             attribution_framing_marker(&from),
             now,
         ));
-        let framed = format!("{prefix}{}", render_attributed_message(&from, message));
+        let mut framed = format!("{prefix}{}", render_attributed_message(&from, message));
+        // Another agent's message opens with its tag line whatever context
+        // the host adds ahead of it, so a turn it starts is never read as the
+        // operator's own (ANC-AREQ7, "The fallback mimics the fleet tooling").
+        // The tag also stays right above the words, where
+        // `attributed_message_body` finds them.
+        if !prefix.is_empty()
+            && from.kind == ah_rest_api_contract::ParticipantKind::PeerAgent
+            && from.trust == ah_rest_api_contract::ParticipantTrust::Trusted
+        {
+            framed = format!("{}\n{framed}", from.attribution_header());
+        }
 
         let deliverer = from.deliverer();
         self.route_delivery(&framed, deliverer, Some(&from)).await
@@ -818,11 +890,10 @@ impl Session {
                 // session that was NOT awaiting (mid-turn) emits nothing, so it
                 // is correctly not counted.
                 if self.awaiting_input {
-                    match participant {
-                        Some(p) => self.emit(SessionEvent::session_resumed_from(p, now_millis())),
-                        None => self.emit(SessionEvent::session_resumed(deliverer, now_millis())),
-                    }
-                    self.awaiting_input = false;
+                    self.emit_resumed(match participant {
+                        Some(p) => SessionEvent::session_resumed_from(p, now_millis()),
+                        None => SessionEvent::session_resumed(deliverer, now_millis()),
+                    });
                 }
                 let agent = self.agent.as_ref().expect("Live implies a backing handle");
                 agent.send_input(AgentInput::Prompt(message.to_string())).await?;

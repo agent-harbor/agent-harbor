@@ -264,6 +264,66 @@ class ArtifactTest(unittest.TestCase):
             self.assertIn(message, str(raised.exception))
 
 
+class CliExtractTest(unittest.TestCase):
+    """`unpack --cli-dir`: the app's CLI, checked, for build-linux's payloads.
+
+    v0.6.18's release built ah-portable-release once per job and the bytes
+    differed, so the unified packages carried another `ah` than the app's
+    (issues/2026-12-07-ah-portable-release-is-not-byte-reproducible.org).
+    """
+
+    def setUp(self) -> None:
+        self.work = Path(tempfile.mkdtemp(prefix="electron-linux-app-cli-"))
+        self.addCleanup(shutil.rmtree, self.work, True)
+        source = make_app(self.work / "source")
+        second = source / "resources/cli/oq"
+        second.write_bytes(b"fixture oq\n")
+        second.chmod(0o755)
+        self.manifest = artifact.pack(source, DERIVATIONS, self.work / "artifact", commit=COMMIT, version=VERSION)
+        self.app = self.work / "release" / VERSION / "linux-unpacked"
+        artifact.unpack(self.work / "artifact", self.app, commit=COMMIT, version=VERSION,
+                        derivations=dict(DERIVATIONS))
+        self.cli_dir = self.work / "cli"
+
+    def assert_refused(self, message: str, manifest: dict | None = None) -> None:
+        with self.assertRaises(artifact.ArtifactError) as raised:
+            artifact.extract_cli(self.app, manifest or self.manifest, self.cli_dir)
+        self.assertIn(message, str(raised.exception))
+        self.assertFalse(self.cli_dir.exists(), "a refusal left the CLI directory behind")
+        self.assertEqual([path.name for path in self.work.iterdir() if path.name.startswith(".cli-")], [])
+
+    def test_copies_each_recorded_file_with_its_bytes_and_mode(self) -> None:
+        extracted = artifact.extract_cli(self.app, self.manifest, self.cli_dir)
+        self.assertEqual(extracted, self.manifest["cli_sha256"])
+        self.assertEqual(sorted(path.name for path in self.cli_dir.iterdir()), ["ah", "oq"])
+        for name in ("ah", "oq"):
+            copy = self.cli_dir / name
+            self.assertEqual(copy.read_bytes(), (self.app / "resources/cli" / name).read_bytes())
+            self.assertTrue(os.access(copy, os.X_OK), name)
+
+    def test_refuses_a_file_whose_bytes_differ_from_the_manifest(self) -> None:
+        (self.app / "resources/cli/ah").write_bytes(b"another ah\n")
+        self.assert_refused("resources/cli/ah has SHA-256")
+
+    def test_refuses_a_file_the_manifest_does_not_name(self) -> None:
+        (self.app / "resources/cli/extra").write_bytes(b"extra\n")
+        self.assert_refused("the manifest names ['ah', 'oq']")
+
+    def test_refuses_a_missing_file_the_manifest_names(self) -> None:
+        (self.app / "resources/cli/oq").unlink()
+        self.assert_refused("holds ['ah']")
+
+    def test_refuses_a_manifest_without_cli_digests(self) -> None:
+        self.assert_refused("records no CLI files", {**self.manifest, "cli_sha256": {}})
+
+    def test_refuses_an_existing_cli_directory(self) -> None:
+        self.cli_dir.mkdir()
+        with self.assertRaises(artifact.ArtifactError) as raised:
+            artifact.extract_cli(self.app, self.manifest, self.cli_dir)
+        self.assertIn("the CLI directory exists", str(raised.exception))
+        self.assertEqual(list(self.cli_dir.iterdir()), [])
+
+
 class PackageTest(unittest.TestCase):
     """verify-package against real nfpm packages."""
 

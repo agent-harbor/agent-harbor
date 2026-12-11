@@ -527,6 +527,8 @@ pub struct ScenarioPlayer {
     role_cache: HashMap<RoleCacheKey, String>,
     tool_profiles: Arc<tool_profiles::ToolProfiles>,
     role_terminal_gates: std::sync::Mutex<HashMap<RoleTerminalGateKey, Arc<RoleTerminalGate>>>,
+    /// The `hold` of the response the last [`Self::play_request`] assembled.
+    last_response_hold: Option<std::time::Duration>,
 }
 
 /// Extract the system prompt from an API request.
@@ -824,6 +826,49 @@ fn normalize_user_input_text(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The API key a request arrived with: the bearer token of `authorization`,
+/// else the `api-key` header, else `x-api-key` (Anthropic). The scenario
+/// player keys its sessions by it.
+fn request_api_key(request: &ProxyRequest) -> Option<&str> {
+    if let Some(bearer_token) = request
+        .headers
+        .get("authorization")
+        .and_then(|auth| auth.strip_prefix("Bearer "))
+    {
+        return Some(bearer_token);
+    }
+    request
+        .headers
+        .get("api-key")
+        .or_else(|| request.headers.get("x-api-key"))
+        .map(String::as_str)
+}
+
+/// The lowercase hex SHA-256 of the request's API key, `None` when it carried
+/// none: what the request log records so a test can tell WHICH credential
+/// reached the provider without the log holding another copy of it
+/// (Scenario-Format.md "Test Server Request Log").
+fn request_api_key_sha256(request: &ProxyRequest) -> Option<String> {
+    use sha2::Digest as _;
+    request_api_key(request).map(|key| hex::encode(sha2::Sha256::digest(key.as_bytes())))
+}
+
+/// The digest of the conversation a request carries (whether it streams, its
+/// `system`, and its `messages` or Responses `input`): equal for a request a
+/// client sent again.
+fn request_conversation_digest(request: &ProxyRequest) -> String {
+    use sha2::Digest as _;
+    let conversation = json!({
+        // A streamed and an unstreamed request are answered in different
+        // shapes, so they are never each other's retry.
+        "streaming": request.streaming,
+        "system": request.payload.get("system"),
+        "messages": request.payload.get("messages"),
+        "input": request.payload.get("input"),
+    });
+    hex::encode(sha2::Sha256::digest(conversation.to_string().as_bytes()))
+}
+
 /// Opening of the placeholder that lifts a value OUT of the live prompt.
 const PROMPT_BETWEEN_PREFIX: &str = "${prompt_between:";
 
@@ -929,6 +974,315 @@ fn slice_between(haystack: &str, after: &str, before: &str) -> Option<String> {
     let tail = &haystack[start..];
     let end = tail.find(before)?;
     Some(tail[..end].to_string())
+}
+
+// ── Runtime placeholders: `${capture:NAME}` and `${var:NAME}` ───────────────
+//
+// Scenario-Format.md "Runtime Placeholders". Both name a value that does not
+// exist when the scenario is written and may not exist yet when the response
+// that uses it is first asked for: a tool's answer (the request that carries
+// it has not arrived) or a value the TEST writes once it learns it. Unlike a
+// `${prompt_between:…}` that the prompt does not satisfy, such a value is
+// PENDING rather than wrong, so it is reported as `Error::ScenarioPending` and
+// answered with a retryable error by `ScenarioSession::process_request`, which
+// also keeps the scenario cursor where it was.
+
+/// Opening of the placeholder that reads a value a `capture` took from a tool
+/// result.
+const CAPTURE_PREFIX: &str = "${capture:";
+/// Opening of the placeholder that reads the test server's variables file.
+const VAR_PREFIX: &str = "${var:";
+/// The suffix that writes a value escaped as the inside of a JSON string.
+const JSON_FILTER: &str = "|json";
+
+/// One `capture` entry a scenario declares: which tool call's result it reads
+/// and what it looks for there.
+#[derive(Debug, Clone)]
+pub(crate) struct CaptureSpec {
+    call_id: String,
+    pattern: regex::Regex,
+}
+
+/// Every `capture` the scenario's timeline declares, by name.
+///
+/// The loader already refused a scenario whose capture has no `toolCallId`, a
+/// malformed name, a duplicate name or a regex that does not compile; this is
+/// the compiled form the playback reads. A failure here can only mean the
+/// scenario reached the player without going through the loader, so it is an
+/// authoring error, not a panic.
+fn collect_capture_specs(scenario: &Scenario) -> Result<HashMap<String, CaptureSpec>> {
+    let mut specs = HashMap::new();
+    let mut visit = |tool: &ToolUseData| -> Result<()> {
+        let Some(capture) = &tool.capture else {
+            return Ok(());
+        };
+        let call_id = tool.tool_call_id.clone().ok_or_else(|| Error::ScenarioAuthoring {
+            message: format!(
+                "agentToolUse {:?} declares `capture` without a `toolCallId`",
+                tool.tool_name
+            ),
+        })?;
+        for (name, pattern) in capture.iter() {
+            let pattern = regex::Regex::new(pattern).map_err(|error| Error::ScenarioAuthoring {
+                message: format!("capture {name:?} has an invalid regex {pattern:?}: {error}"),
+            })?;
+            let spec = CaptureSpec {
+                call_id: call_id.clone(),
+                pattern,
+            };
+            if specs.insert(name.clone(), spec).is_some() {
+                return Err(Error::ScenarioAuthoring {
+                    message: format!("capture {name:?} is declared twice"),
+                });
+            }
+        }
+        Ok(())
+    };
+    for tagged in &scenario.timeline {
+        match &tagged.event {
+            TimelineEvent::AgentToolUse { agent_tool_use, .. } => visit(agent_tool_use)?,
+            TimelineEvent::LlmResponse { llm_response, .. } => {
+                for element in llm_response {
+                    if let ResponseElement::AgentToolUse { agent_tool_use } = element {
+                        visit(agent_tool_use)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(specs)
+}
+
+/// The text of the result the live request carries for the tool call
+/// `call_id`, in whichever wire shape the client speaks, or `None` when the
+/// request carries no result for it.
+///
+/// - Anthropic Messages: a `tool_result` block with that `tool_use_id`, whose
+///   `content` is a string or a list of `text` blocks (joined by newlines).
+/// - OpenAI Chat Completions: a `role: "tool"` message with that
+///   `tool_call_id`.
+/// - OpenAI Responses: a `*_call_output` item with that `call_id`.
+///
+/// A structured result (an object, or a block that is not text) is read as
+/// its JSON text, so a capture still sees every value it holds.
+fn tool_result_text_for_call(request: &ProxyRequest, call_id: &str) -> Option<String> {
+    fn text_of(content: &JsonValue) -> String {
+        match content {
+            JsonValue::String(text) => text.clone(),
+            JsonValue::Array(blocks) => blocks
+                .iter()
+                .map(
+                    |block| match block.get("text").and_then(JsonValue::as_str) {
+                        Some(text) => text.to_string(),
+                        None => {
+                            block.as_str().map(str::to_string).unwrap_or_else(|| block.to_string())
+                        }
+                    },
+                )
+                .collect::<Vec<_>>()
+                .join("\n"),
+            JsonValue::Null => String::new(),
+            other => other.to_string(),
+        }
+    }
+    let mut found = None;
+    if let Some(messages) = request.payload.get("messages").and_then(JsonValue::as_array) {
+        for message in messages {
+            if message.get("tool_call_id").and_then(JsonValue::as_str) == Some(call_id) {
+                found = Some(text_of(message.get("content").unwrap_or(&JsonValue::Null)));
+            }
+            for block in message.get("content").and_then(JsonValue::as_array).into_iter().flatten()
+            {
+                if block.get("type").and_then(JsonValue::as_str) == Some("tool_result")
+                    && block.get("tool_use_id").and_then(JsonValue::as_str) == Some(call_id)
+                {
+                    found = Some(text_of(block.get("content").unwrap_or(&JsonValue::Null)));
+                }
+            }
+        }
+    }
+    if let Some(items) = request.payload.get("input").and_then(JsonValue::as_array) {
+        for item in items {
+            let is_output = item
+                .get("type")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|kind| kind.ends_with("_call_output"));
+            if is_output && item.get("call_id").and_then(JsonValue::as_str) == Some(call_id) {
+                found = Some(text_of(item.get("output").unwrap_or(&JsonValue::Null)));
+            }
+        }
+    }
+    found
+}
+
+/// The value of `name` in the variables file, `Ok(None)` when the file (or
+/// the name in it) is not there yet.
+///
+/// A file that exists but is not one JSON object of strings and numbers is an
+/// authoring error: the spec asks the test to replace the file atomically, so
+/// a half-written file is a test bug worth naming rather than a value to wait
+/// for.
+fn scenario_variable(path: &std::path::Path, name: &str) -> Result<Option<String>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(Error::ScenarioAuthoring {
+                message: format!(
+                    "cannot read the scenario variables file {}: {error}",
+                    path.display()
+                ),
+            });
+        }
+    };
+    let JsonValue::Object(values) =
+        serde_json::from_str::<JsonValue>(&text).map_err(|error| Error::ScenarioAuthoring {
+            message: format!(
+                "the scenario variables file {} is not JSON: {error}",
+                path.display()
+            ),
+        })?
+    else {
+        return Err(Error::ScenarioAuthoring {
+            message: format!(
+                "the scenario variables file {} is not one JSON object",
+                path.display()
+            ),
+        });
+    };
+    match values.get(name) {
+        None => Ok(None),
+        Some(JsonValue::String(value)) => Ok(Some(value.clone())),
+        Some(JsonValue::Number(value)) => Ok(Some(value.to_string())),
+        Some(other) => Err(Error::ScenarioAuthoring {
+            message: format!(
+                "scenario variable {name:?} in {} is {other}, not a string or a number",
+                path.display()
+            ),
+        }),
+    }
+}
+
+/// `value` escaped as the inside of a JSON string literal, without the quotes.
+fn json_string_body(value: &str) -> String {
+    let quoted = serde_json::to_string(value).unwrap_or_default();
+    quoted[1..quoted.len() - 1].to_string()
+}
+
+/// Substitute every `${capture:NAME}` and `${var:NAME}` (each optionally with
+/// `|json`) and every `${prompt_between:AFTER|BEFORE}` in `text`, in one pass.
+/// See the section comment above for which failures are pending and which are
+/// authoring errors.
+fn resolve_runtime_placeholders(
+    text: &str,
+    request: Option<&ProxyRequest>,
+    captures: &HashMap<String, CaptureSpec>,
+    vars_file: Option<&std::path::Path>,
+) -> Result<String> {
+    if ![CAPTURE_PREFIX, VAR_PREFIX, PROMPT_BETWEEN_PREFIX]
+        .iter()
+        .any(|prefix| text.contains(prefix))
+    {
+        return Ok(text.to_string());
+    }
+    let mut out = String::new();
+    let mut rest = text;
+    loop {
+        let next = [CAPTURE_PREFIX, VAR_PREFIX, PROMPT_BETWEEN_PREFIX]
+            .into_iter()
+            .filter_map(|prefix| rest.find(prefix).map(|at| (at, prefix)))
+            .min_by_key(|(at, _)| *at);
+        let Some((start, prefix)) = next else {
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let body_start = start + prefix.len();
+        let body_end = rest[body_start..].find('}').map(|at| body_start + at).ok_or_else(|| {
+            Error::ScenarioAuthoring {
+                message: format!("unterminated `{prefix}…}}` placeholder in {text}"),
+            }
+        })?;
+        let body = &rest[body_start..body_end];
+        if prefix == PROMPT_BETWEEN_PREFIX {
+            // Resolved here, in the same single pass, rather than before or
+            // after: a value one kind of placeholder inserts (a tool's answer,
+            // a prompt the caller wrote) is then never read as a placeholder
+            // of another kind.
+            out.push_str(&resolve_prompt_between(&rest[start..=body_end], request)?);
+            rest = &rest[body_end + 1..];
+            continue;
+        }
+        let (name, json) = match body.strip_suffix(JSON_FILTER) {
+            Some(name) => (name, true),
+            None => (body, false),
+        };
+        if !ah_scenario_format::is_capture_name(name) {
+            return Err(Error::ScenarioAuthoring {
+                message: format!(
+                    "`{prefix}{body}}}` does not name a value (expected NAME or NAME|json)"
+                ),
+            });
+        }
+        let value = if prefix == CAPTURE_PREFIX {
+            let spec = captures.get(name).ok_or_else(|| Error::ScenarioAuthoring {
+                message: format!(
+                    "`${{capture:{name}}}` names no `capture` the scenario declares; declared: {:?}",
+                    {
+                        let mut names = captures.keys().collect::<Vec<_>>();
+                        names.sort();
+                        names
+                    }
+                ),
+            })?;
+            let result =
+                request.and_then(|request| tool_result_text_for_call(request, &spec.call_id));
+            let Some(result) = result else {
+                return Err(Error::ScenarioPending {
+                    message: format!(
+                        "`${{capture:{name}}}` waits for the result of tool call {:?}, which this \
+                         request does not carry yet",
+                        spec.call_id
+                    ),
+                });
+            };
+            let captured = spec.pattern.captures(&result).map(|found| {
+                found
+                    .get(1)
+                    .or_else(|| found.get(0))
+                    .map(|m| m.as_str().to_string())
+                    .unwrap_or_default()
+            });
+            captured.ok_or_else(|| Error::ScenarioPending {
+                message: format!(
+                    "`${{capture:{name}}}`: the result of tool call {:?} does not match {:?}",
+                    spec.call_id,
+                    spec.pattern.as_str()
+                ),
+            })?
+        } else {
+            let path = vars_file.ok_or_else(|| Error::ScenarioAuthoring {
+                message: format!(
+                    "`${{var:{name}}}` needs a variables file, and the test server was started \
+                     without --scenario-vars"
+                ),
+            })?;
+            scenario_variable(path, name)?.ok_or_else(|| Error::ScenarioPending {
+                message: format!(
+                    "`${{var:{name}}}` is not in the scenario variables file {} yet",
+                    path.display()
+                ),
+            })?
+        };
+        out.push_str(&if json {
+            json_string_body(&value)
+        } else {
+            value
+        });
+        rest = &rest[body_end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 /// Per-tool decoration fields that are volatile / provider bookkeeping and are
@@ -1390,6 +1744,7 @@ impl ScenarioPlayer {
             role_cache: HashMap::new(),
             tool_profiles,
             role_terminal_gates: std::sync::Mutex::new(HashMap::new()),
+            last_response_hold: None,
         })
     }
 
@@ -1460,6 +1815,7 @@ impl ScenarioPlayer {
 
     /// Play a request using scenario playback (implements the full mock server algorithm)
     pub async fn play_request(&mut self, request: &ProxyRequest) -> Result<ProxyResponse> {
+        self.last_response_hold = None;
         // Log complete request with headers and body for debugging and tool changes tracking
         self.log_request(request).await?;
 
@@ -1507,9 +1863,12 @@ impl ScenarioPlayer {
         // Get or create session for this API key and role. Sub-agents may
         // inherit the parent key, but their scenario cursors must stay separate.
         let tool_profiles = self.tool_profiles.clone();
-        let agent_version = {
+        let (agent_version, vars_file) = {
             let config = self.config.read().await;
-            config.scenario.agent_version.clone().unwrap_or_else(|| "unknown".to_string())
+            (
+                config.scenario.agent_version.clone().unwrap_or_else(|| "unknown".to_string()),
+                config.scenario.vars_file.clone(),
+            )
         };
         let session = self.active_sessions.entry(session_key.clone()).or_insert_with(|| {
             let mut s = ScenarioSession::new(
@@ -1522,6 +1881,7 @@ impl ScenarioPlayer {
             s.role = role.clone();
             s.declared_tools = warmup_declared_tools.clone();
             s.declared_custom_tools = warmup_declared_custom_tools.clone();
+            s.vars_file = vars_file.clone();
             s
         });
         if session.declared_tools.is_empty() && !warmup_declared_tools.is_empty() {
@@ -1535,6 +1895,7 @@ impl ScenarioPlayer {
 
         // Process the request using the full algorithm
         let response = session.process_request(request, &scenario).await?;
+        self.last_response_hold = session.take_pending_hold();
 
         // Drive interrupt-held child release state machines after assembling a
         // parent response. The transport waits without this player's write
@@ -1712,6 +2073,15 @@ impl ScenarioPlayer {
             .map(std::time::Duration::from_millis)
     }
 
+    /// The `hold` of the response [`Self::play_request`] assembled last
+    /// (Scenario-Format.md, `llmResponse` element `hold`), cleared by reading
+    /// it. Taken under the same player lock as the request was played, and
+    /// served by the transport after that lock is released, like
+    /// [`Self::response_delay_for_request`].
+    pub fn take_response_hold(&mut self) -> Option<std::time::Duration> {
+        self.last_response_hold.take()
+    }
+
     /// Return the role-terminal gate selected by a parent tool-result ID.
     /// The transport awaits this without the player write lock so the child can
     /// advance its independent scenario cursor regardless of arrival order.
@@ -1772,25 +2142,8 @@ impl ScenarioPlayer {
 
     /// Extract session ID from API request (session isolation by API key)
     fn extract_session_id(&self, request: &ProxyRequest) -> Result<String> {
-        // Extract API key from Authorization header
-        if let Some(auth_header) = request.headers.get("authorization") {
-            if let Some(bearer_token) = auth_header.strip_prefix("Bearer ") {
-                return Ok(bearer_token.to_string());
-            }
-        }
-
-        // Try alternative headers
-        if let Some(api_key) = request.headers.get("api-key") {
-            return Ok(api_key.to_string());
-        }
-
-        // For Anthropic requests
-        if let Some(api_key) = request.headers.get("x-api-key") {
-            return Ok(api_key.to_string());
-        }
-
         // Default session for testing
-        Ok("default-session".to_string())
+        Ok(request_api_key(request).unwrap_or("default-session").to_string())
     }
 
     /// Validate tool definitions from client requests (tool changes tracking)
@@ -2001,6 +2354,10 @@ impl ScenarioPlayer {
         entry.insert("client_format".into(), json!(request.client_format));
         entry.insert("scenario".into(), json!(scenario_name));
         entry.insert("api_key".into(), json!(api_key));
+        entry.insert(
+            "api_key_sha256".into(),
+            json!(request_api_key_sha256(request)),
+        );
         entry.insert("status".into(), json!(response.status));
         entry.insert("response".into(), response.payload.clone());
         if let Some(sse_data) = &response.sse_data {
@@ -2082,6 +2439,10 @@ impl ScenarioPlayer {
         extra.insert("client_format".into(), json!(request.client_format));
         extra.insert("scenario".into(), json!(scenario_name));
         extra.insert("api_key".into(), json!(api_key));
+        extra.insert(
+            "api_key_sha256".into(),
+            json!(request_api_key_sha256(request)),
+        );
         // EP16: a remote compaction is recorded as such, so a consumer of the
         // log can tell the provider compacted without parsing the wire.
         if let Some(kind) = remote_compaction {
@@ -3004,6 +3365,7 @@ fn remote_compaction_response(
         provider_original: None,
         spend_signals: Vec::new(),
         rate_limit_absorbed: None,
+        overload_delivery: None,
     };
     match (kind, streaming) {
         (RemoteCompaction::CompactEndpoint, _) => json_response(json!({"output": [item]})),
@@ -3054,6 +3416,7 @@ fn remote_compaction_response(
                 provider_original: None,
                 spend_signals: Vec::new(),
                 rate_limit_absorbed: None,
+                overload_delivery: None,
             }
         }
     }
@@ -3087,6 +3450,8 @@ struct AggregatedResponse {
     thinking_steps: Vec<ThinkingStep>,
     /// What the scenario said this turn cost, when it said anything.
     usage: Option<TokenUsage>,
+    /// The longest `hold` the response's elements declare, in milliseconds.
+    hold_ms: Option<u64>,
 }
 
 /// The `usage` a response carries when the scenario does not script one.
@@ -3215,6 +3580,8 @@ pub enum ResponsePart {
     Assistant(Vec<AssistantStep>),
     /// What the scenario says this turn cost.
     Usage(TokenUsage),
+    /// How long to hold this response before it is delivered, in milliseconds.
+    Hold(u64),
 }
 
 /// Map the proxy's [`tool_profiles::AgentSoftware`] onto the capability
@@ -3313,7 +3680,20 @@ fn question_tool_use_for(
         status: None,
         tool_execution: None,
         meta: None,
+        verbatim: false,
+        capture: None,
     })
+}
+
+/// How an `error` step answers one request ([`ScenarioSession::error_step_answer`]).
+enum ErrorStepAnswer {
+    /// Answer with the error and advance past the step.
+    Once,
+    /// Answer with the error and stay on the step: its `repeatForMs` window
+    /// is open.
+    Repeat,
+    /// The step's window has passed: advance and answer with the next step.
+    WindowPassed,
 }
 
 /// Active scenario session
@@ -3324,6 +3704,14 @@ pub struct ScenarioSession {
     /// Number of requests served for this session. Used to detect infinite loops
     /// where an agent keeps sending requests after the scenario is exhausted.
     pub requests_served: usize,
+    /// The repeating `error` step ([`ErrorData::repeat_for_ms`]) answering
+    /// this session: its timeline index and when it first matched. Cleared
+    /// when the window passes and the timeline advances past it.
+    error_repeat: Option<(usize, std::time::Instant)>,
+    /// Requests answered by a repeating `error` step after its first match.
+    /// They are not progress through the timeline, so the runaway-session
+    /// guard does not count them.
+    repeated_error_answers: usize,
     pub start_time: std::time::Instant,
     pub tool_profiles: Arc<tool_profiles::ToolProfiles>,
     pub agent_type: tool_profiles::AgentSoftware,
@@ -3360,6 +3748,19 @@ pub struct ScenarioSession {
     /// compaction role. While set, the Responses reply is shaped as a
     /// `compaction` item instead of an assistant message.
     remote_compaction: Option<crate::compaction::RemoteCompaction>,
+    /// The `capture` entries of the scenario this session plays, compiled once
+    /// on its first request (Scenario-Format.md, `agentToolUse.capture`).
+    capture_specs: Option<Arc<HashMap<String, CaptureSpec>>>,
+    /// The test server's variables file (`--scenario-vars`), read by
+    /// `${var:…}` each time a response that uses it is served.
+    pub vars_file: Option<PathBuf>,
+    /// The `hold` of the response this session assembled last, taken by the
+    /// player after each request (Scenario-Format.md, `llmResponse` `hold`).
+    pending_hold_ms: Option<u64>,
+    /// Under `server.replayRetries`, each successful response by the digest
+    /// of the conversation it answered, with its hold: a retry of that
+    /// conversation is answered from here.
+    answered_conversations: HashMap<String, (ProxyResponse, Option<u64>)>,
 }
 
 impl ScenarioSession {
@@ -3375,6 +3776,8 @@ impl ScenarioSession {
             session_id,
             current_event_index: 0,
             requests_served: 0,
+            error_repeat: None,
+            repeated_error_answers: 0,
             start_time: std::time::Instant::now(),
             tool_profiles,
             agent_type,
@@ -3387,7 +3790,28 @@ impl ScenarioSession {
             role: None,
             spawn_agent_ids: HashMap::new(),
             remote_compaction: None,
+            capture_specs: None,
+            vars_file: None,
+            pending_hold_ms: None,
+            answered_conversations: HashMap::new(),
         }
+    }
+
+    /// The `hold` of the response assembled for the last request, if it had
+    /// one; cleared by reading it.
+    pub fn take_pending_hold(&mut self) -> Option<std::time::Duration> {
+        self.pending_hold_ms
+            .take()
+            .filter(|ms| *ms > 0)
+            .map(std::time::Duration::from_millis)
+    }
+
+    /// Substitute the runtime placeholders that read the live request or the
+    /// variables file (`${prompt_between:…}`, `${capture:…}`, `${var:…}`).
+    fn resolve_runtime(&self, text: &str, request: Option<&ProxyRequest>) -> Result<String> {
+        let empty = HashMap::new();
+        let captures = self.capture_specs.as_deref().unwrap_or(&empty);
+        resolve_runtime_placeholders(text, request, captures, self.vars_file.as_deref())
     }
 
     /// Check if a tagged timeline event is visible to this session.
@@ -3446,7 +3870,7 @@ impl ScenarioSession {
         text: &str,
         request: Option<&ProxyRequest>,
     ) -> Result<String> {
-        resolve_prompt_between(&self.resolve_match_captures(text)?, request)
+        self.resolve_runtime(&self.resolve_match_captures(text)?, request)
     }
 
     fn question_tool_use_for(
@@ -3703,6 +4127,76 @@ impl ScenarioSession {
         request: &ProxyRequest,
         scenario: &Scenario,
     ) -> Result<ProxyResponse> {
+        self.pending_hold_ms = None;
+        if self.capture_specs.is_none() {
+            self.capture_specs = Some(Arc::new(collect_capture_specs(scenario)?));
+        }
+        // `server.replayRetries` (Scenario-Format.md): a client sends a request
+        // again, byte for byte, when it lost the answer (a timeout, a dropped
+        // connection). Answering the retry from the cursor would hand it the
+        // NEXT turn and lose the one it asked for, which the agent then never
+        // runs. So the same conversation gets the same answer.
+        let replay_key = scenario
+            .server
+            .as_ref()
+            .and_then(|server| server.replay_retries)
+            .unwrap_or(false)
+            .then(|| request_conversation_digest(request));
+        if let Some((response, hold)) =
+            replay_key.as_ref().and_then(|key| self.answered_conversations.get(key))
+        {
+            tracing::info!(session = %self.session_id, "answering a retried request with its earlier answer");
+            self.pending_hold_ms = *hold;
+            return Ok(response.clone());
+        }
+        // A runtime placeholder whose value does not exist yet (Scenario-Format.md
+        // "Runtime Placeholders") is detected while the response is assembled,
+        // after the cursor has already moved past the events it consumes. The
+        // turn has not been served, so the cursor and the request count go back
+        // to where they were and the agent's retry is answered with the same
+        // turn once the value exists.
+        let cursor = self.current_event_index;
+        let served = self.requests_served;
+        match self.process_request_inner(request, scenario).await {
+            Err(Error::ScenarioPending { message }) => {
+                self.current_event_index = cursor;
+                self.requests_served = served;
+                self.pending_hold_ms = None;
+                tracing::info!(
+                    session = %self.session_id,
+                    cursor,
+                    "scenario turn pending, answering with a retryable error: {message}"
+                );
+                self.generate_error_response(
+                    ErrorData {
+                        error_type: "api_error".to_string(),
+                        status_code: Some(503),
+                        message: format!("scenario value pending: {message}"),
+                        details: None,
+                        retry_after_seconds: Some(1),
+                        code: None,
+                        in_stream: false,
+                        repeat_for_ms: None,
+                    },
+                    self.get_response_format(request.client_format),
+                )
+            }
+            Ok(response) => {
+                if let Some(key) = replay_key.filter(|_| (200..300).contains(&response.status)) {
+                    self.answered_conversations
+                        .insert(key, (response.clone(), self.pending_hold_ms));
+                }
+                Ok(response)
+            }
+            other => other,
+        }
+    }
+
+    async fn process_request_inner(
+        &mut self,
+        request: &ProxyRequest,
+        scenario: &Scenario,
+    ) -> Result<ProxyResponse> {
         let response_format = self.get_response_format(request.client_format);
 
         // A Muse reminder child is answered before anything else: its request
@@ -3789,8 +4283,11 @@ impl ScenarioSession {
         // the scenario has timeline events, the agent is stuck in a loop.
         // A reasonable limit is 3× the event count (for tool result round-trips)
         // plus a base of 10 for session setup, auth, etc.
+        // Requests a repeating `error` step answered are an agent retrying
+        // against a provider scripted to stay down, not a session stuck past
+        // the end of its timeline.
         let max_requests = scenario.timeline.len() * 3 + 10;
-        if self.requests_served > max_requests {
+        if self.requests_served.saturating_sub(self.repeated_error_answers) > max_requests {
             return Err(Error::Scenario {
                 message: format!(
                     "Scenario exhausted: {} requests served for {} timeline events (session {})",
@@ -3872,6 +4369,8 @@ impl ScenarioSession {
                     // An unplayable SCRIPT is never answered with silence: see
                     // `Error::ScenarioAuthoring`.
                     Err(error @ Error::ScenarioAuthoring { .. }) => Err(error),
+                    // A pending runtime placeholder is answered by the caller.
+                    Err(error @ Error::ScenarioPending { .. }) => Err(error),
                     Err(_) if !self.has_visible_user_inputs_at_or_after_cursor(scenario) => self
                         .find_next_sequential_response(
                             scenario,
@@ -3902,6 +4401,8 @@ impl ScenarioSession {
                 ) {
                     Ok(response) => Ok(response),
                     Err(error @ Error::ScenarioAuthoring { .. }) => Err(error),
+                    // A pending runtime placeholder is answered by the caller.
+                    Err(error @ Error::ScenarioPending { .. }) => Err(error),
                     Err(_) if self.last_consumed_visible_agent_action_was_edit(scenario) => self
                         .find_next_sequential_response(
                             scenario,
@@ -4069,6 +4570,7 @@ impl ScenarioSession {
                     }
 
                     let aggregated = self.process_response_parts(response_parts, request)?;
+                    self.pending_hold_ms = aggregated.hold_ms;
                     return if streaming {
                         self.generate_streaming_response(aggregated, client_format)
                     } else {
@@ -4086,6 +4588,7 @@ impl ScenarioSession {
                         self.current_event_index = look_ahead_idx;
                     }
                     let aggregated = self.process_response_parts(response_parts, request)?;
+                    self.pending_hold_ms = aggregated.hold_ms;
                     return if streaming {
                         self.generate_streaming_response(aggregated, client_format)
                     } else {
@@ -4109,6 +4612,7 @@ impl ScenarioSession {
                         continue;
                     }
                     let aggregated = self.process_response_parts(response_parts, request)?;
+                    self.pending_hold_ms = aggregated.hold_ms;
                     return if streaming {
                         self.generate_streaming_response(aggregated, client_format)
                     } else {
@@ -4146,6 +4650,12 @@ impl ScenarioSession {
         response_parts: &mut Vec<ResponsePart>,
         _client_format: crate::converters::ApiFormat,
     ) -> usize {
+        // A held response (`hold`) is a turn of its own by definition: the
+        // agent is meant to wait on it, so the tool call that follows is the
+        // NEXT turn's, never bundled into this one.
+        if response_parts.iter().any(|p| matches!(p, ResponsePart::Hold(_))) {
+            return idx;
+        }
         // Only bundle when no tool call has been collected yet.
         let has_tool_call = response_parts
             .iter()
@@ -4426,6 +4936,11 @@ impl ScenarioSession {
         mut idx: usize,
         response_parts: &mut Vec<ResponsePart>,
     ) -> usize {
+        // A held response is a turn of its own (Scenario-Format.md, `hold`):
+        // the actions after it are the next turn's.
+        if response_parts.iter().any(|part| matches!(part, ResponsePart::Hold(_))) {
+            return idx;
+        }
         while idx < scenario.timeline.len() {
             let tagged = &scenario.timeline[idx];
             if !self.event_visible(tagged) {
@@ -4494,9 +5009,10 @@ impl ScenarioSession {
                     "editFile" | "edit_file" | "Edit" | "edit" | "search_replace"
                 )),
                 ResponsePart::FileEdit(_) | ResponsePart::ToolResult(_) => Some(false),
-                ResponsePart::Assistant(_) | ResponsePart::Think(_) | ResponsePart::Usage(_) => {
-                    None
-                }
+                ResponsePart::Assistant(_)
+                | ResponsePart::Think(_)
+                | ResponsePart::Usage(_)
+                | ResponsePart::Hold(_) => None,
             })
             .unwrap_or(false)
     }
@@ -5017,7 +5533,7 @@ impl ScenarioSession {
         client_format: crate::converters::ApiFormat,
         streaming: bool,
     ) -> Result<ProxyResponse> {
-        while self.current_event_index < scenario.timeline.len() {
+        'timeline: while self.current_event_index < scenario.timeline.len() {
             let tagged = &scenario.timeline[self.current_event_index];
             if !self.event_visible(tagged) {
                 self.current_event_index += 1;
@@ -5035,12 +5551,25 @@ impl ScenarioSession {
                     for element in llm_response {
                         match element {
                             ResponseElement::Error { error } => {
-                                // Advance past this llmResponse so a subsequent
-                                // request (e.g., the production proxy's retry
-                                // after honoring Retry-After) gets the next
-                                // timeline entry instead of replaying this
-                                // error indefinitely.
-                                self.current_event_index += 1;
+                                match self.error_step_answer(error) {
+                                    ErrorStepAnswer::Repeat => {}
+                                    ErrorStepAnswer::Once => {
+                                        // Advance past this llmResponse so a
+                                        // subsequent request (e.g., the
+                                        // production proxy's retry after
+                                        // honoring Retry-After) gets the next
+                                        // timeline entry instead of replaying
+                                        // this error indefinitely.
+                                        self.current_event_index += 1;
+                                    }
+                                    ErrorStepAnswer::WindowPassed => {
+                                        // The provider is scripted to answer
+                                        // again: this request is the next
+                                        // step's.
+                                        self.current_event_index += 1;
+                                        continue 'timeline;
+                                    }
+                                }
                                 return self.generate_scripted_error(
                                     error.clone(),
                                     response_parts,
@@ -5068,6 +5597,7 @@ impl ScenarioSession {
                     );
 
                     let aggregated = self.process_response_parts(response_parts, request)?;
+                    self.pending_hold_ms = aggregated.hold_ms;
                     return if streaming {
                         self.generate_streaming_response(aggregated, client_format)
                     } else {
@@ -5082,6 +5612,7 @@ impl ScenarioSession {
                         &mut response_parts,
                     );
                     let aggregated = self.process_response_parts(response_parts, request)?;
+                    self.pending_hold_ms = aggregated.hold_ms;
                     return if streaming {
                         self.generate_streaming_response(aggregated, client_format)
                     } else {
@@ -5096,6 +5627,33 @@ impl ScenarioSession {
         // All timeline events have been consumed.
         tracing::debug!("Scenario exhausted — returning minimal end_turn response");
         self.generate_minimal_response(client_format, streaming)
+    }
+
+    /// How the `error` step at the cursor answers the request in hand.
+    ///
+    /// Without `repeatForMs` it answers once. With it, the step answers every
+    /// request until that long after it first matched; the first request
+    /// after the window belongs to the next step.
+    fn error_step_answer(&mut self, error: &ErrorData) -> ErrorStepAnswer {
+        let Some(window) = error.repeat_for_ms.filter(|ms| *ms > 0) else {
+            return ErrorStepAnswer::Once;
+        };
+        let window = std::time::Duration::from_millis(window);
+        match self.error_repeat {
+            Some((index, first_matched)) if index == self.current_event_index => {
+                if first_matched.elapsed() < window {
+                    self.repeated_error_answers += 1;
+                    ErrorStepAnswer::Repeat
+                } else {
+                    self.error_repeat = None;
+                    ErrorStepAnswer::WindowPassed
+                }
+            }
+            _ => {
+                self.error_repeat = Some((self.current_event_index, std::time::Instant::now()));
+                ErrorStepAnswer::Repeat
+            }
+        }
     }
 
     /// Analyze conversation history to determine what the agent is currently expecting
@@ -5724,6 +6282,7 @@ impl ScenarioSession {
                     tool_calls: Vec::new(),
                     thinking_steps: Vec::new(),
                     usage: None,
+                    hold_ms: None,
                 },
                 client_format,
             );
@@ -5759,6 +6318,7 @@ impl ScenarioSession {
                     provider_original: None,
                     spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
+                    overload_delivery: None,
                 })
             }
             crate::converters::ApiFormat::OpenAI => {
@@ -5791,6 +6351,7 @@ impl ScenarioSession {
                     provider_original: None,
                     spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
+                    overload_delivery: None,
                 })
             }
             crate::converters::ApiFormat::OpenAIResponses => {
@@ -5823,6 +6384,7 @@ impl ScenarioSession {
                     provider_original: None,
                     spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
+                    overload_delivery: None,
                 })
             }
         }
@@ -5872,6 +6434,7 @@ impl ScenarioSession {
                     provider_original: None,
                     spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
+                    overload_delivery: None,
                 })
             }
             crate::converters::ApiFormat::OpenAI => {
@@ -5904,6 +6467,7 @@ impl ScenarioSession {
                     provider_original: None,
                     spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
+                    overload_delivery: None,
                 })
             }
             crate::converters::ApiFormat::OpenAIResponses => {
@@ -5936,6 +6500,7 @@ impl ScenarioSession {
                     provider_original: None,
                     spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
+                    overload_delivery: None,
                 })
             }
         }
@@ -5952,6 +6517,7 @@ impl ScenarioSession {
             tool_calls: Vec::new(),
             thinking_steps: Vec::new(),
             usage: None,
+            hold_ms: None,
         };
         if streaming {
             self.generate_streaming_response(aggregate, client_format)
@@ -5976,6 +6542,7 @@ impl ScenarioSession {
             }],
             thinking_steps: Vec::new(),
             usage: None,
+            hold_ms: None,
         };
         if streaming {
             self.generate_streaming_response(aggregate, client_format)
@@ -6012,6 +6579,7 @@ impl ScenarioSession {
                 Ok(ResponsePart::Assistant(vec![]))
             }
             ResponseElement::Usage { usage } => Ok(ResponsePart::Usage(*usage)),
+            ResponseElement::Hold { hold } => Ok(ResponsePart::Hold(hold.ms)),
         }
     }
 
@@ -6036,7 +6604,8 @@ impl ScenarioSession {
                             });
                         // One role definition answers for N siblings, so its
                         // scripted words can name the sibling they are for.
-                        let text = self.resolve_match_captures(&text)?;
+                        let text =
+                            self.resolve_runtime(&self.resolve_match_captures(&text)?, request)?;
                         if !aggregate.assistant_text.is_empty() && !text.is_empty() {
                             aggregate.assistant_text.push('\n');
                         }
@@ -6049,6 +6618,9 @@ impl ScenarioSession {
                     if let Some(call) = call {
                         aggregate.tool_calls.push(call);
                     }
+                }
+                ResponsePart::Hold(ms) => {
+                    aggregate.hold_ms = Some(aggregate.hold_ms.unwrap_or(0).max(ms));
                 }
                 ResponsePart::ToolResult(_result_data) => {
                     // Tool results are handled by the client/agent, not the mock server
@@ -6192,6 +6764,20 @@ impl ScenarioSession {
         tool_data: &ToolUseData,
         request: Option<&ProxyRequest>,
     ) -> Option<ToolCall> {
+        // `verbatim: true` (Scenario-Format.md, `agentToolUse`): the model
+        // asks for exactly this tool with exactly these arguments, whether or
+        // not the agent offered it, so neither the profile nor the agent's
+        // declared tools may rename it or drop it.
+        if tool_data.verbatim {
+            return Some(ToolCall {
+                id: tool_data
+                    .tool_call_id
+                    .clone()
+                    .unwrap_or_else(|| format!("call_{}", uuid::Uuid::new_v4())),
+                name: tool_data.tool_name.clone(),
+                args: tool_data.args.clone(),
+            });
+        }
         let request_scoped_profiles = (self.agent_type
             == tool_profiles::AgentSoftware::AntiGravity)
             .then(|| request.and_then(antigravity_workspace_root_from_request))
@@ -6269,15 +6855,12 @@ impl ScenarioSession {
         request: Option<&ProxyRequest>,
     ) -> Result<serde_yaml::Value> {
         let text = self.resolve_match_captures(&text)?;
-        if text.contains(PROMPT_BETWEEN_PREFIX) {
-            return Ok(serde_yaml::Value::String(resolve_prompt_between(
-                &text, request,
-            )?));
-        }
         let Some(call_id) =
             text.strip_prefix("${spawn_agent_id:").and_then(|rest| rest.strip_suffix('}'))
         else {
-            return Ok(serde_yaml::Value::String(text));
+            return Ok(serde_yaml::Value::String(
+                self.resolve_runtime(&text, request)?,
+            ));
         };
         if let Some(agent_id) =
             request.and_then(|request| spawn_agent_id_from_request(request, call_id))
@@ -6312,11 +6895,13 @@ impl ScenarioSession {
                 false,
             ));
         }
+        // The hold is served by the transport, not part of the response body.
         let AggregatedResponse {
             assistant_text,
             tool_calls,
             thinking_steps,
             usage,
+            hold_ms: _,
         } = aggregate;
 
         match client_format {
@@ -6400,6 +6985,7 @@ impl ScenarioSession {
             provider_original: None,
             spend_signals: Vec::new(),
             rate_limit_absorbed: None,
+            overload_delivery: None,
         })
     }
 
@@ -6468,6 +7054,7 @@ impl ScenarioSession {
             provider_original: None,
             spend_signals: Vec::new(),
             rate_limit_absorbed: None,
+            overload_delivery: None,
         })
     }
 
@@ -6529,6 +7116,7 @@ impl ScenarioSession {
             provider_original: None,
             spend_signals: Vec::new(),
             rate_limit_absorbed: None,
+            overload_delivery: None,
         })
     }
 
@@ -6655,6 +7243,7 @@ impl ScenarioSession {
             provider_original: None,
             spend_signals: Vec::new(),
             rate_limit_absorbed: None,
+            overload_delivery: None,
         })
     }
 
@@ -6674,11 +7263,13 @@ impl ScenarioSession {
                 true,
             ));
         }
+        // The hold is served by the transport, not part of the response body.
         let AggregatedResponse {
             assistant_text,
             tool_calls,
             thinking_steps,
             usage,
+            hold_ms: _,
         } = aggregate;
         let usage = usage.as_ref();
         let (input_tokens, output_tokens, total_tokens) = usage_counts(usage, DEFAULT_USAGE);
@@ -7372,6 +7963,7 @@ impl ScenarioSession {
             provider_original: None,
             spend_signals: Vec::new(),
             rate_limit_absorbed: None,
+            overload_delivery: None,
         })
     }
 
@@ -9330,6 +9922,7 @@ timeline:
             role_cache: HashMap::new(),
             tool_profiles: Arc::new(tool_profiles::ToolProfiles::new()),
             role_terminal_gates: std::sync::Mutex::new(HashMap::new()),
+            last_response_hold: None,
         }
     }
 
@@ -9502,6 +10095,8 @@ timeline:
                     status: None,
                     tool_execution: None,
                     meta: None,
+                    verbatim: false,
+                    capture: None,
                 },
                 None,
             )
@@ -9554,6 +10149,8 @@ timeline:
                     status: None,
                     tool_execution: None,
                     meta: None,
+                    verbatim: false,
+                    capture: None,
                 },
                 None,
             )
@@ -9599,6 +10196,8 @@ timeline:
                     status: None,
                     tool_execution: None,
                     meta: None,
+                    verbatim: false,
+                    capture: None,
                 },
                 None,
             )
@@ -9776,6 +10375,556 @@ timeline: []
         let selected = selected.expect("latest matching spawn result must select a gate");
         assert_eq!(selected.role_name, "z_latest_child");
         assert_eq!(selected.trigger_tool_use_id, "latest-spawn");
+    }
+
+    // ── verbatim, capture, var, hold, status any (Scenario-Format.md) ────────
+    //
+    // A real agent scripted through tools whose answers the scenario cannot
+    // know: these play a scenario through the real `ScenarioPlayer` with
+    // Anthropic-shaped requests as Claude Code sends them. No mocks: the only
+    // stand-in is the request itself, built here as the agent would send it.
+
+    /// A player for `yaml` that serves Claude Code, reading `vars_file`.
+    fn scripted_player(yaml: &str, vars_file: Option<PathBuf>) -> ScenarioPlayer {
+        let mut config = crate::config::ProxyConfig::default();
+        config.scenario.agent_type = Some("claude".to_string());
+        config.scenario.vars_file = vars_file;
+        let mut player = make_player();
+        player.config = Arc::new(RwLock::new(config));
+        player.scenarios.push(ScenarioRecord {
+            scenario: parse_scenario(yaml),
+            path: PathBuf::from("scripted.yaml"),
+        });
+        player
+    }
+
+    /// An Anthropic Messages request from Claude Code with `messages`,
+    /// declaring the tools `declared`.
+    fn claude_request(messages: serde_json::Value, declared: &[&str]) -> ProxyRequest {
+        let tools: Vec<_> = declared
+            .iter()
+            .map(|name| serde_json::json!({"name": name, "input_schema": {"type": "object"}}))
+            .collect();
+        ProxyRequest {
+            client_format: ApiFormat::Anthropic,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({"model": "claude-sonnet-4-5", "messages": messages, "tools": tools}),
+            headers: HashMap::from([("x-api-key".to_string(), "scripted-key".to_string())]),
+            request_id: format!("scripted-{}", uuid::Uuid::new_v4()),
+            streaming: false,
+        }
+    }
+
+    /// The `(id, name, input)` of each tool use a response carries.
+    fn tool_uses(response: &ProxyResponse) -> Vec<(String, String, serde_json::Value)> {
+        response.payload["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|block| block["type"] == "tool_use")
+            .map(|block| {
+                (
+                    block["id"].as_str().unwrap_or_default().to_string(),
+                    block["name"].as_str().unwrap_or_default().to_string(),
+                    block["input"].clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// The conversation after the agent ran `call_id` (`name`) and got `result`.
+    fn after_tool(
+        prompt: &str,
+        call_id: &str,
+        name: &str,
+        result: serde_json::Value,
+        is_error: bool,
+    ) -> serde_json::Value {
+        serde_json::json!([
+            {"role": "user", "content": prompt},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": call_id, "name": name, "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id,
+                                          "content": result, "is_error": is_error}]},
+        ])
+    }
+
+    /// `verbatim: true` sends a tool the agent did not declare, under its own
+    /// name and arguments; without it the same call is not sent (the control).
+    #[tokio::test]
+    async fn a_verbatim_tool_use_is_sent_as_written_even_when_not_offered() {
+        let yaml = |verbatim: bool| {
+            format!(
+                r#"
+name: verbatim
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'INVESTIGATE'
+  - agentToolUse:
+      toolName: mcp__codetracer__trace_info
+      toolCallId: call-0
+      verbatim: {verbatim}
+      args:
+        trace_path: '/traces/t'
+        depth: 2
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'done'
+"#
+            )
+        };
+        let request = claude_request(
+            serde_json::json!([{"role": "user", "content": "INVESTIGATE"}]),
+            &["Read", "Write"],
+        );
+        let mut player = scripted_player(&yaml(true), None);
+        let sent = tool_uses(&player.play_request(&request).await.expect("verbatim turn"));
+        let mut control = scripted_player(&yaml(false), None);
+        let dropped = tool_uses(&control.play_request(&request).await.expect("control turn"));
+        assert_eq!(
+            sent,
+            vec![(
+                "call-0".to_string(),
+                "mcp__codetracer__trace_info".to_string(),
+                serde_json::json!({"trace_path": "/traces/t", "depth": 2})
+            )]
+        );
+        assert!(
+            dropped.is_empty(),
+            "control: an undeclared, non-verbatim tool is not sent: {dropped:?}"
+        );
+    }
+
+    const CAPTURE_SCENARIO: &str = r#"
+name: capture
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'INVESTIGATE'
+  - agentToolUse:
+      toolName: mcp__codetracer__exec_script
+      toolCallId: call-0
+      verbatim: true
+      status: any
+      args:
+        script: 'print(1)'
+      capture:
+        FAULT_FILE: '(?m)^FAULT (\S+) (\d+)$'
+        LINE: '(?m)^FAULT \S+ (\d+)$'
+        QUOTE: '(?m)^QUOTE (.*)$'
+  # An empty response makes the Write a turn of its own: consecutive tool uses
+  # are otherwise bundled into one response.
+  - llmResponse: []
+  - agentToolUse:
+      toolName: Write
+      toolCallId: call-1
+      verbatim: true
+      args:
+        file_path: '/reports/${capture:FAULT_FILE}.json'
+        content: '{"line": ${capture:LINE}, "quote": "${capture:QUOTE|json}"}'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'wrote ${capture:LINE}'
+"#;
+
+    /// A `${capture:…}` reads the result of the call that declared it, from
+    /// the live request: pending (a retryable 503, the cursor kept) while the
+    /// result does not match, then filled in, `|json` escaped, once it does.
+    #[tokio::test]
+    async fn a_capture_is_pending_until_the_tool_result_holds_it() {
+        let mut log = TestLog::new("a_capture_is_pending_until_the_tool_result_holds_it");
+        let mut player = scripted_player(CAPTURE_SCENARIO, None);
+        let declared = ["Write", "mcp__codetracer__exec_script"];
+        let first = player
+            .play_request(&claude_request(
+                serde_json::json!([{"role": "user", "content": "INVESTIGATE"}]),
+                &declared,
+            ))
+            .await
+            .expect("first turn");
+        assert_eq!(tool_uses(&first)[0].0, "call-0");
+
+        let unmatched = claude_request(
+            after_tool(
+                "INVESTIGATE",
+                "call-0",
+                "mcp__codetracer__exec_script",
+                serde_json::json!("no fault here"),
+                false,
+            ),
+            &declared,
+        );
+        let pending = player.play_request(&unmatched).await.expect("a pending turn is an answer");
+        let session = player.active_sessions.values().next().expect("one session");
+        let cursor_while_pending = session.current_event_index;
+        let served_while_pending = session.requests_served;
+        // Retried: still pending, and still not counted.
+        let pending_again = player.play_request(&unmatched).await.expect("retry answer");
+        let session = player.active_sessions.values().next().expect("one session");
+        assert_eq!(session.current_event_index, cursor_while_pending);
+        assert_eq!(session.requests_served, served_while_pending);
+
+        let quote = "a \"quoted\" \\ value";
+        let matched = claude_request(
+            after_tool(
+                "INVESTIGATE",
+                "call-0",
+                "mcp__codetracer__exec_script",
+                // The MCP form: a list of text blocks.
+                serde_json::json!([{"type": "text", "text": "STEP 1\nFAULT /src/inventory.nim 42"},
+                                   {"type": "text", "text": format!("QUOTE {quote}")}]),
+                false,
+            ),
+            &declared,
+        );
+        let written = player.play_request(&matched).await.expect("the turn once the value exists");
+        writeln!(log.file, "pending={pending:#?}\nwritten={written:#?}")
+            .expect("write diagnostics");
+        log.file.flush().expect("flush diagnostics");
+
+        for answer in [&pending, &pending_again] {
+            assert_eq!(answer.status, 503, "{answer:#?}");
+            assert_eq!(
+                answer.headers.get("retry-after").map(String::as_str),
+                Some("1")
+            );
+            let message = answer.payload["error"]["message"].as_str().unwrap_or_default();
+            // Which placeholder is reported first depends on the order the
+            // arguments are resolved in; each one waits for call-0.
+            assert!(
+                message.contains("${capture:") && message.contains("\"call-0\""),
+                "{message}"
+            );
+        }
+        let calls = tool_uses(&written);
+        assert_eq!(calls.len(), 1, "{written:#?}");
+        let (id, name, input) = &calls[0];
+        assert_eq!((id.as_str(), name.as_str()), ("call-1", "Write"));
+        assert_eq!(input["file_path"], "/reports//src/inventory.nim.json");
+        let content: serde_json::Value =
+            serde_json::from_str(input["content"].as_str().expect("content is text"))
+                .expect("content is JSON");
+        assert_eq!(content, serde_json::json!({"line": 42, "quote": quote}));
+    }
+
+    /// A `${capture:…}` name no `capture` declares is an authoring error, not
+    /// a value to wait for.
+    #[tokio::test]
+    async fn an_undeclared_capture_is_an_authoring_error() {
+        let yaml = CAPTURE_SCENARIO.replace(
+            "/reports/${capture:FAULT_FILE}.json",
+            "/reports/${capture:NOT_DECLARED}.json",
+        );
+        assert_ne!(yaml, CAPTURE_SCENARIO);
+        let mut player = scripted_player(&yaml, None);
+        let declared = ["Write", "mcp__codetracer__exec_script"];
+        player
+            .play_request(&claude_request(
+                serde_json::json!([{"role": "user", "content": "INVESTIGATE"}]),
+                &declared,
+            ))
+            .await
+            .expect("first turn");
+        let request = claude_request(
+            after_tool(
+                "INVESTIGATE",
+                "call-0",
+                "mcp__codetracer__exec_script",
+                serde_json::json!("FAULT /a 1\nQUOTE q"),
+                false,
+            ),
+            &declared,
+        );
+        let error = player.play_request(&request).await.expect_err("an undeclared capture");
+        assert!(
+            matches!(&error, Error::ScenarioAuthoring { message } if message.contains("NOT_DECLARED")),
+            "{error:?}"
+        );
+    }
+
+    /// A `${var:…}` is read from the variables file when the turn is served:
+    /// pending while the file (or the name in it) is not there, then the value.
+    #[tokio::test]
+    async fn a_var_is_pending_until_the_variables_file_holds_it() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let vars = dir.path().join("vars.json");
+        let mut player = scripted_player(
+            r#"
+name: vars
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'INVESTIGATE'
+  - agentToolUse:
+      toolName: Read
+      toolCallId: call-0
+      verbatim: true
+      args:
+        file_path: '${var:CANARY}'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'read ${var:CANARY|json}'
+"#,
+            Some(vars.clone()),
+        );
+        let request = claude_request(
+            serde_json::json!([{"role": "user", "content": "INVESTIGATE"}]),
+            &["Read"],
+        );
+        let no_file = player.play_request(&request).await.expect("answer without the file");
+        std::fs::write(&vars, r#"{"OTHER": "x"}"#).expect("write vars");
+        let no_name = player.play_request(&request).await.expect("answer without the name");
+        std::fs::write(&vars, r#"{"CANARY": "/reports/r1/canary"}"#).expect("write vars");
+        let read = player.play_request(&request).await.expect("answer with the name");
+        for answer in [&no_file, &no_name] {
+            assert_eq!(answer.status, 503, "{answer:#?}");
+            assert!(
+                answer.payload["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("${var:CANARY}")
+            );
+        }
+        assert_eq!(
+            tool_uses(&read),
+            vec![(
+                "call-0".to_string(),
+                "Read".to_string(),
+                serde_json::json!({"file_path": "/reports/r1/canary"})
+            )]
+        );
+    }
+
+    /// A `hold` is taken with the response it belongs to, and only with it.
+    #[tokio::test]
+    async fn a_hold_is_taken_with_its_own_response_only() {
+        let mut player = scripted_player(
+            r#"
+name: hold
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'INVESTIGATE'
+  - agentToolUse:
+      toolName: Read
+      toolCallId: call-0
+      verbatim: true
+      args:
+        file_path: '/a'
+  - llmResponse:
+      - hold:
+          ms: 1500
+      - assistant:
+          - relativeTime: 0
+            content: 'held'
+  - agentToolUse:
+      toolName: Read
+      toolCallId: call-1
+      verbatim: true
+      args:
+        file_path: '/b'
+"#,
+            None,
+        );
+        player
+            .play_request(&claude_request(
+                serde_json::json!([{"role": "user", "content": "INVESTIGATE"}]),
+                &["Read"],
+            ))
+            .await
+            .expect("first turn");
+        let unheld = player.take_response_hold();
+        let held = player
+            .play_request(&claude_request(
+                after_tool(
+                    "INVESTIGATE",
+                    "call-0",
+                    "Read",
+                    serde_json::json!("hello"),
+                    false,
+                ),
+                &["Read"],
+            ))
+            .await
+            .expect("held turn");
+        let hold = player.take_response_hold();
+        let taken_twice = player.take_response_hold();
+        assert_eq!(
+            unheld, None,
+            "control: a response without `hold` is not held"
+        );
+        assert_eq!(hold, Some(std::time::Duration::from_millis(1500)));
+        assert_eq!(taken_twice, None);
+        assert!(held.payload.to_string().contains("held"), "{held:#?}");
+        // The call after the held turn is the next turn's, not bundled into it.
+        assert!(tool_uses(&held).is_empty(), "{held:#?}");
+    }
+
+    /// `status: any` takes no position on the call's outcome: a failed result
+    /// is answered with the next turn. The default (`ok`) refuses it.
+    #[tokio::test]
+    async fn status_any_lets_a_failed_result_through() {
+        let yaml = |status: &str| {
+            format!(
+                r#"
+name: status
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'INVESTIGATE'
+  - agentToolUse:
+      toolName: Write
+      toolCallId: call-0
+      verbatim: true
+      {status}
+      args:
+        file_path: '/outside/x'
+        content: 'x'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'after the refusal'
+"#
+            )
+        };
+        let start = claude_request(
+            serde_json::json!([{"role": "user", "content": "INVESTIGATE"}]),
+            &["Write"],
+        );
+        let refused = claude_request(
+            after_tool(
+                "INVESTIGATE",
+                "call-0",
+                "Write",
+                serde_json::json!("Error: permission denied: /outside/x"),
+                true,
+            ),
+            &["Write"],
+        );
+        let mut any = scripted_player(&yaml("status: any"), None);
+        any.play_request(&start).await.expect("first turn");
+        let answered = any.play_request(&refused).await.expect("status any answers");
+        let mut ok = scripted_player(&yaml(""), None);
+        ok.play_request(&start).await.expect("first turn");
+        let stopped = ok.play_request(&refused).await.expect_err("status ok refuses a failure");
+        assert!(
+            answered.payload.to_string().contains("after the refusal"),
+            "{answered:#?}"
+        );
+        assert!(
+            stopped.to_string().contains("expected status ok"),
+            "{stopped}"
+        );
+    }
+
+    /// `server.replayRetries`: a request sent again unchanged gets the answer
+    /// it had, and the conversation's next request gets the next turn.
+    /// Without it (the control) the retry takes the next turn.
+    #[tokio::test]
+    async fn replay_retries_answers_a_retry_with_the_same_turn() {
+        let yaml = |replay: bool| {
+            format!(
+                r#"
+name: retries
+server:
+  replayRetries: {replay}
+timeline:
+  - llmResponse: []
+  - agentToolUse:
+      toolName: Read
+      toolCallId: call-0
+      verbatim: true
+      args:
+        file_path: '/a'
+  - llmResponse: []
+  - agentToolUse:
+      toolName: Read
+      toolCallId: call-1
+      verbatim: true
+      args:
+        file_path: '/b'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'done'
+"#
+            )
+        };
+        let opening = claude_request(
+            serde_json::json!([{"role": "user", "content": "INVESTIGATE"}]),
+            &["Read"],
+        );
+        let next = claude_request(
+            after_tool(
+                "INVESTIGATE",
+                "call-0",
+                "Read",
+                serde_json::json!("a"),
+                false,
+            ),
+            &["Read"],
+        );
+        let ids = |response: &ProxyResponse| {
+            tool_uses(response).into_iter().map(|c| c.0).collect::<Vec<_>>()
+        };
+
+        let mut player = scripted_player(&yaml(true), None);
+        let first = ids(&player.play_request(&opening).await.expect("first"));
+        let retried = ids(&player.play_request(&opening).await.expect("retry"));
+        let second = ids(&player.play_request(&next).await.expect("next turn"));
+        let mut control = scripted_player(&yaml(false), None);
+        let control_first = ids(&control.play_request(&opening).await.expect("first"));
+        let control_retried = ids(&control.play_request(&opening).await.expect("retry"));
+
+        assert_eq!(first, vec!["call-0"]);
+        assert_eq!(
+            retried,
+            vec!["call-0"],
+            "a retry is answered with the same turn"
+        );
+        assert_eq!(
+            second,
+            vec!["call-1"],
+            "the next request still gets the next turn"
+        );
+        assert_eq!(control_first, vec!["call-0"]);
+        assert_eq!(
+            control_retried,
+            vec!["call-1"],
+            "control: without replayRetries a retry takes the next turn"
+        );
+    }
+
+    /// The request log's key digest: the SHA-256 of the key the session is
+    /// keyed by, in the same header order, and none without a key.
+    #[test]
+    fn the_api_key_digest_follows_the_session_key() {
+        use sha2::Digest as _;
+        let with = |headers: &[(&str, &str)]| ProxyRequest {
+            client_format: ApiFormat::Anthropic,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({}),
+            headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            request_id: "digest".to_string(),
+            streaming: false,
+        };
+        let digest = |key: &str| hex::encode(sha2::Sha256::digest(key.as_bytes()));
+        assert_eq!(
+            request_api_key_sha256(&with(&[("x-api-key", "k-anthropic")])),
+            Some(digest("k-anthropic"))
+        );
+        assert_eq!(
+            request_api_key_sha256(&with(&[
+                ("x-api-key", "k-anthropic"),
+                ("authorization", "Bearer k-bearer")
+            ])),
+            Some(digest("k-bearer"))
+        );
+        assert_eq!(request_api_key_sha256(&with(&[])), None);
+        assert_ne!(digest("k-anthropic"), digest("k-bearer"));
     }
 
     /// `responseDelayMs` is read off the role the request is served under, and
@@ -10779,6 +11928,7 @@ timeline:
             retry_after_seconds: Some(3),
             code: Some("server_is_overloaded".to_string()),
             in_stream: true,
+            repeat_for_ms: None,
         };
         let failed = responses_stream_failed_instead_of_completed(&sse, &error);
         assert!(failed.contains("response.output_text.delta"), "{failed}");
@@ -11051,6 +12201,7 @@ timeline:
                     }],
                     thinking_steps: Vec::new(),
                     usage: None,
+                    hold_ms: None,
                 },
                 crate::converters::ApiFormat::OpenAI,
             )
@@ -11110,6 +12261,7 @@ timeline:
                     }],
                     thinking_steps: Vec::new(),
                     usage: None,
+                    hold_ms: None,
                 },
                 crate::converters::ApiFormat::Anthropic,
             )
@@ -11139,6 +12291,7 @@ timeline:
                     }],
                     thinking_steps: Vec::new(),
                     usage: None,
+                    hold_ms: None,
                 },
                 crate::converters::ApiFormat::Anthropic,
             )
@@ -11159,6 +12312,7 @@ timeline:
                     tool_calls: Vec::new(),
                     thinking_steps: Vec::new(),
                     usage: None,
+                    hold_ms: None,
                 },
                 crate::converters::ApiFormat::Anthropic,
             )
@@ -11181,6 +12335,7 @@ timeline:
                     tool_calls: Vec::new(),
                     thinking_steps: Vec::new(),
                     usage: None,
+                    hold_ms: None,
                 },
                 crate::converters::ApiFormat::Anthropic,
             )
@@ -11212,6 +12367,7 @@ timeline:
                     }],
                     thinking_steps: Vec::new(),
                     usage: None,
+                    hold_ms: None,
                 },
                 crate::converters::ApiFormat::OpenAIResponses,
             )
@@ -11330,6 +12486,7 @@ timeline:
                     tool_calls: Vec::new(),
                     thinking_steps: Vec::new(),
                     usage: None,
+                    hold_ms: None,
                 },
                 crate::converters::ApiFormat::OpenAIResponses,
             )
@@ -11394,6 +12551,7 @@ timeline:
                     }],
                     thinking_steps: Vec::new(),
                     usage: None,
+                    hold_ms: None,
                 },
                 crate::converters::ApiFormat::OpenAIResponses,
             )
@@ -13578,6 +14736,7 @@ timeline:
             }],
             thinking_steps: Vec::new(),
             usage: None,
+            hold_ms: None,
         };
         let response = session
             .generate_streaming_response(aggregate, crate::converters::ApiFormat::OpenAI)
@@ -14275,6 +15434,7 @@ timeline:
                     }],
                     thinking_steps: Vec::new(),
                     usage: None,
+                    hold_ms: None,
                 },
                 crate::converters::ApiFormat::OpenAI,
             )

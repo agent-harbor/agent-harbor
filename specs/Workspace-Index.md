@@ -1,7 +1,7 @@
 ---
 title: Workspace Index (issues and AREQs per workspace)
 status: Partly implemented (WebUI built; the daemon's index pending)
-last_updated: 2026-11-24
+last_updated: 2026-12-05
 ---
 
 <!-- cspell:words uncarded preseve accordeon visibile breadcrumps taskdetails -->
@@ -277,7 +277,10 @@ to its browse page (WSIX-AREQ3; it does not open the popup). The counters are
 glyph and digits on the bar's background, with no chip fill
 ([top-bar.md → TOP-60..TOP-63](Design-System/WebUI/top-bar.md#24a-the-workspace-items-counters-and-the-title-first-top-60top-63)).
 The workspace's name and its ▾ still open the selector popup, whose rows keep
-their own counters.
+their own counters. On a workspace's own pages (`/workspaces/:id/issues`,
+`/areqs`) the item is that workspace's: its name and counters, though it is not
+the selected one. Opening such a page, by a counter link or a pasted URL, never
+changes the selected workspace.
 
 - The item asks for the current workspace's counts **when the page shows it**
   (not only when the popup opens: the one exception to WSIX-AREQ2's last

@@ -1,0 +1,52 @@
+#+TITLE: The vendored crossterm patch blocks the reader after a burst of exactly a multiple of 1024 bytes
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-09
+  :observed_in: agent-harbor =vendor/crossterm= as patched by 6662a0c334 (crossterm 0.28.1 plus the "read the rest of a full read" patch)
+  :area: =vendor/crossterm/src/event/source/unix/mio.rs= (=UnixInternalEventSource::try_read=, =read_tty=); every =ah= terminal reader, the live recorder's included
+  :END:
+
+* Observed
+
+  A standalone counter that reads key events through crossterm, driven
+  through a pseudo-terminal with one write of N keys and then one more key
+  (=upstream-bugs/crossterm-burst-stalls-until-next-key/=, Linux, 2026-12-09):
+
+  | crossterm                     | N = 1000 | N = 1024 | N = 2048 | N = 4096 |
+  |-------------------------------+----------+----------+----------+----------|
+  | vendored (patched 0.28.1)     | 1000     | 0        | 0        | 0        |
+  | crates.io 0.28.1              | 1000     | 1024     | 1024     | 2048     |
+  | crates.io 0.29.0              | 1000     | 1024     | --       | 2048     |
+  | PR crossterm-rs/crossterm#1195 | --      | 1024     | --       | 4096     |
+
+  The numbers are the count the counter reported after the burst, before
+  the next key. With N a multiple of 1024 the patched reader reports
+  nothing: it blocks in =read(2)= inside =event::poll=, so the poll's
+  timeout never fires either, until the next key arrives; then it delivers
+  everything.
+
+* Cause
+
+  The patch remembers that a read filled the 1024-byte buffer and reads the
+  terminal again before the next poll. The terminal descriptor (stdin, when
+  it is a terminal) is blocking, and crossterm does not make it
+  non-blocking, so when the full read was exactly what was waiting, the
+  extra read waits for new input. Upstream's own loop reads again only when
+  a read produced no event, which a full read of keys rarely does.
+
+* Expected
+
+  =specs/ah-agent-record.md= §4.1 "Input keeps the pieces the terminal
+  sent": a burst reaches the agent as it was typed, before the next key, at
+  any size. With this defect a typed note of exactly 1024 or 2048 bytes is
+  handed over only when the Enter after it arrives, which is the line-break
+  symptom the patch was meant to fix.
+
+* Fix
+
+  Read again only when input is waiting: =ioctl(FIONREAD)= before the extra
+  read (and before any read the loop would block in), as PR
+  crossterm-rs/crossterm#1195 does. Add a regression test that drives a
+  reader through a pseudo-terminal with bursts of 1000, 1024 and 4096 keys.

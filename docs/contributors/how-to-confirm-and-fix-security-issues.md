@@ -149,16 +149,15 @@ Concurrency defaults depend on workspace isolation:
 - in-place working copy: reviewers run sequentially by default
 - `--jobs <N>`: caps or overrides the number of concurrent reviewers
 
-Use `--jobs` when you want fewer active panes or when you intentionally want
-multiple in-place reviewers:
+Use `--jobs` when you want fewer active panes:
 
 ```bash
 # Cap an isolated security suite to three active reviewers.
 ah review codebase --security-suite --working-copy isolated --jobs 3
-
-# Deliberately run two reviewers in the same checkout.
-ah review codebase --security-suite --working-copy in-place --jobs 2
 ```
+
+Security reviewers make exploratory changes, so an in-place security review runs one
+reviewer at a time (see [Review and Sub-Agent Protocol](#review-and-sub-agent-protocol)).
 
 Use `--fs-snapshots <TYPE>` to select the isolation backend when needed. Use
 `--keep-workspaces` only for debugging; otherwise `ah review` automatically
@@ -532,7 +531,7 @@ authorization checks before use.
 When using sub-agents or reviewers, keep edit ownership explicit. Discovery
 reviewers can run concurrently only when each reviewer has an isolated workspace
 such as a git worktree, AgentHarborFS branch, filesystem snapshot, or equivalent
-backend. Without workspace isolation, run reviewers sequentially by default.
+backend. Without workspace isolation, run reviewers sequentially.
 
 Only one agent should modify a given working tree at a time. If multiple
 reviewers run in isolated workspaces, treat their findings as candidate evidence

@@ -1,0 +1,31 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-msi-guard"
+description = "ah_msi_guard.dll: the Agent Harbor MSI's AhRefuseWhileRunning custom action"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+# specs/Packaging.md, "Windows Updates": the package refuses an install,
+# upgrade or repair, killing nothing, while any process runs from the
+# installation directory, and warns on a final uninstall. A package of its
+# own because Cargo allows one library per package; the decisions are
+# ah-windows-updater's `guard` module, shared with the helper.
+[lib]
+name = "ah_msi_guard"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ah-windows-updater = { path = ".." }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.60", features = [
+  "Win32_Foundation",
+  "Win32_System_ApplicationInstallationAndServicing",
+  "Win32_UI_WindowsAndMessaging",
+] }

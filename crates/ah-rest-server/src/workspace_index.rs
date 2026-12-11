@@ -78,6 +78,28 @@ pub struct RefreshStats {
     pub removed: usize,
 }
 
+/// The ready work of one checkout (`specs/Fleet-Capacity.md` § Signal 3,
+/// decided 2026-11-27: read from this index), what the fleet balance's
+/// backlog supply counts (`specs/Fleet-Balance/Balance-Model.md` § Backlog
+/// supply `B`). One session per ready milestone and per ready issue.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CheckoutReadyWork {
+    /// Ready milestones, by their `:requires:` list (sorted, without
+    /// repeats; empty for a milestone that requires nothing).
+    pub milestones: BTreeMap<Vec<String>, u32>,
+    /// `issues/*.org` whose `:status:` is `open`: ready, unclaimed, and with
+    /// no requirements (issue files carry none), so in the pool `any`.
+    pub open_issues: u32,
+    /// `issues/*.org` whose `:status:` is `filed` or `provisional`: they wait
+    /// for the operator's confirmation or decision, so they are the
+    /// snapshot's `waiting_on_operator.issues`, not ready work.
+    pub waiting_issues: u32,
+}
+
+/// The milestone statuses that make a milestone ready once its dependencies
+/// are complete (Fleet-Capacity.md § Signal 3).
+const READY_MILESTONE_STATUSES: [&str; 3] = ["planned", "in_progress", "partially_completed"];
+
 /// The index of one checkout.
 pub struct WorkspaceIndex {
     root: PathBuf,
@@ -486,6 +508,56 @@ impl WorkspaceIndex {
         Some(WorkspaceAreqDetail { areq, section })
     }
 
+    /// The checkout's ready work (Fleet-Capacity.md § Signal 3), from what
+    /// the last [`refresh`](Self::refresh) indexed; it reads no file.
+    ///
+    /// A milestone is ready when its status is `planned`, `in_progress` or
+    /// `partially_completed` and every `:depends_on:` id names a `completed`
+    /// milestone **of the same file**; an id the file does not define is not
+    /// complete. Cross-file prerequisites (`:external_prereqs:`) are not
+    /// read. An issue is counted by its `:status:`: `open` is ready,
+    /// `filed` and `provisional` wait on the operator, `in_progress` (claimed)
+    /// and non-conforming statuses are neither, and legacy `.md` issues are
+    /// not indexed, so they are neither too.
+    ///
+    /// Known limits (Balance-Model.md § Backlog supply `B`, FBAL-M2):
+    /// - "the plans the fleet manager oversees" is read as **every plan in the
+    ///   checkout**: no plan is excluded for having no manager, or another;
+    /// - initiatives (an approved plan with no `:manager:`) are not counted:
+    ///   only milestones and issues are;
+    /// - issue files carry no priority, so `fleet.balance.issue-priority-floor`
+    ///   cannot apply and every `open` issue counts.
+    pub fn ready_work(&self) -> CheckoutReadyWork {
+        let mut work = CheckoutReadyWork::default();
+        for plan in self.milestones.values() {
+            // Dependencies resolve within the file: `:depends_on:` names
+            // milestones of the same plan (Milestones-Files.md).
+            let completed: std::collections::BTreeSet<&str> =
+                plan.value.iter().filter(|m| m.is_completed()).map(|m| m.id.as_str()).collect();
+            for milestone in &plan.value {
+                let ready = READY_MILESTONE_STATUSES.contains(&milestone.status.as_str())
+                    && milestone.depends_on.iter().all(|id| completed.contains(id.as_str()));
+                if ready {
+                    let mut requires = milestone.requires.clone();
+                    requires.sort();
+                    requires.dedup();
+                    *work.milestones.entry(requires).or_default() += 1;
+                }
+            }
+        }
+        for issue in self.issues.values() {
+            match issue.value.status {
+                WorkspaceIssueStatus::Open => work.open_issues += 1,
+                WorkspaceIssueStatus::Filed | WorkspaceIssueStatus::Provisional => {
+                    work.waiting_issues += 1;
+                }
+                // Claimed by a session, or not in the vocabulary.
+                WorkspaceIssueStatus::InProgress | WorkspaceIssueStatus::Nonconforming => {}
+            }
+        }
+        work
+    }
+
     /// The counts the workspace selector shows.
     pub fn summary(&self, workspace_id: &str) -> WorkspaceIndexSummary {
         let mut issue_counts: BTreeMap<String, u64> =
@@ -584,6 +656,147 @@ mod tests {
         assert_eq!(
             areq_status(Some(&StatusTag::Withdrawn), &[]),
             WorkspaceAreqStatus::Withdrawn
+        );
+    }
+
+    fn write(root: &Path, rel: &str, text: &str) {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, text).expect("write");
+    }
+
+    fn issue_file(status: &str) -> String {
+        format!(
+            "#+TITLE: An issue\n* Issue\n  :PROPERTIES:\n  :status: {status}\n  \
+             :recorded: 2026-11-27\n  :observed_in: x @ 0\n  :area: y\n  :END:\n"
+        )
+    }
+
+    /// Fleet-Capacity.md § Signal 3 over a checkout: of four milestones,
+    /// the completed one, the one blocked by an incomplete dependency and the
+    /// one blocked by an unknown id are not ready; the ready ones are grouped
+    /// by their `:requires:`; issues count by status, and legacy `.md` issues
+    /// not at all.
+    #[test]
+    fn ready_work_counts_ready_milestones_by_requirements_and_issues_by_status() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        write(
+            root,
+            "milestones/2026-11-27-Fixture.milestones.org",
+            "#+TITLE: Fixture Milestones\n* Milestones\n\
+             ** M1: Done\n   :PROPERTIES:\n   :status: completed\n   :depends_on: none\n   :END:\n\
+             ** M2: Ready\n   :PROPERTIES:\n   :status: planned\n   :depends_on: M1\n   :END:\n\
+             ** M3: Blocked\n   :PROPERTIES:\n   :status: planned\n   :depends_on: M1, M2\n   :END:\n\
+             ** M4: On a Mac\n   :PROPERTIES:\n   :status: in_progress\n   :depends_on: M1\n   \
+             :requires: os.macos\n   :END:\n",
+        );
+        // A second plan: a partially completed milestone with no
+        // dependencies is ready; one depending on an id this file does not
+        // define is not (M1 above is another file's); a `superseded` one is
+        // not either.
+        write(
+            root,
+            "milestones/sub/2026-11-27-Other.milestones.org",
+            "* Milestones\n\
+             ** O1: Half done\n   :PROPERTIES:\n   :status: partially_completed\n   :END:\n\
+             ** O2: Elsewhere\n   :PROPERTIES:\n   :status: planned\n   :depends_on: M1\n   :END:\n\
+             ** O3: Gone\n   :PROPERTIES:\n   :status: superseded\n   :END:\n",
+        );
+        for (name, status) in [
+            ("2026-11-27-open", "open"),
+            ("2026-11-27-open-noted", "open (narrowed to x)"),
+            ("2026-11-27-claimed", "in_progress"),
+            ("2026-11-27-filed", "filed"),
+            ("2026-11-27-provisional", "provisional"),
+            ("2026-11-27-fixed", "fixed in 1234"),
+        ] {
+            write(root, &format!("issues/{name}.org"), &issue_file(status));
+        }
+        write(root, "issues/2026-10-01-legacy.md", "# :status: open\n");
+
+        let mut index = WorkspaceIndex::new(root);
+        index.refresh();
+        let ready = index.ready_work();
+        assert_eq!(
+            ready,
+            CheckoutReadyWork {
+                milestones: BTreeMap::from([(Vec::new(), 2), (vec!["os.macos".to_string()], 1),]),
+                open_issues: 2,
+                waiting_issues: 2,
+            }
+        );
+        // Pure over the index: completing M2 changes nothing until a refresh.
+        write(
+            root,
+            "milestones/2026-11-27-Fixture.milestones.org",
+            "* Milestones\n** M1: Done\n   :PROPERTIES:\n   :status: completed\n   :END:\n",
+        );
+        assert_eq!(index.ready_work(), ready);
+    }
+
+    /// The dependency rule of Fleet-Capacity.md § Signal 3: a milestone is
+    /// ready only when **every** `:depends_on:` id is completed, so one
+    /// completed dependency out of two is not enough; a milestone with no
+    /// dependencies is ready. Each milestone carries its own `:requires:`
+    /// tag, so the groups name exactly which milestones were counted and a
+    /// wrong verdict on one cannot be offset by a wrong verdict on another.
+    #[test]
+    fn a_milestone_is_ready_only_when_all_its_dependencies_are_completed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plan = |d2_status: &str| {
+            format!(
+                "* Milestones\n\
+                 ** D1: Done\n   :PROPERTIES:\n   :status: completed\n   :END:\n\
+                 ** D2: Dependency\n   :PROPERTIES:\n   :status: {d2_status}\n   \
+                 :requires: tag.d2\n   :END:\n\
+                 ** X: Needs both\n   :PROPERTIES:\n   :status: planned\n   \
+                 :depends_on: D1, D2\n   :requires: tag.both\n   :END:\n\
+                 ** Z: Needs nothing\n   :PROPERTIES:\n   :status: planned\n   \
+                 :requires: tag.none\n   :END:\n"
+            )
+        };
+        let group = |tag: &str| (vec![tag.to_string()], 1);
+        let rel = "milestones/deps.milestones.org";
+
+        // D2 still planned: X waits on it; D2 itself and Z are ready.
+        write(dir.path(), rel, &plan("planned"));
+        let mut index = WorkspaceIndex::new(dir.path());
+        index.refresh();
+        assert_eq!(
+            index.ready_work().milestones,
+            BTreeMap::from([group("tag.d2"), group("tag.none")]),
+            "one completed dependency of two does not make X ready"
+        );
+
+        // D2 completed: both of X's dependencies are, so X is ready.
+        // A fresh index, so the verdict does not rest on change detection.
+        write(dir.path(), rel, &plan("completed"));
+        let mut index = WorkspaceIndex::new(dir.path());
+        index.refresh();
+        assert_eq!(
+            index.ready_work().milestones,
+            BTreeMap::from([group("tag.both"), group("tag.none")]),
+            "with both dependencies completed X is ready"
+        );
+    }
+
+    /// The `:requires:` list is a set: two spellings of one list are one group.
+    #[test]
+    fn ready_milestones_group_by_their_requirement_set() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(
+            dir.path(),
+            "milestones/p.milestones.org",
+            "* Milestones\n\
+             ** A1: x\n   :PROPERTIES:\n   :status: planned\n   :requires: os.linux, gpu.cuda\n   :END:\n\
+             ** A2: y\n   :PROPERTIES:\n   :status: planned\n   :requires: gpu.cuda os.linux gpu.cuda\n   :END:\n",
+        );
+        let mut index = WorkspaceIndex::new(dir.path());
+        index.refresh();
+        assert_eq!(
+            index.ready_work().milestones,
+            BTreeMap::from([(vec!["gpu.cuda".to_string(), "os.linux".to_string()], 2)])
         );
     }
 

@@ -55,5 +55,6 @@ tracing = { workspace = true }
 which = "8.0"
 
 [dev-dependencies]
+ah-process-output = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }

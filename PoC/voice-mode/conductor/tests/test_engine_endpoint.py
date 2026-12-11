@@ -29,7 +29,7 @@ import pytest
 from aiohttp import WSMsgType, WSServerHandshakeError
 
 from audio_io import FRAME_BYTES
-from test_call_server import CascadeHarness, Harness, next_json
+from test_call_server import CascadeHarness, Harness, next_json, wait_for
 from test_conductor import FakeSTT
 from test_realtime import Server
 
@@ -270,8 +270,62 @@ async def test_the_engine_sends_the_verdict_when_it_is_written(tmp_path):
             await hub.send_json({"type": "hangup"})
             await next_json(hub, "ended")
             verdict = await next_json(hub, "verdict")
-            assert verdict == {"type": "verdict", "n": None, "state": "written", "text": "# Verdict\n\nWait.\n"}
+            # A verdict that states no confidence (a level) has none; not delegated, so not recorded as decided.
+            assert verdict == {"type": "verdict", "n": None, "state": "written", "text": "# Verdict\n\nWait.\n",
+                               "confidence": None, "delegated": False}
             assert (tmp_path / "rec" / "hub-call-1" / "verdict.md").exists()
+            await hub.close()
+
+
+DECIDED = ("# Verdict\n\n## Question\nShip or wait?\n\n## Decision\nWait, option B.\n\n"
+           "## Confidence\nHigh: turns 2 and 4.\n")
+
+
+async def test_the_verdict_carries_its_confidence_and_a_delegated_decision(tmp_path):
+    """WCALL-AREQ5's review: the confidence with the turns it cites, and a decision the
+    user delegated (prepare's "delegated") recorded as decided. The record keeps both."""
+    from brain_client import FakeBrainClient
+
+    async with Server("subset", canned="Shall we wait?") as talker:
+        talker.args.speed = 20.0
+        brain = lambda: FakeBrainClient([], verdict=DECIDED)  # noqa: E731
+        async with EngineHarness(talker, brain=brain, records=tmp_path / "rec") as h:
+            hub = await h.hub()
+            await hub.send_json(prepare_frame(talker="minicpm", delegated=True))
+            await warmed(hub)
+            await hub.send_json({"type": "answer"})
+            await next_json(hub, "transcript")
+            await hub.send_json({"type": "hangup"})
+            verdict = await next_json(hub, "verdict")
+            assert verdict["state"] == "written" and verdict["text"] == DECIDED
+            assert verdict["confidence"] == {"level": "high", "turns": [2, 4]}
+            assert verdict["delegated"] is True
+            call = tmp_path / "rec" / "hub-call-1" / "call.json"
+            await wait_for(lambda: "verdict" in json.loads(call.read_text()), "call.json records the verdict")
+            kept = json.loads(call.read_text())["verdict"]
+            assert kept["confidence"] == {"level": "high", "turns": [2, 4]} and kept["delegated"] is True
+            await hub.close()
+
+
+async def test_an_inbox_items_delegation_follows_the_item_through_the_order(tmp_path):
+    """Delegation is per item: the call's first item here is the frame's second, the delegated one."""
+    from brain_client import FakeBrainClient
+
+    async with Server("subset", canned="Item one.") as talker:
+        talker.args.speed = 20.0
+        brain = lambda: FakeBrainClient([], verdict=DECIDED)  # noqa: E731
+        async with EngineHarness(talker, brain=brain, records=tmp_path / "rec") as h:
+            hub = await h.hub()
+            items = [{"title": f"Item {n}", "brief": f"# Call brief: Item {n}\n", "summary": f"Summary {n}.",
+                      "delegated": n == 2} for n in (1, 2)]
+            await hub.send_json(prepare_frame(kind="inbox", talker="minicpm", items=items, arm="long",
+                                              order=[1, 0]))
+            await warmed(hub)
+            await hub.send_json({"type": "answer"})
+            await next_json(hub, "item")
+            await hub.send_json({"type": "hangup"})
+            verdict = await next_json(hub, "verdict")
+            assert verdict["n"] == 1 and verdict["delegated"] is True
             await hub.close()
 
 
@@ -354,6 +408,9 @@ async def test_an_empty_summary_also_falls_back_to_the_brief():
     (prepare_frame(kind="inbox", items=[{"title": "a", "brief": "b", "summary": "s"}], order=[3]), "order"),
     (prepare_frame(identifiers="VCP-1b"), "identifiers"),
     (prepare_frame(record={"keep_audio": "no"}), "keep_audio"),
+    (prepare_frame(delegated="yes"), "delegated must be true or false"),
+    (prepare_frame(kind="inbox", items=[{"title": "a", "brief": "b", "summary": "s", "delegated": 1}]),
+     "items[0].delegated must be true or false"),
 ])
 async def test_a_bad_prepare_is_refused_and_prepares_nothing(frame, says):
     async with Server("subset") as talker, EngineHarness(talker) as h:

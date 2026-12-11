@@ -1,0 +1,39 @@
+#+TITLE: The REST server's org-context readers resolve a workspace's [org] roster without its workspace file and without repository discovery
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-07
+  :observed_in: agent-harbor branch =badges-launchers= at =0d5dd9fd38= with the CKS-M2 working tree
+  :area: =crates/ah-rest-server/src/config.rs= (=resolve_session_org_context=, =resolve_org_context_in_workspace=, =resolve_session_config=); callers in =budget_approval.rs=, =budget_pause.rs=, =cross_agent_directory.rs=, =handlers/proposals.rs=, =handlers/suggestions.rs=, =grantee_resolver.rs=
+  :END:
+
+* Observed
+
+  =resolve_org_context_in_workspace= builds its file layers with
+  =config_core::paths::discover_paths(workspace_root)=: the repository files
+  are read at the workspace path it is given, taken as the repository root
+  without Repository discovery, and no workspace file is merged
+  (=resolve_session_config= has no workspace-file layer). The organization
+  layer is merged; the team layer is not (=team_key: None=), whatever team
+  the session ran under.
+
+  The executor's own reader of the roster (the people prose prepended to a
+  launch's prompt) resolves from the task's configuration since CKS-M2
+  (=task_config::resolve_task_configuration=), so for one session the
+  launch prompt and these handlers (budget approval and pause, proposals,
+  suggestions, the cross-agent directory, the grantee resolver) can read
+  different rosters: a roster set in the enrolled workspace file, or in a
+  repository file above the given path, or in the team's layer, reaches the
+  prompt and not the handlers.
+
+* Expected
+
+  =specs/Configuration.md= § "Key scopes": a =task= key is resolved for
+  each task in its workspace and repository, from every layer
+  (§ "Per-task resolution"). A handler acting for a session should resolve
+  that session's configuration with the per-task resolver (its recorded
+  launch inputs, or inputs gathered from its workspace path and its
+  configuration scope), as the executor does. =Repository discovery= now
+  describes this behaviour as the REST server's; the description changes
+  with the fix.

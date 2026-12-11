@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# windows_update_publish_forward_only (BPP-M2u row (h); specs/Packaging.md,
+# "Code Signing" (the publication rule) and "Windows Updates"):
+# scripts/upload-windows-cloudflare.sh publishes what the Windows install
+# script and the updater read, in a safe order and never backwards.
+#
+#   - order: the versioned MSI, then windows/v<ver>/SHA256SUMS, then
+#     windows/latest/SHA256SUMS last;
+#   - windows/latest/SHA256SUMS absent or older: written; equal with identical
+#     bytes: left as it is; equal with other bytes: the job fails; newer: left
+#     in place, with "windows/latest names <newer>; not moved back to <ver>";
+#   - versioned files are immutable: one that exists with other bytes fails the
+#     job before anything is uploaded; an identical one is not rewritten;
+#   - republishing an older tag (republish_tag runs the same script) restores
+#     its versioned files and leaves latest unchanged;
+#   - --staging-run-id <id> writes only under _staging/<id>/windows/ and never
+#     under windows/;
+#   - a latest file that names no version, or names two, fails the job rather
+#     than being overwritten.
+#
+# Not a mock: rclone is the real rclone (the dev shell's), writing to a local
+# directory through an `alias` remote named like the production one, so every
+# read and write the script makes is a real rclone operation. A thin PATH shim
+# records each command line before running the real binary, which is how the
+# order is observed. The R2 bucket itself is the only thing not used: CI must
+# not write to it, and the release dry run exercises the staging half against
+# the real bucket (release.yml, "Stage the Windows MSIs for the dry run").
+
+set -uo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+upload="${root}/scripts/upload-windows-cloudflare.sh"
+real_rclone="$(command -v rclone || true)"
+if [[ -z "$real_rclone" ]]; then
+  echo "FAIL: rclone is not on PATH (run inside the dev shell: nix develop -c $0)"
+  exit 1
+fi
+
+work="$(mktemp -d)"
+trap 'rm -rf "${work:?}"' EXIT
+fails=0
+checks=0
+
+ok() {
+  checks=$((checks + 1))
+  if eval "$2"; then echo "ok: $1"; else
+    echo "FAIL: $1"
+    fails=$((fails + 1))
+  fi
+}
+
+bucket="${work}/bucket"
+store="${bucket}/downloads-agent-harbor"
+mkdir -p "$store" "${work}/bin"
+cat >"${work}/rclone.conf" <<CONF
+[r2]
+type = alias
+remote = ${bucket}
+CONF
+
+cat >"${work}/bin/rclone" <<SHIM
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"${work}/rclone.log"
+exec "${real_rclone}" "\$@"
+SHIM
+chmod +x "${work}/bin/rclone"
+
+# make_dist <dir> <version> <content>: an electron-builder output directory.
+make_dist() {
+  mkdir -p "$1"
+  printf '%s' "$3" >"$1/Agent Harbor $2.msi"
+}
+
+run_upload() { # run_upload <dist> <args...>
+  local dist="$1"
+  shift
+  : >"${work}/rclone.log"
+  env -u CLOUDFLARE_ACCOUNT_ID -u R2_ACCESS_KEY_ID -u R2_SECRET_ACCESS_KEY \
+    PATH="${work}/bin:$PATH" WINDOWS_UPLOAD_RCLONE_CONFIG="${work}/rclone.conf" \
+    bash "$upload" --artifact-dir "$dist" "$@" >"${work}/upload.log" 2>&1
+}
+
+latest() { cat "${store}/windows/latest/SHA256SUMS" 2>/dev/null; }
+# The remote keys written, in order: the destinations of the `copyto`s whose
+# destination is the bucket (a download's destination is a local file).
+copies() { grep -E '(^| )copyto ' "${work}/rclone.log" | awk '{print $NF}' | sed -n "s|^r2:downloads-agent-harbor/||p" | tr '\n' ' '; }
+tree_of() { (cd "$1" 2>/dev/null && find . -type f -exec sha256sum {} + | sort) || true; }
+
+# --- absent: the first release ---
+make_dist "${work}/d070" 0.7.0 'msi 0.7.0'
+run_upload "${work}/d070" --version 0.7.0
+rc=$?
+ok "absent: exits 0" '[[ $rc -eq 0 ]]'
+ok "absent: the MSI, then the versioned SHA256SUMS, then latest last" \
+  '[[ "$(copies)" == "windows/v0.7.0/AgentHarbor-0.7.0-x64.msi windows/v0.7.0/SHA256SUMS windows/latest/SHA256SUMS " ]]'
+ok "absent: latest names 0.7.0 and equals the versioned SHA256SUMS" \
+  'latest | grep -q "AgentHarbor-0.7.0-x64.msi" && cmp -s "${store}/windows/latest/SHA256SUMS" "${store}/windows/v0.7.0/SHA256SUMS"'
+ok "absent: the MSI's bytes are the artifact's" 'cmp -s "${work}/d070/Agent Harbor 0.7.0.msi" "${store}/windows/v0.7.0/AgentHarbor-0.7.0-x64.msi"'
+
+# --- older: a newer release moves latest forward ---
+make_dist "${work}/d071" 0.7.1 'msi 0.7.1'
+run_upload "${work}/d071" --version 0.7.1
+rc=$?
+ok "older: exits 0 and moves latest to 0.7.1" '[[ $rc -eq 0 ]] && latest | grep -q "AgentHarbor-0.7.1-x64.msi"'
+ok "older: 0.7.0's versioned files stay" '[[ -f "${store}/windows/v0.7.0/AgentHarbor-0.7.0-x64.msi" ]]'
+
+# --- newer: republishing an older tag never moves latest back ---
+before="$(latest)"
+rm -rf "${store:?}/windows/v0.7.0"
+run_upload "${work}/d070" --version 0.7.0
+rc=$?
+ok "newer: republishing 0.7.0 exits 0" '[[ $rc -eq 0 ]]'
+ok "newer: latest still names 0.7.1, byte for byte" '[[ "$(latest)" == "$before" ]]'
+ok "newer: says why latest was left" 'grep -q "windows/latest names 0.7.1; not moved back to 0.7.0" "${work}/upload.log"'
+ok "newer: 0.7.0's versioned files are restored" \
+  'cmp -s "${work}/d070/Agent Harbor 0.7.0.msi" "${store}/windows/v0.7.0/AgentHarbor-0.7.0-x64.msi" && [[ -f "${store}/windows/v0.7.0/SHA256SUMS" ]]'
+ok "newer: latest is not written" '! grep -q "latest/SHA256SUMS" <<<"$(copies)"'
+
+# --- equal, identical bytes ---
+run_upload "${work}/d071" --version 0.7.1
+rc=$?
+ok "equal-identical: exits 0, latest unchanged" '[[ $rc -eq 0 && "$(latest)" == "$before" ]]'
+ok "equal-identical: identical versioned files are not rewritten" '! grep -q "windows/v0.7.1/" <<<"$(copies)"'
+
+# --- equal, other bytes in latest ---
+printf '%s\n' "$before" >"${work}/latest-other"
+printf '%s  AgentHarbor-0.7.1-arm64.msi\n' "$(printf x | sha256sum | cut -d' ' -f1)" >>"${work}/latest-other"
+cp "${work}/latest-other" "${store}/windows/latest/SHA256SUMS"
+run_upload "${work}/d071" --version 0.7.1
+rc=$?
+ok "equal-different: fails" '[[ $rc -ne 0 ]]'
+ok "equal-different: latest is left as it was" 'cmp -s "${work}/latest-other" "${store}/windows/latest/SHA256SUMS"'
+ok "equal-different: names the conflict" 'grep -q "windows/latest/SHA256SUMS already names 0.7.1 with other content" "${work}/upload.log"'
+printf '%s\n' "$before" >"${store}/windows/latest/SHA256SUMS"
+
+# --- immutable versioned files ---
+make_dist "${work}/d072" 0.7.2 'msi 0.7.2'
+mkdir -p "${store}/windows/v0.7.2"
+printf 'other bytes' >"${store}/windows/v0.7.2/AgentHarbor-0.7.2-x64.msi"
+run_upload "${work}/d072" --version 0.7.2
+rc=$?
+ok "immutable: a versioned MSI with other bytes fails the job" '[[ $rc -ne 0 ]]'
+ok "immutable: before anything is uploaded" '[[ -z "$(copies)" ]]'
+ok "immutable: the existing file and latest are untouched" \
+  '[[ "$(cat "${store}/windows/v0.7.2/AgentHarbor-0.7.2-x64.msi")" == "other bytes" && "$(latest)" == "$before" ]]'
+ok "immutable: says which file" 'grep -q "windows/v0.7.2/AgentHarbor-0.7.2-x64.msi exists with other bytes" "${work}/upload.log"'
+rm -rf "${store:?}/windows/v0.7.2"
+mkdir -p "${store}/windows/v0.7.2"
+printf 'other sums\n' >"${store}/windows/v0.7.2/SHA256SUMS"
+run_upload "${work}/d072" --version 0.7.2
+rc=$?
+ok "immutable: a versioned SHA256SUMS with other bytes fails before any upload" '[[ $rc -ne 0 && -z "$(copies)" ]]'
+rm -rf "${store:?}/windows/v0.7.2"
+
+# --- a latest the script cannot read ---
+printf 'not a checksum file\n' >"${store}/windows/latest/SHA256SUMS"
+run_upload "${work}/d072" --version 0.7.2
+rc=$?
+ok "unreadable latest: fails, and latest is not overwritten" \
+  '[[ $rc -ne 0 && "$(latest)" == "not a checksum file" ]] && ! grep -q "latest/SHA256SUMS" <<<"$(copies)"'
+printf '%s\n%s  AgentHarbor-0.6.9-x64.msi\n' "$before" "$(printf y | sha256sum | cut -d' ' -f1)" >"${store}/windows/latest/SHA256SUMS"
+run_upload "${work}/d072" --version 0.7.2
+rc=$?
+ok "a latest naming two versions: fails" '[[ $rc -ne 0 ]] && grep -q "names more than one version" "${work}/upload.log"'
+printf '%s\n' "$before" >"${store}/windows/latest/SHA256SUMS"
+
+# --- staging ---
+published="$(tree_of "${store}/windows")"
+run_upload "${work}/d072" --version 0.7.2 --staging-run-id 12345
+rc=$?
+ok "staging: exits 0" '[[ $rc -eq 0 ]]'
+ok "staging: writes _staging/12345/windows/, latest last" \
+  '[[ "$(copies)" == "_staging/12345/windows/v0.7.2/AgentHarbor-0.7.2-x64.msi _staging/12345/windows/v0.7.2/SHA256SUMS _staging/12345/windows/latest/SHA256SUMS " ]]'
+ok "staging: never writes windows/" '[[ "$(tree_of "${store}/windows")" == "$published" ]]'
+run_upload "${work}/d071" --version 0.7.1 --staging-run-id 12345
+ok "staging: the same forward-only rule within the prefix" \
+  'grep -q "AgentHarbor-0.7.2-x64.msi" "${store}/_staging/12345/windows/latest/SHA256SUMS"'
+for bad in '../windows' 'a/b' '' 'x y'; do
+  run_upload "${work}/d072" --version 0.7.2 --staging-run-id "$bad"
+  rc=$?
+  ok "staging: run id '${bad}' is refused before any upload" '[[ $rc -ne 0 && -z "$(copies)" ]]'
+done
+ok "staging: the refusals wrote nothing under windows/" '[[ "$(tree_of "${store}/windows")" == "$published" ]]'
+
+if [[ $fails -ne 0 ]]; then
+  echo "FAILED: ${fails} of ${checks} checks failed"
+  exit 1
+fi
+echo "ok: ${checks} checks"

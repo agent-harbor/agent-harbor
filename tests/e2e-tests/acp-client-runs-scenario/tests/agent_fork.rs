@@ -1529,6 +1529,7 @@ fn parent_record(id: &str, work: &std::path::Path) -> SessionRecord {
             priority: Default::default(),
             origin_front_end: Default::default(),
             governing_data_sources: Vec::new(),
+            workspace_facts: None,
         },
         id,
         chrono::Utc::now().to_rfc3339(),
@@ -1837,6 +1838,7 @@ impl PriorityServer {
             priority: Some(priority),
             origin_front_end: None,
             allowed_tools: None,
+            completion_criteria: None,
         };
         let created = self.client()?.create_task(&request).await?;
         created.session_ids.first().cloned().context("a task has a root session")

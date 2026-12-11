@@ -1,0 +1,95 @@
+#+TITLE: The session view never sees an ah-lite recorder as live, because it recognises only =ah agent record --session-id= command lines
+
+* Issue
+  :PROPERTIES:
+  :status: resolved -- the session view reads the daemon's attested-recorder record and its live-recorder index (ah_core::recorder_process, handlers/recorder_liveness.rs)
+  :recorded: 2026-12-08
+  :observed_in: agent-harbor agents ed05a2c673, nixos-ci-bare-003 (Linux), fleet =ah claude= launches (agent-harbor-cli from the home profile)
+  :area: =crates/ah-rest-server/src/handlers/sessions.rs= (=RecorderProcesses=, =walk_recorder_processes_impl=, =agent_record_session_id_arg=), its readers in =handlers/watch.rs= and =roster.rs=
+  :reported_by: needs-input (caveat 3 on its reconnect red test, branch ni-reconnect-red d3c9eff2a2); filed at agent-upgrades' request
+  :END:
+
+* Observed
+
+  The REST server decides that a session's recorder still runs by walking
+  the process table and keeping only the processes whose argv holds
+  =agent record= followed by =--session-id <id>= (=cmdline_runs_agent_record=,
+  =agent_record_session_id_arg=). An =ah claude= (or =ah codex=, ...) launch,
+  which is how the fleet's ah-lite sessions start, records in-process: its
+  recorder is the launcher itself, and neither its argv nor its environment
+  names the session. On nixos-ci-bare-003:
+
+  #+begin_example
+  42819  ah claude --no-sandbox ... --name=hss-chat@session-search-mgr --replace -- ... --resume aa4f85c4-...
+  52839    __ah-supervise-command-tree ah claude --no-record ...      (AH_SESSION_ID=a490a34f-... in its environment)
+  52865      ah claude --no-record ...                                (AH_SESSION_ID=a490a34f-...)
+  #+end_example
+
+  The recorder (42819) carries no =--session-id=; the session id appears
+  only in its children's environments. The daemon's record of that same
+  session names it exactly:
+
+  #+begin_example
+  $ cat ~/.local/share/agent-harbor/recordings/a490a34f-.../recorder-process.json
+  {"pid":42819,"start_ticks":97649917}
+  $ awk '{print $22}' /proc/42819/stat
+  97649917
+  #+end_example
+
+  The host holds 1,332 recording directories, so a reader cannot afford to
+  read every one on each 2-second table walk. So =RecorderProcesses::has_live=,
+  =pid_of=, =out_file= and =session_ids= never answer for an ah-lite
+  session, whatever its recorder does.
+
+* Expected
+
+  =specs/Session-Activity-States.md= (the bullet "A session whose recorder
+  process ... still runs reads =running=") and the reconciliation it
+  governs (=reconcile_session_with_live_recorder_flag=) are about the
+  session's recorder, whichever launcher hosts it. The command line
+  =ah agent record --session-id <id>= in the spec is an example of one, not
+  the definition: the daemon already knows each attested recorder's process,
+  because it records it when the recorder registers its control link
+  (=session_adoption::record_recorder_process=, =<recordings>/<id>/recorder-process.json=,
+  with the start time so a reused pid is not mistaken for it) and reads it in
+  its own startup reconciliation and in the recorder-disconnect marker.
+
+* Impact
+
+  Most fleet sessions are ah-lite launches, so for most sessions:
+
+  - a row or recording that reads ended while the recorder records on (a
+    loop iteration settled the row; a daemon's mark before the recorder
+    reconnects) shows ended in =ah session list=, the WebUI and the hub,
+    although the session works on. The reconnect revive (679f97df78) covers
+    the reconnect itself, not the window before it nor a row settled some
+    other way;
+  - the watch cards' live set and the roster's =enter_live_recorders= omit
+    them;
+  - =pid_of= finds no recorder, so the live Codex session-file lookup
+    (=live_codex_session_file_for_recorder=) is skipped for an ah-lite Codex
+    session.
+
+* Proposed fix
+
+  Recognise a recorder by the daemon's attested record as well as by its
+  command line: a session is live when =recorder-process.json= in its
+  recording directory names a process that is alive and started at the
+  recorded time. That needs:
+
+  1. the =RecorderProcess= record and its liveness check moved from =ah-server=
+     to a crate =ah-rest-server= depends on (=ah-server= depends on
+     =ah-rest-server=, so it cannot be called from there today);
+  2. =has_live=/=pid_of= to consult it for the session asked about, and the
+     enumerating readers (=session_ids=: watch cards, roster) to list the
+     sessions with a live recorded recorder without reading every recording
+     directory on each walk (one bounded scan per table walk, or an index the
+     daemon keeps of the recorders registered with it);
+  3. the spec bullet to say "the session's recorder process (the one the
+     daemon recorded when it registered, or an =ah agent record --session-id <id>=)".
+
+  The test first: an ah-lite-shaped recorder (a live process with no
+  =--session-id= in its argv, recorded through =record_recorder_process=) whose
+  session's row reads =interrupted= with no recorded exit must read =running=
+  in the session view, and must not once it exits (negative control: a
+  recorded process that is gone, or a reused pid with another start time).

@@ -243,15 +243,32 @@ pub fn parse_inbound_email(
 
     let subject = message.subject().map(str::to_string).unwrap_or_default();
 
-    // Prefer the text/plain body; fall back to text/html. Magic-link emails keep
-    // the usable link in the text part, so this order avoids extracting a logo /
-    // tracking URL from the HTML alternative.
-    let body = message
-        .body_text(0)
-        .map(|s| s.to_string())
-        .filter(|s| !s.is_empty())
+    // Prefer a real text/plain body; fall back to text/html. Magic-link emails
+    // that have a text part keep the usable link there. `body_text` is not
+    // used for this: on an HTML-only message (Claude's sign-in mail) it
+    // returns `mail-parser`'s text rendering of the HTML, which drops every
+    // `href`, the link included.
+    let plain = message
+        .text_body
+        .first()
+        .and_then(|&id| message.part(id))
+        .and_then(|part| match &part.body {
+            mail_parser::PartType::Text(text) => Some(text.to_string()),
+            _ => None,
+        })
+        .filter(|s| !s.trim().is_empty());
+    let body = plain
         .or_else(|| message.body_html(0).map(|s| s.to_string()))
         .unwrap_or_default();
+
+    // `To:` counts only when the authenticating signature covers it: an
+    // unsigned `To:` is whatever a forwarder or attacker wrote.
+    let recipients = match authenticated_domain.as_deref() {
+        Some(domain) if dkim_covers_field(raw, domain, "to") => {
+            message.to().map(all_addresses).unwrap_or_default()
+        }
+        _ => Vec::new(),
+    };
 
     Some(InboundEmail {
         authenticated_domain,
@@ -259,7 +276,99 @@ pub fn parse_inbound_email(
         subject,
         body,
         received_at,
+        recipients,
     })
+}
+
+/// Whether the `DKIM-Signature`s of `raw` aligned with `domain` (their `d=`
+/// equals it or is a parent of it, as the verifier aligns,
+/// `ah-bot-manager`'s `authentication` module) all list `field` in their
+/// signed header fields (`h=`, RFC 6376 §3.5), and there is at least one.
+/// Requiring every aligned signature, not just one, means a signature added
+/// beside the one that verified cannot vouch for a header the verified one
+/// left unsigned.
+pub fn dkim_covers_field(raw: &[u8], domain: &str, field: &str) -> bool {
+    let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+    let mut aligned = 0usize;
+    for signature in header_values(raw, "dkim-signature") {
+        let tags = dkim_tags(&signature);
+        let Some(signer) = tags.iter().find(|(k, _)| k == "d").map(|(_, v)| v.to_ascii_lowercase())
+        else {
+            continue;
+        };
+        let signer = signer.trim_end_matches('.');
+        let is_aligned = domain == signer
+            || (domain.ends_with(&format!(".{signer}")) && signer.split('.').count() >= 2);
+        if !is_aligned {
+            continue;
+        }
+        aligned += 1;
+        let covers = tags
+            .iter()
+            .find(|(k, _)| k == "h")
+            .is_some_and(|(_, h)| h.split(':').any(|name| name.trim().eq_ignore_ascii_case(field)));
+        if !covers {
+            return false;
+        }
+    }
+    aligned > 0
+}
+
+/// The unfolded values of every `name` field of `raw`'s header section.
+fn header_values(raw: &[u8], name: &str) -> Vec<String> {
+    let text = String::from_utf8_lossy(raw);
+    let mut values: Vec<String> = Vec::new();
+    let mut current: Option<String> = None;
+    for line in text.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.is_empty() {
+            break; // the end of the header section
+        }
+        if line.starts_with([' ', '\t']) {
+            if let Some(value) = current.as_mut() {
+                value.push(' ');
+                value.push_str(line.trim());
+            }
+            continue;
+        }
+        if let Some(done) = current.take() {
+            values.push(done);
+        }
+        if let Some((field, value)) = line.split_once(':') {
+            if field.trim().eq_ignore_ascii_case(name) {
+                current = Some(value.trim().to_string());
+            }
+        }
+    }
+    values.extend(current);
+    values
+}
+
+/// The `tag=value` pairs of a DKIM tag list (RFC 6376 §3.2), with folding
+/// whitespace removed from the values.
+fn dkim_tags(value: &str) -> Vec<(String, String)> {
+    value
+        .split(';')
+        .filter_map(|pair| {
+            let (tag, value) = pair.split_once('=')?;
+            let value: String = value.chars().filter(|c| !c.is_whitespace()).collect();
+            Some((tag.trim().to_ascii_lowercase(), value))
+        })
+        .collect()
+}
+
+/// Every address of a parsed address field, lowercase.
+fn all_addresses(addr: &mail_parser::Address<'_>) -> Vec<String> {
+    let list: Vec<&mail_parser::Addr<'_>> = match addr {
+        mail_parser::Address::List(list) => list.iter().collect(),
+        mail_parser::Address::Group(groups) => {
+            groups.iter().flat_map(|g| g.addresses.iter()).collect()
+        }
+    };
+    list.into_iter()
+        .filter_map(|a| a.address.as_deref())
+        .map(|a| a.trim().to_ascii_lowercase())
+        .collect()
 }
 
 /// First email address out of a parsed `From:` header (ignoring display names and

@@ -1,0 +1,69 @@
+#+TITLE: The =ah spec refine --review-only= sub-tool asks providers in-process instead of through =POST /api/v1/ask=, so a deployment's pinned agent LLM endpoint does not apply to the default campaign's reviews
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-cli/src/spec.rs (SpecRefineArgs::run_rigid_round, run_review_only)
+  :spec: =specs/Spec-Writing.md= "Subsystem bundles and reviewer configuration" (Query modality)
+  :severity: low
+  :class: security
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  The default agentic supervisor dispatches every review round as
+  =ah spec refine --review-only ...= (the command =review_only_command= writes
+  into its prompt, crates/ah-cli/src/spec.rs:528-578@56b0a9b1b7). That sub-tool
+  does its own provider discovery and fan-out in the CLI process:
+  - =run_rigid_round= discovers chat services and local agents itself
+    (spec.rs:2099-2116) and builds a =QueryConfig= with
+    =agent_llm_endpoint: None= (:2123-2136), commented "The interactive CLI
+    path: the operator's own agent credentials are the credentials. A deployment
+    that pins agents at its LLM proxy does so through the ask endpoint."
+  - =run_review_only= queries through
+    =parallel_query::query_parallel(&prompt, &providers, &cfg)= (:2252-2259), for
+    the reviews, the triage and the frame-challenge lens alike.
+  - =agent_llm_endpoint= is "the production credential path ... =None= leaves
+    the agent on whatever credentials it finds for itself"
+    (crates/ah-cli/src/parallel_query.rs:48-57@56b0a9b1b7).
+
+  The TypeScript fixed loops do go through the SDK
+  (=ask= calls =sdk.ask(...)=, ah-lib/loops/ask.ts:116-138@56b0a9b1b7).
+
+* Expected
+  specs/Spec-Writing.md:148-156@56b0a9b1b7: "Mechanically the loop calls
+  =sdk.ask()=, which is =POST /api/v1/ask= ...; the server performs the fan-out.
+  ... reviewer isolation (=incognito=), reviewer selection, and the modality
+  above are the loop's to choose, while *which browser profile is authenticated,
+  whether a login must be re-acquired, and which LLM endpoint a local agent is
+  pinned at are the deployment's* and are never visible to the loop. A campaign
+  therefore carries no provider credential of its own".
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading. Scenario: a deployment sets
+  =execution.default_llm_provider_url=, so the daemon's ask service pins every
+  local agent at that proxy (=CliAskService::with_model= /
+  =from_ambient_config_with_model=, crates/ah-cli/src/ask_engine.rs:33-106@56b0a9b1b7). A default
+  =ah spec refine= campaign's supervisor runs =ah spec refine --review-only
+  --with-agents ...=; the review-only process launches the local agent CLIs with
+  =agent_llm_endpoint: None=, so their calls go to whatever credentials the
+  supervisor's environment holds, not through the proxy, and the proxy's cost and
+  capture accounting never sees them.
+
+* Related
+  - issues/2026-12-11-the-default-agentic-spec-refine-applies-findings-without-the-gutting-floor-and-stops-without-the-convergence-gate.org
+    (other ways the default flow departs from the spec's loop).
+  - Searched issues/ and the audit ledger for "api/v1/ask", "sdk.ask",
+    "agent_llm_endpoint": none.
+
+* Confirmation
+  Not yet confirmed. Test idea: drive =run_review_only_with_query=
+  through =ah exec= against a mock ask endpoint and assert the endpoint receives
+  the review prompts; today it receives none. Control: a =--loop rigid= round
+  (the TypeScript loop, whose =ask= calls =sdk.ask=) run against the same mock
+  endpoint delivers its review prompts to it.

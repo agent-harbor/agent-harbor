@@ -298,7 +298,14 @@ pub async fn post_account_switch(
         Err(error) => return Ok(failure(error)),
     };
     if access.has_row {
-        record_switch(&state, &tenant_ctx, &session_id, &switched).await;
+        record_switch(
+            &state,
+            &tenant_ctx,
+            &session_id,
+            &switched,
+            AccountLineageReason::Operator,
+        )
+        .await;
     }
     Ok(json(
         StatusCode::OK,
@@ -310,16 +317,120 @@ pub async fn post_account_switch(
     ))
 }
 
+/// Switch `session_id` of `org` at once for an Extension whose grant covers
+/// it (`specs/Intents.md` § Switch a session's account, "From `extension`
+/// with the grant"; `crate::plugin_intents::IntentLine::SwitchAccount`): to
+/// `account` when given, the default strategy otherwise. The grant is the
+/// authorization; the switch is performed where the binding is, as the
+/// operator's is ([`post_account_switch`]), and recorded the same way. The
+/// `Err` is the reason the Extension is told.
+pub(crate) async fn switch_granted(
+    state: &AppState,
+    org: &str,
+    session_id: &str,
+    account: Option<String>,
+) -> Result<(), String> {
+    switch_on_behalf(
+        state,
+        org,
+        session_id,
+        account,
+        AccountLineageReason::Operator,
+    )
+    .await
+    .map(|_| ())
+    .map_err(|refusal| refusal.to_string())
+}
+
+/// Why [`switch_on_behalf`] did not switch a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OnBehalfRefusal {
+    /// `account` is not an account name.
+    InvalidAccount(String),
+    /// No remote proxy of the organization serves the session: a local-MITM
+    /// session, or one no proxy has announced yet (`holder_unreachable`).
+    NoHolder,
+    /// The session's row cannot be read.
+    SessionUnreadable(String),
+    /// The session's proxy did not switch it.
+    Failed(SwitchFailure),
+}
+
+impl std::fmt::Display for OnBehalfRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidAccount(account) => write!(f, "`{account}` is not an account name"),
+            Self::NoHolder => f.write_str(
+                "no remote proxy of the organization serves the session, so it cannot be \
+                 switched (holder_unreachable)",
+            ),
+            Self::SessionUnreadable(error) => write!(f, "the session cannot be read: {error}"),
+            Self::Failed(failure) => {
+                write!(f, "the session's proxy did not switch it: {failure:?}")
+            }
+        }
+    }
+}
+
+/// Switch `session_id` of `org` at once on behalf of a caller the server
+/// already authorized (an Extension's grant, or credential rotation after an
+/// expired login, `specs/Session-Activity-States.md` § An expired login): to
+/// `account` when given, the default strategy otherwise, performed where the
+/// binding is and recorded with `reason`. The `Ok` is the proxy's answer.
+pub(crate) async fn switch_on_behalf(
+    state: &AppState,
+    org: &str,
+    session_id: &str,
+    account: Option<String>,
+    reason: AccountLineageReason,
+) -> Result<LlmProxySwitched, OnBehalfRefusal> {
+    if let Some(account) = &account {
+        if ah_credentials::validation::validate_account_name(account).is_err() {
+            return Err(OnBehalfRefusal::InvalidAccount(account.clone()));
+        }
+    }
+    let Some(capture_session_id) = state.proxy_usage.capture_session_of(org, session_id) else {
+        return Err(OnBehalfRefusal::NoHolder);
+    };
+    let launcher = crate::handlers::sessions::session_launcher_in_org(state, org, session_id)
+        .await
+        .map_err(|error| OnBehalfRefusal::SessionUnreadable(error.to_string()))?;
+    let strategy = account.is_none().then(|| AccountStrategy::Balanced.name().to_string());
+    let switched = state
+        .account_switches
+        .ask(SwitchAsk {
+            org_id: org.to_string(),
+            ah_session_id: session_id.to_string(),
+            capture_session_id,
+            owner_key: launcher.clone().flatten().unwrap_or_else(|| "extension".to_string()),
+            target_account: account,
+            strategy,
+        })
+        .await
+        .map_err(OnBehalfRefusal::Failed)?;
+    if launcher.is_some() {
+        match ah_local_db::TenantId::new(org).map(TenantContext::new) {
+            Ok(tenant) => record_switch(state, &tenant, session_id, &switched, reason).await,
+            Err(error) => {
+                tracing::warn!(session_id, %error, "the switch was not recorded: the organization id is not valid");
+            }
+        }
+    }
+    Ok(switched)
+}
+
 /// Record the switch the proxy performed: the session's durable account
-/// affinity and the session event `SessionAccountSwitched` (reason
-/// `operator`). The switch is already done, so a record that fails is logged,
-/// never an error to the operator: the proxy's binding is what serves the
-/// session's next request.
+/// affinity and the session event `SessionAccountSwitched` with `reason`
+/// (`operator` for a person's or an Extension's switch, `auth_failure` for
+/// credential rotation). The switch is already done, so a record that fails
+/// is logged, never an error to the caller: the proxy's binding is what
+/// serves the session's next request.
 async fn record_switch(
     state: &AppState,
     tenant: &TenantContext,
     session_id: &str,
     switched: &LlmProxySwitched,
+    reason: AccountLineageReason,
 ) {
     let at = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
     if let Err(error) = ah_local_db::SessionStore::new(state.db.pool(), tenant)
@@ -327,22 +438,22 @@ async fn record_switch(
             session_id,
             &switched.account,
             switched.provider.as_deref(),
-            AccountLineageReason::Operator,
+            reason,
             at,
         )
         .await
     {
-        tracing::warn!(session_id, %error, "the operator's account switch was not recorded on the session");
+        tracing::warn!(session_id, %error, "the account switch was not recorded on the session");
     }
     let event = SessionEvent::session_account_switched(
         Some(&switched.previous_account),
         switched.account.clone(),
         switched.provider.as_deref(),
-        AccountLineageReason::Operator,
+        reason,
         at,
     );
     if let Err(error) = state.session_store.add_session_event(session_id, event).await {
-        tracing::warn!(session_id, %error, "the operator's account switch event was not recorded");
+        tracing::warn!(session_id, %error, "the account switch event was not recorded");
     }
 }
 

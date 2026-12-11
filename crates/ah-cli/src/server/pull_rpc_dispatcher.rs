@@ -493,6 +493,27 @@ async fn redeem_execute_agent_credentials(
         }
         return Ok(request);
     }
+    // A resumed Manager session's credentials (FM23 step 5, `sessions.resume`
+    // 1.1.0): redeemed the same way, for the resumed agent's environment.
+    if let PullRpcRequest::ResumeAgent(resume) = &mut request {
+        if let Some(reference) = resume.credential_reference.take() {
+            let redeemer = redeemer.ok_or_else(|| {
+                PullRpcError::credentials_refused(format!(
+                    "command {command_id} references its credentials, and this executor has no \
+                     connection to redeem them over"
+                ))
+            })?;
+            let bundle = redeemer.redeem(command_id, &reference).await?;
+            debug!(
+                component = "pull-rpc-dispatcher",
+                command_id = %command_id,
+                credential_env = bundle.credential_env.len(),
+                "redeemed the resume's credential reference"
+            );
+            resume.credential_env.extend(bundle.credential_env);
+        }
+        return Ok(request);
+    }
     let PullRpcRequest::ExecuteAgent {
         agent,
         credential_env,
@@ -1276,6 +1297,14 @@ pub async fn dispatch(services: &dyn LocalServices, request: PullRpcRequest) -> 
                 Err(e) => PullRpcResponse::Error(e),
             }
         }
+        // As for `ExecuteAgent`: a resume's reference still here was never
+        // redeemed, and the resumed agent never runs without its credentials.
+        PullRpcRequest::ResumeAgent(request) if request.credential_reference.is_some() => {
+            PullRpcResponse::Error(PullRpcError::credentials_refused(
+                "resume_agent: the command references its credentials, which are redeemed only \
+                 for a fenced durable command",
+            ))
+        }
         PullRpcRequest::ResumeAgent(request) => match services.resume_agent(request).await {
             Ok(p) => PullRpcResponse::AgentResumed(p),
             Err(e) => PullRpcResponse::Error(e),
@@ -1793,6 +1822,8 @@ mod tests {
     #[derive(Default)]
     struct CredentialCapturingService {
         runs: Mutex<Vec<(Vec<AgentCredentialEnv>, Vec<AgentCredentialFile>)>>,
+        /// The credential environment each resume ran with.
+        resumes: Mutex<Vec<Vec<AgentCredentialEnv>>>,
     }
 
     #[async_trait]
@@ -1834,6 +1865,20 @@ mod tests {
                 stdout: String::new(),
                 stderr: String::new(),
                 output_files: Vec::new(),
+            })
+        }
+
+        async fn resume_agent(
+            &self,
+            request: ah_executor_control_proto::ResumeAgentRequest,
+        ) -> Result<ah_executor_control_proto::ResumeAgentPayload, PullRpcError> {
+            self.resumes.lock().await.push(request.credential_env.clone());
+            Ok(ah_executor_control_proto::ResumeAgentPayload {
+                exit_code: 0,
+                native_session_id: "native-1".to_string(),
+                uploaded_frames: 0,
+                result_json: None,
+                output_tail: String::new(),
             })
         }
     }
@@ -1883,6 +1928,130 @@ mod tests {
             prompt_snapshot: None,
             session_deadline_unix: None,
         }
+    }
+
+    fn referenced_resume_agent(reference: Option<&str>) -> PullRpcRequest {
+        PullRpcRequest::ResumeAgent(ah_executor_control_proto::ResumeAgentRequest {
+            session_id: "continuation-ref".to_string(),
+            agent: "claude-code".to_string(),
+            source: ah_executor_control_proto::ResumeSource::Archived {
+                session_id: "source-ref".to_string(),
+            },
+            prompt: "go on".to_string(),
+            cwd: None,
+            prompt_snapshot: None,
+            credential_env: Vec::new(),
+            credential_reference: reference.map(str::to_string),
+        })
+    }
+
+    /// FM23 step 5 (`sessions.resume` 1.1.0): a durable `ResumeAgent` that
+    /// references its credentials (a resumed Manager session's `AH_JWT` and
+    /// `AH_API_BASE_URL`) is redeemed at task start, before the agent resumes,
+    /// and the resume runs with exactly the redeemed credentials. A refused
+    /// reference, an executor with no connection to redeem over and a
+    /// reference that reaches the unfenced path are `credentials_refused` and
+    /// never resume the agent; a resume without a reference runs as before.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_resume_credential_reference_is_redeemed_before_the_agent_resumes() {
+        let log = create_test_log("resume-credential-reference-redemption");
+        let db = ah_local_db::Database::open_in_memory().await.expect("in-memory db");
+        let fence = ExecutorEpochFence::new(db.pool().clone());
+        let services = CredentialCapturingService::default();
+        let bundle = CredentialBundle {
+            credential_env: vec![
+                AgentCredentialEnv {
+                    name: "AH_JWT".to_string(),
+                    value: "redeemed-manager-token".to_string(),
+                },
+                AgentCredentialEnv {
+                    name: "AH_API_BASE_URL".to_string(),
+                    value: "https://hub.example.test".to_string(),
+                },
+            ],
+            credential_files: Vec::new(),
+        };
+        let redeemer = OneShotRedeemer {
+            command_id: "resume-ok".to_string(),
+            reference: "ahcr1.resume-ok".to_string(),
+            bundle: bundle.clone(),
+            redeemed: Mutex::new(0),
+        };
+        let resumed = dispatch_fenced_with_redeemer(
+            &services,
+            &fence,
+            fenced(
+                "resume-ok",
+                referenced_resume_agent(Some("ahcr1.resume-ok")),
+            ),
+            Some(&redeemer),
+        )
+        .await;
+        assert!(
+            matches!(resumed, PullRpcResponse::AgentResumed(_)),
+            "{resumed:?}"
+        );
+        assert_eq!(
+            services.resumes.lock().await.as_slice(),
+            std::slice::from_ref(&bundle.credential_env)
+        );
+
+        let refused = dispatch_fenced_with_redeemer(
+            &services,
+            &fence,
+            fenced(
+                "resume-other",
+                referenced_resume_agent(Some("ahcr1.resume-ok")),
+            ),
+            Some(&redeemer),
+        )
+        .await;
+        let unconnected = dispatch_fenced(
+            &services,
+            &fence,
+            fenced(
+                "resume-unconnected",
+                referenced_resume_agent(Some("ahcr1.x")),
+            ),
+        )
+        .await;
+        let unfenced = dispatch(&services, referenced_resume_agent(Some("ahcr1.y"))).await;
+        std::fs::write(
+            &log,
+            format!("refused={refused:?}\nunconnected={unconnected:?}\nunfenced={unfenced:?}\n"),
+        )
+        .expect("record the refusals");
+        for response in [&refused, &unconnected, &unfenced] {
+            assert!(
+                matches!(response, PullRpcResponse::Error(error)
+                    if error.code == ah_executor_control_proto::CREDENTIALS_REFUSED_CODE),
+                "{response:?}; log: {}",
+                log.display()
+            );
+        }
+        assert_eq!(
+            services.resumes.lock().await.len(),
+            1,
+            "a refused reference must never resume the agent"
+        );
+
+        // A resume from a hub that sends no credential runs as before.
+        let plain = dispatch_fenced(
+            &services,
+            &fence,
+            fenced("resume-plain", referenced_resume_agent(None)),
+        )
+        .await;
+        assert!(
+            matches!(plain, PullRpcResponse::AgentResumed(_)),
+            "{plain:?}"
+        );
+        assert_eq!(
+            services.resumes.lock().await.last().map(Vec::len),
+            Some(0),
+            "a resume without a reference has no credential"
+        );
     }
 
     fn fenced(command_id: &str, request: PullRpcRequest) -> FencedPullRpcRequest {

@@ -1,0 +1,77 @@
+#+TITLE: A sandboxed operation's program sees the variables `ah sandbox` adds to its environment
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor @ 1806d08c93 (branch sbp, with the SBP-M4 work in the tree)
+  :area: crates/ah-rest-server/src/operation_execution.rs, crates/ah-cli/src/sandbox.rs
+  :END:
+
+* Observed
+
+  Sandbox Profiles SBP-M4 makes an operation of a task that names no sandbox
+  run under =local= (decided 2026-12-02), through =ah sandbox=. Before the
+  GW2 suite's task was changed to ask for no sandbox, its environment check
+  (=e2e_gw_script_action_and_wait_recovery=) failed under the sandbox with:
+
+  #+begin_example
+  the script saw variables it was never given: ["AH_AGENT_SANDBOX", "INVOCATION_ID",
+  "XDG_RUNTIME_DIR", "AH_SNAPSHOT_PROVIDER", "DBUS_SESSION_BUS_ADDRESS", "PWD",
+  "container", "AH_STATIC_SYSCALL_INTERCEPTION_METHOD", "AH_HOME",
+  "AH_SNAPSHOT_CLEANUP_TOKEN"]
+  #+end_example
+
+  =XDG_RUNTIME_DIR= and =DBUS_SESSION_BUS_ADDRESS= are given to the launcher
+  on purpose (it takes its delegated cgroup scope from the user's service
+  manager); =AH_HOME= is the run's private home the launcher reads. The rest
+  are added by =ah sandbox= or by the systemd scope it runs in, and every one
+  reaches the program.
+
+* Expected
+
+  =specs/Graph-Workflows.md= ("Script and workflow operations"): the program
+  runs "with an environment built from nothing (no provider key, SDK token or
+  server variable …)". None of the variables above is a secret, but the
+  program's environment is no longer the one the executor built, and the
+  launcher's own variables (=AH_HOME=, the snapshot cleanup token) are the
+  launcher's, not the program's.
+
+  An operation runs under =ah sandbox= whenever its task's agents are
+  sandboxed, and a task with no sandbox request runs them under =local=
+  (Graph-Workflows § Script and workflow operations), so the GW2 environment
+  contract holds only for =disabled= tasks.
+
+* Evidence
+
+  =just test-rust-package-focused ah-rest-server -E
+  "binary_id(=ah-rest-server::gw_script_action_wait)"= on a Linux host, with
+  the SBP-M4 operation alignment in the tree and the suite's task making no
+  sandbox request (before it was changed to ask for =disabled=). The
+  output above is the test's failure message.
+
+* Suggested direction
+
+  Have =ah sandbox= (or the executor's wrap) hand a sandboxed operation's
+  program exactly the environment the executor built: strip what =ah
+  sandbox= adds (=AH_AGENT_SANDBOX=, the snapshot provider and cleanup token,
+  =AH_STATIC_SYSCALL_INTERCEPTION_METHOD=, =container=, the scope's
+  =INVOCATION_ID=, =PWD=) and the variables given only to the launcher
+  (=XDG_RUNTIME_DIR=, =DBUS_SESSION_BUS_ADDRESS=, =AH_HOME=) before the
+  program starts. The GW2 suite then runs its environment check under the
+  sandbox as well.
+
+* Related
+
+  - =specs/Graph-Workflows.md= § Script and workflow operations (GW2).
+  - =milestones/2026-09-29-Sandbox-Profiles.milestones.org=, SBP-M4
+    Outstanding Tasks (the Q8 (i) follow-up).
+
+* Decision
+
+  _Approved 2026-12-06 by ZK (SBP-M4 Q8 (i))._ The GW2 contract stands: what
+  =ah sandbox= (and the scope it runs in) adds to the environment is stripped
+  before the operation's program runs, so the program sees exactly the
+  environment the executor built. The alternative, amending GW2 to allow
+  these variables, was not taken. The fix is a follow-up to SBP-M4, not part
+  of it.

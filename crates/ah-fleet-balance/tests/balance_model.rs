@@ -21,7 +21,8 @@ use ah_fleet_balance::compute::{
 use ah_fleet_balance::config::{FootprintConfig, GIB, OperatorConfig};
 use ah_fleet_balance::inference::{account_sessions, window_sessions};
 use ah_fleet_balance::inputs::{
-    AccountSignal, AccountStatus, AttentionSignals, HostMeasures, LimitWindow, ObservedFootprint,
+    AccountSignal, AccountStatus, AttentionSignals, ClassWork, HostMeasures, LimitWindow,
+    ObservedFootprint,
 };
 use ah_fleet_balance::operator::operator_supply;
 use ah_fleet_balance::state::{
@@ -325,7 +326,7 @@ fn test_supplies_over_synthetic_inputs() {
         "room 2+5, full 3, unknown nothing"
     );
     assert_eq!(any_pool.inference, 5.0, "only the ok account");
-    assert_eq!(any_pool.backlog, 10.0, "B = running + ready");
+    assert_eq!(any_pool.backlog, Some(10.0), "B = running + ready");
     assert_eq!(any_pool.unknown.executors, 1);
     assert_eq!(any_pool.unknown.accounts, 1);
     let rows = snapshot.executors.as_ref().expect("executor rows");
@@ -566,7 +567,7 @@ fn test_pool_with_demand_and_no_executor_reports_compute_deficit() {
     let gpu_pool = pool(&snapshot, &gpu.pool_id());
     assert_eq!(gpu_pool.pool, "gpu.cuda");
     assert_eq!(gpu_pool.compute, 0.0);
-    assert_eq!(gpu_pool.backlog, 3.0);
+    assert_eq!(gpu_pool.backlog, Some(3.0));
     assert_eq!(gpu_pool.state, BalanceState::Compute);
     assert_eq!(gpu_pool.deficit_sessions, Some(3.0), "the whole demand");
     assert_eq!(gpu_pool.throughput, 0.0);
@@ -609,7 +610,7 @@ fn supplies(compute: f64, inference: f64, backlog: f64, operator: Option<f64>) -
     Supplies {
         compute,
         inference,
-        backlog,
+        backlog: Some(backlog),
         operator,
     }
 }
@@ -824,6 +825,83 @@ fn test_unknown_by_executors_accounts_and_operator_at_the_limit() {
     assert_eq!(snapshot.total.unknown.operator, Some(1));
 }
 
+/// `sample_interval_seconds` is the configured interval in whole seconds,
+/// rounded up and at least 1 (verifier finding F4, 2026-12-09): the schema's
+/// minimum is 1 (`specs/Schemas/fleet-balance-snapshot.v1.schema.json`), and
+/// a served 0 would turn the event throttle off. Sub-second intervals are
+/// what the server's tests configure.
+#[test]
+fn test_sample_interval_seconds_is_rounded_up_to_at_least_one() {
+    for (interval, seconds) in [
+        (Duration::milliseconds(1), 1),
+        (Duration::milliseconds(300), 1),
+        (Duration::seconds(1), 1),
+        (Duration::milliseconds(1500), 2),
+        (Duration::minutes(5), 300),
+    ] {
+        let config = BalanceConfig {
+            sample_interval: interval,
+            ..BalanceConfig::default()
+        };
+        let mut model = BalanceModel::new(config).expect("a valid config");
+        let snapshot = model.snapshot(&inputs(operator(1.0, 30.0)), at()).expect("snapshot");
+        assert_eq!(snapshot.sample_interval_seconds, seconds, "{interval}");
+    }
+}
+
+/// FBAL-M3 (Balance-Model.md, Binding resource and state, design choice of
+/// agent-upgrades 2026-12-07): with no source of the operator signals, an
+/// `unknown` verdict is counted under `unknown.operator` and leaves the
+/// state to the other three supplies; `O` is still absent, not 0, and
+/// takes no part in the state. Another reason for `unknown` still holds.
+#[test]
+fn test_unknown_operator_without_a_source_is_counted_but_leaves_the_state() {
+    let base = || {
+        let mut i = inputs(operator(1.0, 30.0));
+        i.executors = executors(10, 0);
+        i.accounts = (0..10).map(|k| capped_account(&format!("a{k}"), 2, at())).collect();
+        i.work = vec![work(any(), 0, 5)];
+        i.operator.source_present = false;
+        i.operator.verdict = OperatorVerdict::Unknown;
+        i
+    };
+    let snapshot = model().snapshot(&base(), at()).expect("snapshot");
+    let p = pool(&snapshot, "any");
+    assert_ne!(p.state, BalanceState::Unknown, "{p:?}");
+    let supplies = Supplies {
+        compute: p.compute,
+        inference: p.inference,
+        backlog: p.backlog,
+        operator: None,
+    };
+    assert_eq!(
+        p.state,
+        classify(&supplies, BalanceConfig::default().tolerance),
+        "the state of C, I and B alone: {p:?}"
+    );
+    assert!(p.deficit_sessions.is_some() || p.state == BalanceState::Balanced);
+    assert_eq!(p.operator, None, "O is absent, not 0");
+    assert_eq!(p.unknown.operator, Some(1));
+    assert_eq!(snapshot.total.operator, None);
+    assert_eq!(snapshot.total.unknown.operator, Some(1));
+    assert_eq!(
+        snapshot.operator.as_ref().map(|o| o.verdict),
+        Some(OperatorVerdict::Unknown)
+    );
+
+    // The other reasons are untouched: too many unknown executors.
+    let mut i = base();
+    i.executors = executors(10, 4);
+    let snapshot = model().snapshot(&i, at()).expect("snapshot");
+    assert_eq!(pool(&snapshot, "any").state, BalanceState::Unknown);
+
+    // With a source, the same verdict makes the state unknown again.
+    let mut i = base();
+    i.operator.source_present = true;
+    let snapshot = model().snapshot(&i, at()).expect("snapshot");
+    assert_eq!(pool(&snapshot, "any").state, BalanceState::Unknown);
+}
+
 /// The `window` hysteresis under a test clock: a new state is reported only
 /// after it has held for the window, and until then the previous state
 /// stands, with `deficit_sessions` computed for it from the current supplies.
@@ -880,7 +958,7 @@ fn test_state_hysteresis_holds_the_previous_state_inside_the_window() {
         // Current supplies, not the held state's.
         assert_eq!(
             (p.compute, p.backlog, p.operator, p.throughput),
-            (10.0, 3.0, Some(4.0), 3.0)
+            (10.0, Some(3.0), Some(4.0), 3.0)
         );
         // The compute deficit from the current supplies: min(B, I, O) − T = 3 − 3.
         assert_eq!(
@@ -987,6 +1065,127 @@ fn test_state_hysteresis_holds_the_previous_state_inside_the_window() {
     assert_eq!(pool(&s, "any").deficit_sessions, None);
 }
 
+/// An unknown backlog supply takes no part in the minimum, as an unknown
+/// operator supply does (Balance-Model.md, Backlog supply `B`, decided
+/// 2026-11-27): the throughput and the deficit come from the supplies that
+/// are known, never from a backlog read as 0.
+#[test]
+fn test_an_unknown_backlog_supply_takes_no_part_in_the_minimum() {
+    let s = Supplies {
+        compute: 5.0,
+        inference: 8.0,
+        backlog: None,
+        operator: Some(9.0),
+    };
+    assert_eq!(
+        s.iter().map(|(r, _)| r).collect::<Vec<_>>(),
+        vec![Resource::Compute, Resource::Inference, Resource::Operator]
+    );
+    assert_eq!(s.throughput(), 5.0);
+    assert_eq!(classify(&s, 0.25), BalanceState::Compute);
+    assert_eq!(deficit_sessions(BalanceState::Compute, &s), Some(3.0));
+    assert_eq!(deficit_sessions(BalanceState::Unknown, &s), None);
+}
+
+/// Without a source of ready work (Balance-Model.md, Backlog supply `B`,
+/// decided 2026-11-27) the backlog is unknown, never zero: every pool's
+/// `backlog`, the total's and `fleet.work.ready` are `null`,
+/// `unknown.backlog` is 1 in every pool and the total, and every pool's
+/// state is `unknown`. Running work is still counted, and the throughput is
+/// the minimum of the other supplies, not of a backlog of running work only.
+#[test]
+fn test_unknown_ready_work_makes_the_backlog_unknown() {
+    let now = at();
+    let mut i = inputs(operator(1.0, 30.0));
+    i.executors = vec![executor(
+        "linux-1",
+        HostRoomStatus::Room,
+        linux_features(),
+        ample(Some(6)),
+        &[(any(), 2)],
+    )];
+    i.accounts = vec![capped_account("a", 10, now)];
+    // Ready counts the caller still passes are not read: the macOS class has
+    // ready work only, so no pool is reported for it.
+    i.work = vec![
+        ClassWork {
+            waiting: waiting(1, 0, 2),
+            ..work(any(), 2, 5)
+        },
+        work(macos(), 0, 3),
+    ];
+    i.ready_work_known = false;
+    let snapshot = model().snapshot(&i, now).expect("snapshot");
+
+    assert_eq!(
+        snapshot.pools.iter().map(|p| p.pool.as_str()).collect::<Vec<_>>(),
+        vec!["any"]
+    );
+    let any_pool = pool(&snapshot, "any");
+    assert_eq!(any_pool.backlog, None, "B is unknown, not 0");
+    assert_eq!(any_pool.unknown.backlog, Some(1));
+    assert_eq!(any_pool.state, BalanceState::Unknown);
+    assert_eq!(any_pool.deficit_sessions, None);
+    let known_min = [any_pool.compute, any_pool.inference]
+        .into_iter()
+        .chain(any_pool.operator)
+        .fold(f64::INFINITY, f64::min);
+    assert_eq!(any_pool.throughput, known_min);
+    assert!(
+        any_pool.throughput > 2.0,
+        "the throughput is not capped by the running work alone: {any_pool:?}"
+    );
+
+    assert_eq!(snapshot.total.backlog, None);
+    assert_eq!(snapshot.total.unknown.backlog, Some(1));
+    assert_eq!(snapshot.total.throughput, any_pool.throughput);
+    let w = snapshot.fleet.work;
+    assert_eq!(
+        (w.running, w.ready, w.waiting_on_operator),
+        (2, None, 3),
+        "running and waiting work are still counted"
+    );
+
+    // The same fleet with its ready work known.
+    i.ready_work_known = true;
+    let snapshot = model().snapshot(&i, now).expect("snapshot");
+    assert_eq!(pool(&snapshot, "any").backlog, Some(7.0));
+    assert_eq!(pool(&snapshot, "any").unknown.backlog, Some(0));
+    assert_eq!(snapshot.total.unknown.backlog, Some(0));
+    assert_eq!(snapshot.fleet.work.ready, Some(8));
+}
+
+/// An unknown backlog is reported at once, not after `fleet.balance.window`:
+/// a held state such as `backlog` cannot stand beside a `null` backlog, and
+/// no deficit can be computed from it. When the source returns, the held
+/// state is reported again at once.
+#[test]
+fn test_unknown_ready_work_is_reported_at_once() {
+    let t0 = at();
+    let mut i = inputs(operator(1.0, 30.0));
+    i.executors = vec![executor(
+        "linux-1",
+        HostRoomStatus::Room,
+        linux_features(),
+        ample(Some(6)),
+        &[(any(), 2)],
+    )];
+    i.accounts = vec![capped_account("a", 10, t0)];
+    i.work = vec![work(any(), 2, 1)];
+    let mut m = model();
+    let known = m.snapshot(&i, t0).expect("known");
+    assert_eq!(pool(&known, "any").state, BalanceState::Backlog);
+    i.ready_work_known = false;
+    let unknown = m.snapshot(&i, t0 + Duration::minutes(1)).expect("unknown");
+    let p = pool(&unknown, "any");
+    assert_eq!((p.backlog, p.unknown.backlog), (None, Some(1)));
+    assert_eq!(p.state, BalanceState::Unknown, "inside the window");
+    assert_eq!(p.deficit_sessions, None);
+    i.ready_work_known = true;
+    let back = m.snapshot(&i, t0 + Duration::minutes(2)).expect("known again");
+    assert_eq!(pool(&back, "any").state, BalanceState::Backlog);
+}
+
 /// Perishable surplus, with entries and ordering as in Snapshot additions:
 /// quota resetting unused as session-hours, then rented compute idling;
 /// owned compute is never perishable.
@@ -1054,9 +1253,10 @@ fn test_perishable_surplus_entries_and_order() {
         e
     };
     i.executors = vec![
-        // Idle 45 minutes, no auto-stop: 0.75 hours.
+        // Idle 45 minutes, no auto-stop: 0.75 hours, no projection.
         idle("cloud-vm-1", ExecutorOwnership::Cloud, Some(45), None),
-        // Idle 2 hours, auto-stop in 30 minutes: 2.5 hours.
+        // Idle 2 hours, auto-stop in 30 minutes: 2 hours elapsed, 2.5
+        // projected to the auto-stop.
         idle(
             "managed-tee-1",
             ExecutorOwnership::Managed,
@@ -1094,17 +1294,146 @@ fn test_perishable_surplus_entries_and_order() {
         PerishableSurplus::RentedComputeIdling {
             executor: "managed-tee-1".to_string(),
             ownership: RentedOwnership::Managed,
-            idle_hours: 2.5,
+            idle_hours: 2.0,
+            projected_idle_hours: Some(2.5),
             auto_stop_at: Some(now + Duration::minutes(30)),
         },
         PerishableSurplus::RentedComputeIdling {
             executor: "cloud-vm-1".to_string(),
             ownership: RentedOwnership::Cloud,
             idle_hours: 0.75,
+            projected_idle_hours: None,
             auto_stop_at: None,
         },
     ];
     assert_eq!(snapshot.perishable, expected);
+}
+
+/// The rented-compute measures as decided by the operator on 2026-11-27
+/// (Balance-Model.md, Perishable surplus): `idle_hours` is the elapsed idle
+/// time only, and `projected_idle_hours` adds the time left until the
+/// auto-stop, `null` without one. Both are rounded to two decimals.
+#[test]
+fn test_rented_compute_idle_hours_are_elapsed_and_projected_separately() {
+    let now = at();
+    let rented = |name: &str, idle_minutes: i64, stop_minutes: Option<i64>| {
+        let mut e = executor(name, HostRoomStatus::Room, vec![], ample(Some(1)), &[]);
+        e.ownership = ExecutorOwnership::Cloud;
+        e.idle_since = Some(now - Duration::minutes(idle_minutes));
+        e.auto_stop_at = stop_minutes.map(|m| now + Duration::minutes(m));
+        e
+    };
+    let mut i = inputs(operator(1.0, 30.0));
+    i.work = vec![work(any(), 0, 1)];
+
+    // Idle 31 minutes (past the default 30-minute window, so listed), the
+    // auto-stop 40 minutes away: 31/60 = 0.52 elapsed, 71/60 = 1.18
+    // projected.
+    i.executors = vec![rented("cloud-vm-1", 31, Some(40))];
+    let snapshot = model().snapshot(&i, now).expect("snapshot");
+    assert_eq!(
+        snapshot.perishable,
+        vec![PerishableSurplus::RentedComputeIdling {
+            executor: "cloud-vm-1".to_string(),
+            ownership: RentedOwnership::Cloud,
+            idle_hours: 0.52,
+            projected_idle_hours: Some(1.18),
+            auto_stop_at: Some(now + Duration::minutes(40)),
+        }]
+    );
+
+    // The same executor with no auto-stop: nothing to project to.
+    i.executors = vec![rented("cloud-vm-1", 31, None)];
+    let snapshot = model().snapshot(&i, now).expect("snapshot");
+    assert_eq!(
+        snapshot.perishable,
+        vec![PerishableSurplus::RentedComputeIdling {
+            executor: "cloud-vm-1".to_string(),
+            ownership: RentedOwnership::Cloud,
+            idle_hours: 0.52,
+            projected_idle_hours: None,
+            auto_stop_at: None,
+        }]
+    );
+}
+
+/// An auto-stop already in the past leaves no time to project:
+/// `projected_idle_hours` is `idle_hours` plus "the time left until the
+/// auto-stop" (Balance-Model.md, Perishable surplus, decided by the operator
+/// 2026-11-27), and no time is left once it has passed, so the projection
+/// equals the elapsed idle time and is never below it. The auto-stop itself
+/// is still reported (Snapshot additions, Perishable entries: `auto_stop_at`
+/// is `null` only without an auto-stop).
+#[test]
+fn test_rented_compute_projection_is_never_below_elapsed_after_the_auto_stop() {
+    let now = at();
+    let mut e = executor(
+        "cloud-vm-1",
+        HostRoomStatus::Room,
+        vec![],
+        ample(Some(1)),
+        &[],
+    );
+    e.ownership = ExecutorOwnership::Cloud;
+    // Idle 90 minutes; the auto-stop was due 20 minutes ago (the VM has not
+    // stopped yet). Unclamped, the projection would be 70/60 = 1.17 hours.
+    e.idle_since = Some(now - Duration::minutes(90));
+    e.auto_stop_at = Some(now - Duration::minutes(20));
+    let mut i = inputs(operator(1.0, 30.0));
+    i.work = vec![work(any(), 0, 1)];
+    i.executors = vec![e];
+    let snapshot = model().snapshot(&i, now).expect("snapshot");
+    assert_eq!(
+        snapshot.perishable,
+        vec![PerishableSurplus::RentedComputeIdling {
+            executor: "cloud-vm-1".to_string(),
+            ownership: RentedOwnership::Cloud,
+            idle_hours: 1.5,
+            projected_idle_hours: Some(1.5),
+            auto_stop_at: Some(now - Duration::minutes(20)),
+        }]
+    );
+}
+
+/// Compute entries are ordered by the elapsed `idle_hours`, not the
+/// projection (Balance-Model.md, Snapshot additions): an executor idle
+/// longer comes first even when another's auto-stop lies further ahead.
+#[test]
+fn test_rented_compute_entries_are_ordered_by_elapsed_idle_hours() {
+    let now = at();
+    let rented = |name: &str, idle_minutes: i64, stop_minutes: Option<i64>| {
+        let mut e = executor(name, HostRoomStatus::Room, vec![], ample(Some(1)), &[]);
+        e.ownership = ExecutorOwnership::Managed;
+        e.idle_since = Some(now - Duration::minutes(idle_minutes));
+        e.auto_stop_at = stop_minutes.map(|m| now + Duration::minutes(m));
+        e
+    };
+    let mut i = inputs(operator(1.0, 30.0));
+    i.work = vec![work(any(), 0, 1)];
+    i.executors = vec![
+        // 1 hour elapsed, 5 hours projected.
+        rented("tee-short", 60, Some(240)),
+        // 2 hours elapsed, 2.25 projected.
+        rented("tee-long", 120, Some(15)),
+    ];
+    let snapshot = model().snapshot(&i, now).expect("snapshot");
+    let order: Vec<(&str, f64, Option<f64>)> = snapshot
+        .perishable
+        .iter()
+        .filter_map(|p| match p {
+            PerishableSurplus::RentedComputeIdling {
+                executor,
+                idle_hours,
+                projected_idle_hours,
+                ..
+            } => Some((executor.as_str(), *idle_hours, *projected_idle_hours)),
+            PerishableSurplus::QuotaResettingUnused { .. } => None,
+        })
+        .collect();
+    assert_eq!(
+        order,
+        vec![("tee-long", 2.0, Some(2.25)), ("tee-short", 1.0, Some(5.0))]
+    );
 }
 
 /// The snapshot's `total`, `unknown`, `fleet.machines` (the six-or-fewer
@@ -1217,7 +1546,7 @@ fn test_snapshot_totals_and_fleet_rows() {
     let sum = |f: fn(&PoolBalance) -> f64| snapshot.pools.iter().map(f).sum::<f64>();
     assert_eq!(snapshot.total.compute, sum(|p| p.compute));
     assert_eq!(snapshot.total.inference, sum(|p| p.inference));
-    assert_eq!(snapshot.total.backlog, 10.0);
+    assert_eq!(snapshot.total.backlog, Some(10.0));
     assert_eq!(snapshot.total.throughput, sum(|p| p.throughput));
     assert_eq!(snapshot.total.operator, Some(30.0));
     assert_eq!(snapshot.total.waiting_on_operator, waiting(1, 2, 3));
@@ -1260,7 +1589,10 @@ fn test_snapshot_totals_and_fleet_rows() {
 
     // fleet.work: counted once across pools.
     let w = snapshot.fleet.work;
-    assert_eq!((w.running, w.ready, w.waiting_on_operator), (4, 6, 6));
+    assert_eq!((w.running, w.ready, w.waiting_on_operator), (4, Some(6), 6));
+    // The ready-work source is known: the backlog is not unknown.
+    assert_eq!(snapshot.total.unknown.backlog, Some(0));
+    assert!(snapshot.pools.iter().all(|p| p.unknown.backlog == Some(0)));
 
     // A seventh executor: no list.
     i.executors.push(executor(

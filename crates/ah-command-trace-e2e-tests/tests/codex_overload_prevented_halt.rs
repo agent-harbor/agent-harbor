@@ -5,8 +5,10 @@
 //! end: the real Codex CLI, recorded by `ah agent record`, runs through each
 //! proxy path against the scenario LLM mock, the mock answers six
 //! `503 server_is_overloaded` before the answer, and the session's AHR file
-//! must then hold exactly one `ProxyRateLimitAbsorbed` event, which the
-//! prevented-halts metric counts once.
+//! must then hold exactly one `ProxyRateLimitAbsorbed` event, followed by
+//! the `ProxyRateLimitAbsorbedReason` that says the held answer was an
+//! overload, which the prevented-halts metric counts once, as
+//! `proxy.overload` (Session-Analytics M7 D2).
 //!
 //! This is the "Count it" requirement of `specs/Halt-Discovery.md` §
 //! "Provider overload absorption" (HD-AREQ1) and the "Rate-limit absorbed"
@@ -32,9 +34,9 @@ use codex_proxy_record::*;
 
 use ah_analytics::{
     AnalyticsStore, Metric, MetricProcessor, PreventedHaltsDerivation, Scope, SessionContext,
-    prevented_halts::kind,
+    prevented_halts::leaf,
 };
-use ah_rest_api_contract::types::SessionEvent;
+use ah_rest_api_contract::types::{ProxyHoldReason, SessionEvent};
 
 /// The key Codex sends; the request-rewriting proxy routes it to the mock.
 const SESSION_KEY: &str = "test-key-main_agent";
@@ -76,24 +78,42 @@ fn absorbed_events(events: &[SessionEvent]) -> Vec<(String, u32)> {
         .collect()
 }
 
-/// The prevented-halts metric of `events`, per `kind`.
+/// The reasons the `ProxyRateLimitAbsorbedReason` events of an AHR file
+/// record, by request id.
+fn absorbed_reasons(events: &[SessionEvent]) -> Vec<(String, ProxyHoldReason)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::ProxyRateLimitAbsorbedReason(event) => Some((
+                String::from_utf8_lossy(&event.upstream_request_id).into_owned(),
+                event.reason,
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The prevented-halts metric of `events`: the `proxy.overload` leaf and the
+/// total. The proxy records that the held `server_is_overloaded` answer was
+/// an overload (Session-Analytics M7 D2), so the derivation counts the
+/// episode there.
 fn prevented_halts(session: &str, events: &[SessionEvent]) -> (u64, u64) {
     let mut processor = MetricProcessor::empty();
     processor.register(Box::new(PreventedHaltsDerivation::new()));
     let mut store = AnalyticsStore::new();
     processor.process(&SessionContext::new(session), events, &mut store);
     let scope = Scope::Session(session.to_string());
-    let rate_limit = store.counter(
+    let overload = store.counter(
         &scope,
         &Metric::PreventedHalt,
-        &format!("kind={}", kind::PROXY_RATE_LIMIT),
+        &leaf::counter_bucket(leaf::PROXY_OVERLOAD),
     );
     let total = store
         .counters()
         .filter(|counter| counter.scope == scope && counter.metric == Metric::PreventedHalt)
         .map(|counter| counter.value)
         .sum();
-    (rate_limit, total)
+    (overload, total)
 }
 
 async fn assert_absorbed_overload_counted_as_prevented_halt(path: ProxyPath) {
@@ -134,11 +154,16 @@ async fn assert_absorbed_overload_counted_as_prevented_halt(path: ProxyPath) {
         absorbed[0].1, OVERLOADS as u32,
         "the episode folds every retry; {context}"
     );
-    let (rate_limit, total) = prevented_halts(&run.session_id, &events);
     assert_eq!(
-        (rate_limit, total),
+        absorbed_reasons(&events),
+        vec![(absorbed[0].0.clone(), ProxyHoldReason::Overload)],
+        "the hold's reason, for the same request; {context}"
+    );
+    let (overload, total) = prevented_halts(&run.session_id, &events);
+    assert_eq!(
+        (overload, total),
         (1, 1),
-        "prevented halts (proxy_rate_limit, all kinds); {context}"
+        "prevented halts (proxy.overload, all leaves); {context}"
     );
     run.cleanup();
 }

@@ -644,6 +644,80 @@ probe_downloads() {
   done
 }
 
+# Channel 3, Windows: windows/latest/SHA256SUMS, the file the Windows install
+# script and the Windows updater read (specs/Packaging.md, row 3 and "Windows
+# Updates"). Its file names give the version; it must be served with
+# Cache-Control: no-cache (a cached copy would hold back every updater), list
+# the x64 MSI, carry the hashes of windows/v<ver>/SHA256SUMS, and name only
+# files that answer 200 on HEAD at windows/v<ver>/.
+#
+# probe_downloads_windows SCRATCH EXPECTED [BASE]: BASE is the windows/
+# directory to read, by default the published one; check-public-channels.sh
+# --prefix passes a release dry run's _staging/<run id>/windows instead.
+probe_downloads_windows() {
+  local scratch="$1" expected="$2" base="${3:-$PC_DOWNLOADS_URL/windows}"
+  local url="$base/latest/SHA256SUMS" body vbody headers reason cache versions ver name code
+  local status=OK detail=""
+  body="$scratch/windows-latest-SHA256SUMS"
+  vbody="$scratch/windows-versioned-SHA256SUMS"
+  if ! reason="$(channel_get "$url" "$body")"; then
+    pc_result downloads-windows-msi - "$url" UNREADABLE "$reason"
+    return 0
+  fi
+  versions="$(sed -n 's/^[0-9a-f]\{64\} [ *]AgentHarbor-\(.*\)-\(x64\|arm64\)\.msi$/\1/p' "$body" | sort -u)"
+  if [ -z "$versions" ]; then
+    pc_result downloads-windows-msi - "$url" UNREADABLE "it names no AgentHarbor-<ver>-<arch>.msi"
+    return 0
+  fi
+  if [ "$(printf '%s\n' "$versions" | wc -l | tr -d ' ')" -ne 1 ]; then
+    pc_result downloads-windows-msi - "$url" UNREADABLE "it names more than one version: $(printf '%s' "$versions" | tr '\n' ' ')"
+    return 0
+  fi
+  ver="$versions"
+  if [ "$ver" != "$expected" ]; then
+    status=LAGS
+    detail="$(pc_join "$detail" "names $ver, not $expected")"
+  fi
+  if ! grep -q "^[0-9a-f]\{64\} [ *]AgentHarbor-${ver//./\\.}-x64\.msi$" "$body"; then
+    status="$(pc_worst "$status" LAGS)"
+    detail="$(pc_join "$detail" "no x64 MSI is listed")"
+  fi
+  if headers="$(channel_head "$url")"; then
+    cache="$(pc_header_value "$headers" cache-control)"
+    case "$cache" in
+    *no-cache*) ;;
+    *)
+      status="$(pc_worst "$status" LAGS)"
+      detail="$(pc_join "$detail" "served with Cache-Control: ${cache:-none}, not no-cache")"
+      ;;
+    esac
+  else
+    status="$(pc_worst "$status" UNREADABLE)"
+    detail="$(pc_join "$detail" "HEAD $url: $headers")"
+  fi
+  if reason="$(channel_get "$base/v${ver}/SHA256SUMS" "$vbody")"; then
+    if ! cmp -s "$body" "$vbody"; then
+      status="$(pc_worst "$status" LAGS)"
+      detail="$(pc_join "$detail" "its hashes differ from v${ver}/SHA256SUMS")"
+    fi
+  else
+    status="$(pc_worst "$status" LAGS)"
+    detail="$(pc_join "$detail" "v${ver}/SHA256SUMS: $reason")"
+  fi
+  for name in $(sed -n 's/^[0-9a-f]\{64\} [ *]\(.*\)$/\1/p' "$body"); do
+    if headers="$(channel_head "$base/v${ver}/$name")"; then
+      code="$(pc_http_status "$headers")"
+    else
+      code="none ($headers)"
+    fi
+    if [ "$code" != 200 ]; then
+      status="$(pc_worst "$status" LAGS)"
+      detail="$(pc_join "$detail" "v${ver}/$name answers $code")"
+    fi
+  done
+  pc_result downloads-windows-msi "$ver" "$url" "$status" "$detail"
+}
+
 # Run a package-index probe: verdict -> record.
 pc_emit_repo() {
   local channel="$1" url="$2" verdict="$3" ver status detail
@@ -857,6 +931,12 @@ probe_nixpkgs() {
 }
 
 # All probes in the order of the channel table.
+# probe_downloads_windows is not in the list yet: no Windows release is on
+# channel 3 until one is signed (specs/Packaging.md, "Code Signing"), so the
+# row would report LAGS on every release. It joins the list, after
+# probe_downloads, with the first signed release (BPP-M2u row (i), IS-M11's
+# probe deliverable). Until then a release dry run runs it against its staging
+# upload (check-public-channels.sh --prefix).
 PC_PROBES="probe_website probe_release_repo probe_downloads probe_apt probe_yum probe_arch probe_apk probe_homebrew probe_install_script probe_nixpkgs"
 
 # run_all_probes SCRATCH EXPECTED: run every probe, print every record.

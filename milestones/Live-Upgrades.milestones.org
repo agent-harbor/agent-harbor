@@ -1236,7 +1236,9 @@
       GC roots) for recorded agent executables.
     - [ ] AntiGravity resume argv (today restored by prompt replay).
     - [ ] The resume summary (format, 2 KiB / 20-item cap, the delivery
-      rules of OD-17 driven by the declarations) for upgrades and for every
+      rules of OD-17 driven by the declarations, including the immediate
+      send of a checkpoint upgrade's summary that still names a schedule or
+      watcher the agent does not re-arm) for upgrades and for every
       Agent-Session-Supervision recovery, the draft restore (OD-4), and the
       probe's resume and draft checks (OD-20).
 
@@ -1252,6 +1254,7 @@
       =old_version_is_kept_while_an_open_session_records_it=;
       =removed_recorded_executable_falls_forward=;
       =resume_summary_in_first_prompt=;
+      =checkpoint_upgrade_sends_summary_at_once_for_a_schedule_the_agent_does_not_rearm=;
       =unplanned_restart_uses_the_last_activity_record=;
       =agent_upgrade_keeps_the_pane_and_exit_status=;
       =events_continue_across_runner_generations=;

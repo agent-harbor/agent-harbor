@@ -1,0 +1,145 @@
+#+TITLE: Under --no-deps, clippy-driver records CLIPPY_ARGS under the name "linux" for non-primary path dependencies, so every clippy run re-checks them and everything above them
+
+* Issue
+  :PROPERTIES:
+  :status: workaround applied (2026-12-04, approved by the manager, nsp-mgr); upstream report drafted, not posted
+  :recorded: 2026-12-04
+  :observed_in: agent-harbor awp-adapter branch (2dad5a4f4 and 5e4dd295c3 trees); toolchain rustc and clippy 1.94.1 (e408947bf 2026-03-25), /nix/store/3zgasv06biscyblgcxsgclgb3ckmj09l-rust-minimal-1.94.1; home-pc and high-mem-server
+  :area: the pre-commit =clippy= hook and the pre-push =clippy-workspace= gate (=scripts/hooks/=); the Rust toolchain pin (=nix/package-sets/rust-toolchain.nix=, rust-overlay's =stable.latest= as =flake.lock= locks it)
+  :related: [[file:../docs/contributors/how-to-fix-pre-commit-issues.md][how-to-fix-pre-commit-issues.md]]
+  :END:
+
+* Observed
+
+  - A clippy run on a warm target directory re-checks the same workspace crates
+    every time, even when nothing changed between runs. On high-mem-server,
+    =cargo clippy -p ah-cloud-vm= re-checked seven crates on every run:
+    =ah-proc-contain=, =ah-vault=, =ah-cloud-bootstrap=, =ah-vault-crypto=,
+    =ah-process-output=, =ah-vm= and =ah-cloud-vm=. Every crate above them is
+    re-checked too. That is why the pre-commit hook's 37-package scope for an
+    =ah-cloud-vm= + =ah-cli= commit took 49 minutes even with a warm target
+    directory, and why it hit the 90-minute heavy-slot cap three times.
+  - Reproduction on home-pc, in three consecutive heavy-slot holds, each running
+    the hook's command
+    =cargo clippy --locked -p ah-proc-contain --tests --all-targets --all-features --no-deps -- -D warnings=
+    with =CARGO_LOG=cargo::core::compiler::fingerprint=trace=:
+    - hold 1 filled the cache (a cold target directory);
+    - holds 2 and 3 re-checked =ci-skip-tracker=, =ah-process-output= and
+      =ah-proc-contain=, with the same reason both times:
+      #+begin_example
+      dirty: FsStatusOutdated(StaleItem(ChangedEnv { var: "linux",
+        previous: Some("--no-deps__CLIPPY_HACKERY__-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__"),
+        current: None }))
+      #+end_example
+      =ah-proc-contain= then shows =StaleDepFingerprint=: it is re-checked
+      because it depends on =ah-process-output=.
+    - The only environment differences between holds were =TMPDIR=, =TMP=,
+      =TEMP=, =TEMPDIR= and =NIX_BUILD_TOP= (the per-shell =/tmp/nix-shell.*=
+      directory). None of them is involved.
+  - The dep-info file of an affected crate names the wrong variable:
+    #+begin_example
+    # env-dep:linux=--no-deps__CLIPPY_HACKERY__-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__
+    #+end_example
+    The run's primary package (=ah-proc-contain=) records it correctly:
+    #+begin_example
+    # env-dep:CARGO_MANIFEST_DIR=…
+    # env-dep:CLIPPY_ARGS=--no-deps__CLIPPY_HACKERY__-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__
+    # env-dep:CLIPPY_CONF_DIR
+    #+end_example
+    Both affected crates (=ah-process-output=, =ci-skip-tracker=) are
+    workspace path dependencies that the run does not select, so under
+    =--no-deps= they are not the primary package. Their dep-info also has no
+    =CLIPPY_CONF_DIR= line. On every run cargo reads the variable =linux=,
+    finds it unset where the dep-info recorded a value, and marks the crate
+    dirty.
+  - Minimal reproduction on the same toolchain: a workspace with crate =a=
+    depending on path crate =b=. Run
+    =cargo clippy -p a --no-deps -- -D warnings= three times, and =b= and =a=
+    are re-checked every time. =a='s dep-info records =CLIPPY_ARGS= and
+    =CLIPPY_CONF_DIR=, while =b='s records
+    =# env-dep:linux=--no-deps__CLIPPY_HACKERY__-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__=.
+    A single crate with no =env!= is not affected, so reading no variable is
+    not the trigger.
+  - rustc and clippy-driver come from the same toolchain build, so this is
+    not a version mismatch.
+  - Control: a fourth hold with the variable =linux= set to the recorded value
+    re-checked nothing and finished in 1.24 s.
+
+* Cause (probable)
+
+  Under =--no-deps=, clippy-driver compiles a non-primary crate with plain
+  rustc callbacks, which still record =CLIPPY_ARGS= in =env_depinfo= so that
+  changing the arguments triggers a rebuild. In this release the name is the
+  pre-interned symbol =clippy_utils::sym::CLIPPY_ARGS=
+  (<https://doc.rust-lang.org/nightly/nightly-rustc/clippy_utils/sym/constant.CLIPPY_ARGS.html>).
+  The plain-rustc path apparently does not register clippy's extra
+  pre-interned symbols, so the same index resolves to rustc's own symbol
+  =linux=. The missing =CLIPPY_CONF_DIR= line fits the same path. This has
+  not been confirmed against the clippy source, and no matching report was
+  found in rust-clippy's tracker. An upstream report is drafted outside
+  this repository (not posted).
+
+* Expected
+
+  The dep-info names =CLIPPY_ARGS=, and a clippy run with unchanged sources and
+  arguments re-checks nothing.
+
+* Fix
+
+  - Workaround applied (2026-12-04, approved by the manager, nsp-mgr, on
+    these conditions: scoped to the hook's own =cargo clippy=, derived from the
+    hook's arguments in one place, with a warn-only detector).
+    - =scripts/hooks/clippy-lint-args.sh= is the only definition of the
+      hook's clippy arguments (=CLIPPY_HOOK_CARGO_ARGS=(--no-deps)=,
+      =CLIPPY_HOOK_LINT_ARGS=(-D warnings)=) and derives from them the value
+      cargo-clippy puts in =CLIPPY_ARGS= (=--no-deps= first, then each driver
+      argument, each followed by =__CLIPPY_HACKERY__=; =ClippyCmd::new= in
+      rust-clippy's =src/main.rs=), which is the value the toolchain records.
+      Its comment names the toolchain, this issue and the removal condition.
+    - The shared =clippy-entry= (hooks =clippy= and =clippy-workspace=)
+      sources it and runs
+      =env "$CLIPPY_DEPINFO_WORKAROUND_VAR=$CLIPPY_DEPINFO_WORKAROUND_VALUE" cargo clippy ... "${CLIPPY_HOOK_CARGO_ARGS[@]}" -- "${CLIPPY_HOOK_LINT_ARGS[@]}"=,
+      so =linux= is set for that one cargo only and never exported.
+      =scripts/hooks/clippy-push-gate.py= counts the helper as a hook input
+      (=HOOK_SCRIPTS=). Changing the entry text invalidates the gate's cached
+      pre-push passes once (it keys them on the entry), so the first push after
+      this change lints the whole workspace.
+    - The first hook run after the workaround arrives can re-check the
+      affected crates once more, because their recorded fingerprint moves from
+      =linux= unset to set (a reviewer's observation); later runs are stable
+      and re-check nothing that did not change. In the measurement below that
+      settling run re-checked nothing, since the run before it, without the
+      workaround, had already recorded the same value in the dep-info.
+    - Effect on high-mem-server (2026-12-04), the hook's command with
+      =SCOPE='-p ah-proc-contain'=, =--all-features=, =CARGO_INCREMENTAL=0=,
+      one heavy-slot step per run, counting =Checking= lines:
+      | run                             | workaround | re-checked | seconds |
+      |---------------------------------+------------+------------+---------|
+      | 1, cold target directory        | no         |         71 |      79 |
+      | 2                               | no         |          3 |      16 |
+      | 3                               | yes        |          0 |       3 |
+      | 4                               | yes        |          0 |       4 |
+      | 5, control                      | no         |          3 |      16 |
+      The three crates re-checked without it are =ah-process-output=,
+      =ci-skip-tracker= and =ah-proc-contain=.
+    - Detector: =scripts/hooks/check-clippy-depinfo-workaround.sh= (hook
+      =clippy-depinfo-workaround-check=, =verbose=, never fails) sources the
+      same helper, builds a two-crate probe workspace in a temporary directory
+      with its own target directory, runs clippy twice with the hook's
+      arguments and the workaround, and prints a WARNING when the non-primary
+      crate's dep-info records =CLIPPY_ARGS= (the toolchain is fixed: remove
+      the workaround), when it records neither =CLIPPY_ARGS= nor the
+      workaround's name and value, or when the second run re-checks a crate
+      (the workaround drifted). It runs when =flake.nix=, =flake.lock=,
+      =nix/package-sets/rust-toolchain.nix=, =.pre-commit-config.yaml= or the
+      two scripts change. Its tests:
+      =scripts/test_check_clippy_depinfo_workaround.py=
+      (=just test-clippy-depinfo-workaround=, hook
+      =verify-clippy-depinfo-workaround=).
+  - Remove the workaround once the pinned toolchain records =CLIPPY_ARGS= for
+    non-primary crates under =--no-deps=; the detector says so when the pin
+    moves to such a toolchain. A =cargo clippy --no-deps= run by hand still
+    has the bug (=just lint-rust= does not pass =--no-deps=).
+  - Upstream: a report to rust-clippy is drafted, outside this repository,
+    and not posted. Check whether a newer
+    toolchain fixes it before posting.

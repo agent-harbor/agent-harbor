@@ -1,0 +1,47 @@
+launch arguments:
+  --add-dir
+  /opt/shared
+  --sandbox
+  enabled
+environment:
+files:
+managed-home settings merged key by key:
+  -- <root>/home/.cursor/cli-config.json (Json)
+     {"display":{"showThinkingBlocks":true},"editor":{"vimMode":true},"hints":false,"rewind":false}
+  -- <root>/home/.cursor/sandbox.json (Json)
+     {"type":"workspace_readwrite"}
+report:
+  disabled-tools web-fetch | unsupported | weakening: the bare `deny` rule web-fetch the removal falls back to: unverified: not measured: the Cursor CLI's agent stream is protobuf and no capture server for it was available on the measuring host (its `--force` is documented as allowing commands "unless explicitly denied")
+  checkpointing | partial | `rewind = false` turns off /rewind; whether it also stops the file snapshots was not observed; `rewind` = false in the managed home's ~/.cursor/cli-config.json (merged before launch; removed at teardown, the agent's own state kept)
+  compaction.threshold | unsupported | Cursor CLI has no compaction threshold
+  compaction.auto | unsupported | Cursor CLI has no automatic-compaction switch
+  context-window | unsupported | Cursor CLI has no context-window setting
+  max-turns | unsupported | Cursor CLI: "Step limit not supported"
+  headless-timeout | unsupported | Cursor CLI has no run time limit
+  session-retention-days | unsupported | Cursor CLI has no session retention setting
+  prompt-history | unsupported | Cursor CLI has no prompt-history switch
+  session-titles | unsupported | Cursor CLI has no session-title switch
+  ask-user | unsupported | Cursor CLI's `AskQuestion` tool has no switch and no removal flag
+  output-style | unsupported | Cursor CLI has no output style
+  context.read-other-agents | unsupported | Cursor CLI reads `.claude/` unconditionally
+  subagent-delegation | unsupported | Cursor CLI has no subagent switch or removable tool
+  web-search | unsupported | Cursor CLI's `autoAcceptWebSearch` is an approval, not a switch
+  shell | unsupported | Cursor CLI has no shell setting
+  shell-timeout-secs | unsupported | Cursor CLI has no shell timeout setting
+  tool-environment.inherit | unsupported | Cursor CLI has no tool-environment policy
+  tool-environment.exclude | unsupported | Cursor CLI has no tool-environment policy
+  additional-directories /opt/shared | delivered | `--add-dir /opt/shared`
+  dangerous-command-guard | unsupported | Cursor CLI has no destructive-command confirmation
+  ui.vim-mode | delivered | `editor.vimMode` = true in the managed home's ~/.cursor/cli-config.json (merged before launch; removed at teardown, the agent's own state kept)
+  ui.show-thinking | delivered | `display.showThinkingBlocks` = true in the managed home's ~/.cursor/cli-config.json (merged before launch; removed at teardown, the agent's own state kept)
+  ui.show-costs | unsupported | Cursor CLI has no cost display setting
+  ui.tips | delivered | `hints` = false in the managed home's ~/.cursor/cli-config.json (merged before launch; removed at teardown, the agent's own state kept)
+  ui.screen | unsupported | Cursor CLI has no screen setting
+  ui.transcript-detail | unsupported | Cursor CLI has no transcript detail setting
+  agent-sandbox.enabled | delivered | `--sandbox enabled`
+  agent-sandbox.filesystem | delivered | `type` = "workspace_readwrite" in the managed home's ~/.cursor/sandbox.json (merged before launch; removed at teardown)
+  agent-sandbox.denied-paths | unsupported | weakening: `sandbox.readBoundary` only limits reads to the workspace
+  agent-sandbox.network | unsupported | weakening: the Cursor CLI launcher sets `sandbox.networkAccess = allow_all` in cli-config.json itself
+  agent-sandbox.allowed-domains | unsupported | the Cursor CLI launcher sets `sandbox.networkAccess = allow_all` in cli-config.json itself (the agent stays stricter than asked)
+  lsp.enabled | unsupported | Cursor CLI's language servers are internal
+  lsp.servers.rust-analyzer | unsupported | Cursor CLI's language servers are internal

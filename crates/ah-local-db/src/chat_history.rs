@@ -1828,49 +1828,18 @@ impl EncryptedChatHistoryStore {
         let existing_row = sync::resolve_write_target(conn, &self.scope, &write_identity).await?;
         let syncs = is_chat && sync::is_sync_provider(&req.provider);
 
-        if let (sync::SyncWriteMode::Read(read), Some(existing)) = (mode, &existing_row) {
-            // A page-scraped body never replaces one read through the
-            // endpoint (§6.6 of the domain spec), not even under `--force`.
-            if req.source.is_none() && existing.has_source {
-                if let Some(failure) = &read.page_only {
-                    sync::record_failure_in(
-                        conn,
-                        &self.scope,
-                        &read.provider,
-                        &read.account_key,
-                        &read.conversation_id,
-                        failure,
-                        read.read_at,
-                    )
-                    .await?;
-                }
-                return Ok(SyncReadStored::KeptCaptured {
-                    session_id: existing.session_id.clone(),
-                });
-            }
-            // An unversioned refresh (spec §5.6.1) replaces the body only
-            // when its content changed; otherwise only `fetched_at` moves.
-            // That holds for a captured read too (Gemini's `hNvQHb`); only a
-            // read that would add a capture to a row without one is written.
-            if read.pre_read_remote_updated_at.is_none()
-                && existing.content_hash == prepared.content_hash.as_slice()
-                && (existing.has_source || req.source.is_none())
+        if let Some(existing) = &existing_row {
+            if let Some(stored) = sync::read_without_write_in(
+                conn,
+                &self.scope,
+                mode,
+                existing,
+                req,
+                prepared.content_hash.as_slice(),
+            )
+            .await?
             {
-                sync::update_sync_after_write(
-                    conn,
-                    &self.scope,
-                    mode,
-                    &req.provider,
-                    req.provider_conversation_id.as_deref().unwrap_or_default(),
-                    &existing.session_id,
-                    &read.account_key,
-                    existing.has_source,
-                    req.payload.turns.len(),
-                )
-                .await?;
-                return Ok(SyncReadStored::Unchanged {
-                    session_id: existing.session_id.clone(),
-                });
+                return Ok(stored);
             }
         }
 
@@ -2412,38 +2381,8 @@ impl EncryptedChatHistoryStore {
         provider: &str,
         profile_name: &str,
     ) -> ChatHistoryResult<Option<BackfillCursor>> {
-        let row = sqlx::query(
-            r#"
-            SELECT provider, profile_name, high_watermark_conv_id, oldest_backfilled_conv_id,
-                   backfill_complete, total_synced_conversations, consecutive_failures,
-                   last_error, last_sync_started_at, last_sync_completed_at, next_eligible_sync_at
-            FROM chat_backfill_cursors
-            WHERE provider = ? AND profile_name = ? AND org_id = ? AND owner_user_id = ?
-            "#,
-        )
-        .bind(provider)
-        .bind(profile_name)
-        .bind_scope(&self.scope)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        let Some(row) = row else {
-            return Ok(None);
-        };
-
-        Ok(Some(BackfillCursor {
-            provider: row.try_get("provider")?,
-            profile_name: row.try_get("profile_name")?,
-            high_watermark_conv_id: row.try_get("high_watermark_conv_id")?,
-            oldest_backfilled_conv_id: row.try_get("oldest_backfilled_conv_id")?,
-            backfill_complete: row.try_get::<i64, _>("backfill_complete")? != 0,
-            total_synced_conversations: row.try_get::<i64, _>("total_synced_conversations")? as u64,
-            consecutive_failures: row.try_get::<i64, _>("consecutive_failures")? as u32,
-            last_error: row.try_get("last_error")?,
-            last_sync_started_at: row.try_get("last_sync_started_at")?,
-            last_sync_completed_at: row.try_get("last_sync_completed_at")?,
-            next_eligible_sync_at: row.try_get("next_eligible_sync_at")?,
-        }))
+        let mut conn = self.pool.acquire().await?;
+        get_backfill_cursor_in(&mut conn, &self.scope, provider, profile_name).await
     }
 
     /// Record a successful backfill sweep batch for `(provider, profile_name)`.
@@ -2550,38 +2489,8 @@ impl EncryptedChatHistoryStore {
 
     /// List all durable backfill cursors ordered by `(provider, profile_name)`.
     pub async fn list_backfill_cursors(&self) -> ChatHistoryResult<Vec<BackfillCursor>> {
-        let rows = sqlx::query(
-            r#"
-            SELECT provider, profile_name, high_watermark_conv_id, oldest_backfilled_conv_id,
-                   backfill_complete, total_synced_conversations, consecutive_failures,
-                   last_error, last_sync_started_at, last_sync_completed_at, next_eligible_sync_at
-            FROM chat_backfill_cursors
-            WHERE org_id = ? AND owner_user_id = ?
-            ORDER BY provider ASC, profile_name ASC
-            "#,
-        )
-        .bind_scope(&self.scope)
-        .fetch_all(&self.pool)
-        .await?;
-
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            out.push(BackfillCursor {
-                provider: row.try_get("provider")?,
-                profile_name: row.try_get("profile_name")?,
-                high_watermark_conv_id: row.try_get("high_watermark_conv_id")?,
-                oldest_backfilled_conv_id: row.try_get("oldest_backfilled_conv_id")?,
-                backfill_complete: row.try_get::<i64, _>("backfill_complete")? != 0,
-                total_synced_conversations: row.try_get::<i64, _>("total_synced_conversations")?
-                    as u64,
-                consecutive_failures: row.try_get::<i64, _>("consecutive_failures")? as u32,
-                last_error: row.try_get("last_error")?,
-                last_sync_started_at: row.try_get("last_sync_started_at")?,
-                last_sync_completed_at: row.try_get("last_sync_completed_at")?,
-                next_eligible_sync_at: row.try_get("next_eligible_sync_at")?,
-            });
-        }
-        Ok(out)
+        let mut conn = self.pool.acquire().await?;
+        list_backfill_cursors_in(&mut conn, &self.scope).await
     }
 
     /// Provider conversation ids of every stored conversation of `provider`
@@ -2617,23 +2526,8 @@ impl EncryptedChatHistoryStore {
         provider: &str,
         profile_name: &str,
     ) -> ChatHistoryResult<BackfillSweepState> {
-        let row = sqlx::query(
-            "SELECT throttled_until, last_outcome, deferred_count FROM chat_backfill_cursors \
-             WHERE provider = ? AND profile_name = ? AND org_id = ? AND owner_user_id = ?",
-        )
-        .bind(provider)
-        .bind(profile_name)
-        .bind_scope(&self.scope)
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some(row) = row else {
-            return Ok(BackfillSweepState::default());
-        };
-        Ok(BackfillSweepState {
-            throttled_until: row.try_get("throttled_until")?,
-            last_outcome: row.try_get("last_outcome")?,
-            deferred_count: u64::try_from(row.try_get::<i64, _>("deferred_count")?).unwrap_or(0),
-        })
+        let mut conn = self.pool.acquire().await?;
+        get_backfill_sweep_state_in(&mut conn, &self.scope, provider, profile_name).await
     }
 
     /// Record how a sweep of `(provider, profile_name)` ended, replacing the
@@ -2646,28 +2540,135 @@ impl EncryptedChatHistoryStore {
         profile_name: &str,
         state: &BackfillSweepState,
     ) -> ChatHistoryResult<()> {
-        sqlx::query(
-            r#"
-            INSERT INTO chat_backfill_cursors (
-                provider, profile_name, throttled_until, last_outcome, deferred_count,
-                org_id, owner_user_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(provider, profile_name) DO UPDATE SET
-                throttled_until = excluded.throttled_until,
-                last_outcome    = excluded.last_outcome,
-                deferred_count  = excluded.deferred_count
-            "#,
-        )
-        .bind(provider)
-        .bind(profile_name)
-        .bind(&state.throttled_until)
-        .bind(&state.last_outcome)
-        .bind(i64::try_from(state.deferred_count).unwrap_or(i64::MAX))
-        .bind_scope(&self.scope)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        let mut conn = self.pool.acquire().await?;
+        record_backfill_sweep_outcome_in(&mut conn, &self.scope, provider, profile_name, state)
+            .await
     }
+}
+
+// The backfill cursors' statements of the methods above, on a connection of
+// either backend (`sync::state_sql`; a single-owner hub's PostgreSQL content
+// store runs them too, HSS6).
+
+/// The cursor columns [`backfill_cursor_of_row`] reads.
+const BACKFILL_CURSOR_COLUMNS: &str = "provider, profile_name, high_watermark_conv_id, \
+     oldest_backfilled_conv_id, backfill_complete, total_synced_conversations, \
+     consecutive_failures, last_error, last_sync_started_at, last_sync_completed_at, \
+     next_eligible_sync_at";
+
+fn backfill_cursor_of_row(row: &sqlx::any::AnyRow) -> ChatHistoryResult<BackfillCursor> {
+    Ok(BackfillCursor {
+        provider: row.try_get("provider")?,
+        profile_name: row.try_get("profile_name")?,
+        high_watermark_conv_id: row.try_get("high_watermark_conv_id")?,
+        oldest_backfilled_conv_id: row.try_get("oldest_backfilled_conv_id")?,
+        backfill_complete: row.try_get::<i64, _>("backfill_complete")? != 0,
+        total_synced_conversations: row.try_get::<i64, _>("total_synced_conversations")? as u64,
+        consecutive_failures: row.try_get::<i64, _>("consecutive_failures")? as u32,
+        last_error: row.try_get("last_error")?,
+        last_sync_started_at: row.try_get("last_sync_started_at")?,
+        last_sync_completed_at: row.try_get("last_sync_completed_at")?,
+        next_eligible_sync_at: row.try_get("next_eligible_sync_at")?,
+    })
+}
+
+pub(crate) async fn get_backfill_cursor_in(
+    conn: &mut sqlx::AnyConnection,
+    scope: &HistoryScope,
+    provider: &str,
+    profile_name: &str,
+) -> ChatHistoryResult<Option<BackfillCursor>> {
+    let row = sqlx::query(&sync::state_sql(
+        conn,
+        &format!(
+            "SELECT {BACKFILL_CURSOR_COLUMNS} FROM chat_backfill_cursors \
+             WHERE provider = ? AND profile_name = ? AND org_id = ? AND owner_user_id = ?"
+        ),
+    ))
+    .bind(provider)
+    .bind(profile_name)
+    .bind_scope(scope)
+    .fetch_optional(&mut *conn)
+    .await?;
+    row.as_ref().map(backfill_cursor_of_row).transpose()
+}
+
+/// Every cursor of the scope, by provider and profile (in byte order on
+/// both backends).
+pub(crate) async fn list_backfill_cursors_in(
+    conn: &mut sqlx::AnyConnection,
+    scope: &HistoryScope,
+) -> ChatHistoryResult<Vec<BackfillCursor>> {
+    let rows = sqlx::query(&sync::state_sql(
+        conn,
+        &format!(
+            "SELECT {BACKFILL_CURSOR_COLUMNS} FROM chat_backfill_cursors \
+             WHERE org_id = ? AND owner_user_id = ?"
+        ),
+    ))
+    .bind_scope(scope)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut out = rows.iter().map(backfill_cursor_of_row).collect::<ChatHistoryResult<Vec<_>>>()?;
+    out.sort_by(|a, b| (&a.provider, &a.profile_name).cmp(&(&b.provider, &b.profile_name)));
+    Ok(out)
+}
+
+pub(crate) async fn get_backfill_sweep_state_in(
+    conn: &mut sqlx::AnyConnection,
+    scope: &HistoryScope,
+    provider: &str,
+    profile_name: &str,
+) -> ChatHistoryResult<BackfillSweepState> {
+    let row = sqlx::query(&sync::state_sql(
+        conn,
+        "SELECT throttled_until, last_outcome, deferred_count FROM chat_backfill_cursors \
+         WHERE provider = ? AND profile_name = ? AND org_id = ? AND owner_user_id = ?",
+    ))
+    .bind(provider)
+    .bind(profile_name)
+    .bind_scope(scope)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(row) = row else {
+        return Ok(BackfillSweepState::default());
+    };
+    Ok(BackfillSweepState {
+        throttled_until: row.try_get("throttled_until")?,
+        last_outcome: row.try_get("last_outcome")?,
+        deferred_count: u64::try_from(row.try_get::<i64, _>("deferred_count")?).unwrap_or(0),
+    })
+}
+
+pub(crate) async fn record_backfill_sweep_outcome_in(
+    conn: &mut sqlx::AnyConnection,
+    scope: &HistoryScope,
+    provider: &str,
+    profile_name: &str,
+    state: &BackfillSweepState,
+) -> ChatHistoryResult<()> {
+    sqlx::query(&sync::state_sql(
+        conn,
+        r#"
+        INSERT INTO chat_backfill_cursors (
+            provider, profile_name, throttled_until, last_outcome, deferred_count,
+            org_id, owner_user_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(provider, profile_name) DO UPDATE SET
+            throttled_until = excluded.throttled_until,
+            last_outcome    = excluded.last_outcome,
+            deferred_count  = excluded.deferred_count
+        "#,
+    ))
+    .bind(provider)
+    .bind(profile_name)
+    .bind(&state.throttled_until)
+    .bind(&state.last_outcome)
+    .bind(i64::try_from(state.deferred_count).unwrap_or(i64::MAX))
+    .bind_scope(scope)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 // ===========================================================================
@@ -2904,12 +2905,12 @@ pub(crate) fn add_word_scores<K: Ord>(
 }
 
 /// [`SearchProbes::rank_by_index_rule`] over `sessions`, already filtered:
-/// the index rule (SDS-AREQ16, `specs/Encrypted-Chat-History-Database.md`
+/// the index rule (SDS-AREQ17, `specs/Encrypted-Chat-History-Database.md`
 /// § "One ranking for chat-history and coding-session search") computed over
 /// an in-memory FTS5 index of them with the SQLite store's rows: each
 /// session's segments, rendered as the segment tables render them (a word
 /// row per text class of a segment, a trigram row per segment), with the
-/// same tokenizers and weights. Each word must be a stemmed word of some row
+/// same tokenizers, title weight and class weights. Each word must be a stemmed word of some row
 /// or, of three or more characters, a substring at half weight; a session's
 /// score is the sum over the words of its best row's `bm25()`. Only the
 /// statistics differ from the SQLite store's (these sessions' rows, not the
@@ -2925,7 +2926,7 @@ pub(crate) async fn rank_by_index_rule_in_memory(
     use crate::history::HistoryIndexFeatures;
     use crate::history::fts_segments::{SUBSTRING_SCORE_WEIGHT, TITLE_BM25_WEIGHT};
     use crate::history::query::fts_string;
-    use crate::history::segments::{all_ranges, render_segment, render_segment_words};
+    use crate::history::segments::{TextClass, all_ranges, render_segment, render_segment_words};
 
     if sessions.is_empty() {
         return Ok(Vec::new());
@@ -2943,14 +2944,16 @@ pub(crate) async fn rank_by_index_rule_in_memory(
     ] {
         sqlx::query(statement).execute(&mut conn).await?;
     }
-    // Each table's rowid indexes the session its row belongs to.
-    let mut word_rows: Vec<usize> = Vec::new();
-    let mut sub_rows: Vec<usize> = Vec::new();
+    // Each table's rowid indexes the session its row belongs to, with the
+    // row's class weight (`TextClass::weight`; the trigram table has no
+    // classes and weighs as authored text).
+    let mut word_rows: Vec<(usize, f64)> = Vec::new();
+    let mut sub_rows: Vec<(usize, f64)> = Vec::new();
     for (index, session) in sessions.iter().enumerate() {
         let payload = &session.payload;
         let kinds = session_index::payload_turn_kinds(payload);
         for range in all_ranges(&payload.turns) {
-            for (_, text) in
+            for (class, text) in
                 render_segment_words(&payload.title, &payload.turns, &kinds, range, features)
             {
                 sqlx::query("INSERT INTO words (rowid, title, body, parts) VALUES (?, ?, ?, ?)")
@@ -2960,7 +2963,7 @@ pub(crate) async fn rank_by_index_rule_in_memory(
                     .bind(&text.parts)
                     .execute(&mut conn)
                     .await?;
-                word_rows.push(index);
+                word_rows.push((index, class.weight()));
             }
             let text = render_segment(&payload.title, &payload.turns, range, features);
             sqlx::query("INSERT INTO subs (rowid, title, body) VALUES (?, ?, ?)")
@@ -2969,7 +2972,7 @@ pub(crate) async fn rank_by_index_rule_in_memory(
                 .bind(&text.body)
                 .execute(&mut conn)
                 .await?;
-            sub_rows.push(index);
+            sub_rows.push((index, TextClass::Authored.weight()));
         }
     }
     // A session's best score for `term` over its rows of `table`.
@@ -2990,11 +2993,12 @@ pub(crate) async fn rank_by_index_rule_in_memory(
         for row in &rows {
             let rowid: i64 = row.try_get("rowid")?;
             let rank: f64 = row.try_get("rank")?;
-            let Some(&session) = usize::try_from(rowid).ok().and_then(|row| rows_of.get(row))
+            let Some(&(session, class_weight)) =
+                usize::try_from(rowid).ok().and_then(|row| rows_of.get(row))
             else {
                 continue;
             };
-            let score = -rank * weight;
+            let score = -rank * class_weight * weight;
             out.entry(session).and_modify(|kept| *kept = kept.max(score)).or_insert(score);
         }
         ChatHistoryResult::Ok(out)
@@ -3503,7 +3507,7 @@ impl SearchProbes {
     }
 
     /// The hits among `candidates` that pass the query's filters, ranked by
-    /// the index rule (SDS-AREQ16) computed over them in memory
+    /// the index rule (SDS-AREQ17) computed over them in memory
     /// ([`rank_by_index_rule_in_memory`]): the PostgreSQL content store's
     /// ranking, which has no index of its own, so that it orders as the
     /// SQLite store does.
@@ -3738,7 +3742,7 @@ pub use bundle::{
     BundleExportFilter, BundleHeader, BundleLayout, BundleTrust, ExportedBundle, ImportAction,
     ImportReport, ImportTarget, ImportedSession, MAX_BUNDLE_BYTES, MAX_DEVICE_LABEL_BYTES,
     ParsedBundle, SkipReason, StoredImportTarget, VerifiedBundle, bundle_entry_from,
-    export_bundle_from, import_bundle_into, import_decision_in,
+    export_bundle_from, format_created_at, import_bundle_into, import_decision_in,
 };
 
 // ===========================================================================

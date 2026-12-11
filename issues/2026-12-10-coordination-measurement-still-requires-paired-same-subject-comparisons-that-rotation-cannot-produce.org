@@ -1,0 +1,122 @@
+#+TITLE: Coordination measurement still requires paired, same-subject comparisons and "lost clusters" that rotation across runs cannot produce
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2ca
+  :area: =specs/Code-Review-Agents/Reviewer-Coordination.md= (RVB-AREQ12, RVB-AREQ13, § Known bias risks, § Measuring duplicated effort); =ah review bench report coordination= (not implemented)
+  :spec: specs/Code-Review-Agents/Reviewer-Coordination.md § Requirements, § Known bias risks, and how each is detected, § Measuring duplicated effort
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-cra, spec-vs-implementation audit of specs/Code-Review-Agents, 2026-12-10
+  :END:
+
+* Observed
+
+  This is a spec-internal contradiction. No code exists for either side:
+  there is no =--coordination= flag, no =ah review bench= subcommand
+  (=REVIEW_SUBCOMMANDS=,
+  crates/ah-cli/tests/review_is_a_workflow.rs:111-118@70a2eb2ca) and no
+  =[review.bench] rotate-coordination= key.
+
+  Commit f8cf1df582 ("spec(review-bench): spend no tokens on measurement
+  alone", 2026-10-25) removed panel runs. Before it, the measurement section
+  read: "Comparing the models fairly needs the same subjects under each,
+  which only panel runs or rotation provide. [...] and panel runs of the
+  same subjects and reviewers under `none`, `transparent` and `hidden` where
+  they exist." The commit rewrote that paragraph to rotation alone
+  ("comparable subjects under each, which rotation provides without extra
+  sessions",
+  specs/Code-Review-Agents/Reviewer-Coordination.md:202-205@70a2eb2ca). It
+  left these statements in place, and each of them still needs the same
+  subject reviewed under two coordination models:
+
+  - RVB-AREQ12 Observed (lines 41-44): "on the same subjects, a coordinated
+    run shows a lower duplicate rate [...] Its count of distinct valid defect
+    clusters is not lower, within the paired interval."
+  - RVB-AREQ13 (lines 60-66): "The benchmark compares the two on the same
+    subjects, against the baseline. [...] with paired intervals."
+  - § Known bias risks (lines 163-164): "Each risk below has a metric,
+    computed against the uncoordinated baseline on the same subjects."
+  - The Displacement row (line 169) and the False redirection row (line 172)
+    count "lost clusters": "Clusters found in claimed regions in the baseline
+    but missed under coordination".
+  - The recommendation rule (lines 208-210): "among models whose lost-cluster
+    interval is consistent with zero."
+
+  The adopted data design rules those comparisons out:
+  - specs/Review-Bench/Data-Sources.md:44-48@70a2eb2ca: rotation fills slots
+    at random "without reviewing anything twice".
+  - specs/Review-Bench/Rejected-For-Now.md:63-82@70a2eb2ca rejects panel runs,
+    the only source of "Controlled, paired comparisons on identical
+    subjects".
+  - specs/Review-Bench/Scoring.md:139-141@70a2eb2ca pairs the bootstrap only
+    "Where contestants reviewed the same subjects (slots of one run)".
+    Coordination is one value per run or per stage
+    (Reviewer-Coordination.md:72-76), so one subject is never reviewed under
+    =none= and under =transparent= in the same run. A later stage reviews a
+    tree that an earlier stage already fixed
+    (Review-Plans.md:181-183@70a2eb2ca).
+  - specs/Code-Review-Agents/Review-Plans.md:178-180@70a2eb2ca: "Running
+    several plans on the same tasks only to compare them would spend tokens
+    on measurement alone, and is not done."
+
+  A per-subject baseline therefore never exists for a coordinated run. Paired
+  intervals cannot be formed, and a "lost cluster" (present in the baseline
+  on this subject, absent under coordination) cannot be counted.
+
+  Severity: medium. The acceptance criteria of RVB-AREQ12/13, the displacement
+  and false-redirection detectors, and the rule that picks the default model
+  all depend on figures the adopted data design cannot produce. An implementer
+  must either invent the figures or spend the tokens the operator ruled out.
+
+* Expected
+
+  Not decided by any spec. The requirement text and the data design must
+  agree. Proposed, as one of:
+  - restate RVB-AREQ12/13, the bias table and the recommendation rule in
+    unpaired terms that rotation supports: differences in rates per run or
+    per changed line between randomly assigned models, with unpaired
+    (stratified-by-role) bootstrap intervals. Replace "lost clusters" with a
+    rotation-compatible proxy, for example the rate of valid clusters per
+    claimed region, or clusters a later stage or a later review of the same
+    code found in a region an earlier coordinated run had claimed and
+    released; or
+  - if paired evidence is genuinely required for the non-negotiable
+    "Moving on costs no valid finding" claim, say that this is a
+    token-spending exception to decision item 13 and route it through
+    Rejected-For-Now.md.
+
+  Either way, delete "on the same subjects" and "paired" where the data
+  cannot supply them.
+
+* Evidence
+
+  Found by reading code at 70a2eb2ca; nothing was run.
+
+  Spec-text reading, nothing to run.
+
+  #+begin_src sh
+  git show origin/agents:specs/Code-Review-Agents/Reviewer-Coordination.md | sed -n '40,44p;60,66p;161,174p;201,210p'
+  git show f8cf1df582 -- specs/Code-Review-Agents/Reviewer-Coordination.md
+  git show origin/agents:specs/Review-Bench/Data-Sources.md | sed -n '38,50p'
+  git show origin/agents:specs/Review-Bench/Rejected-For-Now.md | sed -n '63,83p'
+  git show origin/agents:specs/Review-Bench/Scoring.md | sed -n '136,152p'
+  git show origin/agents:specs/Code-Review-Agents/Review-Plans.md | sed -n '172,185p'
+  #+end_src
+
+* Related
+
+  - specs/Adversarial-Review-Measurement.md:5-8@70a2eb2ca (no milestones yet,
+    on purpose; this is the moment to fix the text)
+  - specs/CLI/review-bench.md:64-66@70a2eb2ca (=report coordination=)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea for the eventual =ah review bench report coordination=: given
+  rotated production runs only (no subject reviewed under two models), the
+  report must still state every figure that RVB-AREQ13 lists, with an
+  interval method that the methodology write-up names.

@@ -39,7 +39,13 @@ PAYLOAD = (
     "oq.exe",
     # The built-in SaaS connector server beside ah.exe (decision S).
     "ah-mcp-connector.exe",
+    # The updater's helper (BPP-M2u row (f)).
+    "ah-update-helper.exe",
 )
+# Staged for the build but not installed: the MSI's package guard, which the
+# MSI carries in its Binary table (BPP-M2u row (e)).
+BUILD_ONLY = ("ah_msi_guard.dll",)
+STAGED = PAYLOAD + BUILD_ONLY
 OQ_BUILD_SCRIPT = ROOT / "scripts/build-oq-from-cargo-lock.py"
 BUILDER_CONFIG = ROOT / "electron-app/electron-builder.yml"
 TARGETS = {"x64": "x86_64-pc-windows-msvc", "arm64": "aarch64-pc-windows-msvc"}
@@ -78,12 +84,12 @@ class WindowsCliStaging(unittest.TestCase):
     def populate(self, root: Path, target: str, label: str = "fresh") -> Path:
         directory = root / target / "release"
         directory.mkdir(parents=True, exist_ok=True)
-        for name in PAYLOAD:
+        for name in STAGED:
             (directory / name).write_bytes(f"{label}:{target}:{name}\n".encode())
         return directory
 
     def assert_payload(self, target: str, label: str = "fresh") -> None:
-        for name in PAYLOAD:
+        for name in STAGED:
             self.assertEqual(
                 (self.repo / "target" / target / "release" / name).read_bytes(),
                 f"{label}:{target}:{name}\n".encode(),
@@ -99,7 +105,7 @@ class WindowsCliStaging(unittest.TestCase):
                 result = self.stage(target)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assert_payload(target)
-                self.assertEqual(len(list(source.iterdir())), len(PAYLOAD))
+                self.assertEqual(len(list(source.iterdir())), len(STAGED))
 
     def test_default_target_is_a_same_file_noop(self) -> None:
         for target in TARGETS.values():
@@ -123,7 +129,7 @@ class WindowsCliStaging(unittest.TestCase):
         source_root = self.work / "cargo outputs"
         self.env["CARGO_TARGET_DIR"] = str(source_root)
         for target in TARGETS.values():
-            for missing in PAYLOAD:
+            for missing in STAGED:
                 with self.subTest(target=target, missing=missing):
                     source = self.populate(source_root, target)
                     self.populate(self.repo / "target", target, "stale")
@@ -159,6 +165,8 @@ class WindowsCliStaging(unittest.TestCase):
                 # The connector server is built by the same cargo invocation,
                 # so the staging step below finds a fresh one (decision S).
                 self.assertIn("--package ah-mcp-connector", lines[cargo])
+                self.assertIn("--package ah-windows-updater", lines[cargo])
+                self.assertIn("--package ah-msi-guard", lines[cargo])
                 self.assertEqual(
                     shlex.split(lines[oq]), ["python3", str(OQ_BUILD_SCRIPT), "--target", target]
                 )

@@ -67,6 +67,17 @@
     =username="). The fix proposed above should record that =username= too:
     =docs/contributors/Browser-Profile-Baseline.md= § Adding a new profile
     confirms a new profile's bound account by reading it there.
+  - 2026-12-06 (spec-review batch s31003, checked by an independent reader
+    at =origin/agents= =5147f92ab=): the baseline's § Quick check and
+    § Re-verifying the full baseline now also send the contributor to
+    that step after every re-login, because the cookie status of
+    =just check-browser-profiles= cannot show which account an SSO
+    picker chose. Until =ah browser-profiles login= records the
+    =username=, that confirmation has nothing to read:
+    #+begin_example
+    $ git grep -n 'username: None' origin/agents -- crates/ah-cli/src/browser_profiles/commands.rs
+    origin/agents:crates/ah-cli/src/browser_profiles/commands.rs:1072:                username: None,
+    #+end_example
 
 * Related
 

@@ -483,11 +483,104 @@ impl KeySequence {
     }
 }
 
+/// The most bytes one [`PersonKeys`] may carry: far more than anyone types
+/// between two sends, and small enough that a request stays one short line.
+pub const MAX_PERSON_KEYS_BYTES: usize = 16 * 1024;
+
+/// Keys a **person** typed into a command that waits for them (the inbox
+/// card's terminal, `POST /api/v1/sessions/{id}/commands/{commandId}/keys`):
+/// the bytes their terminal sent, verbatim.
+///
+/// They may be a password, so they appear nowhere but in the command's
+/// terminal (`specs/REST-Service/API.md` § Commands Handed to a Person,
+/// "Keys stay out of every transcript"). Their [`Debug`] form is their
+/// length alone, so a log line or a panic message that formats a request
+/// carrying them cannot print them. On the wire they are one base64 string.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PersonKeys(Vec<u8>);
+
+impl PersonKeys {
+    /// The keys `bytes`.
+    #[must_use]
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    /// The bytes to write to the command's terminal.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// How many bytes they are.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether there are none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::fmt::Debug for PersonKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PersonKeys({} bytes, not shown)", self.0.len())
+    }
+}
+
+impl Serialize for PersonKeys {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use base64::Engine as _;
+        serializer.serialize_str(&base64::engine::general_purpose::STANDARD.encode(&self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for PersonKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use base64::Engine as _;
+        let encoded = String::deserialize(deserializer)?;
+        // The decoder's error names an offset, never the input.
+        base64::engine::general_purpose::STANDARD
+            .decode(encoded.as_bytes())
+            .map(Self)
+            .map_err(|error| serde::de::Error::custom(format!("keys are not base64: {error}")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[cfg(unix)]
     use std::os::fd::AsRawFd;
+
+    /// A person's keys never show themselves outside the command's
+    /// terminal: not in their debug form, nor in that of a control request
+    /// carrying them. The wire form (the socket between the REST server and
+    /// the recorder) round-trips them.
+    #[test]
+    #[cfg(unix)]
+    fn person_keys_show_only_their_length() {
+        let keys = PersonKeys::new(b"hunter2-secret\r".to_vec());
+        let request = crate::control::ControlRequest::new(crate::control::ControlOp::PersonKeys {
+            id: "cmd-1".to_string(),
+            keys: keys.clone(),
+        });
+        for shown in [
+            format!("{keys:?}"),
+            format!("{request:?}"),
+            format!("{request:#?}"),
+        ] {
+            assert!(!shown.contains("hunter2"), "{shown}");
+            assert!(shown.contains("15 bytes"), "{shown}");
+        }
+        let wire = serde_json::to_string(&request).expect("serialize");
+        let back: crate::control::ControlRequest = serde_json::from_str(&wire).expect("parse");
+        assert_eq!(back, request);
+        assert!(serde_json::from_str::<PersonKeys>("\"not base64!\"").is_err());
+    }
 
     /// Test key_to_bytes returns correct byte values
     #[test]

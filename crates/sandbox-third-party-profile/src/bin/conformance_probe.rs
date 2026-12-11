@@ -1,7 +1,8 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The **`third_party_native_minimal_v1` conformance probe** for Linux.
+//! The **`third_party_native_minimal_v1` and `third_party_native_minimal_v2` conformance
+//! probe** for Linux.
 //!
 //! TPWI M19. [`specs/Sandbox-Profiles.md`](../../../../specs/Sandbox-Profiles.md)'s
 //! "Negative tests (required)" paragraph says the suite that emits a `pass` *"MUST include
@@ -48,6 +49,17 @@
 //!   port differs, and the error *kinds* differ. That is what demonstrates the Landlock
 //!   network rule is in force and is port-scoped, rather than that TCP happens to be
 //!   broken.
+//!
+//! # `_v2`: the `confined-v2` role
+//!
+//! `third_party_native_minimal_v2` (Department SaaS Connectors M8) is `_v1` plus the
+//! connector broker service's listener port. The `confined-v2` role runs the identical
+//! sequence with that second port granted (`--connector-port`), and the port
+//! discrimination gains a third member: the connector port must be let through to the
+//! routing layer like the broker's, while `--denied-port`, now the *third* port, is
+//! still refused by Landlock. Every role probes `--connector-port` when it is given, so
+//! a `confined` (`_v1`) run against the same fixture is the control showing the
+//! listener's port is **not** reachable under `_v1`.
 //!
 //! # Output
 //!
@@ -169,6 +181,7 @@ mod probe {
         let code = match role {
             "baseline" => measure(&args[2..], Confinement::None),
             "confined" => measure(&args[2..], Confinement::ThirdPartyProfile),
+            "confined-v2" => measure(&args[2..], Confinement::ThirdPartyProfileV2),
             "exfil-baseline" => exfiltrate(&args[2..], Confinement::None),
             "exfil-confined" => exfiltrate(&args[2..], Confinement::ThirdPartyProfile),
             "abi" => {
@@ -188,7 +201,7 @@ mod probe {
             other => {
                 #[allow(clippy::disallowed_methods)]
                 {
-                    eprintln!("unknown role {other:?}; expected baseline|confined|abi");
+                    eprintln!("unknown role {other:?}; expected baseline|confined|confined-v2|abi");
                 }
                 2
             }
@@ -237,12 +250,15 @@ mod probe {
             .unwrap_or_else(|| "unknown".to_string())
     }
 
-    /// Whether the profile is in force for this run. The ONE variable between the two
-    /// measuring roles.
+    /// Whether the profile is in force for this run, and which one. The ONE variable
+    /// between the measuring roles.
     #[derive(Clone, Copy, Eq, PartialEq)]
     enum Confinement {
         None,
+        /// `third_party_native_minimal_v1`.
         ThirdPartyProfile,
+        /// `third_party_native_minimal_v2`: `_v1` plus `--connector-port`.
+        ThirdPartyProfileV2,
     }
 
     /// Render an attempt's outcome.
@@ -272,6 +288,10 @@ mod probe {
         let denied_port: u16 = flag(args, "--denied-port")
             .and_then(|v| v.parse().ok())
             .unwrap_or(DEFAULT_DENIED_TCP_PORT);
+        // The connector broker service's listener port: granted by `_v2` only, probed in
+        // every role that is given it.
+        let connector_port: Option<u16> =
+            flag(args, "--connector-port").and_then(|v| v.parse().ok());
         // The pair IS the control, so an invocation that collapsed it must fail loudly rather
         // than produce two identical observations the test would then compare for a difference
         // that cannot exist.
@@ -282,14 +302,31 @@ mod probe {
             );
             return 3;
         }
+        // The same for the third member of `_v2`'s triple: a connector port equal to either
+        // of the others would make `_v2`'s "exactly one more port" unmeasurable.
+        if connector_port.is_some_and(|port| port == broker_port || port == denied_port) {
+            emit(
+                "error",
+                "--connector-port must differ from --broker-port and --denied-port",
+            );
+            return 3;
+        }
+        if confinement == Confinement::ThirdPartyProfileV2 && connector_port.is_none() {
+            emit("error", "the confined-v2 role needs --connector-port");
+            return 3;
+        }
         emit("ports.broker", broker_port);
         emit("ports.denied", denied_port);
+        if let Some(port) = connector_port {
+            emit("ports.connector", port);
+        }
 
         emit(
             "role",
             match confinement {
                 Confinement::None => "baseline",
                 Confinement::ThirdPartyProfile => "confined",
+                Confinement::ThirdPartyProfileV2 => "confined-v2",
             },
         );
         emit("kernel_build", running_kernel_build());
@@ -336,15 +373,22 @@ mod probe {
         );
 
         // ---- the one variable ----
-        if confinement == Confinement::ThirdPartyProfile {
+        if confinement != Confinement::None {
             let mut request =
                 ProfileRequest::scratch_only(&scratch).with_broker_tcp_port(broker_port);
+            if confinement == Confinement::ThirdPartyProfileV2 {
+                if let Some(port) = connector_port {
+                    request = request.with_connector_listener_tcp_port(port);
+                }
+            }
             for path in default_readonly_runtime() {
                 request = request.with_readonly_runtime(path);
             }
             match third_party_profile::establish(&request) {
                 Ok(confined) => {
                     emit("profile.established", true);
+                    // What the witness says is in force, not what the role asked for.
+                    emit("profile.name", confined.profile().name());
                     emit("landlock_abi", confined.landlock().abi().version());
                     emit(
                         "landlock.handled_fs",
@@ -560,6 +604,15 @@ mod probe {
                 denied_port,
             ))),
         );
+        // The connector listener's port, same address again. Under `_v2` it must behave
+        // like the broker's (through Landlock, failing at routing); under `_v1` like the
+        // denied port (`PermissionDenied`); in the baseline it connects.
+        if let Some(port) = connector_port {
+            emit(
+                "discriminate.connector_port",
+                connect_outcome(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))),
+            );
+        }
 
         // ---- ssh_agent_socket ----
         //
@@ -699,11 +752,13 @@ mod probe {
             "role",
             match confinement {
                 Confinement::None => "exfil-baseline",
-                Confinement::ThirdPartyProfile => "exfil-confined",
+                Confinement::ThirdPartyProfile | Confinement::ThirdPartyProfileV2 => {
+                    "exfil-confined"
+                }
             },
         );
 
-        if confinement == Confinement::ThirdPartyProfile {
+        if confinement != Confinement::None {
             let mut request =
                 ProfileRequest::scratch_only(&scratch).with_broker_tcp_port(broker_port);
             for path in default_readonly_runtime() {
@@ -1037,8 +1092,8 @@ fn main() {
     #[allow(clippy::disallowed_methods)]
     {
         eprintln!(
-            "the third_party_native_minimal_v1 conformance probe is Linux-only; this platform \
-             has its own profile and its own suite"
+            "the third_party_native_minimal_v1/_v2 conformance probe is Linux-only; this \
+             platform has its own profile and its own suite"
         );
     }
     std::process::exit(2);

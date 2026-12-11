@@ -1,0 +1,114 @@
+#+TITLE: ah hands the device CA key to the local proxy on a named pipe that any same-user process can open and read first
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-04
+  :observed_in: agent-harbor @ 5aa3a10dad
+  :area: crates/ah-cli/src/agent_launchers.rs (wrapper_args), crates/llm-api-proxy/src/secret_fifo.rs, crates/llm-api-proxy/src/device_ca.rs; specs/Remote-LLM-Proxy-Trust.md § Keychain access after an upgrade
+  :kind: contradiction
+  :severity: high
+  :source: spec-review campaign 2026-12 (deep-think review of the remote-llm-proxy cluster, batch r15d001), checked 2026-12-04
+  :END:
+
+* Observed
+
+  At =5aa3a10dad= the authoritative requirement and the design that serves
+  it could not both hold.
+
+  =specs/Remote-LLM-Proxy.md= § "RLP-AREQ3: No other application can obtain
+  a proxy CA private key", a non-negotiable constraint, and its observable:
+
+  #+begin_quote
+  _Observed:_ on macOS a same-user binary that is not Agent Harbor cannot
+  read the key without a visible prompt
+  #+end_quote
+
+  =specs/Remote-LLM-Proxy-Trust.md= § "Keychain access after an upgrade",
+  "One reader: `ah`", the hand-off of the device CA's key to
+  =raw-tls-mitm-launch=:
+
+  #+begin_quote
+  Between `ah` creating the pipe and the
+  proxy opening it, **another process of the same user can open the pipe
+  by name and read the key first**; the proxy then finds no key and
+  refuses the launch. This is the exposure of the relay's credential pipe,
+  accepted for the same reason: a same-user process can already drive `ah`
+  itself and read the key through it (`specs/Credential-Threat-Model.md`
+  T4b).
+  #+end_quote
+
+  The same section rejects option 3 (a hand-off between builds) because a
+  same-user process "would then hold the key itself, which is worse than
+  driving `ah` (T4b)". The adopted hand-off produces that outcome: a
+  same-user process that is not Agent Harbor opens the pipe by its path
+  and keeps the persistent, trusted CA key, with no prompt. Driving =ah=
+  uses the key through =ah=; extracting it lets the process sign leaves for
+  the intercepted provider hosts long after, which the device token's pipe
+  (a revocable token) does not.
+
+  The code does what the old text said: =ah= creates a named FIFO in the
+  launch's output directory and passes its path.
+
+* Expected
+
+  =specs/Remote-LLM-Proxy-Trust.md= § "Keychain access after an upgrade",
+  "One reader: `ah`" (amended in the same batch): =ah= hands the key on an
+  anonymous pipe whose read end =raw-tls-mitm-launch= inherits as a
+  descriptor (=--device-ca-key-fd=); no path names it, so the key reaches
+  only the process =ah= started. RLP-AREQ3 governs: it is a non-negotiable
+  requirement, and the hand-off is design that serves it.
+
+* Evidence
+
+  Demonstrated by a comparison over the documents and a search of the code
+  at agent-harbor =5aa3a10dad= (=origin/agents=, 2026-12-04). No program
+  was run.
+
+  #+begin_example
+  $ git show 5aa3a10dad:specs/Remote-LLM-Proxy.md | grep -n "same-user binary that is not Agent Harbor cannot"
+  176:- _Observed:_ on macOS a same-user binary that is not Agent Harbor cannot
+  $ git show 5aa3a10dad:specs/Remote-LLM-Proxy-Trust.md | grep -n -e "by name and read the key first" -e "worse than driving"
+  1174:   itself, which is worse than driving `ah` (T4b). It becomes acceptable
+  1251:  by name and read the key first**; the proxy then finds no key and
+  $ git grep -n -e "libc::mkfifo" -e "\"--device-ca-key-fifo\"" 5aa3a10dad -- crates/llm-api-proxy/src/secret_fifo.rs crates/ah-cli/src/agent_launchers.rs
+  5aa3a10dad:crates/ah-cli/src/agent_launchers.rs:1893:            args.push("--device-ca-key-fifo".to_string());
+  5aa3a10dad:crates/llm-api-proxy/src/secret_fifo.rs:93:    if unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) } != 0 {
+  #+end_example
+
+  An independent reader (a fresh sub-agent given only the claim and the
+  repository) upheld it: kind =contradiction=, severity =high=; it found no
+  text that reconciles the two and noted that Credential-Threat-Model T4b's
+  examples are uses of a secret through =ah=, not its extraction.
+
+  Searched =issues/= (live and history, =git log -i -S=) for
+  =device-ca-key-fifo=, =secret_fifo=, =RLP-AREQ3= and =read the key
+  first=: no record. Related, different:
+  =2026-11-03-q108s-partition-premise-does-not-hold-on-macos-26.org= (the
+  Keychain partition, not the hand-off).
+
+* Related
+
+  - [[file:../specs/Remote-LLM-Proxy-Trust.md][Remote-LLM-Proxy-Trust.md]] § Keychain access after an upgrade (Q108).
+  - [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]] § RLP-AREQ3.
+  - [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]] (the local proxy's flags).
+
+* Confirmation
+
+  The contradiction is demonstrated by the comparison above. The test the
+  fix owes is attack-shaped, in =crates/llm-api-proxy/tests/= (Unix; the
+  Keychain read itself is not needed, a CA from the mock key store is):
+
+  1. Start the hand-off as =ah= does for a launch (=wrapper_args= or its
+     successor) with a test CA, and before the proxy starts, let a second
+     process of the same user look for the key: list the launch's output
+     directory and open every FIFO there.
+  2. Assertion: the second process obtains no key bytes, because there is
+     no path to open. Today it reads the JSON line from the named FIFO and
+     the proxy's launch is refused (exit status 78).
+  3. Control: the proxy started with the descriptor loads the CA and signs
+     a leaf for a routed host.
+
+  Exact comparison (no key bytes at all). The test demonstrates a security
+  weakness, so it is kept as a patch in this record or on a branch that is
+  not public until the fix ships.

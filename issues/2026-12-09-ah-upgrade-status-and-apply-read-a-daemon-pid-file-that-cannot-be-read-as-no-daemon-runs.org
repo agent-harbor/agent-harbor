@@ -1,0 +1,99 @@
+#+TITLE: ah upgrade status and apply read a daemon PID file that cannot be read as "no daemon runs"
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-09
+  :observed_in: agent-harbor agents @ 58b88310cb (code reading)
+  :area: crates/ah-cli/src/upgrade_cmd.rs (=gather_status=, =apply_daemon_step=)
+  :spec: specs/Daemon-Hot-Upgrades.md (the activation command's bullets), specs/Live-Upgrades.md § CLI (=apply= step (1))
+  :kind: defect
+  :severity: medium
+  :source: lu-m7, the adversarial review of lu-m7-step3, 2026-11-26
+  :END:
+
+* Observed
+
+  Found by reading code. Nothing was run, and no host has been seen in this
+  state.
+
+  Both commands read the per-user daemon's PID file with
+  =read_pid_file(pid_file).ok()=, then keep the daemon only if its pid is
+  alive:
+  - =gather_status= (=crates/ah-cli/src/upgrade_cmd.rs=, line 239), for
+    =ah upgrade status=;
+  - =apply_daemon_step= (line 709, and again at line 716 after a hand-over),
+    for step (1) of =ah upgrade apply=.
+
+  =.ok()= drops the reason, so a file that exists but cannot be read is
+  treated like a missing one. That covers a permission error, an I/O error,
+  and a file this build cannot parse, for example one written by a newer
+  daemon in a format this =ah= does not know. =apply= may run from any build
+  on the host (Live-Upgrades.md § CLI), so that last case is the likely one.
+  - =status= prints no daemon line, reads no sessions, and says nothing
+    about why.
+  - =apply= step (1) prints
+    =daemon\tnot running (nothing to hand over; the next client starts the
+    installed version)= and exits 0. It returns before the activation
+    (=hand_over_daemon=) runs, so the activation's own check does not apply.
+    A daemon that may be running, and may be behind, is left where it is,
+    and the host reports success.
+
+* Expected
+
+  The activation command already treats this case as a failure.
+  =activate_primary= (=crates/ah-cli/src/daemon/activate.rs=, line 478) reads
+  the file with =read_pid_file_opt= and fails with "reading daemon PID file
+  <path>". Daemon-Hot-Upgrades.md lets it skip the hand-over only when no PID
+  file exists or the file is stale. Live-Upgrades.md § CLI reports "no daemon
+  running" as not a failure, and does not say what an unreadable PID file is.
+
+  Proposed, so =apply= step (1) agrees with the activation it runs:
+  - =apply= step (1) fails with the reason, for example
+    =daemon\tfailed (reading daemon PID file <path>: <reason>)=. It does not
+    report =not running=.
+  - =status= reports the PID file it cannot read on its own line, with the
+    reason, as it reports a current pointer it cannot read, and still prints
+    the rest.
+
+  Step (3) of =apply= already reads the file this way
+  (=wait_for_rest_endpoint=, line 507: =not available on this daemon (<why>)=).
+
+* Evidence
+
+  - =crates/ah-cli/src/upgrade_cmd.rs= at agents 58b88310cb, lines 239, 709
+    and 716.
+  - =crates/ah-cli/src/daemon/activate.rs= line 478 (=activate_primary=).
+  - =crates/ah-server/src/pidfile.rs=: =read_pid_file_opt= returns =Ok(None)=
+    for a missing file and =Err= for one that cannot be read.
+
+* Suggested direction
+
+  Read with =read_pid_file_opt= in both places, and turn =Err= into the
+  reported reason. Add the =status= line and the =apply= failure to
+  Live-Upgrades.md § CLI and § Display as an amendment, proposed, awaiting
+  operator approval.
+
+* Related
+
+  - The review of =lu-m7-step3= (2026-11-26), finding 4. Step (3)'s own read
+    was fixed on that branch; these two were left as they were there.
+  - Issue
+    =2026-12-08-an-activation-that-hands-nothing-over-returns-0-while-a-daemon-without-a-pid-file-runs=
+    (resolved by 0339d883fe). It covers the activation command, not this
+    case. Seen while reading for this issue, not checked further: with no PID
+    file, =apply_daemon_step= also returns =not running= before the
+    activation runs, so it does not get the 300 s wait for a daemon that
+    holds the instance lock.
+  - Issue
+    =2026-11-26-after-a-failed-activation-restores-the-previous-pointer-ah-upgrade-apply-reports-the-old-daemon-current=:
+    another way step (1) reports a daemon as fine when it is not.
+
+* Confirmation
+
+  A test that fails today:
+  =status_and_apply_report_an_unreadable_daemon_pid_file= (=upgrade_cmd.rs=).
+  It writes a PID file this build cannot parse into a temporary directory and
+  checks two things:
+  - =apply_daemon_step= returns =Failed= naming the file, not =NotRunning=;
+  - the =status= report names the unreadable file.

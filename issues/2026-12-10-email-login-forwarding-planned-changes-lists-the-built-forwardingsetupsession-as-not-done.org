@@ -1,0 +1,45 @@
+#+TITLE: Email-Login-Link-Forwarding "Planned Changes" lists the built =ForwardingSetupSession= as not done
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: specs/Email-Login-Link-Forwarding.md
+  :kind: stale
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =specs/Email-Login-Link-Forwarding.md:3150@3f2dea326c= (§ Planned
+  Changes): "☐ M23 (CM4): The hosted Amazon SES receiving adapter ... and
+  =ForwardingSetupSession=."
+  =crates/ah-credentials/src/forwarding_setup/session.rs= exists, and the
+  status table (:55) marks it ✓ (M23 / CM5 part A).
+
+* Expected
+
+  The ☐ line lists only the SES adapter.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item ELF-2 of
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=. The status-table
+  cite was corrected from :54 to :55 in the format pass.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: it is documentation text the code has
+  moved past. It is confirmed by an independent reader re-checking the quotes
+  in * Observed against the cited code at the current tip, and closed by the
+  edit to the document.

@@ -38,6 +38,8 @@ portable-pty = "0.8"
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# The scratch repository the canary's host-side `git push --delete` runs in.
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 # The base URL and its override check.
 url = { workspace = true }
@@ -48,5 +50,4 @@ uuid = { workspace = true }
 # The fixture server of the client tests (`tests/common/mod.rs`), the same
 # axum line `ah-cred-test-server` uses.
 axum = { version = "0.7", features = ["tokio"] }
-tempfile = { workspace = true }
 tokio = { workspace = true }

@@ -170,12 +170,25 @@ JSON `payload`:
   off for the session (`--no-monitoring`, capture not requested), with
   `offReason` naming which.
 - `sessionEvents.capture`: `local-mitm` (a capture wrapper runs the agent),
-  `remote-relay` (the device sees only tunnels), or `none` (no capture route,
-  for example amp). `bodies` says whether `LlmTraffic` bodies are recorded.
+  `remote-relay` (the device sees only tunnels), or `none` (no capture
+  wrapper ran). `bodies` says whether `LlmTraffic` bodies are recorded.
 - `proxyCapture`: present for a remote-relay launch. The capture session id is
   the index into the proxy's log. It is not a secret: the proxy refuses it
   from any other device or token.
 - `relayTunnels`: present for a remote-relay launch.
+
+**Which sessions run uncaptured.** Every supported agent runs with its model
+traffic captured, through the route its integration names (an environment
+proxy, the local TLS endpoint, trust injection or the interpose shim). An
+agent no route can capture is not supported. A launch that points the agent
+at an endpoint of its own is captured too, and its traffic is forwarded to that
+endpoint
+([LLM-Request-Capture.md § When capture runs](LLM-Request-Capture.md#when-capture-runs-the-default-and-the-opt-outs)).
+A session runs uncaptured only in a diagnostics mode: `--no-monitoring`
+(`monitoring_disabled`) or request capture turned off (`capture_not_requested`).
+Its feed rows show what the session's events hold, and the facts the LLM
+view would hold (tool input JSON, model id, tokens) are not available
+([activity-feed-gui.md](Design-System/WebUI/activity-feed-gui.md) FST-B-12).
 
 **Who declares.** The wrapper that runs the agent declares the sources it
 knows, and the recorder declares a launch that no wrapper runs:
@@ -245,6 +258,15 @@ Proxy-Authorization: <the device's credential: Bearer <device token>, or the rel
 
 - `seq` is the record's 1-based line number in `requests.jsonl`, so a reader
   resumes with `after` and a record is never counted twice.
+- `loginRejected: true` marks a record whose answer, passed on to the agent,
+  was the provider refusing the agent's login: a provider `401` that was not
+  the proxy's own answer (a switch coordinator's `401` included) nor the
+  organization refusal. It is absent on every other record, and from a proxy
+  that predates it. The session's recorder applies each such record to the
+  session's activity as a passed-on login refusal
+  ([Session-Activity-States.md § An expired login](Session-Activity-States.md#an-expired-login)).
+  _Approved 2026-12-11 by ZK (loginRejected capture records)._ Relayed by
+  fm-mgr.
 - At most 1000 records are returned per call. A full page means the reader
   should ask again.
 - Only the device and token the session was issued under are answered. Any

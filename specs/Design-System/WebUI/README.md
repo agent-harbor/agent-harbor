@@ -95,6 +95,7 @@ Group ids are stable; the capture tool (`just webui-screenshot-stories
 | `states-<surface>`       | every state of one surface: empty, loading, error, long content, narrow, wide                      |
 | `states-workspace-index` | the index page's tabs, sidebars, grid, a click opening the sidebar, loading, not hosted; counters  |
 | `states-inbox-page`      | the inbox page: populated, focused item, empty, loading, failed, 200 items, a held refresh, grid   |
+| `states-notes-page`      | the Notes page: the list, a focused note, empty, failed, a failed transcription, a deleted audio   |
 | `themes`                 | the same stories in dark and light                                                                 |
 | `secondary-pages`        | Settings, account limits, auth, arena, leaderboard, portal, admin: one family of pages             |
 | `phone`                  | home, task details, notes and settings at a phone's size with its insets: targets, safe areas      |

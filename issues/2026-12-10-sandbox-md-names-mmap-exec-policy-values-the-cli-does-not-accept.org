@@ -1,0 +1,58 @@
+#+TITLE: sandbox.md names --mmap-exec-policy values (deny-all, allow-all) that the CLI and the other specs do not have
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/CLI/sandbox.md=; =crates/ah-cli/src/sandbox.rs= (=MmapExecPolicyArg=), =crates/ah-cli/src/sandbox_selection.rs= (=SandboxOverrideArgs::mmap_exec_policy=)
+  :spec: =specs/CLI/sandbox.md= § Memory & Executable Protection, line 282 @0abed1535a
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The shared override flag =--mmap-exec-policy= (=SandboxOverrideArgs=,
+  =crates/ah-cli/src/sandbox_selection.rs:185@0abed1535a=) is a clap
+  =value_enum= over =MmapExecPolicyArg= (=crates/ah-cli/src/sandbox.rs:1455@0abed1535a=):
+  =allow=, =deny-with-allowlist=, =deny=. The domain type
+  =ah_domain_types::sandbox::MmapExecPolicy= spells the same three. =deny-all=
+  and =allow-all= are rejected by clap.
+
+* Expected
+
+  This is a contradiction between specs; the code follows the majority.
+
+  - =specs/CLI/sandbox.md:282@0abed1535a=: "=--mmap-exec-policy
+    <deny-all|deny-with-allowlist|allow-all>=".
+  - The next line of the same section (=sandbox.md:283=): "a policy other than
+    =allow= is refused", i.e. the value is =allow=.
+  - =specs/Configuration.md:5578@0abed1535a=: =mmap-exec-policy = "allow"   #
+    allow | deny-with-allowlist | deny=.
+  - =specs/Sandboxing/Sandbox-Profile-Catalog.md:152@0abed1535a=: =allow= →
+    =deny-with-allowlist= → =deny=.
+
+  The fix is to change =sandbox.md:282= to =<allow|deny-with-allowlist|deny>=.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading: =grep -n 'enum MmapExecPolicyArg' -A5
+  crates/ah-cli/src/sandbox.rs=; =grep -rn 'deny-all\|allow-all' specs/CLI
+  specs/Sandboxing specs/Configuration.md= shows only =sandbox.md:282= with them.
+
+* Related
+
+  =issues/2026-12-09-no-linux-local-launcher-reads-vms-mmap-exec-or-escape.org=
+  (the flag is refused on Linux =local= anyway; a different defect).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah sandbox --mmap-exec-policy deny-all --print-sandbox-spec -- true= fails
+  with clap's "invalid value 'deny-all'" (exit 2); =--mmap-exec-policy deny=
+  parses.

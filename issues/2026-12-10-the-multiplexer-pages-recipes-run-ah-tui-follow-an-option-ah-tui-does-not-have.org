@@ -1,0 +1,53 @@
+#+TITLE: The multiplexer pages' recipes run =ah tui --follow <id>=, an option =ah tui= does not have
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: specs/Terminal-Multiplexers/ (recipes), crates/ah-cli/src/tui.rs (=TuiArgs=, =TuiOpenArgs=)
+  :spec: =specs/Terminal-Multiplexers/Multiplexer-Description-Template.md= § Example: TUI Follow Flow, and the eight backend pages below
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =ah tui= has no =--follow= option: =TuiArgs= (=crates/ah-cli/src/tui.rs:299-345@6f500b6726=) takes
+  =--remote-server=, =--api-key=, =--bearer-token=, =--multiplexer=, =--name=, =--primary= and the
+  subcommands. A task's window is shown with =ah tui open --task <TASK_ID>= (=TuiOpenArgs=,
+  :436-460), and a session is viewed with =ah session attach <id>= or =ah session view <id>=.
+  The pages still give =ah tui --follow= as the command each recipe runs:
+  - =Multiplexer-Description-Template.md:79@6f500b6726= (asks every page to start it)
+  - =Emacs.md:40=, =Vim.md:34,74=, =Kitty.md:88,407,631=, =Tilix.md:38,71=, =WezTerm.md:122=,
+    =Windows-Terminal.md:38=, =Zellij.md:17,34,80,165=, =iTerm2.md:45,85=
+  =specs/Editor-Support/Editor-Support.md:126= also says the adapter "already powers
+  =ah tui --follow <task>= panes".
+
+  Impact: Every copy-pasted recipe fails with a clap usage error; new backend pages are told to
+  repeat it.
+
+* Expected
+  =specs/TUI-PRD.md= § Task Window and Workspace Tools, quoted by the pages' own "Layout changed"
+  notes (e.g. =Vim.md:21-26=, =Emacs.md:21-26=): a task window runs the Agent Harbor session TUI.
+  =specs/Terminal-Multiplexers/tmux.md:38= already uses =ah session attach ${TASK_ID}= for it. The
+  recipes should run a command that exists (=ah session attach <id>=, or =ah tui open --task <id>=
+  where the dashboard is meant), and the template should name it.
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  - =rg -n 'tui --follow' specs/=
+  - =git show 6f500b6726:crates/ah-cli/src/tui.rs | sed -n 299,345p=
+
+* Related
+  - =issues/2026-12-10-the-url-scheme-spec-requires-tui-1-to-start-a-tui-follow-view-that-no-handler-starts-and-ah-tui-cannot-show.org=
+    (the same missing option behind =agent-harbor://task/<id>?tui=1=; that issue covers
+    =Handling-AH-URL-Scheme.md= only)
+
+* Confirmation
+  Not yet confirmed.
+
+  =ah tui --follow T1= exits with "unexpected argument '--follow'". A docs test can run =ah <args>
+  --help= for each =ah ...= command line in a fenced block of =specs/Terminal-Multiplexers/= and
+  fail on an unknown option.

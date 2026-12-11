@@ -1,0 +1,86 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+#+TITLE: Platform Issue Records to platform-pm Milestones
+
+# cspell:words PLATPM ISSPM
+
+* Document
+  :PROPERTIES:
+  :next_steps: PLATPM-M1 first, and only with the operator's go-ahead to create the private platform-pm repository; the record move (PLATPM-M2) also needs the tracker directory resolution of ISSPM-M1 in the agent-harbor-pm move plan.
+  :last_updated: 2026-12-05
+  :current_milestone: PLATPM-M1
+  :executive_summary: Move the platform repository's issue records from its in-repo issues/ to a pm repository of its own, platform-pm (private), as the operator decided on 2026-12-03, not to agent-harbor-pm. Create the repository, point the platform tracker entry at it, move the records in one commit per repository and repoint the links. Not started.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Every platform issue record lives in platform-pm/issues/, private like the platform code; ah agent issue files, shows, confirms and lints platform records there; no document, milestone or code comment points at a platform record path that no longer exists.
+  :related_specs: [[file:../ah-lib/specs/Issue-Files.md][Issue-Files.md]], [[file:../specs/Agentic-Issue-Tracking.md][Agentic-Issue-Tracking.md]]
+  :END:
+
+  The specs define the behaviour; each milestone below says what has to exist
+  and how it is proven. Where this file and a spec disagree, the spec wins.
+
+  The decision: agent-harbor-pm =README.md= ("platform files its issues in its
+  own pm repository (=platform-pm=, private), not in agent-harbor-pm") and the
+  =platform= entry of [[file:../specs/Agentic-Issue-Tracking.md][Agentic-Issue-Tracking.md § Configuration]].
+  It is the platform part of the agent-harbor move,
+  =milestones/2026-11-30-Issue-Records-To-PM-Repository.milestones.org=
+  (ISSPM), whose ISSPM-M1 makes every reader resolve a files tracker's
+  directory from its entry; this plan depends on it.
+
+  Where things stand at platform =agents= =77f8809=: =issues/= holds 63
+  Markdown records; 20 files of the platform repository and 12 documents of
+  agent-harbor (=specs/=, =ah-lib/=, =milestones/=, =docs/=) name a
+  =platform/issues/= or =issues/= record path. =platform-pm= does not exist.
+
+* Milestones
+
+** PLATPM-M1: Create platform-pm and point the platform tracker at it
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Goal
+    The repository exists and the configuration names it: the =platform= entry of =[[issues.tracker]]= resolves to the =platform-pm= checkout of the workspace.
+
+*** Deliverables
+    - [ ] =agent-harbor/platform-pm= created on GitHub, **private**, default branch =latest=, with =README.md= (governed repository: =platform=; the record format is =ah-lib/specs/Issue-Files.md=), =AGENTS.md= and an empty =issues/=, after the operator approves the creation.
+    - [ ] agent-harbor-pm's deviation register gains a row for =platform-pm= (in the =agent-harbor= GitHub org, not =metacraft-labs=, like agent-harbor-pm).
+    - [ ] agent-harbor's repository configuration names =platform-pm= as the =platform= tracker (=repo= is the workspace path of the =platform-pm= checkout), as the spec's example shows.
+    - [ ] =AGENTS.md= setup notes: a =platform-pm= checkout beside the agent-harbor checkout is required to file or confirm a platform issue.
+    - [ ] =ah-lib/specs/Issue-Files.md= § Repository Ownership names =platform-pm= as platform's tracker, beside the agent-harbor-pm sentence that the ISSPM plan adds to the same paragraph.
+
+*** Verification
+    - test_name: the platform tracker resolves to platform-pm
+      file: none (configuration check)
+      description: in a workspace with a platform-pm checkout, a record filed with ah agent issue new --tracker platform is written under platform-pm/issues/ and none under platform/issues/; control: a record filed to the ah tracker is written where the ah entry names
+      status: pending
+
+** PLATPM-M2: Move the records and repoint the links
+   :PROPERTIES:
+   :status: planned
+   :depends_on: PLATPM-M1
+   :complexity: small
+   :END:
+
+*** Goal
+    Every record of platform's in-repo =issues/= lives in =platform-pm/issues/=, history kept in git, and nothing points at the old paths. Runs after ISSPM-M1 has landed.
+
+*** Deliverables
+    - [ ] One commit in platform-pm adding the records (same file names), and one commit on platform =agents= deleting them, each naming the other; records filed between the two commits are carried over by re-running the copy before the deletion lands.
+    - [ ] Every link to a platform record path in platform and agent-harbor (=specs/=, =contracts/=, =ah-lib/=, =milestones/=, =docs/=, code comments and tests) rewritten to the platform-pm location (a GitHub URL), by the same re-runnable script as ISSPM-M2.
+    - [ ] The spec-review campaign's ledgers that name platform record paths are updated by their owner.
+
+*** Verification
+    - test_name: no record remains in the platform repository
+      file: none (tree check)
+      description: git ls-tree origin/agents issues/ in platform lists nothing, and platform-pm latest holds every record name that platform agents held before the move
+      status: pending
+    - test_name: no dangling platform record links
+      file: none (tree check)
+      description: git grep for platform record paths (platform/issues/20YY- and, in platform, issues/20YY-) over both repositories finds only links into platform-pm
+      status: pending

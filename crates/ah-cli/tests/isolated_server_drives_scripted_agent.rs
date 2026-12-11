@@ -57,9 +57,17 @@ struct TestLog {
 }
 
 impl TestLog {
+    /// A log outside `root`, which is deleted when the test ends: the path
+    /// a failure prints must still name a file.
     fn new(root: &Path) -> Self {
+        let dir = std::env::temp_dir().join("ah-isolated-server-e2e");
+        std::fs::create_dir_all(&dir).expect("log dir");
+        let name = root.file_name().map_or_else(
+            || std::process::id().to_string(),
+            |name| name.to_string_lossy().trim_start_matches('.').to_string(),
+        );
         Self {
-            path: root.join("test.log"),
+            path: dir.join(format!("{name}.log")),
             lines: Vec::new(),
         }
     }
@@ -178,14 +186,37 @@ async fn history(client: &reqwest::Client, base: &str, session: &str) -> Vec<Val
     events
 }
 
+/// What the session did and what the server and daemon said, for a
+/// failure: each event's type with its status or request, then the tails of
+/// the server's stderr and the daemon's log.
+async fn evidence(client: &reqwest::Client, base: &str, session: &str, logs: &[&Path]) -> String {
+    let mut out = String::from("--- session events ---\n");
+    for event in history(client, base, session).await {
+        let detail = ["status", "request", "reason", "message"]
+            .iter()
+            .filter_map(|key| event[*key].as_str().map(|value| format!("{key}={value}")))
+            .collect::<Vec<_>>()
+            .join(" ");
+        out.push_str(&format!(
+            "{} {detail}\n",
+            event["type"].as_str().unwrap_or("?")
+        ));
+    }
+    for path in logs {
+        out.push_str(&format!("--- {} ---\n{}\n", path.display(), tail(path)));
+    }
+    out
+}
+
 /// The `request` of the first `agent_question` event not in `answered`,
-/// within [`STAGE_WITHIN`].
+/// within [`STAGE_WITHIN`]. A session that ends first fails at once.
 async fn next_question(
     client: &reqwest::Client,
     base: &str,
     session: &str,
     answered: &[String],
     log: &mut TestLog,
+    logs: &[&Path],
 ) -> String {
     let deadline = Instant::now() + STAGE_WITHIN;
     loop {
@@ -199,11 +230,18 @@ async fn next_question(
             }
         }
         let status = session_status(client, base, session).await;
-        assert!(
-            Instant::now() < deadline,
-            "no new question within {STAGE_WITHIN:?} (status {status}); log: {}",
-            log.path.display()
+        let ended = matches!(
+            status.as_str(),
+            "completed" | "paused" | "finished" | "failed" | "cancelled" | "interrupted"
         );
+        if ended || Instant::now() >= deadline {
+            let evidence = evidence(client, base, session, logs).await;
+            log.record(evidence.clone());
+            panic!(
+                "no new question within {STAGE_WITHIN:?} (status {status}); log: {}\n{evidence}",
+                log.path.display()
+            );
+        }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
@@ -232,8 +270,19 @@ async fn session_status(client: &reqwest::Client, base: &str, session: &str) -> 
 /// @spec specs/REST-Service/API.md#create-task--session
 #[tokio::test(flavor = "multi_thread")]
 async fn a_private_test_server_runs_a_scripted_agent_through_its_questions() {
-    let root = tempfile::tempdir().expect("namespace root");
-    let root = root.path();
+    let root_dir = tempfile::tempdir().expect("namespace root");
+    // `AH_E2E_KEEP_ROOT=1` keeps the namespace (the server's, daemon's and
+    // agent's logs) after the test, to look into a failure.
+    let kept = std::env::var_os("AH_E2E_KEEP_ROOT").is_some_and(|v| v == "1");
+    let root_dir = if kept {
+        Err(root_dir.keep())
+    } else {
+        Ok(root_dir)
+    };
+    let root = match &root_dir {
+        Ok(dir) => dir.path(),
+        Err(path) => path.as_path(),
+    };
     let mut log = TestLog::new(root);
     let repo = root.join("repo");
     std::fs::create_dir_all(&repo).expect("repo dir");
@@ -327,7 +376,9 @@ async fn a_private_test_server_runs_a_scripted_agent_through_its_questions() {
 
     let mut answered = Vec::new();
     for answer in [json!({"confirm": true})] {
-        let request = next_question(&client, &base, &session, &answered, &mut log).await;
+        let daemon_log = daemon.log_file();
+        let logs = [stderr.as_path(), daemon_log.as_path()];
+        let request = next_question(&client, &base, &session, &answered, &mut log, &logs).await;
         let response = client
             .post(format!(
                 "{base}/api/v1/sessions/{session}/feedback/{request}/respond"
@@ -348,26 +399,59 @@ async fn a_private_test_server_runs_a_scripted_agent_through_its_questions() {
         answered.push(request);
     }
 
+    // The turn ends after the answer: a status that ends a turn (`paused`,
+    // `completed`, `finished`) follows the question in the session's history.
+    // The session's status may then settle on the supervision wait of a
+    // one-turn launch that exits 0 without a completion proof
+    // (`interrupted`; Agent Session Supervision SS-15), which is not a failed
+    // turn.
+    let daemon_log = daemon.log_file();
+    let logs = [stderr.as_path(), daemon_log.as_path()];
     let deadline = Instant::now() + STAGE_WITHIN;
     let ended = loop {
-        let status = session_status(&client, &base, &session).await;
-        if matches!(status.as_str(), "completed" | "paused" | "finished") {
+        let events = history(&client, &base, &session).await;
+        let mut turn_end = None;
+        let mut failed = None;
+        for event in events
+            .iter()
+            .skip_while(|event| event["type"] != "agent_question")
+            .skip(1)
+            .filter(|event| event["type"] == "status")
+        {
+            match event["status"].as_str() {
+                Some(status @ ("paused" | "completed" | "finished")) => {
+                    turn_end = Some(status.to_string());
+                    break;
+                }
+                Some(status @ ("failed" | "cancelled")) => {
+                    failed = Some(status.to_string());
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if let Some(status) = turn_end {
             break status;
         }
-        assert!(
-            !matches!(status.as_str(), "failed" | "cancelled" | "interrupted"),
-            "the session ended as {status}; log: {}\n--- daemon log ---\n{}",
-            log.path.display(),
-            tail(&daemon.log_file())
-        );
-        assert!(
-            Instant::now() < deadline,
-            "the turn did not end within {STAGE_WITHIN:?} (status {status}); log: {}",
-            log.path.display()
-        );
+        if failed.is_some() || Instant::now() >= deadline {
+            let evidence = evidence(&client, &base, &session, &logs).await;
+            log.record(evidence.clone());
+            panic!(
+                "the turn did not end after the answer within {STAGE_WITHIN:?} \
+                 (ended as {failed:?}); log: {}\n{evidence}",
+                log.path.display()
+            );
+        }
         tokio::time::sleep(Duration::from_millis(500)).await;
     };
-    log.record(format!("ended: {ended}"));
+    let settled = session_status(&client, &base, &session).await;
+    log.record(format!("turn ended: {ended}; session status: {settled}"));
+    assert_ne!(
+        settled,
+        "failed",
+        "the session failed after its turn ended; log: {}",
+        log.path.display()
+    );
     daemon.stop();
     let _ = server.kill();
     let _ = server.wait();

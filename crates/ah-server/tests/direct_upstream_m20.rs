@@ -532,15 +532,15 @@ async fn a_session_the_server_keeps_losing_past_the_cutover_window_stops_with_th
     pool.shutdown();
 }
 
-/// A refusal that is not a cutover's (`400`: the request itself is wrong)
-/// ends the upload at once, visibly: no re-registration, no retry, and the
-/// upload-stopped marker.
+/// A refusal other than "unknown session" (`403`: the server does not take
+/// this machine's upload of the session) ends the upload at once: no
+/// re-registration, no retry.
 #[tokio::test(flavor = "current_thread")]
 async fn a_refused_upload_ends_at_once() {
     let _log = TestLog::new("refused-upload");
     let tmp = tempfile::tempdir().unwrap();
     let counts = Arc::new(Counts::default());
-    let url = start_server(StatusCode::BAD_REQUEST, counts.clone()).await;
+    let url = start_server(StatusCode::FORBIDDEN, counts.clone()).await;
     write_events(tmp.path(), "s-refused", 2);
     let pool = pool_for(Some(&url));
     let upstream = DirectUpstream::start(
@@ -553,19 +553,18 @@ async fn a_refused_upload_ends_at_once() {
     assert!(wait_until(Duration::from_secs(10), || !pool.status().is_empty()).await);
     upstream.session_started("s-refused");
     assert!(
-        wait_until(Duration::from_secs(20), || upload_stopped(
-            tmp.path(),
-            "s-refused"
-        )
-        .is_some())
+        wait_until(Duration::from_secs(20), || {
+            read_outbox(tmp.path(), "s-refused", "hub").is_some_and(|o| o.abandoned.is_some())
+        })
         .await
     );
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(counts.registrations.load(Ordering::SeqCst), 1);
-    assert_eq!(counts.appends.load(Ordering::SeqCst), 1);
     assert_eq!(
-        upload_stopped(tmp.path(), "s-refused").and_then(|m| m.status),
-        Some(400)
+        counts.appends.load(Ordering::SeqCst),
+        1,
+        "a 403 refusal was retried: {} appends, expected 1",
+        counts.appends.load(Ordering::SeqCst)
     );
     upstream.shutdown();
     pool.shutdown();
@@ -2517,8 +2516,14 @@ async fn a_session_whose_recorder_never_returns_is_finalized_after_the_adoption_
         .await,
         "the recording is finalized after the window"
     );
+    // The hub counts the finalize when it receives it; the daemon records
+    // it in the outbox once it has read the answer, a moment later
+    // (issues/2026-12-06-the-adoption-window-finalize-test-read-the-outbox-before-the-daemon-wrote-it.org).
     assert!(
-        read_outbox(tmp.path(), "s-gone", "hub").is_some_and(|outbox| outbox.finalized),
+        wait_until(Duration::from_secs(20), || {
+            read_outbox(tmp.path(), "s-gone", "hub").is_some_and(|outbox| outbox.finalized)
+        })
+        .await,
         "nothing more is owed"
     );
     assert_eq!(ledger.last_status().as_deref(), Some("interrupted"));
@@ -3398,9 +3403,8 @@ async fn test_ni_m7_6_a_bare_410_deletes_nothing_here() {
     write_events(tmp.path(), "s-bare-410", 2);
     assert!(wait_until(Duration::from_secs(10), || !pool.status().is_empty()).await);
     upstream.session_started("s-bare-410");
-    // A refusal stops the upload with the upload-stopped marker (FHA-M5).
     let settled = wait_until(Duration::from_secs(20), || {
-        upload_stopped(tmp.path(), "s-bare-410").is_some()
+        read_outbox(tmp.path(), "s-bare-410", "hub").is_some_and(|o| o.abandoned.is_some())
     })
     .await;
     assert!(
@@ -4665,9 +4669,9 @@ async fn e2e_the_hubs_manager_answers_a_direct_session_at_its_origin() {
 
 // ---------------------------------------------------------------------------
 // FHA-M5: a hub's cutover. For a while after a cutover that has not yet
-// brought over an API key or a session row a hub answers `401`, `403` or
-// `404`; the daemon retries them for `[hub] cutover-buffer` and stops the
-// session's upload visibly past it (`ah_server::upload_refusal`).
+// brought over an API key or a session row a hub answers `401` or `404`:
+// the daemon retries a `401` without a limit, and re-registers a session on
+// a `404` for `[hub] cutover-buffer`, stopping its upload visibly past it.
 // ---------------------------------------------------------------------------
 
 /// A stand-in hub in a cutover: it keeps a session's records by sequence
@@ -4692,13 +4696,6 @@ impl CutoverHub {
         let hub = Self::default();
         hub.refusing.store(status.as_u16(), Ordering::SeqCst);
         Arc::new(hub)
-    }
-
-    /// What the hub stored of the one session a test sends it.
-    fn stored(&self) -> Vec<u64> {
-        let stored = self.stored.lock().unwrap();
-        assert!(stored.len() <= 1, "more than one session: {stored:?}");
-        stored.values().next().cloned().unwrap_or_default()
     }
 
     /// What the hub stored of `session_id`.
@@ -4798,158 +4795,6 @@ async fn cutover_upstream(
     (upstream, pool)
 }
 
-/// A hub that answers `403` for less than the cutover window, and then
-/// accepts, holds every record of the session exactly once: the refusals
-/// were retried, nothing was given up or skipped.
-#[tokio::test(flavor = "current_thread")]
-async fn a_403_shorter_than_the_cutover_window_loses_nothing() {
-    let log = TestLog::new("cutover-403-short");
-    let tmp = tempfile::tempdir().unwrap();
-    let session_id = "s-cutover-short";
-    write_events(tmp.path(), session_id, 10);
-    let hub = CutoverHub::refusing(StatusCode::FORBIDDEN);
-    let url = start_cutover_hub(hub.clone()).await;
-    let (upstream, pool) =
-        cutover_upstream(tmp.path(), &url, session_id, 3, Duration::from_secs(60)).await;
-
-    assert!(
-        wait_until(Duration::from_secs(20), || hub
-            .refused
-            .load(Ordering::SeqCst)
-            >= 3)
-        .await,
-        "the hub is asked again while it refuses"
-    );
-    hub.refusing.store(0, Ordering::SeqCst);
-    assert!(
-        wait_until(Duration::from_secs(20), || {
-            read_outbox(tmp.path(), session_id, "hub").is_some_and(|o| o.acked == 10)
-        })
-        .await,
-        "every record is acknowledged once the hub accepts: outbox {:?}, stored {:?}, log {}",
-        read_outbox(tmp.path(), session_id, "hub"),
-        hub.stored(),
-        log.path.display(),
-    );
-    assert_eq!(
-        hub.stored(),
-        (1..=10).collect::<Vec<u64>>(),
-        "each record once, in order"
-    );
-    let outbox = read_outbox(tmp.path(), session_id, "hub").unwrap();
-    assert!(outbox.abandoned.is_none());
-    assert!(upload_stopped(tmp.path(), session_id).is_none());
-    // One WARN for the run of refusals, its retries at DEBUG.
-    assert_eq!(
-        log.lines_with(&[
-            "WARN",
-            "upstream_session_refused_for_now",
-            session_id,
-            "403"
-        ])
-        .len(),
-        1,
-        "the run of refusals is logged at WARN once"
-    );
-    assert!(
-        log.lines_with(&["DEBUG", "upstream_session_refused_for_now", session_id]).len() >= 2,
-        "its retries are logged at DEBUG"
-    );
-    upstream.shutdown();
-    pool.shutdown();
-}
-
-/// A `403` that outlasts the cutover window stops the session's upload
-/// visibly: the upload-stopped marker names the status and the server, and
-/// the records stay in `events.ahr`. Once the hub is right again, a daemon
-/// start resumes the upload from the outbox and removes the marker.
-#[tokio::test(flavor = "current_thread")]
-async fn a_403_past_the_cutover_window_stops_with_the_marker_and_a_restart_resumes_it() {
-    let log = TestLog::new("cutover-403-past");
-    let tmp = tempfile::tempdir().unwrap();
-    let session_id = "s-cutover-past";
-    write_events(tmp.path(), session_id, 4);
-    let hub = CutoverHub::refusing(StatusCode::FORBIDDEN);
-    let url = start_cutover_hub(hub.clone()).await;
-    let (upstream, pool) =
-        cutover_upstream(tmp.path(), &url, session_id, 256, Duration::from_secs(1)).await;
-
-    assert!(
-        wait_until(Duration::from_secs(20), || upload_stopped(
-            tmp.path(),
-            session_id
-        )
-        .is_some())
-        .await,
-        "the upload stops past the window: log {}",
-        log.path.display()
-    );
-    assert!(
-        hub.refused.load(Ordering::SeqCst) >= 2,
-        "the refusal was retried within the window before the upload stopped"
-    );
-    let marker = upload_stopped(tmp.path(), session_id).expect("the stop is marked");
-    assert_eq!(
-        pool.status_of("hub").map(|status| status.stopped_uploads),
-        Some(1),
-        "ah servers status counts the stopped upload"
-    );
-    assert_eq!(marker.status, Some(403));
-    assert_eq!(marker.server.as_deref(), Some("hub"));
-    assert_eq!(marker.acknowledged_seq, 0);
-    assert!(
-        marker.reason.contains("longer than the cutover window"),
-        "{}",
-        marker.reason
-    );
-    assert_eq!(
-        log.lines_with(&["upstream_session_upload_stopped", session_id]).len(),
-        1
-    );
-    let events = ah_rest_server::ahr_events::reconstruct_session_events(
-        &ah_rest_server::ahr_events::events_ahr_path(tmp.path(), session_id),
-    )
-    .unwrap();
-    assert_eq!(events.len(), 4, "the records stay in events.ahr");
-    // Nothing more is sent for it by this daemon.
-    let refused = hub.refused.load(Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    assert_eq!(hub.refused.load(Ordering::SeqCst), refused);
-    upstream.shutdown();
-    pool.shutdown();
-    drop(upstream);
-
-    // The hub is right again, and the daemon starts again.
-    hub.refusing.store(0, Ordering::SeqCst);
-    let (restarted, restarted_pool) =
-        cutover_upstream(tmp.path(), &url, session_id, 256, Duration::from_secs(1)).await;
-    assert!(
-        wait_until(Duration::from_secs(20), || {
-            read_outbox(tmp.path(), session_id, "hub").is_some_and(|o| o.acked == 4)
-        })
-        .await,
-        "the restarted daemon sends the session: outbox {:?}, log {}",
-        read_outbox(tmp.path(), session_id, "hub"),
-        log.path.display()
-    );
-    assert_eq!(hub.stored(), vec![1, 2, 3, 4], "each record once");
-    assert!(
-        wait_until(Duration::from_secs(5), || upload_stopped(
-            tmp.path(),
-            session_id
-        )
-        .is_none())
-        .await,
-        "the marker is removed once the upload resumes"
-    );
-    assert_eq!(
-        log.lines_with(&["upstream_session_upload_resumed", session_id]).len(),
-        1
-    );
-    restarted.shutdown();
-    restarted_pool.shutdown();
-}
-
 /// A `401` is this device's own credential for the server, not a cutover's
 /// symptom: it is retried past the cutover window without a limit, so once
 /// the credential is right again every record arrives exactly once, and the
@@ -5015,92 +4860,6 @@ async fn a_401_longer_than_the_cutover_window_is_retried_and_loses_nothing() {
     );
     upstream.shutdown();
     pool.shutdown();
-}
-
-/// A daemon restarted while its hub answers `403` resumes the session's
-/// upload from its outbox (`upstream/<server>.json`) once the hub accepts:
-/// the records the hub acknowledged before the refusals are not sent again,
-/// and the hub ends up with every record exactly once.
-#[tokio::test(flavor = "current_thread")]
-async fn a_daemon_restarted_during_a_403_window_resumes_from_its_outbox() {
-    let log = TestLog::new("cutover-403-restart");
-    let tmp = tempfile::tempdir().unwrap();
-    let session_id = "s-cutover-restart";
-    // One writer for the whole recording, as the daemon's recorder keeps.
-    let registry = ah_rest_server::ahr_events::AhrEventWriterRegistry::new(
-        tmp.path().to_path_buf(),
-        ah_core::EventStoragePolicy::AhrOnly,
-    );
-    let write = |records: std::ops::Range<u32>| {
-        for i in records {
-            let event = SessionEvent::log(
-                ah_rest_api_contract::SessionLogLevel::Info,
-                format!("line {i}"),
-                None,
-                1_700_000_000_000 + u64::from(i),
-            );
-            registry.write_event(session_id, &event, i).expect("write an event");
-        }
-        registry.flush_session(session_id);
-    };
-    write(0..6);
-    let hub = Arc::new(CutoverHub::default());
-    let url = start_cutover_hub(hub.clone()).await;
-    let window = Duration::from_secs(60);
-    let (first, first_pool) = cutover_upstream(tmp.path(), &url, session_id, 3, window).await;
-    assert!(
-        wait_until(Duration::from_secs(20), || {
-            read_outbox(tmp.path(), session_id, "hub").is_some_and(|o| o.acked == 6)
-        })
-        .await,
-        "the first records reach the hub"
-    );
-    // The cutover begins, and the session records more.
-    hub.refusing.store(StatusCode::FORBIDDEN.as_u16(), Ordering::SeqCst);
-    write(6..10);
-    first.events_written(session_id);
-    assert!(
-        wait_until(Duration::from_secs(20), || hub
-            .refused
-            .load(Ordering::SeqCst)
-            >= 2)
-        .await,
-        "the hub refuses the new records"
-    );
-    // The daemon restarts during the refusals.
-    first.shutdown();
-    first_pool.shutdown();
-    drop(first);
-    assert!(
-        read_outbox(tmp.path(), session_id, "hub").is_some_and(|o| o.abandoned.is_none()),
-        "the refusals inside the window gave nothing up"
-    );
-    let accepted_before = hub.accepted_from.lock().unwrap().len();
-    let (second, second_pool) = cutover_upstream(tmp.path(), &url, session_id, 3, window).await;
-    hub.refusing.store(0, Ordering::SeqCst);
-    assert!(
-        wait_until(Duration::from_secs(20), || {
-            read_outbox(tmp.path(), session_id, "hub").is_some_and(|o| o.acked == 10)
-        })
-        .await,
-        "the restarted daemon sends the rest: outbox {:?}, stored {:?}, log {}",
-        read_outbox(tmp.path(), session_id, "hub"),
-        hub.stored(),
-        log.path.display(),
-    );
-    assert_eq!(
-        hub.stored(),
-        (1..=10).collect::<Vec<u64>>(),
-        "each record once, in order"
-    );
-    let resumed_from = hub.accepted_from.lock().unwrap()[accepted_before];
-    assert_eq!(
-        resumed_from, 7,
-        "the restarted daemon resumes after what the hub acknowledged"
-    );
-    assert!(upload_stopped(tmp.path(), session_id).is_none());
-    second.shutdown();
-    second_pool.shutdown();
 }
 
 // ---------------------------------------------------------------------------
@@ -5342,10 +5101,8 @@ async fn a_reconnect_registers_250_sessions_in_three_requests() {
 }
 
 /// Each entry's outcome is applied to its own session: registered ones are
-/// registered, a `gone` one is given up (the server deleted it), a `refused`
-/// one stops its upload visibly with the upload-stopped marker (FHA-M5: a
-/// refusal is retried at the next daemon start, so it is not given up), and
-/// none fails the others.
+/// registered, a `gone` one and a `refused` one end their upload, and none
+/// fails the others.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mixed_answer_is_applied_session_by_session() {
     let _log = TestLog::new("bulk-mixed");
@@ -5359,12 +5116,11 @@ async fn a_mixed_answer_is_applied_session_by_session() {
         wait_until(Duration::from_secs(20), || {
             ["s-a", "s-b", "s-c", "s-d"].iter().all(|id| run.registered(id))
                 && run.abandoned("s-gone-1")
-                && upload_stopped(run.tmp.path(), "s-refused-1").is_some()
+                && run.abandoned("s-refused-1")
         })
         .await,
-        "registered ones registered, the gone one given up, the refused one stopped"
+        "registered ones registered, gone and refused ones given up"
     );
-    assert!(!run.abandoned("s-refused-1"), "a refusal is not a deletion");
     assert!(!run.registered("s-gone-1") && !run.registered("s-refused-1"));
     assert_eq!(
         counts.bulk_requests.load(Ordering::SeqCst),

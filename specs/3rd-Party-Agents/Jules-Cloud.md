@@ -125,13 +125,26 @@ For Jules cloud tasks, Agent Harbor would:
    - Captures session ID from output
    - Stores session ID for monitoring
 
-3. **Monitor Task**:
+3. **Parallel attempts** (`ah task cloud submit --agent jules-cloud --parallel N`):
+   - With `parallel: N` (at most 5), Jules starts N sessions for the same task.
+     `submitTask` returns all of them: `TaskSubmitResult.sessionIds` lists every session id
+     (one entry when N is 1), and `sessionId` stays as the first for compatibility.
+   - Each session is an ordinary Agent Harbor cloud session: status, results and pull work
+     per id, and the user picks the best one. `ah task cloud submit --parallel N` prints one
+     "Session ID" line per session.
+   - The ids come from the `jules remote new` output; when it prints fewer than N, the
+     adapter lists the others with `jules remote list --session`, matching the repository,
+     the prompt and a creation time after the submission.
+   - ☐ Not implemented:
+     [the adapter returns one session id](../../issues/2026-12-04-jules-parallel-submission-returns-one-session-id-of-the-n-sessions-it-starts.org).
+
+4. **Monitor Task**:
 
    ```bash
    ah agent follow-cloud-task <SESSION_ID>
    ```
 
-4. **Implementation**:
+5. **Implementation**:
    - Polls `jules remote status --session <id>`
    - Streams progress updates
    - Alerts when PR is created

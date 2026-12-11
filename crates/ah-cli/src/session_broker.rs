@@ -537,6 +537,7 @@ mod tests {
                     last_failure: None,
                     last_error: Some("connection failed".to_string()),
                     stopped_uploads: 0,
+                    open_streams: Default::default(),
                 }),
             },
         )

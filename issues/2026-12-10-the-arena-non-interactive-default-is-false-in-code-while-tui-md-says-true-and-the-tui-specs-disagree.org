@@ -1,0 +1,65 @@
+#+TITLE: The =agent.arena-non-interactive= default is =false= in code while =tui.md= says =true=, and the TUI specs disagree with each other
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-tui/src/settings.rs= (=Settings::arena_non_interactive=), =crates/ah-tui/src/view_model/agents_selector_model.rs= (launch options default)
+  :spec: =specs/CLI/tui.md= § Arena Mode (TUI Feature), lines 60-66 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =Settings::arena_non_interactive= returns
+  =self.agent_arena_non_interactive.unwrap_or(false)=
+  (=crates/ah-tui/src/settings.rs:3441-3443@0abed1535a=), documented there as
+  "When false (the default), agents can be reprompted and picking a winner kills
+  the loser and collapses the arena to a single card". The launch options'
+  default is also =arena_non_interactive: false= (=agents_selector_model.rs:4770=),
+  and a test pins it: =task_execution.rs:7249-7250= asserts
+  "Settings::default() should return arena_non_interactive() == false
+  (interactive)". The =unwrap_or(false)= line dates from =ccb1d9cbbb= (2026-02-18).
+
+  With no =[agent] arena-non-interactive= set, an arena therefore runs
+  interactively, and picking a winner kills the losing agent.
+
+* Expected
+
+  The specs contradict each other:
+
+  - =specs/CLI/tui.md:62-66@0abed1535a=: "Non-interactive arena: agents run to
+    completion on a single prompt (default: true)." =arena-non-interactive = true=.
+  - =specs/TUI-PRD.md:1543=: "When =arena_non_interactive= is true (the
+    default) …"
+  - =specs/TUI-PRD.md:1568=: "Interactive Mode (Default: =arena-non-interactive
+    = false=)".
+  - =specs/TUI-Dashboard-Test-Scenarios.md:759= (DS-182): "Settings::default()
+    returns arena_non_interactive()=true".
+
+  Two say =true=, one section says =false=, the code and its test say =false=.
+  Which default is intended has to be decided and the others corrected.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading: =git show origin/agents:crates/ah-tui/src/settings.rs | sed -n '3436,3443p'=;
+  =git grep -n "arena_non_interactive()" origin/agents -- crates/ah-tui/src/view_model/task_execution.rs=;
+  =git blame -L 3436,3443 origin/agents -- crates/ah-tui/src/settings.rs=.
+
+* Related
+
+  - =specs/ArenaMode.md= (the domain spec for Arena mode).
+  - =2026-12-10-the-agent-arena-non-interactive-flag-and-env-var-tui-md-names-do-not-reach-the-setting.org= (this audit).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  With no =arena-non-interactive= key in any config layer, start an arena from a
+  draft card in =ah tui dashboard= and pick a winner: the loser is killed and the
+  arena collapses (interactive mode), contrary to tui.md.

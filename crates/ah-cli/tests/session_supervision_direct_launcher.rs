@@ -28,6 +28,20 @@
 //!   configuration grants the Manager an auto-answer category
 //!   (`[manager] auto-answer`), which the request cannot carry yet, is
 //!   refused before anything starts instead of running without it.
+//! - `test_session_supervision_launch_rpc_admits_into_single_owner_postgres`:
+//!   the same three launches against a daemon whose ledger is one PostgreSQL
+//!   database in the single-owner PostgreSQL mode (`AH_HUB_POSTGRES_URL`;
+//!   deliverable 3, the PostgreSQL ledger path admitted by the same daemon
+//!   RPC). The `managed` obligation, its `live` state and its verified
+//!   identity are read from PostgreSQL as the cluster superuser, and no SQLite
+//!   file under the world holds a row for either session. The launches use
+//!   the in-place working copy, so nothing allocates a workspace.
+//! - `test_session_supervision_a_supervised_launch_keeps_its_configured_sandbox_profile`:
+//!   a sandbox profile the launch resolves from `AH_SANDBOX_PROFILE` or the
+//!   configuration's `sandbox.profile` is carried to the daemon's task
+//!   (`disabled`), or refuses the launch before anything starts (a profile
+//!   the task cannot run under); with nothing selected the task runs under
+//!   `local` (Sandbox Profiles SBP-M3, decision A's confirmed reading).
 //!
 //! The world (`common/supervised_daemon_world.rs`) is the real daemon of this
 //! build hosted in a delegated transient user service, the real launcher,
@@ -36,8 +50,11 @@
 //! because no provider is reachable from the test (no credentials, no
 //! network). The ledger is read from the daemon's own `daemon.sqlite` with
 //! the key the namespace injects, as any process of the user outside a
-//! sandbox may. The tests fail with the remedy when no systemd user manager
-//! answers, and stop only the units they started, by their exact names.
+//! sandbox may, or from its PostgreSQL database; that database is a fresh
+//! one on the cluster `scripts/with-ephemeral-postgres.sh` starts, and the
+//! PostgreSQL test fails without it rather than skipping. The tests fail
+//! with the remedy when no systemd user manager answers, and stop only the
+//! units they started, by their exact names.
 
 #![cfg(target_os = "linux")]
 
@@ -338,10 +355,62 @@ fn detached_launch(world: &World, supervised: bool) -> std::process::Output {
 
 #[test]
 fn test_session_supervision_direct_launch_records_a_managed_obligation() {
-    const NAME: &str = "test_session_supervision_direct_launch_records_a_managed_obligation";
-    let mut log = FailureLog::new(SUITE, NAME);
+    direct_launch_records_a_managed_obligation(
+        "test_session_supervision_direct_launch_records_a_managed_obligation",
+        Backend::Sqlite,
+    );
+}
+
+/// The same launches as
+/// `test_session_supervision_direct_launch_records_a_managed_obligation`,
+/// against a daemon whose ledger is one PostgreSQL database in the
+/// single-owner PostgreSQL mode (M4 deliverable 3: the hosted PostgreSQL
+/// ledger path, admitted by the same daemon RPC, with SQLite/PostgreSQL
+/// parity). The obligation is read from PostgreSQL itself, and no SQLite file
+/// of the world holds a row for either session.
+#[test]
+fn test_session_supervision_launch_rpc_admits_into_single_owner_postgres() {
+    direct_launch_records_a_managed_obligation(
+        "test_session_supervision_launch_rpc_admits_into_single_owner_postgres",
+        Backend::SingleOwnerPostgres,
+    );
+}
+
+/// Where the world's daemon keeps its ledger.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Backend {
+    Sqlite,
+    SingleOwnerPostgres,
+}
+
+/// No SQLite file of `world` holds an obligation of `session`: on the
+/// PostgreSQL backend the ledger is PostgreSQL alone.
+fn assert_no_sqlite_obligation(world: &World, session: &str, log: &mut FailureLog) {
+    let (examined, holding) = world.sqlite_files_with_obligation(session);
+    log.note(&format!(
+        "SQLite files examined: {examined:?}; holding {session}: {holding:?}"
+    ));
+    assert!(
+        holding.is_empty(),
+        "a SQLite file holds (or could not be read for) an obligation of {session}: \
+         {holding:?}; log: {}",
+        log.path().display()
+    );
+}
+
+fn direct_launch_records_a_managed_obligation(name: &str, backend: Backend) {
+    let mut log = FailureLog::new(SUITE, name);
     require_user_manager();
-    let mut world = World::new("ahdo");
+    let mut world = World::new(match backend {
+        Backend::Sqlite => "ahdo",
+        Backend::SingleOwnerPostgres => "ahdp",
+    });
+    if backend == Backend::SingleOwnerPostgres {
+        world.use_single_owner_postgres();
+        if let supervised_daemon_world::Ledger::SingleOwnerPostgres(database) = &world.ledger {
+            log.note(&format!("hub database {}", database.name));
+        }
+    }
     let mut end_agents = EndAgents {
         stop: world.stop.clone(),
         runners: Vec::new(),
@@ -412,6 +481,9 @@ fn test_session_supervision_direct_launch_records_a_managed_obligation() {
         "the obligation's identity is not the runner of {unit}; log: {}",
         log.path().display()
     );
+    if backend == Backend::SingleOwnerPostgres {
+        assert_no_sqlite_obligation(&world, &session, &mut log);
+    }
 
     // 2. The same launch without `--supervised` stays unmanaged: it runs, and
     // claims no ledger row.
@@ -455,6 +527,9 @@ fn test_session_supervision_direct_launch_records_a_managed_obligation() {
         "an unmanaged direct launch claimed a ledger row; log: {}",
         log.path().display()
     );
+    if backend == Backend::SingleOwnerPostgres {
+        assert_no_sqlite_obligation(&world, &unmanaged, &mut log);
+    }
 
     // 3. A setting the launch resolves from its configuration, which the
     // request cannot carry yet (the Manager's auto-answer grant, here from the
@@ -503,4 +578,303 @@ fn test_session_supervision_direct_launch_records_a_managed_obligation() {
     world.wait("the unmanaged runner to end", PATIENCE, &mut log, || {
         unmanaged_runner.is_none_or(|pid| start_ticks(pid).is_none())
     });
+}
+
+/// `ah claude --supervised --detach` in the world's repository, selecting no
+/// sandbox on its command line, with `env` added to its environment.
+fn supervised_launch_with_env(world: &World, env: &[(&str, &str)]) -> std::process::Output {
+    let mut command = world.ah();
+    command
+        .args([
+            "claude",
+            "--supervised",
+            "--detach",
+            "--working-copy",
+            "in-place",
+            "--cwd",
+        ])
+        .arg(&world.repo)
+        .arg("say something");
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    command.reliable_output().expect("run ah claude --supervised --detach")
+}
+
+/// The command line of every process in `unit`'s control group and its
+/// children, as `/proc/<pid>/cmdline` gives it.
+fn unit_command_lines(unit: &str) -> Vec<String> {
+    let group = supervised_daemon_world::unit_property(unit, "ControlGroup");
+    let mut pending = vec![PathBuf::from(format!("/sys/fs/cgroup{group}"))];
+    let mut lines = Vec::new();
+    while let Some(dir) = pending.pop() {
+        for pid in std::fs::read_to_string(dir.join("cgroup.procs")).unwrap_or_default().lines() {
+            if let Ok(pid) = pid.trim().parse::<u32>() {
+                lines.push(cmdline_of(pid));
+            }
+        }
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                pending.push(entry.path());
+            }
+        }
+    }
+    lines
+}
+
+/// One launch of the sandbox-profile test: what it is, the environment it
+/// adds, and the user configuration it writes first.
+type LaunchCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str);
+
+/// The `sandbox` of the daemon's session `session`, as `ah session show
+/// --json` reports it (the REST session's `sandbox`, which is what the
+/// executor turns into the agent's sandbox flags).
+fn session_sandbox(world: &World, session: &str, log: &mut FailureLog) -> serde_json::Value {
+    let output = world
+        .ah()
+        .args(["session", "show", session, "--json"])
+        .reliable_output()
+        .expect("run ah session show");
+    log.output(&format!("ah session show {session} --json"), &output);
+    let shown: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or(serde_json::Value::Null);
+    shown.pointer("/sandbox").cloned().unwrap_or(serde_json::Value::Null)
+}
+
+/// Sandbox Profiles SBP-M3 decision A's confirmed reading (a profile selected
+/// by the configuration or `AH_SANDBOX_PROFILE` still applies), for a
+/// supervised launch (Agent Session Supervision §3.2 "The CLI"): the daemon's
+/// task runs under the profile the launch resolved, or the launch is refused
+/// before anything starts. It is never run under another profile silently.
+///
+/// - `AH_SANDBOX_PROFILE=disabled`, and `sandbox.profile = "disabled"` in the
+///   user's configuration: the daemon's session records
+///   `sandbox.profile = "disabled"` and launches the agent's command with
+///   `--no-sandbox`, and the agent runs.
+/// - Nothing selected: the daemon's session asks for a sandbox naming no
+///   profile, which its executor runs under the default, `local`. The agent
+///   is not waited for: the world's stand-in lives under `/tmp`, which the
+///   Linux `local` sandbox hides, so it cannot start there.
+/// - A profile the daemon's task cannot run under yet (`default-tight`, from
+///   either source) refuses the launch, naming the profile, and starts no
+///   agent.
+#[test]
+fn test_session_supervision_a_supervised_launch_keeps_its_configured_sandbox_profile() {
+    const NAME: &str =
+        "test_session_supervision_a_supervised_launch_keeps_its_configured_sandbox_profile";
+    let mut log = FailureLog::new(SUITE, NAME);
+    require_user_manager();
+    let mut world = World::new("ahsp");
+    let _end_agents = EndAgents {
+        stop: world.stop.clone(),
+        runners: Vec::new(),
+    };
+    world.start_daemon(&mut log);
+    let config = world.world.ah_home().join("config.toml");
+    let configure =
+        |text: &str| std::fs::write(&config, text).expect("write the user configuration");
+
+    // A disabled profile, from either source, reaches the daemon's task.
+    let disabled: [LaunchCase<'_>; 2] = [
+        (
+            "AH_SANDBOX_PROFILE=disabled",
+            &[("AH_SANDBOX_PROFILE", "disabled")],
+            "",
+        ),
+        (
+            "sandbox.profile = disabled",
+            &[],
+            "[sandbox]\nprofile = \"disabled\"\n",
+        ),
+    ];
+    for (what, env, layer) in disabled {
+        configure(layer);
+        let output = supervised_launch_with_env(&world, env);
+        log.output(
+            &format!("ah claude --supervised --detach ({what})"),
+            &output,
+        );
+        assert!(
+            output.status.success(),
+            "the supervised launch ({what}) failed; log: {}",
+            log.path().display()
+        );
+        let session = printed_session(&output);
+        let unit = format!("ah-runner-{session}-1");
+        world.units.0.push(unit.clone());
+        let sandbox = session_sandbox(&world, &session, &mut log);
+        assert_eq!(
+            sandbox.pointer("/profile").and_then(serde_json::Value::as_str),
+            Some("disabled"),
+            "the daemon's session of the {what} launch asked for {sandbox}; log: {}",
+            log.path().display()
+        );
+        world.wait(
+            &format!("the supervised agent ({what}) to start"),
+            PATIENCE,
+            &mut log,
+            || world.agent_of(&session).is_some(),
+        );
+        let lines = unit_command_lines(&unit);
+        log.note(&format!("{unit} ({what}): {lines:#?}"));
+        assert!(
+            lines.iter().any(|line| line.split(' ').any(|word| word == "--no-sandbox")),
+            "the daemon did not launch the agent of the {what} launch with --no-sandbox; log: {}",
+            log.path().display()
+        );
+    }
+
+    // A profile the daemon's task cannot run under is refused, never dropped.
+    let refusals: [LaunchCase<'_>; 2] = [
+        (
+            "AH_SANDBOX_PROFILE=default-tight",
+            &[("AH_SANDBOX_PROFILE", "default-tight")],
+            "",
+        ),
+        (
+            "sandbox.profile = default-tight",
+            &[],
+            "[sandbox]\nprofile = \"default-tight\"\n",
+        ),
+    ];
+    for (what, env, layer) in refusals {
+        configure(layer);
+        let agents_before = world.started_agents().len();
+        let output = supervised_launch_with_env(&world, env);
+        log.output(
+            &format!("ah claude --supervised --detach ({what})"),
+            &output,
+        );
+        if output.status.success() {
+            // Not refused after all: stop the runner unit it started too.
+            world.units.0.push(format!("ah-runner-{}-1", printed_session(&output)));
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success()
+                && stderr.contains("default-tight")
+                && stderr.contains("nothing was started"),
+            "the supervised launch ({what}) was not refused naming its profile; log: {}",
+            log.path().display()
+        );
+        std::thread::sleep(Duration::from_secs(3));
+        assert_eq!(
+            world.started_agents().len(),
+            agents_before,
+            "the refused launch ({what}) started an agent; log: {}",
+            log.path().display()
+        );
+    }
+
+    // Nothing selected: a sandbox naming no profile, which is `local`.
+    configure("");
+    let output = supervised_launch_with_env(&world, &[]);
+    log.output("ah claude --supervised --detach (no selection)", &output);
+    assert!(
+        output.status.success(),
+        "the supervised launch with no selection failed; log: {}",
+        log.path().display()
+    );
+    let session = printed_session(&output);
+    world.units.0.push(format!("ah-runner-{session}-1"));
+    let sandbox = session_sandbox(&world, &session, &mut log);
+    assert!(
+        sandbox.is_object() && sandbox.pointer("/profile").is_none_or(serde_json::Value::is_null),
+        "the daemon's session of a launch selecting nothing asked for {sandbox}, not `local`; \
+         log: {}",
+        log.path().display()
+    );
+}
+
+/// Task-Completion-Criteria.md TCC-AREQ1 and TCC-AREQ6 on the direct route:
+/// `ah claude --supervised --detach --completion-criteria <FILE>` carries the
+/// criteria to the daemon, whose executor evaluates them at the agent's exit.
+/// The stand-in agent writes its report and exits 0: the session is
+/// `completed` and the managed obligation is terminal, where without the
+/// criteria SS-15 would leave it `interrupted`. The same flag on an
+/// unsupervised launch is refused before anything starts, since nothing
+/// would evaluate it.
+#[test]
+fn test_tcc_a_supervised_direct_launch_with_met_criteria_completes() {
+    const NAME: &str = "test_tcc_a_supervised_direct_launch_with_met_criteria_completes";
+    let mut log = FailureLog::new(SUITE, NAME);
+    require_user_manager();
+    let mut world = World::new("ahtcc");
+    world.start_daemon(&mut log);
+    world.write_agent("echo DONE > report.md\nexit 0\n");
+    let criteria = world.repo.parent().expect("world root").join("criteria.json");
+    std::fs::write(
+        &criteria,
+        r#"{"requiredPaths":["report.md"],"validator":{"argv":["grep","-q","DONE","report.md"]}}"#,
+    )
+    .expect("write the criteria");
+
+    let launch = |supervised: bool| {
+        let mut command = world.ah();
+        command.arg("claude");
+        if supervised {
+            command.arg("--supervised");
+        }
+        command
+            .args([
+                "--detach",
+                "--no-sandbox",
+                "--working-copy",
+                "in-place",
+                "--completion-criteria",
+            ])
+            .arg(&criteria)
+            .arg("--cwd")
+            .arg(&world.repo)
+            .arg("write the report")
+            .reliable_output()
+            .expect("run ah claude --detach")
+    };
+
+    let refused = launch(false);
+    log.output("ah claude --detach --completion-criteria", &refused);
+    assert!(
+        !refused.status.success()
+            && String::from_utf8_lossy(&refused.stderr).contains("needs a supervised launch"),
+        "an unsupervised launch accepted criteria nothing evaluates; log: {}",
+        log.path().display()
+    );
+
+    let output = launch(true);
+    log.output(
+        "ah claude --supervised --detach --completion-criteria",
+        &output,
+    );
+    assert!(
+        output.status.success(),
+        "the supervised launch failed; log: {}",
+        log.path().display()
+    );
+    let session = printed_session(&output);
+    world.units.0.push(format!("ah-runner-{session}-1"));
+    let mut status = String::new();
+    world.wait("the session to settle", PATIENCE, &mut log, || {
+        status = world
+            .ledger_texts("SELECT status FROM sessions WHERE id = ?", &session)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        matches!(
+            status.as_str(),
+            "completed" | "interrupted" | "failed" | "cancelled" | "stopped" | "finished"
+        )
+    });
+    log.note(&format!("session {session}: {status}"));
+    if status != "completed" {
+        world.note_diagnostics(&mut log);
+    }
+    assert_eq!(status, "completed", "log: {}", log.path().display());
+    let obligation = world.obligation(&session).expect("the obligation");
+    log.note(&format!("obligation of {session}: {obligation:?}"));
+    assert_eq!(
+        obligation.desired_progress,
+        "terminal",
+        "the met check closes the obligation; log: {}",
+        log.path().display()
+    );
 }

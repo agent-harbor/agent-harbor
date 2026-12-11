@@ -1,0 +1,103 @@
+#+TITLE: Cross-agent sends never draw down a budget, so neither one session nor a chain of sessions is bounded
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor @ ccb1d310acf0
+  :area: crates/ah-rest-server/src/cross_agent_human.rs (CROSS_AGENT_MESSAGE_BUDGET), crates/ah-rest-server/src/handlers/suggestions.rs, crates/ah-rest-api-contract/src/cross_agent_messaging.rs (evaluate_message_policy), specs/Cross-Agent-Messaging.md § Policy and Governance
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-12 (deep-think review of the long-horizon-and-task-orchestration cluster, batch y006), checked 2026-12-05
+  :END:
+
+* Observed
+
+  The policy check =evaluate_message_policy= rejects a send only when its
+  input =budget_remaining= is 0. Every production caller passes a constant:
+
+  - =crates/ah-rest-server/src/cross_agent_human.rs= passes
+    =CROSS_AGENT_MESSAGE_BUDGET= (64) on every send. Its own comment says the
+    ceiling "is not yet drawn down against a real per-session send counter".
+  - =crates/ah-rest-server/src/handlers/suggestions.rs= passes =100=.
+
+  No code keeps a count of sends per session, and none carries a chain id
+  from a delivery to the sends of the session it started or resumed. A
+  session can therefore send without limit (one recipient set at a time,
+  under the fan-out cap of 16), and a chain of standing-service sessions,
+  each started by a message, is not bounded either.
+
+  =milestones/Session-Sharing.milestones.org= M3 checks off the deliverable
+  "per-session budget + depth/fan-out caps reject runaways"; the policy
+  function exists, but its budget input is never a real count.
+
+* Expected
+
+  =specs/Cross-Agent-Messaging.md= § Policy and Governance, "Resource quotas
+  (not loop detection)": "A per-session =cross_agent_message= budget and a
+  per-message fan-out cap bound how much cross-agent traffic one session can
+  generate" and "Every message therefore also carries a *chain allowance*
+  … Each send of the chain, by any session and across replacement sessions,
+  draws one unit from the chain's allowance (the server's record, keyed by
+  chain id, never a value the sender supplies). A send over the allowance is
+  refused, and extending a chain is an under-granted request". § Delivery
+  Paths, "To an agent recipient": delivery may start "a session for a
+  standing service per its configuration", which is how a chain reaches
+  fresh sessions.
+
+* Evidence
+
+  Measured by a search of the code at agent-harbor =ccb1d310acf0=; no
+  program was run.
+
+  #+begin_example
+  $ git grep -n 'CROSS_AGENT_MESSAGE_BUDGET\|budget_remaining' -- 'crates/*/src/*.rs' 'crates/*/src/*/*.rs'
+  crates/ah-rest-api-contract/src/cross_agent_messaging.rs:440:    pub budget_remaining: u32,
+  crates/ah-rest-api-contract/src/cross_agent_messaging.rs:507:    if input.budget_remaining == 0 {
+  crates/ah-rest-api-contract/src/cross_agent_messaging.rs:856:            budget_remaining: 5,
+  crates/ah-rest-api-contract/src/cross_agent_messaging.rs:863:                budget_remaining: 0,
+  crates/ah-rest-server/src/cross_agent_human.rs:190:const CROSS_AGENT_MESSAGE_BUDGET: u32 = 64;
+  crates/ah-rest-server/src/cross_agent_human.rs:373:    let budget_remaining = CROSS_AGENT_MESSAGE_BUDGET;
+  crates/ah-rest-server/src/cross_agent_human.rs:391:        budget_remaining,
+  crates/ah-rest-server/src/handlers/suggestions.rs:1663:        budget_remaining: 100,
+  $ git grep -n -i 'chain_id\|causal' -- crates/ah-rest-api-contract/src/cross_agent_messaging.rs crates/ah-rest-server/src/cross_agent_human.rs; echo "exit $?"
+  exit 1
+  #+end_example
+
+  Lines 856 and 863 are the unit tests of the policy function. The review
+  claimed that per-session quotas do not bound a cascade through fresh
+  sessions; an independent reader upheld it against the specification
+  (kind =design=, severity =medium=) and found the constant budget in the
+  code. The specification now carries the chain allowance; this record is
+  the code's gap to it.
+
+  Searched =issues/= (live, and =git log -i -S= for "cross_agent_message"
+  and "budget_remaining" over =issues/=) and =milestones/=: no record or
+  open deliverable counts sends or carries a chain allowance.
+
+* Suggested direction
+
+  Keep the per-session send count and the chain allowance in the server's
+  store, keyed by session id and chain id; assign the chain id where the
+  server accepts a send from a session no message reached, and propagate it
+  through =Session::deliver= to the session the delivery starts, resumes or
+  wakes. Pass the remaining counts to =evaluate_message_policy= in both
+  callers.
+
+* Related
+
+  - =specs/Cross-Agent-Messaging.md= § Policy and Governance.
+  - =milestones/Session-Sharing.milestones.org= M3 (its policy deliverable
+    is checked off; see Observed).
+  - =issues/2026-12-05-cross-agent-selectors-resolve-across-the-organization-and-send-to-the-first-of-several-matches.org=
+    (same send path, different defect).
+
+* Confirmation
+
+  Demonstrated by the code search above. The regression test the fix owes:
+  in =crates/ah-rest-server/tests/cross_agent_human_m3.rs=, a session sends
+  one more message than its budget through =POST /api/v1/sessions/{id}/messages=
+  and the last send is refused with =BudgetExhausted=; and a chain of three
+  standing-service sessions, each started by the previous one's message and
+  each under its own budget, is refused once the chain allowance is spent.
+  Control: the same sends under both limits are delivered.

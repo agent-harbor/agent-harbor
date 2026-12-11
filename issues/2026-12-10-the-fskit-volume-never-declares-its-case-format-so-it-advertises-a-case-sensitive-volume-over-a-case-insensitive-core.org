@@ -1,0 +1,77 @@
+#+TITLE: The FSKit volume never declares its case format, so it advertises a case-sensitive volume over a case-insensitive-preserving core
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFsVolume.swift= (=supportedVolumeCapabilities=); =crates/agentharborfs-ffi/src/c_api.rs= (=af_fs_create=)
+  :spec: =specs/AgentHarborFS/AgentHarborFS-FsKit-Adapter.md= (Adapter Structure; Case Sensitivity and Names)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The core behind every FSKit volume is created case-insensitive-preserving:
+  =af_fs_create= hard-codes =case_sensitivity: CaseSensitivity::InsensitivePreserving,
+  // Default for macOS= (=crates/agentharborfs-ffi/src/c_api.rs:157@3ea0520f05=),
+  and the bridge passes no override
+  (=AgentHarborFSBridge.c:42-49=, =agentharborfs_bridge_core_create=).
+
+  The volume's capabilities never say so. =supportedVolumeCapabilities=
+  (=AgentHarborFsVolume.swift:599-626=) sets hard links, symbolic links,
+  persistent object IDs, volume sizes, hidden files and 64-bit object IDs, and
+  leaves =caseFormat= at its default. =rg -i caseFormat= finds it nowhere in
+  the tree except a research note that recommends
+  =capabilities.caseFormat = .insensitiveCasePreserving=
+  (=docs/research/AgentHarborFS/FsKit-Hardening-Grok-Fast.md:35=). FSKit's
+  =FSVolume.CaseFormat= default is =.sensitive= (raw value 0), so the volume
+  reports itself case-sensitive (=pathconf(_PC_CASE_SENSITIVE)= = 1,
+  =VOL_CAP_FMT_CASE_SENSITIVE= set) while =lookupItem("FOO")= finds =foo=.
+
+  Severity: the volume's self-description contradicts its behaviour; programs
+  that ask the volume (rather than probing) choose case-sensitive behaviour.
+
+* Expected
+
+  =specs/AgentHarborFS/AgentHarborFS-FsKit-Adapter.md:18@3ea0520f05=: "Propagate
+  case‑insensitive‑preserving name policy by default (macOS convention), aligned
+  with =FsConfig.case_sensitivity=." =:79-81=: "Default to
+  case‑insensitive‑preserving; configure =FsConfig.case_sensitivity=
+  accordingly." Propagating the policy includes declaring it to FSKit:
+  =capabilities.caseFormat = .insensitiveCasePreserving= while the core is
+  =InsensitivePreserving= (and =.sensitive= if a volume is ever made with a
+  case-sensitive core).
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run. A run needs macOS.
+
+  - The default of =FSVolume.CaseFormat= is taken from the SDK enum's first case
+    (=.sensitive= = 0); confirm on a macOS host as part of the fix.
+  - Mismatched self-description matters to programs that branch on the volume
+    capability instead of probing: build tools deciding whether =Foo.h= and
+    =foo.h= can coexist, sync/backup tools, Foundation clients. The kernel's name
+    cache also keys names case-sensitively on a volume that declares itself so.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On a mounted FSKit volume:
+
+  #+begin_src sh
+  touch <mount>/branches/<id>/foo && ls <mount>/branches/<id>/FOO   # succeeds (case-insensitive lookup)
+  # and a small C probe: pathconf("<mount>/branches/<id>", _PC_CASE_SENSITIVE)
+  #   today: 1; expected: 0
+  #+end_src
+
+  Swift/Foundation: =URLResourceValues.volumeSupportsCaseSensitiveNames= for the
+  mount is =true= today. A capability unit test can assert the declared
+  =caseFormat= matches the core's =case_sensitivity=.

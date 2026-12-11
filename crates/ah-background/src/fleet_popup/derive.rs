@@ -136,7 +136,7 @@ pub fn supply_of(pool: &BalancePool, factor: Factor) -> Option<f64> {
         Factor::Operator => pool.operator?,
         Factor::Inference => pool.inference,
         Factor::Compute => pool.compute,
-        Factor::Backlog => pool.backlog,
+        Factor::Backlog => pool.backlog?,
     };
     value.is_finite().then_some(value)
 }
@@ -161,6 +161,10 @@ pub fn balance_headline(pool: &BalancePool) -> String {
         let mut parts = Vec::new();
         if pool.operator.is_none() || pool.unknown.operator.unwrap_or(0) > 0 {
             parts.push("operator not measured".to_owned());
+        }
+        // No source of ready work (decided 2026-11-27): said, not dropped.
+        if pool.backlog.is_none() || pool.unknown.backlog.unwrap_or(0) > 0 {
+            parts.push("ready work not known".to_owned());
         }
         if pool.unknown.accounts > 0 {
             parts.push(format!(
@@ -749,7 +753,9 @@ pub struct ProxyInput {
     pub oldest_wait_seconds: Option<f64>,
     pub accounts: Option<AccountsSummary>,
     pub machines: Option<(u32, u32)>,
-    pub ready_work: Option<f64>,
+    /// `None` without the balance read; `Some(None)` when the balance says
+    /// the ready work is not known (`fleet.work.ready` is `null`).
+    pub ready_work: Option<Option<f64>>,
 }
 
 pub fn proxy(factor: Factor, input: &ProxyInput) -> String {
@@ -780,7 +786,8 @@ pub fn proxy(factor: Factor, input: &ProxyInput) -> String {
             None => "machines not reported".to_owned(),
         },
         Factor::Backlog => match input.ready_work {
-            Some(ready) => format!("{} ready to start", fmt_sessions(ready)),
+            Some(Some(ready)) => format!("{} ready to start", fmt_sessions(ready)),
+            Some(None) => "ready work not known".to_owned(),
             None => "ready work not reported".to_owned(),
         },
     }

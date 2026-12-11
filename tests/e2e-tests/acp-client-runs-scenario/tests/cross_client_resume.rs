@@ -754,6 +754,7 @@ async fn cross_client_resume_claude_to_codex() -> Result<()> {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
 
     let response = client.create_task(&request).await?;
@@ -1138,6 +1139,7 @@ async fn cross_client_resume_claude_to_grok() -> Result<()> {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
 
     let response = client.create_task(&request).await?;

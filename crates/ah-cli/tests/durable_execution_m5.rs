@@ -1733,6 +1733,8 @@ fn fenced_resume_agent(command_id: &str, shard: &str) -> FencedPullRpcRequest {
             prompt: "go on".to_string(),
             cwd: None,
             prompt_snapshot: None,
+            credential_env: Vec::new(),
+            credential_reference: None,
         }),
     }
 }

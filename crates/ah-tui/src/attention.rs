@@ -115,7 +115,7 @@ impl AttentionTracker {
             front_end_id: "ah-tui".to_string(),
             visible: true,
             focused: self.focused,
-            last_input_at: self.last_input,
+            last_input_at: Some(self.last_input),
             locked: None,
             push_subscription_id: None,
         }
@@ -240,7 +240,7 @@ mod tests {
         assert!(t.on_focus(true, at(9)));
         let r = t.report(at(9));
         assert!(r.focused);
-        assert_eq!(r.last_input_at, at(9));
+        assert_eq!(r.last_input_at, Some(at(9)));
     }
 
     #[test]
@@ -249,7 +249,7 @@ mod tests {
         t.report(at(0));
         assert!(!t.on_input(at(2)));
         assert!(t.on_input(at(6)));
-        assert_eq!(t.report(at(6)).last_input_at, at(6));
+        assert_eq!(t.report(at(6)).last_input_at, Some(at(6)));
         assert!(!t.on_input(at(8)));
     }
 }

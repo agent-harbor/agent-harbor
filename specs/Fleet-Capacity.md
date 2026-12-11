@@ -159,6 +159,19 @@ says so instead of assuming quota.
   `:depends_on:` are complete, whose status is `planned`, `in_progress` or
   `partially_completed`, and that no live session is working on; plus initiatives
   whose plan is approved and has no `:manager:`.
+
+  _Decided by the operator 2026-11-27 (Fleet-Balance FBAL-M2):_ ready work is
+  read from the daemon's in-memory index of the workspace's issues and
+  milestones files
+  ([Agentic-Issue-Tracking.md → The Daemon's In-Memory Index](Agentic-Issue-Tracking.md#the-daemons-in-memory-index)),
+  which already parses every `milestones/**/*.milestones.org` and `issues/*.org`
+  of a checkout the server hosts. A server that hosts no checkout has no
+  ready-work source, and the balance snapshot reports its backlog as
+  unknown (`unknown.backlog`), never as zero
+  ([Balance-Model.md → Backlog supply `B`](Fleet-Balance/Balance-Model.md#backlog-supply-b)). The host
+  measures of Signal 1 remain a follow-up; until they exist, every executor's
+  host-room verdict is `unknown`.
+
 - **Running work** — live implementation sessions.
 
 The signal is raised when ready work stays above `backlog-threshold` (default: twice

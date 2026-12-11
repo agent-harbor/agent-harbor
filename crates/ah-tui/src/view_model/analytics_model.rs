@@ -14,7 +14,10 @@
 //! `specs/TUI-PRD.md`) and as the destination of the SA-M3
 //! `SessionViewerNavIntent::OpenAnalyticsForSession` deep-link.
 
-use ah_analytics::{AnalyticsStore, AnalyticsView, Scope, SnapshotFootprintInput, build_view};
+use ah_analytics::{
+    AnalyticsStore, AnalyticsView, LabeledCount, PreventedHaltsSection, Scope,
+    SnapshotFootprintInput, build_view,
+};
 
 /// The aggregation tier the Analytics screen is currently showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,6 +196,30 @@ impl AnalyticsViewModel {
     }
 }
 
+/// The "Halts prevented" breakdown rows the Analytics screen draws.
+///
+/// `specs/Prevented-Halts-Metric.md` § "Leaf counters and their names": every
+/// surface shows a leaf under its one name from the leaf table in code
+/// ([`ah_analytics::prevented_halts::leaf`]), so the rows list the table's
+/// leaves in the table's order, by name. A key the table does not hold — a
+/// legacy `kind=` row recorded before the counter was keyed by leaf, or a leaf
+/// from a newer producer — follows them under its raw key, in key order (the
+/// order [`PreventedHaltsSection::by_leaf`] already has). These are the rules
+/// of the WebUI twin, `webui/shared/src/viewmodel/analytics-view-vm.ts`.
+pub fn prevented_halt_rows(section: &PreventedHaltsSection) -> Vec<LabeledCount> {
+    use ah_analytics::prevented_halts::leaf;
+
+    let mut rows: Vec<&LabeledCount> = section.by_leaf.iter().collect();
+    // A stable sort keeps the unknown keys (all ranked last) in key order.
+    rows.sort_by_key(|row| leaf::order_of(&row.label).unwrap_or(usize::MAX));
+    rows.into_iter()
+        .map(|row| LabeledCount {
+            label: leaf::name_of(&row.label).unwrap_or(&row.label).to_string(),
+            value: row.value,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,7 +246,12 @@ mod tests {
     fn seeded_rollup() -> AnalyticsStore {
         let mut store = AnalyticsStore::new();
         let s1 = Scope::Session("s1".into());
-        store.add_counter(s1.clone(), Metric::PreventedHalt, "kind=proxy", 2);
+        store.add_counter(
+            s1.clone(),
+            Metric::PreventedHalt,
+            "leaf=proxy.rate_limit",
+            2,
+        );
         store.add_counter(s1.clone(), Metric::Tokens, "input", 500);
         store.add_counter(Scope::Session("s2".into()), Metric::Tokens, "input", 300);
         occupancy(&mut store, "s1", "implementation", 10, 0.2);
@@ -291,5 +323,54 @@ mod tests {
             AnalyticsViewModel::from_rollup(&store, None, None, SnapshotFootprintInput::default());
         assert_eq!(vm.tiers(), vec![AnalyticsScopeTier::Global]);
         assert_eq!(vm.selected_tier(), AnalyticsScopeTier::Global);
+    }
+
+    /// `specs/Prevented-Halts-Metric.md` § "Leaf counters and their names":
+    /// the analytics view lists each leaf under its one name from
+    /// `ah_analytics::prevented_halts::leaf`, in the table's order; a key the
+    /// table does not hold (a legacy `kind=` row, a newer producer's leaf)
+    /// follows under its raw key, sorted by key — the rules the WebUI twin
+    /// (`webui/shared/src/viewmodel/analytics-view-vm.ts`) applies.
+    #[test]
+    fn prevented_halt_rows_show_leaf_names_in_table_order() {
+        use ah_analytics::prevented_halts::leaf;
+
+        let mut store = AnalyticsStore::new();
+        let s1 = Scope::Session("s1".into());
+        for (bucket, value) in [
+            ("leaf=manager.continue", 1),
+            ("leaf=zz.future_leaf", 5),
+            ("kind=anti_halting", 4),
+            ("leaf=proxy.rate_limit", 2),
+            ("leaf=loop.dispatcher_restart", 3),
+        ] {
+            store.add_counter(s1.clone(), Metric::PreventedHalt, bucket, value);
+        }
+        let vm = AnalyticsViewModel::from_rollup(
+            &store,
+            Some("s1".into()),
+            None,
+            SnapshotFootprintInput::default(),
+        );
+        let rows = prevented_halt_rows(&vm.current_view().prevented_halts);
+
+        let named = |key: &str, value: u64| LabeledCount {
+            label: leaf::name_of(key).expect("a leaf of the table").to_string(),
+            value,
+        };
+        let raw = |key: &str, value: u64| LabeledCount {
+            label: key.to_string(),
+            value,
+        };
+        assert_eq!(
+            rows,
+            vec![
+                named(leaf::PROXY_RATE_LIMIT, 2),
+                named(leaf::LOOP_DISPATCHER_RESTART, 3),
+                named(leaf::MANAGER_CONTINUE, 1),
+                raw("anti_halting", 4),
+                raw("zz.future_leaf", 5),
+            ]
+        );
     }
 }

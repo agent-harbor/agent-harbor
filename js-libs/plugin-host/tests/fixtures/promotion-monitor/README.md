@@ -168,3 +168,32 @@ The host has no secret store that reaches the monitor (see
 so for these reads the host's `gh` token was handed to the monitor worker's
 `secrets` by a preload wrapping `LiveServiceHost.spawn`; nothing else was
 changed.
+
+## `repositories-read-2026-11-04.json`: the fetcher's answers
+
+What `repositories.read` (protocol 1.8, the Repository State Fetcher's model
+read through the plugin capability) answers for the monitor's two calls since
+PMON-M6, `query(url, { branchPrefix: "agents" })` and
+`compare(url, "dev", { branchPrefix: "agents" })`, on each of the 99 captured
+repositories, keyed by canonical form (`github.com/metacraft-labs/<name>`,
+lower case). Derived from the capture, not read from a fetcher (the
+repositories have moved on since 2026-11-04): `tests/helpers.ts`
+`repositoriesReadFromCapture` maps each GraphQL field to the field the
+fetcher answers, and `tests/promotion-monitor-phases.test.ts` checks the file
+against it (`BLESS_GOLDENS=1` rewrites it).
+
+- `query`: one remote, `state: "ok"`, confirmed at the batch's capture time,
+  with `agents` and every `agents-to-dev-*` branch and its tip.
+- `compare`: `baseTip` when the capture has `dev`. The capture does not hold
+  `dev`'s tip, so it is the placeholder `devTipPlaceholder` (40 `d`s); the
+  monitor reads only whether it is set. Per branch, in name order: `agents`
+  with `ahead`/`behind` from `dev.compare`; each stabilisation branch with
+  `ahead` from its `toDev.behindBy` (the commits `dev` lacks) and
+  `committedAt` from its tip's `committedDate`; its `behind` is not captured
+  and is left out. Without `dev` every branch is `known: false`.
+- `agent-harbor`, which GitHub did not return, is not in the model:
+  `fetched: false`, no remote. The monitor reads it from the forge.
+
+Used by `tests/promotion-monitor-phases.test.ts` ("promotion monitor phases
+from repository state") and `tests/promotion-monitor-live.test.ts`
+("promotion monitor live refresh on branch change").

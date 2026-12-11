@@ -1257,6 +1257,11 @@ stopped. The probe, not the exit status, decides.
   later run resumes from it.
 - **Operator stop.** An exit the operator caused (the campaign was cancelled, or
   `ah` itself was interrupted) is not relaunched.
+- **Waiting on a person.** An exit while the campaign's task holds a pending
+  [feedback request](Agent-Feedback.md) the supervisor raised is a wait, not a
+  crash. The watchdog relaunches the supervisor when that request leaves
+  `pending` (answered, expired or withdrawn), and that relaunch does not count
+  against `max_relaunches`. The ledger records the wait with the request's id.
 - **Exits only.** The watchdog acts when the supervisor exits. While the
   supervisor runs, it is governed by process liveness; there is no wall-clock
   deadline on it (see `--timeout` in [CLI/ai-workflow.md](CLI/ai-workflow.md)).
@@ -1810,6 +1815,7 @@ Task spawners register context files by passing a `taskContextFiles` array on th
 #### Path-traversal safety
 
 - The handlers **never treat the URL `{name}` as a path**. They look up the absolute path through the registered/auto-discovered list, so a name segment can never escape the workspace.
+- A registered `path` is confined to the task's `<workspace>/.ah/` on every deployment, symbolic links resolved, at registration and again on every route ([REST-Service/API.md §Task Context Files](REST-Service/API.md#task-context-files)). The name check above protects the URL; this one protects the registered target.
 - `name` is constrained to `^[a-z0-9][a-z0-9-]{0,62}$`. Names with uppercase letters, dots, slashes, or `..` are rejected with HTTP 400 before any filesystem call.
 - `editable: false` entries refuse `PUT`. `appendOnly` entries refuse full `PUT` and only accept the dedicated `POST .../append` endpoint.
 
@@ -2908,8 +2914,10 @@ See [../milestones/Long-Horizon-Loop-Driver.plan.org](../milestones/Long-Horizon
 
 - **Research agent isolation**: External research queries are sanitized to avoid leaking sensitive code.
 - **Review agent sandboxing**: Concurrent review agents should work in separate
-  isolated writable workspaces when an isolation provider is available. Cleanup
-  tokens must be retained and consumed when a session reaches a terminal state.
+  isolated writable workspaces when an isolation provider is available. A
+  reviewer's cleanup token is retained until its report and patch are archived,
+  and consumed then; a terminal status alone does not release the workspace
+  (`finished` still holds it).
 - **Credential protection**: Research browser profiles use isolated credential stores.
 - **Audit logging**: All supervisor decisions and interventions are logged for compliance.
 

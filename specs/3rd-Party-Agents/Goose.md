@@ -1,3 +1,5 @@
+<!-- cspell:words goosehints gooseignore -->
+
 # Goose — Integration Notes
 
 > Usually this information can be obtained by checking out command-line help screens or man pages for the agent software.
@@ -96,19 +98,50 @@ Goose supports MCP servers through both built-in and external configurations:
 
 ### Support for custom hooks
 
-For Agent Time Travel feature (commands executed after every agent step), Goose does not appear to have built-in support for custom step-level hooks. However, it does support broader customization through:
+**Status: lifecycle hooks through Open Plugins** (Goose v1.61.1, the latest
+release). Source: <https://github.com/aaif-goose/goose/tree/main/documentation/docs/guides> (published at <https://goose-docs.ai>), checked 2026-12-04.
 
-1. **Recipes**: YAML-based configuration files that define custom agent behaviors
-   - Use `--recipe` to specify a recipe file
-   - Recipes can include custom parameters with `--params`
+- **Files:** a plugin's `hooks/hooks.json`, under `~/.agents/plugins/<plugin>/`
+  (user) or `.agents/plugins/<plugin>/` (project). `${PLUGIN_ROOT}` expands
+  to the plugin directory.
+- **Shape (Claude-style):** `{"hooks":{"<Event>":[{"matcher":"<regex>","hooks":[{"type":"command","command":"…","timeout":…,"on_failure":…}]}]}}`.
+  A bare `"*"` matcher is invalid, and Goose skips that hook without an
+  error; omit the matcher to match every tool.
+- **Events (12):** `SessionStart`, `SessionEnd`, `Stop`, `UserPromptSubmit`,
+  `PreToolUse`, `PreToolUseResult`, `PostToolUse`, `PostToolUseFailure`,
+  `BeforeReadFile`, `AfterFileEdit`, `BeforeShellExecution`,
+  `AfterShellExecution`.
+- **Blocking:** exit status 2, or `{"decision":"block","reason":"…"}` on stdout.
 
-2. **Extensions**: Various extension mechanisms that could potentially be adapted for hook-like functionality
-   - **Built-in extensions**: `--with-builtin` to add bundled extensions
-   - **Stdio extensions**: `--with-extension` for custom command-based extensions
-   - **Remote extensions**: `--with-remote-extension` for URL-based extensions
-   - **Streamable HTTP extensions**: `--with-streamable-http-extension` for HTTP-based extensions
+Agent Harbor does not install Goose hooks yet; its Time Travel integration
+for Goose observes the session externally.
 
-Note: While extensions exist, there is no documented support for automatic execution of custom commands after every agent step as required for the Agent Time Travel feature.
+### Recipes, slash commands, instructions and skills
+
+Source: <https://github.com/aaif-goose/goose/tree/main/documentation/docs/guides> (published at <https://goose-docs.ai>), checked 2026-12-04.
+
+- **Recipes** are Goose's prompt templates: `.goose/recipes/` (project),
+  `~/.config/goose/recipes/` (global), `GOOSE_RECIPE_PATH`,
+  `GOOSE_RECIPE_GITHUB_REPO`. A recipe (YAML or JSON) has `version`, `title`,
+  `description`, `instructions`, `prompt`, `parameters[]`, `extensions`,
+  `settings`, `sub_recipes`, `response.json_schema` and `retry`; `{{ param }}`
+  is Jinja. `goose run --recipe <file> --params key=value` runs one.
+- **Recipes as slash commands:** `slash_commands: [{command, recipe_path}]`
+  in `config.yaml` makes `/<command>` run a recipe. A slash command passes
+  exactly one parameter, so the recipe's other parameters need defaults.
+- **Instruction files:** `CONTEXT_FILE_NAMES` (a JSON array, default
+  `["AGENTS.md",".goosehints"]`) names the files read at every level from the
+  git root down; `~/.config/goose/.goosehints` is global. `@file` inlines a
+  file. `.gooseignore` is no longer documented; the hint loader honours
+  `.gitignore` only.
+- **Skills:** `~/.agents/skills/`, `.agents/skills/`, plugin skills, and for
+  backward compatibility `.goose/skills/`, `.claude/skills/`,
+  `~/.claude/skills/`. Agent Harbor has no Goose skill writer yet
+  (`supports_skills()` is `false`), so the Extensions translator's Goose skill
+  facet is **unverified**: the agent can host skills, Agent Harbor does not
+  deliver them yet.
+- **Permissions:** `GOOSE_MODE: auto|approve|smart_approve` (default `auto`);
+  per-tool rules in `~/.config/goose/permission.yaml`.
 
 ### Credentials
 
@@ -253,10 +286,14 @@ Goose supports multiple AI providers and models:
 **Selection Methods:**
 
 1. **Interactive `goose configure`**: Guided setup to select provider and model
-2. **Environment variables**:
-   - `GOOSE_PROVIDER`, `GOOSE_MODEL` for default agent
-   - `GOOSE_PLANNER_PROVIDER`, `GOOSE_PLANNER_MODEL` for planning agent
-3. **Configuration file**: Set in `~/.config/goose/config.yaml`
+2. **Configuration file**: `~/.config/goose/config.yaml` names the provider
+   with `active_provider` and configures each one under `providers:`.
+3. **Environment variables and legacy keys**: the older flat
+   `GOOSE_PROVIDER` / `GOOSE_MODEL` keys and environment variables still
+   override `active_provider`; `GOOSE_TEMPERATURE`, `GOOSE_MAX_TOKENS`.
+
+Source: <https://github.com/aaif-goose/goose/tree/main/documentation/docs/guides> (published at <https://goose-docs.ai>), checked 2026-12-04. The provider and model the installed
+1.50.1 reads are described in [Credentials](#credentials).
 
 **Multi-Model Configuration:**
 

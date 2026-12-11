@@ -159,6 +159,13 @@ pub struct SchemaRoot {
     #[serde(default, rename = "inbound-email")]
     pub inbound_email: Option<ah_config_types::inbound_email::InboundEmailConfig>,
 
+    /// The fleet balance model's settings (`[fleet-balance]`): the burn
+    /// priors `burn-prior.five-hour` and `burn-prior.weekly`. See
+    /// `specs/Fleet-Balance/Balance-Model.md` § Inference supply `I`; read by
+    /// the daemon from the host's layers.
+    #[serde(default, rename = "fleet-balance")]
+    pub fleet_balance: Option<ah_config_types::fleet_balance::FleetBalanceConfig>,
+
     /// Inbox ordering (`[inbox]`): `default-priority`, the level of a session
     /// created without one. See `specs/Inbox-Prioritization.md` §Configuration.
     #[serde(default)]

@@ -180,6 +180,8 @@ export function waitingFromInbox(items: readonly InboxItem[]): WaitingNow {
   const sessions = new Set<string>();
   let oldest: number | null = null;
   for (const item of items) {
+    // An item no session raised (a rough note) is no session waiting for input.
+    if (!item.session) continue;
     sessions.add(item.session.id);
     const t = Date.parse(item.enteredAt);
     if (Number.isFinite(t) && (oldest === null || t < oldest)) oldest = t;

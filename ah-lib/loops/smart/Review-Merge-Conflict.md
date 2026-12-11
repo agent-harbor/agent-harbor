@@ -1,7 +1,7 @@
 # Smart Review Loop — Reviewer Merge Conflict
 
 > Overridable prompt template (textual function), rendered by
-> `crates/ah-cli/src/review_loop.rs`. Static instruction body first
+> `crates/ah-cli/src/review/conflict.rs`. Static instruction body first
 > (cache-stable); injected context last, with external reviewer prose last of
 > all. Specified by `specs/Long-Horizon-Task-Execution.md` § "STEP 4" and the
 > Manager Agent's "Merge Fixes" / "Verify Integrity" steps, and by
@@ -55,7 +55,10 @@ version of each conflicting file that keeps **both** reviewers' fixes.
 
 Agent Harbor checks that no conflict marker is left, stages exactly the
 conflicting paths, and then runs the project's verification command (named in
-the Injected Context). **If verification fails, your resolution is discarded**:
+the Injected Context). A change to any file outside the conflicting paths, in the
+worktree or in a merge you committed yourself, refuses the resolution before
+verification runs, so the tree that is verified is the tree that is committed. **If verification fails, your
+resolution is discarded**:
 the coordinator branch is rewound to the conflicted merge and the run falls back
 to handing the conflict to a human, with every reviewer branch preserved. So an
 unverifiable resolution costs nothing but is worth nothing — getting the build

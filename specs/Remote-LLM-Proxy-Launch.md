@@ -177,10 +177,11 @@ that does not resolve on this host fails the launch, as it fails a
   dialling the old address and its requests fail until the agent is
   launched again. A proxy host on a reserved or static address avoids it.
 - A name that also resolves through DNS inside the sandbox (a name of the
-  public DNS rather than a `.local` one) has the addresses it resolves to
-  there admitted by the filtering resolver, as any allowlisted name's are,
-  without the port restriction. The relay never dials them; the name is
-  kept on the allowlist only so the sandbox's DNS stays filtered.
+  public DNS rather than a `.local` one) keeps the sandbox on its filtering
+  resolver, and every address the resolver admits for it there is narrowed
+  to the proxy's port as the dialled address is, for as long as it is
+  admitted. The relay never dials them; the agent, which shares the
+  sandbox, reaches no other port of any of them.
 
 Before Q93 the allowlist admitted the proxy by name and left the relay to
 resolve it inside the sandbox. A name this host resolves by other means than
@@ -1195,6 +1196,13 @@ forwards the guest's header: it builds its own `CONNECT` with the device
 credential, as for any agent. The key is useless anywhere but at that one
 listener: the remote proxy and the server never see it, and it does not
 outlive the session.
+
+The key is not a guest's alone. A host-network container and a QEMU guest's
+`10.0.2.2` reach every port of this host's loopback, so every relay that
+listens there requires its session's access key the same way, a host
+agent's included: a host agent receives it as the credentials of its own
+`HTTPS_PROXY`, as a guest does. A relay inside the default
+Linux sandbox listens on the sandbox's own loopback, which no guest reaches.
 
 **What the guest receives (Q65).** In remote mode the launch does not read
 the host's credentials at all: the scoped credential payload that the session

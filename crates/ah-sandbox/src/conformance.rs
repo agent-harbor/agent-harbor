@@ -77,6 +77,83 @@ pub const THIRD_PARTY_PROFILE_NAME: &str = "third_party_native_minimal_v1";
 /// The profile version this build of the sandbox implements.
 pub const THIRD_PARTY_PROFILE_VERSION: &str = "1.0.0";
 
+/// `third_party_native_minimal_v2`: `_v1` plus exactly one more outbound TCP connect port,
+/// the connector broker service's listener (Department SaaS Connectors M8).
+///
+/// [`specs/Sandbox-Profiles.md`] § "Named, versioned confinement profiles", the M8 note
+/// under "Brokered egress only": the grant router selects it **only** for the
+/// confinement of an approved department SaaS connector call of a third-party-grant
+/// session that binds at least one connector credential, and `_v1` for every session
+/// under the grant. It has its **own** conformance artifact, and the gate's exact match
+/// on `profile_name` means a `_v1` artifact never satisfies a `_v2` selection and a `_v2`
+/// artifact never satisfies a `_v1` one.
+///
+/// Byte-identical to `ah_config_types::policy_floor::THIRD_PARTY_APPROVED_CALL_SANDBOX_PROFILE`,
+/// held equal by a test in that crate (which may depend on this one; not the reverse).
+///
+/// [`specs/Sandbox-Profiles.md`]: ../../../specs/Sandbox-Profiles.md
+pub const THIRD_PARTY_PROFILE_V2_NAME: &str = "third_party_native_minimal_v2";
+
+/// The `_v2` profile version this build implements.
+///
+/// The spec fixes `_v2`'s `profile_name` and leaves its `profile_version` to the
+/// implementation. `2.0.0` keeps the version in step with the name's own major
+/// version, which is how `ah_domain_types::sandbox::ConfinementProfile` (whose wire
+/// form carries the unversioned name `third_party_native_minimal` plus a version)
+/// tells the two profiles apart.
+pub const THIRD_PARTY_PROFILE_V2_VERSION: &str = "2.0.0";
+
+/// The named, versioned third-party confinement profiles this build implements.
+///
+/// A **closed** set: under a third-party grant these are the only two profiles local or
+/// native execution may use (`specs/Sandbox-Profiles.md` § "Named, versioned
+/// confinement profiles", opening sentence). Which one applies is the grant router's
+/// decision ([`crate::grant_router::select_third_party_confinement`]), never
+/// configuration's.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
+pub enum ThirdPartyProfile {
+    /// `third_party_native_minimal_v1`: one outbound port, the provider credential
+    /// broker's. The profile of every third-party-grant session itself.
+    MinimalV1,
+    /// `third_party_native_minimal_v2`: `_v1` plus the connector broker service's
+    /// listener. Only for an approved connector call's confinement.
+    MinimalV2,
+}
+
+impl ThirdPartyProfile {
+    /// Every profile, in version order.
+    pub const ALL: &'static [Self] = &[Self::MinimalV1, Self::MinimalV2];
+
+    /// The profile's name, as an artifact's `profile_name` spells it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::MinimalV1 => THIRD_PARTY_PROFILE_NAME,
+            Self::MinimalV2 => THIRD_PARTY_PROFILE_V2_NAME,
+        }
+    }
+
+    /// The version of the profile this build implements, as an artifact's
+    /// `profile_version` spells it.
+    pub const fn version(self) -> &'static str {
+        match self {
+            Self::MinimalV1 => THIRD_PARTY_PROFILE_VERSION,
+            Self::MinimalV2 => THIRD_PARTY_PROFILE_V2_VERSION,
+        }
+    }
+
+    /// The profile an artifact's `profile_name` names, exactly; `None` for any other
+    /// spelling (no trimming, no case folding, no prefix match).
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|profile| profile.name() == name)
+    }
+}
+
+impl fmt::Display for ThirdPartyProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The closed domains. Each gets an exhaustive sweep AND a compiler refusal.
 // ---------------------------------------------------------------------------
@@ -1505,5 +1582,57 @@ mod tests {
             THIRD_PARTY_PROFILE_NAME, "third_party_native_minimal_v1",
             "the profile name is part of the published configuration surface"
         );
+    }
+
+    /// The two named profiles are distinct, each resolves from its own name only, and
+    /// `_v1`'s name and version are unchanged by `_v2`'s arrival (M8 decision 12:
+    /// "`third_party_native_minimal_v1` stays as it is").
+    #[test]
+    fn the_two_third_party_profiles_have_distinct_exact_names() {
+        assert_eq!(
+            ThirdPartyProfile::MinimalV1.name(),
+            "third_party_native_minimal_v1"
+        );
+        assert_eq!(ThirdPartyProfile::MinimalV1.version(), "1.0.0");
+        assert_eq!(
+            ThirdPartyProfile::MinimalV2.name(),
+            "third_party_native_minimal_v2"
+        );
+        assert_eq!(ThirdPartyProfile::MinimalV2.version(), "2.0.0");
+        for profile in ThirdPartyProfile::ALL {
+            assert_eq!(ThirdPartyProfile::from_name(profile.name()), Some(*profile));
+            assert_eq!(profile.to_string(), profile.name());
+        }
+        for other in [
+            "",
+            "third_party_native_minimal",
+            "third_party_native_minimal_v3",
+            "Third_Party_Native_Minimal_V2",
+            "third_party_native_minimal_v2 ",
+            "third_party_native_minimal_v2x",
+            "local",
+        ] {
+            assert_eq!(ThirdPartyProfile::from_name(other), None, "{other:?}");
+        }
+    }
+
+    /// A `_v2` artifact round-trips with its own `profile_name`, so nothing in the
+    /// artifact format confines it to `_v1`.
+    #[test]
+    fn a_v2_artifact_carries_its_own_profile_name_through_verification() {
+        let mut artifact = passing_artifact();
+        artifact.profile_name = THIRD_PARTY_PROFILE_V2_NAME.to_string();
+        artifact.profile_version = THIRD_PARTY_PROFILE_V2_VERSION.to_string();
+        let seed = [7u8; 32];
+        let payload = artifact.to_canonical_json();
+        let verified =
+            UnverifiedArtifact::new(payload.clone(), sign_conformance_payload(&seed, &payload))
+                .verify(&ConformanceTrustRoot::new().with_key(verifying_key_for(&seed)))
+                .expect("a correctly signed _v2 artifact verifies");
+        assert_eq!(
+            verified.artifact().profile_name,
+            "third_party_native_minimal_v2"
+        );
+        assert_eq!(verified.artifact().profile_version, "2.0.0");
     }
 }

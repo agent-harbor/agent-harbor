@@ -11,7 +11,8 @@ concept.
   capture deterministic screenshots at the sizes that matter for this artifact.
 - If the Playwright server hangs or is unavailable, fall back to static structural
   validation — XML/HTML well-formedness, CSS balance, and numerical geometry limits in the
-  code — and say in your findings that you did, so the score is read with that caveat.
+  code — say in your findings that you did, and set `mode` to `static` in your answer. A
+  static review informs the next round but does not count toward the threshold.
 - Judge the RENDERED result, not the source. Layout, typography, contrast, alignment,
   spacing, and legibility at the smallest intended size are what you are scoring.
 - Check every guardrail below and report each violation as a finding.
@@ -26,8 +27,14 @@ Write `{{OUTPUT_PATH}}` — and nothing else. Do NOT edit the design; refinement
 step by a different agent:
 
 ```json
-{ "score": <integer 1-10>, "findings": ["<specific, actionable critique>", "..."] }
+{
+  "mode": "rendered" | "static",
+  "score": <integer 1-10>,
+  "findings": ["<specific, actionable critique>", "..."]
+}
 ```
+
+`mode` is `rendered` only when you scored screenshots of the rendered artifact.
 
 Score {{THRESHOLD}} only when you would ship it as-is. If you score below {{THRESHOLD}},
 every point you withheld must be explained by a finding — an unexplained deduction gives the

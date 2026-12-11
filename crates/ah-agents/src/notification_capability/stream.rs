@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The `native-stream` delivery tier (`specs/Agent-Notification-Channel.md`
-//! § "Tiers", milestone M9): the agent runs `ah agent monitor` under its own
+//! § "Tiers", milestone M9): the agent runs `ah agent notifications` under its own
 //! background stream-watching tool, and every event line reaches the
 //! conversation as it is produced.
 //!
@@ -10,7 +10,7 @@
 //! routes a command's output back into the conversation when the *model*
 //! called the tool. So the LLM API proxy does it on the session's first
 //! request: it answers with a synthesized assistant turn that calls the tool
-//! on `ah agent monitor` (§ "Proxy first-response monitor bootstrap"). This
+//! on `ah agent notifications` (§ "Proxy first-response monitor bootstrap"). This
 //! module resolves what that turn needs from the capability record — which
 //! tool, which fields, for which versions — and the exact command, into the
 //! [`MonitorBootstrapSpec`] the launcher hands the proxy.
@@ -73,7 +73,7 @@ pub fn monitor_command(ah_binary: &Path, binding: &HookBinding) -> String {
         format!("AH_SESSION_ID={}", shell_words::quote(session)),
         shell_words::quote(&ah_binary.to_string_lossy()).into_owned(),
         "agent".to_string(),
-        "monitor".to_string(),
+        "notifications".to_string(),
         shell_words::quote(&format!("--session={session}")).into_owned(),
         shell_words::quote(&format!("--database={database}")).into_owned(),
     ]
@@ -199,7 +199,7 @@ impl MonitorBootstrapLaunch {
 /// checked on its own. With the whole bound command as the prefix, the rule
 /// admits the proxy's re-arm (`<command> --since <id>`) and nothing that runs
 /// another binary or subcommand; an appended second `--session` or
-/// `--database` is refused by `ah agent monitor` itself
+/// `--database` is refused by `ah agent notifications` itself
 /// (`specs/Agent-Notification-Channel.md` § "Launching the agent for it").
 ///
 /// The content is escaped exactly as Claude Code serializes a rule (the rule
@@ -239,7 +239,7 @@ mod tests {
         assert_eq!(
             command,
             format!(
-                "AH_SESSION_ID='ses-a b' /opt/ah/bin/ah agent monitor '--session=ses-a b' \
+                "AH_SESSION_ID='ses-a b' /opt/ah/bin/ah agent notifications '--session=ses-a b' \
                  '--database={}'",
                 database()
             )
@@ -344,7 +344,7 @@ mod tests {
         assert_eq!(
             rule,
             format!(
-                "Bash(AH_SESSION_ID='ses-a b' '/opt/ah \\(beta\\)/bin/ah' agent monitor \
+                "Bash(AH_SESSION_ID='ses-a b' '/opt/ah \\(beta\\)/bin/ah' agent notifications \
                  '--session=ses-a b' '--database={}':*)",
                 database()
             ),
@@ -383,11 +383,11 @@ mod tests {
             ),
             (
                 "another ah subcommand",
-                spec.command.replace(" agent monitor ", " agent start "),
+                spec.command.replace(" agent notifications ", " agent start "),
             ),
             (
-                "a bare ah agent monitor",
-                "ah agent monitor --since 42".to_string(),
+                "a bare ah agent notifications",
+                "ah agent notifications --since 42".to_string(),
             ),
             ("anything else", "rm -rf ~".to_string()),
         ] {

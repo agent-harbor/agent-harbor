@@ -1859,6 +1859,7 @@ pub fn render_agent_session(
             vm.relay_notice(),
             template_notice.as_deref(),
             vm.navigation_notice(),
+            vm.launch_prompt_notice(),
         ]
         .into_iter()
         .flatten()
@@ -1898,7 +1899,11 @@ pub fn render_agent_session(
             model.as_deref().and_then(|model| {
                 StatusWidget::model(model, theme, AgentSessionMouseAction::OpenCostPopup)
             }),
-            Some(StatusWidget::halts(&indicators, theme)),
+            Some(StatusWidget::halts(
+                &indicators,
+                theme,
+                Some(AgentSessionMouseAction::OpenHaltsPopup),
+            )),
             StatusWidget::changes(&indicators, theme),
             cost.as_ref().map(|segment| {
                 StatusWidget::cost(segment, theme, AgentSessionMouseAction::OpenCostPopup)

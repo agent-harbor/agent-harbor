@@ -87,7 +87,15 @@ async fn start_server(temp: &Path) -> anyhow::Result<RunningServer> {
         ..ServerConfig::default()
     };
     let deps = DefaultServerDependencies::new_read_only(config.clone()).await?;
-    let (state, _aborts) = deps.into_state_with_abort_handles();
+    let (mut state, _aborts) = deps.into_state_with_abort_handles();
+    // Every feedback request names the session that asks it, so an answer is
+    // delivered to that session, which needs a task controller. The harness's
+    // recording controller stands in for a running agent: these tests are
+    // about the feedback API, and a real agent cannot run in them.
+    state.task_controller = Some(std::sync::Arc::new(
+        ah_rest_server::test_harness::test_controller::TestTaskController::new(),
+    )
+        as std::sync::Arc<dyn ah_rest_server::dependencies::TaskController>);
     let server = Server::with_state(config, state).await?;
     let bound = server.bind().await?;
     let base_url = format!("http://{}", bound.local_addr());
@@ -174,6 +182,7 @@ async fn create_task(
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
     let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
     let task = client.create_task(&request).await?;
@@ -250,6 +259,7 @@ async fn test_the_exploration_record_outlives_its_sessions_and_refuses_contradic
         http.post(api(&format!("/tasks/{task_id}/feedback"))).json(&json!({
             "type": "options",
             "question": "Who is it for?",
+            "sessionId": narrowed,
             "options": [
                 { "id": "solo", "label": "Individuals" },
                 { "id": "team", "label": "Teams" },
@@ -288,8 +298,11 @@ async fn test_the_exploration_record_outlives_its_sessions_and_refuses_contradic
     assert!(body.to_string().contains("not a session of task"), "{body}");
 
     let (status, question) = send(
-        http.post(api(&format!("/tasks/{task_id}/feedback")))
-            .json(&json!({ "type": "question", "question": "Anything else?" })),
+        http.post(api(&format!("/tasks/{task_id}/feedback"))).json(&json!({
+            "type": "question",
+            "question": "Anything else?",
+            "sessionId": narrowed,
+        })),
         &mut log,
         "create question",
     )

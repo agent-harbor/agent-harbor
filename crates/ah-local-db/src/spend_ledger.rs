@@ -551,17 +551,16 @@ pub struct BudgetRaisedCeiling {
 /// What [`SpendLedgerStore::approve_budget`] raises: the effective ceiling
 /// is `base_policy_ceiling + sum(active_overrides)`
 /// (`specs/Spend-Circuit-Breakers.md` § "Authority Check and Audit Trail",
-/// step 3), recomputed inside the transaction.
+/// step 3), recomputed inside the transaction. A window no current cap caps
+/// has nothing to approve: the session paused on it is released instead
+/// (§ "Release when no cap blocks"), so there is no base for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BudgetCeilingBase {
-    /// The policy's cap of the window as the layers resolve it now. The
+    /// The current cap of the window as the layers resolve it now (the
+    /// policy's, or the task's own ceiling on its `per_campaign` window). The
     /// transaction adds every approved top-up of the window, this one
     /// included, so a policy edited since the trip is honoured.
     Policy(u64),
-    /// The ceiling in force when it tripped (approved top-ups included),
-    /// for a window the policy no longer caps in this unit: the transaction
-    /// adds this top-up alone.
-    Recorded(u64),
 }
 
 /// What [`SpendLedgerStore::approve_budget`] did.
@@ -1161,12 +1160,9 @@ impl<'a> SpendLedgerStore<'a> {
         // threshold. The ceiling is recomputed here, under the
         // serialization above: the policy's cap plus every top-up of the
         // window, this one included.
-        let new_limit = match approval.ceiling {
-            BudgetCeilingBase::Policy(base) => base.checked_add(
-                approved_in_window(&mut tx, &approval.org_id, key, approval.unit).await?,
-            ),
-            BudgetCeilingBase::Recorded(limit) => limit.checked_add(approval.delta),
-        };
+        let BudgetCeilingBase::Policy(base) = approval.ceiling;
+        let new_limit = base
+            .checked_add(approved_in_window(&mut tx, &approval.org_id, key, approval.unit).await?);
         let Some(new_limit) = new_limit else {
             tx.rollback().await?;
             return Err(Error::generic("the raised ceiling overflows"));

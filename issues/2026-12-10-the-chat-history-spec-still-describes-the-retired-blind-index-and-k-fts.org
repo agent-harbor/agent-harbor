@@ -1,0 +1,51 @@
+#+TITLE: Encrypted-Chat-History-Database §1, §2.1, §4 and §7.1 still describe the retired blind index, =K_fts= and the FTS snapshot
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: specs/Encrypted-Chat-History-Database.md, crates/ah-local-db/src/history/fts_segments.rs, crates/ah-local-db/src/history/fts_store.rs
+  :kind: stale
+  :severity: medium
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =specs/Encrypted-Chat-History-Database.md@3f2dea326c= :180, :209
+  ("Unencrypted SQLite =fts5= tables are prohibited"), :218-236 (=K_fts=
+  in the key diagram), §4 :832-884 and §7.1 :1524, :1541 ("blind index +
+  BM25"). Search runs on FTS5 =history_words= / =history_subs= inside the
+  SQLCipher =history.sqlite=
+  (=crates/ah-local-db/src/history/fts_segments.rs=, =fts_store.rs=), and
+  =K_fts= is no longer derived
+  (=ChatHistoryKeyHierarchy::from_master_key=). SDS-AREQ13 (approved
+  2026-12-01) dropped the blind indices.
+
+  Severity: medium. The threat model names the wrong defence.
+
+* Expected
+
+  The threat model and search sections describe page-encrypted FTS5 (and
+  that its tokens are plaintext if page keying is off).
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only.
+
+* Related
+
+  - =issues/2026-12-10-sds-areq13-says-the-code-defines-no-fts-snapshot-but-save-fts-snapshot-and-its-json-key-remain.org= (the code side of the same retirement).
+  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding ECHD-4.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: it is documentation text the code
+  has moved past. It is confirmed by an independent reader re-checking the
+  quotes in * Observed against the cited code at the current tip, and
+  closed by the edit to the document.

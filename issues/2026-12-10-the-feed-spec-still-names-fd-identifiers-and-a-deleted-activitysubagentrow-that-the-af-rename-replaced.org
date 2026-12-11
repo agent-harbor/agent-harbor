@@ -1,0 +1,47 @@
+#+TITLE: The feed spec still names fd- identifiers and a deleted ActivitySubAgentRow that the af- rename and the retirement of the timeline replaced
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =specs/Design-System/WebUI/activity-feed-gui.md= (FST-B-11, FST-B-27, FST-B-44, FST-B-47, FST-21)
+  :spec: =specs/Design-System/WebUI/activity-feed-gui.md= FST-B-11, FST-B-27, FST-B-44, FST-B-47 vs FST-B-56, § 3.1, § 3.8, § 3.11, § 3.13
+  :severity: low -- the _Check:_ selectors in the spec match nothing, so a check written from it passes vacuously
+  :END:
+
+* Observed
+
+  The feed uses the =af-= prefix (FST-B-56): =data-af-level= (webui/shared/src/components/activity-feed/Disclosure.tsx:82@0abed1535a),
+  =data-af-raw-llm= on the context-menu item (RowMenu.tsx:118), the time's
+  =data-testid="af-d-time"= (FeedTime.tsx:33). =grep -rn "data-fd-\|fd-details\|fd-raw" webui/shared/src/components/activity-feed=
+  finds nothing. =ActivitySubAgentRow= exists nowhere in =webui/= (=grep -rln ActivitySubAgentRow webui=
+  is empty); =activity-feed-recordings.test.tsx:131-141= now checks the feed's own
+  sub-agent row (=[data-subagent-prompt]=, =[data-subagent-response]=).
+
+* Expected
+
+  activity-feed-gui.md@0abed1535a:
+  - FST-B-11 (lines 228-232): "=data-fd-level= takes only =0= and =1=, and no =fd-details= or =fd-raw= element [...] =[data-testid=fd-details]= or =[data-testid=fd-raw]=";
+  - FST-B-27 (line 432): "no =[data-fd-raw-llm]= button is visible";
+  - FST-B-47 (line 796): "Identifiers stay (=raw-llm= view id and URL value, =llm-traffic=, =data-fd-raw-llm=, test ids)";
+  - FST-21 (line 1192): "the newest row's =[data-testid=fd-time]= is visible";
+  - FST-B-44 (lines 748-751): "Production's sub-agent row (=ActivitySubAgentRow=) offers the same through a \"Prompt and response\" toggle".
+  These contradict FST-B-56 (line 1004: "every class and custom property
+  has the =af-= prefix"; the timeline's =ActivityRows= deleted). Proposed:
+  rename to =data-af-level=, =data-af-raw-llm=, =af-d-time=, and drop the
+  =ActivitySubAgentRow= sentence (or point at the feed's sub-agent row).
+
+* Evidence
+
+  Greps above; inferred from code reading.
+
+* Reproduction / test idea
+
+  Spec edit; then a test asserting the renamed selectors (e.g. no
+  =[data-af-level="2"]= after clicking every disclosure twice; the context
+  menu holds =[data-af-raw-llm]=).
+
+* Related
+
+  FST-B-56; activity-feed.md (its row table still names =ActivitySubAgentRow=, line 215 — sibling audit's area).

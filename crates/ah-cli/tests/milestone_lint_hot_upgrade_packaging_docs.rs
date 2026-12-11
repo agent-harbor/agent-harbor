@@ -439,7 +439,7 @@ fn collect_electron(root: &Path, inventory: &mut BTreeSet<InventoryItem>) {
     }
 
     // The MSI is the only Windows installer (MSI1 (b), 2026-11-25).
-    let marker = "build-resources/msiWinFsp.cjs";
+    let marker = "build-resources/msiProject.cjs";
     if content.contains(marker) {
         add_component(inventory, "Windows", source, marker);
     }
@@ -694,7 +694,7 @@ fn collect_installers(root: &Path, inventory: &mut BTreeSet<InventoryItem>) {
     for source in [
         "install/install-native.sh",
         "install/install.sh",
-        "electron-app/build-resources/msiWinFsp.cjs",
+        "electron-app/build-resources/msiProject.cjs",
     ] {
         if root.join(source).exists() {
             add_component(inventory, "Windows", source, source);

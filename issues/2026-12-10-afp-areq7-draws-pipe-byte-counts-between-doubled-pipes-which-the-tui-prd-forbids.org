@@ -1,0 +1,55 @@
+#+TITLE: AFP-AREQ7 draws pipe byte counts between doubled pipes "as the TUI draws them", which the Agent Activity TUI PRD forbids
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Activity-Feed-Presentation.md, specs/Agent-Activity-TUI-PRD.md
+  :kind: contradiction
+  :severity: medium
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Activity-Feed-Presentation.md vs specs/Agent-Activity-TUI-PRD.md
+  :END:
+
+* Observed
+  specs/Activity-Feed-Presentation.md § AFP-AREQ7 "At rest" (lines 283-290@0abed1535a):
+  "the bytes that went through each pipe between doubled pipe characters, as
+  the TUI draws them: =cargo test 2>&1 |1.2K| grep FAIL |48| head -5=
+  ([Agent-Activity-TUI-PRD.md], Pipeline Byte Indicators)".
+
+  specs/Agent-Activity-TUI-PRD.md § Visual Structure, "Pipeline Byte Indicators"
+  (lines 142-143@0abed1535a): "the pipe symbol =|= is drawn normally and is
+  immediately followed by the byte count as a dim inlay hint (... no border,
+  *no doubled pipes*), then the next command follows"; "Content: ...
+  human-friendly units ..., marked =~= when rounded (e.g., =213 B=, =~1.2 KB=)".
+  It quotes the operator, 2026-11-23, the same day as AFP-AREQ7's own operator
+  quote.
+
+  The two cite each other for opposite forms (=|1.2K|= vs =| ~1.2 KB=). The
+  WebUI follows the PRD:
+  webui/shared/src/components/task-details/cards/CommandLine.tsx (lines 16 and
+  270-280@0abed1535a) draws "a dim inlay hint (=rg … | ~2.1 KB sort=)", and
+  StagePanel.tsx:7 "the =| ~1.2 KB= inlay counters". The TUI draws neither form
+  (separate issue in this audit).
+
+* Expected
+  One pipe-counter form across the specs. AFP-AREQ7 is "☐ Proposed"; the PRD
+  text is the later, explicit operator statement ("no doubled pipes").
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Both spec texts
+  unchanged at origin/agents e7c6710207.
+
+* Suggested direction
+  Amend AFP-AREQ7's "At rest" example and its _Observed by_ to the inlay form
+  (=cargo test 2>&1 | ~1.2 KB grep FAIL | 48 B head -5=) and drop "between
+  doubled pipe characters"; the counter stays a button.
+
+* Related
+  - 2026-12-10-the-tui-draws-a-pipelines-byte-count-before-the-pipe-as-1-2k-not-after-it-as-an-inlay.org (same audit).
+  - specs/Design-System/WebUI/activity-feed-gui.md FST-B-33 (the inlay).
+
+* Confirmation
+  Not yet confirmed. Spec-text check: =rg -n '\|1\.2K\|' specs/= should find
+  nothing once fixed (today: Activity-Feed-Presentation.md:288). The component
+  test AFP-AREQ7 names ("the line reads as the command with three counters")
+  should assert the inlay text form, as CommandLine's tests do.

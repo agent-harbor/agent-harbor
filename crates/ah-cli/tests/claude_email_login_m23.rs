@@ -344,6 +344,77 @@ async fn test_claude_email_login_link_path_over_login_mailbox() {
         fixture.pending_login().await.is_null(),
         "nothing was opened"
     );
+
+    // Forced (the consent page asked this profile to sign in again,
+    // `ReauthRequired`): the signed-in home proves nothing, so the mail is
+    // requested on the re-authentication page and the link signs in again.
+    let mut forced = options(&fixture.account);
+    forced.force_sign_in = true;
+    let report = drive_claude_email_login(
+        &channel,
+        &browser,
+        &SilentPrompter,
+        &SetupCancel::new(),
+        &fixture.site,
+        &forced,
+    )
+    .await
+    .expect("a forced sign-in");
+    assert_eq!(report.outcome, LoginOutcome::SignedIn);
+    assert_eq!(report.shape, Some(CompletionShape::Link));
+    let stats = fixture.mock.stats();
+    assert_eq!(stats.mail_requests, 2, "the forced run requested a mail");
+    assert_eq!(stats.link_sign_ins, 2);
+}
+
+/// claude.ai's live link shape (sampled 2026-12-10): the magic link, even
+/// in the requesting browser, answers with "Use verification code to
+/// continue" and a "Sign in here instead" button; the driver presses it and
+/// the browser is signed in, with no code typed. The mail is link-only, as
+/// the real mail is. Falsifying mutation: removing the `sign_in_here_control`
+/// branch sends the driver to the code page (`code-unavailable` or a code
+/// sign-in), which fails the shape and counter assertions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
+async fn test_claude_email_login_sign_in_here_on_the_link_code_page() {
+    let mut log = TestLog::new("claude-email-login-sign-in-here");
+    let fixture = InboundFixture::start(
+        "claude-here",
+        ClaudeLoginConfig {
+            mail_shape: MailShape::LinkOnly,
+            link_context: LinkContext::CodePageWithSignInHere,
+            ..ClaudeLoginConfig::default()
+        },
+    )
+    .await;
+    let _relayed = fixture.relay(Signing::Aligned);
+    let channel = fixture.channel();
+    let browser = browser();
+    let report = drive_claude_email_login(
+        &channel,
+        &browser,
+        &SilentPrompter,
+        &SetupCancel::new(),
+        &fixture.site,
+        &options(&fixture.account),
+    )
+    .await
+    .expect("signed in by Sign in here instead");
+    log.record(format!(
+        "report: {}",
+        serde_json::to_string(&report).unwrap()
+    ));
+    assert_eq!(report.outcome, LoginOutcome::SignedIn);
+    assert_eq!(report.shape, Some(CompletionShape::LinkThenSignInHere));
+    let stats = fixture.mock.stats();
+    log.record(format!("mock: {stats:?}"));
+    assert_eq!(stats.sign_in_here, 1);
+    assert_eq!(
+        stats.code_sign_ins + stats.rejected_codes,
+        0,
+        "no code typed"
+    );
+    assert_eq!(fixture.mock.session_count(), 1);
 }
 
 /// The code paths: a code-only mail is entered on the requesting page; a

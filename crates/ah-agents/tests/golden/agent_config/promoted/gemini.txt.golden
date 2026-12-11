@@ -1,0 +1,96 @@
+launch arguments:
+environment:
+  GEMINI_CLI_SYSTEM_SETTINGS_PATH=<root>/session/session-settings/gemini-system-settings.json
+files:
+  -- <root>/workspace/.gemini/settings.json (Workspace)
+     {
+       "context": {
+         "fileName": [
+           "GEMINI.md",
+           "AGENTS.md"
+         ]
+       }
+     }
+  -- <root>/session/session-settings/gemini-system-settings.json (LaunchArgument)
+     {
+       "context": {
+         "includeDirectories": [
+           "/opt/shared"
+         ]
+       },
+       "experimental": {
+         "enableAgents": false
+       },
+       "general": {
+         "checkpointing": {
+           "enabled": false
+         },
+         "sessionRetention": {
+           "maxAge": "21d"
+         },
+         "vimMode": true
+       },
+       "model": {
+         "compressionThreshold": 0.75,
+         "maxSessionTurns": 8
+       },
+       "security": {
+         "environmentVariableRedaction": {
+           "blocked": [
+             "GITHUB_TOKEN"
+           ],
+           "enabled": true
+         }
+       },
+       "tools": {
+         "exclude": [
+           "ask_user",
+           "web_fetch",
+           "google_web_search"
+         ],
+         "sandbox": true,
+         "sandboxNetworkAccess": false
+       },
+       "ui": {
+         "hideTips": true,
+         "inlineThinkingMode": "full",
+         "useAlternateBuffer": false
+       }
+     }
+managed-home settings merged key by key:
+report:
+  instructions.agents-md | partial | context.fileName in the workspace's .gemini/settings.json lists AGENTS.md in <root>/workspace/.gemini/settings.json (workspace, excluded from git for the session); Gemini CLI reads workspace settings only in a folder it trusts (a non-interactive launch trusts it, an interactive one asks)
+  checkpointing | delivered | `general.checkpointing.enabled` = false in the session's Gemini CLI system settings (GEMINI_CLI_SYSTEM_SETTINGS_PATH)
+  compaction.threshold | delivered | `model.compressionThreshold` = 0.75 in the session's Gemini CLI system settings (GEMINI_CLI_SYSTEM_SETTINGS_PATH)
+  compaction.auto | unsupported | Gemini CLI has no automatic-compaction switch
+  context-window | unsupported | Gemini CLI has no context-window setting
+  max-turns | partial | per session: `model.maxSessionTurns` caps the whole session, not one message; `model.maxSessionTurns` = 8 in the session's Gemini CLI system settings (GEMINI_CLI_SYSTEM_SETTINGS_PATH)
+  headless-timeout | unsupported | Gemini CLI has no run time limit
+  session-retention-days | delivered | `general.sessionRetention.maxAge` = "21d" in the session's Gemini CLI system settings (GEMINI_CLI_SYSTEM_SETTINGS_PATH)
+  prompt-history | unsupported | Gemini CLI has no prompt-history switch
+  session-titles | unsupported | Gemini CLI has no session-title switch
+  ask-user | delivered | `tools.exclude` gains ["ask_user"] in the session's Gemini CLI system settings (GEMINI_CLI_SYSTEM_SETTINGS_PATH)
+  output-style | unsupported | Gemini CLI has no output style
+  context.read-other-agents | unsupported | Gemini CLI has no switch for other agents' files
+  disabled-tools web-fetch | delivered | `tools.exclude` gains ["web_fetch"] in the session's Gemini CLI system settings (GEMINI_CLI_SYSTEM_SETTINGS_PATH)
+  subagent-delegation | delivered | `experimental.enableAgents` = false in the session's Gemini CLI system settings (GEMINI_CLI_SYSTEM_SETTINGS_PATH)
+  web-search | delivered | `tools.exclude` gains ["google_web_search"] in the session's Gemini CLI system settings (GEMINI_CLI_SYSTEM_SETTINGS_PATH)
+  shell | unsupported | Gemini CLI has no shell setting
+  shell-timeout-secs | unsupported | unverified: `tools.shell.inactivityTimeout` counts seconds without output, not a call's total time
+  tool-environment.inherit | unsupported | exclude only, by exact name: `security.environmentVariableRedaction.blocked` (`inherit` and globs have no form)
+  tool-environment.exclude | partial | exclude only, by exact name: `security.environmentVariableRedaction.blocked` (`inherit` and globs have no form); `security.environmentVariableRedaction.enabled` = true in the session's Gemini CLI system settings (GEMINI_CLI_SYSTEM_SETTINGS_PATH), `security.environmentVariableRedaction.blocked` gains ["GITHUB_TOKEN"] in the session's Gemini CLI system settings (GEMINI_CLI_SYSTEM_SETTINGS_PATH)
+  additional-directories /opt/shared | delivered | `context.includeDirectories` gains ["/opt/shared"] in the session's Gemini CLI system settings (GEMINI_CLI_SYSTEM_SETTINGS_PATH)
+  dangerous-command-guard | unsupported | Gemini CLI has no destructive-command confirmation
+  ui.vim-mode | delivered | `general.vimMode` = true in the session's Gemini CLI system settings (GEMINI_CLI_SYSTEM_SETTINGS_PATH)
+  ui.show-thinking | delivered | `ui.inlineThinkingMode` = "full" in the session's Gemini CLI system settings (GEMINI_CLI_SYSTEM_SETTINGS_PATH)
+  ui.show-costs | unsupported | Gemini CLI has no cost display setting
+  ui.tips | delivered | `ui.hideTips` = true in the session's Gemini CLI system settings (GEMINI_CLI_SYSTEM_SETTINGS_PATH)
+  ui.screen | delivered | `ui.useAlternateBuffer` = false in the session's Gemini CLI system settings (GEMINI_CLI_SYSTEM_SETTINGS_PATH)
+  ui.transcript-detail | unsupported | Gemini CLI has no transcript detail setting
+  agent-sandbox.enabled | delivered | `tools.sandbox` = true in the session's Gemini CLI system settings (GEMINI_CLI_SYSTEM_SETTINGS_PATH)
+  agent-sandbox.filesystem | unsupported | weakening: Gemini CLI's sandbox has no filesystem mode setting
+  agent-sandbox.denied-paths | unsupported | weakening: Gemini CLI's sandbox has no denied-path setting
+  agent-sandbox.network | partial | network allow-list → off; `tools.sandboxNetworkAccess` = false in the session's Gemini CLI system settings (GEMINI_CLI_SYSTEM_SETTINGS_PATH)
+  agent-sandbox.allowed-domains | unsupported | Gemini CLI's sandbox has no domain list (the agent stays stricter than asked)
+  lsp.enabled | unsupported | Gemini CLI has no language-server support
+  lsp.servers.rust-analyzer | unsupported | Gemini CLI has no language-server support

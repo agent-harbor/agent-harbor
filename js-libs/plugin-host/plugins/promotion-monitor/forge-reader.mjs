@@ -8,24 +8,33 @@
  * (2) of 2026-11-22, milestones/2026-11-04-Promotion-Monitor.milestones.org
  * PMON-M4).
  *
- * The plugin holds no token and makes no network call: it consumes
- * `forge.provider` at minor 1.1 (its manifest's `consumes`), and on a server
- * whose GitHub token is configured the host offers it the server's own
- * provider, `core:github`, which reads GitHub with that token and batches the
- * calls of a refresh into one GraphQL query per 8 repositories, as dotfiles
- * `bin/promotion-status` does. Per repository the reader makes four calls,
- * all at once:
+ * Since PMON-M6 the Git-visible half of the facts comes from the Repository
+ * State Fetcher through `repositories.read` (`repo-state-reader.mjs`), and the
+ * forge is read only for what Git cannot see: {@link createForgeReader}'s
+ * `fetchPullRequests` makes one call per repository,
+ *
+ *   listPullRequestHeads(into dev, last 5)        the newest pull requests with their
+ *                                                 head's checks and commit date
+ *
+ * Its `fetchRepos` keeps the PMON-M4 read of the whole fact set, four calls per
+ * repository at once, as the fallback for a repository the fetcher cannot
+ * answer (no fetcher on this server, the capability not granted, or the
+ * repository not fetched yet):
  *
  *   getBranches(agents)                           the `agents` tip (does it exist?)
  *   compareRefs(dev...agents)                     agents ahead / dev ahead
  *   listBranches(agents-to-dev-*, compareTo dev)  the stabilisation branches, their
  *                                                 tips and the commits dev lacks
- *   listPullRequestHeads(into dev, last 5)        the newest pull requests with their
- *                                                 head's checks and commit date
+ *   listPullRequestHeads(into dev, last 5)        as above
  *
- * and turns the answers into the GitHub GraphQL `repository` node the phase
- * model reads (the shape of promotion-status's `REPO_FIELDS`), so
- * `phases.mjs` classifies exactly as before.
+ * The plugin holds no token and makes no network call: it consumes
+ * `forge.provider` at minor 1.1 (its manifest's `consumes`), and on a server
+ * whose GitHub token is configured the host offers it the server's own
+ * provider, `core:github`, which reads GitHub with that token and batches the
+ * calls of a refresh into one GraphQL query per 8 repositories, as dotfiles
+ * `bin/promotion-status` does. The answers become the GitHub GraphQL
+ * `repository` node the phase model reads (the shape of promotion-status's
+ * `REPO_FIELDS`), so `phases.mjs` classifies exactly as before.
  *
  * A repository the provider does not know (`not-found`) or could not read
  * this time (`unavailable`, e.g. a 502 GitHub kept answering for it alone)
@@ -69,16 +78,38 @@ export class ForgeReadError extends Error {
 }
 
 /**
- * Split a repository spec: `name` (in {@link DEFAULT_OWNER}) or `owner/name`.
+ * A repository named by its GitHub URL (`https://github.com/<owner>/<name>`,
+ * with an optional `.git` and trailing slash), the spelling an option field
+ * marked `format: repository-url` takes (PMON-M6).
+ */
+const GITHUB_URL = /^https:\/\/github\.com\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+?)(?:\.git)?\/?$/;
+
+/**
+ * Whether a repository spec is a GitHub URL rather than `owner/name` or a
+ * bare name.
+ *
+ * @param {string} spec
+ */
+export function isRepoUrl(spec) {
+  return GITHUB_URL.test(spec);
+}
+
+/**
+ * Split a repository spec: `name` (in {@link DEFAULT_OWNER}), `owner/name`,
+ * or the repository's GitHub URL (`https://github.com/owner/name`).
  *
  * @param {string} spec
  * @param {string} [defaultOwner]
  * @returns {{ owner: string, name: string }}
  */
 export function parseRepo(spec, defaultOwner = DEFAULT_OWNER) {
+  const url = GITHUB_URL.exec(spec);
+  if (url) return { owner: /** @type {string} */ (url[1]), name: /** @type {string} */ (url[2]) };
   const parts = spec.split('/');
   if (parts.length > 2 || parts.some(p => p.length === 0)) {
-    throw new Error(`promotion-monitor: invalid repository "${spec}" (expected name or owner/name)`);
+    throw new Error(
+      `promotion-monitor: invalid repository "${spec}" (expected name, owner/name or https://github.com/owner/name)`,
+    );
   }
   return parts.length === 2
     ? { owner: /** @type {string} */ (parts[0]), name: /** @type {string} */ (parts[1]) }
@@ -177,11 +208,13 @@ export function createForgeReader(ctx, { defaultOwner = DEFAULT_OWNER } = {}) {
 
   /**
    * The first provider the broker lists for the repository's forge whose
-   * capabilities have the 1.1 reads.
+   * capabilities have the 1.1 reads: all three for the whole fact set, the
+   * pull request checks alone when only pull requests are read.
    *
    * @param {{ provider: string, owner: string, name: string }} repo
+   * @param {boolean} [pullRequestsOnly]
    */
-  async function chooseProvider(repo) {
+  async function chooseProvider(repo, pullRequestsOnly = false) {
     const providers = await ctx.listProviders(FORGE_INTERFACE, repo);
     for (const p of providers) {
       let caps;
@@ -190,59 +223,109 @@ export function createForgeReader(ctx, { defaultOwner = DEFAULT_OWNER } = {}) {
       } catch {
         continue;
       }
-      if (caps?.refs === true && caps?.compare === true && caps?.prChecks === true) return p.plugin;
+      const refs = pullRequestsOnly || (caps?.refs === true && caps?.compare === true);
+      if (refs && caps?.prChecks === true) return p.plugin;
     }
     throw new ForgeReadError(
-      'no GitHub forge provider with branches, comparisons and pull request checks ' +
+      (pullRequestsOnly
+        ? 'no GitHub forge provider with pull request checks '
+        : 'no GitHub forge provider with branches, comparisons and pull request checks ') +
         '(forge.provider@1.1) is offered to this plugin; the server offers its own when its ' +
         'GitHub token is configured',
       'no-provider',
     );
   }
 
+  /**
+   * Run `calls` for every repository at once (the provider batches them) and
+   * settle them: a failure that is not per repository fails the whole read.
+   *
+   * @template T
+   * @param {string[]} repos
+   * @param {boolean} pullRequestsOnly
+   * @param {(call: (method: string, args: object) => Promise<any>, repo: { provider: string, owner: string, name: string }) => Promise<any>[]} calls
+   * @param {(values: any[]) => T} build
+   * @returns {Promise<Map<string, { value: T | null, errors: string[] }>>}
+   */
+  async function readAll(repos, pullRequestsOnly, calls, build) {
+    /** @type {Map<string, { value: T | null, errors: string[] }>} */
+    const out = new Map();
+    if (repos.length === 0) return out;
+    const refs = repos.map(spec => ({ spec, repo: { provider: FORGE, ...parseRepo(spec, defaultOwner) } }));
+    const provider = await chooseProvider(/** @type {any} */ (refs[0]).repo, pullRequestsOnly);
+    const call = (/** @type {string} */ method, /** @type {object} */ args) =>
+      ctx.invokeService(FORGE_INTERFACE, provider, method, args);
+    const read = await Promise.all(
+      refs.map(async ({ spec, repo }) => {
+        const settled = await Promise.allSettled(calls(call, repo));
+        const failures = settled.flatMap(s => (s.status === 'rejected' ? [s.reason] : []));
+        return { spec, settled, failures };
+      }),
+    );
+    for (const { failures } of read) {
+      const fatal = failures.find(err => !PER_REPOSITORY_CODES.includes(codeOf(err)));
+      if (fatal) throw new ForgeReadError(messageOf(fatal), codeOf(fatal));
+    }
+    for (const { spec, settled, failures } of read) {
+      if (failures.length > 0) {
+        out.set(spec, { value: null, errors: [...new Set(failures.map(messageOf))] });
+        continue;
+      }
+      out.set(spec, {
+        value: build(settled.map(s => (s.status === 'fulfilled' ? s.value : null))),
+        errors: [],
+      });
+    }
+    return out;
+  }
+
+  /** The pull request read of one repository. */
+  const pullRequestsCall = (
+    /** @type {(method: string, args: object) => Promise<any>} */ call,
+    /** @type {object} */ repo,
+  ) => call('listPullRequestHeads', { repo, base: 'dev', last: PULL_REQUESTS_LAST });
+
   return {
     /**
-     * Read every repository. Returns a Map in the order of `repos`.
+     * Read every repository's whole fact set (the PMON-M4 read, four calls per
+     * repository). Returns a Map in the order of `repos`.
      *
      * @param {string[]} repos repository specs
      * @returns {Promise<Map<string, RepoFetch>>}
      */
     async fetchRepos(repos) {
-      /** @type {Map<string, RepoFetch>} */
-      const out = new Map();
-      if (repos.length === 0) return out;
-      const refs = repos.map(spec => ({ spec, repo: { provider: FORGE, ...parseRepo(spec, defaultOwner) } }));
-      const provider = await chooseProvider(/** @type {any} */ (refs[0]).repo);
-      const call = (/** @type {string} */ method, /** @type {object} */ args) =>
-        ctx.invokeService(FORGE_INTERFACE, provider, method, args);
-      // Every call of the refresh at once: the provider batches them.
-      const read = await Promise.all(
-        refs.map(async ({ spec, repo }) => {
-          const settled = await Promise.allSettled([
-            call('getBranches', { repo, names: ['agents'] }),
-            call('compareRefs', { repo, base: 'dev', head: 'agents' }),
-            call('listBranches', { repo, prefix: BRANCH_PREFIX, first: BRANCHES_FIRST, compareTo: 'dev' }),
-            call('listPullRequestHeads', { repo, base: 'dev', last: PULL_REQUESTS_LAST }),
-          ]);
-          const failures = settled.flatMap(s => (s.status === 'rejected' ? [s.reason] : []));
-          return { spec, settled, failures };
-        }),
+      const read = await readAll(
+        repos,
+        false,
+        (call, repo) => [
+          call('getBranches', { repo, names: ['agents'] }),
+          call('compareRefs', { repo, base: 'dev', head: 'agents' }),
+          call('listBranches', { repo, prefix: BRANCH_PREFIX, first: BRANCHES_FIRST, compareTo: 'dev' }),
+          pullRequestsCall(call, repo),
+        ],
+        ([tips, comparison, branches, pulls]) => factsFrom(tips, comparison, branches, pulls),
       );
-      for (const { failures } of read) {
-        const fatal = failures.find(err => !PER_REPOSITORY_CODES.includes(codeOf(err)));
-        if (fatal) throw new ForgeReadError(messageOf(fatal), codeOf(fatal));
-      }
-      for (const { spec, settled, failures } of read) {
-        if (failures.length > 0) {
-          out.set(spec, { facts: null, errors: [...new Set(failures.map(messageOf))] });
-          continue;
-        }
-        const [tips, comparison, branches, pulls] = settled.map(s =>
-          s.status === 'fulfilled' ? s.value : null,
-        );
-        out.set(spec, { facts: factsFrom(tips, comparison, branches, pulls), errors: [] });
-      }
-      return out;
+      return new Map([...read].map(([spec, { value, errors }]) => [spec, { facts: value, errors }]));
+    },
+
+    /**
+     * Read only the pull requests into `dev` of every repository, with their
+     * head's checks (PMON-M6: the Git-visible facts come from the repository
+     * state fetcher). Returns a Map in the order of `repos`, each the `prs`
+     * field of the GraphQL node (`{ nodes }`), or null with the errors when
+     * the provider had none for it.
+     *
+     * @param {string[]} repos repository specs
+     * @returns {Promise<Map<string, { prs: { nodes: any[] } | null, errors: string[] }>>}
+     */
+    async fetchPullRequests(repos) {
+      const read = await readAll(
+        repos,
+        true,
+        (call, repo) => [pullRequestsCall(call, repo)],
+        ([pulls]) => factsFrom(null, null, null, pulls).prs,
+      );
+      return new Map([...read].map(([spec, { value, errors }]) => [spec, { prs: value, errors }]));
     },
   };
 }

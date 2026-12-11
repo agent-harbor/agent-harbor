@@ -25,7 +25,7 @@ and (c) lay out the exact commands the live procedure runs.
 **Selected goal**: turn the existing prose spec at
 `specs/CLI-FS-Snapshot-Provider-Selection.md` (63 lines) into a
 milestone file at
-`specs/CLI-FS-Snapshot-Provider-Selection.milestones.org`.
+`milestones/cli-fs-snapshot-provider-selection.milestones.org`.
 
 **Why this goal.**
 
@@ -57,7 +57,7 @@ already-done by the time live verification runs):
 ```bash
 ah plan --iterations=auto \
   --related-spec=specs/CLI-FS-Snapshot-Provider-Selection.md \
-  --directory=specs/Public \
+  --output=milestones/cli-fs-snapshot-provider-selection.milestones.org \
   "Decompose the snapshot-provider selection algorithm documented at
    specs/CLI-FS-Snapshot-Provider-Selection.md into milestones
    for an ah-cli refactor that consolidates the provider-selection
@@ -72,10 +72,10 @@ rounds can ground their findings on real files.
 
 ## 3. Expected outputs
 
-| Artefact       | Path                                                      | Notes                                                                                |
-| -------------- | --------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| Milestone file | `specs/CLI-FS-Snapshot-Provider-Selection.milestones.org` | Inferred from the goal text (kebab-cased per the IP-M3 rule).                        |
-| Exit code      | `0` when the agent reports a clean milestone file         | A non-zero exit indicates the agent itself failed (provider error, abort, or crash). |
+| Artefact       | Path                                                           | Notes                                                                                |
+| -------------- | -------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| Milestone file | `milestones/cli-fs-snapshot-provider-selection.milestones.org` | The path given with `--output`.                                                      |
+| Exit code      | `0` when the agent reports a clean milestone file              | A non-zero exit indicates the agent itself failed (provider error, abort, or crash). |
 
 If the agent decides to record outstanding concerns it does so in the
 produced milestone file's `Known issues` section; that decision lives
@@ -90,7 +90,7 @@ following hold:
    violations:
 
    ```bash
-   ah lint specs/CLI-FS-Snapshot-Provider-Selection.milestones.org
+   ah lint milestones/cli-fs-snapshot-provider-selection.milestones.org
    ```
 
 2. **`ah plan` exit code is 0**. A non-zero exit indicates the agent
@@ -137,7 +137,7 @@ daemon set up per section 5.
    produces the file from scratch):
 
    ```bash
-   test ! -e specs/CLI-FS-Snapshot-Provider-Selection.milestones.org
+   test ! -e milestones/cli-fs-snapshot-provider-selection.milestones.org
    ```
 
 3. **Start the daemon** in another terminal (or rely on

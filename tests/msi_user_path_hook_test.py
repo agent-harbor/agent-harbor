@@ -15,7 +15,7 @@ Karadjov, 2026-11-25: "Fix the per-machine Path component").
 
 electron-builder's `msi` target compiles one fixed WiX template, so the entry
 is spliced into the generated `project.wxs` by the `msiProjectCreated` hook,
-`electron-app/build-resources/msiWinFsp.cjs`, beside the WinFsp check. These
+`electron-app/build-resources/msiProject.cjs`, beside the WinFsp check. These
 cases run the real hook under node on a `project.wxs` and parse the result as
 XML. They check:
 
@@ -64,7 +64,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-HOOK = ROOT / "electron-app" / "build-resources" / "msiWinFsp.cjs"
+HOOK = ROOT / "electron-app" / "build-resources" / "msiProject.cjs"
 WIX_NS = "http://wixtoolset.org/schemas/v4/wxs"
 NS = {"w": WIX_NS}
 
@@ -99,7 +99,17 @@ PROJECT_WXS = f"""<?xml version="1.0" encoding="UTF-8"?>
 
 
 def run_hook(path: Path) -> subprocess.CompletedProcess[str]:
-    """Run the hook's default export on `path`, as electron-builder does."""
+    """Run the hook's default export on `path`, as electron-builder does.
+
+    The hook also adds the package guard, whose DLL it requires
+    (AH_MSI_GUARD_DLL); a placeholder file beside the project stands in for
+    the built ah_msi_guard.dll, whose content the hook does not read
+    (tests/windows_update_contract_test.py covers the guard).
+    """
+    dll = path.parent / "ah_msi_guard.dll"
+    if not dll.exists():
+        dll.write_bytes(b"MZ")
+    env = dict(os.environ, AH_MSI_GUARD_DLL=str(dll))
     script = (
         "const hook = require(process.argv[1]);"
         "Promise.resolve(hook.default(process.argv[2]))"
@@ -107,6 +117,7 @@ def run_hook(path: Path) -> subprocess.CompletedProcess[str]:
     )
     return subprocess.run(
         ["node", "-e", script, str(HOOK), str(path)],
+        env=env,
         capture_output=True,
         text=True,
         check=False,

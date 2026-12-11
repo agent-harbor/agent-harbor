@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The proxy's **first-response `ah agent monitor` bootstrap**, end to end
+//! The proxy's **first-response `ah agent notifications` bootstrap**, end to end
 //! through the real transparent-capture MITM against a fake upstream provider
 //! (`specs/Agent-Notification-Channel.md` § "Proxy first-response monitor
 //! bootstrap"; milestone M9 of
@@ -865,7 +865,7 @@ fn assert_bootstrap_turn(message: &Value, spec: &MonitorBootstrapSpec, declared:
     assert!(
         spec.command.contains("agent monitor")
             && spec.command.contains(&format!("--session={SESSION}")),
-        "the call runs ah agent monitor bound to the session: {}",
+        "the call runs ah agent notifications bound to the session: {}",
         spec.command
     );
     assert_input_satisfies_schema(&call["input"], declared);

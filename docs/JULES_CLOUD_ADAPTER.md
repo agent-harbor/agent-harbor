@@ -161,7 +161,8 @@ const result = await jules.submitTask({
   parallel: 5, // Run 5 parallel attempts
 });
 
-// Jules will try 5 different approaches and you can pick the best one
+// Jules starts 5 sessions; result.sessionIds lists all of them, and
+// status, results and pull work per session id. Pick the best one.
 ```
 
 ### Error Handling
@@ -239,9 +240,13 @@ Submit a new coding task to Jules cloud.
 - `options.repo` (string, required): Repository identifier (e.g., "username/repo")
 - `options.prompt` (string, required): Task description/prompt
 - `options.branch` (string, optional): Branch name (auto-generated if not specified)
-- `options.parallel` (number, optional): Number of parallel attempts (default: 1)
+- `options.parallel` (number, optional): Number of parallel sessions, at most 5 (default: 1)
 
-**Returns**: `TaskSubmitResult` with session ID and initial status
+**Returns**: `TaskSubmitResult` with the session ids and initial status. With `parallel: N`,
+Jules starts N sessions for the same task: `sessionIds` lists every one (one entry when N is
+1), and `sessionId` is the first. Each is an ordinary cloud session; the user picks the best
+one. The rule is in
+[Jules-Cloud.md § Agent Harbor Integration Strategy](../specs/3rd-Party-Agents/Jules-Cloud.md#agent-harbor-integration-strategy).
 
 **Throws**: `CloudCodingAgentError` if submission fails
 
@@ -352,7 +357,7 @@ jules remote new --repo <repo> --session "<prompt>" [--parallel N]
 
 - `--repo`: Repository name (e.g., "username/repo")
 - `--session`: Task prompt/description
-- `--parallel`: Number of parallel attempts (optional)
+- `--parallel`: Number of parallel sessions, at most 5 (optional)
 
 **Output**:
 

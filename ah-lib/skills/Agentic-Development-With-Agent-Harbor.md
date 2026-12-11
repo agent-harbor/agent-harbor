@@ -53,10 +53,10 @@ session=$(ah session new --branch "$branch" --role implementation \
 # 3. Watch it without polling: start this ONCE, under your harness's
 #    background-stream facility, never as a foreground call you wait on.
 #    Outside a session, watch the launched session (below); inside one, run
-#    `ah agent monitor` with no --session -- events about your launches go to
+#    `ah agent notifications` with no --session -- events about your launches go to
 #    your own queue. It reports defects confirmed below and the session's end,
 #    not each turn: read a turn's result with `ah session report`.
-ah agent monitor --session "$session"
+ah agent notifications --session "$session"
 
 # 4. Talk to it, as many times as you like.
 ah session prompt "$session" "Read the auth crate and summarize the token refresh path."
@@ -75,7 +75,7 @@ a local capability; a session on another machine takes its prompt up front
 ### Rules that cost the most when broken
 
 1. **Do not poll.** A working session and a wedged one look identical from
-   outside. Start `ah agent monitor` once, in the background, and act on what it
+   outside. Start `ah agent notifications` once, in the background, and act on what it
    delivers. Unless your first turn carries Agent Harbor's `[Agent Harbor]`
    note that it started one for you (a proxied Claude Code launch), nothing
    starts it for you. Its silence means healthy only where a
@@ -102,14 +102,14 @@ a local capability; a session on another machine takes its prompt up front
 
 ### Topic map
 
-| Page                                                                            | Governs                                                                                                                         |
-| :------------------------------------------------------------------------------ | :------------------------------------------------------------------------------------------------------------------------------ |
-| [Phase Workflows](agentic-development/Phase-Workflows.md)                       | `ah research`, `ah spec`, `ah plan`, `ah implement`: what each automates, its artifacts, gate and `--loop` modes                |
-| [Sessions](agentic-development/Sessions.md)                                     | Workspaces, launching a session (empty start, `--non-interactive`, `--detach`, `--role`, launcher choice), the driving commands |
-| [Forking and Fan-Out](agentic-development/Forking-And-Fan-Out.md)               | Forking a session from outside and yourself from inside; `ah session children` / `tree` and how to read them                    |
-| [Notifications](agentic-development/Notifications.md)                           | `ah agent monitor`: starting it, the event kinds, end of stream, `--since`, trust, slow threshold, answers after compaction     |
-| [Confirmed Issues](agentic-development/Confirmed-Issues.md)                     | `ah agent issue confirmed` / `withdrawn` / `show`, from inside a session                                                        |
-| [Observing Runs](agentic-development/Observing-Runs.md)                         | `ah session report` and its signals, diverting and raising logs, `ah review` panes, recordings                                  |
-| [Liveness and Failure Modes](agentic-development/Liveness-And-Failure-Modes.md) | Progress signals vs liveness, telling rate limits, credential and network faults apart                                          |
-| [Remote Executors](agentic-development/Remote-Executors.md)                     | `ah executor`, capability matching, entitlement, launching remotely and its limits                                              |
-| [Cleanup and Resources](agentic-development/Cleanup-And-Resources.md)           | Stopping sessions, releasing branches, reaping leftovers, the private tmux socket                                               |
+| Page                                                                            | Governs                                                                                                                           |
+| :------------------------------------------------------------------------------ | :-------------------------------------------------------------------------------------------------------------------------------- |
+| [Phase Workflows](agentic-development/Phase-Workflows.md)                       | `ah research`, `ah spec`, `ah plan`, `ah implement`: what each automates, its artifacts, gate and `--loop` modes                  |
+| [Sessions](agentic-development/Sessions.md)                                     | Workspaces, launching a session (empty start, `--non-interactive`, `--detach`, `--role`, launcher choice), the driving commands   |
+| [Forking and Fan-Out](agentic-development/Forking-And-Fan-Out.md)               | Forking a session from outside and yourself from inside; `ah session children` / `tree` and how to read them                      |
+| [Notifications](agentic-development/Notifications.md)                           | `ah agent notifications`: starting it, the event kinds, end of stream, `--since`, trust, slow threshold, answers after compaction |
+| [Confirmed Issues](agentic-development/Confirmed-Issues.md)                     | `ah agent issue confirmed` / `withdrawn` / `show`, from inside a session                                                          |
+| [Observing Runs](agentic-development/Observing-Runs.md)                         | `ah session report` and its signals, diverting and raising logs, `ah review` panes, recordings                                    |
+| [Liveness and Failure Modes](agentic-development/Liveness-And-Failure-Modes.md) | Progress signals vs liveness, telling rate limits, credential and network faults apart                                            |
+| [Remote Executors](agentic-development/Remote-Executors.md)                     | `ah executor`, capability matching, entitlement, launching remotely and its limits                                                |
+| [Cleanup and Resources](agentic-development/Cleanup-And-Resources.md)           | Stopping sessions, releasing branches, reaping leftovers, the private tmux socket                                                 |

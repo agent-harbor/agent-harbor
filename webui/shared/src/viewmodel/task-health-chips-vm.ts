@@ -9,10 +9,9 @@
  *
  * - **N halts prevented** — the count of prevented halts the session's host
  *   published (`specs/Prevented-Halts-Metric.md` PHM-AREQ1: computed once, in
- *   the daemon or the session's host, and displayed here). Clicking it
- *   deep-links into the Session Analytics session view (the destination screen
- *   lands in SA M5 — this module only produces the navigation intent / route
- *   seam).
+ *   the daemon or the session's host, and displayed here). Clicking it opens
+ *   the halts popup (SVSB-AREQ19): the published leaves by name, whose last
+ *   row, `Open analytics`, deep-links into the Session Analytics session view.
  * - **N changes recorded · S MB** — the session's recorded-change count
  *   (filesystem snapshots, one per top-level tool execution) and the disk they
  *   consume (`specs/Session-Analytics.md`). Clicking it opens the
@@ -27,6 +26,9 @@
  * and styling belong in the View layer.
  */
 
+import type { PreventedHaltLeafTable } from '@agent-harbor/rest-client';
+
+import { haltsPopupRows, type HaltsPopupRow, type PublishedLeaf } from './halts-popup-vm.js';
 import { formatSnapshotSize } from './snapshot-vm.js';
 
 // =============================================================================
@@ -80,6 +82,30 @@ export function readPreventedHaltsPublication(event: unknown): number | undefine
   const count: unknown = event.count;
   if (typeof count !== 'number' || !Number.isFinite(count) || count < 0) return undefined;
   return count;
+}
+
+/**
+ * The leaves a session event publishes (`SessionPreventedHaltsEvent.leaves`:
+ * keys and counts), or `undefined` when the event is not a prevented-halts
+ * publication. A publication without the field (written before the leaves)
+ * publishes none. An entry whose key is not a string or whose count is not a
+ * finite positive number is dropped, so a malformed entry never shows as a
+ * row.
+ *
+ * Like {@link readPreventedHaltsPublication}, it only reads what the host
+ * published: the popup's rows come from these and the server's leaf table.
+ */
+export function readPreventedHaltsLeaves(event: unknown): PublishedLeaf[] | undefined {
+  if (readPreventedHaltsPublication(event) === undefined) return undefined;
+  const leaves: unknown = (event as { leaves?: unknown }).leaves;
+  if (!Array.isArray(leaves)) return [];
+  return leaves.flatMap((entry: unknown): PublishedLeaf[] => {
+    if (entry === null || typeof entry !== 'object') return [];
+    const { leaf, count } = entry as { leaf?: unknown; count?: unknown };
+    if (typeof leaf !== 'string' || typeof count !== 'number') return [];
+    if (!Number.isFinite(count) || count <= 0) return [];
+    return [{ leaf, count }];
+  });
 }
 
 // =============================================================================
@@ -165,9 +191,22 @@ export interface ChangesRecordedChipVM extends HealthChipVM {
   diskLabel: string;
 }
 
+/**
+ * The halts chip additionally carries the halts popup it opens
+ * (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ19, § Halts popup).
+ */
+export interface HaltsPreventedChipVM extends HealthChipVM {
+  /**
+   * The popup's rows (`halts-popup-vm`): the published leaves named from the
+   * server's leaf table, `Open analytics` last. Its `Open analytics` row
+   * activates {@link HealthChipVM.nav}, where the chip itself used to go.
+   */
+  popupRows: HaltsPopupRow[];
+}
+
 /** The full set of Task Details header health chips. */
 export interface TaskHealthChips {
-  haltsPrevented: HealthChipVM;
+  haltsPrevented: HaltsPreventedChipVM;
   changesRecorded: ChangesRecordedChipVM;
 }
 
@@ -181,6 +220,16 @@ export interface TaskHealthChipsInput {
    * here: PHM-AREQ1 keeps the one computation in the daemon / session host.
    */
   preventedHalts: number;
+  /**
+   * The non-zero leaves the same publication carried
+   * (`SessionPreventedHaltsEvent.leaves`), held as received; none when absent.
+   */
+  preventedHaltLeaves?: readonly PublishedLeaf[];
+  /**
+   * The leaf names `GET /api/v1/analytics/prevented-halt-leaves` served;
+   * absent while it has not arrived (the popup then lists keys).
+   */
+  leafTable?: PreventedHaltLeafTable;
   /** Number of recorded changes (filesystem snapshots) the session holds. */
   changesRecorded: number;
   /** On-disk bytes the recorded changes consume (nominal footprint). */
@@ -225,6 +274,7 @@ export function deriveTaskHealthChips(input: TaskHealthChipsInput): TaskHealthCh
       label: formatHaltsPreventedLabel(halts),
       nav: haltsPreventedNavIntent(input.sessionId),
       testId: 'task-health-chip-halts-prevented',
+      popupRows: haltsPopupRows(input.preventedHaltLeaves ?? [], input.leafTable),
     },
     changesRecorded: {
       icon: 'changes-recorded',

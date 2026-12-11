@@ -12,7 +12,7 @@
 //! session's queued events to the next upstream response, at a structured-item
 //! boundary. The launcher decides the tier from the agent's capability record
 //! and hands the proxy one [`ProxyNoteSpec`] per such session — and per
-//! `native-stream` session, as the fallback until its own `ah agent monitor`
+//! `native-stream` session, as the fallback until its own `ah agent notifications`
 //! attaches. A `native-hook` session is never handed one. The note and the
 //! monitor share reader positions, so neither replays what the other
 //! delivered.

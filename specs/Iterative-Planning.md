@@ -66,26 +66,27 @@ consistent.
 
 ## Flags
 
-| Flag                        | Default            | Description                                                                                                                                                                                                   |
-| --------------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--iterations {1\|auto\|N}` | `auto`             | Iteration policy. `1` = draft only, no review. `auto` = the agent reviews and refines until it judges the milestone file clean. `N` = exactly N review-and-fix cycles followed by one final review-only pass. |
-| `--output PATH`             | inferred           | Where to write the milestone file. See "Output path" below.                                                                                                                                                   |
-| `--directory DIR`           | `milestones`       | When `--output` is not given, the directory the inferred path falls under.                                                                                                                                    |
-| `--related-spec PATH`       | none, repeatable   | Spec file(s) the planner should treat as pre-identified relevant context. The discovery phase still runs, but these are reported as already in-scope.                                                         |
-| `--from-spec PATH`          | none               | Treat the given specification document as the primary planning source. The planner derives the milestone file from this document plus its discovery findings.                                                 |
-| `--service NAME`            | configured default | Which LLM provider runs the planning agent. See `ah-cli/src/provider_discovery.rs`.                                                                                                                           |
-| `--no-final-review`         | off                | In `auto` and `<N>` modes, skip the final review-only pass. Reduces token cost; loses the safety net for the last fix batch.                                                                                  |
-| `--dry-run`                 | off                | Parse flags, infer the output path, and exit without launching the agent. Useful for verifying the inferred path.                                                                                             |
+| Flag                        | Default            | Description                                                                                                                                                                                           |
+| --------------------------- | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--iterations {1\|auto\|N}` | `auto`             | Iteration policy. `1` = draft only, no review. `auto` = generate, then refine until the plan passes its coherence gate. `N` = exactly N review-and-fix cycles followed by one final review-only pass. |
+| `--output PATH`             | inferred           | Where to write the milestone file. See "Output path" below.                                                                                                                                           |
+| `--directory DIR`           | `milestones`       | When `--output` is not given, the directory the inferred path falls under.                                                                                                                            |
+| `--related-spec PATH`       | none, repeatable   | Spec file(s) the planner should treat as pre-identified relevant context. The discovery phase still runs, but these are reported as already in-scope.                                                 |
+| `--from-spec PATH`          | none               | Treat the given specification document as the primary planning source. The planner derives the milestone file from this document plus its discovery findings.                                         |
+| `--service NAME`            | configured default | Which LLM provider runs the planning agent. See `ah-cli/src/provider_discovery.rs`.                                                                                                                   |
+| `--no-final-review`         | off                | In `auto` and `<N>` modes, skip the final review-only pass. Reduces token cost; loses the safety net for the last fix batch.                                                                          |
+| `--dry-run`                 | off                | Parse flags, infer the output path, and exit without launching the agent. Useful for verifying the inferred path.                                                                                     |
 
 The `--iterations` flag accepts:
 
 - The literal string `1` — equivalent to "draft only, no review"
-- The literal string `auto` — the agent decides when to stop
+- The literal string `auto` — generate, then refine until the plan passes its
+  coherence gate ([Command shape](#command-shape-new--refine))
 - Any positive integer — exactly N review-and-fix cycles plus one final
   review-only pass
 
-The string `0` is rejected. There is no separate cap flag; under `auto`
-the agent decides when further review won't help.
+The string `0` is rejected. There is no separate cap flag: a capped run is
+`N`.
 
 ## Output path
 
@@ -209,8 +210,10 @@ The agent orchestrates Discovery → Draft → Review → Fix → FinalReview �
 Report itself, using its built-in Read/Edit/Write/Bash/Task tools. It
 decides when to stop iterating per the policy embedded in the prompt
 (based on the `--iterations` value): no external loop driver, no REST
-sub-session routing, no dispatcher for the `new` path — the `refine` path
-adds the agentic runtime described above when a converged plan is required.
+sub-session routing, no dispatcher for the `new` path. Under `--iterations
+auto` the generation is followed by `ah plan refine --until-converged` on the
+plan it produced, so the command ends only when the plan has passed its
+coherence gate or the refinement has stopped short of it.
 
 The response shape is the standard `CreateTaskResponse`: a task id, a
 session id, and links. The user can subscribe to the task's event
@@ -230,13 +233,17 @@ command itself does not call `git`.
 
 ## Exit codes
 
-- `0` — agent ran to completion and produced the milestone file
+- `0` — agent ran to completion and produced the milestone file; under
+  `auto`, the plan also passed its coherence gate
 - `1` — goal-input error (empty prompt, malformed flags, conflicting
   output paths)
 - `3` — agent dispatch failure (LLM provider unreachable, daemon
   rejected the task request)
 - `4` — output-path conflict the user did not resolve (a file exists
   at the target path and `--force` was not given)
+- `5` — under `auto`, refinement stopped before the plan passed its
+  coherence gate; the milestone file is written and the plan-refinement
+  ledger (`ah plan status`) lists what the gate still fails on
 
 Anything outside the happy path (the agent aborts mid-session, the
 produced milestone is incomplete, the lint pass fails) is the user's

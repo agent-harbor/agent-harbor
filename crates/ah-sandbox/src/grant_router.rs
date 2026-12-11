@@ -45,7 +45,8 @@ use std::fmt;
 
 use crate::conformance::{
     AcceptedSuite, ConformanceOs, ConformanceResult, DemonstratedDenial, IsolationMechanism,
-    SignatureRefusal, THIRD_PARTY_PROFILE_NAME, UnixMillis, UnverifiedArtifact, VerifiedArtifact,
+    SignatureRefusal, THIRD_PARTY_PROFILE_NAME, THIRD_PARTY_PROFILE_V2_VERSION, ThirdPartyProfile,
+    UnixMillis, UnverifiedArtifact, VerifiedArtifact,
 };
 
 // ---------------------------------------------------------------------------
@@ -113,17 +114,122 @@ impl fmt::Display for GenericProfile {
     }
 }
 
-/// What the session asked to run under.
+/// What the confinement is to run under.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ProfileSelection {
-    /// The named, versioned third-party profile.
+    /// The named, versioned third-party profile `third_party_native_minimal_v1`: the
+    /// profile of every session under a third-party grant.
     ThirdPartyNativeMinimal {
         /// The version asked for. Matched **exactly** against the artifact's
         /// `profile_version`.
         version: String,
     },
+    /// `third_party_native_minimal_v2`, for the confinement of an approved department
+    /// SaaS connector call only.
+    ///
+    /// Carries an [`ApprovedConnectorCallSelection`], which has no public constructor:
+    /// the only producer is [`select_third_party_confinement`] for a
+    /// [`ConfinementSubject::ApprovedConnectorCall`] that binds a connector credential.
+    /// So no configuration value, and no caller choosing for a session, can ask for
+    /// `_v2` (`specs/Sandbox-Profiles.md` § "Named, versioned confinement profiles", the
+    /// M8 note: "nothing in configuration selects `_v2`").
+    ThirdPartyNativeMinimalV2(ApprovedConnectorCallSelection),
     /// A generic profile type. Rejected unless aliased.
     Generic(GenericProfile),
+}
+
+/// The `_v2` selection, which only the grant router's own rule produces.
+///
+/// Private fields and no public constructor, for the same reason
+/// [`NativeRoutingWitness`] has them: "`_v2` only for an approved connector call's
+/// confinement" is then a statement about which values exist rather than about which
+/// callers remembered the rule. Unlike the witness it is `Clone`, because it is a
+/// request that still has to pass the gate, not a capability.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApprovedConnectorCallSelection {
+    /// The `_v2` version this build implements; matched exactly against the artifact.
+    version: String,
+    /// Private, unit-valued: blocks struct-literal construction outside this module.
+    _sealed: (),
+}
+
+impl ApprovedConnectorCallSelection {
+    /// The `_v2` version the gate will match against the artifact's `profile_version`.
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+}
+
+/// Whose confinement the grant router is choosing a profile for, under a third-party
+/// grant.
+///
+/// The router's rule (`specs/Sandbox-Profiles.md` § "Named, versioned confinement
+/// profiles", the M8 note; TPWI § "Department SaaS connector hosts through the
+/// out-of-uid broker", rule 7) is a function of exactly two facts, both carried here:
+/// whether the confinement is an approved call's, and whether the session's frozen
+/// binding list is empty. Never of the session's configuration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConfinementSubject {
+    /// The third-party-grant session itself: its agent, its tools and its connector MCP
+    /// servers. Always `_v1`, whatever connectors the session enables, so none of them
+    /// reaches the connector listener.
+    Session,
+    /// The confinement of one approved department SaaS connector call of a
+    /// third-party-grant session.
+    ApprovedConnectorCall {
+        /// The number of entries in the session's frozen binding list (TPWI rule 5),
+        /// as the REST server's own record of the session holds it.
+        frozen_binding_count: usize,
+    },
+}
+
+impl ConfinementSubject {
+    /// Whether this subject, and only this subject, gets `_v2`: an approved call of a
+    /// session whose frozen binding list is not empty.
+    ///
+    /// An approved call of a session that binds **no** connector credential gets `_v1`:
+    /// with no binding the connector broker service holds no table for it, so the
+    /// listener has nothing to serve it, and the rule grants `_v2` "only" to the
+    /// credential-binding case.
+    pub const fn needs_the_connector_listener(self) -> bool {
+        match self {
+            Self::Session => false,
+            Self::ApprovedConnectorCall {
+                frozen_binding_count,
+            } => frozen_binding_count > 0,
+        }
+    }
+
+    /// The profile the router's rule selects for this subject.
+    pub const fn profile(self) -> ThirdPartyProfile {
+        if self.needs_the_connector_listener() {
+            ThirdPartyProfile::MinimalV2
+        } else {
+            ThirdPartyProfile::MinimalV1
+        }
+    }
+}
+
+/// The grant router's rule choosing between `third_party_native_minimal_v1` and
+/// `third_party_native_minimal_v2` for a confinement under a third-party grant.
+///
+/// `_v2` for the confinement of an approved connector call whose session binds at least
+/// one connector credential, and `_v1` for everything else, every third-party-grant
+/// session itself included. This is the **only** producer of
+/// [`ProfileSelection::ThirdPartyNativeMinimalV2`]. Either selection must still pass
+/// [`gate_native_routing`] with a matching artifact of its own profile.
+pub fn select_third_party_confinement(subject: ConfinementSubject) -> ProfileSelection {
+    match subject.profile() {
+        ThirdPartyProfile::MinimalV1 => ProfileSelection::ThirdPartyNativeMinimal {
+            version: crate::conformance::THIRD_PARTY_PROFILE_VERSION.to_string(),
+        },
+        ThirdPartyProfile::MinimalV2 => {
+            ProfileSelection::ThirdPartyNativeMinimalV2(ApprovedConnectorCallSelection {
+                version: THIRD_PARTY_PROFILE_V2_VERSION.to_string(),
+                _sealed: (),
+            })
+        }
+    }
 }
 
 impl ProfileSelection {
@@ -133,6 +239,10 @@ impl ProfileSelection {
     /// version this build implements — which the gate then matches against the artifact.
     /// A name that is neither the third-party profile nor a generic type is `None`:
     /// an unknown profile is not a defaultable value.
+    ///
+    /// `third_party_native_minimal_v2` is `None` here too, deliberately: configuration
+    /// never selects `_v2` (`specs/Sandbox-Profiles.md`, the M8 note); only
+    /// [`select_third_party_confinement`] does, for an approved connector call.
     pub fn from_profile_name(name: &str) -> Option<Self> {
         if name == THIRD_PARTY_PROFILE_NAME {
             return Some(Self::ThirdPartyNativeMinimal {
@@ -317,6 +427,7 @@ impl fmt::Display for StrongerExecutor {
 pub struct NativeRoutingWitness {
     os: ConformanceOs,
     kernel_build: String,
+    profile: ThirdPartyProfile,
     profile_version: String,
     mechanism: IsolationMechanism,
     /// Private, unit-valued: blocks struct-literal construction from any other module
@@ -333,6 +444,13 @@ impl NativeRoutingWitness {
     /// The kernel build the gate matched on.
     pub fn kernel_build(&self) -> &str {
         &self.kernel_build
+    }
+
+    /// The named profile the gate matched on. A launcher applying the confinement must
+    /// apply exactly this profile: a `_v2` witness for an approved call's confinement, a
+    /// `_v1` witness for a session's.
+    pub const fn profile(&self) -> ThirdPartyProfile {
+        self.profile
     }
 
     /// The profile version the gate matched on.
@@ -416,9 +534,10 @@ pub enum GateRefusal {
     /// it, so the two stages stay distinguishable: a refusal credited to the wrong stage
     /// is a false claim about which check is load-bearing.
     Signature(SignatureRefusal),
-    /// `profile_name` is not the named third-party profile.
+    /// `profile_name` is not the name of the selected third-party profile.
     ProfileNameMismatch {
-        /// The only name the gate accepts.
+        /// The only name the gate accepts for this selection: `_v1`'s for a session (or
+        /// an aliased generic profile), `_v2`'s for an approved connector call.
         expected: &'static str,
         /// What the artifact said.
         found: String,
@@ -694,7 +813,8 @@ impl std::error::Error for GateRefusal {}
 ///
 /// # The fallback is a choice between two *stronger* places, never a downgrade
 ///
-/// On a refusal the policy's `fallbacks` are consulted in order. An empty list yields
+/// On a refusal the policy's `fallbacks` are consulted in order, except for a `_v2`
+/// selection (an approved connector call), which is refused outright. An empty list yields
 /// [`RoutingDecision::Refuse`] — the fail-closed direction — and because
 /// [`StrongerExecutor`] has no native member, no configuration of the policy can turn a
 /// refusal into a native run.
@@ -707,6 +827,13 @@ pub fn route_third_party_grant(
 ) -> RoutingDecision {
     match gate_native_routing(selection, artifact, policy, host, now) {
         Ok(witness) => RoutingDecision::Native(witness),
+        // An approved connector call that needs `_v2` and has no passing, matching `_v2`
+        // artifact is REFUSED before anything is sent: never run under `_v1`, outside the
+        // confinement, or elsewhere (TPWI § "Department SaaS connector hosts through the
+        // out-of-uid broker", rule 7). The fallback list is a session's, not a call's.
+        Err(refusal) if matches!(selection, ProfileSelection::ThirdPartyNativeMinimalV2(_)) => {
+            RoutingDecision::Refuse { refusal }
+        }
         Err(refusal) => match policy.fallbacks.first() {
             Some(executor) => RoutingDecision::FallBack {
                 refusal,
@@ -747,12 +874,22 @@ pub fn gate_native_routing(
     now: UnixMillis,
 ) -> Result<NativeRoutingWitness, GateRefusal> {
     // ---- 0. the selection ----
-    let wanted_version = match selection {
-        ProfileSelection::ThirdPartyNativeMinimal { version } => version.clone(),
+    //
+    // The selection fixes BOTH halves of the profile identity the artifact must match:
+    // the name (`_v1` or `_v2`) and the version. A generic alias names a `_v1` version
+    // only (`specs/Sandbox-Profiles.md`, the M8 note), so it resolves to `_v1`'s name
+    // whatever version it carries, and a `_v2` artifact can never satisfy it.
+    let (wanted_profile, wanted_version) = match selection {
+        ProfileSelection::ThirdPartyNativeMinimal { version } => {
+            (ThirdPartyProfile::MinimalV1, version.clone())
+        }
+        ProfileSelection::ThirdPartyNativeMinimalV2(call) => {
+            (ThirdPartyProfile::MinimalV2, call.version.clone())
+        }
         ProfileSelection::Generic(generic) => match policy.profile_aliases.get(generic) {
             // An alias re-points the selection and buys nothing else: every condition
             // below still runs, so an alias to a failing artifact is still a refusal.
-            Some(alias) => alias.profile_version.clone(),
+            Some(alias) => (ThirdPartyProfile::MinimalV1, alias.profile_version.clone()),
             None => {
                 return Err(GateRefusal::GenericProfileNotAliased {
                     requested: *generic,
@@ -778,9 +915,13 @@ pub fn gate_native_routing(
     // to `starts_with`, and the four mandatory fixture shapes for an identity comparison
     // (extension with and without a boundary, proper prefix, empty, case variant) are in
     // `tests/` for each of these four fields.
-    if fields.profile_name != THIRD_PARTY_PROFILE_NAME {
+    //
+    // The name compared is the SELECTED profile's, so a `_v1` artifact never satisfies a
+    // `_v2` selection and a `_v2` artifact never satisfies a `_v1` one: an artifact
+    // measured without the connector port cannot vouch for the profile that grants it.
+    if fields.profile_name != wanted_profile.name() {
         return Err(GateRefusal::ProfileNameMismatch {
-            expected: THIRD_PARTY_PROFILE_NAME,
+            expected: wanted_profile.name(),
             found: fields.profile_name.clone(),
         });
     }
@@ -886,6 +1027,7 @@ pub fn gate_native_routing(
     Ok(NativeRoutingWitness {
         os: fields.os,
         kernel_build: fields.kernel_build.clone(),
+        profile: wanted_profile,
         profile_version: fields.profile_version.clone(),
         mechanism: suite.isolation_mechanism,
         _sealed: (),
@@ -2282,5 +2424,242 @@ mod tests {
         );
         assert_eq!(policy.accepted_suites, before_suites);
         assert_eq!(host, before_host);
+    }
+
+    // -----------------------------------------------------------------------
+    // Department SaaS Connectors M8: `_v2` for an approved connector call only
+    // -----------------------------------------------------------------------
+
+    use crate::conformance::{THIRD_PARTY_PROFILE_V2_NAME, THIRD_PARTY_PROFILE_V2_VERSION};
+
+    /// A passing artifact of `profile`, otherwise identical to [`artifact_for`]'s.
+    fn artifact_of(profile: ThirdPartyProfile) -> SandboxConformanceArtifact {
+        let mut artifact = artifact_for(ConformanceOs::Linux);
+        artifact.profile_name = profile.name().to_string();
+        artifact.profile_version = profile.version().to_string();
+        artifact
+    }
+
+    fn approved_call(frozen_binding_count: usize) -> ConfinementSubject {
+        ConfinementSubject::ApprovedConnectorCall {
+            frozen_binding_count,
+        }
+    }
+
+    /// The router's rule (Sandbox-Profiles.md, the M8 note; TPWI rule 7): `_v2` only for
+    /// an approved call of a session whose frozen binding list is not empty, `_v1` for
+    /// the session itself. Swept over binding counts on both sides of the boundary.
+    #[test]
+    fn an_approved_connector_call_that_binds_a_credential_selects_v2() {
+        for count in [1usize, 2, 7, usize::MAX] {
+            let selection = select_third_party_confinement(approved_call(count));
+            match &selection {
+                ProfileSelection::ThirdPartyNativeMinimalV2(call) => {
+                    assert_eq!(call.version(), THIRD_PARTY_PROFILE_V2_VERSION);
+                }
+                other => {
+                    panic!("{count} bindings: an approved call must select _v2, got {other:?}")
+                }
+            }
+            assert_eq!(approved_call(count).profile(), ThirdPartyProfile::MinimalV2);
+        }
+    }
+
+    /// The other half of the rule, and the half that keeps the connector listener away
+    /// from the session: the session's own confinement is `_v1`, and so is an approved
+    /// call of a session that binds no connector credential.
+    #[test]
+    fn a_third_party_session_selects_v1_and_never_v2() {
+        assert_eq!(
+            select_third_party_confinement(ConfinementSubject::Session),
+            named_selection()
+        );
+        assert_eq!(
+            ConfinementSubject::Session.profile(),
+            ThirdPartyProfile::MinimalV1
+        );
+        assert!(!ConfinementSubject::Session.needs_the_connector_listener());
+        // The boundary: zero bindings is `_v1`, one is `_v2` (the previous test).
+        assert_eq!(
+            select_third_party_confinement(approved_call(0)),
+            named_selection()
+        );
+        assert!(!approved_call(0).needs_the_connector_listener());
+    }
+
+    /// Configuration never selects `_v2`: the configured name does not resolve, and a
+    /// generic alias resolves to `_v1`'s name whatever version it carries, so even an
+    /// alias naming `_v2`'s version is refused against a `_v2` artifact.
+    #[test]
+    fn configuration_never_selects_v2() {
+        assert_eq!(
+            ProfileSelection::from_profile_name(THIRD_PARTY_PROFILE_V2_NAME),
+            None
+        );
+        let aliased = policy_for(ConformanceOs::Linux).aliasing(
+            GenericProfile::Local,
+            GenericProfileAlias {
+                profile_version: THIRD_PARTY_PROFILE_V2_VERSION.to_string(),
+            },
+        );
+        let refusal = gate_native_routing(
+            &ProfileSelection::Generic(GenericProfile::Local),
+            Some(sign(&artifact_of(ThirdPartyProfile::MinimalV2))),
+            &aliased,
+            &host_for(ConformanceOs::Linux),
+            now(),
+        )
+        .expect_err("an alias must never stand for _v2");
+        assert_eq!(
+            refusal,
+            GateRefusal::ProfileNameMismatch {
+                expected: THIRD_PARTY_PROFILE_NAME,
+                found: THIRD_PARTY_PROFILE_V2_NAME.to_string(),
+            }
+        );
+        // The control: an alias naming `_v1`'s version admits `_v1`'s artifact.
+        let aliased_v1 = policy_for(ConformanceOs::Linux).aliasing(
+            GenericProfile::Local,
+            GenericProfileAlias {
+                profile_version: THIRD_PARTY_PROFILE_VERSION.to_string(),
+            },
+        );
+        let witness = gate_native_routing(
+            &ProfileSelection::Generic(GenericProfile::Local),
+            Some(sign(&artifact_of(ThirdPartyProfile::MinimalV1))),
+            &aliased_v1,
+            &host_for(ConformanceOs::Linux),
+            now(),
+        )
+        .expect("an alias to _v1 with a passing _v1 artifact is admitted");
+        assert_eq!(witness.profile(), ThirdPartyProfile::MinimalV1);
+    }
+
+    /// The exact match on `profile_name` (gate condition 2) keeps the two artifacts
+    /// apart: each artifact admits its own profile's selection and is refused for the
+    /// other's, naming the selected profile. The full 2x2, so the diagonal is the
+    /// positive control of the off-diagonal refusals.
+    #[test]
+    fn each_profile_is_admitted_only_by_its_own_artifact() {
+        let session = select_third_party_confinement(ConfinementSubject::Session);
+        let call = select_third_party_confinement(approved_call(1));
+        for (selection, selected) in [
+            (&session, ThirdPartyProfile::MinimalV1),
+            (&call, ThirdPartyProfile::MinimalV2),
+        ] {
+            for presented in ThirdPartyProfile::ALL {
+                let decision = gate_native_routing(
+                    selection,
+                    Some(sign(&artifact_of(*presented))),
+                    &policy_for(ConformanceOs::Linux),
+                    &host_for(ConformanceOs::Linux),
+                    now(),
+                );
+                if *presented == selected {
+                    let witness = decision.unwrap_or_else(|e| {
+                        panic!("a passing {presented} artifact must admit {selected}: {e}")
+                    });
+                    assert_eq!(witness.profile(), selected);
+                    assert_eq!(witness.profile_version(), selected.version());
+                } else {
+                    assert_eq!(
+                        decision.expect_err("the other profile's artifact must refuse"),
+                        GateRefusal::ProfileNameMismatch {
+                            expected: selected.name(),
+                            found: presented.name().to_string(),
+                        },
+                        "{presented} artifact presented for {selected}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A `_v2` artifact with `_v1`'s version (or the reverse) is still refused: the name
+    /// matches, and the version compare is the selected profile's own.
+    #[test]
+    fn a_v2_artifact_must_carry_the_v2_version() {
+        let call = select_third_party_confinement(approved_call(1));
+        let mut artifact = artifact_of(ThirdPartyProfile::MinimalV2);
+        artifact.profile_version = THIRD_PARTY_PROFILE_VERSION.to_string();
+        let refusal = gate_native_routing(
+            &call,
+            Some(sign(&artifact)),
+            &policy_for(ConformanceOs::Linux),
+            &host_for(ConformanceOs::Linux),
+            now(),
+        )
+        .expect_err("a _v2 artifact at _v1's version must refuse");
+        assert_eq!(refusal.id(), "third_party_native_profile_version_mismatch");
+    }
+
+    /// An approved call that needs `_v2` without a passing, matching `_v2` artifact is
+    /// REFUSED, even where the policy lists stronger executors for a session to fall
+    /// back to: never run under `_v1`, outside the confinement, or elsewhere (TPWI rule
+    /// 7). Every gate condition still applies to `_v2`, so a failing `_v2` artifact is
+    /// one of the cases.
+    #[test]
+    fn an_approved_call_without_a_passing_v2_artifact_is_refused_and_never_falls_back() {
+        let call = select_third_party_confinement(approved_call(1));
+        let mut with_fallback = policy_for(ConformanceOs::Linux);
+        with_fallback.fallbacks = StrongerExecutor::ALL.to_vec();
+        let mut failing = artifact_of(ThirdPartyProfile::MinimalV2);
+        failing.result = ConformanceResult::Fail;
+        let cases: Vec<(&str, Option<UnverifiedArtifact>, &str)> = vec![
+            (
+                "absent",
+                None,
+                "third_party_native_conformance_artifact_absent",
+            ),
+            (
+                "only a _v1 artifact",
+                Some(sign(&artifact_of(ThirdPartyProfile::MinimalV1))),
+                "third_party_native_profile_name_mismatch",
+            ),
+            (
+                "a failing _v2 artifact",
+                Some(sign(&failing)),
+                "third_party_native_conformance_result_not_pass",
+            ),
+        ];
+        for (case, artifact, id) in cases {
+            match route_third_party_grant(
+                &call,
+                artifact,
+                &with_fallback,
+                &host_for(ConformanceOs::Linux),
+                now(),
+            ) {
+                RoutingDecision::Refuse { refusal } => assert_eq!(refusal.id(), id, "{case}"),
+                other => panic!("{case}: an approved call must be refused, got {other:?}"),
+            }
+        }
+        // The positive control: the passing `_v2` artifact routes the call natively,
+        // under a `_v2` witness.
+        match route_third_party_grant(
+            &call,
+            Some(sign(&artifact_of(ThirdPartyProfile::MinimalV2))),
+            &with_fallback,
+            &host_for(ConformanceOs::Linux),
+            now(),
+        ) {
+            RoutingDecision::Native(witness) => {
+                assert_eq!(witness.profile(), ThirdPartyProfile::MinimalV2);
+            }
+            other => panic!("a passing _v2 artifact must admit the call, got {other:?}"),
+        }
+        // And the session's own routing is unchanged: the same policy falls a session
+        // back to its stronger executor, so the refusal above is the `_v2` rule and not
+        // a policy that cannot fall back.
+        assert!(matches!(
+            route_third_party_grant(
+                &select_third_party_confinement(ConfinementSubject::Session),
+                None,
+                &with_fallback,
+                &host_for(ConformanceOs::Linux),
+                now(),
+            ),
+            RoutingDecision::FallBack { .. }
+        ));
     }
 }

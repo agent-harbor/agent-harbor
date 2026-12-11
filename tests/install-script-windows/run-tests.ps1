@@ -14,6 +14,9 @@ if (-not $env:AH_PESTER_MODULE -or -not (Test-Path -LiteralPath $env:AH_PESTER_M
 Import-Module -Name $env:AH_PESTER_MODULE -MinimumVersion 5.7.1 -Force
 $config = New-PesterConfiguration
 $config.Run.Path = $PSScriptRoot
+# UpdateVerdictParity.Tests.ps1 needs a built ah-update-helper: it runs from
+# `just test-windows-update-verdict-parity`.
+$config.Run.ExcludePath = @(Join-Path $PSScriptRoot 'UpdateVerdictParity.Tests.ps1')
 $config.Run.Exit = $true
 $config.Output.Verbosity = if ($env:AH_PESTER_VERBOSITY) { $env:AH_PESTER_VERBOSITY } else { 'Normal' }
 Invoke-Pester -Configuration $config

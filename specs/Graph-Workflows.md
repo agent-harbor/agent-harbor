@@ -177,8 +177,15 @@ const result = await sdk.waitOperation(operation);
   execution gets the SDK token bound to its own operation, GW4, so a graph it
   starts — directly or through operations it creates, which inherit its
   nested-workflow path — is bounded by the run that invoked it; what that
-  token can do is in [Workflow runs](#workflow-runs)), sandboxed through `ah sandbox` whenever the
-  task's sessions are and refused when that is impossible; passes input as
+  token can do is in [Workflow runs](#workflow-runs)), under the sandbox the task's agents run
+  under: through `ah sandbox`, with the run's private directory writable and
+  the user session's `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` given to
+  the launcher (it takes its delegated cgroup scope from the user's service
+  manager), and refused when that is impossible. A task with no sandbox request runs its
+  agents under the launcher's default profile, `local`, and so its operations;
+  only a task asking for none (`sandbox.profile = "disabled"`, or a launch
+  envelope with the sandbox off) runs them on the host (_Approved 2026-12-02
+  by ZK (align operation_execution with the agent's sandbox in SBP-M4?)._); passes input as
   `AH_OPERATION_INPUT` and takes the result only from the JSON file
   `AH_OPERATION_OUTPUT` names; and enforces `timeoutSeconds`. Exiting 0 is not
   success on its own: the result is checked at the boundary (missing:
@@ -471,8 +478,9 @@ the same containment, lease and ambiguity rules as a server's own executor.
   against the digest; its own registration's program against the pinned
   digest), and runs the program exactly as a server's executor does: a fresh
   environment, a private home and run directory, `AH_OPERATION_INPUT` and
-  `AH_OPERATION_OUTPUT`, `ah sandbox` when the task is sandboxed and refused
-  when it cannot be, the timeout enforced. It answers with the outcome
+  `AH_OPERATION_OUTPUT`, `ah sandbox` under the sandbox the task's agents
+  run under (the host only for a task asking for none) and refused when it
+  cannot be, the timeout enforced. It answers with the outcome
   (`exited` with the parsed result, `failed`, `timed_out`, `output_invalid`,
   `asset_mismatch`, `not_started`, or `cancelled`) and the tails of stdout and
   stderr, which are recorded on the session as log data only. The command is
@@ -865,7 +873,13 @@ and every step signed for the run's organization).
   out: a `budget_exhausted` blocker names the unit, nothing more is admitted
   or decided, in-flight work only reports, and the run never converges.
   An unknown test, `until`, item list, carried value, deadline, correlation
-  or input blocks (`condition_unknown`) and never selects the false branch.
+  or input never selects the false branch. While any operand can still
+  change (a deadline or correlation still to arrive, an operation not yet
+  settled), it blocks (`condition_unknown`). When every operand is the run's
+  input or a settled result, it never can, and the run settles `failed` with
+  that `condition_unknown` as its error, keeping its operations' receipts.
+  ☐ Not built: an input-only unknown blocks today
+  ([GW18](../milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org)).
 - Script stdout is data/log output. Engine directives are interpreted only on
   explicitly trusted router channels, not arbitrary node output or trigger data.
   [status:implemented] for operations: an execution's stdout and stderr are
@@ -883,8 +897,13 @@ asset the definition lists — and `input`); `GET` lists a task's runs,
 `GET /{runId}` reads one with every node instance it materialized (in
 materialization order), `GET /{runId}/wait?timeoutMs=` holds until it
 settles, and `POST /{runId}/cancel` (`If-Match` its ETag) cancels it.
-Starting and cancelling are role-gated to `{manager, supervisor}`; reading is
-open to every session of the task. `GET /sdk` advertises
+`POST /{runId}/budget` (`If-Match` its ETag) raises a frozen run's
+`maxDurationSeconds` or `maxCostTokens`, within every ancestor's budget, and
+the run resumes; a run that is `blocked` is otherwise left by `cancel`
+(☐ not built:
+[GW18](../milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org)).
+Starting, cancelling and raising a budget are role-gated to
+`{manager, supervisor}`; reading is open to every session of the task. `GET /sdk` advertises
 `contracts.workflowRuns` (versions, lifecycle, the built-in gates) and
 `limits.workflowRuns`, `workflowRunInstances` and `workflowRunWaitMs`; both
 SDKs negotiate it (`startWorkflowRun`, `readWorkflowRun`, `listWorkflowRuns`,

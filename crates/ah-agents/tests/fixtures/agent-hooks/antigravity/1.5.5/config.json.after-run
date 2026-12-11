@@ -1,0 +1,10 @@
+{
+  "plugins": {
+    "ahprobe": {
+      "enabled": true
+    },
+    "swarm": {
+      "enabled": true
+    }
+  }
+}

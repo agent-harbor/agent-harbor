@@ -1,0 +1,16 @@
+---
+name: reviewer
+description: Reviews changes without editing them
+tools:
+- view
+- grep
+- glob
+- skill
+- task
+- web_fetch
+model: model-of-the-tier
+mcp-servers:
+- tracker
+---
+You review changes.
+Report each finding with a file and a line.

@@ -108,6 +108,12 @@ export interface PlannedSearch {
  * What the box sends for `text`: every scope, filter and text term in
  * canonical form (a sigil or `?key:` written out), in the order typed; a
  * pending `?` and the terms with an error are left out.
+ *
+ * An exclusion (`-draft`) is left out too, until the hub reads the language
+ * (backend work after SDS30): today's hub reads `q` as plain words, so
+ * `-draft` sent there would search for `draft`, the opposite of what was
+ * asked. Left out, the search finds more than was asked, never the
+ * opposite (specs/Hub-Synced-Session-Search.md, "What the box sends").
  */
 export function planSearch(text: string): PlannedSearch {
   const parsed = parseSessionSearchQuery(text);
@@ -115,6 +121,7 @@ export function planSearch(text: string): PlannedSearch {
   for (const term of parsed.terms) {
     if (term.type === 'scope' || term.type === 'filter') parts.push(term.canonical);
     else if (term.type === 'text') parts.push(term.text);
+    // `term.type === 'exclusion'`: not sent to today's hub (above).
   }
   return { parsed, query: parts.join(' ') };
 }

@@ -1,0 +1,70 @@
+#+TITLE: The app's WebUI error page offers none of the recovery actions the GUI spec lists (Restart WebUI, Open in Browser, Show Logs)
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: electron-app/src/main/index.ts, electron-app/src/main/ah-webui-subprocess.ts, specs/Agent-Harbor-GUI.md
+  :kind: divergence
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Harbor-GUI.md vs electron-app/src/main
+  :END:
+
+* Observed
+  specs/Agent-Harbor-GUI.md § "Error Recovery and Restart" (lines 217-224@0abed1535a):
+  "2. Health Check Failure: If subprocess is running but not responding: restart
+  subprocess ... 3. User Recovery Options: 'Restart WebUI' button in error UI;
+  'Open in Browser' fallback (launches system browser to localhost URL); 'Show
+  Logs' to display subprocess output". § "Crash Recovery" (line 194): "Show error
+  UI with restart option".
+
+  Code at 0abed1535a:
+  - The start-failure page (electron-app/src/main/index.ts, =loadWebUI=,
+    lines 655-675) is a =data:= URL with the error text and three
+    "Troubleshooting" lines ("Try running 'ah webui' from Terminal"); the
+    load-failure page (lines 696-706) shows only the error. Neither has a
+    button or link.
+  - =rg -n -i "open in browser|show logs|restart webui"= over electron-app/src
+    and webui/app/src (tests excluded) finds only the global shortcut's
+    comments (shortcuts.ts:9) and its handler (index.ts:1475). The application
+    menu (menu.ts) has no restart item.
+  - The renderer API =onWebuiStatusUpdate= / =requestWebuiStatus= exists in
+    electron-app/src/renderer/preload.ts:102-128, but nothing in webui/ uses it,
+    so no WebUI page shows a status or a restart control.
+  - =checkServerHealth= (ah-webui-subprocess.ts:165) is called only during
+    start (lines 365, 398); nothing probes a running server, so the "restart
+    when not responding" rule has no trigger.
+
+  The only user path to a restart is the global shortcut CmdOrCtrl+Shift+R,
+  which the 2026-11-18 decision (STL-M18) makes non-global.
+
+* Expected
+  The quoted § "Error Recovery and Restart" items 2 and 3: a failed or
+  unresponsive WebUI leaves the user a Restart, an Open in Browser fallback
+  and a way to see the subprocess output.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read =loadWebUI= in
+  index.ts, =startAhWebui=/=checkServerHealth= in ah-webui-subprocess.ts,
+  menu.ts, preload.ts, and the =rg= searches above. Unchanged at origin/agents
+  e7c6710207.
+
+* Suggested direction
+  Either add the three actions to the error pages (an IPC from the data: page
+  needs the preload, or a small local page like the Health window), or cut
+  items 2 and 3 from the spec. Since =ah webui= now only ensures the daemon
+  (see Related), "restart the subprocess" means re-running that ensure step,
+  which the spec rewrite should say.
+
+* Related
+  - issues/2026-10-22-the-gui-spec-still-describes-ah-webui-as-a-server-the-app-stops-on-quit.org
+  - issues/2026-10-22-the-gui-treats-the-normal-exit-of-ah-webui-as-a-crash.org
+  - milestones/2026-11-18-Slint-Tray-and-Launcher.milestones.org STL-M18 (shortcuts become in-app).
+
+* Confirmation
+  Not yet confirmed. Test idea: an Electron Playwright spec in
+  electron-app/tests/ that launches the unpackaged app with =AH_BINARY= pointing
+  at a script that exits 1 at once and no =WEBUI_URL=; assert the error page
+  has a "Restart WebUI" control (today: none), that activating it spawns the
+  binary again (count spawns via a marker file), and that "Open in Browser" and
+  "Show Logs" exist. One assertion per action; Linux and macOS.

@@ -1,0 +1,39 @@
+launch arguments:
+environment:
+files:
+managed-home settings merged key by key:
+report:
+  checkpointing | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: unsupported
+  compaction.threshold | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: no form documented
+  compaction.auto | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: no form documented
+  context-window | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: no form documented
+  max-turns | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: no form documented
+  headless-timeout | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: no form documented
+  session-retention-days | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: no form documented
+  prompt-history | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: no form documented
+  session-titles | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: no form documented
+  ask-user | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: `false` removes the `AskUserQuestion` tool
+  output-style | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: no form documented
+  context.read-other-agents | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: no form documented
+  disabled-tools web-fetch | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: `--disallowed-tools`, joined with the launcher's own list
+  subagent-delegation | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: `features.subagent`
+  web-search | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: no form documented
+  shell | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: no form documented
+  shell-timeout-secs | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: no form documented
+  tool-environment.inherit | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: no form documented
+  tool-environment.exclude | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: no form documented
+  additional-directories /opt/shared | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: no form documented
+  dangerous-command-guard | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: no form documented
+  ui.vim-mode | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: no form documented
+  ui.show-thinking | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: no form documented
+  ui.show-costs | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: no form documented
+  ui.tips | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: no form documented
+  ui.screen | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: no form documented
+  ui.transcript-detail | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: no form documented
+  agent-sandbox.enabled | unsupported | weakening: unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: unsupported
+  agent-sandbox.filesystem | unsupported | weakening: unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: unsupported
+  agent-sandbox.denied-paths | unsupported | weakening: unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: unsupported
+  agent-sandbox.network | unsupported | weakening: unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: unsupported
+  agent-sandbox.allowed-domains | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: unsupported
+  lsp.enabled | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: unsupported
+  lsp.servers.rust-analyzer | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: unsupported

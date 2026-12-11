@@ -1,0 +1,32 @@
+== interactive
+program <bin>/codex
+arg -c
+arg openai_base_url="http://127.0.0.1:9/v1"
+arg -c
+arg model_providers.agent_harbor={ name = "agent_harbor", base_url = "http://127.0.0.1:9/v1", env_key = "OPENAI_API_KEY", wire_api = "responses" }
+arg -c
+arg model_provider="agent_harbor"
+arg --dangerously-bypass-approvals-and-sandbox
+arg --no-alt-screen
+== prompt
+program sh
+arg -c
+arg prompt_file=$1; shift; agent_pid=; forward() { if [ -n "$agent_pid" ]; then kill -"$1" "$agent_pid" 2>/dev/null; fi; }; trap 'rm -f -- "$prompt_file"' EXIT; trap 'forward HUP' HUP; trap 'forward INT' INT; trap 'forward TERM' TERM; AH_AGENT_LAUNCHED_BY=$$ "$@" < "$prompt_file" & agent_pid=$!; while :; do wait "$agent_pid"; status=$?; if [ "$status" -gt 128 ] && kill -0 "$agent_pid" 2>/dev/null; then continue; fi; break; done; exit "$status"
+arg ah-codex-stdin-prompt
+arg <home>/.codex/agent-harbor-prompts/<uuid>.prompt
+arg <bin>/codex
+arg exec
+arg -c
+arg shell_environment_policy.inherit=all
+arg -c
+arg openai_base_url="http://127.0.0.1:9/v1"
+arg --dangerously-bypass-approvals-and-sandbox
+arg -c
+arg model_providers.agent_harbor_openai_http={ name = "Agent Harbor OpenAI HTTP", base_url = "http://127.0.0.1:9/v1", env_key = "OPENAI_API_KEY", wire_api = "responses" }
+arg -c
+arg model_provider="agent_harbor_openai_http"
+arg --disable
+arg responses_websockets
+arg --disable
+arg responses_websockets_v2
+arg -

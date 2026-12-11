@@ -1,0 +1,73 @@
+#+TITLE: CLI/db.md says "None of it exists yet", but AH_BUILD_CHANNEL and the ah health Local state build entry exist, in a layout other than db.md's example
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/health/local_state.rs= (=format_human=), =crates/ah-domain-types/build.rs=
+  :spec: =specs/CLI/db.md= "Surface status" note and "ah health: local state"
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - =AH_BUILD_CHANNEL= is read by the =ah-domain-types= build script and fails the build on any
+    value other than =release= or =dev= (crates/ah-domain-types/build.rs:8,
+    crates/ah-domain-types/src/build_channel/inputs.rs:24, 133@0abed1535a). DBISO-M1 is
+    =in_progress= ("code landed").
+  - =ah health= prints a Local state section (crates/ah-cli/src/health/mod.rs:349-524@0abed1535a).
+    Its build entry, from =format_human= (crates/ah-cli/src/health/local_state.rs:101-127@0abed1535a),
+    has the doc comment "in the layout of CLI/db.md § ah health: local state" but prints:
+
+  #+begin_example
+  Local state
+    build            dev, checkout 0123456789ab
+    migrations       ah-local-db/migrations              head 20261025000200  digest 85890555ae19…  (92 files)
+                     ah-notification-routing/migrations  head none  digest …
+  #+end_example
+
+    (the format pinned by =human_output_names_each_root_with_head_and_short_digest=, local_state.rs:185-199).
+    DBISO-M7 is =completed=.
+
+* Expected
+
+  specs/CLI/db.md:7-15@0abed1535a ("Surface status"): "... the build-time variable
+  =AH_BUILD_CHANNEL= and the =ah health= additions ... were approved ... None of it exists yet."
+
+  specs/CLI/db.md:194-196@0abed1535a ("ah health: local state"):
+
+  #+begin_example
+  Local state
+    build            release, genesis 20261027000001 (retired: 20260921000001), daemon schema 20261027000400 (digest 9c1e…)
+  #+end_example
+
+  i.e. one =build= line carrying the schema head and a 4-digit digest, where
+  specs/Local-State-Messages.md:157-166@0abed1535a ("=ah health=") says the build entry has
+  =migration_roots[]= per root and "The terminal shows the first 12 digits of the digest", which is
+  what the code does. db.md's status note and example should be updated to what landed (genesis
+  fields still pending with DBISO-M3), so the two specs and the code agree.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Code reading; =milestones/2026-10-24-Local-State-Isolation.milestones.org= (DBISO-M1 in_progress
+  with code landed, DBISO-M7 completed and naming =local_state.rs=). The =ah db repair= / =ah db
+  import= commands themselves are correctly absent (DBISO-M6 planned; listed in
+  =DOCUMENTED_BUT_UNIMPLEMENTED=, crates/ah-cli/tests/cli_doc_flag_parity.rs:568-572). Inferred from
+  code reading, not run.
+
+* Related
+
+  - =specs/Local-State-Messages.md= "=ah health=".
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah health= on any build: the Local state section exists and its layout differs from
+  db.md:194-201. =AH_BUILD_CHANNEL=bogus cargo build -p ah-domain-types= fails, which the db.md
+  status note says cannot happen yet.

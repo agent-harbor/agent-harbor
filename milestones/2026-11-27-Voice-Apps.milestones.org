@@ -363,10 +363,14 @@
 
 *** Deliverables
     - [ ] Validator, install handler and runtime handler; the voice source adapter; the voice caller adapter for Execution Profiles
+    - [ ] Arbitration of different triggers in one utterance (Voice-Apps.md § Arbitration): one arbitration per VAD segment, candidates verified in onset order, the first that passes starts the only session, the others' excerpts dropped
 
 *** Verification
     - test_name: voice_app_extension_install_and_trigger
       description: Installing the fixture Extension registers its triggers; a fixture utterance starts a session under its narrowed profile; disabling stops acceptance
+      status: pending
+    - test_name: voice_app_one_utterance_two_triggers_starts_one_session
+      description: With the Manager's leader trigger and a fixture app's phrase trigger both registered, a fixture utterance "<leader>, start the <phrase> game" through a real hub starts exactly one session, the Manager's, whose request contains the phrase; the app's excerpt is dropped and no second session starts. Control: the phrase alone starts the app's session
       status: pending
 
 ** VA-I4: [setup]: plan, approval, owned resources, rollback

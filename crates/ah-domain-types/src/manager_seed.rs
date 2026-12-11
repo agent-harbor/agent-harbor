@@ -205,6 +205,48 @@ pub fn seed_tool_use_id(step: usize, call: usize) -> String {
     format!("{SEED_TOOL_USE_ID_PREFIX}{step}_{call}")
 }
 
+/// Whether a baseline's seed was handed off or failed, as the proxy keeps it
+/// in the baseline's feed-stage state directory ([`state_path`]). The proxy
+/// writes it; the proxy (for the baseline's and its forks' turns) and the
+/// server (adopting a baseline) read it with [`read_state`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeedState {
+    /// The hand-off turn was answered.
+    pub handed_off: bool,
+    /// The seed failed.
+    pub failed: bool,
+}
+
+/// The file that keeps the baseline `conversation`'s [`SeedState`] in its
+/// feed-stage state directory: `<sha256 of the conversation>.seed.json`.
+pub fn state_path(state_dir: &std::path::Path, conversation: &str) -> std::path::PathBuf {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    let digest = sha2::Sha256::digest(conversation.as_bytes());
+    let mut name = String::with_capacity(digest.len() * 2 + ".seed.json".len());
+    for byte in digest {
+        let _ = write!(name, "{byte:02x}");
+    }
+    name.push_str(".seed.json");
+    state_dir.join(name)
+}
+
+/// The baseline's kept [`SeedState`]. A missing file is a seed not yet
+/// handed off; one that cannot be read or parsed is taken as failed, since
+/// whether the seed completed is then unknown and a turn must not reach the
+/// model, nor a fork be made, on a guess.
+pub fn read_state(state_dir: &std::path::Path, conversation: &str) -> SeedState {
+    const UNKNOWN: SeedState = SeedState {
+        handed_off: false,
+        failed: true,
+    };
+    match std::fs::read(state_path(state_dir, conversation)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or(UNKNOWN),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => SeedState::default(),
+        Err(_) => UNKNOWN,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

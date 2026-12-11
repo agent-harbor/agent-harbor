@@ -1338,7 +1338,7 @@ async fn test_note_is_delivered_at_most_once_across_responses() {
 /// gives `proxy-inject` only to an agent with neither native tier; a session
 /// handed no note spec (a `native-hook` session) gets nothing from the proxy
 /// and its hook reader still drains every event; and a `proxy-inject` session
-/// whose own `ah agent monitor` is attached is left to the monitor.
+/// whose own `ah agent notifications` is attached is left to the monitor.
 #[tokio::test]
 async fn test_no_double_delivery_to_sessions_served_by_another_tier() {
     use ah_agents::notification_capability::{NotificationTier, notification_capability_for_key};

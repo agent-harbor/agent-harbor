@@ -1,0 +1,33 @@
+#+TITLE: Dashboard cards have no hover state: the border stays --border-default
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/task-feed/session/SessionCardView.tsx= (=SESSION_CARD_FRAME=, =SESSION_CARD_SURFACE=)
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-60, § 6 Interaction states
+  :severity: low -- a numbered hover cue is missing on a whole-card click target
+  :END:
+
+* Observed
+
+  =SESSION_CARD_FRAME= (webui/shared/src/components/task-feed/session/SessionCardView.tsx:52-53@0abed1535a) has =transition-colors= but neither it, =SESSION_CARD_SURFACE=
+  (=border-bdr bg-surface-elevated=, line 72) nor the =TaskCard=/=SessionCardView= =<article>= classes add
+  any =hover:= border or fill.
+
+* Expected
+
+  specs/Design-System/WebUI/dashboard.md:373-374@0abed1535a (DASH-60): "Hover: card border goes from `--border-default` to a stronger shade (+1 step) within 150 ms".
+
+* Evidence
+
+  =grep -n "hover:" webui/shared/src/components/task-feed/session/SessionCardView.tsx webui/shared/src/components/task-feed/session/TaskCard.tsx= shows only title-link and button hovers. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  Storybook play: hover a =task-card= and expect its computed border colour to change.
+
+* Related
+
+  —

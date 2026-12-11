@@ -249,7 +249,8 @@ pub struct HostedControl {
     /// The gateway node the executors are connected through.
     pub gateway_id: String,
     /// The configuration the server runs with (a clone: its Manager slots
-    /// and installers are shared handles with the running server's).
+    /// and installers are shared handles with the running server's, until
+    /// [`Self::restart_fresh`] replaces them).
     pub config: ServerConfig,
     running: Option<Running>,
 }
@@ -267,6 +268,55 @@ impl HostedControl {
         let (base, running) = Box::pin(serve(self.config.clone())).await;
         self.running = Some(running);
         base
+    }
+
+    /// [`Self::restart`] as a deployment really restarts a replica: a new
+    /// process, whose configuration shares nothing in memory with the first
+    /// boot's. Every shared in-memory handle of the configuration (the Manager
+    /// slots and installers, the adopted baseline, the evaluation slot, the
+    /// conversations, the inbox claims, the AREQ ledger, the fleet upstream and
+    /// the badge delivery) is a fresh one, as `ServerConfig::default()` makes
+    /// it; everything else is the first boot's. What survives is the database.
+    /// The new origin.
+    pub async fn restart_fresh(&mut self) -> String {
+        if let Some(running) = self.running.take() {
+            Box::pin(running.stop()).await;
+        }
+        let fresh = ServerConfig::default();
+        self.config = ServerConfig {
+            fleet_upstream: fresh.fleet_upstream,
+            badge_observation_delivery: fresh.badge_observation_delivery,
+            manager_evaluation: fresh.manager_evaluation,
+            manager_tenants: fresh.manager_tenants,
+            manager_adopted: fresh.manager_adopted,
+            inbox_claims: fresh.inbox_claims,
+            areq_ledger: fresh.areq_ledger,
+            manager_conversations: fresh.manager_conversations,
+            ..self.config.clone()
+        };
+        let (base, running) = Box::pin(serve(self.config.clone())).await;
+        self.running = Some(running);
+        base
+    }
+
+    /// The hard deadline of `session_id`'s placement, in Unix seconds, as the
+    /// server computes it (`ah_local_db::hosted_session_deadline`: when it was
+    /// placed plus the configured maximum session lifetime): the lifetime of
+    /// the session.
+    pub async fn session_deadline_unix(&self, session_id: &str) -> i64 {
+        let assigned_at: String = sqlx::query_scalar(
+            "SELECT assigned_at FROM public.hosted_executor_assignments WHERE session_id = $1",
+        )
+        .bind(session_id)
+        .fetch_one(&self.admin)
+        .await
+        .unwrap_or_else(|error| panic!("the placement of {session_id}: {error}"));
+        ah_local_db::hosted_session_deadline(
+            &assigned_at,
+            self.config.platform.max_session_lifetime_secs(),
+        )
+        .unwrap_or_else(|| panic!("the placement time {assigned_at} of {session_id} parses"))
+        .timestamp()
     }
 
     /// The next durable command the server enqueued for `tenant`'s executor,

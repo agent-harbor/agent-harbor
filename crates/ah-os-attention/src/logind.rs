@@ -53,7 +53,8 @@ trait Session {
     fn id(&self) -> zbus::Result<String>;
 }
 
-fn service(e: zbus::Error) -> OsAttentionError {
+/// A D-Bus failure, as the trait reports it.
+pub(crate) fn service(e: zbus::Error) -> OsAttentionError {
     OsAttentionError::Service(e.to_string())
 }
 
@@ -91,6 +92,12 @@ impl LogindAttention {
         let id = std::env::var("XDG_SESSION_ID").unwrap_or_else(|_| "auto".to_string());
         Self::for_session(&connection, &id).await
     }
+
+    /// Whether the session is a Wayland one (its `Type`), whose idle time
+    /// counts as unknown.
+    pub async fn is_wayland(&self) -> bool {
+        self.session.session_type().await.is_ok_and(|t| t == "wayland")
+    }
 }
 
 /// Microseconds of `CLOCK_REALTIME` now.
@@ -110,8 +117,7 @@ impl OsAttention for LogindAttention {
     async fn state(&self) -> Result<OsAttentionState, OsAttentionError> {
         // A session that cannot tell its lock state reports it as unknown.
         let locked = self.session.locked_hint().await.ok();
-        let wayland = self.session.session_type().await.map(|t| t == "wayland").unwrap_or(false);
-        let idle_secs = if wayland {
+        let idle_secs = if self.is_wayland().await {
             None
         } else {
             match self.session.idle_hint().await {

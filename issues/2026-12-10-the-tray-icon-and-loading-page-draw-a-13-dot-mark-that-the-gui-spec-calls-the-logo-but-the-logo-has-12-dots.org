@@ -1,0 +1,63 @@
+#+TITLE: The tray icon and the loading page draw a 13-dot mark that the GUI spec calls the logo, but the logo and the brand guide have 12 dots with the centre empty
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Harbor-GUI.md, specs/Brand-Style-Guide.md, crates/ah-background/src/tray_activity.rs, electron-app/src/main/tray-activity.ts, electron-app/src/main/loading-page.ts
+  :kind: contradiction
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Harbor-GUI.md and specs/Brand-Style-Guide.md vs ah-background tray and Electron loading page
+  :END:
+
+* Observed
+  specs/Agent-Harbor-GUI.md § "Icon shape: the AH constellation" (lines 425-427@0abed1535a):
+  "The icon is ... the 13-dot constellation pattern from the Agent Harbor logo
+  (=apps/agent-harbor.com/public/logo.png=). Every dot is uniformly tinted ...,
+  matching the website logo"; "the 13 dot centers are normalized from the
+  logo's 261x261 viewBox". DAPP-AREQ2 (line 718-719): the loading page "draws
+  the mark (the 13-dot geometry the tray icon uses, in the logo gradient)".
+
+  specs/Brand-Style-Guide.md: BSG-AREQ1 (line 26) "The app icon keeps the logo's
+  12-dot diamond"; § Logo (lines 73-82) draws 1+3+4+3+1 = 12 circles with the
+  centre of row 3 empty; § Logo Gradient has exactly 12 colours.
+
+  The assets agree with the brand guide: =apps/agent-harbor.com/public/logo.png=
+  shows 12 dots with the centre empty (viewed); =assets/agent-harbor-logo-ascii.txt=
+  likewise; =scripts/app_icon/icon.py= (lines 7-9, =DOT_CENTRES= 38-44@0abed1535a):
+  "the 12-dot diamond ... the centre position left empty".
+
+  The code follows the GUI spec: =CONSTELLATION: [(f64, f64, usize); 13]=
+  (crates/ah-background/src/tray_activity.rs:330-344@0abed1535a) and
+  =AH_LOGO_DOTS= (electron-app/src/main/tray-activity.ts:308-327) both include
+  =(0, 0)=, a centre dot; =loading-page.ts= draws =AH_LOGO_DOTS= (lines 21, 66),
+  so the first thing the app shows is a mark that is not the logo.
+
+* Expected
+  One geometry for the brand mark. BSG is the "single source of truth" for the
+  logo (its opening paragraph) and BSG-AREQ1 is operator-stated, so either the
+  tray and loading page drop the centre dot, or the GUI spec stops saying the
+  13-dot shape is the logo and the brand guide records it as a separate mark.
+
+* Evidence
+  Inferred from reading at 0abed1535a and viewing logo.png; nothing was run.
+  The fill-level plot relies on rows (5 rows either way), so dropping the
+  centre dot changes only row 2's dot count. Unchanged at origin/agents
+  e7c6710207.
+
+* Suggested direction
+  Drop the centre dot in both renderers (and the Storybook stories and the tray
+  gallery), keeping =DOT_RADIUS_RATIO=; or amend GUI § Icon shape and DAPP-AREQ2
+  and add the 13-dot mark to the brand guide. The first keeps one mark.
+
+* Related
+  - milestones/2026-11-18-Slint-Tray-and-Launcher.milestones.org (tray rows).
+  - milestones/App-Icon-Dock-Legibility.milestones.org.
+
+* Confirmation
+  Not yet confirmed. Test idea: a Rust unit test in
+  crates/ah-background/src/tray_activity.rs that compares =CONSTELLATION='s
+  centres, scaled to the 261 box, with =scripts/app_icon/icon.py= =DOT_CENTRES=
+  (a fixture copied into the test): expect 12 equal points (today 13, one at
+  the centre). A matching Vitest/Playwright unit test for =AH_LOGO_DOTS=.
+  Approximate comparison (within 1 unit of the 261 box); all platforms.

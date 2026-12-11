@@ -30,7 +30,9 @@
   and its digest. Audit and `ah session show` report what a session actually
   ran under."
 
-* Measured (2026-11-19)
+* Evidence
+
+  Measured 2026-11-19:
 
   =crates/ah-cli/tests/agent_start_configured_limits_linux.rs=
   (=agent_start_takes_its_configured_limits=), run with =--run-ignored only= at
@@ -51,10 +53,70 @@
   A task that sets no =limits= and no =tmpfs-size= is not affected: its
   sandbox runs under the host-relative defaults either way.
 
-* Next step
+* Suggested direction
 
-  Sandbox Profiles SBP-M3: `ah agent start` reduces through
-  `resolve_sandbox_spec` (with `SandboxRequest::host =
-  SandboxHostCapacity::detect()`), and `ah-core` passes the parent's resolved
-  spec with `--resolved-sandbox-spec`; the cgroup and `/tmp` size are then
-  lowered from `SandboxSpec::limits` / `filesystem.tmpfs_size`.
+  The =ah agent start= half was fixed by Sandbox Profiles SBP-M3 (below). For
+  the REST half: =AgentExecutor::sandbox_config_to_cli_args= can now forward a
+  task's =sandbox.limits= and =tmpfs-size= as the shared override flags every
+  launching command takes (=--pids-max=, =--memory-max=, =--memory-high=,
+  =--cpu-max=, =--tmpfs-size=), or the REST server can resolve a spec of its
+  own and hand it over with =--resolved-sandbox-spec=.
+
+* Related
+
+  - [[file:../milestones/2026-09-29-Sandbox-Profiles.milestones.org][Sandbox Profiles milestones]], SBP-M3 (fixed the =ah agent start= half) and SBP-M8.
+  - [[file:../specs/Sandboxing/Sandbox-Spec.md::*Crossing process boundaries][Sandbox-Spec § Crossing process boundaries]].
+
+* Partly fixed (2026-11-29, Sandbox Profiles SBP-M3)
+
+  =ah agent start= (and every direct launcher, which launches through it)
+  reduces its flags, =AH_SANDBOX_*= and the configuration through
+  =resolve_sandbox_spec= before any side effect
+  (=AgentStartArgs::resolve_sandbox=, =crates/ah-cli/src/sandbox_selection.rs=).
+  The resolved spec is lowered onto the =[sandbox]= settings its launch paths
+  read (=lower_to_sandbox_config=), and the Linux local sandbox takes its
+  cgroup limits and =/tmp= size from them
+  (=create_sandbox_from_args_with_cgroup_root= now takes the lowered settings;
+  =host_default_resources= is gone). The host-relative defaults apply only to
+  keys nothing sets, inside the resolver. =ah-core= hands a task's resolved
+  spec to the agent process with =--resolved-sandbox-spec= (a file in the
+  session directory), and the child does not resolve again; the session row's
+  runtime configuration records =sandboxSpec= and =sandboxSpecDigest=.
+
+  =agent_start_takes_its_configured_limits= is no longer ignored, and
+  =e2e_child_agent_runs_the_parent_resolved_spec=
+  (=crates/ah-cli/tests/sandbox_selection_parity.rs=) checks the hand-over.
+
+  Still open (the reason this file stays): a REST task's =sandbox.limits= still reach the agent only
+  as far as =AgentExecutor::sandbox_config_to_cli_args= forwards them; the REST
+  server resolving a spec of its own is not part of SBP-M3 (its projection is
+  SBP-M8).
+
+* =tmpfs-size= still does not reach an =ah agent start= sandbox (measured 2026-12-08)
+
+  The "Partly fixed" note above says the Linux local sandbox takes its =/tmp=
+  size from the lowered settings. It does not. =create_sandbox_from_args_with_cgroup_root=
+  resolves the size and passes it to =create_sandbox= as
+  =SandboxArgs::tmpfs_size=, which =create_sandbox= never reads
+  (=crates/ah-cli/src/sandbox.rs=). The =/tmp= mount reads
+  =ProcessConfig::tmpfs_size= instead (sandbox-core =mount_isolated_tmp=,
+  =unwrap_or("256m")=). =ah agent start= installs its own =ProcessConfig=
+  with =tmpfs_size: None, // Use default tmpfs size for /tmp isolation=
+  (=crates/ah-cli/src/agent/start.rs=, line 12767 at agents 23337bfa5e).
+  =ah sandbox= sets it from the resolved value (=sandbox.rs= line 2490).
+  The cgroup limits are not affected: they travel in =CgroupConfig=.
+
+  Measured with the real =ah= binary (=CARGO_BIN_EXE_ah=, built by the test
+  harness from the agent-harbor =sbp= branch, working tree on d24a162d0a,
+  Linux, 2026-12-08). A stand-in =claude= started by
+  =ah agent start --sandbox --tmpfs-size 8M …= ran =df -Pk /tmp= and a 16 MiB
+  =dd= into =/tmp= inside the sandbox:
+
+  #+begin_example
+  ah sandbox --tmpfs-size 8M:           tmp_df=tmpfs  8192    0  8192    0% /tmp   fill=failed
+  ah agent start --tmpfs-size 8M:       tmp_df=tmpfs  262144  8  262136  1% /tmp   fill=ok
+  ah agent start (no --tmpfs-size):     tmp_df=tmpfs  262144  8  262136  1% /tmp   fill=ok
+  #+end_example
+
+  The probe and its other findings are in
+  [[file:2026-12-09-no-linux-local-launcher-reads-vms-mmap-exec-or-escape.org]].

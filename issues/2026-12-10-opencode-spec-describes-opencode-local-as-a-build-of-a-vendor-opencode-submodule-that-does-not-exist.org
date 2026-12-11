@@ -1,0 +1,45 @@
+#+TITLE: OpenCode.md describes opencode-local as a build of a vendor/opencode submodule that no longer exists
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit ah-3p-b, code reading)
+  :area: =nix/package-sets/tools.nix= (=opencode-local=, =opencode-package=), =nix/package-sets/opencode-baseline.nix=
+  :spec: =specs/3rd-Party-Agents/OpenCode.md= § Local OpenCode Build; "Source Reference" lines in § ACP Mode and § Configuring OpenCode to Use LLM API Proxy
+  :severity: low -- stale developer instructions; following them fails (no submodule, no flake input)
+  :classification: DIFFERS
+  :END:
+
+* Observed
+  =nix/package-sets/tools.nix:1055-1062@0abed1535a=: "Compatibility alias for
+  E2E harnesses ... that historically launched the locally-built OpenCode binary
+  as =opencode-local=. The tool itself now comes from nixpkgs"; the alias is
+  =exec ${opencode-package}/bin/opencode "$@"=, where =opencode-package= is
+  =opencode-baseline= (the official prebuilt baseline release, 1.14.31 by
+  default, =opencode-baseline.nix=) on x86_64-linux and =pkgs.opencode= elsewhere.
+  There is no =vendor/opencode= directory (=ls vendor= lists
+  =agent-client-protocol-schema=, =crossterm=), and no =opencode-local= flake
+  input to update.
+
+* Expected
+  =specs/3rd-Party-Agents/OpenCode.md:601-617@0abed1535a=: "A local build of
+  OpenCode is available in the nix dev shell as =opencode-local=, built from the
+  git submodule at =vendor/opencode=. This allows: Pinning ... Adding debugging
+  hooks or test-specific patches ..." followed by =cd vendor/opencode= ...
+  =nix flake update opencode-local=. Lines 431, 455, 557-558 cite
+  =vendor/opencode/packages/opencode/src/...= as source references.
+
+* Evidence
+  Inferred from code reading, not executed.
+  - =sed -n 1040,1062p nix/package-sets/tools.nix=; =sed -n 1,30p nix/package-sets/opencode-baseline.nix=
+  - =ls vendor=; =rg -n 'opencode' flake.nix=
+
+* Reproduction / test idea
+  =ls vendor/opencode= fails; =nix flake update opencode-local= reports no such
+  input. Doc fix: describe the alias and the baseline package, and cite
+  upstream tags (=anomalyco/opencode@v1.14.31=) instead of =vendor/opencode=.
+
+* Related
+  - =milestones/OpenCode-Integration.plan.org:53,694= (historic submodule tasks)
+  - =specs/3rd-Party-Agents/OpenCode-Recording-Notes.md= § Known Limitations (AVX2 baseline)

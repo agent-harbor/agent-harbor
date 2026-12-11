@@ -429,7 +429,7 @@ const INSTALL_TIME_SCRIPTS: &[&str] = &[
     "packaging/nfpm/scripts/preremove.sh",
     "packaging/linux/postinstall.sh",
     "packaging/homebrew/agent-harbor.rb.cask",
-    "electron-app/build-resources/msiWinFsp.cjs",
+    "electron-app/build-resources/msiProject.cjs",
 ];
 
 /// The nfpm manifests, which are what decide whether a script runs at all.

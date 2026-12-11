@@ -12,7 +12,9 @@ use futures::StreamExt as _;
 
 use super::*;
 use crate::active_session::tests::session;
-use crate::active_session::{ActiveSessionConfig, ActiveSessionMeta, SEQ_UNKNOWN};
+use crate::active_session::{
+    ActiveSessionConfig, ActiveSessionMeta, SEQ_UNKNOWN, TopicPreventedHalts,
+};
 
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -105,6 +107,8 @@ async fn ids(stream: &mut futures::stream::BoxStream<'static, Frame>, n: usize) 
         ids.push(match next(stream).await {
             Frame::Session { id, .. } => id.to_string(),
             Frame::Lagged { .. } => "lagged".to_string(),
+            // `follow_topic` publishes no derived level.
+            Frame::Derived { .. } => "derived".to_string(),
         });
     }
     ids
@@ -602,4 +606,79 @@ fn the_legacy_position_of_a_topic_event_walks_both_histories_in_step() {
         Some(EventId::from(1))
     );
     assert_eq!(legacy_position(&numbered, &[], EventId::from(1)), None);
+}
+
+/// The count of a derived prevented-halts publication.
+fn derived_count(frame: Frame) -> u64 {
+    let Frame::Derived { data } = frame else {
+        panic!("expected the prevented-halts level, got {frame:?}");
+    };
+    let value: serde_json::Value = serde_json::from_slice(&data).expect("the level is JSON");
+    assert_eq!(value["type"], "prevented_halts", "{value}");
+    value["count"].as_u64().expect("a count")
+}
+
+/// `specs/Prevented-Halts-Metric.md` PHM-AREQ1: a follow publishes the
+/// level the topic owns. While a topic entered mid-session does not know it,
+/// a follower from the session's first event folds what it passes itself,
+/// and one resuming after a cursor publishes nothing (it reads no history
+/// before its cursor) until the store seeds the topic; it then takes the
+/// topic's level once caught up to the topic's latest event, and after that
+/// the level each live event that changes it carries.
+#[tokio::test]
+async fn a_follow_takes_the_prevented_halts_level_from_the_topic_once_it_knows_it() {
+    let topic = Arc::new(ActiveSession::new(
+        ActiveSessionMeta::new(session("s1", SessionStatus::Running)),
+        SEQ_UNKNOWN,
+        ActiveSessionConfig::default(),
+    ));
+    let stall = |ts| SessionEvent::anti_halting_resume_confirmed("iv-1", "interactive", ts);
+    let events = vec![status(1), stall(2), log(3), log(4)];
+    let (history, reads) = history_of(events.clone());
+    let publishing = |after: Option<u64>| {
+        follow_topic_publishing(
+            Arc::clone(&topic),
+            Arc::clone(&history),
+            no_positions(),
+            cursor(after, None),
+            RedactionPolicy::None,
+            true,
+        )
+    };
+
+    let mut from_start = publishing(None).await.expect("the topic serves the stream");
+    assert_eq!(ids(&mut from_start, 4).await, strings(1..=4));
+    assert_eq!(
+        derived_count(next(&mut from_start).await),
+        1,
+        "its own fold of the session"
+    );
+
+    let reads_before = reads.load(Ordering::SeqCst);
+    let mut resumed = publishing(Some(2)).await.expect("the topic serves the stream");
+    assert_eq!(ids(&mut resumed, 2).await, strings(3..=4));
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        reads_before + 1,
+        "one read, of the gap after the cursor"
+    );
+
+    // The store seeds the topic with the events before its next one and
+    // publishes it; the event does not change the level.
+    assert!(topic.seed_prevented_halts(5, TopicPreventedHalts::of_history("s1", &events)));
+    topic.publish_as(5, log(5), 1);
+    assert_eq!(ids(&mut resumed, 1).await, strings([5]));
+    assert_eq!(
+        derived_count(next(&mut resumed).await),
+        1,
+        "the topic's level, the stall before the cursor included"
+    );
+    assert_eq!(ids(&mut from_start, 1).await, strings([5]));
+
+    // A live event that changes the level: both are published the new one.
+    topic.publish_as(6, SessionEvent::dispatcher_restarted("camp-1", 1, 6), 1);
+    for follower in [&mut from_start, &mut resumed] {
+        assert_eq!(ids(follower, 1).await, strings([6]));
+        assert_eq!(derived_count(next(follower).await), 2);
+    }
 }

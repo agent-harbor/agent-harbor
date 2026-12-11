@@ -15,8 +15,12 @@
 //!   for `unchanged` resumes an upload a killed run left unfinished (the
 //!   values are stored at registration, before the upload);
 //!
-//! then finalizes at the server's high-water mark. Every append and the
-//! finalize name the registration's `recording_generation`. A `409` naming
+//! then finalizes at the server's high-water mark, unless the caller defers
+//! the finalize of a growth ([`UploadOptions::defer_growth_finalize`]; §3
+//! "Finalize of a grown session"): after `append` or `unchanged` the
+//! recording is then left open with every frame acknowledged. `created` and
+//! `reimport` always finalize. Every append and the finalize name the
+//! registration's `recording_generation`. A `409` naming
 //! another generation means a later registration superseded this upload: it
 //! stops, registers again from the start (without a prefix, so the server's
 //! stored values decide) and follows the new action. A `409` of a lost
@@ -37,6 +41,7 @@ use ah_rest_client::{RestClient, RestClientError};
 use reqwest::StatusCode;
 use serde::Serialize;
 
+use super::pacing::paced;
 use super::throttle::RateLimiter;
 use crate::session_import::{ConvertedSession, ImportFrame, ParentRelation};
 
@@ -51,7 +56,8 @@ pub const MAX_APPEND_BYTES: usize = 1024 * 1024;
 pub const MAX_APPEND_FRAMES: usize = 256;
 
 /// Registrations one session may take before the upload gives up (each
-/// `verify`, lost race and superseded upload takes one).
+/// `verify`, lost race and superseded upload takes one; a `429` waited out
+/// by [`paced`] does not).
 const MAX_REGISTRATIONS: u32 = 8;
 
 /// Observes an upload; every method defaults to doing nothing.
@@ -92,6 +98,15 @@ pub struct UploadOptions<'a> {
     /// (the recorder's ledger lists the parent's native id), for the
     /// server's `parent_session_ids` link (`parent_session_id`).
     pub parent_session_id: Option<String>,
+    /// Leave the recording unfinalized after an `append` or `unchanged`
+    /// registration: the session only grew and its native file changed
+    /// within [`crate::session_import_upload::GROWTH_FINALIZE_QUIET_PERIOD`]
+    /// (Fleet-Session-Archive.md §3, "Finalize of a grown session"). The
+    /// caller sets it only when its per-file state says an earlier upload of
+    /// the session was finalized, so a first upload a killed run left is
+    /// finalized whatever the registration answers. `created` and `reimport`
+    /// finalize regardless.
+    pub defer_growth_finalize: bool,
     /// The run's upload rate limit.
     pub(crate) limiter: Option<&'a RateLimiter>,
     pub hooks: &'a dyn UploadHooks,
@@ -105,6 +120,7 @@ impl<'a> UploadOptions<'a> {
             known_native_len: None,
             continued_in_native_session_id: None,
             parent_session_id: None,
+            defer_growth_finalize: false,
             limiter: None,
             hooks,
         }
@@ -119,6 +135,11 @@ pub struct UploadOutcome {
     pub action: SessionImportAction,
     /// The server's high-water mark before this upload's frames.
     pub acknowledged_before: u64,
+    /// The server's high-water mark after them.
+    pub acknowledged_seq: u64,
+    /// Whether the upload finalized the recording; `false` when the finalize
+    /// of a growth was deferred.
+    pub finalized: bool,
     pub frames_uploaded: u64,
     /// Frame bytes sent (the request bodies of the appends).
     pub bytes_uploaded: u64,
@@ -166,8 +187,9 @@ enum Interrupted {
 /// # Errors
 ///
 /// A refusal the protocol does not resolve by registering again (an older
-/// converter, `403`, a malformed request), a transport failure, or more than
-/// [`MAX_REGISTRATIONS`] registrations.
+/// converter, `403`, a malformed request, a `429` that outlasted the pacing's
+/// retries), a transport failure, or more than [`MAX_REGISTRATIONS`]
+/// registrations.
 pub async fn upload_converted_session(
     client: &RestClient,
     converted: &ConvertedSession,
@@ -185,7 +207,14 @@ pub async fn upload_converted_session(
             )));
         }
         let request = registration_request(converted, options, prefix_len);
-        let response = match client.import_session(&request).await {
+        // A `429` is waited out and the same registration sent again; those
+        // waits are not registrations (§3 "Request limits of the import
+        // routes").
+        let response = match paced("registration", || {
+            client.import_session_with_retry_after(&request)
+        })
+        .await
+        {
             Ok(response) => response,
             Err(error) => {
                 let error = refused("registration", error);
@@ -205,13 +234,15 @@ pub async fn upload_converted_session(
         }
         options.hooks.registered(&response).await.map_err(UploadError::Other)?;
         match upload_frames(client, converted, options, &response).await {
-            Ok((frames_uploaded, bytes_uploaded)) => {
+            Ok(uploaded) => {
                 return Ok(UploadOutcome {
                     session_id: response.session_id.clone(),
                     action: response.action,
                     acknowledged_before: response.acknowledged_seq,
-                    frames_uploaded,
-                    bytes_uploaded,
+                    acknowledged_seq: uploaded.acknowledged_seq,
+                    finalized: uploaded.finalized,
+                    frames_uploaded: uploaded.frames,
+                    bytes_uploaded: uploaded.bytes,
                     registrations,
                     stale_generation_retries,
                     response,
@@ -274,14 +305,37 @@ fn registration_request(
     }
 }
 
-/// Upload the frames past the registration's high-water mark and finalize:
-/// the frames and bytes sent.
+/// What [`upload_frames`] did.
+struct Uploaded {
+    frames: u64,
+    bytes: u64,
+    /// The server's high-water mark after the appends.
+    acknowledged_seq: u64,
+    finalized: bool,
+}
+
+/// Whether an upload the registration answered with `action` ends with its
+/// finalize (Fleet-Session-Archive.md §3 "Bulk import" step 5): always but
+/// after a growth whose finalize the caller defers.
+fn finalizes(action: SessionImportAction, defer_growth_finalize: bool) -> bool {
+    match action {
+        SessionImportAction::Append | SessionImportAction::Unchanged => !defer_growth_finalize,
+        // `verify` is registered again before any upload; were it to reach
+        // here, finalizing is the behaviour that never strands a recording.
+        SessionImportAction::Created
+        | SessionImportAction::Reimport
+        | SessionImportAction::Verify => true,
+    }
+}
+
+/// Upload the frames past the registration's high-water mark and finalize,
+/// unless [`finalizes`] says the finalize waits.
 async fn upload_frames(
     client: &RestClient,
     converted: &ConvertedSession,
     options: &UploadOptions<'_>,
     registration: &SessionImportResponse,
-) -> Result<(u64, u64), Interrupted> {
+) -> Result<Uploaded, Interrupted> {
     let session_id = &registration.session_id;
     let generation = registration.recording_generation;
     let mut acknowledged = registration.acknowledged_seq;
@@ -326,14 +380,22 @@ async fn upload_frames(
             Err(error) => return Err(interrupted("append", error)),
         }
     }
-    let finalize = RecordingFinalizeRequest {
-        final_event_seq: acknowledged,
-    };
-    client
-        .imported_recording_finalize(session_id, &finalize, generation)
-        .await
-        .map_err(|error| interrupted("finalize", error))?;
-    Ok((frames_uploaded, bytes_uploaded))
+    let finalized = finalizes(registration.action, options.defer_growth_finalize);
+    if finalized {
+        let finalize = RecordingFinalizeRequest {
+            final_event_seq: acknowledged,
+        };
+        client
+            .imported_recording_finalize(session_id, &finalize, generation)
+            .await
+            .map_err(|error| interrupted("finalize", error))?;
+    }
+    Ok(Uploaded {
+        frames: frames_uploaded,
+        bytes: bytes_uploaded,
+        acknowledged_seq: acknowledged,
+        finalized,
+    })
 }
 
 /// `frames` in appends of at most [`MAX_APPEND_FRAMES`] frames and
@@ -447,6 +509,21 @@ mod tests {
         let sizes: Vec<usize> = batches(&refs).iter().map(|batch| batch.len()).collect();
         assert_eq!(sizes, [1, 1, 1]);
         assert!(batches(&[]).is_empty());
+    }
+
+    /// Only a growth's finalize waits, and only when the caller defers it.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn only_a_deferred_growth_skips_the_finalize() {
+        use SessionImportAction::{Append, Created, Reimport, Unchanged, Verify};
+        for action in [Created, Reimport, Verify] {
+            assert!(finalizes(action, true), "{action:?}");
+            assert!(finalizes(action, false), "{action:?}");
+        }
+        for action in [Append, Unchanged] {
+            assert!(!finalizes(action, true), "{action:?}");
+            assert!(finalizes(action, false), "{action:?}");
+        }
     }
 
     #[test]

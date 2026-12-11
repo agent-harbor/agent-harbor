@@ -925,6 +925,16 @@ impl Multiplexer for KittyMultiplexer {
         Ok(filtered)
     }
 
+    /// The kitty windows whose title is exactly `title`.
+    fn list_windows_titled(&self, title: &str) -> Result<Vec<WindowId>, MuxError> {
+        Ok(self
+            .list_windows_detailed()?
+            .into_iter()
+            .filter(|(_, listed)| listed == title)
+            .map(|(id, _)| id)
+            .collect())
+    }
+
     fn list_panes(&self, _window: &WindowId) -> Result<Vec<PaneId>, MuxError> {
         // In kitty, each "pane" is actually a separate window, but we can treat
         // all windows as panes for compatibility. For now, return all windows.

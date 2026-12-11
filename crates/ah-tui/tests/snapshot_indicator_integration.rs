@@ -2702,9 +2702,10 @@ impl TestHarness {
         if config.no_monitoring && !launch_via_agent_start {
             args_vec.push("--no-monitoring".to_string());
         }
-        if !launch_via_agent_start {
-            args_vec.push("--no-sandbox".to_string());
-        }
+        // Both launches run on the host: these tests are about the snapshot
+        // indicator, not the sandbox. `ah agent start` sandboxes by default
+        // too since Sandbox Profiles SBP-M3, so it says so explicitly.
+        args_vec.push("--no-sandbox".to_string());
         // Continuous snapshots are opt-in: name the provider explicitly. Git,
         // never auto-detection: a test must not reach a real ZFS dataset
         // through the machine-wide snapshots daemon.

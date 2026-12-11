@@ -558,9 +558,19 @@ fn provenance_lists_extra(home: &Path) -> Result<bool> {
 async fn run_cell(agent: AgentType, mcp_bin: &Path, surface: CellSurface) -> Result<()> {
     let software = agent_software_for(agent);
     let caps = software.extra_translation_capability();
+    // The skill and MCP facets are the configuration facet's records
+    // (SAC-M10), read as the Extensions translator reads them.
+    let skills_facet = ah_agents::extensions_translate::extension_piece_support(
+        software,
+        ah_agents::extensions_translate::ExtensionPieceKind::Skill,
+    );
+    let mcp_facet = ah_agents::extensions_translate::extension_piece_support(
+        software,
+        ah_agents::extensions_translate::ExtensionPieceKind::Mcp,
+    );
     info!(
         "EX4b cell {:?}: facet skills={:?} mcp={:?} (verified {}); surface={:?}",
-        agent, caps.skills, caps.mcp, caps.verified_version, surface
+        agent, skills_facet, mcp_facet, caps.verified_version, surface
     );
 
     let root = TempDir::new().context("cell root")?;
@@ -662,7 +672,7 @@ async fn run_cell(agent: AgentType, mcp_bin: &Path, surface: CellSurface) -> Res
                     "{:?} (mcp {:?}): expected the fixture MCP tool '{}' in the captured request \
                      `tools`, but it was absent. Observed: {:?}",
                     agent,
-                    caps.mcp,
+                    mcp_facet,
                     FIXTURE_MCP_TOOL_NAME,
                     observed_tools
                 );
@@ -879,7 +889,7 @@ fn ensure_non_vacuous(results: &MatrixTestResults) -> Result<()> {
 ///   in `tools`, `.mcp.json` materialized, the injected `FIGMA_API_KEY` reaches
 ///   the sandbox (observed by the agent-spawned MCP), and `--without` removes the
 ///   tool from the captured requests.
-/// - **Codex** (skills Supported → `.codex/skills`): the Extension's skill + MCP
+/// - **Codex** (skills Supported → `.agents/skills`, and the launcher's `$CODEX_HOME/skills`): the Extension's skill + MCP
 ///   config are materialized into the isolated `CODEX_HOME` Codex reads (the EX4
 ///   materialization-root fix), Codex consumes that home, and the skill's name +
 ///   description are HARD-ASSERTED to surface in the model instruction surface of

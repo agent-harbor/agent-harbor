@@ -56,7 +56,7 @@ replaces it ([Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries)).
 | Multi-tenant (`NetworkOnly`) mode on the fetcher            | ✓      | RSF-M2                            |
 | Per-tenant repository credentials (multi-tenant)            | ✓      | RSF-M2                            |
 | `MirrorReader` ahead/behind and containment helpers         | ✓      | RSF-M2                            |
-| Plugin capability `repositories.read` (promotion monitor)   | ☐      | RSF-M3                            |
+| Plugin capability `repositories.read` (promotion monitor)   | ✓      | RSF-M3, RSF-M4; monitor PMON-M6   |
 | Badge periodic merge detector as a consumer                 | ☐      | Badges M6                         |
 | Platform SSH-agent socket discovery                         | ☐      | follow-up issue (§ "Credentials") |
 
@@ -813,19 +813,22 @@ As implemented (amended in RSF-M1 stage 4, approved 2026-11-24 and 2026-11-26 by
   auto-daemonization target, the processes that run the account limits
   scheduler), a server's (`FetcherConfig::server`: one minute, full mirrors)
   on `ah-rest-server` and `ah server start`.
-- **Where the daemon reads it.** The daemon reads the section only from the
-  system file, the account's managed file and the user's own file. A value
-  in any other layer (a repository's `.agents/config.toml`, a workspace file
-  even at its enrolled revision, a database layer, the environment, the
-  command line) is ignored and logged with its scope, because the daemon is a
-  machine-wide background job whose configuration would otherwise depend on
-  the directory it happened to be started from. Every key is also a
-  `TrustedScopesOnly` security-critical key, so `ah config --explain-security`
-  reports a repository's (or an un-enrolled workspace file's) value as
-  ignored. This scope filter is to be replaced by the daemon-wide (`host`)
-  key scope, declared once for every reader and for `--explain-security`
-  ([Configuration.md § Key scopes](Configuration.md#key-scopes-daemon-wide-and-task-scoped-keys),
-  proposed; direction approved 2026-11-24 by operator, relayed by fm-mgr).
+- **Where the daemon reads it.** Every key is `host` scope
+  ([Configuration.md § Key scopes](Configuration.md#key-scopes-daemon-wide-and-task-scoped-keys)),
+  process input not admitted: the loader takes the section only from the
+  system file, the account's managed file and the user's own file, and
+  refuses a value any other layer set (a repository's `.agents/config.toml`,
+  a workspace file even at its enrolled revision, a database layer, the
+  environment, `--config`, the command line), warning once with the key and
+  the layer. The daemon is a machine-wide background job whose configuration
+  would otherwise depend on the directory it happened to be started from.
+  `ah config --explain-security` reports each key's scope, every refused
+  value, and the value the daemon uses as the effective one. Every key is
+  also a `TrustedScopesOnly` security-critical key. `exclude` is
+  `host-narrowable` (a workspace or repository may add exclusions for its own
+  tasks once per-task narrowing is resolved, and is refused until then), and
+  `enabled` and `exclude` are `org-scoped`. (approval: pending: this bullet
+  states the scope in place of amendment 27's filter.)
 - **Ranges.** Durations are strings in the configuration duration syntax
   (`45s`, `30m`, `2h`, `7d`, a bare number of seconds) and must be positive (a
   zero interval would fetch at every pass, a zero timeout kill every round, a
@@ -1233,8 +1236,9 @@ As implemented (amended in RSF-M2, _Approved 2026-12-01 by ZK (RSF-M2 as built, 
 
 ### Promotion monitor (plugin capability `repositories.read`, RSF-M3)
 
-◐ The read-only query and interest registration are implemented (RSF-M3,
-2026-11-30); the promotion monitor's use of them is planned. Decided
+✓ The read-only query and interest registration are implemented (RSF-M3,
+2026-11-30); the promotion monitor's use of them is implemented (PMON-M6,
+2026-12-05). Decided
 2026-11-26 by operator. _Approved 2026-12-01 by ZK (RSF-M3 wording on plugin protocol 1.7)._ The "as implemented"
 amendments below: _Approved 2026-12-01 by ZK (the RSF-M3 amendments as built)._
 
@@ -1357,8 +1361,8 @@ RSF-M3; _Approved 2026-12-01 by ZK (the RSF-M3 amendments as built)._):
 
 ### Promotion monitor, part two: prefixes, comparisons and change notices (RSF-M4)
 
-◐ Implemented 2026-12-01 (RSF-M4, plugin protocol 1.8); the promotion
-monitor's use of it is planned. The direction (a branch-prefix
+✓ Implemented 2026-12-01 (RSF-M4, plugin protocol 1.8); the promotion
+monitor's use of it is implemented (PMON-M6, 2026-12-05). The direction (a branch-prefix
 filter, a comparison call and a change notification, as the promotion
 monitor's decision 3 of 2026-11-26 asked):
 _Approved 2026-12-01 by ZK (RSF-M4: build the prefix filter, the compare call and repositories/changed)._
