@@ -50,15 +50,15 @@ Session `tm-ah-computer-use`.
 
 Five, all `security: true`, all reported to audit-mgr before filing.
 
-| #   | Issue                                      |
-| --- | ------------------------------------------ |
-| 1   | a security record held until its fix lands |
-| 2   | a security record held until its fix lands |
-| 3   | a security record held until its fix lands |
-| 4   | a security record held until its fix lands |
-| 5   | a security record held until its fix lands |
+| #   | Issue           |
+| --- | --------------- |
+| 1   | tracked as #494 |
+| 2   | tracked as #495 |
+| 3   | tracked as #496 |
+| 4   | tracked as #497 |
+| 5   | tracked as #498 |
 
-**Impact and priority mapping**: HELD, fix pending. <!-- 4b: neutralised -->
+**Impact and priority mapping**: tracked as #494-#498.
 
 No finding showed an agent escaping a correctly selected nested desktop into the operator's
 session (see "Checked and sound").
@@ -109,7 +109,7 @@ session (see "Checked and sound").
   - The host process is non-dumpable.
 - **Hand-off view proxy.** Host, Origin, the person credential, and a CSP `sandbox` on the
   proxied page.
-- **RustDesk host configuration**: HELD, fix pending. <!-- 4b: neutralised -->
+- **RustDesk host configuration**: tracked as #497.
 - **macOS isolated gate.** The signature is evaluated; `bundle.executable` traversal is
   refused; plist arguments are XML-escaped.
 - **Screen archive.** Not wired into production (`NoScreenArchives`). Sealed chunks, and an
