@@ -1,0 +1,98 @@
+#+TITLE: The shim sends a whole write as one CommandChunk, and a closed trace connection raises SIGPIPE in the traced program
+
+# cspell:ignore NOSIGNAL NOSIGPIPE
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 06a5ccfb8
+  :area: crates/ah-command-trace-shim/src/posix.rs, crates/ah-command-trace-shim/src/platform/windows.rs, crates/ah-command-trace-client/src/io_trait.rs, crates/ah-command-trace-shim/src/hook_safe_io.rs
+  :kind: divergence
+  :severity: low
+  :source: found while bounding the command-trace server's frames (agent-harbor #640), 2026-12-11
+  :END:
+
+* Observed
+
+  Two properties of the shim's trace connection, read while giving the
+  command-trace server its frame and connection limits (#640, =06a5ccfb8=):
+
+  1. =send_command_chunk= sends the bytes of one hooked write whole, and
+     nothing splits them. CPython's =BufferedWriter= and Rust's =BufWriter=
+     pass a large write straight to one =write(2)=, so
+     =sys.stdout.write("x" * (32 << 20))= in a traced program becomes one
+     32 MiB =CommandChunk=. Since =06a5ccfb8= the server reads a frame longer
+     than =MAX_FRAME_BYTES= (16 MiB) through a fixed buffer and drops it, so
+     that output is missing from the trace. The connection stays usable.
+  2. The client writes its frames with a plain =write(2)=, with neither
+     =MSG_NOSIGNAL= nor =SO_NOSIGPIPE=, and does not notice a connection the
+     server has closed: send errors are ignored or printed to the traced
+     program's own stderr. So whenever the server closes a connection that a
+     thread still holds (the session's server stopped, a frame stalled past
+     =FRAME_READ_TIMEOUT=, a declared length no client sends), that thread's
+     next trace write raises =SIGPIPE= in the traced program. A program that
+     does not ignore it (=sh=, =make=, =gcc=) dies with status 141; one that
+     does gets a "Failed to send" line on its stderr for each later event and
+     loses every later event of that thread.
+
+* Expected
+
+  specs/Command-Execution-Tracing.md § "2. Fail-Open Connection Strategy":
+  the developer's workload "continues even if the recorder socket never comes
+  up", which "aligns with the 'fail open' objective". A trace write that kills
+  the traced program, or writes into its stderr, does not fail open.
+
+  For the chunks, not specified. Proposed: the shim sends a write's bytes in
+  =CommandChunk= frames of at most 1 MiB, so no output a program can write in
+  one call is longer than the server's frame cap.
+
+* Evidence
+
+  Found by reading code at =06a5ccfb8=; nothing was run against the shim.
+
+  - =crates/ah-command-trace-shim/src/posix.rs= =send_command_chunk= (about
+    592-625): =data: data.to_vec()= of the whole write; the write hooks pass
+    the bytes actually written (about 1592-1628).
+  - =crates/ah-command-trace-shim/src/platform/windows.rs=
+    =send_command_chunk= (about 261): the same, per =WriteFile= or
+    =WriteConsoleW=.
+  - =crates/ah-command-trace-client/src/io_trait.rs= =StandardIO::write_all=
+    (about 94-108) and =crates/ah-command-trace-shim/src/hook_safe_io.rs=
+    =write_all= (about 74-90): =libc::write= with no =SIGPIPE= suppression.
+  - =crates/ah-command-trace-shim/src/signal_safe.rs= about 693-696, a test
+    comment: "SIGPIPE would end the test process; the shim's callers run
+    inside programs that decide that for themselves."
+  - The server side, which is why the server now drops an over-cap frame
+    rather than closing under the writer: the =MAX_FRAME_BYTES= documentation
+    in =crates/ah-command-trace-server/src/lib.rs=, and the test
+    =a_frame_over_the_cap_is_dropped_and_its_connection_stays_in_step= in
+    =crates/ah-command-trace-server/tests/connection_and_frame_limits.rs=.
+
+* Suggested direction
+
+  - Split the data of =send_command_chunk= (POSIX and Windows) into frames of
+    at most 1 MiB. =sequence_no= is always 0 today and consumers append the
+    data, so nothing downstream changes.
+  - Write with =send(..., MSG_NOSIGNAL)= on Linux and set =SO_NOSIGPIPE= on
+    the socket on macOS, and drop the thread's client on =EPIPE= so that the
+    next event reconnects instead of failing every time.
+
+* Related
+
+  - agent-harbor #640: the command-trace server's frame cap, buffer budget,
+    per-session connection cap and frame deadline (=06a5ccfb8=).
+  - specs/Command-Execution-Tracing.md § "2. Fail-Open Connection Strategy",
+    which now describes those limits.
+
+* Confirmation
+
+  Not yet confirmed. Two tests in =crates/ah-command-trace-shim= would
+  demonstrate it, each failing today:
+
+  - a traced program that does not ignore =SIGPIPE= runs against a server
+    that closes its connection after the handshake, writes to stdout, and is
+    expected to exit 0 (today: 141);
+  - a traced program writes 32 MiB to stdout in one call, and the server is
+    expected to receive all of it, in =CommandChunk= frames of at most
+    1 MiB (today: one 32 MiB frame, which the server drops).
