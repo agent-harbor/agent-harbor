@@ -537,6 +537,7 @@ impl CommandTraceServer {
                 limits.max_buffered_bytes.min(Semaphore::MAX_PERMITS),
             )),
             reclaims: Reclaims::default(),
+            denials: DenialLog::default(),
             share,
             pool_capacity: pool.capacity(),
         });
@@ -686,6 +687,8 @@ struct Session<F> {
     budget: Arc<Semaphore>,
     /// Idle connections the session may close to make room for new ones.
     reclaims: Reclaims,
+    /// How often the session's denied frames and requests are logged.
+    denials: DenialLog,
     /// The session's share of the pool, for the refusal reasons.
     share: usize,
     /// The pool's capacity, for the refusal reasons.
@@ -779,6 +782,46 @@ impl Refusal {
 /// refused over its share, at most [`MAX_PENDING_RECLAIMS`] owed at once and
 /// each for [`RECLAIM_GRACE`] after the latest refusal, taken by connections
 /// that have been idle for the idle timeout (see [`IDLE_TIMEOUT`]).
+/// How often a session's denied frames and requests are logged: the first
+/// in each 10-second window, with the count of those left out since.
+const DENIAL_LOG_WINDOW: Duration = Duration::from_secs(10);
+
+/// Rate-limits the warnings a session's denials log. A denied frame or
+/// request costs the server microseconds, so without this one session's
+/// client could write tens of thousands of warning lines a second into a
+/// shared host's log.
+#[derive(Default)]
+struct DenialLog {
+    window: Mutex<DenialWindow>,
+}
+
+#[derive(Default)]
+struct DenialWindow {
+    /// When the last logged denial was.
+    since: Option<Instant>,
+    /// Denials since then that were not logged.
+    left_out: u64,
+}
+
+impl DenialLog {
+    /// Note one denial at `now`. `Some(left_out)` when it is to be logged
+    /// (the first of a window), with how many were left out since the last
+    /// line; `None` when it is not.
+    fn note(&self, now: Instant) -> Option<u64> {
+        let mut window = self.window.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match window.since {
+            Some(since) if now.saturating_duration_since(since) < DENIAL_LOG_WINDOW => {
+                window.left_out = window.left_out.saturating_add(1);
+                None
+            }
+            _ => {
+                window.since = Some(now);
+                Some(std::mem::take(&mut window.left_out))
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Reclaims {
     owed: Mutex<Owed>,
@@ -871,14 +914,25 @@ where
                 break;
             }
             Incoming::Discarded { declared, why } => {
-                warn!(declared, reason = why, "Discarded a command trace frame");
+                if let Some(left_out) = session.denials.note(Instant::now()) {
+                    warn!(
+                        declared,
+                        reason = why,
+                        left_out,
+                        "Discarded a command trace frame (left_out: denials not logged since the last)"
+                    );
+                }
                 continue;
             }
             Incoming::OverBudget { request, decoded } => {
-                warn!(
-                    decoded,
-                    "Refused a command trace request the session's buffer budget cannot hold"
-                );
+                if let Some(left_out) = session.denials.note(Instant::now()) {
+                    warn!(
+                        decoded,
+                        left_out,
+                        "Refused a command trace request the session's buffer budget cannot hold \
+                         (left_out: denials not logged since the last)"
+                    );
+                }
                 refusal_response(&request, &over_budget_reason(decoded, limits))
             }
             Incoming::Request { request, held } => {
@@ -2075,6 +2129,23 @@ mod answer_write_tests {
         );
     }
 
+    /// One warning per window, however many denials: the first, then the
+    /// first after the window with the count left out in between.
+    #[test]
+    fn denials_are_logged_once_per_window_with_the_count_left_out() {
+        let log = DenialLog::default();
+        let start = Instant::now();
+        assert_eq!(log.note(start), Some(0));
+        for millis in 1..=1000 {
+            assert_eq!(log.note(start + Duration::from_millis(millis)), None);
+        }
+        assert_eq!(log.note(start + DENIAL_LOG_WINDOW), Some(1000));
+        assert_eq!(
+            log.note(start + DENIAL_LOG_WINDOW + Duration::from_millis(1)),
+            None
+        );
+    }
+
     #[test]
     fn a_one_byte_string_is_counted_as_the_32_bytes_it_occupies() {
         assert_eq!(heap_bytes(0), 0);
@@ -2108,6 +2179,7 @@ mod answer_write_tests {
             limits,
             budget: Arc::new(Semaphore::new(BUDGET)),
             reclaims: Reclaims::default(),
+            denials: DenialLog::default(),
             share: 1,
             pool_capacity: 1,
         };
