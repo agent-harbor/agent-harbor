@@ -323,6 +323,12 @@ impl KeyedFile {
     /// a file it rewrote meanwhile is read again.
     pub fn deliver(&self, created_dirs: &mut Vec<PathBuf>) -> Result<KeyedRestore, DeliveryError> {
         refuse_unsafe(&self.home, &self.path)?;
+        if self.write {
+            // A managed home not made yet is made here, with its missing
+            // ancestors, by path: above the home nothing is the agent's.
+            // Below it the walk makes what is missing.
+            super::delivery::create_dirs(&self.home, created_dirs)?;
+        }
         let mut recorded = None;
         let mut links = PlantedLinks::default();
         let delivered =

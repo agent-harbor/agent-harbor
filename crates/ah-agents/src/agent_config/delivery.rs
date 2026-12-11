@@ -26,6 +26,16 @@
 //! written: the item is `unsupported` with reason
 //! [`NO_SESSION_PRIVATE_LOCATION`].
 //!
+//! The planner checks those locations by path, which a link put there after
+//! it looked would get past. So [`deliver`] creates each file, and appends
+//! the session's block to `info/exclude`, through `confined::update` as
+//! well: the file is reached from its delivery root without following a
+//! link, each missing directory below the root is made with `mkdirat` in the
+//! directory before it, and the file is created with `O_CREAT | O_EXCL |
+//! O_NOFOLLOW` there. A link met on the way or at the name is refused (the
+//! delivery fails, and what it wrote is removed again), and so is a file
+//! found at a planned name, which is not the session's.
+//!
 //! [`DeliveryPlanner`] decides (reads only: it never creates a directory, so
 //! `ah agent-config preview` writes nothing); [`deliver`] writes what was
 //! planned; [`DeliveredAgentConfig::teardown`] removes exactly that.
@@ -53,7 +63,6 @@
 //! opened with `FILE_FLAG_OPEN_REPARSE_POINT`.
 
 use std::collections::BTreeSet;
-use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -369,6 +378,18 @@ impl<'a> DeliveryPlanner<'a> {
                                 path.display()
                             )));
                         };
+                        // Delivery reaches `info/exclude` without following
+                        // a link and refuses one; a link there now (the
+                        // user's linked `.git`, or the agent's) rules rule 3
+                        // out rather than failing the delivery.
+                        let exclude = &git.exclude_file;
+                        let unsafe_at = super::keyed_files::unsafe_location(
+                            &exclude_root_from(Some(&workspace), exclude),
+                            exclude,
+                        );
+                        if let Some(at) = unsafe_at {
+                            return Err(NotPlaced::Unsafe(at));
+                        }
                         self.exclude_entries.insert(entry);
                         return Ok(self.commit(workspace, path, contents, DeliveryRule::Workspace));
                     }
@@ -662,6 +683,19 @@ fn deliver_into(
     if plan.is_empty() {
         return Ok(());
     }
+    let mut links = PlantedLinks::default();
+    let written = deliver_files(plan, delivered, &mut links);
+    links.report();
+    written
+}
+
+/// Create `plan`'s files and add its `info/exclude` block, each through
+/// `confined::update`; every symbolic link met goes into `links`.
+fn deliver_files(
+    plan: &DeliveryPlan,
+    delivered: &mut DeliveredAgentConfig,
+    links: &mut PlantedLinks,
+) -> Result<(), DeliveryError> {
     if plan.files.iter().any(|file| file.rule == DeliveryRule::LaunchArgument) {
         if let Some(parent) = plan.session_dir.parent() {
             create_dirs(parent, &mut Vec::new())?;
@@ -670,28 +704,21 @@ fn deliver_into(
         delivered.session_dir = Some(plan.session_dir.clone());
     }
     for file in &plan.files {
-        if let Some(parent) = file.path.parent() {
-            if file.rule == DeliveryRule::LaunchArgument {
-                create_dirs(parent, &mut Vec::new())?;
-            } else {
-                let mut created = Vec::new();
-                let result = create_dirs(parent, &mut created);
-                delivered.record_dirs(&file.root, created);
-                result?;
-            }
+        let mut created = Vec::new();
+        let result = create_planned(file, &mut created, links);
+        // The session directory goes whole at teardown, with what delivery
+        // made in it; elsewhere each directory made is recorded, before the
+        // error returns, so teardown removes them too.
+        if file.rule != DeliveryRule::LaunchArgument {
+            delivered.record_dirs(&file.root, created);
         }
-        let mut handle = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&file.path)
-            .map_err(io_error(&file.path))?;
+        result?;
         if file.rule != DeliveryRule::LaunchArgument {
             delivered.files.push(Anchored {
                 root: file.root.clone(),
                 path: file.path.clone(),
             });
         }
-        handle.write_all(&file.contents).map_err(io_error(&file.path))?;
     }
     if let Some(exclude_file) = &plan.exclude_file {
         let root = exclude_root(plan, exclude_file);
@@ -699,14 +726,44 @@ fn deliver_into(
             root,
             exclude_file,
             &plan.exclude_entries,
+            links,
         )?);
     }
     Ok(())
 }
 
-/// Create `dir` and its missing ancestors, recording each one created
-/// (outermost first).
-fn create_dirs(dir: &Path, created: &mut Vec<PathBuf>) -> Result<(), DeliveryError> {
+/// Create the planned `file` with its contents, reached from its delivery
+/// root without following a link (`confined::update`). The root and its
+/// missing ancestors are made by path first, as the planner saw them: above
+/// the root lies nothing the agent writes. Below it each missing directory
+/// is made with `mkdirat` and goes into `created` (outermost first), and the
+/// file is created exclusively. A link on the way or at the name is refused,
+/// and so is anything found at the name since the planner looked: delivery
+/// creates a file, never replaces one.
+fn create_planned(
+    file: &PlannedFile,
+    created: &mut Vec<PathBuf>,
+    links: &mut PlantedLinks,
+) -> Result<(), DeliveryError> {
+    create_dirs(&file.root, created)?;
+    let create = |bytes: Option<&[u8]>| match bytes {
+        None => Ok(Edit::Replace(file.contents.clone())),
+        Some(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "{} appeared after delivery was planned; agent-config did not replace it",
+                file.path.display()
+            ),
+        )),
+    };
+    confined::update(&file.root, &file.path, links, created, create).map_err(io_error(&file.path))
+}
+
+/// Create `dir` and its missing ancestors by path, recording each one
+/// created (outermost first). Only for a delivery root and the directories
+/// above it, where nothing is the agent's; below a root, directories are
+/// made through `confined::update`.
+pub(super) fn create_dirs(dir: &Path, created: &mut Vec<PathBuf>) -> Result<(), DeliveryError> {
     let mut missing = Vec::new();
     let mut cursor = Some(dir);
     while let Some(path) = cursor {
@@ -969,7 +1026,7 @@ impl PlantedLinks {
 
     /// Log each link. Delivery creates no link, so each was put there since,
     /// most likely by the agent; one on the way to an entry is how an agent
-    /// would aim teardown outside the delivery root.
+    /// would aim delivery or teardown outside the delivery root.
     pub(crate) fn report(&self) {
         for (link, &removed) in &self.0 {
             if removed {
@@ -983,8 +1040,8 @@ impl PlantedLinks {
                 tracing::warn!(
                     target: "ah::agent::agent_config",
                     path = %link.display(),
-                    "agent-config teardown did not follow a symbolic link it found in a \
-                     delivered path and left the link, and what lies beyond it, in place"
+                    "agent-config did not follow a symbolic link it found in a delivered \
+                     path and left the link, and what lies beyond it, in place"
                 );
             }
         }
@@ -1046,6 +1103,7 @@ pub(crate) mod confined {
     use std::io::{self, Read as _, Write as _};
     use std::os::fd::{AsRawFd as _, FromRawFd as _, IntoRawFd as _, OwnedFd};
     use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
 
     use super::{ATTEMPTS, Edit, PlantedLinks, RacePoint, Removal, anchor};
@@ -1244,7 +1302,9 @@ pub(crate) mod confined {
     /// that was read (same device and inode: the file is kept open until
     /// then, so its inode number is not reused), and `path` must still lead to
     /// the directory the walk holds; otherwise the file is read again, up to
-    /// `ATTEMPTS` times.
+    /// `ATTEMPTS` times. The new file gets the permission bits of the one it
+    /// replaces (`0o777` of its mode: never its set-user-ID, set-group-ID or
+    /// sticky bit).
     ///
     /// Contents for a missing file create it at its name with `O_CREAT |
     /// O_EXCL | O_NOFOLLOW` (mode `0o666` less the umask, as
@@ -1349,7 +1409,13 @@ pub(crate) mod confined {
             ));
         }
         let mut file = std::fs::File::from(file);
-        let permissions = file.metadata()?.permissions();
+        // Only the permission bits pass to the replacement, never the
+        // set-user-ID, set-group-ID or sticky bit: the agent can set those on
+        // a file it owns, and the replacement is created by the process that
+        // rewrites the file, which need not be the agent's user (`chmod`:
+        // <https://pubs.opengroup.org/onlinepubs/9799919799/functions/chmod.html>).
+        let permissions =
+            std::fs::Permissions::from_mode(file.metadata()?.permissions().mode() & 0o777);
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         Ok(Some(Read {
@@ -1361,7 +1427,8 @@ pub(crate) mod confined {
     }
 
     /// Put `contents` at `name` in `dir` atomically, with `permissions` (the
-    /// file's it replaces): a new file next to it at an unpredictable name
+    /// permission bits of the file it replaces, `0o777` at most): a new file
+    /// next to it at an unpredictable name
     /// ([`create_new`]), renamed over the name. Something already standing
     /// at that name is refused (`AlreadyExists`), never followed or
     /// replaced.
@@ -1650,6 +1717,48 @@ pub(crate) mod confined {
     }
 }
 
+/// [`confined`] on a platform that is neither Unix nor Windows: it has no
+/// `openat`, and not the Win32 calls the held walk makes, so every removal
+/// and rewrite is refused. A walk by path would follow a link.
+#[cfg(not(any(unix, windows)))]
+pub(crate) mod confined {
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    use super::{Edit, PlantedLinks, Removal};
+
+    fn unsupported(path: &Path) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "{}: agent-config cannot reach a file on this platform without following a link",
+                path.display()
+            ),
+        )
+    }
+
+    /// The Unix `remove`'s contract: always refused.
+    pub(crate) fn remove(
+        _root: &Path,
+        path: &Path,
+        _removal: Removal,
+        _links: &mut PlantedLinks,
+    ) -> io::Result<bool> {
+        Err(unsupported(path))
+    }
+
+    /// The Unix `update`'s contract: always refused.
+    pub(crate) fn update(
+        _root: &Path,
+        path: &Path,
+        _links: &mut PlantedLinks,
+        _created: &mut Vec<PathBuf>,
+        _edit: impl FnMut(Option<&[u8]>) -> io::Result<Edit>,
+    ) -> io::Result<()> {
+        Err(unsupported(path))
+    }
+}
+
 impl Drop for DeliveredAgentConfig {
     fn drop(&mut self) {
         self.teardown();
@@ -1668,54 +1777,72 @@ fn exclude_block(entries: &[String]) -> String {
     block
 }
 
-/// Where teardown reaches the `info/exclude` file from: the workspace when
-/// the file lies in it (the agent can replace its `.git` there), otherwise
-/// the repository's git directory that holds `info/`.
+/// Where delivery and teardown reach the `info/exclude` file from: the
+/// workspace when the file lies in it, below it by plain names (the agent can
+/// replace its `.git` there), otherwise the repository's git directory that
+/// holds `info/` (a worktree's common directory, or the `../.git` git names
+/// for a workspace below the repository's top level).
 fn exclude_root(plan: &DeliveryPlan, file: &Path) -> PathBuf {
-    plan.files
+    let workspace = plan
+        .files
         .iter()
-        .filter(|planned| planned.rule == DeliveryRule::Workspace)
-        .map(|planned| planned.root.as_path())
-        .find(|root| file.starts_with(root))
+        .find(|planned| planned.rule == DeliveryRule::Workspace)
+        .map(|planned| planned.root.as_path());
+    exclude_root_from(workspace, file)
+}
+
+/// [`exclude_root`] for the workspace `workspace`, when rule 3 placed a file
+/// there.
+fn exclude_root_from(workspace: Option<&Path>, file: &Path) -> PathBuf {
+    workspace
+        .filter(|root| super::keyed_files::plain_relative(root, file).is_some())
         .or_else(|| file.parent().and_then(Path::parent))
         .unwrap_or(file)
         .to_path_buf()
 }
 
+/// Append the session's block for `entries` to `info/exclude` (`file`,
+/// reached from `root`), creating the file when it is missing.
+///
+/// The file is rewritten through `confined::update`, as teardown rewrites
+/// it: reached without following a link, read with `O_NOFOLLOW`, and
+/// replaced by a new file renamed over its name (or created exclusively),
+/// never appended to through a link. A link on its path is refused (and goes
+/// into `links`); a missing `info/` is made with `mkdirat` and left in place,
+/// as git's own.
 fn add_exclude_block(
     root: PathBuf,
     file: &Path,
     entries: &[String],
+    links: &mut PlantedLinks,
 ) -> Result<ExcludeBlock, DeliveryError> {
     let block = exclude_block(entries);
-    let existing = match std::fs::read(file) {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(io_error(file)(error)),
+    // What the last read (the one written over) made of the file: the text
+    // added, and whether the file was missing.
+    let mut added = None;
+    confined::update(&root, file, links, &mut Vec::new(), |bytes| {
+        // Keep the user's last line intact when it has no newline.
+        let mut text = String::new();
+        if bytes.is_some_and(|bytes| !bytes.is_empty() && !bytes.ends_with(b"\n")) {
+            text.push('\n');
+        }
+        text.push_str(&block);
+        let mut contents = bytes.unwrap_or_default().to_vec();
+        contents.extend_from_slice(text.as_bytes());
+        added = Some((text, bytes.is_none()));
+        Ok(Edit::Replace(contents))
+    })
+    .map_err(io_error(file))?;
+    let Some((text, created_file)) = added else {
+        return Err(io_error(file)(std::io::Error::other(
+            "info/exclude was never read",
+        )));
     };
-    if let Some(parent) = file.parent() {
-        create_dirs(parent, &mut Vec::new())?;
-    }
-    let mut handle = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(file)
-        .map_err(io_error(file))?;
-    // Keep the user's last line intact when it has no newline.
-    let mut text = String::new();
-    if existing
-        .as_ref()
-        .is_some_and(|bytes| !bytes.is_empty() && !bytes.ends_with(b"\n"))
-    {
-        text.push('\n');
-    }
-    text.push_str(&block);
-    handle.write_all(text.as_bytes()).map_err(io_error(file))?;
     Ok(ExcludeBlock {
         root,
         file: file.to_path_buf(),
         block: text,
-        created_file: existing.is_none(),
+        created_file,
     })
 }
 

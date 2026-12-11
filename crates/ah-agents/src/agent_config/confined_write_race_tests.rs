@@ -5,13 +5,19 @@
 //! (`issues/2026-12-10-agent-config-teardown-follows-a-symbolic-link-the-agent-planted-and-deletes-outside-the-delivery-root-security.org`,
 //! "Left open").
 //!
-//! Three writes are covered, each by the race tests of
+//! These writes are covered, each by the race tests of
 //! `teardown_race_tests` (a race point between a check and the call that
 //! relies on it, where a symbolic link replaces the file, or a directory on
-//! its way, and must not carry the write outside):
+//! its way, and must not carry the write outside), and by a link planted
+//! before the write starts:
 //!
 //! - delivery's merge into a settings file (`KeyedFile::deliver`), which
 //!   reads the file, then writes it;
+//! - delivery's own files (rules 1 to 3), which the planner checks by path
+//!   and delivery then creates, and the session's block in `info/exclude`,
+//!   which delivery reads, then writes;
+//! - Extensions `materialize`, which writes skill files and merges into the
+//!   agent's MCP config file;
 //! - the Extensions teardown (`extensions_translate::teardown`), which
 //!   checks that a materialized file exists, then removes it;
 //! - the held walk (`held_walk`), `confined` on Windows, run here on
@@ -34,15 +40,21 @@ use std::fs::{File, OpenOptions, Permissions};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use ah_domain_types::AgentSoftware;
+use ah_process_output::ReliableOutput as _;
 use serde_json::{Value, json};
 
-use super::delivery::{Edit, PlantedLinks, RacePoint};
+use super::delivery::{
+    AgentHome, DeliveryContext, DeliveryPlan, DeliveryPlanner, Edit, NativeSites, NotPlaced,
+    PlantedLinks, RacePoint, deliver,
+};
 use super::held_walk::{self, Contents, Entry, FileId, Volume};
 use super::keyed_files::{KeyedFile, KeyedFormat};
 use super::teardown_race_tests::{CANARY, Race, canary_at, swap_dir_for_link, swap_file_for_link};
 use crate::extensions_translate::{McpDelivery, TranslationOutcome, materialize, teardown};
+use crate::mcp_config::{McpServerConfig, McpTransportType};
 use crate::traits::SkillConfig;
 
 /// Record what the test saw in its own log; the path goes into failures.
@@ -422,6 +434,400 @@ fn extensions_teardown_removes_what_materialize_wrote() {
     assert_eq!(std::fs::read(&canary).expect("the canary"), CANARY);
 }
 
+// --- (4) delivery's own files and its `info/exclude` block -------------------
+
+/// Rule 2's site: a commands directory in the managed home.
+const HOME_TOOL: NativeSites = NativeSites {
+    launch: None,
+    home: Some(".tool/commands"),
+    workspace: None,
+};
+
+/// Rule 3's site: a commands directory in the workspace.
+const WORKSPACE_TOOL: NativeSites = NativeSites {
+    launch: None,
+    home: None,
+    workspace: Some(".tool/commands"),
+};
+
+fn git_init(dir: &Path) {
+    std::fs::create_dir_all(dir).expect("create the repository");
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["init", "-q"])
+        .reliable_output()
+        .expect("run git");
+    assert!(output.status.success(), "git init: {output:?}");
+}
+
+/// A launch with a managed home at `root/home` (not made) and a git
+/// workspace at `root/ws` whose `info/exclude` holds a line of the user's.
+fn launch(root: &Path) -> DeliveryContext {
+    let ws = root.join("ws");
+    git_init(&ws);
+    std::fs::write(ws.join(".git/info/exclude"), b"# the user's line\n")
+        .expect("write the user's info/exclude");
+    DeliveryContext {
+        session_dir: root.join("state/agent-config/sessions/s1"),
+        home: AgentHome::Managed(root.join("home")),
+        workspace: ws,
+        first_turn: false,
+    }
+}
+
+/// The plan that puts one file, `a.md`, at `sites`.
+fn plan_one(context: &DeliveryContext, sites: &NativeSites) -> (PathBuf, DeliveryPlan) {
+    let mut planner = DeliveryPlanner::new(context);
+    let placement = planner
+        .place(sites, Path::new("a.md"), b"delivered".to_vec())
+        .expect("the planner places the file");
+    (placement.path, planner.finish())
+}
+
+#[test]
+fn delivery_does_not_create_a_file_through_a_directory_planted_after_planning() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let context = launch(root.path());
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).expect("make the managed home");
+    let (_, plan) = plan_one(&context, &HOME_TOOL);
+    let outside = root.path().join("outside");
+    canary_at(&outside.join("other.md"));
+    let before = snapshot(&outside);
+    // The planner found `.tool` missing; the agent links it to a directory
+    // of the user's before delivery writes.
+    std::os::unix::fs::symlink(&outside, home.join(".tool")).expect("plant the link");
+    let outcome = deliver(&plan);
+    assert_refused_and_kept(
+        "delivery_does_not_create_a_file_through_a_directory_planted_after_planning",
+        None,
+        &outside,
+        &before,
+        &outcome,
+    );
+}
+
+#[test]
+fn delivery_does_not_create_a_file_through_a_directory_swapped_for_a_link() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let context = launch(root.path());
+    let commands = context.workspace.join(".tool/commands");
+    std::fs::create_dir_all(&commands).expect("make the commands directory");
+    let (path, plan) = plan_one(&context, &WORKSPACE_TOOL);
+    let outside = root.path().join("outside");
+    canary_at(&outside.join("other.md"));
+    let before = snapshot(&outside);
+    let race = Race::at(
+        RacePoint::Replace,
+        path,
+        swap_dir_for_link(commands, outside.clone()),
+    );
+    let outcome = deliver(&plan);
+    assert_refused_and_kept(
+        "delivery_does_not_create_a_file_through_a_directory_swapped_for_a_link",
+        Some(&race),
+        &outside,
+        &before,
+        &outcome,
+    );
+}
+
+#[test]
+fn delivery_does_not_append_through_an_exclude_file_swapped_for_a_link() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let context = launch(root.path());
+    let (_, plan) = plan_one(&context, &WORKSPACE_TOOL);
+    let exclude = context.workspace.join(".git/info/exclude");
+    assert_eq!(plan.exclude_file.as_deref(), Some(exclude.as_path()));
+    let outside = root.path().join("outside");
+    let canary = canary_at(&outside.join("exclude"));
+    let before = snapshot(&outside);
+    let race = Race::at(
+        RacePoint::Replace,
+        exclude.clone(),
+        swap_file_for_link(exclude, canary),
+    );
+    let outcome = deliver(&plan);
+    assert_refused_and_kept(
+        "delivery_does_not_append_through_an_exclude_file_swapped_for_a_link",
+        Some(&race),
+        &outside,
+        &before,
+        &outcome,
+    );
+}
+
+#[test]
+fn delivery_does_not_append_through_a_planted_exclude_link() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let context = launch(root.path());
+    let (path, plan) = plan_one(&context, &WORKSPACE_TOOL);
+    let exclude = context.workspace.join(".git/info/exclude");
+    let outside = root.path().join("outside");
+    let canary = canary_at(&outside.join("exclude"));
+    let before = snapshot(&outside);
+    swap_file_for_link(exclude, canary)();
+    let outcome = deliver(&plan);
+    assert_refused_and_kept(
+        "delivery_does_not_append_through_a_planted_exclude_link",
+        None,
+        &outside,
+        &before,
+        &outcome,
+    );
+    assert!(
+        std::fs::symlink_metadata(&path).is_err(),
+        "the failed delivery removed the file it had written"
+    );
+}
+
+/// Delivery refuses a link on the way to `info/exclude`, so a link there
+/// when the launch is planned (the user's own, or the agent's) rules rule 3
+/// out, as a link on the file's own path does, rather than failing the
+/// delivery.
+#[test]
+fn a_link_on_the_way_to_info_exclude_rules_rule_three_out() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let context = launch(root.path());
+    let info = context.workspace.join(".git/info");
+    let elsewhere = root.path().join("elsewhere-info");
+    std::fs::rename(&info, &elsewhere).expect("move info/ aside");
+    std::os::unix::fs::symlink(&elsewhere, &info).expect("link info/ to it");
+    let mut planner = DeliveryPlanner::new(&context);
+    let placed = planner.place(&WORKSPACE_TOOL, Path::new("a.md"), b"delivered".to_vec());
+    assert_eq!(placed, Err(NotPlaced::Unsafe(info)));
+}
+
+#[test]
+fn a_rewrite_does_not_pass_on_set_user_or_group_id() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let keyed = settings_file(root.path());
+    std::fs::set_permissions(&keyed.path, Permissions::from_mode(0o6755))
+        .expect("set the agent's mode");
+    let mode = |path: &Path| std::fs::metadata(path).expect("the settings file").mode();
+    assert_ne!(
+        mode(&keyed.path) & 0o6000,
+        0,
+        "this file system kept neither bit, so the test cannot show they are dropped"
+    );
+    let restore = keyed.deliver(&mut Vec::new()).expect("delivery merges");
+    assert_eq!(
+        mode(&keyed.path) & 0o7777,
+        0o755,
+        "the merged file keeps the permission bits and nothing else"
+    );
+    std::fs::set_permissions(&keyed.path, Permissions::from_mode(0o6755))
+        .expect("the agent sets them again");
+    restore.restore().expect("teardown restores");
+    assert_eq!(
+        mode(&keyed.path) & 0o7777,
+        0o755,
+        "the restored file keeps the permission bits and nothing else"
+    );
+}
+
+#[test]
+fn delivery_makes_a_managed_home_that_does_not_exist_yet() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let context = launch(root.path());
+    let home = root.path().join("home");
+    let mut planner = DeliveryPlanner::new(&context);
+    let settings = home.join(".tool/settings.json");
+    planner
+        .merge_into_managed_file(
+            &home,
+            KeyedFile {
+                home: home.clone(),
+                path: settings.clone(),
+                format: KeyedFormat::Json,
+                values: json!({"session": true}),
+                write: true,
+            },
+        )
+        .expect("the merge is planned");
+    let placed = planner
+        .place(&HOME_TOOL, Path::new("a.md"), b"delivered".to_vec())
+        .expect("rule 2 places the file");
+    let mut delivered = deliver(&planner.finish()).expect("delivery makes the home");
+    assert_eq!(parse(&settings), json!({"session": true}));
+    assert_eq!(std::fs::read(&placed.path).expect("the file"), b"delivered");
+    delivered.teardown();
+    assert!(
+        !home.exists(),
+        "teardown removes the home delivery made, with what it put there"
+    );
+}
+
+#[test]
+fn an_exclude_block_below_the_top_level_is_added_and_removed() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let repo = root.path().join("repo");
+    git_init(&repo);
+    let exclude = repo.join(".git/info/exclude");
+    std::fs::write(&exclude, b"# the user's line\n").expect("write the user's info/exclude");
+    let context = DeliveryContext {
+        session_dir: root.path().join("state/agent-config/sessions/s1"),
+        home: AgentHome::Host(root.path().join("home")),
+        workspace: repo.join("sub"),
+        first_turn: false,
+    };
+    std::fs::create_dir_all(&context.workspace).expect("make the workspace");
+    let (path, plan) = plan_one(&context, &WORKSPACE_TOOL);
+    let mut delivered = deliver(&plan).expect("delivery writes the plan");
+    let text = std::fs::read_to_string(&exclude).expect("info/exclude");
+    assert!(
+        text.starts_with("# the user's line\n") && text.contains("/sub/.tool/commands/a.md"),
+        "the session's block follows the user's line: {text}"
+    );
+    delivered.teardown();
+    assert!(!path.exists(), "teardown removes the file");
+    assert_eq!(
+        std::fs::read_to_string(&exclude).expect("info/exclude"),
+        "# the user's line\n",
+        "teardown takes the session's block out again"
+    );
+}
+
+// --- (5) Extensions `materialize` -------------------------------------------
+
+/// The outcome that puts the demo skill and an MCP server in a Claude
+/// workspace.
+fn skill_and_server() -> TranslationOutcome {
+    TranslationOutcome {
+        mcp_servers: vec![McpServerConfig {
+            name: "figma".to_string(),
+            transport_type: McpTransportType::Http,
+            command: None,
+            args: None,
+            url: Some("http://127.0.0.1:3845/mcp".to_string()),
+            env: None,
+            headers: None,
+            timeout: None,
+            tools: None,
+        }],
+        ..skill_only()
+    }
+}
+
+/// The outcome that puts the demo skill in a Claude workspace.
+fn skill_only() -> TranslationOutcome {
+    TranslationOutcome {
+        agent: AgentSoftware::Claude,
+        version: "1.0.0".to_string(),
+        skills: vec![SkillConfig {
+            name: SKILL.to_string(),
+            content: "---\nname: demo-skill\n---\n# Demo\n".to_string(),
+        }],
+        mcp_servers: Vec::new(),
+        extension_args: Vec::new(),
+        credentials: Vec::new(),
+        plugins: Vec::new(),
+        unsupported: Vec::new(),
+        mcp_delivery: McpDelivery::NativeFile,
+    }
+}
+
+#[test]
+fn extensions_materialize_does_not_write_through_a_planted_directory_link() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let ws = root.path().join("ws");
+    std::fs::create_dir_all(ws.join(".claude")).expect("make the workspace");
+    let outside = users_skills(root.path());
+    let before = snapshot(&outside);
+    std::os::unix::fs::symlink(&outside, ws.join(".claude/skills")).expect("plant the link");
+    let outcome = materialize(&skill_only(), &ws);
+    assert_refused_and_kept(
+        "extensions_materialize_does_not_write_through_a_planted_directory_link",
+        None,
+        &outside,
+        &before,
+        &outcome,
+    );
+}
+
+#[test]
+fn extensions_materialize_does_not_write_through_a_directory_swapped_for_a_link() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let (ws, outcome) = materialized(root.path());
+    let outside = users_skills(root.path());
+    let before = snapshot(&outside);
+    let skills = ws.join(".claude/skills");
+    let race = Race::at(
+        RacePoint::Replace,
+        skills.join(SKILL).join("SKILL.md"),
+        swap_dir_for_link(skills, outside.clone()),
+    );
+    let outcome = materialize(&outcome, &ws);
+    assert_refused_and_kept(
+        "extensions_materialize_does_not_write_through_a_directory_swapped_for_a_link",
+        Some(&race),
+        &outside,
+        &before,
+        &outcome,
+    );
+}
+
+#[test]
+fn extensions_materialize_does_not_merge_through_a_planted_mcp_file_link() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let ws = root.path().join("ws");
+    std::fs::create_dir_all(&ws).expect("make the workspace");
+    let outside = root.path().join("outside");
+    let canary = canary_at(&outside.join("mcp.json"));
+    let before = snapshot(&outside);
+    std::os::unix::fs::symlink(&canary, ws.join(".mcp.json")).expect("plant the link");
+    let outcome = materialize(&skill_and_server(), &ws);
+    assert_refused_and_kept(
+        "extensions_materialize_does_not_merge_through_a_planted_mcp_file_link",
+        None,
+        &outside,
+        &before,
+        &outcome,
+    );
+}
+
+#[test]
+fn extensions_materialize_merges_into_the_mcp_file_and_keeps_its_other_keys() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    // A role's root, with an MCP file of the user's in it.
+    let ws = root.path().join("ws/.ah/roles/reviewer");
+    std::fs::create_dir_all(&ws).expect("make the role root");
+    let mcp = ws.join(".mcp.json");
+    std::fs::write(
+        &mcp,
+        br#"{"keep": {"a": 1}, "mcpServers": {"users": {"type": "http", "url": "http://127.0.0.1:1/mcp"}}}"#,
+    )
+    .expect("write the user's MCP file");
+    let outcome = skill_and_server();
+    materialize(&outcome, &ws).expect("materialize merges");
+    let merged = parse(&mcp);
+    assert_eq!(merged["keep"], json!({"a": 1}), "{merged}");
+    assert_eq!(
+        merged["mcpServers"]["users"]["url"],
+        json!("http://127.0.0.1:1/mcp"),
+        "{merged}"
+    );
+    assert_eq!(
+        merged["mcpServers"]["figma"]["url"],
+        json!("http://127.0.0.1:3845/mcp"),
+        "{merged}"
+    );
+    let first = std::fs::read(&mcp).expect("the merged file");
+    materialize(&outcome, &ws).expect("materialize again");
+    assert_eq!(
+        std::fs::read(&mcp).expect("the file"),
+        first,
+        "materialize is idempotent"
+    );
+
+    // A root that does not exist yet is made.
+    let missing = root.path().join("ws/.ah/roles/other");
+    materialize(&outcome, &missing).expect("materialize makes the root");
+    assert!(missing.join(".claude/skills").join(SKILL).join("SKILL.md").is_file());
+    assert!(missing.join(".mcp.json").is_file());
+}
+
 // --- (1) the held walk (`confined` on Windows) ------------------------------
 
 /// The held walk's calls made with POSIX ones (see the module). The name
@@ -511,7 +917,9 @@ impl Volume for PosixVolume {
         Ok(Entry::File(Contents {
             bytes,
             id: (metadata.dev(), metadata.ino()),
-            permissions: metadata.permissions(),
+            // Windows' permissions are its read-only attribute alone: no
+            // set-user-ID, set-group-ID or sticky bit reaches a replacement.
+            permissions: Permissions::from_mode(metadata.permissions().mode() & 0o777),
         }))
     }
 
