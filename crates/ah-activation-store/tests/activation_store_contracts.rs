@@ -794,6 +794,197 @@ fn snapshot_live_references(store: &ActivationStore) -> Vec<(String, Vec<u8>)> {
     entries
 }
 
+// --- Managed paths and the mutation gate -------------------------------------
+
+/// A managed entry that is a symlink is a redirection even when it points at
+/// a sibling in the same managed directory: activating or cleaning a version
+/// through such an alias is refused, and neither the alias nor its target is
+/// touched.
+#[test]
+fn test_activation_version_alias_to_a_sibling_version_is_refused() {
+    let mut log = TestLog::new("test_activation_version_alias_to_a_sibling_version_is_refused");
+    let temp = TempDir::new().expect("tempdir");
+    let store = ActivationStore::open(temp.path().join("store")).expect("open store");
+    let real = VersionId::new("real").expect("version id");
+    let real_root = stage_payload(&store, &real, "real", &mut log);
+    let alias = VersionId::new("alias").expect("version id");
+    let alias_root = store.version_root(&alias);
+    std::os::unix::fs::symlink("real", &alias_root).expect("create sibling alias");
+
+    let activation = store.activate_version(&alias);
+    writeln!(log.file, "activate alias: {activation:?}").expect("write log");
+    assert!(
+        matches!(
+            activation,
+            Err(ActivationStoreError::UnsafeManagedPath { .. })
+        ),
+        "{activation:?}; {}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        store.current_runtime().expect("current"),
+        None,
+        "{}",
+        log.failure_hint()
+    );
+
+    let cleanup = store.cleanup_version(&alias);
+    writeln!(log.file, "cleanup alias: {cleanup:?}").expect("write log");
+    assert!(
+        matches!(cleanup, Err(ActivationStoreError::UnsafeManagedPath { .. })),
+        "{cleanup:?}; {}",
+        log.failure_hint()
+    );
+    assert!(
+        fs::symlink_metadata(&alias_root)
+            .expect("alias survives")
+            .file_type()
+            .is_symlink(),
+        "{}",
+        log.failure_hint()
+    );
+    assert!(real_root.join("bin/ah").is_file(), "{}", log.failure_hint());
+}
+
+/// A managed directory replaced by something that is not a directory is not
+/// the store's own: every operation that uses it refuses it as an unsafe
+/// managed path instead of failing somewhere inside it, and the foreign file
+/// is left as it was.
+#[test]
+fn test_activation_managed_directory_replaced_by_a_file_is_refused() {
+    let mut log = TestLog::new("test_activation_managed_directory_replaced_by_a_file_is_refused");
+    for directory in [
+        "",
+        "versions",
+        ".staging",
+        "live-references",
+        "terminal-releases",
+    ] {
+        let temp = TempDir::new().expect("tempdir");
+        let store = ActivationStore::open(temp.path().join("store")).expect("open store");
+        let version = VersionId::new("runtime").expect("version id");
+        stage_payload(&store, &version, "runtime", &mut log);
+        // The store root is refused under its canonical name, which the
+        // store fixed when it was opened; managed children under their own.
+        let (managed, reported) = if directory.is_empty() {
+            let root = store.root().to_path_buf();
+            let canonical = root.canonicalize().expect("canonical store root");
+            (root, canonical)
+        } else {
+            let managed = store.root().join(directory);
+            (managed.clone(), managed)
+        };
+        fs::rename(&managed, temp.path().join("parked")).expect("park managed directory");
+        fs::write(&managed, b"foreign file").expect("write foreign file");
+
+        let result = match directory {
+            "" => store.live_references().map(|_| ()),
+            "versions" => store.cleanup_version(&version).map(|_| ()),
+            ".staging" => {
+                store.stage_version(VersionId::new("next").expect("version id")).map(|_| ())
+            }
+            "live-references" => store.live_references().map(|_| ()),
+            "terminal-releases" => release(
+                &store,
+                "obligation",
+                "session",
+                &[version_payload(&store, "runtime")],
+                "capability",
+            )
+            .map(|_| ()),
+            other => unreachable!("unexpected managed directory {other}"),
+        };
+        writeln!(log.file, "{directory:?} replaced by a file: {result:?}").expect("write log");
+        assert!(
+            matches!(&result, Err(ActivationStoreError::UnsafeManagedPath { path }) if path == &reported),
+            "{directory:?}: {result:?}; {}",
+            log.failure_hint()
+        );
+        assert_eq!(
+            fs::read(&managed).expect("foreign file"),
+            b"foreign file",
+            "{}",
+            log.failure_hint()
+        );
+    }
+}
+
+/// A managed path that cannot be inspected is not an absent one. Cleaning
+/// up a version whose name no filesystem can hold reports the inspection
+/// error instead of claiming, as it does for an absent version, that the
+/// version was removed.
+#[test]
+fn test_activation_cleanup_of_an_uninspectable_version_path_fails_closed() {
+    let mut log =
+        TestLog::new("test_activation_cleanup_of_an_uninspectable_version_path_fails_closed");
+    let temp = TempDir::new().expect("tempdir");
+    let store = ActivationStore::open(temp.path().join("store")).expect("open store");
+    let absent = VersionId::new("absent").expect("version id");
+    let cleanup = store.cleanup_version(&absent);
+    writeln!(log.file, "cleanup of an absent version: {cleanup:?}").expect("write log");
+    assert!(
+        matches!(&cleanup, Ok(CleanupOutcome::RemovedVersion { version, .. }) if version == &absent),
+        "{cleanup:?}; {}",
+        log.failure_hint()
+    );
+
+    // Longer than any file name limit (NAME_MAX) and than PATH_MAX itself,
+    // so inspecting the path fails with ENAMETOOLONG, not ENOENT.
+    let overlong = VersionId::new("v".repeat(4096)).expect("portable version id");
+    let cleanup = store.cleanup_version(&overlong);
+    writeln!(
+        log.file,
+        "cleanup of an over-long version name: {cleanup:?}"
+    )
+    .expect("write log");
+    assert!(
+        matches!(cleanup, Err(ActivationStoreError::Io { .. })),
+        "cleanup of an uninspectable version path did not fail closed; {}",
+        log.failure_hint()
+    );
+}
+
+/// The mutation gate `.activation-mutation.lock` must be the store's own
+/// regular file. A gate replaced by a symlink is refused before it is opened,
+/// so even a dangling link cannot make the store create a file elsewhere; a
+/// gate replaced by a directory is refused the same way.
+#[test]
+fn test_activation_mutation_gate_must_be_a_regular_file_in_the_store() {
+    let mut log = TestLog::new("test_activation_mutation_gate_must_be_a_regular_file_in_the_store");
+    for case in ["dangling symlink", "directory"] {
+        let temp = TempDir::new().expect("tempdir");
+        let store = ActivationStore::open(temp.path().join("store")).expect("open store");
+        let gate = store.root().join(".activation-mutation.lock");
+        let reported = store
+            .root()
+            .canonicalize()
+            .expect("canonical store root")
+            .join(".activation-mutation.lock");
+        let outside = temp.path().join("created-through-the-gate");
+        fs::remove_file(&gate).expect("remove gate");
+        match case {
+            "dangling symlink" => {
+                std::os::unix::fs::symlink(&outside, &gate).expect("dangling gate link");
+            }
+            _ => fs::create_dir(&gate).expect("gate directory"),
+        }
+
+        let result = store.live_references();
+        writeln!(log.file, "gate replaced by a {case}: {result:?}").expect("write log");
+        assert!(
+            matches!(&result, Err(ActivationStoreError::UnsafeManagedPath { path }) if path == &reported),
+            "{case}: {result:?}; {}",
+            log.failure_hint()
+        );
+        assert!(
+            fs::symlink_metadata(&outside).is_err(),
+            "{case}: the store created {}; {}",
+            outside.display(),
+            log.failure_hint()
+        );
+    }
+}
+
 // --- Shared fixtures ---------------------------------------------------------
 
 /// Leaves a Unix socket at `path`. Opening a socket fails with ENXIO, so it
