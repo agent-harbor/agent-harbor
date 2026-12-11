@@ -858,6 +858,40 @@ mod tests {
         );
     }
 
+    /// The removals a launcher that builds its own command is given name
+    /// what [`allow_list_std`] removes (here a variable set now that the
+    /// allow-list refuses) and every secret of the list, set or not, and leave
+    /// out a variable the allow-list keeps.
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_removal_list_names_each_refused_variable_and_every_listed_secret() {
+        // A name and a value of its own: the scrub test that may run beside
+        // this one refuses any inherited value that says "planted".
+        let refused = "HUB_HOST_ONLY_REMOVAL_LIST_SETTING_5c1e";
+        let previous = std::env::var_os(refused);
+        // SAFETY: `serial(env)`; restored below.
+        unsafe { std::env::set_var(refused, "refused by the allow-list") };
+        let removals = allow_list_removals();
+        // SAFETY: as above.
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var(refused, value),
+                None => std::env::remove_var(refused),
+            }
+        }
+        assert!(removals.contains(&OsString::from(refused)), "{removals:?}");
+        for name in SERVER_SECRET_ENV_VARS.iter().copied() {
+            assert!(
+                removals.contains(&OsString::from(name)),
+                "{name} is not removed: {removals:?}"
+            );
+        }
+        assert!(
+            !removals.contains(&OsString::from("PATH")),
+            "an allowed variable is removed: {removals:?}"
+        );
+    }
+
     /// The allow-list for children that run repository code: what `ah` and
     /// `git` need passes, the server's secrets do not, and neither does an
     /// `AH_*` name that only looks like a secret's (one added later, or one

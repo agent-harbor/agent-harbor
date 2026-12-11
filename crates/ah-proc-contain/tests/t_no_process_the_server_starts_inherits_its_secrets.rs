@@ -34,6 +34,8 @@ use std::process::{Command, Stdio};
 const HELPER_ENV: &str = "AH_START_REMOVAL_HELPER_MODE";
 /// What every planted secret holds, so a leak is a substring search.
 const PLANTED: &str = "planted-server-secret-value";
+/// What the `replaced` helper sets `AH_JWT_SECRET` to after start.
+const REPLACED: &str = "replaced-server-secret-value";
 
 fn main() {
     #[cfg(target_os = "linux")]
@@ -53,6 +55,10 @@ fn main() {
                 "t_a_server_with_another_thread_keeps_its_secrets_and_says_why",
                 a_server_with_another_thread_keeps_its_secrets_and_says_why,
             ),
+            libtest_mimic::Trial::test(
+                "t_a_secret_set_again_after_start_is_erased_where_the_process_started_with_it",
+                a_secret_set_again_after_start_is_erased_where_the_process_started_with_it,
+            ),
         ]
     } else {
         Vec::new()
@@ -62,6 +68,8 @@ fn main() {
 
 /// The re-run's part. `remove`: a server's `main`. `threaded`: the same, after
 /// starting a thread, as a server that started its runtime first would be.
+/// `replaced`: the same, after setting `AH_JWT_SECRET` again, as a launcher
+/// that rewrites its own environment before it serves does.
 #[cfg(target_os = "linux")]
 fn helper(mode: &str) {
     use ah_proc_contain::server_secrets::{StartRemoval, take_at_server_start_reporting, var};
@@ -73,6 +81,13 @@ fn helper(mode: &str) {
         });
         (sender, thread)
     });
+    if mode == "replaced" {
+        // The C library's environment now points at a new string; the block
+        // the kernel copied the environment into at `execve`, which
+        // `/proc/<pid>/environ` shows, still holds the value it started with.
+        // SAFETY: nothing has started a thread yet.
+        unsafe { std::env::set_var("AH_JWT_SECRET", REPLACED) };
+    }
     let mut report = Vec::new();
     let outcome = take_at_server_start_reporting(&mut report);
     let outcome = match outcome {
@@ -245,6 +260,39 @@ fn a_server_with_another_thread_keeps_its_secrets_and_says_why() -> Result<(), l
     // The fallback really leaves them: what the per-site scrub is still for.
     if !server.line("child").contains(PLANTED) || server.line("var") != PLANTED {
         return Err(format!("the fallback did not leave the secrets in place; see {log}").into());
+    }
+    Ok(())
+}
+
+/// A secret set again after start lives in a new string, while
+/// `/proc/<pid>/environ` shows the block the kernel copied the environment
+/// into at `execve`, which still holds the value the process started with.
+/// The removal erases that value too, and the server still reads the one it
+/// held last.
+fn a_secret_set_again_after_start_is_erased_where_the_process_started_with_it()
+-> Result<(), libtest_mimic::Failed> {
+    let server = run_server(
+        "replaced",
+        "t_a_secret_set_again_after_start_is_erased_where_the_process_started_with_it",
+    );
+    let log = server.log.display();
+    if server.line("outcome") != "removed 4" {
+        return Err(format!("the server did not take its 4 secrets; see {log}").into());
+    }
+    // Vacuity guard: the server holds the value it was set to after start, so
+    // the value it started with is no longer where its environment points.
+    if server.line("var") != REPLACED {
+        return Err(format!("the secret was not set again; see {log}").into());
+    }
+    if server.environ.contains(PLANTED) {
+        return Err(format!(
+            "/proc/<server>/environ still holds the value the server started with; see {log}"
+        )
+        .into());
+    }
+    let child = server.line("child");
+    if child.contains(PLANTED) || child.contains(REPLACED) {
+        return Err(format!("a child inherited a server secret; see {log}").into());
     }
     Ok(())
 }
