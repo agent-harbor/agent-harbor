@@ -473,6 +473,19 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 5] =
 ///   transaction. Nothing deletes a front-end (a revoked one stays on record),
 ///   so the request role gets no DELETE. Its text key has no sequence.
 ///
+/// * `fleet_remedies`, `fleet_remedy_snoozes`, `fleet_remedy_rules`: the
+///   Fleet Balance remedies of an organization, the snoozes its dismissals
+///   start and its standing "Don't suggest this again" rules
+///   (Fleet-Balance/Remedies.md; migration `20261211140000_fleet_remedies`).
+///   The remedies routes and the server's remedy lifecycle insert a record,
+///   read and list them and advance one (`ah_local_db::FleetRemedies`), each
+///   in the organization's signed tenant transaction; nothing deletes a
+///   record, so `fleet_remedies` gets SELECT, INSERT and UPDATE. A dismissal
+///   writes or replaces its snooze (an upsert: SELECT, INSERT, UPDATE; an
+///   expired snooze stays and reads as over). A rule is recorded and
+///   removed, never rewritten (SELECT, INSERT, DELETE). No text key has a
+///   sequence.
+///
 /// * `chat_backfill_cursors`, `chat_sync_conversations`, `chat_sync_listings`,
 ///   `chat_sync_accounts`, `chat_sync_account_throttle`, `chat_accounts`,
 ///   `chat_session_aliases`: the chat history's sync state
@@ -530,7 +543,7 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 5] =
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
-const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 35] = [
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 38] = [
     ("approval_front_ends", "SELECT, INSERT, UPDATE"),
     ("binding_budgets", "SELECT, INSERT, UPDATE, DELETE"),
     ("chat_accounts", "SELECT, INSERT, UPDATE, DELETE"),
@@ -555,6 +568,9 @@ const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 35] = [
     ("execution_profile_binding_revisions", "SELECT, INSERT"),
     ("execution_profile_bindings", "SELECT, INSERT"),
     ("execution_profile_revisions", "SELECT, INSERT"),
+    ("fleet_remedies", "SELECT, INSERT, UPDATE"),
+    ("fleet_remedy_rules", "SELECT, INSERT, DELETE"),
+    ("fleet_remedy_snoozes", "SELECT, INSERT, UPDATE"),
     ("fs_snapshots", "SELECT, INSERT, DELETE"),
     ("history_index_segments", "SELECT, INSERT, DELETE"),
     ("history_index_words", "SELECT, INSERT, DELETE"),
