@@ -1,0 +1,115 @@
+#+TITLE: `ah` runs the workspace repository's snapshots-daemon start script outside the sandbox
+
+* Issue
+  :PROPERTIES:
+  :status: provisional (confirming: a_workspace_start_script_is_never_run_to_start_the_daemon in crates/ah-cli/src/agent/workspace.rs, 2026-12-10)
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 7c8f38c2c7
+  :area: crates/ah-cli/src/agent/workspace.rs, specs/FS-Snapshots/FS-Snapshots-Overview.md
+  :kind: divergence
+  :severity: high
+  :source: security review of the snapshots-daemon autostart, 2026-12-10
+  :END:
+
+* Observed
+
+  Read at =7c8f38c2c7= (=origin/agents=), =crates/ah-cli/src/agent/workspace.rs=:
+
+  - =ensure_privileged_snapshot_daemon_if_needed= (line 2144) runs before
+    provider preparation for every ZFS or Btrfs workspace in =isolated= or
+    =cow-overlay= mode (=WorkspacePrepareArgs::prepare=, lines 1040 and
+    1201, the core of =ah branch create= and of agent launches). When the
+    daemon's ping fails it calls =find_snapshot_daemon_start_script(repo_path)=
+    (line 2152).
+  - =find_snapshot_daemon_start_script= (line 2450) first walks up to 8
+    directories from the =ah= executable, then asks =git rev-parse
+    --show-toplevel= in =repo_path=, the repository the workspace is prepared
+    from. =snapshot_daemon_start_script_in_root= (line 2489) accepts any
+    directory holding =scripts/start-ah-fs-snapshots-daemon.sh= and
+    =crates/ah-cli/Cargo.toml=. For an installed =ah= (no checkout above its
+    executable), that is the workspace repository whenever it is shaped like
+    Agent Harbor.
+  - =AH_FS_SNAPSHOTS_DAEMON_AUTOSTART= is on unless set to a false value
+    (=snapshot_daemon_autostart_enabled=, line 2057).
+  - =RealSnapshotDaemonController::start= (line 2131) executes the found
+    script directly (=Command::new(script).arg("--skip-mount")=), in the
+    =ah= process, outside any sandbox, as the operator.
+
+  So any repository that carries those two files gets its own script run
+  unsandboxed as the operator whenever =ah= needs the daemon in it and the
+  daemon is down (after a reboot, for example). The script runs with the
+  operator's credentials, so it can use a cached sudo timestamp, or any
+  NOPASSWD rule the operator holds: on a host with the per-worktree
+  development drop-ins (=scripts/manage-agent-iteration-sudoers.sh=, whose
+  rule names the operator's own checkout scripts, writable by any process
+  running as the operator), it reaches root.
+
+* Expected
+
+  =specs/FS-Snapshots/FS-Snapshots-Overview.md= § "Development Mode"
+  (operator decision of 2026-11-23): "When a workspace needs the privileged
+  snapshots daemon and its ping fails, =ah= does not look for or run
+  =scripts/start-ah-fs-snapshots-daemon.sh= (the checkout's test-daemon
+  script), outside the test harness and whatever
+  =AH_FS_SNAPSHOTS_DAEMON_AUTOSTART= says." The code does both. The spec
+  gave a correctness reason (a test daemon in place of the production one);
+  the reason above is that the repository is untrusted input and must never
+  supply code that runs outside the sandbox.
+
+* Evidence
+
+  Inferred from reading; nothing was run on this host (it does not build
+  security work). Read at =7c8f38c2c7=: the functions and lines quoted
+  above. The unit tests of =ensure_privileged_snapshot_daemon_with_controller=
+  in the same file pass a start script in directly and never exercise the
+  lookup, so no test covered where the script came from.
+
+* Suggested direction
+
+  Never resolve a starter from a checkout. Outside dev mode, start nothing
+  and print the command that enables the installed service. In dev mode,
+  start the per-worktree test daemon only on an explicit opt-in
+  (=AH_FS_SNAPSHOTS_DAEMON_DEV_AUTOSTART=1=), and only through the root-owned
+  wrapper the reworked =just enable-agent-iteration-on-daemon= installs
+  (=/usr/local/libexec/agent-harbor/iteration-<workspace-id>/ah-iteration-daemon=),
+  after checking every entry on the way to it, read before any symlink is
+  followed (each directory, each symlink and the file root-owned, and no
+  directory or file writable by anyone else), and that it lies outside every
+  checkout. The
+  layout is one constant, =INSTALLED_TEST_DAEMON_STARTER=, read only by
+  =installed_test_daemon_starter=, so the rework's final layout is matched by
+  changing that constant (and the spec section). Implemented in the change
+  that adds this record.
+
+  Dependency: that change lands together with, or after, the sudoers rework
+  (branch =claude/agent-harbor-sudoers-security-31if01=, lander
+  cloud-land-4b). Without it the recipe installs no wrapper, and the dev
+  opt-in finds no starter and refuses.
+
+* Related
+
+  - [[file:2026-11-17-ah-autostarts-the-snapshots-daemon-with-the-checkouts-test-daemon-script.org]]:
+    the same code path, recorded for its wrong-daemon outcome; the operator's
+    decision there (stop and report) is what this change implements. The
+    fixing commit deletes both records (closure is deletion).
+  - [[file:2026-11-30-the-daemon-development-sudoers-rule-grants-passwordless-root-through-a-binary-path-the-developers-own-build-writes.org]]:
+    the sudoers rework whose install layout the trusted starter follows.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a test that builds a git
+  repository with =crates/ah-cli/Cargo.toml= and a
+  =scripts/start-ah-fs-snapshots-daemon.sh= that creates a marker file, then
+  drives the daemon start for a ZFS =isolated= workspace with a failed ping
+  and a controller that executes whatever it is asked to start, and asserts
+  that no marker appears.
+
+  The fixing change adds that test,
+  =a_workspace_start_script_is_never_run_to_start_the_daemon= in
+  =crates/ah-cli/src/agent/workspace.rs=, over every combination of dev mode
+  and the opt-in. It drives seams the fix introduces, so it does not compile
+  on =7c8f38c2c7= and cannot show the defect there. What shows it is the
+  mutation named in its doc comment: put back origin/agents' resolution (the
+  start script of the workspace checkout) and start it unchecked, and the
+  test fails because the marker appears. Not yet run: the change has not been
+  built. Platforms: Linux and macOS (the subsystem is Unix-only).
