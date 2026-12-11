@@ -2010,7 +2010,9 @@ inside the index, before the candidate cap, on both backends.
   - `tests/sds3_chat_session_seam.rs` writes the same sessions to both
     stores and compares every read of the seam under every filter, the
     refusals, the sync state, aliases, the own-source conversation reads, the
-    scope, and a migrated `history.sqlite` against its pre-migration backup.
+    scope, and a migrated `history.sqlite` against a snapshot of
+    `daemon.sqlite` taken before the migration (the migration removes its own
+    backup once the copy verifies).
   - Moved onto the seam (still served by `daemon.sqlite`): `ah chat-history
 list`, `search`, `show` and `status` (its record counts, storage totals
     and search-index summary; its sync-state reads go through
@@ -2816,6 +2818,43 @@ list`, `search`, `show` and `status` (its record counts, storage totals
     writes to the legacy tables (an older binary) after the marker are not
     copied; an update of a session already copied is not either (skip by
     id).
+  - **The backup is removed once the copy verifies (issue #71, operator
+    decisions of 2026-12-11).** The backup is a complete copy of
+    `daemon.sqlite`, plaintext while the database is, and it used to outlive
+    both the migration and `ah server encrypt-database`.
+    1. The backup is written readable by its owner only (`0600`, the copied
+       `-wal` too). Every sandbox hides its four files by their exact names
+       (`daemon.sqlite.pre-sds3.bak` and its `-wal`, `-shm` and `-journal`),
+       on Linux, macOS and Windows. The names are in
+       `ah_domain_types::agent_harbor_state::SENSITIVE_STATE_FILE_NAMES`, and
+       the same four are hidden beside an `AH_DAEMON_DB_PATH`.
+    2. After the copy, the opener checks it. `history.sqlite` must hold every
+       adapter conversation and every chat-session record, by id, that the
+       legacy tables list (`verify_copy`) and that the backup holds
+       (`verify_backup_copied`, which reads only the backup's plaintext id
+       columns). The marker records the result: `sds3 copy verified`, or
+       `sds3 copy unverified: …` with what is missing.
+       - Only a verified copy removes the backup and its sidecars
+         (`remove_pre_migration_backup`).
+       - An unverified copy keeps the backup. The check runs once per process
+         start, not on every open: the next start copies what is still
+         missing and checks again. A record that left `daemon.sqlite` on
+         purpose stays missing; the operator then deletes the backup,
+         accepting its loss, and the next start verifies the copy against
+         what is left.
+    3. **Hosts an older build migrated.** Such a host's marker reads
+       `sds3 copy complete` and vouches for a copy nothing checked.
+       - When the daemon opens `daemon.sqlite` at start, it tightens the
+         backup to `0600` (`tighten_pre_migration_backup`).
+       - The first history open then checks the copy as in step 2, whether
+         the legacy tables are still there or were dropped (when they were
+         dropped, the backup is the only other copy). If the copy verifies,
+         the open removes the backup, logs the removal and records the copy
+         as verified. None of this is left to the operator.
+    4. `ah server maintenance drop-legacy-history` refuses until the copy is
+       verified (`migration_recorded_beside` holds only for a verified
+       marker), and so does `ah server encrypt-database`, which removes the
+       backup.
   - **The migration never blocks the server** (**Proposed**, for operator
     approval; the production hub hung on 2026-11-22 because it did). On a
     44 GB `daemon.sqlite` the copy ran at about three records a minute and
@@ -4114,15 +4153,31 @@ operator runs.
   5. exports the database into the keyed copy (`sqlcipher_export`), checks
      every table's row count in the copy against the source, and only then
      renames the copy into place and overwrites the replaced inode, as
-     decision 3b describes.
+     decision 3b describes;
+  6. removes the SDS3 migration's `*.pre-sds3.bak` of the database and its
+     sidecars (`ConversionReport::removed_plaintext_backups`). A removal that
+     fails is the one error after the rename (`PlaintextBackupLeft`): the
+     database is converted, and the error names the file to delete.
+
+  Before step 3 it also refuses (issue #71):
+  - while the SDS3 migration's copy of the chat history beside the database
+    is not verified (the backup may then hold the only copy of a record).
+    That covers a marker reading `sds3 copy unverified`, an older build's
+    marker that nothing checked, and a `*.pre-sds3.bak` with no verified copy
+    recorded;
+  - a `--backup` path that names that backup or one of its sidecars;
+  - a `--backup` path inside the database's directory or inside any Agent
+    Harbor state, configuration or credentials directory
+    (`agent_harbor_state_roots`), where a sandbox reads every file the hide
+    list does not name.
 
   It reports each phase as it starts and ends, with the bytes written and the
   time taken, and the size of the file being written every 30 seconds while
   a phase runs (`ConversionProgress`). A refusal or failure at any step
   before the rename leaves the database byte-identical. The backup is a
-  plaintext copy of a plaintext database; the operator keeps it as
-  privately as the database itself and deletes it once the converted
-  database has served.
+  plaintext copy of a plaintext database. It is written readable by its
+  owner only (`0600`); the operator keeps it as privately as the database
+  itself and deletes it once the converted database has served.
 
 - **Key escrow (SDS-AREQ15).** `--key-escrow` names a file holding the
   daemon key (32 raw bytes or 64 hexadecimal characters, the format of
