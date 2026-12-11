@@ -517,4 +517,83 @@ mod tests {
         let decoded_new = rotated.verify(&new_token).expect("verify new");
         assert_eq!(decoded_new.jti, new_claims.jti);
     }
+
+    /// An M2-era token minted before the `network` claim existed still
+    /// verifies, and its claims decode as a Telegram token (the documented
+    /// deserialization default for `network`).
+    #[test]
+    fn legacy_token_without_network_claim_decodes_as_telegram() {
+        let seed = [7u8; 32];
+        let signer = StartTokenSigner::new(
+            StartTokenKey::from_seed("k1", seed).expect("key"),
+            Vec::new(),
+        );
+        // Mint the M2 payload shape (no `network`) under the same Ed25519 key.
+        let pkcs8 = SigningKey::from_bytes(&seed).to_pkcs8_der().expect("encode signing key");
+        let mut header = Header::new(Algorithm::EdDSA);
+        header.kid = Some("k1".to_string());
+        let legacy_payload = serde_json::json!({
+            "org_id": "11111111-1111-1111-1111-111111111111",
+            "ah_user_id": "user-1",
+            "scope": "telegram-bind",
+            "exp": chrono::Utc::now().timestamp() + 600,
+            "jti": fresh_jti(),
+        });
+        let token = jsonwebtoken::encode(
+            &header,
+            &legacy_payload,
+            &EncodingKey::from_ed_der(pkcs8.as_bytes()),
+        )
+        .expect("encode legacy token");
+
+        let claims = signer.verify(&token).expect("legacy token verifies");
+        assert_eq!(claims.network, "telegram");
+        assert_eq!(claims.scope, "telegram-bind");
+        assert_eq!(claims.iat, 0, "a missing iat decodes as 0");
+        assert_eq!(claims.bot_channel_id, None);
+        assert_eq!(claims.workspace_id, None);
+    }
+
+    /// `active_kid` names the signing key: the first key the signer was
+    /// built with, which is also the `kid` header of every token it signs.
+    #[test]
+    fn active_kid_names_the_key_that_signs() {
+        let rotated = StartTokenSigner::new(
+            StartTokenKey::generate("k2").expect("new key"),
+            vec![StartTokenKey::generate("k1").expect("old key")],
+        );
+        assert_eq!(rotated.active_kid(), "k2");
+        let token = rotated.sign(&claims_with_exp(600)).expect("sign");
+        let header = jsonwebtoken::decode_header(&token).expect("header");
+        assert_eq!(header.kid.as_deref(), Some(rotated.active_kid()));
+    }
+
+    /// `fresh_jti` mints a new 128-bit identifier on every call, encoded as
+    /// unpadded URL-safe base64 (so it can travel in a deep link).
+    #[test]
+    fn fresh_jti_is_unique_unpadded_url_safe_base64_of_16_bytes() {
+        let first = fresh_jti();
+        let second = fresh_jti();
+        assert_ne!(first, second, "two calls must not repeat an id");
+        for jti in [&first, &second] {
+            let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(jti)
+                .unwrap_or_else(|e| panic!("{jti:?} is not unpadded base64url: {e}"));
+            assert_eq!(bytes.len(), 16, "{jti:?} carries 128 bits");
+        }
+    }
+
+    /// A key's `Debug` output names its `kid` and nothing else, so a
+    /// signer's keys can be logged without exposing private key material.
+    #[test]
+    fn key_debug_output_shows_only_the_kid() {
+        let key = StartTokenKey::from_seed("kid-debug", [9u8; 32]).expect("key");
+        let rendered = format!("{key:?}");
+        assert!(rendered.starts_with("StartTokenKey"), "{rendered:?}");
+        assert!(rendered.contains(r#"kid: "kid-debug""#), "{rendered:?}");
+        assert!(
+            !rendered.contains("encoding_key") && !rendered.contains("decoding_key"),
+            "Debug must not render key material: {rendered:?}"
+        );
+    }
 }
