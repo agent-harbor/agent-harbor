@@ -1418,12 +1418,11 @@ impl ZfsProvider {
         }
     }
 
-    fn sanitize_mount_dir_component(value: &str) -> String {
-        ah_domain_types::zfs_clone_mount_component(value)
-    }
-
-    fn temporary_clone_mountpoint_in(root: &Path, clone_dataset: &str) -> PathBuf {
-        root.join(Self::sanitize_mount_dir_component(clone_dataset))
+    /// Where the privileged daemon mounts `clone_dataset` for `uid` below a
+    /// clone mount `root`: `<root>/<uid>/<component>`, in the uid's own
+    /// directory, which no other user may reach.
+    fn temporary_clone_mountpoint_in(root: &Path, uid: u32, clone_dataset: &str) -> PathBuf {
+        ah_domain_types::zfs_clone_mountpoint_in(root, uid, clone_dataset)
     }
 
     /// Where a dataset is currently mounted, or `None` when it is not mounted.
@@ -1478,8 +1477,13 @@ impl ZfsProvider {
         returned: PathBuf,
         observed: Option<PathBuf>,
     ) -> Result<PathBuf> {
+        // The daemon mounts a clone in the directory of the uid it read from
+        // this connection's peer credentials: this process's effective uid.
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::geteuid() };
         Self::validate_daemon_clone_mountpoint_in(
             Path::new(ah_domain_types::ZFS_CLONE_MOUNT_ROOT),
+            uid,
             dataset,
             returned,
             observed,
@@ -1488,11 +1492,12 @@ impl ZfsProvider {
 
     fn validate_daemon_clone_mountpoint_in(
         root: &Path,
+        uid: u32,
         dataset: &str,
         returned: PathBuf,
         observed: Option<PathBuf>,
     ) -> Result<PathBuf> {
-        let expected = Self::temporary_clone_mountpoint_in(root, dataset);
+        let expected = Self::temporary_clone_mountpoint_in(root, uid, dataset);
         if returned != expected {
             return Err(ah_fs_snapshots_traits::Error::provider(format!(
                 "Privileged ZFS daemon returned unauthorized mountpoint '{}' for clone '{dataset}'; expected '{}'",
@@ -4771,8 +4776,15 @@ mod tests {
         let _failure_log = FailureLog(&log);
         let temp = tempfile::tempdir().expect("create mountpoint validation tempdir");
         let dataset = "pool/work-ah_branch_mountpoint-validation";
-        let mounted = ZfsProvider::temporary_clone_mountpoint_in(temp.path(), dataset);
-        std::fs::create_dir(&mounted).expect("create mounted clone directory");
+        let uid = 4243;
+        let mounted = ZfsProvider::temporary_clone_mountpoint_in(temp.path(), uid, dataset);
+        std::fs::create_dir_all(&mounted).expect("create mounted clone directory");
+        // Another uid's clone of the same dataset, and where a daemon that
+        // kept every uid's clones in one directory would have put it.
+        let other_uid = ZfsProvider::temporary_clone_mountpoint_in(temp.path(), uid + 1, dataset);
+        std::fs::create_dir_all(&other_uid).expect("create another uid's clone directory");
+        let shared = temp.path().join(ah_domain_types::zfs_clone_mount_component(dataset));
+        std::fs::create_dir(&shared).expect("create a shared-root clone directory");
         let other = temp.path().join("other-clone");
         std::fs::create_dir(&other).expect("create mismatched clone directory");
         let mut legacy_component = dataset
@@ -4792,38 +4804,58 @@ mod tests {
         std::fs::create_dir(&legacy).expect("create old-daemon mountpoint");
         let accepted = ZfsProvider::validate_daemon_clone_mountpoint_in(
             temp.path(),
+            uid,
             dataset,
             mounted.clone(),
             Some(mounted.clone()),
         );
         let mismatched = ZfsProvider::validate_daemon_clone_mountpoint_in(
             temp.path(),
+            uid,
             dataset,
             mounted.clone(),
             Some(other.clone()),
         );
         let missing = ZfsProvider::validate_daemon_clone_mountpoint_in(
             temp.path(),
+            uid,
             dataset,
             mounted.clone(),
             None,
         );
         let unauthorized = ZfsProvider::validate_daemon_clone_mountpoint_in(
             temp.path(),
+            uid,
             dataset,
             other.clone(),
             Some(other.clone()),
         );
         let old_daemon = ZfsProvider::validate_daemon_clone_mountpoint_in(
             temp.path(),
+            uid,
             dataset,
             legacy.clone(),
             Some(legacy.clone()),
+        );
+        let cross_uid = ZfsProvider::validate_daemon_clone_mountpoint_in(
+            temp.path(),
+            uid,
+            dataset,
+            other_uid.clone(),
+            Some(other_uid.clone()),
+        );
+        let shared_root = ZfsProvider::validate_daemon_clone_mountpoint_in(
+            temp.path(),
+            uid,
+            dataset,
+            shared.clone(),
+            Some(shared.clone()),
         );
         std::fs::remove_dir(&mounted).expect("remove real mountpoint");
         symlink(&other, &mounted).expect("replace mountpoint with redirect");
         let symlinked = ZfsProvider::validate_daemon_clone_mountpoint_in(
             temp.path(),
+            uid,
             dataset,
             mounted.clone(),
             Some(mounted.clone()),
@@ -4834,7 +4866,7 @@ mod tests {
             .and_then(|mut file| {
                 writeln!(
                     file,
-                    "dataset={dataset}\nmounted={}\nother={}\nlegacy={}\naccepted={accepted:#?}\nmismatched={mismatched:#?}\nmissing={missing:#?}\nunauthorized={unauthorized:#?}\nold_daemon={old_daemon:#?}\nsymlinked={symlinked:#?}",
+                    "dataset={dataset}\nmounted={}\nother={}\nlegacy={}\naccepted={accepted:#?}\nmismatched={mismatched:#?}\nmissing={missing:#?}\nunauthorized={unauthorized:#?}\nold_daemon={old_daemon:#?}\ncross_uid={cross_uid:#?}\nshared_root={shared_root:#?}\nsymlinked={symlinked:#?}",
                     mounted.display(),
                     other.display(),
                     legacy.display()
@@ -4870,6 +4902,24 @@ mod tests {
         assert!(
             old_daemon
                 .expect_err("old daemon mountpoint naming must fail closed")
+                .to_string()
+                .contains("unauthorized mountpoint"),
+            "log={}",
+            log.display()
+        );
+        // SECURITY: a clone the daemon mounted for another uid, or in a root
+        // every uid shares, is not this uid's clone.
+        assert!(
+            cross_uid
+                .expect_err("another uid's clone mountpoint must fail")
+                .to_string()
+                .contains("unauthorized mountpoint"),
+            "log={}",
+            log.display()
+        );
+        assert!(
+            shared_root
+                .expect_err("a mountpoint outside the uid's own directory must fail")
                 .to_string()
                 .contains("unauthorized mountpoint"),
             "log={}",

@@ -180,27 +180,68 @@ pub fn path_hash(path: &Path) -> String {
     format!("{:08x}", hash as u32)
 }
 
-/// The directory the privileged snapshot daemon mounts ZFS clones in, one
-/// [`zfs_clone_mount_component`] directory per clone. The daemon creates it
-/// and uses it only while it owns it; the ZFS provider accepts a clone
-/// mountpoint only under it.
+/// The directory the privileged snapshot daemon mounts ZFS clones in:
+/// `<root>/<uid>/<component>`, one directory per requesting uid
+/// ([`zfs_clone_mount_dir_in`]) and one [`zfs_clone_mount_component`]
+/// directory per clone inside it ([`zfs_clone_mountpoint_in`]). The daemon
+/// creates every level, each through its parent's descriptor, and the ZFS
+/// provider accepts a clone mountpoint only in its own uid's directory.
 ///
-/// SECURITY: it must live in a directory where no unprivileged user can
-/// create entries. It used to be `/tmp/ah-zfs-clones`: any local user could
-/// create that name (or a symlink there) before the daemon did, and the
-/// daemon, which refuses a root it does not own, then refused every clone
-/// mount until the squatted entry was removed. On Linux `/run` is root-owned
-/// and admits new entries from root only. The other platforms use their
-/// run-state directory without a symlink in the path (macOS `/var` is a
-/// symlink to `/private/var`); their permissions are not tested here.
+/// Owners and modes (`specs/Sandboxing/Privileged-Daemon.md`, "ZFS clone
+/// mountpoints"):
+///
+/// * `<root>`: the daemon (root), 0711: anyone may pass through it, nobody
+///   else may list or change it.
+/// * `<root>/<uid>`: the daemon (root), 0700, plus the POSIX ACL entry
+///   `user:<uid>:r-x` on Linux (so `stat` shows 0750: the group bits show
+///   the ACL mask). Only `<uid>` and root may list it or reach the clones
+///   inside; other users can do neither. It is never owned by `<uid>`: root
+///   mounts a clone with `zfs mount`, which resolves the mountpoint by path
+///   and follows symbolic links, so a directory `<uid>` could write would
+///   let it replace a clone's mountpoint with a link just before the mount
+///   and have root mount the clone over any directory on the host.
+/// * `<root>/<uid>/<component>`: the daemon (root), 0755: the mountpoint.
+///
+/// Nothing else lives below the root: no socket, token or state file.
+///
+/// SECURITY: it is a sibling of the daemon's socket directory
+/// ([`LINUX_SYSTEM_SOCKET_DIR`], [`MACOS_SYSTEM_SOCKET_DIR`]), never an
+/// ancestor of it nor inside it, so a sandbox can expose one session's clone
+/// without exposing the socket, and the socket without the clones. It must
+/// also live where no unprivileged user can create entries. It used to be
+/// `/tmp/ah-zfs-clones`: any local user could create that name (or a
+/// symlink there) before the daemon did, and the daemon, which refuses a
+/// root it does not own, then refused every clone mount until the squatted
+/// entry was removed. On Linux `/run` is root-owned and admits new entries
+/// from root only. The other platforms use their run-state directory
+/// without a symlink in the path (macOS `/var` is a symlink to
+/// `/private/var`); their permissions are not tested here.
+///
+/// Every daemon that mounts clones runs as root (the development test
+/// daemon too, with its socket in the user's `XDG_RUNTIME_DIR`), so there is
+/// one root per host: a root daemon never mounts below a directory a user
+/// owns, such as `XDG_RUNTIME_DIR`.
 #[cfg(target_os = "linux")]
-pub const ZFS_CLONE_MOUNT_ROOT: &str = "/run/ah-zfs-clones";
+pub const ZFS_CLONE_MOUNT_ROOT: &str = "/run/agentharborfsd-clones";
 /// See the Linux definition.
 #[cfg(target_os = "macos")]
-pub const ZFS_CLONE_MOUNT_ROOT: &str = "/private/var/run/ah-zfs-clones";
+pub const ZFS_CLONE_MOUNT_ROOT: &str = "/private/var/run/agent-harbor-clones";
 /// See the Linux definition.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub const ZFS_CLONE_MOUNT_ROOT: &str = "/var/run/ah-zfs-clones";
+pub const ZFS_CLONE_MOUNT_ROOT: &str = "/var/run/agentharborfsd-clones";
+
+/// The directory below a clone mount `root` (normally
+/// [`ZFS_CLONE_MOUNT_ROOT`]) that holds the clones the daemon mounted for
+/// `uid`: `<root>/<uid>`, the uid in decimal.
+pub fn zfs_clone_mount_dir_in(root: &Path, uid: u32) -> PathBuf {
+    root.join(uid.to_string())
+}
+
+/// Where the daemon mounts `dataset` for `uid` below a clone mount `root`:
+/// `<root>/<uid>/<zfs_clone_mount_component(dataset)>`.
+pub fn zfs_clone_mountpoint_in(root: &Path, uid: u32, dataset: &str) -> PathBuf {
+    zfs_clone_mount_dir_in(root, uid).join(zfs_clone_mount_component(dataset))
+}
 
 /// Build the stable directory component used for daemon-owned ZFS clone mounts.
 ///
@@ -845,6 +886,90 @@ mod tests {
             zfs_clone_mount_component(&second)
         );
         assert_eq!(zfs_clone_mount_component(&first).len(), 96 + 1 + 64);
+    }
+
+    /// SECURITY (sandbox layout): the ZFS clone root is a sibling of every
+    /// directory the snapshots daemon keeps its socket, token or state in,
+    /// never an ancestor of one nor inside one. A sandbox exposes one
+    /// session's clone below it; if the clone root held the socket directory
+    /// (or the other way round), exposing one would expose the other. Every
+    /// spelling a well-known symlink gives these directories is checked
+    /// (`/var/run` is `/run` on Linux, `/var` is `/private/var` on macOS).
+    #[test]
+    fn the_zfs_clone_root_is_a_sibling_of_every_daemon_state_directory() {
+        fn spellings(path: &Path) -> Vec<PathBuf> {
+            let mut all = vec![path.to_path_buf()];
+            for (from, to) in [
+                ("/run", "/var/run"),
+                ("/var/run", "/run"),
+                ("/var", "/private/var"),
+                ("/private/var", "/var"),
+            ] {
+                if let Ok(rest) = path.strip_prefix(from) {
+                    all.push(Path::new(to).join(rest));
+                }
+            }
+            all
+        }
+
+        let paths = DaemonPaths::for_current_platform();
+        let mut state = vec![
+            paths.socket_base.clone(),
+            paths.socket_path(),
+            paths.fuse_runtime_dir(),
+            paths.log_dir(),
+            // The per-user (`XDG_RUNTIME_DIR`) socket bases of a test daemon,
+            // with and without a worktree suffix, and macOS dev mode's.
+            PathBuf::from("/run/user/1000/agentharborfsd"),
+            PathBuf::from("/run/user/1000/agentharborfsd/agent-harbor-0123abcd"),
+            PathBuf::from("/run/user/0/agentharborfsd"),
+            PathBuf::from("/Users/someone/Library/Caches/agent-harbor/run"),
+        ];
+        state.extend(SYSTEM_WIDE_SNAPSHOTS_SOCKET_DIRS.iter().map(PathBuf::from));
+        let state: Vec<PathBuf> = state.iter().flat_map(|path| spellings(path)).collect();
+        let clone_root = Path::new(ZFS_CLONE_MOUNT_ROOT);
+        let clone_roots = spellings(clone_root);
+
+        for root in &clone_roots {
+            for directory in &state {
+                assert!(
+                    !directory.starts_with(root),
+                    "daemon state {} is inside the ZFS clone root {}",
+                    directory.display(),
+                    root.display()
+                );
+                assert!(
+                    !root.starts_with(directory),
+                    "the ZFS clone root {} is inside daemon state {}",
+                    root.display(),
+                    directory.display()
+                );
+            }
+        }
+        // A sibling of the system socket directory of this platform.
+        let socket_dir = if cfg!(target_os = "macos") {
+            Path::new("/private/var/run/agent-harbor")
+        } else {
+            Path::new(LINUX_SYSTEM_SOCKET_DIR)
+        };
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert_eq!(clone_root.parent(), socket_dir.parent());
+        }
+        // Every clone of every uid is below the root, in that uid's directory.
+        let mountpoint = zfs_clone_mountpoint_in(clone_root, 1000, "pool/ws-ah_clone_1");
+        assert_eq!(
+            mountpoint.parent(),
+            Some(zfs_clone_mount_dir_in(clone_root, 1000).as_path())
+        );
+        assert_eq!(
+            zfs_clone_mount_dir_in(clone_root, 1000).parent(),
+            Some(clone_root)
+        );
+        assert_ne!(
+            zfs_clone_mountpoint_in(clone_root, 1000, "pool/ws"),
+            zfs_clone_mountpoint_in(clone_root, 1001, "pool/ws"),
+            "two uids never share a clone mountpoint"
+        );
     }
 
     /// Production Linux clients must reach an installed machine-wide daemon

@@ -5,8 +5,9 @@
   :status: resolved
   :recorded: 2026-12-10
   :resolved: 2026-12-10
+  :reworked: 2026-12-11 (review of 9a3f9fc68a and 64b9882ac1: per-uid directories, root beside the socket directory)
   :observed_in: agent-harbor agents ae97cc910 (tm-ah-sandbox unconfirmed lead "/tmp/ah-zfs-clones"); confirmed by reading the code, the location property is checked by a test
-  :area: crates/ah-fs-snapshots-daemon/src/operations.rs (zfs_mount_root, harden_zfs_mount_root, validate_zfs_mount_root, usable_clone_response), crates/ah-fs-snapshots/src/zfs.rs (validate_daemon_clone_mountpoint), crates/ah-domain-types/src/workspace.rs
+  :area: crates/ah-fs-snapshots-daemon/src/operations.rs (zfs_mount_root, harden_zfs_mount_root, harden_zfs_clone_owner_dir, grant_clone_owner_access, usable_clone_response), crates/ah-fs-snapshots-daemon/src/server.rs (CloneZfsOwned dispatch), crates/ah-fs-snapshots/src/zfs.rs (validate_daemon_clone_mountpoint), crates/ah-domain-types/src/workspace.rs (ZFS_CLONE_MOUNT_ROOT, zfs_clone_mountpoint_in)
   :severity: medium (denial of service of every ZFS-backed branch on the host by any local user; no privilege gain, the daemon refuses a root it does not own)
   :END:
 
@@ -26,58 +27,188 @@
 
   The clone mount root lives where no unprivileged user can create it.
 
-* Fix and test
+* First fix (99370ab708)
 
-  The root is ~ah_domain_types::ZFS_CLONE_MOUNT_ROOT~: ~/run/ah-zfs-clones~
-  on Linux, where ~/run~ is root-owned and admits new entries from root
-  only (~/private/var/run/ah-zfs-clones~ on macOS, ~/var/run/ah-zfs-clones~
-  elsewhere; neither is tested here). The daemon stages clone mountpoints
-  there, its legacy ~SetMountpointZfs~ authorizer (disabled at dispatch)
-  defaults to it, and the ZFS provider accepts a daemon clone mountpoint
-  only there.
+  The root moved to ~/run/ah-zfs-clones~ (Linux; ~/run~ admits new entries
+  from root only), with every clone flat in it. A clone an earlier daemon
+  mounted at exactly ~/tmp/ah-zfs-clones/<component>~ is moved under the
+  current root the next time it is adopted (the resume path re-adopts
+  clones through ~clone_zfs_owned~), the way an unset or ~legacy~
+  mountpoint already is; any other foreign mountpoint is still refused.
+  Without this, every dormant session created before the upgrade would
+  fail to resume with "unauthorized mountpoint".
 
-  A clone an earlier daemon mounted at exactly
-  ~/tmp/ah-zfs-clones/<component>~ is moved under the new root the next
-  time it is adopted (the resume path re-adopts clones through
-  ~clone_zfs_owned~), the way an unset or ~legacy~ mountpoint already is;
-  any other foreign mountpoint is still refused. Without this, every
-  dormant session created before the upgrade would fail to resume with
-  "unauthorized mountpoint".
-
-  Tests (crates/ah-fs-snapshots-daemon/src/operations.rs):
+  Tests (crates/ah-fs-snapshots-daemon/src/operations.rs), both still in
+  place:
   - ~zfs_clone_mount_root_cannot_be_created_first_by_an_unprivileged_user~
     (Linux): every ancestor of the root the daemon uses in production must
     be a real, root-owned directory without group or other write. Red with
-    the root at ~/tmp/ah-zfs-clones~ (~/tmp~ is 1777), green at
-    ~/run/ah-zfs-clones~; moving the root to ~/var/tmp/ah-zfs-clones~ turns
-    it red again.
+    the root at ~/tmp/ah-zfs-clones~ (~/tmp~ is 1777); moving the root to
+    ~/var/tmp/ah-zfs-clones~ turns it red again.
   - ~a_clone_mounted_below_the_old_tmp_root_moves_under_the_current_root_on_adoption~:
     a fake ~zfs~ reports the old mountpoint; adoption must re-point the
     clone under the current root, mount it there and destroy nothing. Red
     against the old code ("unauthorized mountpoint").
 
+* Review findings (2026-12-11)
+
+  The review of 9a3f9fc68a and 64b9882ac1 kept the move out of ~/tmp~ and
+  asked for three more things:
+  - Every uid's clones in a directory of its own, which no other uid may
+    list or reach. One flat root let any user list every clone's name and
+    enter every clone.
+  - The clone root beside the daemon's socket directory, never an ancestor
+    of it, with no socket, token or state file in the clone tree (a sandbox
+    must be able to expose one without the other).
+  - Tests for the modes and owners, for cross-uid and cross-session
+    refusal, and a mutation.
+
+* Layout (the rework)
+
+  ~ah_domain_types::ZFS_CLONE_MOUNT_ROOT~ is the root:
+  ~/run/agentharborfsd-clones~ on Linux, ~/private/var/run/agent-harbor-clones~
+  on macOS, ~/var/run/agentharborfsd-clones~ elsewhere. A clone of
+  ~dataset~ requested by ~uid~ is mounted at
+  ~<root>/<uid>/<zfs_clone_mount_component(dataset)>~
+  (~zfs_clone_mountpoint_in~). The uid is the peer's (~SO_PEERCRED~,
+  ~getpeereid~); without peer credentials it is the daemon's own.
+
+  | path                       | owner      | mode                                                         |
+  |----------------------------+------------+--------------------------------------------------------------|
+  | ~<root>~                   | the daemon | 0711                                                         |
+  | ~<root>/<uid>~             | the daemon | 0700 + ACL ~user:<uid>:r-x~ (Linux; ~stat~ shows 0750); 0700 for the daemon's uid; 0711 on macOS |
+  | ~<root>/<uid>/<component>~ | the daemon | 0755 (the mountpoint)                                        |
+
+  - The socket directories are ~/run/agentharborfsd/ah-fs-snapshots-daemon~
+    (Linux system daemon), ~/var/run/agent-harbor~ (macOS), and
+    ~$XDG_RUNTIME_DIR/agentharborfsd[/agent-harbor-<hash>]/ah-fs-snapshots-daemon~
+    (the workspace test daemon). The fuse runtime and logs live under the
+    socket base, ~replacement-status.json~ beside the socket. The clone root
+    shares its parent with the system socket directory and holds none of
+    these.
+  - Every daemon that mounts clones runs as root: the test daemon too
+    (~scripts/start-ah-fs-snapshots-daemon.sh~ starts it with ~sudo~). So
+    there is one clone root per host, never below a directory a user owns
+    such as ~$XDG_RUNTIME_DIR~.
+  - Each level is created through its parent's descriptor (~mkdirat~, then
+    ~openat~ with ~O_NOFOLLOW~ and a same-device check), never by path. A
+    level that exists but is not the daemon's, or that group or others may
+    write, is refused.
+  - Why the uid's directory is the daemon's, not the uid's: ~zfs mount~
+    and ~zfs set mountpoint~ (libzfs ~do_mount~, then ~mount(2)~) resolve
+    the mountpoint by path and follow symbolic links. A uid that owned or
+    could write its directory could replace its mountpoint with a link just
+    before the mount, and root would mount a clone the user controls over
+    ~/etc~ or any other directory. So the uid gets read and search through
+    an ACL entry, and cannot create, rename or remove anything there.
+  - The ACL is set with ~fsetxattr(system.posix_acl_access)~ and read back.
+    When that fails (a file system without POSIX ACLs) the daemon refuses
+    to mount clones for that uid rather than mount them where no uid, or
+    every uid, could reach them. macOS has no POSIX ACLs: there the
+    directory is 0711, so the uid can enter its clones by path but cannot
+    list the directory, and nor can anyone else; a user who can compute
+    another user's clone path can still enter it.
+  - Adoption on a replay of ~CloneZfsOwned~: the clone's local AH identity
+    (owner, branch, lease id, lifecycle) must match the request's, and its
+    mountpoint must be the requester's own. An unmounted clone, or one an
+    older daemon mounted at ~/tmp/ah-zfs-clones/<component>~, is mounted at
+    the requester's path. A clone mounted for another uid is refused and
+    neither moved nor mounted. The check is made twice: by
+    ~usable_clone_response~, and again by ~ensure_zfs_dataset_mounted_at~
+    before and after the mount.
+  - The ZFS provider accepts a clone mountpoint only at
+    ~<root>/<its effective uid>/<component>~.
+  - Two sessions of one uid are not separated by modes. The identity check
+    keeps one session from adopting the other's clone; reading it needs
+    the sandbox (below).
+
+* Tests of the rework
+
+  - ~only_the_owning_uid_may_list_or_enter_its_clone_directory~
+    (operations.rs, root): as root, runs commands as the owner (4243) and
+    as another uid (4244). The owner may list its directory and enter its
+    clone, and may not rename the mountpoint or create an entry beside it.
+    The other uid may list neither the root nor the owner's directory, and
+    may not enter the clone. Then it checks the modes, owners and the ACL
+    bytes. Without root it checks the layout, modes and ACL only.
+  - ~a_replay_never_adopts_a_clone_mounted_for_another_uid~: a fake ~zfs~
+    reports the clone mounted in another uid's directory; the replay must
+    answer "unauthorized mountpoint" without ~zfs set~ or ~zfs mount~.
+    Control: the same clone in the requester's own directory is adopted.
+  - ~a_replay_never_adopts_another_sessions_clone~: a fake ~zfs~ reports
+    the clone labelled for another session; the replay must answer "AH
+    identity does not match", run no ~zfs set~, ~mount~, ~clone~ or
+    ~destroy~, and stage no mountpoint.
+  - ~the_zfs_clone_root_is_a_sibling_of_every_daemon_state_directory~
+    (ah-domain-types): the root is neither an ancestor nor a descendant of
+    any socket, socket base, fuse runtime or log directory, in every
+    spelling (~/run~ and ~/var/run~, ~/var~ and ~/private/var~), and shares
+    its parent with the system socket directory.
+  - ~zfs_workspace_accepts_only_authoritatively_mounted_real_directory~
+    (ah-fs-snapshots, extended): a clone in another uid's directory, or
+    flat in the root, is refused.
+
+  Red at 64b9882ac1. The new tests were run against that commit's
+  ~operations.rs~ and ~server.rs~, with their calls changed to its
+  signatures (no uid argument) and its single shared clone directory
+  standing in for the per-uid one:
+  - The access test failed: "other lists the root: true". The other uid
+    could also list the directory and enter the clone.
+  - The cross-uid test failed: "a clone mounted for another uid was not
+    refused". At that commit every uid's clone has the same path, so the
+    daemon took the other uid's clone for the requester's and went on to
+    use it.
+  - The cross-session test passed. It guards the identity check, which
+    predates this change.
+  - The client test, with that commit's expected path (one directory for
+    every uid), failed at its first assertion. Its log shows the flat
+    shared-root path accepted (~shared_root=Ok~).
+  - The sibling test is a guard too: ~/run/ah-zfs-clones~ was already
+    beside ~/run/agentharborfsd~.
+
+  Mutations, one at a time, each run once:
+  - The root 0755 instead of 0711: the access test failed ("other lists
+    the root: true").
+  - Only ~usable_clone_response~ comparing clone names instead of paths:
+    the cross-uid test still passed, because ~ensure_zfs_dataset_mounted_at~
+    checks the full path again and refused the clone.
+  - All three path checks comparing names: the cross-uid test failed.
+  - The identity check ignoring branch and lease: the cross-session test
+    failed.
+  - The Linux root at ~/run/agentharborfsd~: the sibling test failed
+    ("daemon state /run/agentharborfsd/ah-fs-snapshots-daemon is inside
+    the ZFS clone root").
+
 * The ah-cli fleet half (not done here: ah-cli is not built in this session)
 
-  - ~crates/ah-cli/src/agent/start.rs~ ~ISOLATION_PATH_PATTERNS~ lists
-    ~"/tmp/ah-zfs-clones/"~ to recognise a path inside a clone and skip a
-    second isolation. It must also list ~ZFS_CLONE_MOUNT_ROOT~ followed by
-    ~/~ (keep the old pattern while clones mounted there survive), and the
-    test that pins the list (~start_tests.rs~, "ah-zfs-clones") updated.
-  - ~crates/ah-cli/src/gc.rs~ ~AH_ZFS_TEMP_MOUNT_ROOT~ is the root the
-    garbage collector removes clone mountpoint directories from and sweeps
-    for orphans. It must use ~ZFS_CLONE_MOUNT_ROOT~, and sweep the old
-    root as well until no clone is mounted there.
+  - ~crates/ah-cli/src/agent/start.rs~ ~ISOLATION_PATH_PATTERNS~ (~3565-3571)
+    lists ~"/tmp/ah-zfs-clones/"~ to recognise a path inside a clone and
+    skip a second isolation. It must also list ~ZFS_CLONE_MOUNT_ROOT~
+    followed by ~/~ (keep the old pattern while clones mounted there
+    survive). The tests that pin it (~start_tests.rs~ ~10450-10456~,
+    ~10846-10871~) need the new root.
+  - ~crates/ah-cli/src/gc.rs~ ~AH_ZFS_TEMP_MOUNT_ROOT~ (~1775~) is the root
+    the garbage collector removes clone mountpoint directories from and
+    sweeps for orphans. It must walk ~<ZFS_CLONE_MOUNT_ROOT>/<uid>/~
+    (~zfs_clone_mount_dir_in~), and sweep the old flat ~/tmp/ah-zfs-clones~
+    as well until no clone is mounted there.
+  - The sandbox (~crates/ah-sandbox/src/linux_local.rs~,
+    ~crates/ah-cli/src/agent/start_sandbox.rs~) must hide
+    ~ZFS_CLONE_MOUNT_ROOT~ in every posture, ~host_view = full~ included,
+    and expose only the session's own clone. That is what separates two
+    sessions of one uid; the modes cannot.
   - Clones nobody re-adopts keep the old mountpoint and are mounted there
     again by ~zfs mount -a~ at boot; ~ah gc~ can re-point or destroy them.
 
 * Open points
 
-  - Visibility under ~host_view = full~: the private ~/tmp~ hid every
-    clone from a sandboxed agent in every posture. ~/run/ah-zfs-clones~ is
-    outside the readable paths of ~system~ and ~none~, but ~full~ exposes
-    the whole host tree read-only, so other branches' clones become
-    readable there. The sandbox could hide the root in every posture, as it
-    hides ~$XDG_RUNTIME_DIR~.
-  - Version skew: a new ZFS provider refuses a clone mountpoint below
-    ~/tmp/ah-zfs-clones~ returned by an old daemon (until the daemon is
-    replaced, which ~--idle-exit-after~ does within its idle period).
+  - File systems without POSIX ACLs: the daemon refuses to mount clones
+    for any uid but its own there. ~/run~ is a tmpfs, which supports them
+    when the kernel is built with ~CONFIG_TMPFS_POSIX_ACL~.
+  - macOS: the uid's directory is 0711, so a user who can compute another
+    user's clone path (it follows from the uid and the dataset name) can
+    enter it. An ACL there would need the macOS extended ACL API; not done.
+  - Version skew: the new ZFS provider refuses a clone mountpoint below
+    ~/tmp/ah-zfs-clones~ or flat in a root, returned by an old daemon,
+    until the daemon is replaced (~--idle-exit-after~ does that within its
+    idle period).

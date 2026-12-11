@@ -64,6 +64,33 @@ fn zfs_mount_root() -> PathBuf {
     production_zfs_mount_root()
 }
 
+/// The uid whose directory in the clone mount root holds a request's clones
+/// (`<root>/<uid>/`, see [`ah_domain_types::ZFS_CLONE_MOUNT_ROOT`]): the
+/// peer's, or the daemon's own when the peer's credentials are unknown, the
+/// only identity such a peer may act as (see
+/// `crate::server::authorize_requested_identity`).
+pub(crate) fn zfs_clone_owner_uid(peer_cred: Option<PeerCred>) -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    peer_cred.map_or_else(|| unsafe { libc::geteuid() }, |peer| peer.uid)
+}
+
+/// Where the daemon mounts `dataset` for `uid`:
+/// `<zfs_mount_root>/<uid>/<component>` (see
+/// [`ah_domain_types::ZFS_CLONE_MOUNT_ROOT`]).
+fn zfs_clone_mountpoint_for(uid: u32, dataset: &str) -> PathBuf {
+    ah_domain_types::zfs_clone_mountpoint_in(&zfs_mount_root(), uid, dataset)
+}
+
+/// Mode of the clone mount root: anyone may pass through it to their own
+/// uid's directory; nobody but the daemon may list it (it names the uids
+/// that have clones) or change it.
+const ZFS_MOUNT_ROOT_MODE: libc::mode_t = 0o711;
+
+/// Mode of a uid's directory in the clone mount root, before the ACL entry
+/// that admits that uid ([`grant_clone_owner_access`]): only the daemon may
+/// list, enter or change it.
+const ZFS_CLONE_OWNER_DIR_MODE: libc::mode_t = 0o700;
+
 fn open_directory_nofollow(path: &Path) -> Result<std::fs::File, String> {
     std::fs::OpenOptions::new()
         .read(true)
@@ -152,7 +179,7 @@ fn harden_zfs_mount_root(root: &Path) -> Result<std::fs::File, String> {
                 std::io::Error::last_os_error()
             ));
         }
-        if unsafe { libc::fchmod(fd, 0o755) } != 0 {
+        if unsafe { libc::fchmod(fd, ZFS_MOUNT_ROOT_MODE) } != 0 {
             return Err(format!(
                 "failed to secure ZFS mount root {root:?} permissions: {}",
                 std::io::Error::last_os_error()
@@ -160,7 +187,321 @@ fn harden_zfs_mount_root(root: &Path) -> Result<std::fs::File, String> {
         }
     }
     validate_zfs_mount_root(root, &directory)?;
+    // An existing root the daemon owns converges on the same mode; one it
+    // does not own, or that others may write, was refused above untouched.
+    if !created && unsafe { libc::fchmod(directory.as_raw_fd(), ZFS_MOUNT_ROOT_MODE) } != 0 {
+        return Err(format!(
+            "failed to secure ZFS mount root {root:?} permissions: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
     Ok(directory)
+}
+
+/// The name of `uid`'s directory in the clone mount root.
+fn clone_owner_dir_name(uid: u32) -> CString {
+    CString::new(uid.to_string()).expect("a decimal uid has no NUL byte")
+}
+
+/// Open `uid`'s directory in the clone mount root through the root's
+/// descriptor, never through a symbolic link. `Ok(None)` when it does not
+/// exist. It must be a directory on the root's own device (nothing mounted
+/// over it) and still be the directory its path names.
+fn open_clone_owner_dir_at(
+    root: &Path,
+    root_directory: &std::fs::File,
+    uid: u32,
+) -> Result<Option<std::fs::File>, String> {
+    let path = ah_domain_types::zfs_clone_mount_dir_in(root, uid);
+    let name = clone_owner_dir_name(uid);
+    // SAFETY: `name` is a NUL-terminated component without a separator and
+    // the root descriptor is open for the duration of the call.
+    let fd = unsafe {
+        libc::openat(
+            root_directory.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        )
+    };
+    if fd < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(format!(
+            "failed to open the clone directory {path:?} of uid {uid} without symlinks: {error}"
+        ));
+    }
+    // SAFETY: `openat` returned a new owned descriptor.
+    let directory = unsafe { std::fs::File::from_raw_fd(fd) };
+    let root_device = root_directory
+        .metadata()
+        .map_err(|error| format!("failed to stat ZFS mount root {root:?}: {error}"))?
+        .dev();
+    let device = directory
+        .metadata()
+        .map_err(|error| format!("failed to stat the clone directory {path:?}: {error}"))?
+        .dev();
+    if device != root_device {
+        return Err(format!(
+            "the clone directory {path:?} of uid {uid} is covered by another mounted filesystem"
+        ));
+    }
+    verify_opened_directory(&path, &directory)?;
+    Ok(Some(directory))
+}
+
+/// `uid`'s existing directory in the clone mount root, or `Ok(None)`. Like
+/// the root ([`validate_zfs_mount_root`]), it must belong to the daemon and
+/// be writable by nobody else: with a POSIX ACL the group bits show the ACL
+/// mask, which bounds every named entry, so they reveal any write grant.
+fn open_existing_clone_owner_dir(
+    root: &Path,
+    root_directory: &std::fs::File,
+    uid: u32,
+) -> Result<Option<std::fs::File>, String> {
+    let Some(directory) = open_clone_owner_dir_at(root, root_directory, uid)? else {
+        return Ok(None);
+    };
+    let path = ah_domain_types::zfs_clone_mount_dir_in(root, uid);
+    let metadata = directory
+        .metadata()
+        .map_err(|error| format!("failed to stat the clone directory {path:?}: {error}"))?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
+        return Err(format!(
+            "the clone directory {path:?} of uid {uid} is not owned by the daemon with \
+             non-writable group/other permissions"
+        ));
+    }
+    Ok(Some(directory))
+}
+
+/// Open (creating it when needed) `uid`'s directory in the clone mount
+/// root, through the root's descriptor, and admit `uid`, and nobody else, to
+/// it.
+///
+/// SECURITY: the directory belongs to the daemon (root), never to `uid`.
+/// Root mounts every clone inside it with `zfs mount`, which resolves the
+/// mountpoint by path and follows symbolic links: if `uid` could write the
+/// directory, it could replace a clone's mountpoint with a link just before
+/// the mount and have root mount the clone over any directory on the host.
+/// `uid` gets `r-x` through a POSIX ACL entry instead
+/// ([`grant_clone_owner_access`]): it may list its clones and enter them,
+/// but not create, rename or remove anything there; other users may do
+/// none of these. Fails closed when that access cannot be set exactly.
+fn harden_zfs_clone_owner_dir(
+    root: &Path,
+    root_directory: &std::fs::File,
+    uid: u32,
+) -> Result<std::fs::File, String> {
+    let path = ah_domain_types::zfs_clone_mount_dir_in(root, uid);
+    let name = clone_owner_dir_name(uid);
+    // SAFETY: as in `open_clone_owner_dir_at`.
+    let created = if unsafe {
+        libc::mkdirat(
+            root_directory.as_raw_fd(),
+            name.as_ptr(),
+            ZFS_CLONE_OWNER_DIR_MODE,
+        )
+    } == 0
+    {
+        true
+    } else {
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(format!(
+                "failed to create the clone directory {path:?} of uid {uid}: {error}"
+            ));
+        }
+        false
+    };
+    let directory = open_clone_owner_dir_at(root, root_directory, uid)?.ok_or_else(|| {
+        format!("the clone directory {path:?} of uid {uid} disappeared while it was secured")
+    })?;
+    let fd = directory.as_raw_fd();
+    // SAFETY: geteuid and getegid have no preconditions and cannot fail.
+    let (daemon_uid, daemon_gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    if created && unsafe { libc::fchown(fd, daemon_uid, daemon_gid) } != 0 {
+        return Err(format!(
+            "failed to secure the clone directory {path:?} ownership: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let owner = directory
+        .metadata()
+        .map_err(|error| format!("failed to stat the clone directory {path:?}: {error}"))?
+        .uid();
+    if owner != daemon_uid {
+        return Err(format!(
+            "the clone directory {path:?} of uid {uid} belongs to uid {owner}, not to the daemon"
+        ));
+    }
+    if unsafe { libc::fchmod(fd, ZFS_CLONE_OWNER_DIR_MODE) } != 0 {
+        return Err(format!(
+            "failed to secure the clone directory {path:?} permissions: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    grant_clone_owner_access(&directory, &path, uid)?;
+    Ok(directory)
+}
+
+/// The extended attribute that holds a file's POSIX access ACL on Linux.
+#[cfg(target_os = "linux")]
+const POSIX_ACL_ACCESS_XATTR: &[u8] = b"system.posix_acl_access\0";
+
+/// The POSIX access ACL of a uid's clone directory, in the kernel's
+/// extended-attribute encoding: a `posix_acl_xattr_header` (version 2), then
+/// one `posix_acl_xattr_entry` (tag, permissions, id) per entry, all
+/// little-endian and sorted by tag. Owner (the daemon) `rwx`, `uid` `r-x`,
+/// owning group nothing, mask `r-x`, others nothing.
+/// <https://man7.org/linux/man-pages/man5/acl.5.html>,
+/// `include/uapi/linux/posix_acl_xattr.h` and `include/uapi/linux/posix_acl.h`.
+#[cfg(target_os = "linux")]
+fn clone_owner_dir_acl(uid: u32) -> Vec<u8> {
+    const VERSION: u32 = 2;
+    const USER_OBJ: u16 = 0x01;
+    const USER: u16 = 0x02;
+    const GROUP_OBJ: u16 = 0x04;
+    const MASK: u16 = 0x10;
+    const OTHER: u16 = 0x20;
+    const UNDEFINED_ID: u32 = u32::MAX;
+    let entries: [(u16, u16, u32); 5] = [
+        (USER_OBJ, 0o7, UNDEFINED_ID),
+        (USER, 0o5, uid),
+        (GROUP_OBJ, 0, UNDEFINED_ID),
+        (MASK, 0o5, UNDEFINED_ID),
+        (OTHER, 0, UNDEFINED_ID),
+    ];
+    let mut bytes = Vec::with_capacity(4 + entries.len() * 8);
+    bytes.extend_from_slice(&VERSION.to_le_bytes());
+    for (tag, permissions, id) in entries {
+        bytes.extend_from_slice(&tag.to_le_bytes());
+        bytes.extend_from_slice(&permissions.to_le_bytes());
+        bytes.extend_from_slice(&id.to_le_bytes());
+    }
+    bytes
+}
+
+/// The mode a uid's clone directory must end with: 0700 for the daemon's
+/// own uid, which owns it, and otherwise 0750 on Linux (the group bits show
+/// the ACL mask `r-x`; the owning group itself gets nothing) or 0711
+/// elsewhere.
+fn expected_clone_owner_dir_mode(uid: u32) -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if uid == unsafe { libc::geteuid() } {
+        0o700
+    } else if cfg!(target_os = "linux") {
+        0o750
+    } else {
+        0o711
+    }
+}
+
+/// Admit `uid` to its clone directory (see [`harden_zfs_clone_owner_dir`])
+/// and check the result. On Linux: the ACL of [`clone_owner_dir_acl`], read
+/// back to be sure it is the one stored. The daemon's own uid owns the
+/// directory and needs no entry, so any ACL is removed instead.
+#[cfg(target_os = "linux")]
+fn grant_clone_owner_access(
+    directory: &std::fs::File,
+    path: &Path,
+    uid: u32,
+) -> Result<(), String> {
+    let fd = directory.as_raw_fd();
+    let attribute = POSIX_ACL_ACCESS_XATTR.as_ptr().cast::<libc::c_char>();
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if uid == unsafe { libc::geteuid() } {
+        // SAFETY: `attribute` is NUL-terminated and `fd` is open.
+        if unsafe { libc::fremovexattr(fd, attribute) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if !matches!(error.raw_os_error(), Some(libc::ENODATA | libc::EOPNOTSUPP)) {
+                return Err(format!(
+                    "failed to clear the ACL of the clone directory {path:?}: {error}"
+                ));
+            }
+        }
+    } else {
+        let acl = clone_owner_dir_acl(uid);
+        // SAFETY: `attribute` is NUL-terminated, `acl` outlives the call and
+        // its length is passed with it.
+        if unsafe { libc::fsetxattr(fd, attribute, acl.as_ptr().cast(), acl.len(), 0) } != 0 {
+            return Err(format!(
+                "refusing to mount clones for uid {uid}: its clone directory {path:?} cannot \
+                 be given the POSIX ACL that admits uid {uid} and nobody else: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let mut stored = vec![0u8; acl.len() + 64];
+        // SAFETY: `stored` has room for `stored.len()` bytes.
+        let read =
+            unsafe { libc::fgetxattr(fd, attribute, stored.as_mut_ptr().cast(), stored.len()) };
+        if usize::try_from(read).ok().and_then(|read| stored.get(..read)) != Some(&acl[..]) {
+            return Err(format!(
+                "refusing to mount clones for uid {uid}: the ACL stored on its clone directory \
+                 {path:?} is not the one set"
+            ));
+        }
+    }
+    verify_clone_owner_dir_mode(directory, path, uid)
+}
+
+/// Admit `uid` to its clone directory where there are no POSIX ACLs to
+/// name it with: 0711, so anyone may pass through to a clone whose path
+/// they know, but nobody but the daemon may list the directory.
+#[cfg(not(target_os = "linux"))]
+fn grant_clone_owner_access(
+    directory: &std::fs::File,
+    path: &Path,
+    uid: u32,
+) -> Result<(), String> {
+    let mode = expected_clone_owner_dir_mode(uid) as libc::mode_t;
+    if unsafe { libc::fchmod(directory.as_raw_fd(), mode) } != 0 {
+        return Err(format!(
+            "failed to secure the clone directory {path:?} permissions: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    verify_clone_owner_dir_mode(directory, path, uid)
+}
+
+fn verify_clone_owner_dir_mode(
+    directory: &std::fs::File,
+    path: &Path,
+    uid: u32,
+) -> Result<(), String> {
+    let mode = directory
+        .metadata()
+        .map_err(|error| format!("failed to stat the clone directory {path:?}: {error}"))?
+        .mode()
+        & 0o7777;
+    let expected = expected_clone_owner_dir_mode(uid);
+    if mode != expected {
+        return Err(format!(
+            "the clone directory {path:?} of uid {uid} has mode {mode:o}, not {expected:o}"
+        ));
+    }
+    Ok(())
+}
+
+/// The uids that have a directory in the clone mount root.
+fn zfs_clone_owner_uids(root: &Path) -> Result<Vec<u32>, String> {
+    let entries = std::fs::read_dir(root)
+        .map_err(|error| format!("failed to list ZFS mount root {root:?}: {error}"))?;
+    let mut uids = Vec::new();
+    for entry in entries {
+        let entry =
+            entry.map_err(|error| format!("failed to list ZFS mount root {root:?}: {error}"))?;
+        let name = entry.file_name();
+        if let Some(uid) = name
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok().filter(|uid| uid.to_string() == name))
+        {
+            uids.push(uid);
+        }
+    }
+    Ok(uids)
 }
 
 fn open_existing_zfs_mount_root(root: &Path) -> Result<Option<std::fs::File>, String> {
@@ -301,16 +642,22 @@ impl CreatedTemporaryZfsMountpoint {
     }
 }
 
+/// Create `dataset`'s mountpoint for `uid`, `<root>/<uid>/<component>`,
+/// exclusively and through descriptors only (see
+/// [`ah_domain_types::ZFS_CLONE_MOUNT_ROOT`] for the layout).
 fn prepare_created_temporary_zfs_mountpoint_in(
     root: &Path,
+    uid: u32,
     dataset: &str,
 ) -> Result<CreatedTemporaryZfsMountpoint, String> {
     let root_directory = harden_zfs_mount_root(root)?;
+    let owner_directory = harden_zfs_clone_owner_dir(root, &root_directory, uid)?;
+    let owner_path = ah_domain_types::zfs_clone_mount_dir_in(root, uid);
     let component = sanitize_mount_dir_component(dataset);
     let component_c = CString::new(component.as_bytes())
         .map_err(|_| "sanitized ZFS mountpoint contains an interior NUL".to_string())?;
     let create_result =
-        unsafe { libc::mkdirat(root_directory.as_raw_fd(), component_c.as_ptr(), 0o755) };
+        unsafe { libc::mkdirat(owner_directory.as_raw_fd(), component_c.as_ptr(), 0o755) };
     if create_result != 0 {
         let error = std::io::Error::last_os_error();
         if error.kind() == std::io::ErrorKind::AlreadyExists {
@@ -323,7 +670,7 @@ fn prepare_created_temporary_zfs_mountpoint_in(
         ));
     }
 
-    let created_identity = match directory_identity_at(&root_directory, &component_c) {
+    let created_identity = match directory_identity_at(&owner_directory, &component_c) {
         Ok(identity) => identity,
         Err(error) => {
             return Err(format!(
@@ -334,7 +681,7 @@ fn prepare_created_temporary_zfs_mountpoint_in(
 
     let fd = unsafe {
         libc::openat(
-            root_directory.as_raw_fd(),
+            owner_directory.as_raw_fd(),
             component_c.as_ptr(),
             libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
         )
@@ -346,7 +693,7 @@ fn prepare_created_temporary_zfs_mountpoint_in(
         );
         return Err(
             match remove_created_temporary_zfs_mountpoint(
-                &root_directory,
+                &owner_directory,
                 &component_c,
                 created_identity,
                 dataset,
@@ -360,10 +707,10 @@ fn prepare_created_temporary_zfs_mountpoint_in(
     }
     // SAFETY: `openat` returned a new owned descriptor.
     let mount_directory = unsafe { std::fs::File::from_raw_fd(fd) };
-    let path = root.join(&component);
+    let path = owner_path.join(&component);
     let staging = CreatedTemporaryZfsMountpoint {
         path,
-        parent: root_directory,
+        parent: owner_directory,
         directory: mount_directory,
         component: component_c,
         dataset: dataset.to_string(),
@@ -371,9 +718,9 @@ fn prepare_created_temporary_zfs_mountpoint_in(
     let root_metadata = match staging.parent.metadata() {
         Ok(metadata) => metadata,
         Err(error) => {
-            return Err(
-                staging.error_after_cleanup(format!("failed to stat ZFS mount root: {error}"))
-            );
+            return Err(staging.error_after_cleanup(format!(
+                "failed to stat the clone directory of uid {uid}: {error}"
+            )));
         }
     };
     let mount_metadata = match staging.directory.metadata() {
@@ -430,10 +777,20 @@ fn prepare_created_temporary_zfs_mountpoint_in(
     Ok(staging)
 }
 
-fn prepare_temporary_zfs_mountpoint_in(root: &Path, dataset: &str) -> Result<PathBuf, String> {
-    prepare_created_temporary_zfs_mountpoint_in(root, dataset).map(|staging| staging.path)
+fn prepare_temporary_zfs_mountpoint_in(
+    root: &Path,
+    uid: u32,
+    dataset: &str,
+) -> Result<PathBuf, String> {
+    prepare_created_temporary_zfs_mountpoint_in(root, uid, dataset).map(|staging| staging.path)
 }
 
+/// Remove `dataset`'s mountpoint below `root`, from whichever uid's
+/// directory holds it. The component names that dataset alone, and the
+/// request that removes it (an unmount or delete, authorized by the
+/// dataset's own identity) need not come from the uid it was mounted for.
+/// `unlinkat(AT_REMOVEDIR)` removes only an empty directory, so a mountpoint
+/// still in use stays.
 fn remove_temporary_zfs_mountpoint_in(root: &Path, dataset: &str) -> Result<(), String> {
     let Some(root_directory) = open_existing_zfs_mount_root(root)? else {
         return Ok(());
@@ -441,44 +798,53 @@ fn remove_temporary_zfs_mountpoint_in(root: &Path, dataset: &str) -> Result<(), 
     let component = sanitize_mount_dir_component(dataset);
     let component_c = CString::new(component.as_bytes())
         .map_err(|_| "sanitized ZFS mountpoint contains an interior NUL".to_string())?;
-    let result = unsafe {
-        libc::unlinkat(
-            root_directory.as_raw_fd(),
-            component_c.as_ptr(),
-            libc::AT_REMOVEDIR,
-        )
-    };
-    if result == 0 {
-        return Ok(());
+    for uid in zfs_clone_owner_uids(root)? {
+        let Some(owner_directory) = open_existing_clone_owner_dir(root, &root_directory, uid)?
+        else {
+            continue;
+        };
+        let result = unsafe {
+            libc::unlinkat(
+                owner_directory.as_raw_fd(),
+                component_c.as_ptr(),
+                libc::AT_REMOVEDIR,
+            )
+        };
+        if result == 0 {
+            continue;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!(
+                "failed to remove protected temporary ZFS mountpoint for {dataset}: {error}"
+            ));
+        }
     }
-    let error = std::io::Error::last_os_error();
-    if error.kind() == std::io::ErrorKind::NotFound {
-        Ok(())
-    } else {
-        Err(format!(
-            "failed to remove protected temporary ZFS mountpoint for {dataset}: {error}"
-        ))
-    }
+    Ok(())
 }
 
-fn temporary_zfs_mountpoint(dataset: &str) -> Result<PathBuf, String> {
-    prepare_temporary_zfs_mountpoint_in(&zfs_mount_root(), dataset)
+fn temporary_zfs_mountpoint(uid: u32, dataset: &str) -> Result<PathBuf, String> {
+    prepare_temporary_zfs_mountpoint_in(&zfs_mount_root(), uid, dataset)
 }
 
 fn remove_temporary_zfs_mountpoint(dataset: &str) -> Result<(), String> {
     remove_temporary_zfs_mountpoint_in(&zfs_mount_root(), dataset)
 }
 
-fn inspect_temporary_zfs_mountpoint(dataset: &str) -> Result<PathBuf, String> {
+/// `dataset`'s existing mountpoint for `uid`, opened through descriptors
+/// and checked to still be the directory its path names.
+fn inspect_temporary_zfs_mountpoint(uid: u32, dataset: &str) -> Result<PathBuf, String> {
     let root = zfs_mount_root();
     let root_directory = open_existing_zfs_mount_root(&root)?
         .ok_or_else(|| format!("protected ZFS mount root {root:?} does not exist"))?;
+    let owner_directory = open_existing_clone_owner_dir(&root, &root_directory, uid)?
+        .ok_or_else(|| format!("the clone directory of uid {uid} below {root:?} does not exist"))?;
     let component = sanitize_mount_dir_component(dataset);
     let component_c = CString::new(component.as_bytes())
         .map_err(|_| "sanitized ZFS mountpoint contains an interior NUL".to_string())?;
     let fd = unsafe {
         libc::openat(
-            root_directory.as_raw_fd(),
+            owner_directory.as_raw_fd(),
             component_c.as_ptr(),
             libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
         )
@@ -491,13 +857,14 @@ fn inspect_temporary_zfs_mountpoint(dataset: &str) -> Result<PathBuf, String> {
     }
     // SAFETY: `openat` returned a new owned descriptor.
     let directory = unsafe { std::fs::File::from_raw_fd(fd) };
-    let path = root.join(component);
+    let path = ah_domain_types::zfs_clone_mountpoint_in(&root, uid, dataset);
     verify_opened_directory(&path, &directory)?;
     Ok(path)
 }
 
 async fn ensure_zfs_dataset_mounted_at(
     dataset: &str,
+    uid: u32,
     expected_mountpoint: &Path,
 ) -> Result<String, String> {
     let configured = get_zfs_mountpoint(dataset).await?;
@@ -535,7 +902,7 @@ async fn ensure_zfs_dataset_mounted_at(
             "ZFS clone {dataset} is not mounted after mount request"
         ));
     }
-    let inspected = inspect_temporary_zfs_mountpoint(dataset)?;
+    let inspected = inspect_temporary_zfs_mountpoint(uid, dataset)?;
     if inspected != expected_mountpoint {
         return Err(format!(
             "protected mountpoint for {dataset} changed from {expected_mountpoint:?} to {inspected:?}"
@@ -544,14 +911,17 @@ async fn ensure_zfs_dataset_mounted_at(
     Ok(inspected.to_string_lossy().into_owned())
 }
 
-async fn mount_zfs_dataset_at_temporary_mountpoint(dataset: &str) -> Result<String, String> {
-    let staging = prepare_created_temporary_zfs_mountpoint_in(&zfs_mount_root(), dataset)?;
+async fn mount_zfs_dataset_at_temporary_mountpoint(
+    dataset: &str,
+    uid: u32,
+) -> Result<String, String> {
+    let staging = prepare_created_temporary_zfs_mountpoint_in(&zfs_mount_root(), uid, dataset)?;
     let mountpoint = staging.path.clone();
     let mountpoint_text = mountpoint.to_string_lossy().into_owned();
     let mountpoint_arg = format!("mountpoint={mountpoint_text}");
     let result = async {
         run_privileged_command("zfs", &["set", &mountpoint_arg, dataset]).await?;
-        ensure_zfs_dataset_mounted_at(dataset, &mountpoint).await
+        ensure_zfs_dataset_mounted_at(dataset, uid, &mountpoint).await
     }
     .await;
     match result {
@@ -704,23 +1074,28 @@ pub async fn handle_status_agentharborfs_fuse(
     Response::agentharborfs_fuse_status(status)
 }
 
-pub async fn handle_zfs_clone(snapshot: String, clone: String) -> Response {
-    handle_zfs_clone_inner(snapshot, clone, None).await
+pub async fn handle_zfs_clone(snapshot: String, clone: String, owner_uid: u32) -> Response {
+    handle_zfs_clone_inner(snapshot, clone, None, owner_uid).await
 }
 
-/// Create a clone with AH identity properties in the same ZFS transaction.
+/// Create a clone with AH identity properties in the same ZFS transaction,
+/// mounted in `owner_uid`'s directory of the clone mount root (see
+/// [`zfs_clone_owner_uid`]). A replay adopts an existing clone only when it
+/// is mounted there too.
 pub async fn handle_zfs_clone_owned(
     snapshot: String,
     clone: String,
     identity: ZfsResourceIdentity,
+    owner_uid: u32,
 ) -> Response {
-    handle_zfs_clone_inner(snapshot, clone, Some(identity)).await
+    handle_zfs_clone_inner(snapshot, clone, Some(identity), owner_uid).await
 }
 
 async fn handle_zfs_clone_inner(
     snapshot: String,
     clone: String,
     identity: Option<ZfsResourceIdentity>,
+    owner_uid: u32,
 ) -> Response {
     debug!(operation = "zfs_clone", snapshot = %snapshot, clone = %clone, "Creating ZFS clone");
 
@@ -762,7 +1137,7 @@ async fn handle_zfs_clone_inner(
             }
             Err(error) => return Response::error(error),
         }
-        return usable_clone_response(&clone).await;
+        return usable_clone_response(&clone, owner_uid).await;
     }
 
     // A process can die after creating the private origin snapshot but before
@@ -802,7 +1177,11 @@ async fn handle_zfs_clone_inner(
         }
     }
 
-    let staging = match prepare_created_temporary_zfs_mountpoint_in(&zfs_mount_root(), &clone) {
+    let staging = match prepare_created_temporary_zfs_mountpoint_in(
+        &zfs_mount_root(),
+        owner_uid,
+        &clone,
+    ) {
         Ok(staging) => staging,
         Err(error) => {
             return Response::error(format!(
@@ -817,7 +1196,7 @@ async fn handle_zfs_clone_inner(
     // Identity and the daemon-owned mountpoint are arguments to `zfs clone`,
     // closing both the create-before-tag and inherited-mountpoint windows.
     match run_privileged_command("zfs", &args).await {
-        Ok(_) => match ensure_zfs_dataset_mounted_at(&clone, &mountpoint).await {
+        Ok(_) => match ensure_zfs_dataset_mounted_at(&clone, owner_uid, &mountpoint).await {
             Ok(mountpoint) => {
                 debug!(operation = "zfs_clone", clone = %clone, mountpoint = %mountpoint, "Clone mounted at protected temporary mountpoint");
                 Response::success_with_mountpoint(mountpoint)
@@ -1486,11 +1865,17 @@ async fn read_zfs_origin(clone: &str) -> Result<String, String> {
     Ok(value.to_string())
 }
 
-async fn usable_clone_response(clone: &str) -> Response {
-    let expected = zfs_mount_root().join(sanitize_mount_dir_component(clone));
+/// Adopt an existing clone for `owner_uid`: only a clone mounted in that
+/// uid's directory of the clone mount root, or not mounted yet (or mounted
+/// where a daemon from before the move put it), which is then mounted there.
+/// SECURITY: a clone mounted for another uid stays refused, so one user's
+/// replay cannot take over another user's clone, nor make the daemon move it
+/// into a directory the replaying user may reach.
+async fn usable_clone_response(clone: &str, owner_uid: u32) -> Response {
+    let expected = zfs_clone_mountpoint_for(owner_uid, clone);
     match get_zfs_mountpoint(clone).await {
         Ok(mountpoint) if Path::new(mountpoint.trim()) == expected => {
-            match ensure_zfs_dataset_mounted_at(clone, &expected).await {
+            match ensure_zfs_dataset_mounted_at(clone, owner_uid, &expected).await {
                 Ok(mountpoint) => Response::success_with_mountpoint(mountpoint),
                 Err(error) => Response::error(format!(
                     "matching ZFS clone replay has an unusable protected mountpoint: {error}"
@@ -1504,7 +1889,7 @@ async fn usable_clone_response(clone: &str) -> Response {
             if matches!(mountpoint.trim(), "" | "-" | "none" | "legacy")
                 || is_pre_move_clone_mountpoint(clone, mountpoint.trim()) =>
         {
-            match mount_zfs_dataset_at_temporary_mountpoint(clone).await {
+            match mount_zfs_dataset_at_temporary_mountpoint(clone, owner_uid).await {
                 Ok(mountpoint) => Response::success_with_mountpoint(mountpoint),
                 // This resource pre-existed the replay. A mount/control-plane
                 // failure is not authority to destroy it; leave it discoverable
@@ -2746,6 +3131,18 @@ pub(crate) static ZFS_TEST_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex
 mod security_regression_tests {
     use super::*;
 
+    /// The uid these tests stage clone mountpoints for: the test process's
+    /// own, as the daemon would for a request from it.
+    fn own_uid() -> u32 {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        unsafe { libc::geteuid() }
+    }
+
+    /// Where the daemon mounts `dataset` for [`own_uid`] in the tests' root.
+    fn own_mountpoint(dataset: &str) -> PathBuf {
+        zfs_clone_mountpoint_for(own_uid(), dataset)
+    }
+
     struct EnvVarGuard {
         key: &'static str,
         previous: Option<std::ffi::OsString>,
@@ -3065,6 +3462,7 @@ mod security_regression_tests {
                     lease_expires_epoch: 1,
                     lifecycle: lifecycle.clone(),
                 },
+                own_uid(),
             ));
             let create_response = tokio_test::block_on(handle_zfs_create_owned(
                 "pool/work/child".to_string(),
@@ -3114,6 +3512,7 @@ mod security_regression_tests {
                     "pool/work@snapshot".to_string(),
                     "pool/work-clone".to_string(),
                     retained_identity.clone(),
+                    own_uid(),
                 )),
                 Response::Error(_)
             ) && matches!(
@@ -3342,10 +3741,12 @@ exit 1
         let temp = tempfile::tempdir().expect("create temporary ZFS root parent");
         let mount_root = temp.path().join("ah-zfs-clones");
         std::fs::create_dir_all(&mount_root).expect("create temporary ZFS mount root");
-        let redirect = mount_root.join(sanitize_mount_dir_component(&dataset));
+        let redirect = ah_domain_types::zfs_clone_mountpoint_in(&mount_root, own_uid(), &dataset);
+        std::fs::create_dir_all(redirect.parent().expect("uid directory"))
+            .expect("create the uid directory");
         let outside = tempfile::tempdir().expect("create outside redirect target");
         symlink(outside.path(), &redirect).expect("plant temporary mountpoint symlink");
-        let result = prepare_temporary_zfs_mountpoint_in(&mount_root, &dataset);
+        let result = prepare_temporary_zfs_mountpoint_in(&mount_root, own_uid(), &dataset);
         std::fs::remove_file(&redirect).expect("remove temporary mountpoint symlink");
 
         std::fs::OpenOptions::new()
@@ -3510,13 +3911,14 @@ exit 1
         );
 
         let dataset = "pool/work-ah_foreign_group";
-        let accepted = prepare_temporary_zfs_mountpoint_in(&mount_root, dataset);
+        let accepted = prepare_temporary_zfs_mountpoint_in(&mount_root, own_uid(), dataset);
 
         // Same foreign group, but now group-writable: members of that group
         // could plant or remove entries, so the root must be refused.
         std::fs::set_permissions(&mount_root, std::fs::Permissions::from_mode(0o775))
             .expect("make regrouped mount root group-writable");
-        let group_writable = prepare_temporary_zfs_mountpoint_in(&mount_root, "pool/work-ah_gw");
+        let group_writable =
+            prepare_temporary_zfs_mountpoint_in(&mount_root, own_uid(), "pool/work-ah_gw");
 
         std::fs::OpenOptions::new()
             .append(true)
@@ -3579,7 +3981,7 @@ exit 1
         std::fs::set_permissions(&mount_root, std::fs::Permissions::from_mode(0o700))
             .expect("protect mount root");
         let dataset = "pool/work-ah_identity_agreement";
-        let staging = prepare_created_temporary_zfs_mountpoint_in(&mount_root, dataset)
+        let staging = prepare_created_temporary_zfs_mountpoint_in(&mount_root, own_uid(), dataset)
             .expect("prepare exact staging directory");
 
         let from_std = staging.identity().expect("std metadata identity");
@@ -3630,8 +4032,9 @@ exit 1
             ah_domain_types::path_hash(Path::new(&second_dataset)),
             "fixtures must exercise the legacy 32-bit collision domain"
         );
-        let insecure_root = prepare_temporary_zfs_mountpoint_in(&mount_root, &first_dataset)
-            .expect_err("writable preplanted mount root must fail closed");
+        let insecure_root =
+            prepare_temporary_zfs_mountpoint_in(&mount_root, own_uid(), &first_dataset)
+                .expect_err("writable preplanted mount root must fail closed");
         let insecure_metadata =
             std::fs::symlink_metadata(&mount_root).expect("stat rejected mount root");
         assert_eq!(
@@ -3643,14 +4046,16 @@ exit 1
         std::fs::create_dir(&mount_root).expect("create protected mount root");
         std::fs::set_permissions(&mount_root, std::fs::Permissions::from_mode(0o700))
             .expect("protect mount root");
-        let preplanted = mount_root.join(sanitize_mount_dir_component(&first_dataset));
-        std::fs::create_dir(&preplanted).expect("preplant real mountpoint directory");
-        let preplant_error = prepare_temporary_zfs_mountpoint_in(&mount_root, &first_dataset)
-            .expect_err("empty preplanted mountpoint must fail closed");
+        let preplanted =
+            ah_domain_types::zfs_clone_mountpoint_in(&mount_root, own_uid(), &first_dataset);
+        std::fs::create_dir_all(&preplanted).expect("preplant real mountpoint directory");
+        let preplant_error =
+            prepare_temporary_zfs_mountpoint_in(&mount_root, own_uid(), &first_dataset)
+                .expect_err("empty preplanted mountpoint must fail closed");
         std::fs::remove_dir(&preplanted).expect("remove rejected preplant");
-        let first = prepare_temporary_zfs_mountpoint_in(&mount_root, &first_dataset)
+        let first = prepare_temporary_zfs_mountpoint_in(&mount_root, own_uid(), &first_dataset)
             .expect("prepare first protected mountpoint");
-        let second = prepare_temporary_zfs_mountpoint_in(&mount_root, &second_dataset)
+        let second = prepare_temporary_zfs_mountpoint_in(&mount_root, own_uid(), &second_dataset)
             .expect("prepare second protected mountpoint");
         let metadata = std::fs::symlink_metadata(&mount_root).expect("stat hardened mount root");
         std::fs::OpenOptions::new()
@@ -3720,8 +4125,9 @@ exit 1
             .expect("protect mount root");
 
         let nonempty_dataset = "pool/nonempty-clone";
-        let nonempty = prepare_created_temporary_zfs_mountpoint_in(&mount_root, nonempty_dataset)
-            .expect("prepare exact nonempty staging directory");
+        let nonempty =
+            prepare_created_temporary_zfs_mountpoint_in(&mount_root, own_uid(), nonempty_dataset)
+                .expect("prepare exact nonempty staging directory");
         let nonempty_path = nonempty.path.clone();
         let marker = nonempty_path.join("attacker-marker");
         std::fs::write(&marker, b"preserve me").expect("make staging directory nonempty");
@@ -3733,8 +4139,9 @@ exit 1
         );
 
         let replaced_dataset = "pool/replaced-clone";
-        let replaced = prepare_created_temporary_zfs_mountpoint_in(&mount_root, replaced_dataset)
-            .expect("prepare exact replaceable staging directory");
+        let replaced =
+            prepare_created_temporary_zfs_mountpoint_in(&mount_root, own_uid(), replaced_dataset)
+                .expect("prepare exact replaceable staging directory");
         let replaced_path = replaced.path.clone();
         let original_path = mount_root.join("relocated-original");
         std::fs::rename(&replaced_path, &original_path).expect("relocate original directory");
@@ -3799,7 +4206,7 @@ exit 1
         let _guard = ZFS_TEST_ENV_LOCK.blocking_lock();
         let clone = "pool/work-ah_branch_pre-move";
         let _ = remove_temporary_zfs_mountpoint(clone);
-        let expected = zfs_mount_root().join(sanitize_mount_dir_component(clone));
+        let expected = own_mountpoint(clone);
         let pre_move =
             Path::new(PRE_MOVE_ZFS_CLONE_MOUNT_ROOT).join(sanitize_mount_dir_component(clone));
         let temp = tempfile::tempdir().expect("create pre-move adoption tempdir");
@@ -3844,12 +4251,12 @@ exit 99
         let _state_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_STATE", &state);
         let _pre_move_guard = EnvVarGuard::set_path("AH_PRE_MOVE_ZFS_MOUNTPOINT", &pre_move);
 
-        let adopted = tokio_test::block_on(usable_clone_response(clone));
+        let adopted = tokio_test::block_on(usable_clone_response(clone, own_uid()));
         // A mountpoint that only resembles the pre-move one stays foreign.
         let _ = std::fs::remove_file(&state);
         let elsewhere = Path::new(PRE_MOVE_ZFS_CLONE_MOUNT_ROOT).join("another-clone");
         let _elsewhere_guard = EnvVarGuard::set_path("AH_PRE_MOVE_ZFS_MOUNTPOINT", &elsewhere);
-        let foreign = tokio_test::block_on(usable_clone_response(clone));
+        let foreign = tokio_test::block_on(usable_clone_response(clone, own_uid()));
         let argv = std::fs::read_to_string(&log).expect("read pre-move adoption log");
         let describe = |response: &Response| match response {
             Response::SuccessWithMountpoint(bytes) => {
@@ -3903,6 +4310,388 @@ exit 99
         remove_temporary_zfs_mountpoint(clone).expect("remove adopted clone mountpoint");
     }
 
+    /// Run `script` with `/bin/sh -c` as `uid` (and gid), with `args` as its
+    /// positional parameters; whether it succeeded. Needs root.
+    fn succeeds_as(uid: u32, script: &str, args: &[&Path]) -> bool {
+        use std::os::unix::process::CommandExt;
+
+        std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .arg("sh")
+            .args(args)
+            .uid(uid)
+            .gid(uid)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    /// SECURITY regression (review of the `/tmp/ah-zfs-clones` lead): every
+    /// uid's clones live in a directory of their own that no other uid may
+    /// list or enter, and the uid itself may list and enter it but never
+    /// change it. The modes and owners are those
+    /// `ah_domain_types::ZFS_CLONE_MOUNT_ROOT` documents: the root 0711, the
+    /// uid's directory the daemon's 0700 plus the ACL entry `user:<uid>:r-x`
+    /// (0750 as `stat` shows it), each mountpoint 0755. The uid must not
+    /// own or write its directory: root mounts clones inside it by path, so
+    /// a uid that could replace its mountpoint with a symlink could have
+    /// root mount the clone anywhere. As root, the test checks real access
+    /// by running commands as the owner and as another uid.
+    #[test]
+    fn only_the_owning_uid_may_list_or_enter_its_clone_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const OWNER: u32 = 4243;
+        const OTHER: u32 = 4244;
+        let log = write_zfs_operation_test_log(
+            "zfs-clone-owner-directory",
+            "a uid's clone directory admits that uid alone, and only to list and enter it\n",
+        );
+        let _failure_log = FailureLog(&log);
+        let temp = tempfile::tempdir().expect("create clone root parent");
+        // Every uid reaches the root, as every uid reaches `/run`.
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o755))
+            .expect("open the clone root parent to every uid");
+        let mount_root = temp.path().join("ah-zfs-clones");
+        let dataset = "pool/ws-ah_clone_owner-directory";
+        let staging = prepare_created_temporary_zfs_mountpoint_in(&mount_root, OWNER, dataset)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "prepare the owner's clone mountpoint: {error}; log={}",
+                    log.display()
+                )
+            });
+        let mountpoint = staging.path.clone();
+        let owner_dir = mountpoint.parent().expect("the directory holding the clone").to_path_buf();
+        let stat = |path: &Path| {
+            let metadata = std::fs::symlink_metadata(path).expect("stat clone layout");
+            (metadata.uid(), metadata.mode() & 0o7777)
+        };
+        let (root_stat, dir_stat, mountpoint_stat) =
+            (stat(&mount_root), stat(&owner_dir), stat(&mountpoint));
+        #[cfg(target_os = "linux")]
+        let stored_acl = {
+            let path = CString::new(owner_dir.as_os_str().as_encoded_bytes()).expect("path");
+            let mut stored = vec![0u8; 256];
+            // SAFETY: both strings are NUL-terminated and `stored` has room
+            // for the length passed.
+            let read = unsafe {
+                libc::lgetxattr(
+                    path.as_ptr(),
+                    POSIX_ACL_ACCESS_XATTR.as_ptr().cast(),
+                    stored.as_mut_ptr().cast(),
+                    stored.len(),
+                )
+            };
+            stored.truncate(usize::try_from(read).unwrap_or(0));
+            stored
+        };
+        let access = crate::root_only_tests::running_as_root(
+            "only_the_owning_uid_may_list_or_enter_its_clone_directory",
+        )
+        .then(|| {
+            [
+                (
+                    "owner lists its directory",
+                    succeeds_as(OWNER, r#"ls -- "$1""#, &[&owner_dir]),
+                ),
+                (
+                    "owner enters its clone",
+                    succeeds_as(OWNER, r#"cd -- "$1""#, &[&mountpoint]),
+                ),
+                (
+                    "owner renames its mountpoint",
+                    succeeds_as(OWNER, r#"mv -- "$1" "$1.moved""#, &[&mountpoint]),
+                ),
+                (
+                    "owner creates an entry beside its clone",
+                    succeeds_as(OWNER, r#"mkdir -- "$1/planted""#, &[&owner_dir]),
+                ),
+                (
+                    "other lists the root",
+                    succeeds_as(OTHER, r#"ls -- "$1""#, &[&mount_root]),
+                ),
+                (
+                    "other lists the owner's directory",
+                    succeeds_as(OTHER, r#"ls -- "$1""#, &[&owner_dir]),
+                ),
+                (
+                    "other enters the owner's clone",
+                    succeeds_as(OTHER, r#"cd -- "$1""#, &[&mountpoint]),
+                ),
+            ]
+        });
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .and_then(|mut file| {
+                use std::io::Write as _;
+                writeln!(
+                    file,
+                    "root={} uid={} mode={:o}\ndir={} uid={} mode={:o}\nmountpoint={} uid={} \
+                     mode={:o}\naccess={access:?}",
+                    mount_root.display(),
+                    root_stat.0,
+                    root_stat.1,
+                    owner_dir.display(),
+                    dir_stat.0,
+                    dir_stat.1,
+                    mountpoint.display(),
+                    mountpoint_stat.0,
+                    mountpoint_stat.1
+                )
+            })
+            .expect("append clone layout log");
+
+        if let Some(access) = &access {
+            let expected = [true, true, false, false, false, false, false];
+            for ((what, allowed), expected) in access.iter().zip(expected) {
+                assert_eq!(
+                    *allowed,
+                    expected,
+                    "{what}: {allowed}; log={}",
+                    log.display()
+                );
+            }
+        }
+        let euid = own_uid();
+        assert_eq!(
+            mountpoint,
+            ah_domain_types::zfs_clone_mountpoint_in(&mount_root, OWNER, dataset),
+            "the clone is not in its uid's own directory; log={}",
+            log.display()
+        );
+        assert_eq!(
+            root_stat,
+            (euid, 0o711),
+            "clone root owner/mode; log={}",
+            log.display()
+        );
+        assert_eq!(
+            dir_stat,
+            (euid, expected_clone_owner_dir_mode(OWNER)),
+            "uid directory owner/mode; log={}",
+            log.display()
+        );
+        assert_eq!(
+            mountpoint_stat,
+            (euid, 0o755),
+            "mountpoint owner/mode; log={}",
+            log.display()
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            stored_acl,
+            clone_owner_dir_acl(OWNER),
+            "the uid directory's ACL must admit the owner alone; log={}",
+            log.display()
+        );
+        staging.remove().expect("remove the staged mountpoint");
+    }
+
+    /// SECURITY regression (review of the `/tmp/ah-zfs-clones` lead): a
+    /// replay adopts only a clone mounted in the replaying uid's own
+    /// directory. A clone mounted for another uid is refused, and neither
+    /// moved nor mounted again, so one user's replay cannot take over
+    /// another user's clone or pull it into a directory the replaying user
+    /// may enter.
+    #[test]
+    fn a_replay_never_adopts_a_clone_mounted_for_another_uid() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = ZFS_TEST_ENV_LOCK.blocking_lock();
+        let clone = "pool/work-ah_branch_cross-uid";
+        let _ = remove_temporary_zfs_mountpoint(clone);
+        let own = own_mountpoint(clone);
+        // Where the daemon mounts the same clone for another uid.
+        let foreign = zfs_clone_mountpoint_for(own_uid().wrapping_add(1), clone);
+        let temp = tempfile::tempdir().expect("create cross-uid adoption tempdir");
+        let fake_bin = temp.path().join("bin");
+        let fake_zfs = fake_bin.join("zfs");
+        std::fs::create_dir(&fake_bin).expect("create fake binary directory");
+        let log = write_zfs_operation_test_log(
+            "cross-uid-clone-adoption",
+            "a clone mounted for another uid is never adopted\n",
+        );
+        let _failure_log = FailureLog(&log);
+        std::fs::write(
+            &fake_zfs,
+            r#"#!/bin/sh
+printf 'zfs' >> "$AH_FAKE_ZFS_ARGV_LOG"
+for arg in "$@"; do printf '\t%s' "$arg" >> "$AH_FAKE_ZFS_ARGV_LOG"; done
+printf '\n' >> "$AH_FAKE_ZFS_ARGV_LOG"
+case " $* " in
+  *" mountpoint "*) printf '%s\n' "$AH_FAKE_ZFS_MOUNTPOINT"; exit 0 ;;
+  *" mounted "*) printf 'yes\n'; exit 0 ;;
+esac
+exit 99
+"#,
+        )
+        .expect("write fake zfs");
+        let mut permissions = std::fs::metadata(&fake_zfs).expect("stat fake zfs").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_zfs, permissions).expect("make fake zfs executable");
+        let mut path = std::ffi::OsString::from(fake_bin.as_os_str());
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let _path_guard = EnvVarGuard::set_os("PATH", path);
+        let _log_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_ARGV_LOG", &log);
+
+        let foreign_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_MOUNTPOINT", &foreign);
+        let refused = tokio_test::block_on(usable_clone_response(clone, own_uid()));
+        drop(foreign_guard);
+        let argv_after_refusal = std::fs::read_to_string(&log).expect("read adoption log");
+        // Control: the same clone mounted in the replaying uid's directory.
+        temporary_zfs_mountpoint(own_uid(), clone).expect("prepare own clone mountpoint");
+        let _own_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_MOUNTPOINT", &own);
+        let adopted = tokio_test::block_on(usable_clone_response(clone, own_uid()));
+        let describe = |response: &Response| match response {
+            Response::SuccessWithMountpoint(bytes) => {
+                format!("SuccessWithMountpoint({})", String::from_utf8_lossy(bytes))
+            }
+            Response::Error(bytes) => format!("Error({})", String::from_utf8_lossy(bytes)),
+            other => format!("{other:?}"),
+        };
+        let (refused_text, adopted_text) = (describe(&refused), describe(&adopted));
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .and_then(|mut file| {
+                use std::io::Write as _;
+                writeln!(
+                    file,
+                    "own={}\nforeign={}\nrefused={refused_text}\nadopted={adopted_text}",
+                    own.display(),
+                    foreign.display()
+                )
+            })
+            .expect("append cross-uid adoption result");
+
+        assert!(
+            matches!(&refused, Response::Error(message)
+                if String::from_utf8_lossy(message).contains("unauthorized mountpoint")),
+            "a clone mounted for another uid was not refused: {refused_text}; log={}",
+            log.display()
+        );
+        assert!(
+            !argv_after_refusal
+                .lines()
+                .any(|line| line.starts_with("zfs\tset\t") || line.starts_with("zfs\tmount\t")),
+            "refusing another uid's clone must not move or mount it; log={}",
+            log.display()
+        );
+        assert!(
+            matches!(&adopted, Response::SuccessWithMountpoint(mountpoint)
+                if Path::new(&*String::from_utf8_lossy(mountpoint)) == own),
+            "a clone in the uid's own directory must still be adopted: {adopted_text}; log={}",
+            log.display()
+        );
+        remove_temporary_zfs_mountpoint(clone).expect("remove own clone mountpoint");
+    }
+
+    /// SECURITY (review of the `/tmp/ah-zfs-clones` lead): one session's
+    /// replay never adopts another session's clone, even for the same uid.
+    /// Adoption requires the clone's local AH identity (owner, branch,
+    /// lease, lifecycle) to match the request's, so a request naming another
+    /// session's clone is refused before anything is mounted or moved. The
+    /// file modes cannot separate two sessions of one uid; the sandbox must
+    /// hide the other sessions' clones from each session.
+    #[test]
+    fn a_replay_never_adopts_another_sessions_clone() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = ZFS_TEST_ENV_LOCK.blocking_lock();
+        let clone = "pool/work-ah_branch_other-session";
+        let _ = remove_temporary_zfs_mountpoint(clone);
+        let temp = tempfile::tempdir().expect("create cross-session adoption tempdir");
+        let fake_bin = temp.path().join("bin");
+        let fake_zfs = fake_bin.join("zfs");
+        std::fs::create_dir(&fake_bin).expect("create fake binary directory");
+        let log = write_zfs_operation_test_log(
+            "cross-session-clone-adoption",
+            "a clone labelled for another session is never adopted\n",
+        );
+        let _failure_log = FailureLog(&log);
+        std::fs::write(
+            &fake_zfs,
+            r#"#!/bin/sh
+printf 'zfs' >> "$AH_FAKE_ZFS_ARGV_LOG"
+for arg in "$@"; do printf '\t%s' "$arg" >> "$AH_FAKE_ZFS_ARGV_LOG"; done
+printf '\n' >> "$AH_FAKE_ZFS_ARGV_LOG"
+if [ "$1" = "list" ]; then exit 0; fi
+case " $* " in
+  *" origin "*) printf 'pool/work@planned\n'; exit 0 ;;
+  *" mountpoint "*) printf '%s\n' "$AH_FAKE_ZFS_MOUNTPOINT"; exit 0 ;;
+  *" mounted "*) printf 'yes\n'; exit 0 ;;
+esac
+if [ "$1" = "get" ]; then
+  printf 'ah:owner\tah-local\tlocal\n'
+  printf 'ah:branch\tanother-session\tlocal\n'
+  printf 'ah:lease-id\tzfs-workspace:another-session\tlocal\n'
+  printf 'ah:lease-expires\t1700000000\tlocal\n'
+  printf 'ah:lifecycle\tephemeral-workspace\tlocal\n'
+  exit 0
+fi
+exit 99
+"#,
+        )
+        .expect("write fake zfs");
+        let mut permissions = std::fs::metadata(&fake_zfs).expect("stat fake zfs").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_zfs, permissions).expect("make fake zfs executable");
+        let mut path = std::ffi::OsString::from(fake_bin.as_os_str());
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let _path_guard = EnvVarGuard::set_os("PATH", path);
+        let _log_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_ARGV_LOG", &log);
+        let _mountpoint_guard =
+            EnvVarGuard::set_path("AH_FAKE_ZFS_MOUNTPOINT", &own_mountpoint(clone));
+
+        let response = tokio_test::block_on(handle_zfs_clone_owned(
+            "pool/work@planned".to_string(),
+            clone.to_string(),
+            ZfsResourceIdentity {
+                owner: b"ah-local".to_vec(),
+                branch: b"this-session".to_vec(),
+                lease_id: b"zfs-workspace:this-session".to_vec(),
+                lease_expires_epoch: 1_800_000_000,
+                lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+            },
+            own_uid(),
+        ));
+        let argv = std::fs::read_to_string(&log).expect("read adoption log");
+        let text = match &response {
+            Response::Error(bytes) => format!("Error({})", String::from_utf8_lossy(bytes)),
+            other => format!("{other:?}"),
+        };
+        assert!(
+            matches!(&response, Response::Error(message)
+                if String::from_utf8_lossy(message).contains("AH identity does not match")),
+            "another session's clone was not refused: {text}; log={}",
+            log.display()
+        );
+        assert!(
+            !argv.lines().any(|line| [
+                "zfs\tset\t",
+                "zfs\tmount\t",
+                "zfs\tclone\t",
+                "zfs\tdestroy\t"
+            ]
+            .iter()
+            .any(|prefix| line.starts_with(prefix))),
+            "refusing another session's clone must not touch it; log={}",
+            log.display()
+        );
+        assert!(
+            !own_mountpoint(clone).exists(),
+            "refusing another session's clone must not stage a mountpoint; log={}",
+            log.display()
+        );
+    }
+
     #[test]
     fn matching_clone_mount_failure_leaves_replay_retryable() {
         use std::os::unix::fs::PermissionsExt;
@@ -3910,7 +4699,7 @@ exit 99
         let _guard = ZFS_TEST_ENV_LOCK.blocking_lock();
         let clone = "pool/work-ah_branch_mount-retry";
         let _ = remove_temporary_zfs_mountpoint(clone);
-        let expected = zfs_mount_root().join(sanitize_mount_dir_component(clone));
+        let expected = own_mountpoint(clone);
         let temp = tempfile::tempdir().expect("create replay test tempdir");
         let fake_bin = temp.path().join("bin");
         let fake_zfs = fake_bin.join("zfs");
@@ -3956,7 +4745,7 @@ exit 99
         let _success_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_SUCCESS", &success);
         let _mountpoint_guard = EnvVarGuard::set_path("AH_EXPECTED_ZFS_MOUNTPOINT", &expected);
 
-        let first = tokio_test::block_on(usable_clone_response(clone));
+        let first = tokio_test::block_on(usable_clone_response(clone, own_uid()));
         assert!(
             matches!(first, Response::Error(_)),
             "first adoption must fail"
@@ -3966,7 +4755,7 @@ exit 99
             "failed adoption left its staging directory and made replay non-retryable; log={}",
             log.display()
         );
-        let second = tokio_test::block_on(usable_clone_response(clone));
+        let second = tokio_test::block_on(usable_clone_response(clone, own_uid()));
         assert!(
             matches!(second, Response::SuccessWithMountpoint(_)),
             "second adoption did not succeed: {second:?}; log={}",
@@ -3996,7 +4785,7 @@ exit 99
         );
         let snapshot = format!("pool/work@command-failure-{test_id}");
         let clone = format!("pool/work-ah_branch_command-failure-{test_id}");
-        let expected_mountpoint = zfs_mount_root().join(sanitize_mount_dir_component(&clone));
+        let expected_mountpoint = own_mountpoint(&clone);
         let _ = remove_temporary_zfs_mountpoint(&clone);
         let temp = tempfile::tempdir().expect("tempdir");
         let fake_bin = temp.path().join("bin");
@@ -4054,6 +4843,7 @@ exit 99
                 lease_expires_epoch: 1_700_000_000,
                 lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
             },
+            own_uid(),
         ));
         let argv = std::fs::read_to_string(&log).expect("read full argv log");
         assert!(
@@ -4129,8 +4919,7 @@ exit 1
         path.push(std::env::var_os("PATH").unwrap_or_default());
         let _path_guard = EnvVarGuard::set_os("PATH", path);
         let _log_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_ARGV_LOG", &argv_log);
-        let expected_mountpoint =
-            zfs_mount_root().join(sanitize_mount_dir_component("pool/work-owned-clone"));
+        let expected_mountpoint = own_mountpoint("pool/work-owned-clone");
         let _mountpoint_guard =
             EnvVarGuard::set_path("AH_EXPECTED_ZFS_MOUNTPOINT", &expected_mountpoint);
         let snapshot_identity = ZfsResourceIdentity {
@@ -4154,6 +4943,7 @@ exit 1
             "pool/work@owned-clone-source".to_string(),
             "pool/work-owned-clone".to_string(),
             clone_identity,
+            own_uid(),
         ));
         std::fs::OpenOptions::new()
             .append(true)
@@ -4211,7 +5001,7 @@ exit 1
         let clone = "pool/work-ah_branch_branch-replay";
         let _ = remove_temporary_zfs_mountpoint(clone);
         let expected_mountpoint =
-            temporary_zfs_mountpoint(clone).expect("prepare replay mountpoint");
+            temporary_zfs_mountpoint(own_uid(), clone).expect("prepare replay mountpoint");
         std::fs::write(
             &fake_zfs,
             r#"#!/bin/sh
@@ -4267,6 +5057,7 @@ exit 1
                 "pool/work@planned".to_string(),
                 clone.to_string(),
                 identity,
+                own_uid(),
             )),
             Response::SuccessWithMountpoint(_)
         ));
@@ -4361,7 +5152,7 @@ exit 99
 
         let _guard = ZFS_TEST_ENV_LOCK.blocking_lock();
         let clone = "pool/work-ah_branch_branch-partial";
-        let expected_mountpoint = zfs_mount_root().join(sanitize_mount_dir_component(clone));
+        let expected_mountpoint = own_mountpoint(clone);
         let temp = tempfile::tempdir().expect("tempdir");
         let fake_bin = temp.path().join("bin");
         std::fs::create_dir_all(&fake_bin).expect("create fake bin");
@@ -4416,6 +5207,7 @@ exit 1
                 lease_expires_epoch: 4_000_000_000,
                 lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
             },
+            own_uid(),
         ));
         assert!(
             matches!(response, Response::SuccessWithMountpoint(_)),

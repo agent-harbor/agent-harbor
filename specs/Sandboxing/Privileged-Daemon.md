@@ -171,6 +171,28 @@ All filesystem operations run as root (or via `sudo -n` fallback):
 - **Btrfs**: `btrfs subvolume snapshot`, `btrfs subvolume delete -R`, `btrfs subvolume show`.
 - **General**: `mkdir -p` for mount points, `chown -R` to set ownership to the requesting user.
 
+### ZFS clone mountpoints
+
+The daemon mounts every ZFS clone below one root, `ah_domain_types::ZFS_CLONE_MOUNT_ROOT`, in a directory for the uid that requested it: `<root>/<uid>/<component>`, where `<component>` is `zfs_clone_mount_component(dataset)` (a sanitized prefix of the dataset name and its full SHA-256). The uid is the requesting peer's (`SO_PEERCRED`, `getpeereid`). For a peer whose credentials could not be read, it is the daemon's own.
+
+| Path                                    | Owner             | Mode                                                                                                         |
+| --------------------------------------- | ----------------- | ------------------------------------------------------------------------------------------------------------ |
+| `<root>`                                | the daemon (root) | 0711                                                                                                         |
+| `<root>/<uid>`                          | the daemon (root) | 0700, plus the POSIX ACL entry `user:<uid>:r-x` (Linux), so `stat` shows 0750; 0700 for the daemon's own uid |
+| `<root>/<uid>/<component>` (mountpoint) | the daemon (root) | 0755                                                                                                         |
+
+The roots are `/run/agentharborfsd-clones` on Linux, `/private/var/run/agent-harbor-clones` on macOS, and `/var/run/agentharborfsd-clones` elsewhere.
+
+- Each root sits beside the daemon's socket directory (`/run/agentharborfsd`, `/var/run/agent-harbor`), never above or inside it, and nothing but clone mountpoints lives below it: no socket, token or state file. A sandbox can therefore expose one session's clone without exposing the socket, and the socket without the clones.
+- Every daemon that mounts clones runs as root, the development test daemon included. Its socket lives in the user's `XDG_RUNTIME_DIR`, but it mounts clones under the same root, never below a directory a user owns.
+- The daemon creates each level through its parent's descriptor (`mkdirat`, then `openat` with `O_NOFOLLOW`). It refuses a level that exists but is not its own, that others may write, or that has another file system mounted over it.
+- Only `<uid>` and root may list `<root>/<uid>` or enter the clones in it. Another uid may do neither. `<uid>` itself may not create, rename or remove anything there. That is why the directory is the daemon's, with an ACL entry, rather than `<uid>`'s own. `zfs mount` resolves a clone's mountpoint by path and follows symbolic links, so a uid that could write its directory could swap a mountpoint for a link just before the mount, and root would mount the clone over any directory on the host.
+- When the ACL cannot be set (a file system without POSIX ACLs), the daemon refuses to mount the clone, rather than mount it where no uid, or every uid, could reach it. macOS has no POSIX ACLs. There the directory is 0711, so any user who can compute a clone's path can still enter it.
+- A replay of `CloneZfsOwned` adopts an existing clone only when its local AH identity (owner, branch, lease, lifecycle) matches the request's, and its mountpoint is in the requester's own directory. A clone that is not mounted yet, or that a daemon from before 2026-12-10 mounted at `/tmp/ah-zfs-clones/<component>`, is mounted there instead. A clone mounted for another uid is refused, and is neither moved nor mounted.
+- The ZFS provider accepts a clone mountpoint only at `<root>/<its effective uid>/<component>`.
+
+Two sessions of one uid are not separated by these modes. The sandbox must hide every other clone below the root from a session (`issues/2026-12-10-any-local-user-can-squat-the-zfs-clone-mount-root-in-tmp-and-stop-every-clone-mount.org`).
+
 ### AgentHarborFS mount operations
 
 - **FUSE** (Linux): Spawns `agentharborfs-fuse-host` as a child process with the target user's UID/GID. Creates tmpfs backstore mounts (`mount -t tmpfs`).

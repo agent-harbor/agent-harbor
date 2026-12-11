@@ -11,7 +11,7 @@ use crate::operations::{
     handle_zfs_clone_owned, handle_zfs_confirm_absent_exact, handle_zfs_create_owned,
     handle_zfs_delete_exact, handle_zfs_delete_owned, handle_zfs_list_snapshot,
     handle_zfs_list_snapshots, handle_zfs_renew_lease, handle_zfs_snapshot_owned,
-    handle_zfs_unmount_exact, handle_zfs_unmount_owned,
+    handle_zfs_unmount_exact, handle_zfs_unmount_owned, zfs_clone_owner_uid,
 };
 use crate::teardown_authority::TeardownAuthority;
 use crate::types::{
@@ -2242,7 +2242,15 @@ impl DaemonState {
                     return Response::error(msg);
                 }
                 let _guard = self.zfs_mutations.lock().await;
-                handle_zfs_clone_owned(snapshot_str, clone_str, identity).await
+                // The clone is mounted in the requester's own directory of
+                // the clone mount root, which no other user may reach.
+                handle_zfs_clone_owned(
+                    snapshot_str,
+                    clone_str,
+                    identity,
+                    zfs_clone_owner_uid(peer_cred),
+                )
+                .await
             }
             Request::DeleteZfsOwned((target, policy)) => {
                 let target_str = match decode_zfs_wire_target(target, "owned ZFS delete target") {
