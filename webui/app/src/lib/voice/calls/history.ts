@@ -77,6 +77,17 @@ export function formatDuration(ms: number): string {
     : `${minutes}:${seconds}`;
 }
 
+/** `ms` in words, as a call's page says it: "45 s", "4 min 30 s", "1 h 2 min". */
+export function formatDurationWords(ms: number): string {
+  const total = Math.max(0, Math.round(ms / 1000));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  if (hours > 0) return minutes > 0 ? `${hours} h ${minutes} min` : `${hours} h`;
+  if (minutes > 0) return seconds > 0 ? `${minutes} min ${seconds} s` : `${minutes} min`;
+  return `${seconds} s`;
+}
+
 function row(record: VoiceCallRecord): HistoryRow {
   const answered = time(record.answeredAt);
   const ended = time(record.endedAt);
