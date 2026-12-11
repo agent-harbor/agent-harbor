@@ -2477,25 +2477,20 @@ package's own header, not its file name: `dpkg-deb -f`, `rpm -qp`, and the
   is refused);
 - a file whose name does not begin with its header name.
 
-An installed host moves to the current packages by the package manager's ordinary
-upgrade through these relations. No removal is involved, so no final-removal script
-runs. The packages' `preremove` treats removal as final: it stops and disables the
-snapshot daemon and deletes the uninstalling user's login units
-([Package Script Rules](#package-script-rules)).
+_Approved 2026-12-11 by ZK (remove old package relations)._ It replaces the table of
+relations to earlier packages. ☐ Not implemented. No
+package declares a relation to a package Agent Harbor no longer builds: no `Replaces:`,
+`Breaks:`, `Conflicts:` or `Obsoletes:` naming `agent-harbor-cli` or `agent-harbor-gui`,
+and no `agent-harbor-fs` `Replaces:`/`Breaks: agent-harbor (<< …)` for the files
+`agent-harbor` carried before BPP-M2p. Those relations existed only to upgrade hosts that
+had installed the earlier packages, and Agent Harbor had not shipped to end users
+(operator decision, 2026-12-11: remove them, including the `agent-harbor-cli` conflict
+kept on 2026-11-21).
 
-| Installed                                                                | deb                                                                                                     | rpm                                                                      | Arch                                                                                                                                             | apk                                                   |
-| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------- |
-| `agent-harbor` before BPP-M2p (carried the five `agent-harbor-fs` files) | `agent-harbor-fs` has `Replaces:` and `Breaks: agent-harbor (<< <version>)`, so it takes its files back | none: the files change owner within the one transaction                  | none: `agent-harbor` drops its conflict with `agent-harbor-fs`, and pacman checks file ownership against the packages left after the transaction | `agent-harbor-fs` has `replaces=agent-harbor`         |
-| electron-builder's `agent-harbor` (up to v0.6.17)                        | ordinary upgrade (same name, lower version)                                                             | ordinary upgrade                                                         | —                                                                                                                                                | —                                                     |
-| `agent-harbor-gui` (electron-builder, before 2026-04-24)                 | `Conflicts:` and `Replaces: agent-harbor-gui`                                                           | `Obsoletes: agent-harbor-gui`                                            | `conflicts=`, `replaces=agent-harbor-gui`                                                                                                        | `!agent-harbor-gui`                                   |
-| `agent-harbor-cli` (retired; a development machine only)                 | `Conflicts:` and `Replaces: agent-harbor-cli`: `apt install agent-harbor` removes it                    | `Conflicts: agent-harbor-cli`: `dnf install --allowerasing agent-harbor` | `conflicts=agent-harbor-cli`: pacman asks to remove it                                                                                           | `!agent-harbor-cli`: `apk del agent-harbor-cli` first |
-
-The last row is the plain conflict IS-M9 declared, kept so that a development
-machine with the retired `agent-harbor-cli` can switch. That switch is a removal,
-so the old package's final-removal script runs: the snapshot daemon's socket must
-be enabled again, and the login units registered again. No user has the package,
-so no migration is provided. The install script does not name or remove it
-([Native Installation Flow](#native-installation-flow), step 5).
+`tests/nfpm_package_relations_test.py` checks, in every format, that the only relations
+are the dependencies between the current packages. A development machine that still has
+`agent-harbor-cli` or `agent-harbor-gui` removes it by hand before installing
+`agent-harbor`, as the developer documentation says.
 
 #### RPM package signatures
 
@@ -4062,8 +4057,9 @@ Every host that is not NixOS takes this flow ([Installation Method Selection](#i
 
    The script names no other package and removes none. A host with an `agent-harbor-fs` alone
    gets `agent-harbor` beside it, which depends on it. The retired `agent-harbor-cli` is not
-   handled: on the development machines that have it, the package manager's conflict applies
-   ([Linux Package Repositories](#linux-package-repositories)).
+   handled: a development machine that has it removes it by hand first
+   ([Linux Package Repositories](#linux-package-repositories); approved 2026-12-11, replacing
+   "the package manager's conflict applies"; ☐ not implemented).
 
    `agent-harbor` installs `ah`, `oq`, `ah-fs-snapshots-daemon`, the daemon's service (the
    socket-activated systemd units in the `.deb`, `.rpm` and Arch packages; the OpenRC service
