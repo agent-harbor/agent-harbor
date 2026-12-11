@@ -366,3 +366,92 @@ async fn the_binary_refuses_bad_command_lines_and_unknown_connectors_without_wri
         );
     }
 }
+
+/// The message line limit the spec documents: 16 MiB, the gateway's limit
+/// (`specs/Department-SaaS-Connectors.md` § The connector server,
+/// "Protocol"). Written out rather than taken from the crate, so that the
+/// tests below check the documented value and not whatever the crate holds.
+const DOCUMENTED_MESSAGE_LIMIT: usize = 16 * 1024 * 1024;
+
+/// A message line of exactly the documented 16 MiB is served: only a line
+/// *over* the gateway's limit is refused (`specs/Department-SaaS-Connectors.md`
+/// § The connector server, "Protocol"), and the crate exports that limit as
+/// [`ah_mcp_connector::MAX_MESSAGE_BYTES`]. The line reaches the server in the
+/// many reads a pipe delivers, and a request padded with JSON whitespace up to
+/// the limit is answered as the request it is.
+#[tokio::test]
+async fn a_message_of_exactly_the_limit_is_answered() {
+    let mut log = TestLog::new(SUITE, "exact_limit");
+    assert_eq!(
+        ah_mcp_connector::MAX_MESSAGE_BYTES,
+        DOCUMENTED_MESSAGE_LIMIT,
+        "the exported limit is the documented 16 MiB"
+    );
+    let mut connector = Connector::start(&["fixture", "--mode", "read-only"], &[]);
+    let mut line = serde_json::to_vec(&request(1, "ping", json!({}))).expect("serialize");
+    line.resize(DOCUMENTED_MESSAGE_LIMIT, b' ');
+    line.push(b'\n');
+    log.note(&format!(
+        ">> <a ping padded with spaces to {DOCUMENTED_MESSAGE_LIMIT} bytes>"
+    ));
+    connector.write_raw_unlogged(&line).await;
+    let answer = connector.answer(&mut log).await;
+    assert_eq!(answer, json!({"jsonrpc": "2.0", "id": 1, "result": {}}));
+    let (code, rest, _) = connector.finish(&mut log).await;
+    assert_eq!(code, Some(0), "a closed stdin is a clean exit");
+    assert!(rest.is_empty(), "nothing unsolicited on stdout: {rest}");
+}
+
+/// The error codes the crate exports for in-process callers are JSON-RPC
+/// 2.0's reserved values (<https://www.jsonrpc.org/specification#error_object>),
+/// the ones the binary answers with above.
+#[test]
+fn the_exported_error_codes_are_the_json_rpc_reserved_values() {
+    use ah_mcp_connector::jsonrpc;
+    assert_eq!(jsonrpc::PARSE_ERROR, -32700);
+    assert_eq!(jsonrpc::INVALID_REQUEST, -32600);
+    assert_eq!(jsonrpc::METHOD_NOT_FOUND, -32601);
+    assert_eq!(jsonrpc::INVALID_PARAMS, -32602);
+    assert_eq!(jsonrpc::INTERNAL_ERROR, -32603);
+}
+
+/// Every connector the build serves names itself as it was started
+/// (`ConnectorHandler::connector`: "the connector name the binary is started
+/// with, also used in `serverInfo`"), so a client can tell which connector
+/// answered its `initialize`.
+#[tokio::test]
+async fn each_connector_names_itself_in_server_info() {
+    let mut log = TestLog::new(SUITE, "server_info");
+    for name in ah_mcp_connector::registry::connector_names() {
+        let mut connector = Connector::start(&[name, "--mode", "read-only"], &[]);
+        let init = connector
+            .request(
+                &request(
+                    1,
+                    "initialize",
+                    json!({
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "clientInfo": {"name": "test", "version": "0"}
+                    }),
+                ),
+                &mut log,
+            )
+            .await;
+        assert_eq!(
+            init["result"]["serverInfo"]["name"], "ah-mcp-connector",
+            "{name}: {init}"
+        );
+        assert_eq!(
+            init["result"]["serverInfo"]["title"],
+            format!("Agent Harbor {name} connector"),
+            "{name}: {init}"
+        );
+        let (code, rest, _) = connector.finish(&mut log).await;
+        assert_eq!(code, Some(0), "{name}: a closed stdin is a clean exit");
+        assert!(
+            rest.is_empty(),
+            "{name}: nothing unsolicited on stdout: {rest}"
+        );
+    }
+}

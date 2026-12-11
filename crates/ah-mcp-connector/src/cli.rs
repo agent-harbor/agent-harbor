@@ -229,4 +229,17 @@ mod tests {
             assert_eq!(error.exit_code(), 2);
         }
     }
+
+    /// Each mode displays as the manifest spells it, and that text parses
+    /// back to the same mode.
+    #[test]
+    fn each_mode_displays_as_the_manifest_spells_it() {
+        for (mode, text) in [
+            (AccessMode::ReadOnly, "read-only"),
+            (AccessMode::WriteGated, "write-gated"),
+        ] {
+            assert_eq!(mode.to_string(), text);
+            assert_eq!(text.parse::<AccessMode>(), Ok(mode));
+        }
+    }
 }
