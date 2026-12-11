@@ -1,0 +1,144 @@
+#+TITLE: The desktop app loads whatever loopback port a stale =webui.pid= names into its privileged window
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 03a320114c
+  :area: electron-app/src/main/ah-webui-subprocess.ts, electron-app/src/main/index.ts
+  :kind: divergence
+  :severity: medium
+  :class: security
+  :source: tm-ah-desktop, threat-model audit, 2026-12-10
+  :spec: specs/Agent-Harbor-GUI.md § PID File and Port Discovery; specs/Sensitive-Data-Sources.md § Daemon authentication as implemented (SDS5)
+  :END:
+
+* Observed
+
+  =startAhWebui= first calls =findExistingServer=. That function reads
+  =webui.pid=, finds its process is gone, logs "stale PID file", and leaves the
+  file in place on purpose. It then spawns =ah webui= and calls
+  =waitForPidFile=.
+
+  =waitForPidFile= returns the first file that parses. It compares nothing
+  with the rejected file: not the PID, not whether the process is alive, not
+  the mtime, not =started_at=. So it returns the same stale file at once,
+  before the new daemon could have written its own. The port is then
+  accepted after =waitForServerHealth=, an unauthenticated
+  =GET /api/v1/healthz= that any listener can answer. The only origin check
+  is that the host is a loopback address. That check does not tell the user's
+  daemon apart from another user's listener on the same loopback host.
+
+  =index.ts= loads that URL into the main window. It never compares it with
+  the daemon URL that =ah webui --gui-token= returns over the control socket.
+  That URL is the authenticated source, and =authorizeMainWindowForDaemon=
+  fetches it moments later.
+
+  Where the file lives:
+  - The daemon writes the shim next to =server.pid=: =~/.local/state= on
+    Linux, =~/Library/Application Support= on macOS, =%LOCALAPPDATA%= on
+    Windows.
+  - The app reads =~/.local/share/agent-harbor/webui.pid= (or
+    =$XDG_DATA_HOME=) on Linux and =%APPDATA%= on Windows. Only macOS, or a set
+    =AH_HOME=, agrees with the daemon.
+  - On macOS a stale file remains after an unclean daemon exit while the
+    LaunchAgent is off or crash-looping. The daemon removes the shim only on
+    an orderly exit.
+
+  Actor: another local user on the same host. That user cannot write the
+  user's PID file, but can listen on a loopback port the file names once the
+  user's daemon has let it go.
+
+  Effect: a page that is not the user's daemon loads in the app's main
+  window, which carries the privileged preload bridges and the GUI-token
+  injection (applied by window, not by origin).
+
+  Severity: medium. Live, with conditions:
+  - It needs a host that other people can log in to, a stale PID file, and
+    the user starting the app while that file is stale.
+  - On Linux and Windows, any leftover file is stale on every launch, because
+    the app and the daemon disagree on where the file lives.
+
+* Expected
+
+  specs/Agent-Harbor-GUI.md line 70 (PID File Lifecycle): "Stale Detection:
+  Clients verify PID is still running before trusting file".
+
+  =electron-app/src/main/ah-webui-subprocess.ts:46-50@03a320114c=, the
+  module's own rule: "The Electron shell attaches a privileged preload to the
+  WebUI window, so a reused PID file must never point at an arbitrary network
+  origin".
+
+  specs/Sensitive-Data-Sources.md lines 803-809: the token is added only to
+  the GUI window's requests to the daemon's data endpoints.
+  specs/Sensitive-Data-Sources.md lines 925-930: what SDS5 closes is "content
+  access by any caller that can only make HTTP requests: other local users,
+  browser pages and DNS rebinding, and sandboxed agents".
+
+* Evidence
+
+  Found by reading code at 03a320114c; nothing was run. Confirmed by a second
+  independent reader of the same code. The cited desktop files are unchanged
+  at the current origin/agents.
+
+  Desktop app, =electron-app/src/main/ah-webui-subprocess.ts@03a320114c=:
+  - 338-351: =waitForPidFile= returns the first parseable file.
+  - 384-394: the stale file is detected, not deleted, and =null= is returned.
+  - 493-509: after the spawn, the file from =waitForPidFile= is accepted on
+    =waitForServerHealth=.
+  - 52-59: the loopback-only host check.
+  - 85-95: the Linux and Windows path of =webui.pid=.
+  - 145-160: the liveness check. =process.kill(pid, 0)= treats another
+    user's PID (=EPERM=) as dead. =tasklist= counts any user's process. This
+    applies only to the first check.
+
+  Desktop app, other files at 03a320114c:
+  - =electron-app/src/main/index.ts:640-649,681-687=: the URL is loaded with
+    no comparison to the =--gui-token= URL.
+  - =electron-app/src/main/daemon-ui-token.ts:276-294=: the token is added by
+    =webContentsId= and destination.
+
+  Daemon and CLI, at 03a320114c:
+  - =crates/ah-cli/src/daemon/runtime.rs:4591,4607-4612,5153-5164=: where the
+    shim is written, and its removal on orderly exit only.
+  - =crates/ah-server/src/paths.rs:80-110=: the daemon's state directories.
+  - =crates/ah-rest-server/src/server.rs:1265-1285= and =config.rs:1771=: the
+    default CORS allowlist includes the WebUI dev-server origins
+    (=http://127.0.0.1:3000=, =http://localhost:3000=).
+  - =crates/ah-cli/src/webui.rs:78-85=: =--gui-token= prints the real daemon
+    URL.
+
+  Related observation: issues/2026-10-22-the-gui-treats-the-normal-exit-of-ah-webui-as-a-crash.org
+  (lines 77-85) measured the app timing out on the PID file on Linux. The path
+  mismatch above is the likely cause.
+
+* Suggested direction
+
+  - Take the window's origin from the daemon URL that =ah webui --gui-token=
+    returns over the control socket (the daemon's attested channel), not from
+    the PID file. If both are kept, require them to be equal before
+    =loadURL=.
+  - In =waitForPidFile=, accept only a file that is newer than the spawn and
+    whose PID differs from the stale one, or is the spawned child's daemon.
+    Compute the path the way the daemon does (=ah_server::paths=), or ask
+    =ah webui= for it.
+  - Remove =http://localhost:3000= and =http://127.0.0.1:3000= from the
+    production CORS allowlist. They serve only the WebUI dev server.
+  - Add the main-window navigation guard (issues/2026-12-10-the-desktop-apps-main-window-keeps-its-full-preload-on-any-page-it-navigates-to-and-its-ipc-handlers-do-not-check-the-sender-security.org).
+
+* Related
+
+  - =docs/audits/2026-12-10-threat-audit-tm-ah-desktop.md= (finding D3).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - A unit test of =startAhWebui= with a stale =webui.pid= naming port P,
+    a stand-in listener on P that answers healthz, and a spawned stand-in
+    =ah webui= that writes a fresh file naming port Q. It asserts the result
+    is Q. It fails today, because the result is P.
+  - A test asserts the app reads the PID file from the directory the daemon
+    writes on each platform. It fails today on Linux and Windows.
+  - Control: with no stale file the result is Q, and with a live server
+    named by a fresh file the existing server is reused.

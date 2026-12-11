@@ -1,0 +1,71 @@
+#+TITLE: The curated-backlog loop ignores a "# Stop" directive in the backlog file and has no context-budget restart, and its configuration fields differ from the specified CuratedBacklogConfig
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =packages/loop-driver/src/strategies/curated-backlog.ts= (=CuratedBacklogStrategy.execute=), =packages/loop-driver/src/driver.ts= (outer restart loop in =executeStrategy=), =packages/loop-driver/src/types.ts= (=CustomLoopConfig=, =LoopConfig.curatedBacklogPath=, =LoopConfig.outerMaxRestarts=)
+  :severity: medium
+  :classification: MISSING
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =CuratedBacklogStrategy.execute= (packages/loop-driver/src/strategies/curated-backlog.ts:181-401@0abed1535a)
+  iterates up to =maxIterations= (:133, :181). Each iteration re-parses the backlog
+  and ends the run only when section 5 has no open items (=DEVELOPMENT_COMPLETE=,
+  :195-214), on a verification failure (=BLOCKED=, :325-362), or when the iteration
+  cap is reached (=CONTINUE_DEVELOPMENT=, :399-401). The driver's outer loop
+  (packages/loop-driver/src/driver.ts:677-720) restarts the strategy while it
+  returns =CONTINUE_DEVELOPMENT=, up to =outerMaxRestarts= (default 8).
+
+  - No stop directive: =parseBacklog= (curated-backlog.ts:551-577) reads section 5
+    and the iteration entries only. =rg -n '# Stop' packages ah-lib= has no hit.
+  - No context budget: nothing measures the dispatcher's context use or restarts on
+    it. =rg -n 'contextBudget|context_budget' packages ah-lib= has no hit.
+  - Configuration shape: =CustomLoopConfig= (types.ts:618-640) has =loopType=,
+    =maxIterations=, =targetPath=, =description=, =stoppingConditions=; there is no
+    =backlogPath=, =innerMaxIterations=, =outerMaxRestarts= or =contextBudgetTokens=
+    on it. The backlog override and restart cap are =LoopConfig.curatedBacklogPath=
+    and =LoopConfig.outerMaxRestarts= (types.ts:308-328), set only from loop-driver
+    CLI flags (cli.ts:408-410).
+
+* Expected
+
+  specs/Long-Horizon-Task-Execution.md@0abed1535a, §CUSTOM LOOP Strategy (:873):
+
+  - :907: "*Decide* continue/stop based on section 5 status, iteration count, and
+    context budget."
+  - :909-915: the outer restart fires on "context budget exceeded, max-iteration cap
+    reached, or graceful stop requested"; outer-loop termination includes "Explicit
+    stop signal in the backlog file (=# Stop= directive) → controlled halt".
+  - :926-932: =interface CuratedBacklogConfig extends CustomLoopConfig { loopType:
+    'curated_backlog'; backlogPath; innerMaxIterations; outerMaxRestarts;
+    contextBudgetTokens?: number; // soft cap; restarts when exceeded }=.
+  - :2786-2797 (§Configuration Schema): =[loop_driver.curated_backlog]= with
+    =inner_max_iterations = 15=, =outer_max_restarts = 8=,
+    =context_budget_tokens = 600000=.
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged at 455b516656 (no diff under packages/loop-driver/;
+  re-checked at 455b516656, code read, not run).
+  packages/loop-driver/tests/curated-backlog.test.ts covers section-5 drain and the
+  verification failures; no test writes a stop directive or a context budget.
+
+* Related
+
+  - The =[loop_driver.curated_backlog]= table not being read at all is part of the
+    wider =ah.toml= Configuration Schema gap filed from the same audit
+    (2026-12-10-the-long-horizon-ah-toml-configuration-schema-is-not-read-by-anything.org).
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a test in
+  =packages/loop-driver/tests/curated-backlog.test.ts= that, during a CUSTOM campaign, adds a
+  =# Stop= line to =.ah/backlog.md= while section 5 still has items, and asserts a controlled
+  halt with no further dispatch. It fails today: the next iteration picks the next item and the
+  loop keeps dispatching. A second case sets a small =contextBudgetTokens= and asserts an
+  outer restart once the dispatcher's context use exceeds it; today nothing measures it.
+  Control: the existing section-5 drain case, which ends with =DEVELOPMENT_COMPLETE= today.

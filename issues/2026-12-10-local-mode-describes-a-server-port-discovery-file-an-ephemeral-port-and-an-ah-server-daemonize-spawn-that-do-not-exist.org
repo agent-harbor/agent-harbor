@@ -1,0 +1,58 @@
+#+TITLE: Local-Mode (status Implemented) describes a server.port discovery file, an ephemeral REST port and an ah server --daemonize spawn, none of which exist
+# cspell:ignore ltnp
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/Local-Mode.md=, =crates/ah-server/src/paths.rs=, =crates/ah-cli/src/acp.rs= (=unified_daemon_spawn_args=), =crates/ah-cli/src/daemon/serve.rs= (=bind_rest_listener=)
+  :severity: medium
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  - No =server.port= file is written or read: =git grep -n 'server\.port' origin/agents -- crates=
+    finds only a struct field in two ah-background tests. Discovery is the =server.pid= PID file
+    (crates/ah-server/src/paths.rs:38-50@0abed1535a, under =${XDG_STATE_HOME}/agent-harbor/= by
+    default) plus the control socket =daemon.sock= (paths.rs:166-220@0abed1535a).
+  - The on-demand spawn argv is =ah --log-file <f> daemon serve --daemon-child [--idle-timeout N] [--remote-server URL]=
+    (=unified_daemon_spawn_args=, crates/ah-cli/src/acp.rs:1236-1261@0abed1535a).
+  - The REST port is probed sequentially from 3001 over 100 ports (=DEFAULT_REST_PORT=,
+    =MAX_REST_PORT_ATTEMPTS=, =bind_rest_listener=, crates/ah-cli/src/daemon/serve.rs:28-30,
+    :667-685@0abed1535a), not bound ephemerally.
+
+* Expected
+
+  specs/Local-Mode.md@0abed1535a (front matter =status: Implemented=):
+  - :51 (§ 2 Core Principles): "The CLI discovers the daemon via ephemeral discovery files
+    (`.ah/server.port` or `~/.agent-harbor/server.port`)";
+  - :64 (§ 3.1 Daemon Lifecycle & Discovery): "`server.port`: Contains the local loopback TCP
+    port (e.g. `127.0.0.1:41235`)"; :67 "Dynamic ephemeral port binding";
+  - :144-147 (§ 4 CLI Interaction): "the client checks for the local port file … launches `ah
+    server --daemonize`, awaits the port file creation, and proceeds".
+
+  The spec should describe the PID file, control socket, 3001-3100 probe and the =ah daemon
+  serve --daemon-child= spawn (specs/Auto-Daemonization.md AD-AREQ7, specs/Local-State-Channels.md's
+  release-column table already does).
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged when re-checked at 61eecd26de (code read, not run).
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. Reproduction that would show the expected behaviour: after =ah session
+  list= auto-starts the daemon, a =server.port= file exists under =.ah= or the state root and
+  holds the loopback port the daemon listens on, and the daemon was spawned as =ah server
+  --daemonize= on an ephemeral port. Today =ls ~/.agent-harbor ~/.local/state/agent-harbor .ah=
+  shows no =server.port=, and =ss -ltnp= shows the daemon on 3001 (or the next free port). A
+  test of this kind belongs in =crates/ah-cli/tests= (daemon auto-start). Control: in the same
+  setup, =server.pid= and =daemon.sock= exist under the state root, which passes today. Since
+  the likely fix is to the spec, the check may instead read the cited lines of
+  specs/Local-Mode.md against the code once the text is corrected.

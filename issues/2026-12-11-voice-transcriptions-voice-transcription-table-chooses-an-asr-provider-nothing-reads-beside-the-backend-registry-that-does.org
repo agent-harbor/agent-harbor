@@ -1,0 +1,90 @@
+#+TITLE: Voice-Transcription's =[voice.transcription]= table chooses an ASR provider, model and language that nothing reads, beside the backend registry that does
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b7b7b366b
+  :area: specs/Voice-Transcription.md § Configuration, crates/ah-voice/src/config.rs (=RawVoiceConfig=, =is_supported_asr_backend_id=)
+  :spec: specs/Voice-Transcription.md § Configuration; specs/Voice-Backend-System.md § Configuration Shape
+  :kind: stale
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  =specs/Voice-Transcription.md:397-400@b7b7b366b= configures recognition
+  with its own table:
+
+  #+begin_example
+  [voice.transcription]
+  provider = "whisper_local"     # "whisper_local" | "openai" | "deepgram" | "google"
+  model = "large-v3"
+  language = "en"
+  #+end_example
+
+  The voice configuration the code reads is =ah-voice='s =VoiceConfig=, whose
+  =[voice]= table takes =enabled=, =pipeline=, =backends=, =privacy= and
+  =notes= only (=crates/ah-voice/src/config.rs:376-382@b7b7b366b=). It does not
+  deny unknown fields, so a =[voice.transcription]= table is dropped without a
+  word. The recogniser is chosen by =[voice.pipeline] default_asr=, checked
+  against =is_supported_asr_backend_id= (=config.rs:339-350=: =whisper-local=,
+  the sherpa-onnx and NVIDIA ids, the fixture), with the model and language
+  per backend in =[[voice.backends.asr]]= (=model=, =language=,
+  =VoiceBackendDefinition=, =config.rs:141-148=). That is the shape
+  =specs/Voice-Backend-System.md:698-714= gives, and the one the shipped
+  example uses (=configs/voice/local-models.toml=: =default_asr =
+  "whisper-local"=). None of the provider values the table lists exists as a
+  backend: =whisper_local= is spelled =whisper-local=, and there is no OpenAI,
+  Deepgram or Google ASR backend (OpenAI-compatible servers are the
+  =openai-audio-http= kind).
+
+  Voice-Backend-System sends the reader back: "=[voice.transcription]= and
+  =[voice.correction]= are in Voice-Transcription.md" (=:773-774=). So two
+  specs each say where the ASR provider is set, and only one of them is read.
+
+* Expected
+
+  One place chooses the recogniser. The table came over verbatim from
+  Voice-Channel.md when VUC-S3 split the spec (2026-11-21), next to the
+  =[voice.tts]= table that VUC-S6 moved to Voice-Backend-System; the backend
+  registry has since become the built shape. Proposed: Voice-Transcription's
+  § Configuration drops =provider= and =model= (or points to =[voice.pipeline]
+  default_asr= and =[[voice.backends.asr]]=), keeping only what is its own
+  (the per-surface prompt material, =[voice.correction]=, =[voice.collection]=);
+  =language= is the backend's =language=, or is stated as an override of it.
+
+* Evidence
+
+  Found by reading the specs and code at b7b7b366b; nothing was built or run.
+  Inferred, not measured.
+
+  - =rg -n '"whisper_local"|voice\.transcription|deepgram' crates/ --type rust=:
+    nothing (=whisper_local= alone matches only the Rust module name).
+    =rg -n 'pub const [A-Z_]+_ID: &str' crates/ah-voice/src= lists the
+    registry's ids.
+  - =git show b7b7b366b:milestones/2026-11-21-Voice-Use-Cases.milestones.org=,
+    VUC-S3 and VUC-S6: the tables were moved, not reconciled.
+  - Searched =issues/= and the audit claim ledger for =[voice.transcription]=
+    and =whisper_local=: nothing. The parallel record for =[voice.tts]= and the
+    backend ids is below.
+
+* Related
+
+  - issues/2026-12-11-voice-backend-system-examples-name-backend-ids-a-voice-tts-table-and-bench-flags-the-code-refuses-or-ignores.org
+    (the same leftover on the TTS side)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A document defect, confirmed by reading. Check: load a voice configuration
+  with =[voice.pipeline] default_asr = "whisper-local"= and
+  =[voice.transcription] provider = "openai"= through
+  =VoiceConfig::from_toml_str=. Expected, per the proposal: the spec no
+  longer offers the table (or, if it is kept, the pipeline honours it).
+  Today it parses, the pipeline's ASR stays =whisper-local=, and
+  =[voice.transcription]= has no effect. Control: changing
+  =[voice.pipeline] default_asr= to another supported id does change the
+  pipeline's ASR, so the check reads the pipeline correctly.

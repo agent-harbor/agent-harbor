@@ -1,0 +1,50 @@
+#+TITLE: A rollout's activation stops an isolated daemon whose database holds interrupted sessions, though the spec lets it stop one only when every session is stopped, completed, failed, cancelled or reclaimed
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/daemon/isolated.rs= (=ENDED_SESSION_STATUSES=)
+  :severity: low
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =ENDED_SESSION_STATUSES= (crates/ah-cli/src/daemon/isolated.rs:38-39@0abed1535a)
+  is ='stopped', 'interrupted', 'completed', 'failed', 'cancelled', 'reclaimed'=,
+  and the session query (:362) treats every row in one of those statuses as
+  holding nothing. =interrupted= was added by 07f931b5d (NI-OD5). So an
+  isolated release daemon whose database still lists =interrupted= sessions,
+  and which has no live child, is sent SIGTERM.
+
+* Expected
+
+  specs/Live-Upgrades.md:3392-3397@0abed1535a, § Daemon replacement (LU-M2),
+  "A rollout's activation and isolated daemons": the daemon "is stopped with
+  SIGTERM […] only when it provably holds no session. That means its database
+  […] lists no session in a status other than =stopped=, =completed=,
+  =failed=, =cancelled= or =reclaimed=, and it has no live child process."
+  =interrupted= is not in that list, so under the spec such a daemon is left
+  running and reported. Either the spec adds =interrupted= (a lost execution,
+  Agent-Session-Supervision.md § SS-6 :165-171, has no live process to hold), or
+  the code drops it from the list.
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged at 455b516656 (re-checked at 455b516656; code read,
+  not run). The isolated.rs unit tests use =stopped= and =completed= rows only.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a unit test beside the existing ones in
+  =crates/ah-cli/src/daemon/isolated.rs= with an isolated release daemon's database holding one
+  =interrupted= row and no children. Under the spec it is kept and reported; today it is sent
+  SIGTERM. Control: the same database with only =stopped= and =completed= rows, which is
+  stopped under both the spec and the code. If the owner instead adds =interrupted= to the
+  spec's list, the test asserts the stop and the record closes with the spec edit.

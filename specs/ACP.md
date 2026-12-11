@@ -638,8 +638,7 @@ and `recorded_acp_launch_takes_the_daemons_own_socket_only_while_a_daemon_serves
 
 ## The Manager's conversations as ACP sessions
 
-_☐ Proposed 2026-12-10 (operator ruling relayed by fm-mgr, adopting the Manager
-ACP facade), approval pending._ The daemon's ACP host serves the conversations
+_Approved 2026-12-11 by ZK (FM27 Manager conversations)._ The daemon's ACP host serves the conversations
 of every agent operated in the `journal` context-management strategy as ACP
 sessions, so any ACP client can talk to such an agent
 ([Manager-Agent.md → A conversation is a session](Manager-Agent.md#a-conversation-is-a-session),
@@ -649,15 +648,15 @@ Each is offered as its own agent and selected by its name, as any downstream
 agent is (§ Session Creation & Workspace Preparation). Below, "the Manager"
 stands for any of them.
 
-**Version.** The host speaks the pinned ACP schema version, which is set in the
-workspace's `Cargo.toml` and tested against. That version carries
-`subagent_update`, which the host sends only to a client that advertised the
-`subagents` client capability
-([Subagents](https://agentclientprotocol.com/protocol/v1/subagents)). The
-operator adopted v2 for it and accepted the Preview status on 2026-12-10. The
-schema has `subagent_update` in v1 as well, behind that capability. Every
-announcement below has a form for a client without `subagents`, such as
-Zed 1.8.2, which rejects the update (FM27 slice 0).
+**Version.** _Approved 2026-12-11 by ZK (FM27 Manager conversations)._
+`ah manager acp` speaks ACP v1 at the schema version pinned in the workspace's
+`Cargo.toml`, and is tested against it. It sends `subagent_update` only to a
+client that advertised the `subagents` client capability
+([Subagents](https://agentclientprotocol.com/protocol/v1/subagents)). A client
+without that capability gets each announcement as text followed by an `https`
+link. ACP v2 is not served. The facade's core (conversations as sessions, the
+turn router, the fused stream) does not depend on the protocol version, and
+the v1 mapping is a thin adapter over it.
 
 | ACP                                                | The Manager's conversation                                                                                                                                                                                                                                                                                   |
 | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |

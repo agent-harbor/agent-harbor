@@ -3603,8 +3603,6 @@ impl Server {
                 "/history/conversations/:id/thread",
                 get(handlers::history::get_thread),
             )
-            // Delta application (M46: cross-environment delta transfer)
-            .route("/delta/apply", post(handlers::delta::apply_delta_handler))
             // Starting points (M52: session starting point management)
             .route(
                 "/starting-points",
@@ -4052,6 +4050,24 @@ impl Server {
                 // The cloud-session registry (CLD-AREQ1): open server only,
                 // like the account standings (`cloud_session_routes`).
                 .merge(cloud_session_routes())
+        } else {
+            api_routes
+        };
+
+        // Delta application (M46: cross-environment delta transfer). It writes
+        // a host path the caller names, so only a server that hosts its
+        // owner's checkouts serves it: never a multi-tenant or hosted one
+        // (`specs/REST-Service/API.md` § Workspace Delta Application). The
+        // data-auth layer requires the owner's REST credential
+        // (`data_auth::is_delta_apply_route`) and the handler confines the
+        // path and refuses a multi-tenant server again if it is ever mounted.
+        let api_routes = if hosted_cell.is_none()
+            && matches!(config.deployment_mode, crate::DeploymentMode::SingleUser)
+        {
+            api_routes.route(
+                crate::handlers::delta::DELTA_APPLY_ROUTE,
+                post(handlers::delta::apply_delta_handler),
+            )
         } else {
             api_routes
         };

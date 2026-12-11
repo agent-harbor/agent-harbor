@@ -1,0 +1,99 @@
+#+TITLE: The custody spec says only Codex ChatGPT and Grok OIDC logins are held, but the code (and the Held-Logins scope) also holds Amp OAuth and Claude Code claude.ai logins
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 56b0a9b1b7
+  :area: =crates/ah-cli/src/credentials/custody.rs= (=holdable_agent=, =holdable_login=), =crates/ah-cli/src/credentials/commands.rs= (=proxy_store_device_for=)
+  :spec: =specs/Remote-LLM-Proxy-Held-Login-Custody.md= § How a login reaches the proxy host ("Taking custody" step 1), § Sync of held logins; =specs/Remote-LLM-Proxy-Held-Logins.md= § Scope
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-8, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  The code takes custody of every shape =HeldLoginShape= knows, which
+  includes Amp WorkOS and Claude Code's claude.ai login:
+  - =holdable_agent= matches =Codex | Grok | Amp | Claude=
+    (crates/ah-cli/src/credentials/custody.rs:56@56b0a9b1b7), and
+    =holdable_login= is =HeldLoginShape::of(agent, payload).is_some()=
+    (custody.rs:64@56b0a9b1b7).
+  - =proxy_store_device_for= (crates/ah-cli/src/credentials/commands.rs:6230@56b0a9b1b7)
+    gates `add` / `import` custody on =holdable_agent=, so `add amp` and
+    `add claude` (claude.ai login) on a proxy store take custody, and
+    =refuse_encrypted_on_proxy_store= (commands.rs:6374@56b0a9b1b7) refuses
+    `--encrypted` for them too.
+  - The sync candidates and adoption use the same predicate
+    (crates/ah-cli/src/credentials/sync.rs:524@56b0a9b1b7,
+    crates/ah-cli/src/credentials/adoption.rs:351@56b0a9b1b7), and
+    =ah_credentials::custody::native_login_files= lists Amp's
+    =secrets.json= and Claude Code's =.credentials.json=
+    (crates/ah-credentials/src/custody.rs:153@56b0a9b1b7).
+  - Stale text also survives in code: =take_handover= fails with "the
+    handed-over login is not a Codex ChatGPT or Grok OIDC login"
+    (crates/ah-cli/src/credentials/custody.rs:1215@56b0a9b1b7) and the doc
+    of =refresh_token_sha256= (crates/ah-credentials/src/custody.rs:122@56b0a9b1b7).
+
+  Impact: documentation contradiction; an operator reading the custody steps is
+  told that `add` of an Amp or Claude login on the proxy store is "stored as
+  today", while it is taken into custody and its native copy retired
+
+* Expected
+  The specs disagree with each other:
+  - =specs/Remote-LLM-Proxy-Held-Logins.md:50-57@56b0a9b1b7= (§ Scope):
+    holding is defined for Codex ChatGPT, Grok OIDC, "Amp OAuth (WorkOS)
+    logins ... and Claude Code's claude.ai login (`claudeAiOauth`, decision
+    Q40)"; Q40 item 1 there (line 419) says custody of the Claude login is
+    "through `ah credentials add` / `import claude` on the proxy's store".
+  - =specs/Remote-LLM-Proxy-Held-Login-Custody.md:196-200@56b0a9b1b7=
+    (§ Adopting, "Candidates") also names Amp OAuth and the claude.ai login.
+  - But the same custody spec says, at
+    =specs/Remote-LLM-Proxy-Held-Login-Custody.md:144-149@56b0a9b1b7=
+    ("Taking custody" step 1): "Only Codex ChatGPT and Grok OIDC logins are
+    held. Any other login is stored as today. An encrypted account is
+    refused: `add` and `import` of `codex` or `grok` with `--encrypted` ...",
+    and restricts the device-side `push` handover (line 71), the `add`
+    custody path (line 58), the registration read of `push` (line 433) and
+    decision Q18 (line 663) to "Codex ChatGPT and Grok OIDC" logins.
+  - =specs/Remote-LLM-Proxy-Held-Logins.md:201@56b0a9b1b7= (failure table)
+    names only "Held Codex or Grok account (or agy Google account)" for
+    =remote_proxy_ca_rotation_required=, while Q40 item 4 (line 449) says a
+    pre-G2 CA refuses a held Claude login with the same code.
+
+* Evidence
+  Inferred from reading the specifications and the code at `agents` 56b0a9b1b7; nothing
+  was built or run (code reading during the ah-top-8 spec/implementation audit; not
+  measured in a process).
+
+  `rg -n 'Codex ChatGPT (and|or) Grok OIDC' specs/Remote-LLM-Proxy-Held-Login-Custody.md`
+  gives lines 58, 71, 144, 433, 663; `holdable_agent` and its callers are
+  listed above.
+
+* Related
+  Fix direction: generalize the five passages and the failure-table row to
+  "a login of a held shape (Codex ChatGPT, Grok OIDC, Amp OAuth, Claude
+  Code's claude.ai login)", and the two code strings. Coverage G6 and Q40
+  are the decisions that widened the scope;
+  =specs/Remote-LLM-Proxy-Coverage.md= (other auditor's area).
+
+* Confirmation
+
+  Not yet confirmed. This is a contradiction between two specifications;
+  the code follows Held-Logins § Scope. What would demonstrate which text
+  the code contradicts: an end-to-end test in
+  =crates/ah-cli/tests/held_login_custody_e2e.rs=. Test idea from the audit:
+  an `ah credentials add amp work` on a marked proxy store (as in
+  =crates/ah-cli/tests/held_login_custody_e2e.rs=) writes a holder record,
+  which step 1 says it should not.
+  - Assertion 1: per "Taking custody" step 1, `ah credentials add amp work`
+    on a marked proxy store writes no holder record and leaves the native
+    =secrets.json= in place ("stored as today"). It fails today: a holder
+    record is written and the native copy retired.
+  - Assertion 2: the same for `ah credentials import claude` of a claude.ai
+    login (=.credentials.json=).
+  - Assertion 3: per step 1, `add amp --encrypted` on the proxy store is
+    accepted; today =refuse_encrypted_on_proxy_store= refuses it.
+  Control: `ah credentials add codex` of a ChatGPT login on the same store
+  is taken into custody under both texts and must keep passing. Linux and
+  macOS (the native login file paths differ).

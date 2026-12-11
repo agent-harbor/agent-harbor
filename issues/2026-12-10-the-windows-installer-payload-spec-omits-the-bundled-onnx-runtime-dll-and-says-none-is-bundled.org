@@ -1,0 +1,88 @@
+#+TITLE: The Windows installer payload spec omits the bundled ONNX Runtime DLL and says none is bundled
+# cspell:ignore clis msiexec
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 421bab188b
+  :area: =electron-app/electron-builder.yml= (=win.extraResources=), =crates/ah-sandbox-windows-e2e-tests/tests/windows_packaging_contract_tests.rs=
+  :spec: =specs/Packaging.md= § Windows Packaging, "Installer Payload" and "Voice (Windows)"
+  :kind: stale
+  :severity: low
+  :source: audit-ah-top-7, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =win.extraResources= copies ONNX Runtime beside =ah.exe=, with its license
+  files, because =ah.exe= loads it at run time for semantic search
+  (electron-builder.yml:381-394@421bab188):
+
+  #+begin_example
+  # ONNX Runtime, loaded by ah.exe at run time for semantic search (`ort`
+  # load-dynamic: linking it statically made ah.exe die before `main` on
+  # CPUs without BMI2). ...
+  - from: ../target/x86_64-pc-windows-msvc/release/onnxruntime.dll
+    to: cli/onnxruntime.dll
+  #+end_example
+
+  The same block also ships =cli/ah-background.exe= (:400, :420) and
+  =cli/ah-update-helper.exe= (:457, :461). The ONNX Runtime DLL came in with
+  b3a11e298c (2026-10-13). The packaging contract test does not mention
+  =onnxruntime=, =ah-background= or =ah-update-helper=, so removing any of
+  them would not fail CI.
+
+* Expected
+
+  specs/Packaging.md:4436-4451@421bab188 lists =resources/cli/= as =ah.exe=,
+  =llm-api-proxy.exe=, =agentharborfs-winfsp-host.exe=,
+  =ah_sandbox_interpose_shim.dll=, =oq.exe= and =ah-mcp-connector.exe= only,
+  and :4557-4559 says:
+
+  #+begin_example
+  Because the Piper zip ships
+  its own ONNX Runtime, **no separate ONNX Runtime DLL is bundled**.
+  #+end_example
+
+  The package does bundle one (=resources/cli/onnxruntime.dll=). The spec's
+  payload tree, the sentence above, and the contract test that is said to
+  lock in "the set of files in =resources/cli/=" (:4487-4491) should all
+  list what the MSI really installs: =onnxruntime.dll= with its license and
+  notices files, =ah-background.exe= and =ah-update-helper.exe=.
+
+* Evidence
+
+  Inferred from reading the specifications and the code at =agents=
+  421bab188b; nothing was built or run. =win.extraResources= is quoted
+  under * Observed, and the contract test's file list was read for the
+  three names.
+
+* Related
+
+  - issues/2026-11-02-the-windows-cli-recipes-unify-ah-clis-voice-and-semantic-index-features-into-ah-background-exe.org
+  - specs/Packaging.md § Windows Updates (=ah-update-helper.exe=)
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it (the reproduction recorded
+  with the finding): build the x64 MSI (=just build-electron-windows-x64=)
+  and list =resources\cli\= of an administrative install (=msiexec /a=): it
+  holds =onnxruntime.dll=, which the spec says no package carries. Deleting
+  the =onnxruntime.dll= entry from =win.extraResources= leaves
+  =windows_packaging_contract_tests.rs= green.
+
+  As a test: extend
+  =crates/ah-sandbox-windows-e2e-tests/tests/windows_packaging_contract_tests.rs=
+  so that it compares the =resources/cli/= entries of =win.extraResources=
+  with the spec's payload list, and asserts that =onnxruntime.dll=, its
+  license and notices files, =ah-background.exe= and =ah-update-helper.exe=
+  are each in both. Against today's spec it fails on those names; and the
+  sentence "no separate ONNX Runtime DLL is bundled" is contradicted by the
+  =onnxruntime.dll= entry.
+
+  Control: the names the spec does list (=ah.exe=, =llm-api-proxy.exe=,
+  =agentharborfs-winfsp-host.exe=, =ah_sandbox_interpose_shim.dll=,
+  =oq.exe=, =ah-mcp-connector.exe=) are present in =win.extraResources=
+  today, so that half of the comparison passes. Windows x64; exact
+  file-name comparison.

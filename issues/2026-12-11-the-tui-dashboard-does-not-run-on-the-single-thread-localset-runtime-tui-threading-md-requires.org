@@ -1,0 +1,104 @@
+#+TITLE: The TUI dashboard does not run on the single-thread LocalSet runtime TUI-Threading.md requires, and its background tasks mutate task cards directly
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 56b0a9b1b
+  :area: crates/ah-tui/src/threading.rs (=UiRuntime=), crates/ah-tui/src/dashboard_loop.rs (=run_dashboard=), crates/ah-tui/src/view_model/agents_selector_model.rs (task launch tasks), crates/ah-cli/src/main.rs, specs/TUI-Threading.md
+  :spec: specs/TUI-Threading.md § Overview, § Thread & Runtime Structure, § Channel Ownership, § Background Task Architecture, § Weak Reference Rules
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  - The harness that would follow the spec is never used. =UiRuntime::run=
+    (=crates/ah-tui/src/threading.rs:11-27@56b0a9b1b=, doc comment "Matches
+    specs/TUI-Threading.md") spawns a ="tui-main"= thread with a current-thread
+    runtime and a =LocalSet=; =rg UiRuntime crates= finds only its definition.
+    No =LocalSet= or =spawn_local= is used anywhere in =crates/ah-tui/src=.
+  - =ah tui dashboard= runs =run_dashboard(deps).await=
+    (=crates/ah-cli/src/tui.rs:1940@56b0a9b1b=) inside =ah='s own runtime:
+    =main= builds =ah_hub_metrics::runtime::multi_thread_builder(...)= and
+    =block_on=s it on a thread named ="ah-main"=
+    (=crates/ah-cli/src/main.rs:323-331@56b0a9b1b=); the TUI's size is
+    =RuntimeSize::Session=, four workers (=crates/ah-cli/src/lib.rs:1356-1369=).
+  - =run_dashboard= is an =async fn= whose loop is a blocking crossbeam
+    =chan::select_biased!= over =chan::unbounded= channels and a
+    =chan::tick(Duration::from_millis(16))= (=dashboard_loop.rs:176-180=,
+    =:244=), so it holds a runtime worker for the life of the dashboard. That is
+    safe only because the runtime is multi-threaded: under the spec's
+    current-thread runtime nothing else spawned on it would run.
+  - Background tasks hold and mutate UI state. When a task is launched, a
+    =tokio::spawn=ed task captures =task_card_for_events: Arc<Mutex<TaskExecutionViewModel>>=
+    and calls =task_card.lock()= then =set_arena_session_ids= and
+    =process_task_event_for_session= from a runtime worker
+    (=agents_selector_model.rs:2097-2160@56b0a9b1b=), and sets the dirty flag
+    with =Ordering::Relaxed= (=:2152=) where § Async-to-Main-Loop Dirty Flag
+    Pattern says =Release=. The dashboard's cards are =Arc<Mutex<...>>=, not
+    =Rc<RefCell<...>>=. No =CancellationToken= is used in
+    =dashboard_loop.rs= or =agents_selector_model.rs=, and the terminal reader
+    thread (=dashboard_loop.rs:217-223=) is detached, not joined.
+
+* Expected
+
+  =specs/TUI-Threading.md:5@56b0a9b1b=: "exactly one OS thread owns all UI
+  state and rendering. This thread runs a current-thread Tokio runtime with
+  LocalSet to support !Send futures [...] All other components communicate with
+  the UI thread exclusively through channels."
+
+  =:21-24= (Production Configuration): "Dedicated OS Thread", "Current-Thread
+  Tokio Runtime", "LocalSet Usage", "Name the UI thread "tui-main"".
+
+  =:89-91= (Channel Ownership): "Background Tasks: Own channel senders, never
+  hold references to UI state"; =:195= "Only tasks running in the UI thread's
+  LocalSet may hold weak references"; =:157= and =:236= "Use
+  =tokio::sync::CancellationToken="; =:239= "Wait for background threads during
+  shutdown".
+
+* Evidence
+
+  Found by reading code at 56b0a9b1b; nothing was run. Inferred from code, not
+  measured.
+
+  - =rg -n 'UiRuntime|LocalSet|spawn_local' crates= (only =threading.rs= and a
+    doc comment in =acp_client.rs=); =rg -n 'Rc<RefCell|Weak<RefCell' crates/ah-tui/src=
+    (only the recorder's terminal state).
+  - Read =run_dashboard= (=dashboard_loop.rs:40-640=), the runtime construction
+    in =crates/ah-cli/src/main.rs= and =RuntimeSize=.
+  - The practical hazard for a contributor: the spec's own pattern (§ LocalSet
+    Activity Streaming, =tokio::task::spawn_local= with a =Weak<RefCell<...>>=)
+    panics when called on this runtime, because there is no =LocalSet=.
+
+* Suggested direction
+
+  Decide which is current. If the crossbeam loop on the shared runtime stays,
+  rewrite TUI-Threading.md around it (who may lock a card, the dirty-flag
+  ordering, how background work stops) and delete =UiRuntime=. If the spec's
+  model stays, run =run_dashboard= through =UiRuntime= and turn the card
+  mutations in the launch tasks into messages on =ui_tx=.
+
+* Related
+
+  - issues/2026-11-15-the-dashboards-draft-card-echo-test-takes-30-s-against-its-20-s-budget.org (input latency of the same loop)
+  - issues/2026-12-10-only-one-file-carries-the-ah-thread-annotation-the-threading-model-requires-at-every-spawn-site.org (the project-wide threading convention)
+  - specs/Internal/Threading-Model.md
+
+* Confirmation
+
+  Not yet confirmed.
+
+  What would demonstrate it: an =ah-tui= test that starts the dashboard loop
+  the way =ah tui dashboard= does (the dashboard integration harness in
+  =crates/ah-tui/tests/=) and, from inside the loop's first frame, records
+  =std::thread::current().name()= and the result of a
+  =tokio::task::spawn_local= probe wrapped in =std::panic::catch_unwind=. The
+  spec expects ="tui-main"= and a probe that spawns; today the thread is one of
+  =ah='s runtime threads (=ah-main= or an =ah-worker-N=) and the probe panics
+  with "spawn_local called from outside of a task::LocalSet". A second, static
+  check can assert that no =tokio::spawn= in =agents_selector_model.rs=
+  captures an =Arc<Mutex<TaskExecutionViewModel>>=. Control: the same probe
+  run inside =UiRuntime::run= reports ="tui-main"= and a =spawn_local= that
+  succeeds, so the probe tells the two runtimes apart. Platform independent.

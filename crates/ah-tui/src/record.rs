@@ -847,7 +847,14 @@ async fn forward_captured_request(
         // relay's records, for the recording and the daemon.
         Ok(Request::TrafficSourceRecords(data)) => {
             match traffic_source_event_from_wire(&data, session_id) {
-                Some(event) => (event, "a traffic-source record"),
+                Some(event) => {
+                    // NI-AREQ3: the remote proxy's records of login refusals
+                    // it passed on, for the state feed's next tick.
+                    for at_ms in login_rejections_of(&event) {
+                        feed.note_login_rejected(at_ms);
+                    }
+                    (event, "a traffic-source record")
+                }
                 None => return ControlFlow::Continue(()),
             }
         }
@@ -5980,7 +5987,7 @@ mod login_rejected;
 mod notification_reads;
 use notification_reads::notification_reads_declaration;
 mod passthrough_events;
-use login_rejected::{login_rejected_at, session_event_from_login_rejected};
+use login_rejected::{login_rejected_at, login_rejections_of, session_event_from_login_rejected};
 #[cfg(test)]
 mod login_expired_tests;
 use self::passthrough_events::*;
@@ -15213,9 +15220,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 }
                             }
                             // NI-AREQ3: a login refusal the proxy passed on
-                            // reaches the session's activity.
-                            if let Some(at_ms) = login_rejected_at(&event) {
-                                let signals = vec![ah_agent_activity::Signal::LoginRejected { at_ms }];
+                            // (the local proxy's notice, or a remote proxy's
+                            // record) reaches the session's activity.
+                            let signals: Vec<_> = login_rejections_of(&event)
+                                .into_iter()
+                                .map(|at_ms| ah_agent_activity::Signal::LoginRejected { at_ms })
+                                .collect();
+                            if !signals.is_empty() {
                                 match state_feed.as_mut() {
                                     Some(feed) => {
                                         let emitted = feed.step(&mut activity, |_, _| signals);

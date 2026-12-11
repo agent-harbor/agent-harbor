@@ -4380,48 +4380,67 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - spec: specs/Manager-Agent.md
       sections: FM-AREQ45; Manager Conversations (A conversation is a session; The main conversation; The conversation model is a context-management strategy; The turn router)
       summary: A conversation is a session whose event stream fuses its operator turns with the events of the sessions that served it, joined by lineage. Each Manager has one main conversation, which is pinned, never settled and reached by external channels. The model is the journal context-management strategy, and the Manager is one configuration of it. One turn router decides between the sticky session and a fresh fork, and starts the distillation session. A Manager-started conversation shows in the sidebar and reaches the inbox only by the ordinary ended-turn rule.
-      commits:
-      approval: pending
+      commits: 63113447de 6b68ebe131 and the approval follow-up
+      approval: approved 2026-12-11 by ZK (relayed by fm-mgr)
     - spec: specs/REST-Service/API.md
       sections: Manager Conversations (ConversationSummary.sessionId; GET /manager/conversations/{id}/events; POST /manager/conversations/{id}/turns)
       summary: The fused stream's SSE route, with its turn, lineage and session frames and a resumable id. The same stream is served at the conversation's sessionId. The poll contract is replaced by the stream.
-      commits:
-      approval: pending
+      commits: 63113447de 6b68ebe131 and the approval follow-up
+      approval: approved 2026-12-11 by ZK (relayed by fm-mgr)
     - spec: specs/ACP.md
-      sections: The Manager's conversations as ACP sessions
+      sections: The Manager's conversations as ACP sessions (all but its Version paragraph)
       summary: The conversations of every journal-mode agent, the Manager among them, are top-level ACP v2 sessions on the daemon's host. The main conversation announces a Manager-started conversation as a subagent child and with a resource_link. Distillation sessions are subagent children.
-      commits:
-      approval: pending
+      commits: 63113447de 6389f8d0b9 and the approval follow-up
+      approval: approved 2026-12-11 by ZK (relayed by fm-mgr)
+    - spec: specs/ACP.md
+      sections: The Manager's conversations as ACP sessions (Version)
+      summary: ah manager acp speaks ACP v1 with the subagents client capability, at the pinned schema. Clients without the capability get text plus an https link, and v2 is not served. The core is protocol-neutral, with a thin v1 adapter.
+      commits: the approval follow-up
+      approval: approved 2026-12-11 by ZK (relayed by fm-mgr)
     - spec: specs/ACP.extensions.md
       sections: Manager conversation replies
       summary: Replies go through the main conversation's /reply command or _meta conversationId.
-      commits:
-      approval: pending
+      commits: 63113447de and the approval follow-up
+      approval: approved 2026-12-11 by ZK (relayed by fm-mgr)
     - spec: specs/CLI/manager.md
       sections: ah manager tui
       summary: The command opens conversations as chats through the turn router. The operator's fork goes away.
-      commits:
-      approval: pending
+      commits: 63113447de and the approval follow-up
+      approval: approved 2026-12-11 by ZK (relayed by fm-mgr)
     - spec: specs/External-Conversation-Routing.md
       sections: CKR-AREQ1
       summary: The router's manager destination starts a new Manager conversation, never the main one.
-      commits:
-      approval: pending
+      commits: 6b68ebe131 and the approval follow-up
+      approval: approved 2026-12-11 by ZK (relayed by fm-mgr)
     - spec: specs/WebUI-Task-Details-Page.md
       sections: TDP-AREQ17
       summary: The conversation page reads the fused stream as any session's events.
-      commits:
-      approval: pending
+      commits: 63113447de and the approval follow-up
+      approval: approved 2026-12-11 by ZK (relayed by fm-mgr)
+
+*** Implementation Notes
+    The operator's words behind the FM27 spec text, kept here rather than in the specs (present-tense rule; approved 2026-12-11 by ZK, relayed by fm-mgr):
+    - Direction (2026-12-10): "Something that would be interesting is whether our manager forking mechanism can be hidden behind an ACP facade. Since the manager UI is still a chat, this should be possible. [...] Even if it's not ACP, the abstraction of the manager sessions like a regular chat session (a regular AHR event source) sounds valuable to me." The study is =manager-acp-facade-study.md= (fm-mgr's notes).
+    - A new conversation as a sub-agent (2026-12-10): "A new conversation is a bit like a sub-agent perhaps." This was evaluated in the study and in slice 0. ACP forbids prompting a child, hence =/reply=.
+    - Forking stays underneath (2026-12-10): "even though the manager appears as a regular conversation, the underlying mechanism still perform fork on incoming messages. It automatically decides when to start a new session." Hence one turn router, and lineage frames as the only trace.
+    - The operator's own conversations (2026-12-10): "And I can still start a new conversation myself. This is expressed as a separate ACP conversation."
+    - The main conversation (2026-12-10): "There is one main conversation though. It's the one being hit when I talk to the manager over any external communication channel and the one sitting at top of the sidebar."
+    - The strategy (2026-12-10): "the underlying journal-based, fork to answer, sticky conversation model is just a context management strategy that is now expressible as an ACP agent and bindable to external communication sources. I can define additional managers/voice apps using the same strategy." The ruling of 2026-11-27 (Voice-Apps.md, Operating modes) already says so.
+    - Manager-started conversations (2026-12-10): they show up in the sidebar. "When one waits for the user's input, it appears in the inbox naturally", so they get no special inbox item.
+    - The router's Manager destination starts a new conversation, and each thread of a thread-style channel is its own conversation (2026-12-10).
+    - ACP version (2026-12-11, after the v1/v2 comparison): v1 with the =subagents= capability now, as the default =ah manager acp=; v2 later. The facade core stays protocol-neutral.
+    - Slice 1 (a238ba4d41) landed in 822e98e290 before the operator had read the text. That was a sequencing error on the driver's side, and fm-mgr ruled to leave it. The approval follow-up records the approval.
 
 *** Deliverables
     - [x] Slice 0 (=notes/fm27-slice0-acp-client-probe.md=): a read-only probe of what Zed shows for an ACP v2 =subagent_update=, a =resource_link= and an available command. Also how far our ACP 0.4 fork is from v2.
     - [x] Slice 1: the fused stream (=GET /manager/conversations/{id}/events=). It covers turns, lineage frames and each serving session's events without the server's prompts, and is resumable by frame id.
     - [ ] Slice 2: the turn router. One function decides sticky or fresh fork and starts the distillation session. The REST turn route calls it. The sticky path is built.
     - [ ] Slice 3: the WebUI conversation page and the TUI chat read the fused stream (FM18, FM19). The conversation gets its sessionId, served at =/sessions/{id}/events=.
-    - [ ] Slice 4: the ACP facade on the daemon's ACP host, on the pinned v2 schema (list, load, resume, prompt, cancel, permissions, close, set_title).
+    - [ ] Slice 4: the ACP facade on the daemon's ACP host, as =ah manager acp=. It speaks ACP v1 with the =subagents= client capability on the pinned schema 1.24.0, with a protocol-neutral core and a thin v1 adapter (list, load, resume, prompt, cancel, permissions, close, set_title). It starts with the SDK rebase, from our 0.4.7 fork to upstream.
+    - [ ] Later (after slice 7, once a client we care about speaks v2): a v2 adapter, negotiated per connection or chosen with =--protocol v2=.
     - [ ] Slice 5: the main conversation (one per Manager, pinned and never settled, the default target of external channel bindings). It announces conversations (=subagent_update=, =resource_link=) and accepts =/reply= and =_meta= conversationId.
     - [ ] Slice 6: =ah manager tui= without the operator's fork (FM21). Its remaining mentions in Manager-Agent.md § The seed script are amended then.
-    - [ ] Slice 7: re-assess the subagent-prompt RFD on v2 and report it to fm-mgr. It is not filed upstream (operator, 2026-12-10).
+    - [ ] Slice 7: re-assess the subagent-prompt RFD once the facade runs, and report it to fm-mgr. It is not filed upstream (operator, 2026-12-10).
 
 *** Verification
     - test_name: a_conversation_stream_fuses_two_forks_into_one_conversation

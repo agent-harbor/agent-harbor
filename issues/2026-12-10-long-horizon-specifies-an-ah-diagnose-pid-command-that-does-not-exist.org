@@ -1,0 +1,48 @@
+#+TITLE: Long-Horizon-Task-Execution.md specifies an ah diagnose <PID> command that does not exist
+# cspell:ignore LHTE
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/lib.rs= (top-level command enum), =crates/ah-hang-diag=
+  :severity: low
+  :classification: MISSING
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =ah= has no =diagnose= subcommand. =rg -n -i 'diagnose' crates/ah-cli/src/lib.rs
+  crates/ah-cli/src/main.rs= has no hit, and =crates/ah-hang-diag= is a library with
+  no binary target. The hang-diagnosis engine runs only inside the anti-halting
+  monitor (=[anti_halting]=, crates/ah-hang-diag/src/engine/config.rs). No spec
+  under specs/CLI/ documents a =diagnose= command; LHTE is the only place that names
+  it.
+
+* Expected
+
+  specs/Long-Horizon-Task-Execution.md:2574-2587@0abed1535a (§Anti-Halting Commands):
+  "=ah diagnose <PID>= — Analyze a potentially stuck process and generate diagnostic
+  report", with =--timeout <DUR>= (default 30s), =--output <FILE>=, =--json= and
+  =--include-children=. Either the command must exist, or the section must be removed
+  or pointed at the command that exposes hang diagnosis.
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged when re-checked at 455b516656 (code read, not run;
+  the crates/ah-cli/src/main.rs diff to the tip adds no =diagnose= command). The
+  neighbouring =ah agent pty-snapshot/send-keys/kill/list-background= commands of
+  §Background Process Commands exist (crates/ah-cli/src/agent/background.rs).
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. Reproduction that would show the expected behaviour: =ah diagnose 1=
+  runs and prints a diagnostic report, and =ah diagnose --help= lists =--timeout=,
+  =--output=, =--json= and =--include-children=. Today =ah diagnose 1= fails with clap's
+  unrecognized-subcommand error. Control: =ah agent pty-snapshot --help= succeeds, which
+  passes today. If the section is removed instead, the check is by reading.

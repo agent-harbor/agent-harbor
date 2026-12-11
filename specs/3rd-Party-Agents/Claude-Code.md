@@ -734,3 +734,16 @@ records for each version range.
 | `draft`            | assumption: read from the input box on screen; a long paste is collapsed into a placeholder and counts as not readable; no draft store known.                                                                                                                                                                                                                                                                                                                                                                                         |
 | `quirks`           | the agent reported an auto-backgrounded task as ended (exit 130) while its relay keeper kept the process running for 8 minutes (verified): a `session.activity.discrepancy`.                                                                                                                                                                                                                                                                                                                                                          |
 | `tested_versions`  | 2.1.312 (observations above and the lab measurements of resume_behavior); native resume by `test_session_supervision_native_resume_history_matrix` on 2.1.312 and 2.1.322, whose entry declares none of the 2.1.312 observations.                                                                                                                                                                                                                                                                                                     |
+
+## Composer paste limit
+
+The largest paste Claude Code's composer takes whole, as one draft that a single
+Enter submits. Agent-Notification-Channel.md ANC-AREQ7's idle backstop types
+a message with the events queued before it in one paste and relies on this
+limit; each record names the version range, the date and the method.
+
+_Approved 2026-12-11 by ZK (notif-routing q16)._
+
+| Versions | Limit        | Measured | Method                                                                                                                                                         |
+| -------- | ------------ | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| none     | not measured | —        | pending: a bracketed paste of 10, 20 and 40 KB typed by TUI injection into the real agent under the recorder, checking that the submitted prompt arrives whole |

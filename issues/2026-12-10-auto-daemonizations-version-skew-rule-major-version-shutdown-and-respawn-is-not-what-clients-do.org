@@ -1,0 +1,56 @@
+#+TITLE: Auto-Daemonization's version-skew rule (major versions differ → Shutdown RPC and respawn) is not what clients do
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Auto-Daemonization.md, crates/ah-server/src/client.rs, crates/ah-cli/src/rest_cli.rs
+  :kind: stale
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Auto-Daemonization.md § Compatibility and migration vs ah-server client
+  :END:
+
+* Observed
+  specs/Auto-Daemonization.md § Compatibility and migration, lines 3406–3412@0abed1535a: "the PID file's `version`
+  field lets the CLI detect a stale daemon spawned by an older `ah` binary. Policy: if CLI and daemon major versions
+  differ, the CLI requests a graceful daemon shutdown (a control-socket `Shutdown` RPC) and respawns itself. Within a
+  major version, forward compatibility is required."
+
+  In the code, the comparison is not by major version. crates/ah-server/src/client.rs, =EnsureDaemonOptions=
+  (lines 221–238@0abed1535a) and the discovery path (lines 719–784@0abed1535a): a launcher's =PayloadVersionMatch::Exact=
+  treats any payload-version difference as a mismatch. A live mismatched daemon is replaced only when
+  =decide_replacement= finds that this moves the host to its current build (=crate::current_build=). It is never
+  replaced when it runs the macOS app bundle, or when it is the known-bad substitute of an in-place hand-over.
+  Observers and the =ReconcileFleet= poke of =ah login= / =ah server remote-tasks= use =PayloadVersionMatch::AllowAny=
+  and never replace (crates/ah-cli/src/rest_cli.rs lines 1325–1349@0abed1535a). =rg -n 'major' crates/ah-server/src/client.rs=
+  finds no major-version comparison.
+
+  The same spec already states parts of the newer rule elsewhere: line 2457 ("A running daemon of another build is
+  poked as it is and never replaced: replacing it would end the sessions it runs") and lines 804–811 (when a client
+  replaces a daemon).
+
+* Expected
+  One version-skew rule. The Compatibility bullet either matches the build-identity policy the client implements, or
+  points to the section that states it.
+
+* Evidence
+  Inferred from reading client.rs (=EnsureDaemonOptions=, =PayloadVersionMatch=, the discovery path) and rest_cli.rs
+  (=strict_local_daemon_ensure_options=, =observer_local_daemon_ensure_options=) at 0abed1535a; nothing was run.
+
+  Re-checked at f358c1fb7f: still present. =decide_replacement= is called at client.rs:783 (defined in
+  current_build.rs:573), and =strict_local_daemon_ensure_options= / =observer_local_daemon_ensure_options= are
+  at rest_cli.rs:1335 / :1346.
+
+* Suggested direction
+  Rewrite the bullet: launchers that create work need a daemon of their own build and replace another build only
+  toward the host's current build; observers and fleet pokes use any running daemon. Link Daemon-Hot-Upgrades.md
+  for the hand-over that replaces "Shutdown RPC and respawn".
+
+* Related
+  specs/Daemon-Hot-Upgrades.md; specs/Auto-Daemonization.md lines 786–811 and 2457.
+
+* Confirmation
+  Not yet confirmed. Test idea in crates/ah-server (client unit tests, Unix): write a PID file advertising version
+  "1.2.3+other" while the client expects "1.2.4+mine" (same major), with the current build set to the client's.
+  The spec predicts no replacement within a major version. The code replaces under =Exact=. Assert on the
+  =Replacement= decision (exact enum comparison).

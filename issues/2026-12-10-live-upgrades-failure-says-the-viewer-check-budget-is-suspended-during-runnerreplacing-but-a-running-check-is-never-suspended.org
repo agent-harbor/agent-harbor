@@ -1,0 +1,65 @@
+#+TITLE: Live-Upgrades § Failure says the viewer's 10 s check budget is suspended during RunnerReplacing, but the viewer only defers starting an upgrade and a running check keeps its fixed 10 s
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/Live-Upgrades.md= (§ Failure, § Trigger), =specs/Live-Upgrades-M4-Design.md=, =crates/ah-cli/src/session_attach_terminal.rs= (=watch_for_upgrades=, =upgrade_in_place=)
+  :severity: low
+  :classification: CONTRADICTS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =watch_for_upgrades= (session_attach_terminal.rs:1078-1108@0abed1535a) skips
+  starting an upgrade while =state.is_replacing()= (:1090). Once started,
+  =upgrade_in_place= runs =check_new_build(target, …, CHECK_BUDGET)= (:1147)
+  with the fixed =CHECK_BUDGET= of 10 s (viewer_upgrade.rs:49@0abed1535a);
+  =answer_check= bounds each step by the same constant. Nothing pauses or
+  extends the budget when a =RunnerReplacing= frame arrives during the check.
+  A failed check adds the build to =failed=, and that viewer never tries the
+  build again.
+
+* Expected
+
+  The spec states two incompatible rules.
+
+  - specs/Live-Upgrades.md:904-907@0abed1535a, § Failure: "The 10 s budget is
+    suspended while the session reports =RunnerReplacing=, so a viewer upgrade
+    during an agent upgrade waits for =RunnerReplaced=." The same rule is in
+    specs/Live-Upgrades-M4-Design.md:44-45@0abed1535a (§ Hand-over, step 3).
+  - specs/Live-Upgrades.md:714-722@0abed1535a, § Trigger, LU-M6 viewer-gap
+    amendment: "the wait is built for a viewer that sees the frame: while the
+    placeholder of an agent upgrade stands, the viewer starts no upgrade of
+    its own. A check that began before the frame can still fail, and then
+    the rule above applies."
+
+  The code follows the amendment. § Failure and the M4 design still state the
+  suspension as behaviour. Either § Failure is amended to the as-built rule,
+  or the check suspends its budget while =RunnerReplacing= stands.
+
+* Evidence
+
+  Code reading at 0abed1535a, re-checked at 455b516656, unchanged (code read, not run). The named
+  test =viewer_and_agent_upgrade_at_once= (specs/Live-Upgrades.md:3669) does not
+  exist.
+
+* Related
+
+  milestones/Live-Upgrades.milestones.org:1231-1234@0abed1535a (LU-M6
+  deliverable "viewers wait while the session reports =RunnerReplacing=",
+  unchecked).
+
+* Confirmation
+
+  Not yet confirmed. The spec states two rules, so which one governs comes first. If
+  § Failure governs: the missing =viewer_and_agent_upgrade_at_once= test, in the crate
+  that holds crates/ah-cli/src/session_attach_terminal.rs, starts a viewer upgrade, fences
+  the runner (=RunnerReplacing=) within 1 s of the check starting, holds the fence for
+  more than 10 s, then sends =RunnerReplaced=, and asserts that the check completes and the
+  viewer moves to the new build. Today the check fails and the viewer stays on its build
+  until the next current build. Control: the same upgrade with no fence passes. If the
+  LU-M6 amendment governs, no test is needed: by reading, § Failure (:904-907) and the M4
+  design (:44-45) at 0abed1535a state the suspension; expected: they state the as-built
+  rule.

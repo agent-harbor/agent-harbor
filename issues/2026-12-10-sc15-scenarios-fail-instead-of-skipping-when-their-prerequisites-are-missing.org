@@ -1,0 +1,49 @@
+#+TITLE: SC15 scenarios exit 1 (FAIL), not 77 (SKIP), when the role services or ah are missing
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: tests/sc15-incus/scenarios/k8s-real-k3s.sh, kubevirt-real.sh, nomad-real.sh
+  :spec: =specs/SC15-NixOS-Incus-E2E.md= "Live PASS matrix (deferred to Linux build host)"
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  The only SKIP checks are "instance is up" (=scenarios/lib.sh:17-23@421bab188b=)
+  and, in =devcontainer-direct.sh=, "docker exists". When an instance runs a
+  stock image without its role service (the =run.sh= fallback when the
+  =sc15-<role>= image is absent, =run.sh:193-216=):
+  - =k8s-real-k3s.sh= and =kubevirt-real.sh= wait 120 s for the k3s API,
+    find no token and =exit 1= ("FAIL — no k3s token", =k8s-real-k3s.sh:34-35=);
+  - =nomad-real.sh= waits for Nomad, then runs =$AH_BIN codex=; with no =ah=
+    or =jq= the status check fails and the script exits 1.
+  =run.sh= prints =FAIL sc15:<name>= for each. The repo's own run log records
+  exactly this (=tests/sc15-incus/SC27-LIVE-VERIFICATION.md:21-22=: k3s and
+  nomad scenarios "FAIL").
+
+* Expected
+  specs/SC15-NixOS-Incus-E2E.md:152-153@421bab188b: "SC15's per-scenario
+  scripts SKIP cleanly with POSIX exit 77 on this dev host until those
+  artifacts land." specs/SC16-Stabilization-Report.md:209 says the same
+  ("scenarios that need =pkgs.ah= cleanly =exit 77=").
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading and the run log above.
+
+* Related
+  =tests/sc15-incus/SC27-LIVE-VERIFICATION.md= (the observed FAILs).
+  Searched issues/ for "sc15", "incus", "exit 77"; no hit.
+
+* Confirmation
+  Not yet confirmed. Without the =sc15-*=
+  role images, run =./tests/sc15-incus/run.sh k8s-real-k3s=. Expected:
+  =SKIP sc15:k8s-real-k3s=. Actual: =FAIL sc15:k8s-real-k3s (exit 1)=.
+  The same applies to =kubevirt-real= and =nomad-real=. Control: with the
+  instance not up (=scenarios/lib.sh:17-23=), or =devcontainer-direct= on a
+  host without docker, the harness prints =SKIP= today.

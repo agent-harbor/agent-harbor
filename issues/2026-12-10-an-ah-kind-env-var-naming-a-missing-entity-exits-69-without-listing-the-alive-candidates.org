@@ -1,0 +1,43 @@
+#+TITLE: An AH_BROWSER_INSTANCE or AH_DESKTOP_SESSION naming a missing entity exits 69 without listing the alive candidates
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-cli/src/browser.rs, crates/ah-cli/src/use_cmd/desktop/session.rs
+  :kind: divergence
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Automation-Session-Lifecycle.md vs ah-cli resolvers
+  :END:
+
+* Observed
+  =specs/Automation-Session-Lifecycle.md= § "Default-resolution algorithm", step 1
+  (line 22@0abed1535a): "If the named entity does not exist or is no longer alive, the CLI errors
+  with =EX_UNAVAILABLE= (exit code 69) and lists the alive candidates."
+
+  =resolve_target_instance= (=crates/ah-cli/src/browser.rs:4137-4153@0abed1535a=) prints only
+  "={AH_BROWSER_INSTANCE} points to a missing browser instance: <value>=" and exits 69;
+  =resolve_target_session= (=crates/ah-cli/src/use_cmd/desktop/session.rs:2037-2049@0abed1535a=)
+  prints "=... points to a missing desktop session: <value>=" and exits 69. Neither lists the
+  alive entities. Searched: =rg -n 'candidates|alive' crates/ah-cli/src/browser.rs
+  crates/ah-cli/src/use_cmd/desktop/session.rs= finds no candidate listing on this path.
+
+* Expected
+  The error names the alive entities (id, name, profile) so the user can fix the variable, per
+  step 1.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read both resolver functions.
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Before exiting, call =registry.list()= and print each alive entity's id/name/profile to stderr.
+
+* Related
+  None.
+
+* Confirmation
+  Not yet confirmed. Test idea (=crates/ah-cli/tests/desktop_session.rs=, Linux, mock backend):
+  create one mock desktop session S, then run a per-target command with
+  =AH_DESKTOP_SESSION=does-not-exist=; assert exit status 69 (exact) and that stderr contains S's
+  id (substring). At 0abed1535a the second assertion is expected to fail.

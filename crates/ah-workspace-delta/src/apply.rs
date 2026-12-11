@@ -553,6 +553,17 @@ fn validate_relative_delta_path(path: &str) -> Result<(), DeltaApplyError> {
 
     for component in parsed.components() {
         match component {
+            // The repository's own metadata is never delta content: a written
+            // `.git/config` or `.git/hooks/*` would redirect or run the next git
+            // command. Case-insensitive, as git's own `verify_path` is on
+            // case-insensitive filesystems.
+            Component::Normal(name) if name.eq_ignore_ascii_case(".git") => {
+                return Err(DeltaApplyError::InvalidPath {
+                    path: path.to_string(),
+                    reason: "paths inside the repository's .git directory are not allowed"
+                        .to_string(),
+                });
+            }
             Component::Normal(_) => {}
             Component::CurDir => {}
             Component::ParentDir => {
