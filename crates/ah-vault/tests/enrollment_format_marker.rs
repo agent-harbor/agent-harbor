@@ -253,3 +253,44 @@ fn a_held_copy_without_its_ledger_certifies_nothing() {
     let at_rest = b.read_sealed_object(&held).expect("read").expect("held");
     assert_eq!(at_rest.format(), ObjectFormat::Format1, "not certified");
 }
+
+/// **A stale sighting does not outlive a migrated join.** A new host that
+/// holds nothing of the vault but a sighting left from before, and a host
+/// already migrated that holds one, forget it as they join a migrated vault:
+/// it would otherwise pause every pass, and the step that clears it does not
+/// run on a migrated vault.
+#[test]
+fn a_stale_sighting_is_forgotten_by_a_migrated_join() {
+    let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut a = approving_device(&dir_a, true);
+    let vault_dir = dir_b.path().join("credentials").join("vault");
+    std::fs::create_dir_all(&vault_dir).expect("vault dir");
+    std::fs::write(vault_dir.join("format-2-seen.json"), b"stale").expect("a stale sighting");
+    let mut b = Vault::open(dir_b.path().join("credentials"));
+    assert!(b.format_2_seen().expect("sighting").is_some());
+    let (generated, grant) = grant_for(&mut a, "device-b");
+    b.join_with_grant(generated, &grant, PASS_B).expect("join");
+    b.unlock(PASS_B).expect("unlock");
+    assert_eq!(
+        b.object_format_verdict().expect("verdict"),
+        MarkerVerdict::Migrated
+    );
+    assert_eq!(b.format_2_seen().expect("sighting"), None, "a new host");
+
+    b.seal_registry_credential("home", "claude", br#"{"token":"b-own"}"#)
+        .expect("an own write");
+    b.record_format_2_seen("stale").expect("a stale sighting");
+    let (generated, grant) = grant_for(&mut a, "device-b-again");
+    let mut b = Vault::open(dir_b.path().join("credentials"));
+    b.join_with_grant_moving_aside(generated, &grant, PASS_B).expect("enroll again");
+    b.unlock(PASS_B).expect("unlock");
+    assert_eq!(
+        b.object_format_verdict().expect("verdict"),
+        MarkerVerdict::Migrated
+    );
+    assert_eq!(
+        b.format_2_seen().expect("sighting"),
+        None,
+        "a migrated host"
+    );
+}
