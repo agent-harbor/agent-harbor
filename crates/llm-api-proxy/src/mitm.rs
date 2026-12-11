@@ -8984,34 +8984,35 @@ impl BodyCodec {
         }
     }
 
-    /// Decompress `body`. Returns `None` when decompression fails (truncated /
-    /// corrupt stream), so the caller can decide (block in strict, scan-as-is in
-    /// `on`).
+    /// The `Content-Encoding` token of this codec.
+    fn coding(self) -> &'static str {
+        match self {
+            BodyCodec::Gzip => "gzip",
+            BodyCodec::Deflate => "deflate",
+            BodyCodec::Zstd => "zstd",
+        }
+    }
+
+    /// Decompress `body` through the proxy's bounded decoder
+    /// ([`crate::content_coding::decode_content_coding`]). Returns `None` when
+    /// it does not decode (a truncated or corrupt stream) or decodes to more
+    /// than [`MAX_BODY_BYTES`], the largest body this proxy reads, so the
+    /// caller can decide (block in strict, scan-as-is in `on`).
+    ///
+    /// Every reader of an inference request decodes it
+    /// ([`observed_request_body`]), with or without a shielding runtime (the
+    /// remote proxy runs none), so the bound is enforced while decoding: a
+    /// small body that expands without limit (a gzip or deflate stream can
+    /// expand about a thousandfold) costs at most `MAX_BODY_BYTES + 1` bytes
+    /// of output and is never decoded to its end. A zstd frame is also refused
+    /// when it declares a window past the 8 MiB of the HTTP coding
+    /// ([`crate::content_coding::ZSTD_WINDOW_LOG_MAX`]), before libzstd
+    /// reserves it. `deflate` is read zlib-wrapped, as RFC 9110 § 8.4.1.2
+    /// defines it, or raw, as some clients send it; [`Self::encode`] writes
+    /// it zlib-wrapped.
     pub(crate) fn decode(self, body: &[u8]) -> Option<Vec<u8>> {
-        use std::io::Read as _;
-        let mut out = Vec::new();
-        let ok = match self {
-            BodyCodec::Gzip => flate2::read::GzDecoder::new(body).read_to_end(&mut out).is_ok(),
-            BodyCodec::Deflate => {
-                flate2::read::ZlibDecoder::new(body).read_to_end(&mut out).is_ok()
-            }
-            // A zstd frame declares the window its decoder must keep, so a
-            // hostile one could make libzstd reserve far more memory than the
-            // body itself. It is read through the proxy's bounded decoder,
-            // which refuses a window past the 8 MiB of the HTTP coding
-            // ([`crate::content_coding::ZSTD_WINDOW_LOG_MAX`]) and output past
-            // the largest body this proxy reads ([`MAX_BODY_BYTES`]); a frame
-            // refused either way does not decode, like a corrupt one.
-            BodyCodec::Zstd => {
-                return crate::content_coding::decode_content_coding(
-                    Some("zstd"),
-                    body,
-                    MAX_BODY_BYTES,
-                )
-                .map(std::borrow::Cow::into_owned);
-            }
-        };
-        ok.then_some(out)
+        crate::content_coding::decode_content_coding(Some(self.coding()), body, MAX_BODY_BYTES)
+            .map(std::borrow::Cow::into_owned)
     }
 
     /// Recompress `body` for relay upstream so the provider receives a body that
@@ -14298,6 +14299,40 @@ data: [DONE]
             BodyCodec::Zstd.decode(&at_bound).map(|body| body.len()),
             Some(MAX_BODY_BYTES)
         );
+    }
+
+    /// Gzip and deflate decode within the same bound as zstd: a small body
+    /// that expands past the largest body the proxy reads does not decode,
+    /// and a reader is handed the bytes as sent, not their expansion; a body
+    /// exactly at the bound decodes. Every reader decodes an inference
+    /// request, shielding or not, so an unbounded decode would let one small
+    /// request exhaust the proxy's memory.
+    #[test]
+    fn gzip_and_deflate_body_codecs_refuse_a_bomb() {
+        for (codec, coding) in [(BodyCodec::Gzip, "gzip"), (BodyCodec::Deflate, "deflate")] {
+            let bomb = codec.encode(&vec![b' '; MAX_BODY_BYTES + 1]).unwrap();
+            assert!(
+                bomb.len() < 64 * 1024,
+                "{coding}: the bomb is small: {}",
+                bomb.len()
+            );
+            assert!(
+                codec.decode(&bomb).is_none(),
+                "{coding}: output past MAX_BODY_BYTES is refused"
+            );
+            let headers = vec![("content-encoding".to_string(), coding.to_string())];
+            assert_eq!(
+                observed_request_body(true, &headers, &bomb).as_ref(),
+                bomb.as_slice(),
+                "{coding}: a reader is handed the bytes as sent"
+            );
+            let at_bound = codec.encode(&vec![b' '; MAX_BODY_BYTES]).unwrap();
+            assert_eq!(
+                codec.decode(&at_bound).map(|body| body.len()),
+                Some(MAX_BODY_BYTES),
+                "{coding}: a body at the bound decodes"
+            );
+        }
     }
 
     /// The readers of a request's content see an inference body decoded from

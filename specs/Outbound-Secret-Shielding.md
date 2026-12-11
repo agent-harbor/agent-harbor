@@ -341,11 +341,14 @@ recording a `degraded` event. See
   an outbound request body carrying `Content-Encoding: gzip`/`deflate`/`zstd` is
   **decompressed, scanned/tokenized, and re-compressed** before relay (in `strict`
   mode an undecompressible body fails closed). Copilot CLI's interactive session
-  sends every model request as a zstd frame (RFC 8878 § 7.2). A zstd frame is
-  decoded only within the 8 MiB window of the HTTP coding and up to the proxy's
-  16 MiB body limit; a frame past either is undecompressible. The MITM's capture
-  and classification read the body decoded from these same codings, so they never
-  see plaintext this scan did not shield
+  sends every model request as a zstd frame (RFC 8878 § 7.2). A body is decoded
+  only up to the proxy's 16 MiB body limit, and a zstd frame only within the
+  8 MiB window of the HTTP coding; a body past either is undecompressible, so a
+  small compressed body cannot expand without limit. A `deflate` body is read
+  zlib-wrapped or raw and re-compressed zlib-wrapped (RFC 9110 § 8.4.1.2). The
+  MITM's capture and classification read the body decoded from these same
+  codings, so a coded body reaches them exactly as shielded as the same body
+  sent uncoded
   ([LLM-Request-Capture.md](LLM-Request-Capture.md#transparent-interposemitm-path)).
   The pattern backstop still covers undeclared secrets. Truly arbitrary, nested,
   or custom codecs cannot be exhaustively decoded and remain backstop-only.
