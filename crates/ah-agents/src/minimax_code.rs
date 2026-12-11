@@ -1798,46 +1798,152 @@ pub(crate) mod tests {
     const PROBE_EXPECT_ENV: &str = "AH_MINIMAX_TEST_PROBE_EXPECT";
     const PROBE_ACCOUNT_ENV: &str = "AH_MINIMAX_TEST_PROBE_ACCOUNT";
 
-    /// The child half of the next test. Run on its own (no
-    /// [`PROBE_EXPECT_ENV`]) it checks nothing; run by that test it prepares
-    /// a launch in the environment the parent gave it and checks the
-    /// `MAVIS_REGION` the launch carries.
+    /// The child half of the tests below. Run on its own (no
+    /// [`PROBE_EXPECT_ENV`]) it checks nothing; run by them it prepares every
+    /// launch surface (TUI, `exec`, `exec` at an endpoint, ACP) and both
+    /// logins in the environment the parent gave it, and checks the
+    /// `MAVIS_REGION` each one's `mcode` sees (`-`: none, which `mcode` reads
+    /// as China) and each login's `--region` (none when `MAVIS_REGION` is
+    /// none, `global` for `en`, `cn` for `cn`).
     #[tokio::test]
     async fn minimax_code_region_probe_child() {
         let Ok(expected) = std::env::var(PROBE_EXPECT_ENV) else {
             return;
         };
+        let expected = (expected != "-").then_some(expected);
+        let expected_login = match expected.as_deref() {
+            None => None,
+            Some("cn") => Some("cn"),
+            Some(_) => Some("global"),
+        };
+        let agent = MinimaxCodeAgent::with_binary("mcode");
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
-        let mut config = base_config(home.path(), work.path()).prompt("hello");
-        match std::env::var(PROBE_ACCOUNT_ENV).as_deref() {
-            Ok("-") | Err(_) => {}
-            Ok(region) => {
-                config.env_vars = vec![(MINIMAX_ACCOUNT_REGION_ENV.to_string(), region.to_string())]
+        let config = |endpoint: Option<&str>| {
+            let mut config = base_config(home.path(), work.path()).prompt("hello");
+            if let Some(endpoint) = endpoint {
+                config = config.api_server(endpoint);
             }
-        }
-        let cmd = MinimaxCodeAgent::with_binary("mcode")
-            .prepare_launch_mode(config, MinimaxCodeLaunchMode::Exec { session: None })
-            .await
-            .expect("prepare the probe launch");
+            match std::env::var(PROBE_ACCOUNT_ENV).as_deref() {
+                Ok("-") | Err(_) => {}
+                Ok(region) => config
+                    .env_vars
+                    .push((MINIMAX_ACCOUNT_REGION_ENV.to_string(), region.to_string())),
+            }
+            config
+        };
         // The child inherits what the command does not set, so an unset
         // entry means the inherited value reaches `mcode`.
-        let effective = match envs(&cmd).get(MAVIS_REGION_ENV) {
+        let seen = |cmd: &Command| match envs(cmd).get(MAVIS_REGION_ENV) {
             Some(Some(value)) => Some(value.clone()),
             Some(None) => None,
-            None => std::env::var(MAVIS_REGION_ENV).ok(),
+            None => std::env::var(MAVIS_REGION_ENV).ok().filter(|v| !v.trim().is_empty()),
         };
-        assert_eq!(
-            effective.as_deref(),
-            Some(expected.as_str()),
-            "MAVIS_REGION mcode sees"
+        let surfaces: [(&str, Option<&str>, MinimaxCodeLaunchMode); 4] = [
+            ("tui", None, MinimaxCodeLaunchMode::Tui { session: None }),
+            ("exec", None, MinimaxCodeLaunchMode::Exec { session: None }),
+            (
+                "exec at an endpoint",
+                Some("http://127.0.0.1:4141"),
+                MinimaxCodeLaunchMode::Exec { session: None },
+            ),
+            ("acp", None, MinimaxCodeLaunchMode::Acp),
+        ];
+        for (surface, endpoint, mode) in surfaces {
+            let cmd = agent
+                .prepare_launch_mode(config(endpoint), mode)
+                .await
+                .expect("prepare the probe launch");
+            assert_eq!(
+                seen(&cmd),
+                expected,
+                "{surface}: the MAVIS_REGION mcode sees"
+            );
+        }
+        for surface in [MinimaxCodeLoginSurface::Cli, MinimaxCodeLoginSurface::Acp] {
+            let cmd = agent.prepare_login(&config(None), surface).expect("prepare the login");
+            let argv = args(&cmd);
+            assert_eq!(
+                seen(&cmd),
+                expected,
+                "{surface:?} login: the MAVIS_REGION mcode sees"
+            );
+            assert_eq!(
+                value_after(&argv, "--region"),
+                expected_login,
+                "{surface:?} login: --region in {argv:?}"
+            );
+        }
+    }
+
+    /// Run [`minimax_code_region_probe_child`] in a child process of this test
+    /// binary with exactly these inherited variables, expecting `mcode` to
+    /// see `expected` (`-`: no `MAVIS_REGION`), so no test changes this
+    /// process's environment.
+    fn run_region_probe(
+        log: &TestLog,
+        inherited_account: Option<&str>,
+        inherited_mavis: Option<&str>,
+        account: &str,
+        expected: &str,
+    ) {
+        let exe = std::env::current_exe().expect("the test binary");
+        let mut child = std::process::Command::new(&exe);
+        child
+            .args([
+                "--exact",
+                "minimax_code::tests::minimax_code_region_probe_child",
+                "--test-threads=1",
+            ])
+            .env_remove(MINIMAX_ACCOUNT_REGION_ENV)
+            .env_remove(MAVIS_REGION_ENV)
+            .env(PROBE_EXPECT_ENV, expected)
+            .env(PROBE_ACCOUNT_ENV, account);
+        if let Some(value) = inherited_account {
+            child.env(MINIMAX_ACCOUNT_REGION_ENV, value);
+        }
+        if let Some(value) = inherited_mavis {
+            child.env(MAVIS_REGION_ENV, value);
+        }
+        let output = child.output().expect("run the probe");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let case = format!(
+            "inherited {MINIMAX_ACCOUNT_REGION_ENV}={inherited_account:?}, \
+             inherited {MAVIS_REGION_ENV}={inherited_mavis:?}, account {account}"
+        );
+        log.record(
+            &case,
+            &format!("{stdout}\n{}", String::from_utf8_lossy(&output.stderr)),
+        );
+        log.check(
+            stdout.contains("1 passed"),
+            &format!("{case}: the probe ran and passed, expecting MAVIS_REGION={expected}"),
         );
     }
 
+    /// Landing condition for the MAVIS_REGION fix: it fails closed. Until the
+    /// launch names its account's region (nothing exports it yet), a launch
+    /// with no region at all must not run as `global`: it gets no
+    /// `MAVIS_REGION`, and a login no `--region`, which is what `mcode` did
+    /// before the fix (China). A China account is then never sent to the
+    /// international services with its China key. Every launch surface and
+    /// both logins are checked, with nothing inherited, with only an
+    /// inherited `AH_MINIMAX_REGION` (a daemon's, which names no account),
+    /// and with only blank values.
+    #[test]
+    fn minimax_code_a_launch_without_an_account_region_never_falls_back_to_global() {
+        let log = TestLog::new(
+            "minimax_code_a_launch_without_an_account_region_never_falls_back_to_global",
+        );
+        run_region_probe(&log, None, None, "-", "-");
+        run_region_probe(&log, Some("global"), None, "-", "-");
+        run_region_probe(&log, Some("cn"), Some(" "), "-", "-");
+    }
+
     /// Review findings on the MAVIS_REGION fix. (1) Until the launch names its
-    /// account's region, an inherited `MAVIS_REGION` is kept and `en` is set
-    /// only when none exists: unset, `mcode` meant China, which was right for
-    /// a China account. (3) An `AH_MINIMAX_REGION` in the launcher's own
+    /// account's region, an inherited `MAVIS_REGION` is kept, and none is set
+    /// when none exists: unset, `mcode` meant China, which was right for a
+    /// China account. (3) An `AH_MINIMAX_REGION` in the launcher's own
     /// environment is no account's region: a daemon serving several accounts
     /// must not apply it to a launch that names none. Each case runs the probe
     /// above in a child process with exactly these variables, so the test
@@ -1846,49 +1952,18 @@ pub(crate) mod tests {
     fn minimax_code_inherited_region_variables_decide_nothing_for_an_account() {
         let log =
             TestLog::new("minimax_code_inherited_region_variables_decide_nothing_for_an_account");
-        let exe = std::env::current_exe().expect("the test binary");
         // (inherited AH_MINIMAX_REGION, inherited MAVIS_REGION, launch's
-        // account region, the MAVIS_REGION mcode must see)
+        // account region, the MAVIS_REGION mcode must see; `-`: none)
         let cases: [(Option<&str>, Option<&str>, &str, &str); 6] = [
-            (None, None, "-", "en"),
-            (Some("cn"), None, "-", "en"),
+            (None, None, "-", "-"),
+            (Some("cn"), None, "-", "-"),
             (None, Some("cn"), "-", "cn"),
             (Some("cn"), Some("cn"), "global", "en"),
             (None, Some("en"), "cn", "cn"),
             (Some("global"), Some("cn"), "-", "cn"),
         ];
         for (inherited_account, inherited_mavis, account, expected) in cases {
-            let mut child = std::process::Command::new(&exe);
-            child
-                .args([
-                    "--exact",
-                    "minimax_code::tests::minimax_code_region_probe_child",
-                    "--test-threads=1",
-                ])
-                .env_remove(MINIMAX_ACCOUNT_REGION_ENV)
-                .env_remove(MAVIS_REGION_ENV)
-                .env(PROBE_EXPECT_ENV, expected)
-                .env(PROBE_ACCOUNT_ENV, account);
-            if let Some(value) = inherited_account {
-                child.env(MINIMAX_ACCOUNT_REGION_ENV, value);
-            }
-            if let Some(value) = inherited_mavis {
-                child.env(MAVIS_REGION_ENV, value);
-            }
-            let output = child.output().expect("run the probe");
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let case = format!(
-                "inherited {MINIMAX_ACCOUNT_REGION_ENV}={inherited_account:?}, \
-                 inherited {MAVIS_REGION_ENV}={inherited_mavis:?}, account {account}"
-            );
-            log.record(
-                &case,
-                &format!("{stdout}\n{}", String::from_utf8_lossy(&output.stderr)),
-            );
-            log.check(
-                stdout.contains("1 passed"),
-                &format!("{case}: the probe ran and passed, expecting MAVIS_REGION={expected}"),
-            );
+            run_region_probe(&log, inherited_account, inherited_mavis, account, expected);
         }
     }
 
