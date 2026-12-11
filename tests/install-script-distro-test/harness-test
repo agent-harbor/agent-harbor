@@ -91,7 +91,7 @@ expect_contains "docker stdin" "$calls" "STDIN #!/bin/sh"
 case "$calls" in *--dry-run*) fail "[docker argv] --dry-run without --dry-run" ;; *) pass ;; esac
 expect_contains "docker cleanup" "$calls" "rm -f ah-distro-test-"
 
-run_harness FAKE_DOCKER_OUTPUT="sudo apt-get install -y agent-harbor tmux" -- run --dry-run ubuntu:24.04
+run_harness FAKE_DOCKER_OUTPUT="sudo apt-get install -y agent-harbor-archive-keyring agent-harbor tmux" -- run --dry-run ubuntu:24.04
 if [ "$rc" -eq 0 ]; then pass; else fail "[dry-run] exit $rc: $out"; fi
 expect_contains "dry-run argv" "$calls" "-s -- --yes --dry-run"
 
