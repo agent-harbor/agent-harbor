@@ -84,6 +84,7 @@ describe('the ring routes', () => {
       started: 'ring_started',
       updated: 'ring_updated',
       ended: 'ring_ended',
+      display: 'display',
     });
   });
 
@@ -196,6 +197,14 @@ describe('the ring stream frames', () => {
       ),
     ).toEqual({ event: 'ring_ended', ringId: 'urgent-1', outcome: 'answered', by: surface });
     expect(parseVoiceRingEvent('ring_ended', JSON.stringify({ ringId: 'urgent-1' }))).toBeNull();
+    // Show on… (WCALL-AREQ9): the call to show, and the surface to show it on.
+    expect(
+      parseVoiceRingEvent(
+        'display',
+        JSON.stringify({ callId: 'call-1', title: 'Build broke', surface: 'tv-1' }),
+      ),
+    ).toEqual({ event: 'display', callId: 'call-1', title: 'Build broke', surface: 'tv-1' });
+    expect(parseVoiceRingEvent('display', JSON.stringify({ callId: 'call-1' }))).toBeNull();
     expect(parseVoiceRingEvent('ring_started', '{not json')).toBeNull();
     expect(parseVoiceRingEvent('ring_started', JSON.stringify({ ring: { ringId: 1 } }))).toBeNull();
     expect(parseVoiceRingEvent('something_else', '{}')).toBeNull();
@@ -251,6 +260,22 @@ describe('the answered call routes', () => {
     await expect(api.answerVoiceCallVerdict('call-1', 1, 'discard')).rejects.toBeInstanceOf(
       ApiClientError,
     );
+  });
+});
+
+describe('Show on…', () => {
+  it('sends the call to the surface chosen, and rejects a refusal', async () => {
+    const { api, sent } = client(
+      { status: 202, body: { callId: 'call 1', surface: 'tv-1' } },
+      { status: 422, body: { error: 'that surface has no screen' } },
+    );
+    await api.showVoiceCallOn('call 1', 'tv-1');
+    expect(sent(0)).toEqual({
+      url: 'http://example.test/api/v1/voice/calls/call%201/display',
+      method: 'POST',
+      body: { surface: 'tv-1' },
+    });
+    await expect(api.showVoiceCallOn('call 1', 'speaker')).rejects.toBeInstanceOf(ApiClientError);
   });
 });
 
