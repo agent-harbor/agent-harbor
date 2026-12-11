@@ -26,7 +26,8 @@
 //! - A locked vault installs nothing, and pulls the copy once unlocked.
 //! - The relay readers ([`VaultSyncClient::read_object`],
 //!   [`VaultSyncClient::read_listed_objects`]) open a copy only under the
-//!   relay's labels, and install nothing.
+//!   relay's labels, refuse a copy below the floor or missing, and install
+//!   nothing.
 //!
 //! # Mocks
 //!
@@ -509,6 +510,92 @@ async fn the_relay_readers_open_only_under_the_relays_labels() {
     ));
     assert!(listed.is_empty());
     assert_eq!(report.relay_integrity, vec![unauthenticated(3)]);
+
+    assert_eq!(device.local(&object()), ("second".to_string(), 2, Some(2)));
+    assert_eq!(device.floor(&object()), Some(2), "a reader writes no floor");
+}
+
+/// **The relay readers honour the floors**, in format 1 too (a vault that has
+/// not migrated, as most are): the listed read returns only what `wanted`
+/// selects; once the relay acknowledged version 2, a copy rolled back to
+/// version 1 and a copy the relay no longer holds are refused, by a single
+/// read and by a listed read, with the alerts a pull records; and the local
+/// copy and the floor stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_relay_readers_refuse_a_copy_below_the_floor_or_missing() {
+    let log = TestLog::new("the_relay_readers_refuse_a_copy_below_the_floor_or_missing");
+    let (url, relay) = start_relay().await;
+    let mut device = Device::new(&url);
+    device.seal(&object(), "first");
+    ok(device.sync(SyncDirection::Push).await);
+    let (_, first) = relay.get(&object()).expect("stored at version 1");
+    device.seal(&object(), "second");
+    device.seal(&other_object(), "other");
+    ok(device.sync(SyncDirection::Push).await);
+    assert_eq!(device.floor(&object()), Some(2));
+
+    let mut report = SyncReport::default();
+    let selected = device
+        .client
+        .read_listed_objects(
+            &mut device.vault,
+            |id, listed| id == object() && listed == 2,
+            &mut report,
+        )
+        .await
+        .expect("listed read");
+    let read: Vec<_> = selected.iter().map(|copy| (copy.object_id(), copy.version())).collect();
+    assert_eq!(read, vec![(object().as_str(), 2)], "{report:?}");
+    assert!(report.relay_integrity.is_empty(), "{report:?}");
+
+    relay.set(&object(), 1, &first);
+    let mut report = SyncReport::default();
+    let single = device
+        .client
+        .read_object(&mut device.vault, &object(), &mut report)
+        .await
+        .expect("read");
+    log.line(format!(
+        "single read below the floor: {single:?} {report:?}"
+    ));
+    assert!(single.is_none());
+    assert_eq!(report.relay_integrity, vec![rollback(2, 1)]);
+    let mut report = SyncReport::default();
+    let listed = device
+        .client
+        .read_listed_objects(&mut device.vault, |_, _| true, &mut report)
+        .await
+        .expect("listed read");
+    log.line(format!(
+        "listed read below the floor: {listed:?} {report:?}"
+    ));
+    let read: Vec<_> = listed.iter().map(|copy| copy.object_id()).collect();
+    assert_eq!(read, vec![other_object().as_str()], "only the honest copy");
+    assert_eq!(report.relay_integrity, vec![rollback(2, 1)]);
+
+    relay.remove(&object());
+    let mut report = SyncReport::default();
+    let single = device
+        .client
+        .read_object(&mut device.vault, &object(), &mut report)
+        .await
+        .expect("read");
+    log.line(format!(
+        "single read of a missing copy: {single:?} {report:?}"
+    ));
+    assert!(single.is_none());
+    assert_eq!(report.relay_integrity, vec![missing(2)]);
+    let mut report = SyncReport::default();
+    let listed = device
+        .client
+        .read_listed_objects(&mut device.vault, |id, _| id == object(), &mut report)
+        .await
+        .expect("listed read");
+    log.line(format!(
+        "listed read of a missing copy: {listed:?} {report:?}"
+    ));
+    assert!(listed.is_empty());
+    assert_eq!(report.relay_integrity, vec![missing(2)]);
 
     assert_eq!(device.local(&object()), ("second".to_string(), 2, Some(2)));
     assert_eq!(device.floor(&object()), Some(2), "a reader writes no floor");
