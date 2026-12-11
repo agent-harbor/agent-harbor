@@ -26,11 +26,14 @@ use std::cell::Cell;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ah_breakage_report::detectors::scan_segment;
-use ah_breakage_report::field_path::{check_grammar, is_identifier, split_array_markers};
+use ah_breakage_report::field_path::{
+    PathFault, check_grammar, is_identifier, split_array_markers,
+};
 use ah_breakage_report::{
     BreakageEvent, BuildError, ChangedField, Clock, Component, ErrorClass, Expected, FieldPath,
-    HourlyAggregator, MAX_FIELD_PATH_BYTES, MAX_FIELD_PATH_SEGMENTS, Observed, OsFamily,
-    ReportingClient, WINDOW_SECONDS, hour_start, validate_report, validate_report_at,
+    HourlyAggregator, MAX_FIELD_PATH_BYTES, MAX_FIELD_PATH_SEGMENTS, MAX_REPORT_BYTES, Observed,
+    OsFamily, RejectionReason, ReportingClient, WINDOW_SECONDS, hour_start, validate_report,
+    validate_report_at,
 };
 use common::{BASE16, BASE32, BASE62, BASE64URL, SplitMix64, TestLog, leak_key};
 
@@ -392,4 +395,186 @@ fn test_bi1b_builder_refuses_arbitrary_tuples_rather_than_emitting_them() {
         "both outcomes exercised; see {}",
         log.location()
     );
+}
+
+/// The event wire form gets a report's treatment in a report's order: its
+/// size, at most 8 KiB (`MAX_REPORT_BYTES`), is checked before the bytes are
+/// parsed (spec § Allow-list validation, step 1, "run these steps in order
+/// and stop at the first failure"; `BreakageEvent::from_json_bytes`, "at most
+/// `MAX_REPORT_BYTES`, strict JSON …"). One byte over the bound is
+/// `body_too_large` whatever the bytes are; at the bound the bytes are parsed
+/// and judged as JSON.
+#[test]
+fn test_bi1b_event_wire_form_checks_its_size_before_parsing() {
+    let mut log = TestLog::create("test_bi1b_event_wire_form_checks_its_size_before_parsing");
+    let refused = |bytes: &[u8]| {
+        BreakageEvent::from_json_bytes(bytes)
+            .map(|_| ())
+            .map_err(|rejection| (rejection.reason(), rejection.pointer().to_string()))
+    };
+    // Not JSON at all: only the size decides which reason is first.
+    let over = vec![b'x'; MAX_REPORT_BYTES + 1];
+    let at_bound = vec![b'x'; MAX_REPORT_BYTES];
+    let (over_outcome, at_bound_outcome) = (refused(&over), refused(&at_bound));
+    log.line(format!(
+        "over the bound: {over_outcome:?}; at the bound: {at_bound_outcome:?}"
+    ));
+    assert_eq!(
+        over_outcome,
+        Err((RejectionReason::BodyTooLarge, String::new())),
+        "one byte over 8 KiB is too large before it is parsed; see {}",
+        log.location()
+    );
+    assert_eq!(
+        at_bound_outcome,
+        Err((RejectionReason::MalformedJson, String::new())),
+        "8 KiB is within the bound, so the bytes are parsed; see {}",
+        log.location()
+    );
+}
+
+/// Member names of the boundary tests below: two 64-byte identifiers (the
+/// longest the grammar allows) of ordinary words, so no detector trips them,
+/// and two keys that bring the path to exactly 160 bytes or one past it.
+const LONG_FIRST: &str = "remaining_requests_within_the_current_window_for_each_model_tier";
+const LONG_SECOND: &str = "percentage_of_the_weekly_allowance_used_across_every_workspace_x";
+const KEY_TO_160: &str = "seconds_until_the_window_reset";
+const KEY_TO_161: &str = "seconds_until_the_window_resets";
+
+/// The 160-byte bound of a field path is inclusive (spec § Field paths: "At
+/// most 8 segments and 160 bytes in total"): the grammar accepts a path of
+/// exactly 160 bytes and refuses one of 161 as too long, and the validator
+/// accepts the 160-byte path in a report.
+#[test]
+fn test_bi1b_field_path_bound_is_160_bytes_inclusive() {
+    let mut log = TestLog::create("test_bi1b_field_path_bound_is_160_bytes_inclusive");
+    let at_bound = format!("{LONG_FIRST}.{LONG_SECOND}.{KEY_TO_160}");
+    let over = format!("{LONG_FIRST}.{LONG_SECOND}.{KEY_TO_161}");
+    assert_eq!(
+        (at_bound.len(), over.len()),
+        (MAX_FIELD_PATH_BYTES, MAX_FIELD_PATH_BYTES + 1)
+    );
+    log.line(format!(
+        "160: {:?}; 161: {:?}",
+        check_grammar(&at_bound),
+        check_grammar(&over)
+    ));
+    assert_eq!(check_grammar(&at_bound), Ok(()), "see {}", log.location());
+    assert_eq!(
+        check_grammar(&over),
+        Err(PathFault::TooLong),
+        "see {}",
+        log.location()
+    );
+    let accepted = common::validate_value(&common::example_with_path(&at_bound));
+    log.line(format!(
+        "validator on the 160-byte path: {:?}",
+        accepted.as_ref().err()
+    ));
+    assert!(accepted.is_ok(), "see {}", log.location());
+}
+
+/// A pushed key counts its `.` separator against the 160-byte bound (spec
+/// § Field paths, client-side collapsing rule 2: "A push that would exceed 8
+/// segments or 160 bytes is dropped (a key is first tried as `*`)"). A key
+/// that brings the path to exactly 160 bytes is kept by name; one byte more
+/// and it becomes `*`, so the path never exceeds the bound.
+#[test]
+fn test_bi1b_field_path_push_counts_the_separator_against_the_bound() {
+    let mut log =
+        TestLog::create("test_bi1b_field_path_push_counts_the_separator_against_the_bound");
+    let base = FieldPath::root().push_key(LONG_FIRST).push_key(LONG_SECOND);
+    assert_eq!(base.as_string(), format!("{LONG_FIRST}.{LONG_SECOND}"));
+
+    let fits = base.clone().push_key(KEY_TO_160);
+    log.line(format!(
+        "160-byte push: {} ({} bytes)",
+        fits,
+        fits.as_string().len()
+    ));
+    assert_eq!(
+        fits.as_string(),
+        format!("{LONG_FIRST}.{LONG_SECOND}.{KEY_TO_160}")
+    );
+    assert!(!fits.is_truncated());
+
+    let collapsed = base.push_key(KEY_TO_161);
+    log.line(format!(
+        "161-byte push: {} ({} bytes)",
+        collapsed,
+        collapsed.as_string().len()
+    ));
+    assert_eq!(
+        collapsed.as_string(),
+        format!("{LONG_FIRST}.{LONG_SECOND}.*"),
+        "the key that does not fit by name becomes `*`; see {}",
+        log.location()
+    );
+    assert!(collapsed.as_string().len() <= MAX_FIELD_PATH_BYTES);
+    assert!(
+        !collapsed.is_truncated(),
+        "`*` fitted, so nothing was dropped"
+    );
+}
+
+/// `push_dynamic` reports truncation exactly when it drops the push (spec
+/// § Field paths rule 2; `FieldPath::is_truncated`: "Whether a push was
+/// dropped because the path was at its segment or byte bound"): a dynamic key
+/// that fits is appended as `*` and leaves the path untruncated; at 8
+/// segments it is dropped and the path names the deepest ancestor.
+#[test]
+fn test_bi1b_push_dynamic_truncates_only_at_the_bound() {
+    let mut log = TestLog::create("test_bi1b_push_dynamic_truncates_only_at_the_bound");
+    let models = FieldPath::root().push_key("models").push_dynamic();
+    log.line(format!(
+        "models.*: {models} truncated={}",
+        models.is_truncated()
+    ));
+    assert_eq!(models.as_string(), "models.*");
+    assert_eq!(models.segment_count(), 2);
+    assert!(
+        !models.is_truncated(),
+        "the push fitted; see {}",
+        log.location()
+    );
+
+    let full = (0..MAX_FIELD_PATH_SEGMENTS).fold(FieldPath::root(), |path, _| path.push_dynamic());
+    assert_eq!(full.segment_count(), MAX_FIELD_PATH_SEGMENTS);
+    assert!(
+        !full.is_truncated(),
+        "eight pushes fit; see {}",
+        log.location()
+    );
+    let over = full.clone().push_dynamic();
+    log.line(format!(
+        "ninth push: {over} truncated={}",
+        over.is_truncated()
+    ));
+    assert_eq!(
+        over.as_string(),
+        full.as_string(),
+        "the ninth segment is dropped"
+    );
+    assert!(
+        over.is_truncated(),
+        "the dropped push is reported; see {}",
+        log.location()
+    );
+}
+
+/// A `FieldPath` converts into the string it renders (`From<FieldPath> for
+/// String`, the same text as `as_string` and `Display`), which is what a
+/// report's `changed_fields[].path` carries.
+#[test]
+fn test_bi1b_field_path_converts_to_its_rendered_string() {
+    let mut log = TestLog::create("test_bi1b_field_path_converts_to_its_rendered_string");
+    let path = FieldPath::root().push_key("limits").push_array().push_key("resets_at");
+    let rendered = path.as_string();
+    let converted: String = path.clone().into();
+    log.line(format!(
+        "as_string {rendered:?}, into {converted:?}, display {path}"
+    ));
+    assert_eq!(rendered, "limits[].resets_at");
+    assert_eq!(converted, rendered, "see {}", log.location());
+    assert_eq!(path.to_string(), rendered);
 }
