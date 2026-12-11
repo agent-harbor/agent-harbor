@@ -364,9 +364,12 @@ impl TrustRoot {
     }
 
     /// A root whose first-party key is `designation`, for tests that need a
-    /// first-party key without the release key.
-    #[cfg(test)]
-    pub(crate) fn with_first_party_for_tests(mut self, designation: PublisherDesignation) -> Self {
+    /// first-party key without the release key: this crate's, and those of
+    /// crates that depend on it with the `test-support` feature (the launcher's
+    /// trust-tier tests, through [`crate::provenance::ExtensionProvenance::is_first_party_under`]).
+    /// Never available to a build without that feature.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_first_party_for_tests(mut self, designation: PublisherDesignation) -> Self {
         self.first_party = Some(designation);
         self
     }
