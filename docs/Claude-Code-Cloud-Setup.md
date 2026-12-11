@@ -46,7 +46,7 @@ Claude Code cloud environments split startup into two phases
 
 | Phase                                           | Runs                                                | Sees environment variables | Cached                                                  |
 | ----------------------------------------------- | --------------------------------------------------- | -------------------------- | ------------------------------------------------------- |
-| Setup script (`claude-code-setup`)              | As root, before Claude Code starts                  | No                         | Yes. The filesystem snapshot is reused for about 7 days |
+| Setup script (`claude-code-setup`)              | As root, before Claude Code starts                  | No                         | Yes. The filesystem snapshot is reused for about 2 days |
 | SessionStart hook (`claude-code-session-start`) | After Claude Code starts, on every start and resume | Yes                        | No                                                      |
 
 Because the snapshot is shared by every later session, the setup script must
@@ -72,6 +72,21 @@ steps. The marker is written only after a clean run, so failed steps are
 retried on the next start. The hook writes its full output to
 `/var/lib/agent-harbor/session-start.log` and prints only one status line,
 because SessionStart stdout is added to Claude's context.
+
+## Private artifacts
+
+A setup script cannot hold a credential: it runs before the environment's variables are set, and
+Anthropic's agent proxy attaches network secrets only to requests made after Claude Code starts.
+So:
+
+- Never put a token in the setup script or in the environment's variables. Everyone who uses the
+  environment can read both.
+- To restore a private bundle today, attach its repository (for the Reprobuild dev-shell bundle,
+  `metacraft-labs/devshell-bundles`) to the environment and restore it from the SessionStart hook or
+  as the session's first step; the session's GitHub proxy authenticates the download, and no token
+  enters the VM.
+- The design for every cloud service, and the decision it waits for, is in
+  [Cloud-Private-Artifact-Fetch.md](../specs/Cloud-Private-Artifact-Fetch.md).
 
 ## Fallback: registering the hook in the repository
 

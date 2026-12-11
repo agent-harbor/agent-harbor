@@ -8,6 +8,10 @@ A flexible system for installing additional development tools and components dur
 > variable name is retained for backward compatibility. For the marketplace and
 > the extension model, see [Extensions](Extensions.md) and [Plugin Framework](Plugin-Framework.md).
 
+Private artifacts a setup step needs (a dev-shell bundle from a private store, for example) are
+fetched as [Cloud-Private-Artifact-Fetch.md](Cloud-Private-Artifact-Fetch.md) specifies, never with
+a credential in `EXTRAS`, a component script or the setup text.
+
 ## Quick Start
 
 Set the `EXTRAS` environment variable with the components you want to install:
