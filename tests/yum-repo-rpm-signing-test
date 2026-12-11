@@ -14,19 +14,32 @@
 #      with another key, and accepts one signed with the given key;
 #   2. scripts/build-yum-repo.sh signs each package it publishes, with
 #      SHA-256, so the published packages pass that check against the
-#      repository's own gpg-key.asc;
+#      archive keyring the repository serves, which is the keyring built from
+#      the trusted keys directory (specs/Packaging.md § "The release key and
+#      its keyring package"): agent-harbor-archive-keyring.asc and .pgp at the
+#      root, and no gpg-key.asc;
 #   3. the published agent-harbor.repo sets gpgcheck=1 and repo_gpgcheck=1 for
-#      a signed repository, and 0 for an unsigned local one (--skip-signing).
+#      a signed repository, and 0 for an unsigned local one (--skip-signing),
+#      with gpgkey= naming the keyring package's file;
+#   4. scripts/build-yum-repo.sh and scripts/build-apt-repo.sh refuse to sign
+#      with a key that is not in the trusted keys directory, including the
+#      default one, packaging/keys/, which holds only the release key;
+#   5. scripts/build-apt-repo.sh serves the same keyring, and its InRelease
+#      and Release.gpg verify against that keyring with gpgv (the verifier apt
+#      runs for a signed-by= keyring), while a signature by a key outside it
+#      does not.
 #
 # No mocks: the signing keys are throwaway keys generated in a temporary
 # GNUPGHOME, because the release key is a secret only the release job holds.
-# The release job runs the same scripts with that key.
+# The trusted keys directory the scripts are given holds the throwaway
+# release key's public half, as packaging/keys/ holds the real one. The
+# release job runs the same scripts with that key and directory.
 
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 work="$(mktemp -d)"
-for tool in nfpm rpm rpmsign rpmkeys createrepo_c zstd; do
+for tool in nfpm rpm rpmsign rpmkeys createrepo_c zstd reprepro python3 dpkg-deb; do
   command -v "${tool}" >/dev/null 2>&1 || {
     echo "yum-repo-rpm-signing-test: ${tool} not found (enter the Nix dev shell)" >&2
     exit 2
@@ -44,6 +57,7 @@ gpg_bin="$(rpm --eval '%__gpg')"
 gpg() { "${gpg_bin}" "$@"; }
 mkdir -p "${work}/bin"
 ln -s "${gpg_bin}" "${work}/bin/gpg"
+ln -s "$(dirname "${gpg_bin}")/gpgv" "${work}/bin/gpgv"
 export PATH="${work}/bin:${PATH}"
 trap '"$(dirname "${gpg_bin}")/gpgconf" --homedir "${work}/gnupg" --kill gpg-agent >/dev/null 2>&1 || true; rm -rf "${work:?}"' EXIT
 
@@ -68,6 +82,10 @@ release_key="$(new_key release)"
 other_key="$(new_key other)"
 gpg --armor --export "${release_key}" >"${work}/release.asc"
 gpg --armor --export "${other_key}" >"${work}/other.asc"
+# The trusted keys directory, laid out as packaging/keys/ is.
+mkdir -p "${work}/keys"
+cp "${work}/release.asc" "${work}/keys/${release_key}.asc"
+python3 -I "${root}/scripts/archive_keyring.py" build "${work}/keys" "${work}/expected-keyring" >/dev/null
 
 # A real package, built the way the release builds its .rpm files.
 mkdir -p "${work}/src" "${work}/packages"
@@ -85,6 +103,8 @@ contents:
 EOF
 nfpm pkg -f "${work}/nfpm.yaml" -p rpm -t "${work}/packages/" >/dev/null
 unsigned="$(find "${work}/packages" -name '*.rpm' -print -quit)"
+mkdir -p "${work}/deb-packages"
+nfpm pkg -f "${work}/nfpm.yaml" -p deb -t "${work}/deb-packages/" >/dev/null
 
 # sign_copy KEY OUT: a copy of the fixture signed with KEY.
 sign_copy() {
@@ -123,17 +143,40 @@ else
   pass "one unsigned package fails the whole set"
 fi
 
+# served_keyring_matches REPO: the repository root serves the keyring built
+# from the trusted keys, in both forms, and no gpg-key.asc.
+served_keyring_matches() {
+  local repo="$1" form
+  for form in pgp asc; do
+    if ! cmp -s "${repo}/agent-harbor-archive-keyring.${form}" "${work}/expected-keyring/agent-harbor-archive-keyring.${form}"; then
+      return 1
+    fi
+  done
+  [[ ! -e "${repo}/gpg-key.asc" ]]
+}
+
 # 2. and 3. The repository build signs what it publishes.
-if ! GPG_KEY_ID="${release_key}" "${root}/scripts/build-yum-repo.sh" \
+if ! GPG_KEY_ID="${release_key}" "${root}/scripts/build-yum-repo.sh" --keys-dir "${work}/keys" \
   -i "${work}/packages" -o "${work}/repo" >"${work}/build.log" 2>&1; then
   fail "build-yum-repo.sh failed:"
   cat "${work}/build.log" >&2
 else
-  published=("${work}"/repo/packages/*.rpm)
-  if "${check}" "${work}/repo/gpg-key.asc" "${published[@]}" >"${work}/check.log" 2>&1; then
-    pass "every published package verifies against the repository's gpg-key.asc"
+  if served_keyring_matches "${work}/repo"; then
+    pass "the YUM repository serves the keyring of the trusted keys (.asc and .pgp) and no gpg-key.asc"
   else
-    fail "a published package does not verify against gpg-key.asc: $(cat "${work}/check.log")"
+    fail "the YUM repository does not serve exactly the keyring of the trusted keys: $(ls "${work}/repo")"
+  fi
+  published=("${work}"/repo/packages/*.rpm)
+  if "${check}" "${work}/repo/agent-harbor-archive-keyring.asc" "${published[@]}" >"${work}/check.log" 2>&1; then
+    pass "every published package verifies against the served archive keyring"
+  else
+    fail "a published package does not verify against the archive keyring: $(cat "${work}/check.log")"
+  fi
+  if gpgv --keyring "${work}/repo/agent-harbor-archive-keyring.pgp" "${work}/repo/repodata/repomd.xml.asc" \
+    "${work}/repo/repodata/repomd.xml" >/dev/null 2>&1; then
+    pass "repomd.xml.asc verifies against the served archive keyring"
+  else
+    fail "repomd.xml.asc does not verify against the served archive keyring"
   fi
 
   sig="$(rpm -qp --qf '%{RSAHEADER:pgpsig}' "${published[0]}" 2>/dev/null || true)"
@@ -165,6 +208,70 @@ else
     pass "the published agent-harbor.repo checks packages and metadata"
   else
     fail "agent-harbor.repo does not set gpgcheck=1 and repo_gpgcheck=1: $(grep gpgcheck "${repo_file}")"
+  fi
+  if grep -qx 'gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor' "${repo_file}"; then
+    pass "the published agent-harbor.repo names the keyring package's file in gpgkey="
+  else
+    fail "agent-harbor.repo's gpgkey= is not the keyring package's file: $(grep gpgkey "${repo_file}")"
+  fi
+fi
+
+# 4. A key outside the trusted keys is refused, before anything is signed.
+# refused_build NAME LOG CMD...: CMD must exit non-zero and say why.
+refused_build() {
+  local name="$1" log="$2"
+  shift 2
+  if "$@" >"${log}" 2>&1; then
+    fail "${name}: signed with a key that is not trusted"
+  elif grep -q "Refusing to sign" "${log}"; then
+    pass "${name}: refuses to sign with a key that is not trusted"
+  else
+    fail "${name}: failed without the refusal: $(tail -n 5 "${log}")"
+  fi
+}
+refused_build "build-yum-repo.sh, a key outside --keys-dir" "${work}/refused-yum.log" \
+  env GPG_KEY_ID="${other_key}" "${root}/scripts/build-yum-repo.sh" --keys-dir "${work}/keys" \
+  -i "${work}/packages" -o "${work}/repo-refused"
+if [[ -e "${work}/repo-refused/repodata" || -n "$(find "${work}/repo-refused" -name "*.rpm" 2>/dev/null)" ]]; then
+  fail "build-yum-repo.sh wrote a repository before refusing the key"
+else
+  pass "build-yum-repo.sh writes nothing when it refuses the key"
+fi
+refused_build "build-yum-repo.sh, the default packaging/keys" "${work}/refused-yum-default.log" \
+  env GPG_KEY_ID="${release_key}" "${root}/scripts/build-yum-repo.sh" \
+  -i "${work}/packages" -o "${work}/repo-refused-default"
+refused_build "build-apt-repo.sh, a key outside --keys-dir" "${work}/refused-apt.log" \
+  env GPG_KEY_ID="${other_key}" "${root}/scripts/build-apt-repo.sh" --keys-dir "${work}/keys" \
+  -i "${work}/deb-packages" -o "${work}/apt-refused"
+refused_build "build-apt-repo.sh, the default packaging/keys" "${work}/refused-apt-default.log" \
+  env GPG_KEY_ID="${release_key}" "${root}/scripts/build-apt-repo.sh" \
+  -i "${work}/deb-packages" -o "${work}/apt-refused-default"
+
+# 5. The APT repository serves the same keyring, and verifies through it.
+if ! GPG_KEY_ID="${release_key}" "${root}/scripts/build-apt-repo.sh" --keys-dir "${work}/keys" \
+  -i "${work}/deb-packages" -o "${work}/apt" >"${work}/build-apt.log" 2>&1; then
+  fail "build-apt-repo.sh failed:"
+  cat "${work}/build-apt.log" >&2
+else
+  if served_keyring_matches "${work}/apt"; then
+    pass "the APT repository serves the keyring of the trusted keys (.pgp and .asc) and no gpg-key.asc"
+  else
+    fail "the APT repository does not serve exactly the keyring of the trusted keys: $(ls "${work}/apt")"
+  fi
+  apt_keyring="${work}/apt/agent-harbor-archive-keyring.pgp"
+  if gpgv --keyring "${apt_keyring}" "${work}/apt/dists/stable/InRelease" >/dev/null 2>&1 &&
+    gpgv --keyring "${apt_keyring}" "${work}/apt/dists/stable/Release.gpg" "${work}/apt/dists/stable/Release" >/dev/null 2>&1; then
+    pass "InRelease and Release.gpg verify against the served archive keyring"
+  else
+    fail "InRelease or Release.gpg does not verify against the served archive keyring"
+  fi
+  # Negative control: the same Release signed by a key outside the keyring.
+  gpg --batch --yes --local-user "${other_key}" --output "${work}/Release.other.gpg" \
+    --detach-sign "${work}/apt/dists/stable/Release"
+  if gpgv --keyring "${apt_keyring}" "${work}/Release.other.gpg" "${work}/apt/dists/stable/Release" >/dev/null 2>&1; then
+    fail "a Release signed by a key outside the archive keyring verified against it"
+  else
+    pass "a Release signed by a key outside the archive keyring does not verify against it"
   fi
 fi
 

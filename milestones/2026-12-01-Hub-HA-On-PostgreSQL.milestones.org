@@ -742,7 +742,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Durable-HA M20 pulled forward (=hub-ha-replica=, after FHA-M9): the restore barrier as a database row that restored replicas honour before acting on any lease, and =ah server restore-barrier raise=, the command FHA-M6's restore hook calls. Test =restored_replicas_start_behind_the_restore_barrier= (NixOS VM test, extending =t_hub_pg_backup_restore=).
+    - [ ] Durable-HA M20 pulled forward (=hub-ha-replica=, after FHA-M9): the restore barrier as a database row that restored replicas honour before acting on any lease, and =ah server restore-barrier raise=, the command FHA-M6's restore hook calls. Test =restored_replicas_start_behind_the_restore_barrier= (NixOS VM test, extending =t_hub_pg_backup_restore=). Spec set (the barrier row and its lifecycle, =ah server restore-barrier= with its exit codes, and the =exclude= addendum) approved by the operator (relayed by agent-upgrades), 2026-12-10.
     - [ ] G9: the drain protocol. A draining replica stops accepting, answers readiness =false=, hands off its daemon streams and topics (clients reconnect to the other replica), releases its leases and exits. Migrations are expand/contract, enforced by a test that runs the previous release against the new schema.
     - [ ] G8: =fallback_urls= on every hub client (daemon, CLI, WebUI, proxy, account-limits reader), tried in order, with the role name first.
     - [ ] The NixOS hub module supports a replica role: =AH_NODE_ID= and =AH_DEPLOYMENT_ID= set, the local router to the primary, readiness for the deploy to wait on, and a one-replica-at-a-time upgrade order.

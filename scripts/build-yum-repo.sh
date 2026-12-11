@@ -47,8 +47,18 @@
 #   -i, --input-dir DIR       Directory containing .rpm files (default: dist/packages)
 #   -o, --output-dir DIR      Output directory for repository (default: dist/yum-repo)
 #   -k, --gpg-key-id ID       GPG key ID for signing (default: $GPG_KEY_ID env var)
+#   --keys-dir DIR            The trusted keys (default: packaging/keys)
 #   --skip-signing            Skip GPG signing (for local testing)
 #   -h, --help                Show this help message
+#
+# Signing keys (specs/Packaging.md § "The release key and its keyring
+# package"): the script refuses to sign unless the key GPG_KEY_ID names is one
+# of the trusted keys in --keys-dir. The repository root serves the keyring
+# built from that directory, agent-harbor-archive-keyring.asc (armoured, the
+# bytes of the package's /etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor) and
+# agent-harbor-archive-keyring.pgp (binary). Each package's signature
+# (scripts/check-rpm-signatures.sh) and repodata/repomd.xml.asc (gpgv) are
+# verified against that keyring before the script succeeds.
 #
 # Environment Variables:
 #   GPG_KEY_ID                GPG key fingerprint or ID for signing metadata
@@ -70,7 +80,8 @@
 #       filelists.xml.gz          File listings
 #       other.xml.gz              Additional metadata
 #       *-primary.sqlite.bz2      SQLite database (optional)
-#     gpg-key.asc                 Public GPG key
+#     agent-harbor-archive-keyring.asc  The trusted keys, armoured
+#     agent-harbor-archive-keyring.pgp  The same keys, a binary keyring
 #     agent-harbor.repo           YUM repo configuration file
 #
 # Example:
@@ -88,11 +99,14 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/repo-signing-keys.sh
+source "${SCRIPT_DIR}/lib/repo-signing-keys.sh"
 
 # Default values
 INPUT_DIR="dist/packages"
 OUTPUT_DIR="dist/yum-repo"
 GPG_KEY_ID="${GPG_KEY_ID:-}"
+KEYS_DIR="${REPO_DEFAULT_KEYS_DIR}"
 SKIP_SIGNING=false
 
 # Repository metadata
@@ -126,6 +140,8 @@ Options:
   -i, --input-dir DIR       Directory containing .rpm files (default: dist/packages)
   -o, --output-dir DIR      Output directory for repository (default: dist/yum-repo)
   -k, --gpg-key-id ID       GPG key ID for signing
+  --keys-dir DIR            The trusted keys; signing with any other key is refused
+                            (default: packaging/keys)
   --skip-signing            Skip GPG signing (for local testing)
   -h, --help                Show this help message
 
@@ -151,6 +167,10 @@ while [[ $# -gt 0 ]]; do
     ;;
   -k | --gpg-key-id)
     GPG_KEY_ID="$2"
+    shift 2
+    ;;
+  --keys-dir)
+    KEYS_DIR="$2"
     shift 2
     ;;
   --skip-signing)
@@ -202,7 +222,12 @@ if [[ "${SKIP_SIGNING}" == "false" ]]; then
     gpg --list-keys --keyid-format long 2>/dev/null | grep -E "^pub|^uid" || true
     exit 1
   fi
-  log_info "Using GPG key: ${GPG_KEY_ID}"
+  # Only a trusted key signs: hosts verify with the keyring of KEYS_DIR.
+  if ! repo_require_trusted_signing_key "${KEYS_DIR}" "${GPG_KEY_ID}"; then
+    log_error "Refusing to sign with ${GPG_KEY_ID}: it is not a trusted key in ${KEYS_DIR}"
+    exit 1
+  fi
+  log_info "Using GPG key: ${GPG_KEY_ID} (trusted in ${KEYS_DIR})"
 fi
 
 # Check for createrepo_c
@@ -223,14 +248,16 @@ for rpm_file in "${RPM_FILES[@]}"; do
 done
 
 # Sign each package, then refuse the build unless every one verifies against
-# the public key this repository publishes (specs/Packaging.md § "RPM package
-# signatures"). This runs before createrepo_c, so the checksums in
+# the archive keyring this repository serves, built from the trusted keys
+# (specs/Packaging.md § "RPM package signatures"), not against an export of
+# the signing key. This runs before createrepo_c, so the checksums in
 # primary.xml are those of the signed files. SHA-256, because RHEL 9 rejects
 # SHA-1 signatures. rpmsign asks gpg-agent for the passphrase, which the
 # release job presets (GPG_PASSPHRASE) as it does for reprepro.
+SERVED_KEYRING="${OUTPUT_DIR}/${REPO_KEYRING_NAME}"
 if [[ "${SKIP_SIGNING}" == "false" ]]; then
-  log_info "Exporting public GPG key to ${OUTPUT_DIR}/gpg-key.asc"
-  gpg --armor --export "${GPG_KEY_ID}" >"${OUTPUT_DIR}/gpg-key.asc"
+  log_info "Writing the archive keyring of ${KEYS_DIR} to ${OUTPUT_DIR}"
+  repo_write_served_keyring "${KEYS_DIR}" "${OUTPUT_DIR}"
 
   log_info "Signing packages with ${GPG_KEY_ID}..."
   for rpm_file in "${OUTPUT_DIR}"/packages/*.rpm; do
@@ -241,8 +268,8 @@ if [[ "${SKIP_SIGNING}" == "false" ]]; then
       "${rpm_file}"
   done
 
-  log_info "Verifying package signatures against ${OUTPUT_DIR}/gpg-key.asc..."
-  "${SCRIPT_DIR}/check-rpm-signatures.sh" "${OUTPUT_DIR}/gpg-key.asc" "${OUTPUT_DIR}"/packages/*.rpm
+  log_info "Verifying package signatures against ${SERVED_KEYRING}.asc..."
+  "${SCRIPT_DIR}/check-rpm-signatures.sh" "${SERVED_KEYRING}.asc" "${OUTPUT_DIR}"/packages/*.rpm
 fi
 
 # Generate repository metadata with createrepo_c
@@ -271,7 +298,12 @@ if [[ "${SKIP_SIGNING}" == "false" ]]; then
     --output "${OUTPUT_DIR}/repodata/repomd.xml.asc" \
     "${OUTPUT_DIR}/repodata/repomd.xml"
 
-  log_info "Repository metadata signed successfully"
+  if ! repo_verify_signature "${SERVED_KEYRING}.pgp" "${OUTPUT_DIR}/repodata/repomd.xml.asc" \
+    "${OUTPUT_DIR}/repodata/repomd.xml"; then
+    log_error "repomd.xml.asc does not verify against the archive keyring of ${KEYS_DIR}"
+    exit 1
+  fi
+  log_info "Repository metadata signed and verified against ${SERVED_KEYRING}.pgp"
 fi
 
 # A signed repository checks both its metadata and each package; an unsigned
@@ -296,12 +328,12 @@ name=Agent Harbor Repository
 baseurl=${REPO_BASEURL}
 enabled=1
 # gpgcheck verifies each package's own signature, repo_gpgcheck the signature
-# of the repository metadata (repodata/repomd.xml.asc). Both are made with the
-# key at gpgkey=; import it first with
-#   sudo rpm --import ${REPO_BASEURL}/gpg-key.asc
+# of the repository metadata (repodata/repomd.xml.asc). Both are checked with
+# the keys of the agent-harbor-archive-keyring package, which installs the
+# file gpgkey= names; DNF imports them from it when it first needs them.
 gpgcheck=${GPG_CHECK}
 repo_gpgcheck=${GPG_CHECK}
-gpgkey=${REPO_BASEURL}/gpg-key.asc
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor
 metadata_expire=1h
 type=rpm-md
 EOF
@@ -414,7 +446,7 @@ if [[ "${SKIP_SIGNING}" == "true" ]]; then
   log_warn "This is suitable for local testing only."
 else
   echo "GPG signing: Enabled (${GPG_KEY_ID})"
-  echo "Public key: ${OUTPUT_DIR}/gpg-key.asc"
+  echo "Archive keyring: ${SERVED_KEYRING}.asc (and .pgp)"
   echo "Repo config: ${OUTPUT_DIR}/${REPO_NAME}.repo"
 fi
 

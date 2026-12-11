@@ -360,6 +360,7 @@ impl MockServerDependencies {
             ahr_event_writers,
             tray_metrics: None,
             fleet_balance: None,
+            fleet_remedy_events: Default::default(),
             multi_server_tray: None,
             servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
@@ -2379,6 +2380,19 @@ impl SessionStore for AcpBridgeSessionStore {
         self.create_and_spawn(request, team, Some(task_id)).await
     }
 
+    // The underlying store creates the sessions, so it holds their one-off
+    // credentials: it answers whether one can be held, and forgets it.
+    async fn check_one_off_key_can_be_held(
+        &self,
+        request: &CreateTaskRequest,
+    ) -> Result<(), crate::session_credentials::VaultLocked> {
+        self.inner.store.check_one_off_key_can_be_held(request).await
+    }
+
+    async fn forget_session_llm_credential(&self, session_id: &str) {
+        self.inner.store.forget_session_llm_credential(session_id).await
+    }
+
     async fn get_session(&self, session_id: &str) -> anyhow::Result<Option<InternalSession>> {
         self.inner.store.get_session(session_id).await
     }
@@ -2599,6 +2613,7 @@ impl RealAgentDependencies {
             ahr_event_writers: None,
             tray_metrics: None,
             fleet_balance: None,
+            fleet_remedy_events: Default::default(),
             multi_server_tray: None,
             servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),

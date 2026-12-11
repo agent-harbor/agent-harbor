@@ -1,0 +1,132 @@
+#+TITLE: Plugin panel HTML reaches the WebUI page through a blocklist that passes iframe srcdoc, so a plugin's script runs as the viewing user
+
+# cspell:ignore srcdoc xlink
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 03a320114c
+  :area: js-libs/plugin-host/src/client-runtime.ts (=sanitizeFragment=, =applyWebFrame=); webui/app/src/components/plugins/LivePluginPanels.tsx
+  :kind: gap
+  :severity: low
+  :class: security
+  :source: tm-ah-webui-client, threat-model audit, 2026-12-10
+  :spec: specs/Plugin-Framework.md § Isolation, § Rendering isolation, § Data isolation
+  :END:
+
+* Observed
+
+  Actor: a hostile or compromised plugin, that is, a marketplace extension an
+  org owner installed. Its panel HTML is drawn in every viewer's WebUI.
+
+  The plugin sends a =panel/web/frame= with an =html= field. The REST server
+  relays it unchanged (=plugin_frame_relay.rs=, =ah-plugin-protocol/src/relay.rs=)
+  on the plugin frames SSE stream. =LivePluginPanels= hands each frame to
+  =ClientRuntime.applyWebFrame=, which:
+  1. sets =template.innerHTML = payload.html=;
+  2. calls =sanitizeFragment=;
+  3. =importNode=s the result into the live page, or morphs it in.
+
+  =sanitizeFragment= is a blocklist. It removes =<script>= elements and
+  attributes whose names begin with =on=. It removes =href=, =src= and
+  =xlink:href= only when the value, with JS =\s= removed, begins with
+  =javascript:=. It does not remove:
+  - the =srcdoc= attribute of an =iframe=. =srcdoc= is never looked at. The
+    frame's document has the app's origin and inherits the WebUI CSP, which
+    allows =script-src 'self' 'unsafe-inline'=, so markup in it can run
+    script with the viewer's cookie session and the parent document in
+    reach.
+  - =javascript:= URLs that the browser's URL parser normalizes but the
+    =\s= check does not, in =src= and =href=.
+  - =<meta http-equiv=refresh>=, unscoped =<style>=, and SVG =<set>= /
+    =<animate>=.
+
+  =contributionId= is not tied to the plugin that sent the frame, so one plugin
+  can also replace another plugin's panel.
+
+  Live or latent: latent. The panel mounts only when the server's capabilities
+  say =experimentalPlugins: true=, and =experimental.plugins= defaults to off.
+  No capabilities endpoint in this repository sends the field. The plugin host
+  today runs plugin code as unsandboxed Node with the server's OS user, so on a
+  single local host the script adds little. It adds the viewer's session (all
+  transcripts, approvals, launches, shares, other members' data the viewer can
+  see) wherever the WebUI is served from a different machine than the plugin
+  host, and inside the desktop app's main window. It matters more once plugin
+  workers are sandboxed as the spec describes.
+
+  Severity: low today, because the panel does not mount by default; medium or
+  high once the panel ships or plugin workers are sandboxed.
+
+* Expected
+
+  specs/Plugin-Framework.md § Isolation: "Plugin code never runs in the WebUI
+  browser context — the browser only ever receives host-mediated frames."
+  § Rendering isolation: "Plugin code never reaches the browser JS context; the
+  WebUI receives host-mediated HTML only (scripts stripped, styles scoped to the
+  box)." § Data isolation: "A plugin cannot read outside its granted scopes."
+
+  The runtime's own comment says "a buggy or hostile plugin can only corrupt
+  its own box's markup — it cannot execute script in the AH page or reach
+  another contribution's DOM". The code keeps neither promise.
+
+* Evidence
+
+  Found by reading code at 03a320114c; nothing was run.
+
+  At agents 03a320114c:
+  - js-libs/plugin-host/src/client-runtime.ts:14-18 (the trust claim), 65-84
+    (=sanitizeFragment=), 117-150 (=applyWebFrame=: =innerHTML= at 123, sanitize at
+    125, =importNode= at 147), 191-205 (=data-ah-model= input forwarded to the plugin).
+  - js-libs/plugin-host/src/morph.ts:55-57, 122 (copies attributes and nodes from
+    the sanitized fragment only).
+  - crates/ah-rest-server/src/plugin_frame_relay.rs:23-27;
+    crates/ah-plugin-protocol/src/relay.rs:89-99 (=html= relayed unchanged).
+  - webui/app/src/components/plugins/LivePluginPanels.tsx:15-19, 105-108, 184-187.
+  - webui/app/src/pages/analytics/analytics-page-vm.ts:70 (=experimentalPlugins=
+    gate).
+  - crates/ah-rest-server/src/webui_assets.rs:59-71 (=script-src 'self'
+    'unsafe-inline'=, no =frame-src=).
+  - specs/Plugin-Framework.md:335-339, 2046-2060.
+  - Searched =issues/= for =sanitizeFragment=, =client-runtime=, =srcdoc= and
+    plugin XSS. Nothing matches.
+  - A second, independent reader agreed that the sanitizer gap is real and
+    contradicts the spec, and that it is latent at this commit.
+
+* Suggested direction
+
+  Render plugin panels in a sandboxed iframe with an opaque origin
+  (=sandbox= without =allow-same-origin=), served under a CSP like the one
+  feedback content gets. Bindings would then reach the host through
+  postMessage, so no plugin markup shares the app's DOM or origin. If panels
+  stay inline:
+  - use an allowlist sanitizer (DOMPurify with a fixed tag and attribute set,
+    as the Markdown renderer does) that drops =iframe=, =object=, =embed=,
+    =meta=, =base=, =form=, =link= and =style=;
+  - parse every URL attribute with =new URL= and keep only http(s) or
+    same-origin relative URLs;
+  - scope styles to the box.
+
+  Bind =contributionId= to the plugin that declared it, on the host. Removing
+  ='unsafe-inline'= from the WebUI's =script-src= would also defuse the
+  =srcdoc= and =javascript:= forms.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A test in =js-libs/plugin-host/tests/client-runtime.test.ts= applies panel
+  frames through =ClientRuntime.applyWebFrame= and asserts, for each form
+  listed under Observed (an =iframe= with =srcdoc=, a =src= or =href= whose
+  scheme the URL parser reads as =javascript:=, a =meta= refresh, an unscoped
+  =style=, SVG animation elements), that the element or attribute is absent
+  from the live box afterwards. A second assertion: a frame carrying another
+  plugin's =contributionId= does not replace that plugin's panel. A
+  browser-level test under the embedded WebUI CSP, with the plugin runtime
+  mounted, asserts that no plugin-supplied markup runs script in the app's
+  origin. Control: a frame with a =<script>= element has it removed today,
+  and plain markup is applied unchanged.

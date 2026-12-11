@@ -1,0 +1,61 @@
+#+TITLE: The default dependency-hygiene reviewer is told to use a search_web tool that ah review does not provide
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2ca
+  :area: ah-lib/review-agents/Dependency-Hygiene-Reviewer.md; crates/ah-cli/src/review/mod.rs (ReviewCommonArgs.web); crates/ah-agents/src/codex.rs (web_search)
+  :spec: specs/Code-Review-Agents/Dependency-Hygiene-Reviewer.md § Prompt (ANALYSIS & ACTION APPROACH)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cra, spec-vs-implementation audit of specs/Code-Review-Agents, 2026-12-10
+  :END:
+
+* Observed
+
+  The prompt's verification step names a tool
+  (=ah-lib/review-agents/Dependency-Hygiene-Reviewer.md:75-78@70a2eb2ca=):
+  : 2.  *Verify*: *Use `search_web`* to check:
+  :     *   Does this package exist? (Hallucination check)
+  :     *   What is the latest stable version? (Cutoff check)
+  =search_web= is the name of an AntiGravity tool
+  (=crates/ah-agents/src/agy_session/trajectory.rs:626=). No other launcher has
+  a tool by that name. =ah review='s =--web= defaults to off
+  (=crates/ah-cli/src/review/mod.rs:515-517@70a2eb2ca=). For codex, web search
+  is enabled only by that flag (=crates/ah-agents/src/codex.rs:2305-2307@70a2eb2ca=:
+  =if config.web_search { cmd.arg("--search"); }=). The reviewer is in the
+  default set (=crates/ah-cli/src/review/invocation.rs:33=). Nothing in the
+  composed prompt tells it whether web access is available.
+  Inferred from code reading, not run.
+
+  Severity: low. The hallucination and latest-version checks the reviewer
+  exists for cannot be done when the launcher has no web search.
+
+* Expected
+
+  The spec relies on online verification for its two headline checks
+  (=specs/Code-Review-Agents/Dependency-Hygiene-Reviewer.md:14,60-70,75-78@70a2eb2ca=).
+  Not specified how =ah review= supplies it. Proposed: name the capability
+  generically ("use your web search tool, if available; otherwise query the
+  registry with the package manager, e.g. =cargo search=, =npm view=").
+  Additionally, either enable web search for =dependency-hygiene= by default
+  or have the prompt say when it is off, so that an unverifiable package
+  becomes a "could not verify" warning rather than a silent pass.
+
+* Evidence
+
+  Found by reading code at 70a2eb2ca; nothing was run.
+
+  - =git show 70a2eb2ca:ah-lib/review-agents/Dependency-Hygiene-Reviewer.md | sed -n 72,84p=
+  - =git grep -n -i 'search_web' 70a2eb2ca -- crates ah-lib/loops= gives AntiGravity session parsing only.
+
+* Related
+
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea: =ah review changes --agent codex --reviewers dependency-hygiene --dry-run --print-prompts=,
+    then check that the launch command has no =--search= while the prompt demands web verification.

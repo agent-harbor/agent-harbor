@@ -1,0 +1,100 @@
+#+TITLE: A tripped workspace breaker still runs the agents of every task created or fired during the trip
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/handlers/tasks.rs (create_task, create_task_from_body); crates/ah-rest-server/src/scheduled_launch.rs (launch); crates/ah-rest-server/src/spend_dispatch.rs (admit_dispatch)
+  :spec: =specs/Spend-Circuit-Breakers.md= "Workspace-Template Circuit Breaker" (item 6, "The gate")
+  :severity: high
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  - =POST /api/v1/tasks= creates the task and starts its sessions in the
+    same request. The handler's doc says so
+    (=crates/ah-rest-server/src/handlers/tasks.rs:1314@56b0a9b1b7=, =create_task=):
+    "Creates a task (the user's unit of work) and immediately spawns
+    session(s)", and for the default native executor "Creates sessions
+    directly with the designated agent(s)".
+  - =create_task_from_body= (=tasks.rs:1474@56b0a9b1b7=) never measures the
+    workspace breaker. The only caller of =workspace_breaker::measure= on a
+    work path is =spend_dispatch::admit_dispatch=
+    (=crates/ah-rest-server/src/spend_dispatch.rs:1040-1049@56b0a9b1b7=),
+    which runs for =spawnSession=, =ask=, graph nodes, branching and Manager
+    turns (=handlers/sdk.rs:3339=, =handlers/sdk.rs:4581=,
+    =spend_dispatch.rs:1327=). Neither =handlers/tasks.rs=, =admission.rs=
+    nor =executor.rs= references the breaker.
+  - A scheduled task's fire goes through the same function in process:
+    =ScheduledLaunch::launch= calls
+    =crate::handlers::tasks::create_task_from_body=
+    (=crates/ah-rest-server/src/scheduled_launch.rs:134@56b0a9b1b7=). So
+    does an inbound chat message
+    (=crates/ah-rest-server/src/conversation_dispatch.rs:270@56b0a9b1b7=).
+  - So in a workspace whose breaker is =tripped=, a new task's own sessions
+    start and their agents make model requests at once. The proxies' turn
+    gate does not apply the breaker (spec item 6, last paragraph). The
+    breaker refuses nothing of such a task until it makes its first SDK
+    dispatch. A native task never makes one.
+  - The M6 test shows the same thing. =create_workspace_task=
+    (=crates/ah-rest-server/tests/sdk_budget.rs:6018@56b0a9b1b7=) creates
+    the task in the tripped workspace and then calls
+    =settle_startup_sessions= (=sdk_budget.rs:641=). That helper ends the
+    startup sessions the creation already made. The test then asserts only
+    that a later =spawnSession= gets =429=.
+
+* Expected
+  =specs/Spend-Circuit-Breakers.md:892-898@56b0a9b1b7= (§ "Workspace-Template
+  Circuit Breaker", item 6): "Creating a task is not a dispatch, so the
+  breaker never refuses it (operator decision of 2026-11-24, M6-6 (a)).
+  =POST /api/v1/tasks= and a scheduled task's fire, which creates its task
+  the same way (=create_task=), succeed in a tripped workspace: creating a
+  task spends nothing, its first dispatch is refused with the
+  =429 budget_exhausted= below, a scheduled fire is not lost, and the tasks
+  created during a trip run once the breaker admits work again (item 8)."
+
+  The code accepts the task, as the spec says. But it also runs the task at
+  once, so the task spends during the trip. The spec says such a task
+  spends nothing and runs only after the breaker admits work again.
+  =specs/Workspace-Templates.md= § "How the Zero-Human Keys Are Consumed"
+  says the same: "While tripped, no autonomous spend proposal is admitted."
+  A scheduled fire is autonomous work, and its agent runs.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+  The fix needs a decision: either hold a new task's sessions while its
+  workspace breaker is tripped (and start them on re-arm), or refuse the
+  root-session launch with =429 budget_exhausted=, or change the spec to say
+  that a task created during a trip runs its own sessions.
+
+* Related
+  - =milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org= M6, round
+    G1 entry for M6-6 (a): "no code change (=create_task= is not a
+    dispatch)". Its Verification 1 test checks only the later dispatch.
+  - =issues/2026-12-07-no-production-session-has-a-spend-gate-installed-in-its-proxy.org=:
+    the turn gate is not installed for production sessions either, so
+    nothing at all bounds such a task's spend. That issue is about the
+    =[spend]= caps; the breaker is not a turn-gate scope by design.
+  - Searched =issues/= for =breaker=, =tripped=, =root session= with
+    =budget=, and scheduled fires with =breaker=; the claim ledger for
+    =tripped workspace=, =created during a trip= and =scheduled fire=.
+    None found.
+
+* Confirmation
+  Not yet confirmed. Test idea, extending
+  =test_workspace_template_breaker_trips_from_ledger_totals_and_freezes_dispatch=
+  (=crates/ah-rest-server/tests/sdk_budget.rs=):
+  trip the =solo-full-company= workspace's monthly window, then
+  =POST /api/v1/tasks= with a native agent into it and do not call
+  =settle_startup_sessions=. Expected: the task is created and no session
+  of it runs until the window rolls over or an approval raises the ceiling.
+  Actual: =CreateTaskResponse.session_ids= names a started session, and its
+  agent's turns reach the proxy. The same holds for a scheduled task whose
+  payload targets the workspace, fired while it is tripped.
+  Control: the existing assertion that a later =spawnSession= into the
+  tripped workspace gets =429= passes today.

@@ -1,0 +1,73 @@
+#+TITLE: The Slint launcher has no Agents chip in the coding toolbar; the agent selection is only a row in the Options panel
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =crates/ah-background/ui/launcher.slint= (the toolbar =ToolbarChip= row); =crates/ah-background/src/view_model.rs= (task options panel rows, =agent_summary=)
+  :spec: =specs/Slint-Tier1-Launcher-PRD.md= (Required Selectors, "Agents"); =specs/Design-System/Slint-Tier1-Launcher-Design-Brief.md= (Required Screens, "Coding task launcher")
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  In coding mode the toolbar shows two chips
+  (=crates/ah-background/ui/launcher.slint:1077-1093=):
+  - =ToolbarChip { text: root.workspace-label; ... }= (Workspace), and
+  - =ToolbarChip { text: "Manager · " + root.manager-label; ... }= (the
+    manager model).
+
+  There is no chip for the agents. The agent selection is a row of the Task
+  Options panel, =PanelRowView::new("agents", "Agents", PanelRowKind::Navigate)
+  .value(self.agent_summary().0)= (=crates/ah-background/src/view_model.rs:2730-2731=),
+  reached through the Options button (=launcher.slint:1118-1125=, which also
+  marks itself active while the =agents= panel is open).
+
+  The Manager chip is not one of the PRD's required selectors.
+
+  Severity: low. The agents are still reachable through Options and =@agent=
+  mentions; the toolbar does not show which agents and counts a launch will
+  use.
+
+* Expected
+
+  =specs/Slint-Tier1-Launcher-PRD.md:358-365= (Required Selectors): "These
+  choices must be reachable from the keyboard. They live in the toolbar, the
+  options panel, or prompt sigils ... *Agents*: toolbar chip and agents
+  picker (default selection with counts), or =@agent= / =@agent*N= mentions for
+  one task."
+
+  =specs/Design-System/Slint-Tier1-Launcher-Design-Brief.md:16=: "*Coding
+  task launcher*: the composer with the agents chip, =@=/=/= autocomplete,
+  mention chips, the agents picker, and the options panel ...".
+
+  So the coding toolbar should carry an Agents chip that shows the default
+  selection with counts and opens the agents picker. If the Manager chip is
+  meant to stay, the PRD should list it.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git show origin/agents:crates/ah-background/ui/launcher.slint | sed -n 1077,1125p=.
+  - =git show origin/agents:crates/ah-background/src/view_model.rs | sed -n 2725,2732p=.
+  - Inferred from source, not measured.
+
+* Related
+
+  - =milestones/2026-11-18-Slint-Tray-and-Launcher.milestones.org= (the
+    launcher plan; no item for a toolbar Agents chip was found).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Reproduction: open the launcher in coding mode; no toolbar chip names
+    the selected agents or their counts.
+
+  - Test idea: a view-model test that, in coding mode, asserts the toolbar
+    chip list contains an =agents= chip whose text is =agent_summary().0= and
+    whose click opens the =agents= panel.

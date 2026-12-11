@@ -1,0 +1,47 @@
+#+TITLE: ah vm build has no --verbose for the per-stage invalidation log its spec describes
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/vm/recipe.rs= (=VmBuildArgs=, =run_vm_build=)
+  :spec: =specs/CLI/vm.md= § ah vm build (SC4), =--from-stage=, lines 187-199 @0abed1535a
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =VmBuildArgs= (=crates/ah-cli/src/vm/recipe.rs:252@0abed1535a=) has no
+  =--verbose=, and neither does the top-level =Cli= (its logging flags are
+  =--log-level= etc.). =run_vm_build= sets =BuildOptions { verbose: false, … }=
+  unconditionally (line 948), so the driver's per-stage "invalidated" logging
+  cannot be turned on from the command line. =ah vm build --from-stage K
+  --verbose= is a clap error.
+
+* Expected
+
+  =specs/CLI/vm.md:187-199@0abed1535a= (=--from-stage <NAME>=): "… the chain is
+  surfaced via =BuildOutcome::stage_cache_keys= so =ah vm inspect= can render
+  it; with =--from-stage K --verbose= each stage logs whether its key was
+  treated as invalidated."
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading: =sed -n 250,290p crates/ah-cli/src/vm/recipe.rs=
+  (no =verbose= field); =grep -n 'verbose: false' crates/ah-cli/src/vm/recipe.rs=
+  (lines 948 and 5131).
+
+* Related
+
+  None found.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah vm build --from-stage deps --verbose= → "unexpected argument '--verbose'".

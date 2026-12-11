@@ -1,0 +1,79 @@
+#+TITLE: Themes.md and app.css differ in 2 small colour details: THM-7's popup edges in three themes, and Figma Clean's lightbox accent
+# cspell:ignore lightbox neoncyan
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =specs/Design-System/Themes.md= (THM-7 table); =webui/app/src/app.css= (=--border-popup=, =--overlay-accent=, =:root.light=, =.overlay-chrome=); =webui/app/src/components/task-details/FeedbackFullScreen.tsx=
+  :spec: =specs/Design-System/Themes.md= THM-7 (Token values), THM-4 (the lightbox bullet)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  - [ ] *THM-7 =--border-popup= is stale in three themes.* The table row
+    (=Themes.md:266=) gives =dark= =#5a6e9a=, =fjord= =#8590a8= and =onyx=
+    =#7a8396=. The code has =#6579a7= (=webui/app/src/app.css:398=),
+    =#8b96b0= (=:846=) and =#7f88a0= (=:966=). The values changed in commit
+    =749e0f4b7= ("popup edge never weaker than the control edge"), and
+    =specs/Design-System/WebUI/modals-and-popups.md:72= already quotes the
+    dark =#6579a7=. The other THM-7 cells (37 rows by 11 themes) match the
+    code.
+  - [ ] *Figma Clean's lightbox accent is Neon Cyan's cyan.* Every added
+    theme sets its own =--overlay-accent= (=app.css:753, 873, 993, 1114,
+    1235, 1356, 1476, 1596, 1716=). =:root.light= (=app.css:483-624=) does
+    not, so the Figma Clean lightbox inherits =--overlay-accent: #8ff5ff;=
+    from =:root= (=app.css:465=). The lightbox reads it for its selected
+    candidate and main buttons (=FeedbackFullScreen.tsx:104,106=) and, through
+    =.overlay-chrome= (=app.css:2875-2885=, =--brand-primary:
+    var(--overlay-accent)=), for the segmented controls on its bar
+    (=FeedbackFullScreen.tsx:322=). The other light themes use a blue
+    (=solar-light= =#4aa3e3= at =:1476=, =daylight= =#54aeff= at =:1716=).
+
+  Severity: low. A stale table cell and one off-theme accent; nothing is
+  unreadable.
+
+* Expected
+
+  - =Themes.md:246-248= (THM-7): "The key tokens of every theme (the full
+    set: the theme's block in app.css)." The table cells should equal the
+    code: =#6579a7=, =#8b96b0=, =#7f88a0=.
+  - =Themes.md:147-148= (THM-4): "The lightbox draws dark in every theme from
+    the theme's =--overlay-*= tokens (its accent the theme's)." For =light=
+    that is a blue in Figma Clean's family, not the Neon Cyan cyan.
+
+  The comment above =--overlay-scrim= (=app.css:449-451=, POP-28) says the
+  overlay tokens are "never redefined by the light theme". So POP-28 and THM-4
+  disagree for =light=. Either =:root.light= sets its own =--overlay-accent=
+  (a blue that keeps 3:1 on the scrim), or THM-4 names the light exception.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git grep -n -e '--border-popup:' origin/agents -- webui/app/src/app.css=
+    against =Themes.md:266=.
+  - =git grep -n -e '--overlay-accent' origin/agents -- webui/app/src/app.css=
+    has no line between 483 and 624.
+  - Inferred from source, not measured.
+
+* Related
+
+  - =issues/2026-12-10-theme-dark-neoncyan-md-still-lists-the-pre-fix-token-values-and-glow-and-blur-effects-the-webui-does-not-use.org=
+  - =issues/2026-12-10-theme-light-figma-md-still-lists-the-pre-fix-token-values-and-names-figma-as-the-light-themes-source-of-truth.org=
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Reproduction: open the feedback lightbox with =?theme=light=; the
+    selected candidate and the segmented controls on the bar are cyan.
+
+  - Test idea: a test in =theme-contrast.test.ts= that, for every theme,
+    asserts =--overlay-accent= resolved in that theme differs from the
+    =dark= value unless the theme is =dark=; and a parse of the THM-7 table
+    against each theme block.

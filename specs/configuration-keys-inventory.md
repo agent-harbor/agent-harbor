@@ -949,6 +949,10 @@ Configuration keys:
 - `supervision.report-spool-retention` (duration, default `7d`; scope `host`; no flag) - Age
   after which rehydration removes an undelivered spool of a terminal session (manager
   decision 2026-11-26, not yet seen by the operator)
+- `supervision.retain-one-off-keys` (boolean, default `true`; scope `host`; no flag) - The permit
+  to hold a launch's one-off provider key in the vault for recovery; admin-pinnable (operator
+  decision 2026-12-10; Agent-Session-Supervision.md §3.1 rule 3). Not yet read by any crate
+  (M4 deliverable 10)
 - `supervision.recovery-max-attempts` (integer, default `3`; scope `host`; no flag) - Automatic
   recovery attempts in a row before recovery is blocked (Agent-Session-Supervision.md SS-19),
   1 to 20 (bounds proposed by sup-recover; the operator approved the defaults on 2026-12-09)
@@ -1164,6 +1168,8 @@ and every security-critical key matches a row (tested by `config-core`'s
 | `fleet-followers`                                   | `invocation`      | —                                               | —           | —          |
 | `fleetctl`                                          | `invocation`      | —                                               | —           | —          |
 | `keymap`                                            | `invocation`      | —                                               | —           | —          |
+| `l10n`                                              | `invocation`      | — (host files only)                             | —           | —          |
+| `locale`                                            | `invocation`      | —                                               | —           | —          |
 | `multiplexer-navigation`                            | `invocation`      | —                                               | —           | —          |
 | `session-viewer`                                    | `invocation`      | —                                               | —           | —          |
 | `terminal-multiplexer`                              | `invocation`      | —                                               | —           | —          |

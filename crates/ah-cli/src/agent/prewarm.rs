@@ -298,7 +298,14 @@ pub struct PreWarmer<C: Clock> {
     warm_pool: Arc<dyn WarmPool>,
     clock: C,
     config: PreWarmConfig,
+    /// The pre-warm job's lease store and this replica's node id, when the
+    /// job runs under a singleton lease (FHA-M8): every claim, which gates a
+    /// cloud create, is then fenced on the term the replica holds.
+    fence: Option<(ah_local_db::SingletonLeaseStore, String)>,
 }
+
+/// The pre-warm job's name in `singleton_leases`.
+pub const PREWARM_JOB: &str = "prewarm";
 
 impl<C: Clock> PreWarmer<C> {
     /// Construct a pre-warmer over a pool, a substrate warm pool, an injected
@@ -314,7 +321,15 @@ impl<C: Clock> PreWarmer<C> {
             warm_pool,
             clock,
             config,
+            fence: None,
         }
+    }
+
+    /// Fence every claim on the pre-warm job's lease held by `node_id`
+    /// ([`Self::tick_as`]; `ah_local_db::PrewarmClaimStore::claim_fenced`).
+    pub fn with_fence(mut self, leases: ah_local_db::SingletonLeaseStore, node_id: String) -> Self {
+        self.fence = Some((leases, node_id));
+        self
     }
 
     /// `true` when a task firing at `fire_at` is inside the lead window for
@@ -332,6 +347,18 @@ impl<C: Clock> PreWarmer<C> {
     /// `(scheduled_task_id, fire_at)`), so calling `tick` repeatedly inside
     /// the lead window does not stand up duplicate capacity.
     pub async fn tick(&self) -> Result<Vec<WarmRequest>, String> {
+        self.tick_as(None).await
+    }
+
+    /// [`Self::tick`] as the holder of the pre-warm job's lease at `term`.
+    /// With a fence ([`Self::with_fence`]) and a term, each claim is written
+    /// only while that term still holds the lease; once a claim is refused the
+    /// replica has lost the job, and the pass stops without warming anything
+    /// more.
+    pub async fn tick_as(
+        &self,
+        term: Option<ah_local_db::LeaseTerm>,
+    ) -> Result<Vec<WarmRequest>, String> {
         let now = self.clock.now();
         let store = ScheduledTasksStore::new(&self.pool);
         let tasks = store
@@ -355,9 +382,35 @@ impl<C: Clock> PreWarmer<C> {
             // no warm instance and create one each. A later tick finds the
             // claim and skips without asking the cloud again.
             let claims = ah_local_db::PrewarmClaimStore::new(&self.pool);
-            match claims.claim(&warm_key, &task.org_id).await {
-                Ok(true) => {}
-                Ok(false) => continue,
+            let claimed = match (&self.fence, term) {
+                (Some((leases, node_id)), Some(term)) => {
+                    let token = ah_local_db::FencingToken {
+                        job: PREWARM_JOB.to_string(),
+                        node_id: node_id.clone(),
+                        term,
+                    };
+                    claims.claim_fenced(leases, &token, &warm_key, &task.org_id).await.map(
+                        |outcome| match outcome {
+                            ah_local_db::FencedClaim::Claimed => Some(true),
+                            ah_local_db::FencedClaim::AlreadyClaimed => Some(false),
+                            ah_local_db::FencedClaim::Fenced => None,
+                        },
+                    )
+                }
+                _ => claims.claim(&warm_key, &task.org_id).await.map(Some),
+            };
+            match claimed {
+                Ok(Some(true)) => {}
+                Ok(Some(false)) => continue,
+                Ok(None) => {
+                    warn!(
+                        scheduled_task_id = %task.id,
+                        term = term.map(|t| t.0),
+                        "M7: this replica no longer holds the pre-warm lease at its term; \
+                         stopping the pass"
+                    );
+                    break;
+                }
                 Err(e) => {
                     warn!(
                         scheduled_task_id = %task.id,
@@ -447,19 +500,26 @@ pub fn spawn_prewarmer<C: Clock + Send + Sync + 'static>(
     gate: crate::daemon::replica::SingletonGate,
 ) -> tokio::task::JoinHandle<()> {
     let prewarmer = PreWarmer::new(pool, warm_pool, clock, config);
+    // FHA-M8: with peers, every claim is fenced on the term this replica
+    // holds the job at; a single node needs no fence.
+    let prewarmer = match gate.fence() {
+        Some((leases, node_id)) => prewarmer.with_fence(leases, node_id),
+        None => prewarmer,
+    };
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
-            // FHA-M8 (G5): one hub replica at a time pre-warms.
-            if gate.held().is_none() {
+            // FHA-M8 (G5): one hub replica at a time pre-warms, and its
+            // claims carry the term it holds the job at.
+            let Some(term) = gate.held() else {
                 continue;
-            }
+            };
             // A whole-tick failure (e.g. the scheduled-tasks query failed) is
             // non-fatal: log + continue so a transient DB hiccup never kills the
             // loop. Per-task warm failures are already swallowed inside `tick`.
-            match prewarmer.tick().await {
+            match prewarmer.tick_as(Some(term)).await {
                 Ok(warmed) if !warmed.is_empty() => {
                     info!(
                         count = warmed.len(),

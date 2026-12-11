@@ -1,0 +1,63 @@
+#+TITLE: The screen archive's chunk header leaves each chunk's entry count in plaintext
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-screen-archive/src/chunk.rs (ChunkHeader)
+  :spec: =specs/Screen-Activity-Archive.md= "Layer 3: storage"
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =ChunkHeader= (=crates/ah-screen-archive/src/chunk.rs:52@421bab188b=) is
+  written in plaintext before the sealed body. It holds the fields that the
+  spec lists, plus two more:
+  - =pub trust_mode: String= (=chunk.rs:59@421bab188b=);
+  - =pub entry_count: u32= (=chunk.rs:71@421bab188b=), "How many entries the
+    sealed body holds".
+  The module doc (=chunk.rs:15@421bab188b=) names the trust mode in the
+  header and then says "Nothing else is in plaintext", but it does not list
+  =entry_count=.
+
+* Expected
+  =specs/Screen-Activity-Archive.md:564@421bab188b= ("Layer 3: storage"):
+  "Chunks are append-only files with a small plaintext header: format
+  version, archive id, time range, chunk sequence number and a hash of the
+  previous chunk ... Nothing else is in plaintext." Line 584 accepts only
+  this leak: "chunk sizes and times reveal how much activity there was and
+  when, not what it was".
+
+  An entry is one screen change. With the count in plaintext, anyone who
+  holds the chunk files without the key can read how many screen changes
+  happened in each chunk's time range. That is more than the accepted
+  "how much activity". The trust mode is less of a leak, because the
+  archive directory already carries its name. Either the spec should list
+  both fields, or the header should drop =entry_count= and keep it inside the
+  sealed body.
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  None found. Searched =issues/= for "entry_count", "chunk header" and
+  "plaintext header". The plaintext-header deliverable of SDS16
+  (=milestones/2026-10-16-Sensitive-Data-Sources.milestones.org=) lists the
+  entry count among the header's fields but does not compare it with the
+  spec's list.
+
+* Confirmation
+  Not yet confirmed. Write a chunk with =ChunkWriter= and read the
+  first =u32 header_len= bytes after the length prefix. Expected: only the
+  fields the spec lists. Actual: the JSON also has
+  ="trust_mode":"personal"= and ="entry_count":N=. As a test in
+  =crates/ah-screen-archive= this asserts that every plaintext header key is
+  one the spec's list names, and fails today on =entry_count=. Control: the
+  same parsed header holds the spec-listed fields (format version, archive id,
+  time range, sequence number, previous-chunk hash), so the test reads the
+  header correctly and fails only on the field the spec does not list.

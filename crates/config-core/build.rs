@@ -103,11 +103,22 @@ mod schema {
         pub log_level: Option<String>,
         pub terminal_multiplexer: Option<String>,
         pub editor: Option<String>,
+        /// The interface language: a BCP 47 tag or `auto` (specs/Localization.md).
+        pub locale: Option<String>,
+        /// `[l10n]` (specs/Localization.md § Catalog providers).
+        pub l10n: Option<L10nSection>,
         pub service_base_url: Option<String>,
         /// Deprecated alias of `workspace-tools.terminal` (`tui-user-shell`):
         /// the terminal workspace tool's command when `workspace-tools.terminal`
         /// is unset; an explicit `workspace-tools.terminal` wins.
         pub tui_user_shell: Option<String>,
+    }
+
+    /// `[l10n]` (mirrors `ah_config_types::ui::L10nSection`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct L10nSection {
+        pub dir: Option<String>,
     }
 
     /// Minimal repo section for schema generation

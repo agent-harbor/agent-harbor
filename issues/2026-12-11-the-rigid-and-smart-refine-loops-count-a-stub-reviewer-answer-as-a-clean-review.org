@@ -1,0 +1,80 @@
+#+TITLE: The rigid and smart refine loops count a stub reviewer answer as a clean review, because only the native =--review-only= tool has the 400-character check
+# cspell:ignore ZITADEL
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: ah-lib/loops/refinement.ts (dispatchReview, runRefinementRound)
+  :spec: =specs/Spec-Writing.md= "Round artifacts and the decision record"; "Failure modes (each observed, each to avoid)"
+  :severity: medium
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  =ah spec refine --loop rigid= and =--loop smart= run the TypeScript round
+  (spec.rs:1525-1527@56b0a9b1b7 routes both to =run_fixed_loop_via_engine=;
+  =refinementLoopScript= picks =rigid/spec-refine.js= or =smart/spec-refine.js=).
+  Its review dispatch accepts any non-empty answer that is on topic:
+  - =askOne= keeps the first result whose content is not empty after trimming
+    (ah-lib/loops/ask.ts:149-151@56b0a9b1b7).
+  - =dispatchReview= (ah-lib/loops/refinement.ts:438-476@56b0a9b1b7) returns
+    the answer as soon as =reviewIsOnTopic(content, topic)= is true (:464).
+    There is no length or echo check.
+  - =reviewIsOnTopic= returns true for any answer that names no =.md= file
+    (packages/workflow-sdk/src/guardrails.ts:475@56b0a9b1b7:
+    =if (referencedFiles.size === 0) return true;=).
+  - The triage of that answer is asked for ={"findings": [...]}=; for an answer
+    with no findings the well-formed reply is ={"findings": []}=, which
+    =runRefinementRound= counts as read and clean (refinement.ts:777-778:
+    =readReviewers.add(reviewer.key); if (outcome.accepted.length === 0) cleanReviewers.add(reviewer.key);=).
+
+  So an exit-0 stub such as =(1)= or =ZITADEL= is recorded in =:reviewers:=
+  as a clean reviewer and advances the convergence gate.
+
+  The native review sub-tool does have the check: =MIN_REVIEW_CHARS = 400=
+  (crates/ah-cli/src/spec.rs:4297@56b0a9b1b7) and
+  =review_substance_shortfall= (:4317), applied in =query_reviewer_with_retry=
+  (:4258), which records such a reviewer as unreadable. Nothing in ah-lib/loops
+  or packages/workflow-sdk/src has an equivalent (searched for "400", "stub",
+  "substance", "too short").
+
+* Expected
+  specs/Spec-Writing.md:183-188@56b0a9b1b7 ("Round artifacts and the decision
+  record"): "A reviewer answer shorter than a review with its mandatory sections
+  can be (400 characters) is not a verdict. Chat automation has returned exit-0
+  answers that were a citation chip or a single code span; sent on to triage,
+  such an answer reads as "nothing to report". The review sub-tool re-asks once,
+  then records the reviewer as unreadable: it is omitted from =:reviewers:= and
+  the round can not certify anything through it."
+
+  :984-986 ("Failure modes"): "*Counting an unreadable answer as a clean one* —
+  whether it is a triage answer, a reviewer's verdict, or a frame-challenge lens."
+
+  The fixed loops are the ones whose stop IS the gate (ai-workflow.md:457-460),
+  so this is where a false clean reviewer matters most.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  - Commit 6641b7ebe2 (2026-10-20) added the 400-character rule to the native
+    =--review-only= path only.
+  - The native path asks up to =REVIEW_ATTEMPTS = 3= times (spec.rs:4304), where
+    the spec says "re-asks once"; minor, not filed separately.
+  - Searched issues/ for "stub", "400", "too short", "unreadable reviewer": none.
+
+* Confirmation
+  Not yet confirmed. Test idea (ah-lib/tests, mocked =ask=): run
+  =executeRigidLoop= with two reviewers whose review answer is the string
+  =(1)= and whose triage answer is ={"findings": []}=, over a ledger whose history
+  already has one round with findings and one clean round. Expected: both
+  reviewers unreadable, no clean round recorded, no convergence. Actual: the round
+  records =:reviewers: a, b= with =:new_must_fix_count: 0=, and the subsystem
+  can reach =:status: completed=. Control: the same run with review answers
+  over 400 characters and the same empty triage is correctly recorded clean,
+  so the test fails only on the length rule.

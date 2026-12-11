@@ -1,0 +1,56 @@
+#+TITLE: LTV-AREQ6 says the LLM view's keys are shared with the TUI, but the spec's own TUI key table and the TUI differ, and g means opposite things
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/LLM-Traffic-Visualizer.md= (LTV-AREQ6, § Terminal UI and command), =webui/app/src/components/llm-traffic/traffic-keys.ts=, =crates/ah-tui/src/llm_traffic/app.rs=
+  :severity: low
+  :classification: CONTRADICTS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  webui/app/src/components/llm-traffic/traffic-keys.ts:5-7@455b516656 says
+  the keys are "shared with the terminal view's: one table ... so the two never
+  disagree". The TUI does not use that table. Its key handler
+  (crates/ah-tui/src/llm_traffic/app.rs:601-690) binds =g= / =Home= to the first
+  row (:683), =G= / =End= to the last row (:686) and =o= to opening the WebUI
+  (:640). Digits pick from =Tab::ALL= (:46-52): Conversation, Request, Response,
+  Timing, Terminal. It has no =J= / =K=, =n= / =N=, =z=, =c= or =T=. So =g=
+  means "first exchange" in the TUI and "jump to the GUI" in the WebUI.
+
+* Expected
+
+  The spec contradicts itself:
+  - specs/LLM-Traffic-Visualizer.md:518@0abed1535a "LTV-AREQ6: Keyboard first,
+    shared with the TUI"; :524 "=1=–=6= pick a tab"; :528 "=g= and =T= jump to
+    the GUI and the TUI".
+  - :645 (§ Terminal UI and command, key table) "=1= – =5= switch detail tabs
+    (5 is the terminal at the exchange)", with a different key set.
+  - :476 "The tabs, keyed =1=–=7=" against :524's =1=–=6= (key 7, Events, is
+    itself unbuilt).
+  The spec should say which keys the two views share, and the TUI table and
+  LTV-AREQ6 should agree on them, in particular on =g=.
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged when re-checked at 455b516656 (code read, not run).
+  The WebUI keyboard test and the ah-tui key tests each check their own view; neither checks
+  the other.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. By reading: the cited lines at 0abed1535a show LTV-AREQ6 (:518-528)
+  calling the keys shared with the TUI and making =1=–=6= tabs and =g= a jump to the GUI,
+  while the TUI key table (:645) has =1= – =5= and the TUI binds =g= to the first row;
+  expected: one shared key set that both the spec's TUI table and LTV-AREQ6 state. Once the
+  shared set is chosen, a check can compare the keys in
+  =webui/app/src/components/llm-traffic/traffic-keys.ts= with the TUI's bindings in
+  =crates/ah-tui/src/llm_traffic/app.rs= and fail on any shared key bound differently (today
+  =g=). Control: =o= / opening the GUI from the TUI is bound today and is not in conflict.
