@@ -2157,8 +2157,9 @@ therefore never answers "write it yourself" to a `QueueWrite`:
   `{"outcome": "refused", "kind": "failed", "replaces": "unsupported", ...}`).
   The viewer still sees `failed` and never falls back. A reader that counts
   version skew apart from failures uses `replaces`: an `unsupported` or
-  `unsupported_version` there is a hub daemon older than the viewer (hub-ha,
-  2026-12-10). Every other reply omits the field, and a reply without it
+  `unsupported_version` there is a hub daemon older than the viewer, which
+  only an upgrade of the hub resolves, not a failure to retry or report as
+  one. Every other reply omits the field, and a reply without it
   decodes as before, so it is additive on the wire. The daemon logs each such
   write at `warn`: it is dropped, and a `not_admitted` one (a newer viewer's
   event kind) is delivered only once the hub runs that viewer's version. No

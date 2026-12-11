@@ -739,7 +739,8 @@ and reaper read (§4):
   `resource_intents` or `resource_branches` row.
 - A single-owner PostgreSQL REST server given no host ledger refuses those
   writes before anything is allocated. It never falls back to the hub's
-  database (hub-ha, 2026-12-10).
+  database: a configuration that left out the host ledger would otherwise
+  put the intents where the reconciler never looks, with nothing to show it.
 - A REST server whose own database is SQLite (a SQLite host, a standalone
   server, tests) keeps its ledger in that database. A hosted server keeps it
   in PostgreSQL as described above.
