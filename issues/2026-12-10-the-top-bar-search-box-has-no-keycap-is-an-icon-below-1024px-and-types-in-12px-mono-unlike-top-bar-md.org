@@ -1,0 +1,85 @@
+#+TITLE: The top bar's search box has no keycap, is an icon below 1024 px and types in 12 px mono, unlike top-bar.md
+# cspell:ignore Keycap keycap keycaps recognisability
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/shared/src/components/task-details/SessionSearchBox.tsx= (=SessionSearchBox=), =webui/shared/src/components/task-details/HistorySearch.tsx= (=HistorySearch=), =webui/shared/src/lib/session-search-results.ts= (=searchBoxPlaceholder=), =webui/shared/src/components/task-details/PageTopBar.tsx= (=TopBarSearch=, unused)
+  :spec: =specs/Design-System/WebUI/top-bar.md= TOP-25, TOP-27, TOP-37, TOP-38, TOP-43 (§ 2.10 Search and its completion dropdown, § 4 Typography)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  Every page draws =SessionSearchBox= in the bar: =webui/app/src/components/layout/Navbar.tsx:105=,
+  =webui/app/src/pages/home/HomePageView.tsx:446=,
+  =webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1376= and
+  =webui/app/src/components/browse-page/BrowsePageFrame.tsx:71= (all @70a2eb2cae). top-bar.md
+  names =TopBarSearch= instead (=top-bar.md:14-15=). =TopBarSearch=
+  (=webui/shared/src/components/task-details/PageTopBar.tsx:177-434=) is still exported, but no
+  page mounts it; only its unit test and =webui/app/src/stand-ins/search.ts= use it.
+
+  The shipped box differs from the spec in five points:
+
+  - Width. =SessionSearchBox.tsx:255=: =class="group w-7 transition-[width] focus-within:w-56 lg:w-72 …"=.
+    Below 1024 px the box is a 28 px icon that grows to 224 px only while focused.
+  - Keycap. Neither =SessionSearchBox.tsx= nor =HistorySearch.tsx= renders a =kbd=. The
+    shortcut is only in the wrapper's =title= (=keysTitle()=, =SessionSearchBox.tsx:235-243=).
+  - Placeholder and scope. =searchBoxPlaceholder()= (=session-search-results.ts:326-329=) gives
+    "Search <kinds>… Type ? for help". On the shell, home and index pages the kinds are
+    Conversations and Sessions (=webui/app/src/components/sidebar/tree-search.ts:60=,
+    =session-search-results.ts:260=). Specs and tasks are not sources there.
+  - Input text. =HistorySearch.tsx:316=: =font-mono text-xs= (12 px mono).
+  - Dropdown width. =SessionSearchBox.tsx:291=: =w-[32rem]= (512 px).
+
+  Severity: medium. The search on every page looks and reads unlike its spec;
+  the brief and HSS4 now disagree on which box is meant.
+
+* Expected
+
+  =specs/Design-System/WebUI/top-bar.md@70a2eb2cae=:
+
+  - TOP-25 (=:437-445=): "A text box 28 px tall, 160 px wide (288 px from =lg=) … the placeholder
+    'Search specs, tasks, sessions…' at AA, and a =⌘K= / =Ctrl K= keycap at 11 px".
+  - TOP-27 (=:448-449=): "a dropdown anchored below the box, right-aligned to it, 448 px wide".
+  - TOP-37 (=:516-519=): at 900 px "the 160 px search"; TOP-38 (=:520-521=): at 1280 px "search
+    288 px with its keycap".
+  - TOP-43 (=:567-571=): the search input is 13 px; "Mono only for the branch name, commit ids,
+    commands and keycaps".
+  - Workflow 5 (=:44-45=): "Search specs, tasks and sessions with ⌘K / Ctrl+K".
+
+  The other side: =specs/Hub-Synced-Session-Search.md= § "The search box (HSS4)" (=:169-201=,
+  marked "Proposed … for the operator's review") says the box replaced =TopBarSearch= on these
+  pages and ends its placeholder with "Type ? for help". HSS4 says nothing about the keycap,
+  the width below =lg=, the input font or the dropdown width. So the keycap, the 160 px box,
+  the 13 px sans input and the 448 px dropdown are still owed. The spec should then name
+  =SessionSearchBox= and the scope it really has, and the unused =TopBarSearch= should go
+  (README "no alternative implementations").
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git grep -n '<SessionSearchBox\|<TopBarSearch' origin/agents -- webui= lists the four
+    =SessionSearchBox= mounts and no =TopBarSearch= mount.
+  - =grep -n kbd= over =SessionSearchBox.tsx= and =HistorySearch.tsx= finds nothing.
+  - Inferred from source, not measured.
+
+* Related
+
+  - =milestones/2026-11-23-Hub-Synced-Session-Search.milestones.org:518-523= (the replacement of
+    =TopBarSearch=).
+  - =specs/Design-System/WebUI/spec-audit.md:156= (TOP-25 recognisability, spec side only).
+  - =issues/2026-12-10-top-bar-md-still-describes-fixed-defects-as-current.org=
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea: in the =shell-top-bar--search-completions= story at 1280 px, expect
+    =[data-testid=session-search] kbd= to exist and the box to be 288 px wide; at 900 px expect
+    160 px without focus. Expect the input's computed =font-family= to be the UI sans.

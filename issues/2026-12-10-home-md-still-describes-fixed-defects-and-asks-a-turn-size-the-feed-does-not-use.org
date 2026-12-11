@@ -1,0 +1,76 @@
+#+TITLE: home.md still describes fixed defects as current and asks for a turn size the feed does not use
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =specs/Design-System/WebUI/home.md= (spec text); checked against =webui/app/src/pages/home/HomePageView.tsx=, =webui/app/src/components/sidebar/WorkspaceSidebar.tsx=, =webui/shared/src/components/task-details/ComposerField.tsx=, =webui/app/src/app.css=
+  :spec: =specs/Design-System/WebUI/home.md= HOME-8, HOME-20, HOME-25, HOME-29, HOME-36, HOME-37, HOME-41; =specs/Design-System/WebUI/activity-feed.md= FEED-66
+  :kind: stale
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  Each item can be corrected and ticked off on its own. All lines @70a2eb2cae.
+
+  Stale "current … fails" notes:
+
+  - [ ] *HOME-8* (=home.md:93-98=): "(current ≈ 370 px — fails)". On a new conversation the composer
+    is centred right under the intro and docks once the conversation exists
+    (=webui/app/src/pages/home/HomePageView.tsx:556-560=).
+  - [ ] *HOME-20* (=:153-155=): "the reason uses =text-amber-300= 12 px". No =amber-300= class is left
+    in =webui/app/src= or =webui/shared/src=. (Where the reason is shown still differs; filed
+    separately.)
+  - [ ] *HOME-25* (=:185-190=): "(current: both — fails, it makes something up)" and "red-300-ish on
+    pink". The tree shows "Unavailable." instead of "No conversations yet." when its read failed
+    (=webui/app/src/components/sidebar/WorkspaceSidebar.tsx:1043-1046=, =:1074=), and error text uses
+    the status tokens.
+  - [ ] *HOME-29* (=:204-206=): "(current text names 'the ux-changes track' — internal jargon, fails)".
+    No such text is left outside the inbox stand-in's sample titles
+    (=webui/app/src/stand-ins/inbox.tsx:51-52=).
+  - [ ] *HOME-37* (=:238-240=): "(current 11 px mono — fails …)". The composer's field is
+    =font-manrope text-(length:--content-prose-size)= (=webui/shared/src/components/task-details/ComposerField.tsx:202=),
+    14 px (=webui/app/src/app.css:2082=).
+  - [ ] *HOME-41* (=:252-253=): "not Tailwind palette classes (=amber-300=, =sky-300=, =red-300= today)".
+    No palette class is left in =webui/app/src/pages/home=.
+
+  A size that disagrees with the feed:
+
+  - [ ] *HOME-36* (=:236-237=): "Turn text 15–16 px / 1.55 sans". The turns are drawn by the activity
+    feed (=home.md:109-117=, "The conversation is drawn by the agent activity feed itself"), whose
+    FEED-66 sets "message prose: 14 px (15 px allowed), line height 1.5–1.6"
+    (=specs/Design-System/WebUI/activity-feed.md:554-556=). The code uses 14 px
+    (=--content-prose-size: 14px=, =app.css:2082=), which fails HOME-36. One of the two should change;
+    since home.md says the turns are the feed's rows, the proposal is that HOME-36 defers to FEED-66.
+
+  Severity: low. Spec text; reviewers fail the page for defects it no longer
+  has.
+
+* Expected
+
+  The brief states only what must hold, and it agrees with the feed brief it builds on.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git grep -n -E '(text|bg|border)-(amber|sky|red)-[0-9]{3}' origin/agents -- webui/app/src/pages/home=
+    finds nothing.
+  - Read the lines above at =70a2eb2cae=. Inferred from source, not measured.
+
+* Related
+
+  - =issues/2026-12-10-the-home-page-differs-from-home-md-in-four-small-details.org=
+  - =issues/2026-12-10-home-md-sets-tree-skeleton-rows-to-34px-where-left-sidebar-md-sets-32px.org=
+    and =issues/2026-12-10-left-sidebar-md-captures-list-the-removed-mock-banner-story.org= (audit
+    ah-ds-a: other home.md text; the latter covers the stale "14 stories" count).
+
+* Confirmation
+
+  Not yet confirmed. No program run can demonstrate this: it is documentation
+  text the code has moved past. It is confirmed by an independent reader
+  re-checking the quotes in * Observed against the cited code at the current
+  tip, and closed by the edit to the document.

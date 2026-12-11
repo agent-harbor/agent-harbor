@@ -223,6 +223,16 @@ pub enum ServerError {
         retry_after_secs: u64,
     },
 
+    /// A task creation whose one-off LLM provider key cannot be held because
+    /// the vault is locked (Agent Session Supervision §3.1 rule 3;
+    /// `specs/REST-Service/API.md` § "Create Task / Session: a one-off
+    /// provider key"): `423 Locked`, problem type `…/errors/vault-locked`
+    /// and `code: "vault-locked"`, the detail the unlock message
+    /// ([`crate::session_credentials::locked_vault_refusal`], which holds no
+    /// secret). Nothing of the task was created.
+    #[error("{0}")]
+    VaultLocked(String),
+
     #[error("Rate limited")]
     RateLimited,
 
@@ -826,6 +836,13 @@ impl ServerError {
                 detail: "Internal server error".to_string(),
                 errors: Default::default(),
             },
+            ServerError::VaultLocked(detail) => ProblemDetails {
+                problem_type: VAULT_LOCKED_PROBLEM_TYPE.to_string(),
+                title: "Vault locked".to_string(),
+                status: Some(StatusCode::LOCKED.as_u16()),
+                detail: detail.clone(),
+                errors: Default::default(),
+            },
             ServerError::RateLimited => ProblemDetails {
                 problem_type: "https://docs.example.com/errors/rate-limited".to_string(),
                 title: "Rate Limited".to_string(),
@@ -1141,6 +1158,25 @@ impl IntoResponse for ServerError {
             )
                 .into_response();
         }
+        // The vault-locked refusal: the problem document with the stable
+        // code as an RFC 9457 extension member, served as
+        // `application/problem+json` (https://www.rfc-editor.org/rfc/rfc9457).
+        if let ServerError::VaultLocked(_) = &self {
+            let mut body =
+                serde_json::to_value(self.to_problem()).unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(fields) = body.as_object_mut() {
+                fields.insert("code".to_string(), VAULT_LOCKED_CODE.into());
+            }
+            return (
+                StatusCode::LOCKED,
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("application/problem+json"),
+                )],
+                Json(body),
+            )
+                .into_response();
+        }
         if let ServerError::InspectionInProgress { retry_after_secs } = &self {
             let mut body =
                 serde_json::to_value(self.to_problem()).unwrap_or_else(|_| serde_json::json!({}));
@@ -1162,6 +1198,19 @@ impl IntoResponse for ServerError {
         let status = StatusCode::from_u16(problem.status.unwrap_or(500))
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         (status, Json(problem)).into_response()
+    }
+}
+
+/// The problem type of [`ServerError::VaultLocked`], as
+/// `specs/REST-Service/API.md` § "Create Task / Session: a one-off provider
+/// key" gives it.
+pub const VAULT_LOCKED_PROBLEM_TYPE: &str = "https://docs.agent-harbor.com/errors/vault-locked";
+/// The stable code of [`ServerError::VaultLocked`].
+pub const VAULT_LOCKED_CODE: &str = "vault-locked";
+
+impl From<crate::session_credentials::VaultLocked> for ServerError {
+    fn from(refusal: crate::session_credentials::VaultLocked) -> Self {
+        ServerError::VaultLocked(refusal.to_string())
     }
 }
 
