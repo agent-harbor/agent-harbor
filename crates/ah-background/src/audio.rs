@@ -25,7 +25,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use ah_voice::{
@@ -50,9 +50,10 @@ pub const VOICE_KEEP_AUDIO_DAYS_ENV_VAR: &str = "AH_BACKGROUND_VOICE_KEEP_AUDIO_
 const DEFAULT_SILENCE_TIMEOUT: Duration = Duration::from_millis(1_500);
 const DEFAULT_MAX_CAPTURE_DURATION: Duration = Duration::from_secs(120);
 
-/// How often the resident audio loop re-runs the capture sweep, so a clip
-/// whose transcription failed outlives the retry window by at most this much
-/// even when the launcher runs for weeks.
+/// How often the resident audio loop re-runs the capture sweep, by the wall
+/// clock (see [`SweepSchedule`]), so a clip whose transcription failed
+/// outlives the retry window by about this much at most, even when the
+/// launcher runs for weeks.
 const VOICE_CAPTURE_SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +78,9 @@ pub struct VoiceDesktopConfig {
     /// [`VoiceCaptureStore::default_dir`]. Tests point it at a temporary
     /// directory.
     pub capture_dir: Option<PathBuf>,
+    /// How often the resident audio loop sweeps the capture directory
+    /// while it runs (an hour). Tests shorten it.
+    pub capture_sweep_interval: Duration,
 }
 
 impl Default for VoiceDesktopConfig {
@@ -93,6 +97,7 @@ impl Default for VoiceDesktopConfig {
             save_audio: false,
             keep_audio_days: ah_voice::voice_captures::default_voice_capture_keep_days(),
             capture_dir: None,
+            capture_sweep_interval: VOICE_CAPTURE_SWEEP_INTERVAL,
         }
     }
 }
@@ -198,6 +203,9 @@ pub enum AudioEntryCommand {
 pub enum AudioEntryEvent {
     State(TrayAudioState),
     Error(String),
+    /// An always-on clip was delivered and the retention policy keeps it;
+    /// the launcher lists it as a retained artifact. A clip deleted once
+    /// delivered (the default) is not announced; `State(Sent)` still is.
     Sent {
         wav_path: PathBuf,
     },
@@ -477,6 +485,7 @@ fn run_audio_entry_loop(
     // directory become owner-only, and those past the retention policy go.
     let capture_store = config.capture_store();
     sweep_voice_captures(&capture_store, &event_tx);
+    let mut sweeps = SweepSchedule::new(SystemTime::now(), config.capture_sweep_interval);
     let mut active: Option<ActiveCapture> = None;
     let start_always_on = || {
         let control = CaptureControl::new();
@@ -492,12 +501,14 @@ fn run_audio_entry_loop(
     let mut always_on_stop = config.always_on_enabled.then(start_always_on);
 
     loop {
-        let command = match rx.recv_timeout(VOICE_CAPTURE_SWEEP_INTERVAL) {
+        // Checked after every command, not only when the wait times out:
+        // see `SweepSchedule`.
+        if sweeps.take_due(SystemTime::now()) {
+            sweep_voice_captures(&capture_store, &event_tx);
+        }
+        let command = match rx.recv_timeout(sweeps.wait(SystemTime::now())) {
             Ok(command) => command,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                sweep_voice_captures(&capture_store, &event_tx);
-                continue;
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
         match command {
@@ -659,6 +670,48 @@ fn clear_active_capture(
     let mut active = active_hold_to_talk.lock().expect("active hold-to-talk mutex poisoned");
     if active.as_ref().is_some_and(|control| control.same_capture(completed)) {
         *active = None;
+    }
+}
+
+/// When the resident audio loop sweeps the capture store next: a wall-clock
+/// deadline, checked after every command and on every timeout. A bare
+/// `recv_timeout(interval)` would start over with each command, and its
+/// monotonic clock stops while the machine sleeps, so a launcher in steady
+/// use, or suspended every night, could go days without a sweep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SweepSchedule {
+    next: SystemTime,
+    interval: Duration,
+}
+
+impl SweepSchedule {
+    /// The first periodic sweep is one interval after `now`, when the
+    /// startup sweep ran.
+    fn new(now: SystemTime, interval: Duration) -> Self {
+        Self {
+            next: now + interval,
+            interval,
+        }
+    }
+
+    /// How long the loop may wait for a command before the next sweep is
+    /// due: never more than one interval, even after the clock was set back.
+    fn wait(&self, now: SystemTime) -> Duration {
+        self.next.duration_since(now).unwrap_or(Duration::ZERO).min(self.interval)
+    }
+
+    /// Whether a sweep is due at `now`; when it is, the next one is one
+    /// interval later. A deadline more than an interval ahead means the clock
+    /// was set back, and the sweep is due at once.
+    fn take_due(&mut self, now: SystemTime) -> bool {
+        let due = match self.next.duration_since(now) {
+            Ok(left) => left.is_zero() || left > self.interval,
+            Err(_) => true,
+        };
+        if due {
+            self.next = now + self.interval;
+        }
+        due
     }
 }
 
@@ -880,9 +933,13 @@ fn spawn_always_on_listener_with_capture(
                     Ok(status) if status.success() => {
                         sent = true;
                         let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Sent));
-                        let _ = event_tx.send(AudioEntryEvent::Sent {
-                            wav_path: wav_path.clone(),
-                        });
+                        // The launcher lists an announced clip as a retained
+                        // artifact, so only a clip the policy keeps is.
+                        if store.retention().keeps_transcribed_clips() {
+                            let _ = event_tx.send(AudioEntryEvent::Sent {
+                                wav_path: wav_path.clone(),
+                            });
+                        }
                     }
                     Ok(_status) => {
                         let _ =
@@ -1050,7 +1107,7 @@ mod tests {
     use std::process::ExitStatus;
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Condvar, Mutex};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::UNIX_EPOCH;
 
     struct RecordingAudioCapture {
         wav_data: Vec<u8>,
@@ -1407,8 +1464,27 @@ mod tests {
             always_on_enabled,
             max_capture_duration: Duration::from_secs(1),
             save_audio: false,
+            capture_dir: Some(test_capture_dir()),
             ..VoiceDesktopConfig::default()
         }
+    }
+
+    /// A capture directory of its own for a test. The controller's startup
+    /// sweep applies the retention policy to its directory, which must never
+    /// be the developer's `<cache>/agent-harbor/voice-captures`, where
+    /// `--voice-save-audio` may keep recordings. One temporary root per test
+    /// process, left to the system's temporary-file cleanup.
+    fn test_capture_dir() -> PathBuf {
+        static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = ROOT.get_or_init(|| {
+            tempfile::Builder::new()
+                .prefix("ah-background-voice-captures-")
+                .tempdir()
+                .expect("temporary root for test capture directories")
+                .keep()
+        });
+        root.join(format!("captures-{}", NEXT.fetch_add(1, Ordering::Relaxed)))
     }
 
     fn wait_for_event(
@@ -1651,7 +1727,7 @@ mod tests {
     // clip was 0644 in a 0755 directory and was kept forever.
 
     #[test]
-    fn hold_to_talk_clip_is_owner_only_and_deleted_once_transcribed_by_default() {
+    fn voice_hold_to_talk_clip_is_owner_only_and_deleted_once_transcribed_by_default() {
         let runner = Arc::new(PermissionProbeRunner::default());
         let (event_tx, event_rx) = mpsc::channel();
         let config = VoiceDesktopConfig {
@@ -1694,7 +1770,7 @@ mod tests {
     }
 
     #[test]
-    fn always_on_sent_clip_is_owner_only_and_deleted_by_default() {
+    fn voice_always_on_sent_clip_is_owner_only_and_deleted_by_default() {
         let runner = Arc::new(PermissionProbeRunner::default());
         let (event_tx, event_rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -1711,11 +1787,12 @@ mod tests {
             runner.clone(),
             Arc::new(RecordingAudioCapture::new(audible_wav()).block_after_first_call()),
         );
-        wait_for_state(&event_rx, TrayAudioState::Sent);
+        let mut events = wait_for_state(&event_rx, TrayAudioState::Sent);
         // The next listening round starts only after the clip was handled.
-        wait_for_state(&event_rx, TrayAudioState::ListeningEnabled);
+        events.extend(wait_for_state(&event_rx, TrayAudioState::ListeningEnabled));
         stop.store(true, Ordering::SeqCst);
         worker.join().expect("always-on worker joins");
+        events.extend(event_rx.try_iter());
 
         let probes = runner.probes();
         assert_eq!(probes.len(), 1, "one hand-off of one clip");
@@ -1729,6 +1806,10 @@ mod tests {
             !clip.path.exists(),
             "a delivered always-on clip is deleted by default: {}",
             clip.path.display()
+        );
+        assert!(
+            !events.iter().any(|event| matches!(event, AudioEntryEvent::Sent { .. })),
+            "a deleted clip is not announced as a retained artifact: {events:?}"
         );
     }
 
@@ -1765,7 +1846,7 @@ mod tests {
     }
 
     #[test]
-    fn hold_to_talk_keeps_a_transcribed_clip_only_when_save_audio_is_on() {
+    fn voice_hold_to_talk_keeps_a_transcribed_clip_only_when_save_audio_is_on() {
         let root = tempfile::tempdir().expect("tempdir");
         let runner = Arc::new(PermissionProbeRunner::default());
         let (event_tx, _event_rx) = mpsc::channel();
@@ -1810,7 +1891,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn controller_startup_tightens_legacy_captures_to_owner_only() {
+    fn voice_controller_startup_tightens_legacy_captures_to_owner_only() {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().expect("tempdir");
         let dir = root.path().join("voice-captures");
@@ -1839,6 +1920,108 @@ mod tests {
             legacy.exists(),
             "a clip inside the retry window survives startup"
         );
+    }
+
+    #[test]
+    fn voice_capture_sweep_schedule_follows_the_wall_clock() {
+        let start = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let hour = Duration::from_secs(60 * 60);
+        let minutes = |n: u64| Duration::from_secs(n * 60);
+        let mut sweeps = SweepSchedule::new(start, hour);
+        assert_eq!(sweeps.wait(start), hour);
+        // Commands every few minutes do not postpone the sweep.
+        for n in [5, 20, 59] {
+            assert!(
+                !sweeps.take_due(start + minutes(n)),
+                "not due after {n} min"
+            );
+            assert_eq!(sweeps.wait(start + minutes(n)), hour - minutes(n));
+        }
+        assert!(
+            sweeps.take_due(start + hour),
+            "due an interval after startup"
+        );
+        assert!(!sweeps.take_due(start + hour), "and not again at once");
+        // A night asleep: due at the first check after waking up.
+        let woke = start + hour + minutes(9 * 60);
+        assert_eq!(sweeps.wait(woke), Duration::ZERO);
+        assert!(sweeps.take_due(woke));
+        assert_eq!(sweeps.wait(woke), hour);
+        // The clock set back a day: due at once, then hourly again.
+        let set_back = woke - minutes(24 * 60);
+        assert!(sweeps.wait(set_back) <= hour);
+        assert!(sweeps.take_due(set_back));
+        assert_eq!(sweeps.wait(set_back), hour);
+    }
+
+    #[test]
+    fn voice_controller_sweeps_expired_clips_periodically_while_it_runs() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("voice-captures");
+        let (event_tx, _event_rx) = mpsc::channel();
+        let _controller = AudioEntryController::spawn_with_capture(
+            VoiceDesktopConfig {
+                capture_dir: Some(dir.clone()),
+                capture_sweep_interval: Duration::from_millis(20),
+                ..test_voice_config(false)
+            },
+            event_tx,
+            Arc::new(RecordingCommandRunner::default()),
+            Arc::new(RecordingAudioCapture::new(audible_wav())),
+        );
+        // The startup sweep creates the directory; a clip whose
+        // transcription failed two days ago appears after it.
+        wait_until("the startup sweep", || dir.is_dir());
+        let expired = dir.join("hold-to-talk-1-1700000000000-0.wav");
+        fs::write(&expired, audible_wav()).expect("write expired clip");
+        File::options()
+            .write(true)
+            .open(&expired)
+            .and_then(|file| {
+                file.set_modified(SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60))
+            })
+            .expect("age the clip");
+
+        wait_until("a periodic sweep of the expired clip", || !expired.exists());
+    }
+
+    #[test]
+    fn voice_always_on_announces_a_sent_clip_only_when_save_audio_keeps_it() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let runner = Arc::new(PermissionProbeRunner::default());
+        let (event_tx, event_rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let config = VoiceDesktopConfig {
+            always_on_enabled: true,
+            max_capture_duration: Duration::from_secs(1),
+            save_audio: true,
+            capture_dir: Some(root.path().join("voice-captures")),
+            ..VoiceDesktopConfig::default()
+        };
+
+        let worker = spawn_always_on_listener_with_capture(
+            config,
+            stop.clone(),
+            event_tx,
+            runner.clone(),
+            Arc::new(RecordingAudioCapture::new(audible_wav()).block_after_first_call()),
+        );
+        let events = wait_for_event(&event_rx, "the kept clip's announcement", |event| {
+            matches!(event, AudioEntryEvent::Sent { .. })
+        });
+        stop.store(true, Ordering::SeqCst);
+        worker.join().expect("always-on worker joins");
+
+        let Some(AudioEntryEvent::Sent { wav_path }) = events.last() else {
+            panic!("no announcement: {events:?}");
+        };
+        assert_eq!(runner.probes().len(), 1, "one hand-off of one clip");
+        assert_eq!(
+            &runner.probes()[0].path,
+            wav_path,
+            "the delivered clip is announced"
+        );
+        assert!(wav_path.exists(), "save_audio keeps the announced clip");
     }
 
     #[test]
@@ -2252,7 +2435,7 @@ mod tests {
         let saw_sent = (0..100).any(|_| {
             if event_rx
                 .recv_timeout(Duration::from_millis(25))
-                .is_ok_and(|event| matches!(event, AudioEntryEvent::Sent { .. }))
+                .is_ok_and(|event| event == AudioEntryEvent::State(TrayAudioState::Sent))
             {
                 return true;
             }

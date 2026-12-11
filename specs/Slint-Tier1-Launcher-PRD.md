@@ -148,8 +148,9 @@ the launcher's UX for them (approved 2026-11-21 by Zahary Karadjov).
   transcription failures surface as explicit errors in the tray/menu state and optional
   launcher status, without losing the captured audio until the retry/discard
   decision is made. The retry window is bounded: a failed clip is kept
-  owner-only for 24 hours, then deleted, and a transcribed clip is deleted at
-  once unless `save_audio` keeps recordings
+  owner-only for 24 hours (or the `save_audio` keep window, if longer), then
+  deleted, and a transcribed clip is deleted at once unless `save_audio` keeps
+  recordings
   ([Voice Activation → Recordings on disk](Voice-Activation.md#desktop-recordings-on-disk)).
 - Hold-to-talk is inactive while conflicting secure input states are detected,
   while another capture is in progress, or while the configured shortcut cannot

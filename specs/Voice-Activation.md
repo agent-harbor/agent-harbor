@@ -134,8 +134,9 @@ Outstanding macOS and Windows work is tracked in
 (`ah_voice::VoiceCaptureStore`), in `<cache>/agent-harbor/voice-captures`:
 `$XDG_CACHE_HOME/agent-harbor/voice-captures` (default `~/.cache/…`) on Linux,
 `~/Library/Caches/agent-harbor/voice-captures` on macOS and
-`%LOCALAPPDATA%\agent-harbor\voice-captures` on Windows. Without a cache directory it is a
-per-user `agent-harbor-voice-captures-<uid>` directly in the system temp directory.
+`%LOCALAPPDATA%\agent-harbor\voice-captures` on Windows. Without a cache directory it is
+`agent-harbor-voice-captures-<uid>` in the system temp directory (`agent-harbor-voice-captures-user`
+on Windows, whose temp directory is already per-user).
 
 - The directory is created mode `0700` and each clip with `O_CREAT|O_EXCL|O_NOFOLLOW` and mode
   `0600`, then `fchmod`ed to `0600` before its first byte is written, so no umask and no instant
@@ -149,7 +150,10 @@ per-user `agent-harbor-voice-captures-<uid>` directly in the system temp directo
   for debugging, for `keep_audio_days` (30 by default) after they were recorded. A clip whose
   transcription failed stays for a 24-hour retry window (or the keep window, if longer), then is
   deleted. Speech the always-on listener heard that was not addressed to Agent Harbor is deleted
-  at once, whatever the setting.
+  at once, whatever the setting. The background process takes both settings from
+  `--voice-save-audio` / `AH_BACKGROUND_VOICE_SAVE_AUDIO` and `--voice-keep-audio-days` /
+  `AH_BACKGROUND_VOICE_KEEP_AUDIO_DAYS`; it does not read the `[voice.desktop]` keys yet
+  (`issues/2026-11-03-voice-channel-names-voice-desktop-always-on-keys-the-background-process-never-reads-and-the-leader-is-never-read-from-config.org`).
 
 _Issue #571 (security fix, 2026-12-11): recordings were kept forever at `0644` in a `0755`
 directory. The private modes, the startup tightening and delete-after-transcription as the

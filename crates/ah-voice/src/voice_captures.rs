@@ -106,7 +106,8 @@ impl VoiceCaptureRetention {
         }
     }
 
-    fn keeps_transcribed_clips(self) -> bool {
+    /// Whether a clip outlives its transcription (only `KeepDays` keeps it).
+    pub fn keeps_transcribed_clips(self) -> bool {
         matches!(self, Self::KeepDays(_))
     }
 }
@@ -258,6 +259,8 @@ impl VoiceCaptureStore {
                     fs::Permissions::from_mode(VOICE_CAPTURE_FILE_MODE),
                 ) {
                     Ok(()) => report.tightened.push(path),
+                    // Removed since it was listed (`finish` deleted the clip).
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                     Err(err) => report.errors.push((path, err.to_string())),
                 }
             }
@@ -402,6 +405,8 @@ fn create_private_file(path: &Path) -> io::Result<File> {
 /// mkdir(2) with mode 0700: the umask can only narrow it, so the directory
 /// is never more open than owner-only, even for an instant.
 fn create_owner_only_dir(dir: &Path) -> io::Result<()> {
+    // Only unix sets a mode, so elsewhere the builder is never mutated.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     builder.mode(VOICE_CAPTURE_DIR_MODE);
