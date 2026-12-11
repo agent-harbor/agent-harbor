@@ -194,8 +194,13 @@ to the new container, and the intent to create the container.
      already holds is a local hit (`BlobStore::has_blob`) and is not fetched.
      Missing content is fetched and verified against its hash before use.
    - Apply the committed, staged and unstaged layers, and the untracked layer
-     when `include-untracked` is set, with `ah-workspace-delta` ✓
-     (`POST /api/v1/delta/apply` from outside the container). A delta that
+     when `include-untracked` is set, with `ah-workspace-delta` (✓ for the
+     apply itself; ☐ for the remote call, which the container's server
+     refuses `401` until the launcher hands the executor that server's owner
+     credential: [record](../issues/2026-12-10-a-remote-dirty-starting-point-launch-cannot-apply-its-delta-because-the-host-sends-no-owner-credential.org))
+     (`POST /api/v1/delta/apply` from outside the container, with the
+     container server's owner credential, to a checkout inside its configured
+     workspace roots: [API.md → Workspace Delta Application](REST-Service/API.md#workspace-delta-application)). A delta that
      does not apply fails the step. It is never applied partially.
    - Then run the starting point's `build-command`, if one is configured.
 4. **Continue as the child.**
