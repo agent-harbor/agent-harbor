@@ -714,7 +714,7 @@ fn palette_entries_of<'a>(
 /// dashboard (SVSB-AREQ1): drafting a new task is New conversation here.
 fn palette_name(operation: KeyboardOperation) -> String {
     match operation {
-        KeyboardOperation::DraftNewTask => crate::view::status_bar::NEW_LABEL.to_string(),
+        KeyboardOperation::DraftNewTask => crate::view::status_bar::new_label(),
         other => crate::l10n::tr(&other.description()),
     }
 }
