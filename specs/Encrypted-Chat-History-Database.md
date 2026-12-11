@@ -2833,7 +2833,10 @@ list`, `search`, `show` and `status` (its record counts, storage totals
        adapter conversation and every chat-session record, by id, that the
        legacy tables list (`verify_copy`) and that the backup holds
        (`verify_backup_copied`, which reads only the backup's plaintext id
-       columns), except a chat-session record removed on purpose (step 3).
+       columns; it attaches the backup under `daemon.sqlite`'s key first, as
+       a backup of a keyed database is keyed under it, then as plaintext, as
+       a backup taken before a conversion is), except a chat-session record
+       removed on purpose (step 3).
        The marker records the result: `sds3 copy verified`, or
        `sds3 copy unverified: …` with what is missing.
        - Only a verified copy removes the backup and its sidecars
