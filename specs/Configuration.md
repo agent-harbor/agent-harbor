@@ -2309,6 +2309,17 @@ Flag / ENV / REST mapping:
 - **REST**: per-task `{ "manager": { "autoAnswer": ["questions", "permissions"] } }` on
   `CreateTaskRequest` (serde default — omitting it falls through to the engine-derived default).
 
+☐ Not built. _Approved 2026-12-10 by ZK (q7: Manager auto-answer of async feedback; user default set)._ (ah-manager-questions q7, amending the 2026-12-09 Manager claim kinds ruling; the operator, 2026-12-10: "Yes, when opted in", option (b)):
+`manager.default-auto-answer` (same category values; user layer only; when unset it is `questions`,
+`permissions`, `feedback` and `continue`, that is `all` without `product-decisions`, and
+`safety-prompts` keeps its own rule; the operator, 2026-12-10) is the
+user's **default auto-answer set** for requests that name no session, such as a human-response
+wait's feedback request. A local server reads it from the user's configuration file; a multi-user
+server keeps it as the user's `manager_default_auto_answer` preference
+([REST-Service/API.md → User Preferences](REST-Service/API.md#user-preferences)). It never applies
+to a session: a session's consent is its own resolved `auto-answer`, and that wins whenever there is
+a session.
+
 **Precedence**: the standard chain — CLI flag > `AH_AUTO_ANSWER` env > repo-user > repo > user
 
 > system.

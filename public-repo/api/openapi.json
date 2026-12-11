@@ -11070,6 +11070,9 @@
       "CreateFeedbackRequest": {
         "type": "object",
         "description": "Request body for creating a new feedback request.\n\nPOST /api/v1/tasks/{id}/feedback",
+        "required": [
+          "sessionId"
+        ],
         "properties": {
           "attachments": {
             "type": [
@@ -11145,11 +11148,8 @@
             ]
           },
           "sessionId": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Optional session ID that created this request"
+            "type": "string",
+            "description": "The session that asks. Every feedback request names its session, so an\nasync request is an inbox item of that session; a request without it\nis refused with `400`."
           },
           "timeout": {
             "type": [

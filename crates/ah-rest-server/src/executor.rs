@@ -8444,6 +8444,7 @@ impl TaskExecutor {
                 dispatcher,
                 &tenant,
                 &task_id,
+                source_session_id,
                 target_rest_url,
                 remote_task_id,
             )

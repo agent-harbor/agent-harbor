@@ -1370,10 +1370,12 @@ async fn test_ultimate_e2e() {
     // Layer 4: Feedback Round-Trip
     // =========================================================================
 
-    // Create a feedback request.
+    // Create a feedback request, asked by the startup session: every
+    // feedback request names the session that asks it.
     let feedback_req = serde_json::json!({
         "type": "confirmation",
-        "question": "Approve the M0 implementation?"
+        "question": "Approve the M0 implementation?",
+        "sessionId": startup_session_id,
     });
     let resp = http
         .post(format!("{}/tasks/{}/feedback", api_url, task_id))
@@ -1469,7 +1471,8 @@ async fn test_ultimate_e2e() {
     // Create a second feedback and withdraw it.
     let fb2_req = serde_json::json!({
         "type": "question",
-        "question": "Should we add error handling?"
+        "question": "Should we add error handling?",
+        "sessionId": startup_session_id,
     });
     let resp = http
         .post(format!("{}/tasks/{}/feedback", api_url, task_id))
