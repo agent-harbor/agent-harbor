@@ -854,3 +854,309 @@ async fn a_missing_credential_is_a_tool_error_and_sends_nothing() {
         Some("platform.brexapis.com:443")
     );
 }
+
+/// A fixture set written for one test: exchanges that need not exist outside
+/// it (`entries` is a JSON array of `test_support::Fixture` objects).
+fn test_fixtures(entries: Value) -> FixtureSet {
+    FixtureSet::from_json(&entries.to_string()).expect("the test's fixtures parse")
+}
+
+/// The approved call of QuickBooks `tool` in a process of its own, started
+/// as the executor starts one ([`ApprovedQuickBooks`]) and replaying
+/// `fixtures`; the whole answer and every request the process sent.
+async fn approved_quickbooks_call(
+    name: &str,
+    fixtures: FixtureSet,
+    tool: &str,
+    arguments: Value,
+) -> (Value, Vec<RecordedRequest>) {
+    let key = "prop_01JE0000000000000000QBX001";
+    let mut s = start_session(
+        name,
+        &["quickbooks", "--mode", "write-gated"],
+        fixtures,
+        &[
+            ("QUICKBOOKS_ACCESS_TOKEN", QBO_TOKEN),
+            (ah_mcp_connector::APPROVED_CALL_ENV, key),
+        ],
+    )
+    .await;
+    let answer = s.call_keyed(tool, arguments, key).await;
+    (answer, s.finish().await)
+}
+
+/// A QuickBooks `realm_id` is the numeric company id of 1 to 32 digits (the
+/// tools' `realm_id` schema: `pattern` `^[0-9]+$`, `maxLength` 32): one of 32
+/// digits is placed in the request path as given, one of 33 is `-32602` and
+/// sends nothing (§ Finance connector handlers, "Company and tenant" and
+/// "Arguments").
+#[tokio::test]
+async fn a_quickbooks_realm_id_of_up_to_32_digits_is_sent_and_a_longer_one_refused() {
+    let realm = "1".repeat(32);
+    let path = format!(
+        "/v3/company/{realm}/query?query=select%20%2A%20from%20Account%20STARTPOSITION%201%20MAXRESULTS%20100&minorversion=75"
+    );
+    let (answer, requests) = approved_quickbooks_call(
+        "quickbooks_realm_32",
+        test_fixtures(json!([{"method": "GET", "path": path, "body": {"QueryResponse": {}}}])),
+        "quickbooks.accounts.list",
+        json!({"realm_id": realm}),
+    )
+    .await;
+    assert_eq!(answer["result"]["isError"], false, "{answer}");
+    assert_eq!(
+        answer["result"]["structuredContent"],
+        json!({"connector": "quickbooks", "kind": "account", "count": 0, "records": [],
+               "page": {"has_more": false, "next_start_position": null}})
+    );
+    assert_eq!(
+        assert_reads(&requests, "quickbooks.api.intuit.com", QBO_TOKEN),
+        [path]
+    );
+
+    let (answer, requests) = approved_quickbooks_call(
+        "quickbooks_realm_33",
+        FixtureSet::default(),
+        "quickbooks.accounts.list",
+        json!({"realm_id": "1".repeat(33)}),
+    )
+    .await;
+    assert_eq!(answer["error"]["code"], -32602, "{answer}");
+    assert!(
+        requests.is_empty(),
+        "a refused call sends nothing: {requests:?}"
+    );
+}
+
+/// A QuickBooks report section is flattened whatever parts it carries: a
+/// row with nested rows is a section even without a `Header`, a `Summary` or
+/// its `type`, titled by its `group`, and its data rows keep that section
+/// path rather than being dropped (`normalize::qbo_report`; § Finance
+/// connector handlers, "Normalised records": reports are flattened to
+/// `rows`, each with its `section` path, `type` and `cells`).
+#[tokio::test]
+async fn quickbooks_report_sections_without_a_header_summary_or_type_keep_their_rows() {
+    let path = format!(
+        "/v3/company/{REALM}/reports/GeneralLedger?start_date=2026-09-01&end_date=2026-09-30&minorversion=75"
+    );
+    let report = json!({
+        "Header": {"ReportName": "GeneralLedger", "ReportBasis": "Accrual", "StartPeriod": "2026-09-01", "EndPeriod": "2026-09-30", "Currency": "USD"},
+        "Columns": {"Column": [{"ColTitle": "Date", "ColType": "tx_date"}, {"ColTitle": "Amount", "ColType": "subt_nat_amount"}]},
+        "Rows": {"Row": [
+            {"type": "Section", "group": "Checking",
+             "Rows": {"Row": [
+                 {"type": "Data", "ColData": [{"value": "2026-09-02"}, {"value": "4500.00"}]},
+                 {"type": "Data", "ColData": [{"value": "2026-09-05", "id": "160"}, {"value": "-200.00"}]}
+             ]}},
+            // A section sent without its `type`: its nested rows make it one.
+            {"group": "Savings",
+             "Rows": {"Row": [{"type": "Data", "ColData": [{"value": "2026-09-30"}, {"value": "12.34"}]}]}},
+            {"type": "Data", "ColData": [{"value": "TOTAL"}, {"value": "4312.34"}]}
+        ]}
+    });
+    let (answer, requests) = approved_quickbooks_call(
+        "quickbooks_headerless_section",
+        test_fixtures(json!([{"method": "GET", "path": path, "body": report}])),
+        "quickbooks.reports.general_ledger",
+        json!({"realm_id": REALM, "start_date": "2026-09-01", "end_date": "2026-09-30"}),
+    )
+    .await;
+    assert_eq!(answer["result"]["isError"], false, "{answer}");
+    let record = &answer["result"]["structuredContent"]["record"];
+    assert_eq!(record["columns"], json!(["Date", "Amount"]));
+    assert_eq!(
+        record["rows"],
+        json!([
+            {"section": ["Checking"], "type": "data", "cells": [{"value": "2026-09-02"}, {"value": "4500.00"}]},
+            {"section": ["Checking"], "type": "data", "cells": [{"value": "2026-09-05", "id": "160"}, {"value": "-200.00"}]},
+            {"section": ["Savings"], "type": "data", "cells": [{"value": "2026-09-30"}, {"value": "12.34"}]},
+            {"section": [], "type": "data", "cells": [{"value": "TOTAL"}, {"value": "4312.34"}]}
+        ])
+    );
+    assert_eq!(
+        assert_reads(&requests, "quickbooks.api.intuit.com", QBO_TOKEN),
+        [path]
+    );
+}
+
+/// A subscription's monthly recurring amount scales its price's
+/// `recurring.interval` × `interval_count` to one month (a year is 12 months,
+/// a day 12/365 of one), rounded half up, so a biennial and a seven-day
+/// price are each counted at their monthly share in the page's MRR
+/// (`stripe::monthly_minor`'s documentation; § Finance connector handlers,
+/// "Normalised records": each subscription's monthly recurring amount and the
+/// page's MRR per currency).
+#[tokio::test]
+async fn stripe_mrr_scales_multi_year_and_multi_day_intervals_to_one_month() {
+    let item = |id: &str, unit: i64, interval: &str, count: i64| {
+        json!({"id": id, "object": "subscription_item", "quantity": 1,
+               "price": {"id": format!("price_{id}"), "object": "price", "currency": "usd", "unit_amount": unit,
+                         "recurring": {"interval": interval, "interval_count": count, "usage_type": "licensed"}}})
+    };
+    let subscription = |id: &str, item: Value| {
+        json!({"id": id, "object": "subscription", "currency": "usd", "customer": "cus_NffrFeUfNV2Hib",
+               "status": "active", "start_date": 1679609767, "cancel_at_period_end": false,
+               "items": {"object": "list", "data": [item]}})
+    };
+    let mut s = start_session(
+        "stripe_intervals",
+        &["stripe", "--mode", "read-only"],
+        test_fixtures(json!([{
+            "method": "GET", "path": "/v1/subscriptions?limit=25&status=active",
+            "body": {"object": "list", "url": "/v1/subscriptions", "has_more": false, "data": [
+                // $2,400 every two years is $100.00 a month.
+                subscription("sub_biennial", item("si_biennial", 240_000, "year", 2)),
+                // $7.00 every seven days is 7.00 × 365 / 12 / 7 = $30.4166… a month.
+                subscription("sub_sevenday", item("si_sevenday", 700, "day", 7))
+            ]}
+        }])),
+        &[("STRIPE_API_KEY", STRIPE_TOKEN)],
+    )
+    .await;
+    let page = s.read("stripe.subscriptions.list", json!({"status": "active"})).await;
+    let monthly: Vec<&Value> = page["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| &record["monthly_recurring_amount"])
+        .collect();
+    assert_eq!(monthly, [&json!("100.00"), &json!("30.42")]);
+    assert_eq!(
+        page["page_metrics"]["mrr_by_currency"],
+        json!({"USD": "130.42"})
+    );
+    assert_eq!(page["page_metrics"]["subscriptions_counted"], 2);
+    let requests = s.finish().await;
+    assert_eq!(
+        assert_reads(&requests, "api.stripe.com", STRIPE_TOKEN),
+        ["/v1/subscriptions?limit=25&status=active"]
+    );
+}
+
+/// A Xero profit and loss report may cover a single day (`from_date` equal to
+/// `to_date`, both inclusive), while a `from_date` after `to_date` is
+/// `-32602` and sends nothing (§ Finance connector handlers, "Arguments").
+#[tokio::test]
+async fn a_one_day_xero_profit_and_loss_is_sent_and_a_reversed_period_refused() {
+    let path = "/api.xro/2.0/Reports/ProfitAndLoss?fromDate=2026-10-31&toDate=2026-10-31";
+    let mut s = start_session(
+        "xero_one_day",
+        &["xero", "--mode", "read-only"],
+        test_fixtures(json!([{
+            "method": "GET", "path": path,
+            "body": {"Reports": [{
+                "ReportID": "ProfitAndLoss", "ReportName": "Profit and Loss", "ReportType": "ProfitAndLoss",
+                "ReportTitles": ["Profit & Loss", "Maple Florists Inc", "31 October 2026"], "ReportDate": "1 November 2026",
+                "Rows": [
+                    {"RowType": "Header", "Cells": [{"Value": ""}, {"Value": "31 Oct 26"}]},
+                    {"RowType": "Section", "Title": "Income", "Rows": [
+                        {"RowType": "Row", "Cells": [{"Value": "Sales"}, {"Value": "120.00"}]}]}
+                ]}]}
+        }])),
+        &[("XERO_ACCESS_TOKEN", XERO_TOKEN)],
+    )
+    .await;
+    let day = s
+        .read(
+            "xero.reports.profit_and_loss",
+            json!({"tenant_id": TENANT, "from_date": "2026-10-31", "to_date": "2026-10-31"}),
+        )
+        .await;
+    assert_eq!(day["record"]["columns"], json!(["", "31 Oct 26"]));
+    assert_eq!(
+        day["record"]["rows"],
+        json!([{"section": ["Income"], "type": "data", "cells": [{"value": "Sales"}, {"value": "120.00"}]}])
+    );
+    let reversed = s
+        .call(
+            "xero.reports.profit_and_loss",
+            json!({"tenant_id": TENANT, "from_date": "2026-11-01", "to_date": "2026-10-31"}),
+        )
+        .await;
+    assert_eq!(reversed["error"]["code"], -32602, "{reversed}");
+    let requests = s.finish().await;
+    assert_eq!(assert_reads(&requests, "api.xero.com", XERO_TOKEN), [path]);
+    assert_eq!(requests[0].header("xero-tenant-id"), Some(TENANT));
+}
+
+/// Mercury's transaction list accepts a range whose `start` is not after its
+/// `end` and refuses a reversed one; its `page` continues from the offset
+/// after the rows read, and when Mercury's answer carries no `total` a full
+/// page is taken to have more after it and a short one to be the last. A
+/// Brex `cursor` that is not 1 to 1024 printable ASCII characters other than
+/// a space is refused (`mercury_brex`'s cursor rule). Each refusal is
+/// `-32602` and sends nothing (§ Finance connector handlers, "Arguments", and
+/// "Normalised records": a `page` to continue from).
+#[tokio::test]
+async fn treasury_ranges_pages_without_a_total_and_cursors_are_checked() {
+    const ACCOUNT: &str = "a5a4b4f3-1b5e-4c55-9d3e-2b7c1f6f6a01";
+    let page_path = |offset: u32| {
+        format!(
+            "/api/v1/account/{ACCOUNT}/transactions?limit=2&offset={offset}&start=2026-10-01&end=2026-10-31"
+        )
+    };
+    let transaction = |id: &str, amount: f64, posted: &str| {
+        json!({"id": id, "amount": amount, "bankDescription": "STRIPE TRANSFER", "counterpartyName": "Stripe",
+               "createdAt": posted, "postedAt": posted, "status": "sent", "kind": "externalTransfer", "note": null})
+    };
+    let mut s = start_session(
+        "treasury_pages",
+        &["mercury-brex", "--mode", "read-only"],
+        test_fixtures(json!([
+            {"method": "GET", "path": page_path(0), "body": {"transactions": [
+                transaction("f1e2d3c4-b5a6-4978-8a9b-0c1d2e3f4a11", 150.25, "2026-10-02T13:20:00Z"),
+                transaction("f1e2d3c4-b5a6-4978-8a9b-0c1d2e3f4a12", 99.5, "2026-10-09T13:20:00Z")]}},
+            {"method": "GET", "path": page_path(2), "body": {"transactions": [
+                transaction("f1e2d3c4-b5a6-4978-8a9b-0c1d2e3f4a13", 10.0, "2026-10-16T13:20:00Z")]}}
+        ])),
+        &[
+            ("MERCURY_API_TOKEN", MERCURY_TOKEN),
+            ("BREX_API_TOKEN", BREX_TOKEN),
+        ],
+    )
+    .await;
+    let range =
+        json!({"account_id": ACCOUNT, "start": "2026-10-01", "end": "2026-10-31", "limit": 2});
+    let first = s.read("mercury.transactions.list", range.clone()).await;
+    assert_eq!(first["count"], 2);
+    assert_eq!(
+        first["page"],
+        json!({"has_more": true, "next_offset": 2, "total": null})
+    );
+    let mut next = range.clone();
+    next["offset"] = json!(2);
+    let last = s.read("mercury.transactions.list", next).await;
+    assert_eq!(last["records"][0]["amount"], "10");
+    assert_eq!(
+        last["page"],
+        json!({"has_more": false, "next_offset": null, "total": null})
+    );
+
+    let long = "a".repeat(1025);
+    for (tool, arguments) in [
+        (
+            "mercury.transactions.list",
+            json!({"account_id": ACCOUNT, "start": "2026-11-01", "end": "2026-10-31"}),
+        ),
+        ("brex.cash_accounts.list", json!({"cursor": ""})),
+        ("brex.cash_accounts.list", json!({"cursor": "Y3Vy c29y"})),
+        ("brex.cash_accounts.list", json!({"cursor": long})),
+        (
+            "brex.card_transactions.list",
+            json!({"cursor": "Y3Vyc29y\u{e9}"}),
+        ),
+        (
+            "brex.cash_transactions.list",
+            json!({"account_id": "dpacc_cl1h3j5k7l9m1n3p5r7t9v1x3", "cursor": "a\tb"}),
+        ),
+    ] {
+        let answer = s.call(tool, arguments).await;
+        assert_eq!(answer["error"]["code"], -32602, "{tool}: {answer}");
+    }
+
+    let requests = s.finish().await;
+    assert_eq!(
+        assert_reads(&requests, "api.mercury.com", MERCURY_TOKEN),
+        [page_path(0), page_path(2)]
+    );
+}

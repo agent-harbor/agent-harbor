@@ -648,3 +648,42 @@ async fn each_finance_handler_runs_a_write_only_as_an_approved_execution() {
         Some(xero_key.to_string())
     );
 }
+
+/// A Xero account code is 1 to 10 letters, digits, `_`, `.` or `-` (the
+/// draft tools' `account_code` schema: `maxLength` 10): a code of 10 such
+/// characters is sent as given, one of 11 is refused before anything is sent
+/// (§ Finance connector handlers, "Arguments").
+#[tokio::test]
+async fn xero_account_codes_of_up_to_ten_characters_are_sent_and_longer_ones_refused() {
+    let mut log = TestLog::new(SUITE, "xero_account_code");
+    let server = ReplayServer::start(finance_fixtures("xero-writes.json")).await.unwrap();
+    let api = xero::XeroApi::new(
+        client(&server, "/"),
+        BearerCredential::new(xero::CREDENTIAL_ENV, Some("xero-placeholder".into())),
+    );
+    let bill = |code: &str| {
+        args(json!({
+            "tenant_id": TENANT, "contact_id": "c6c7b870-bb4d-489a-921e-2f0ee4192ff9", "total_usd": "12.50",
+            "line_items": [{"description": "Courier", "amount_usd": 12.5, "account_code": code}]
+        }))
+    };
+    let key = "prop_01JE0000000000000000000010";
+
+    let long = xero::create_draft_bill(&api, &bill("6-100.A_99X"), key).await;
+    note(&mut log, "11-character code", &long, &server);
+    assert!(invalid(&long), "{long:?}");
+    assert!(
+        server.requests().is_empty(),
+        "a refused draft sends nothing"
+    );
+
+    let ten = xero::create_draft_bill(&api, &bill("6-100.A_99"), key).await;
+    note(&mut log, "10-character code", &ten, &server);
+    ten.expect("a 10-character account code is accepted");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1, "{requests:#?}");
+    assert_eq!(
+        body_json(&requests[0])["Invoices"][0]["LineItems"],
+        json!([{"Description": "Courier", "Quantity": 1, "UnitAmount": 12.5, "AccountCode": "6-100.A_99"}])
+    );
+}
