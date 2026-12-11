@@ -146,8 +146,8 @@ impl CappedJsonlFraming {
             .map_or_else(|| self.parser.complete_offset(), |record| record.offset)
     }
 
-    /// The bytes of a partial record held now: at most the cap plus
-    /// [`FEED_SLICE_BYTES`].
+    /// The bytes of a partial record held now: at most the cap once
+    /// [`Self::feed`] returns, and the cap plus one 64 KiB slice while it runs.
     pub fn held_bytes(&self) -> u64 {
         self.parser.offset() - self.parser.complete_offset()
     }
