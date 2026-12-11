@@ -1,0 +1,46 @@
+#+TITLE: =ah plan --dry-run --force= renames an existing milestone file to =.bak= although a dry run is specified to do nothing
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =ah-lib/loops/rigid/plan.ts= (=resolveOutputPath=, the =--dry-run= branch)
+  :severity: medium
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  The =--dry-run= branch of ah-lib/loops/rigid/plan.ts calls
+  =resolveOutputPath(args, description)= (:352@0abed1535a) to print the inferred path.
+  =resolveOutputPath= (:114-138) has a side effect: when the first inferred candidate
+  exists and =--force= is set, it runs =fs.renameSync(target, `${target}.bak`)=
+  (:129-131). So =ah plan --dry-run --force "foo bar"= moves
+  =milestones/foo-bar.milestones.org= to =.bak= and writes nothing in its place. A
+  second such run overwrites the =.bak= left by the first, losing that file.
+
+* Expected
+
+  specs/Iterative-Planning.md:78@0abed1535a (§ Flags): "=--dry-run= ... Parse flags,
+  infer the output path, and exit without launching the agent. Useful for verifying
+  the inferred path." The =.bak= move belongs to the write (§ Behaviour notes, :257-258:
+  "=--force= ... moves the existing file to =<output>.bak= before writing").
+
+* Evidence
+
+  Code reading at 0abed1535a, re-checked at 61eecd26de, unchanged (code read, not run). No test covers
+  =--dry-run= with =--force= (crates/ah-cli/tests/ip_m13_plan_dry_run.rs runs without an
+  existing target).
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a case beside
+  =crates/ah-cli/tests/ip_m13_plan_dry_run.rs= that creates
+  =milestones/foo-bar.milestones.org=, runs =ah plan --dry-run --force "foo bar"=, and
+  asserts the file is unchanged and no =.bak= exists. It fails today because the file is
+  renamed to =.bak=. Control: the same run without =--force= leaves the file in place.

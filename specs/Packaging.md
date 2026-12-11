@@ -1,6 +1,6 @@
 # Agent Harbor Packaging
 
-<!-- cspell:words LASTEXITCODE lsregister msiexec NAVIMATICS WDAC accesspointd dearmored espeak followerd GGML ggml gpasswd gpgcheck gpgkey HKLM Intune Kokoro lessac libclang libonnxruntime onnxruntime phonemize postupgrade preremove preun preupgrade SLES soname Zorin pullable NSPR ALSA Pango Xcomposite Xdamage Xext Xfixes Xrandr alsa MSIRESTARTMANAGERCONTROL UPGRADINGPRODUCTCODE osslsigncode csops tzdata Rekor libcudart libcublas libcublasLt libnvblas cccl libnvjpeg ctranslate cuSPARSELt cuobjdump nvdisasm ptxas NVTX NCCL torchvision rpmsign addsign rpmkeys EPEL optdepend optdepends -->
+<!-- cspell:words LASTEXITCODE lsregister msiexec NAVIMATICS WDAC accesspointd dearmored espeak followerd GGML ggml gpasswd gpgcheck gpgkey HKLM Intune Kokoro lessac libclang libonnxruntime onnxruntime phonemize postupgrade preremove preun preupgrade SLES soname Zorin pullable NSPR ALSA Pango Xcomposite Xdamage Xext Xfixes Xrandr alsa MSIRESTARTMANAGERCONTROL UPGRADINGPRODUCTCODE osslsigncode csops tzdata Rekor libcudart libcublas libcublasLt libnvblas cccl libnvjpeg ctranslate cuSPARSELt cuobjdump nvdisasm ptxas NVTX NCCL torchvision rpmsign addsign rpmkeys EPEL optdepend optdepends noarch preinst autoremoved -->
 
 ## Overview
 
@@ -2114,6 +2114,10 @@ agent-harbor              (CLI + Electron app + snapshot daemon + ah-lib)
 └── agent-harbor-ai-tools (codex, codex-acp, claude-code-acp)
 ```
 
+Approved, ☐ not implemented ([Release key rotation](#release-key-rotation)): a third component,
+`agent-harbor-archive-keyring`, in the `.deb` and `.rpm` only, owns the release keys on a
+host.
+
 | Package                 | Contents                                                                                                                                                                                                                                                  | Use Case                                                                                                                                                               |
 | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `agent-harbor`          | `ah`, `oq`, `ah-mcp-connector`, `ah-background`, `ah-fs-snapshots-daemon`, `llm-api-proxy`, Appium, ah-lib, the Electron app, the snapshot daemon's systemd units (OpenRC service in the `.apk`), the approval polkit action, the desktop entry and icons | Agent Harbor. The package every route installs                                                                                                                         |
@@ -2533,6 +2537,153 @@ package under `gpgcheck=1`
   root's secret inventory). Moving to it is a rotation with a transition, because every
   installed host trusts only the previous key
   ([issue](../issues/2026-12-10-the-release-signing-key-must-move-to-the-agenix-sealed-key-with-a-transition-because-installed-hosts-trust-only-the-previous-key.org)).
+
+#### Release key rotation
+
+_Approved 2026-12-11 by ZK (release key rotation via archive-keyring package)._ The
+approval covers both points raised with it: dpkg taking over the installer's unowned
+keyring file, and older DNF hosts staying on the URL `gpgkey=`. Release K comes first,
+then the 60-day overlap. ☐ Not implemented
+([issue](../issues/2026-12-10-the-release-signing-key-must-move-to-the-agenix-sealed-key-with-a-transition-because-installed-hosts-trust-only-the-previous-key.org)).
+
+The release key moves from the previous key (`49A05F0A…`, held only in this
+repository's `GPG_*` secrets) to infra's agenix-sealed key without breaking an installed
+host. Today an installed host trusts only what the install script gave it once:
+
+- APT: the keyring `/etc/apt/keyrings/agent-harbor.gpg`, which the `signed-by=` option of
+  `/etc/apt/sources.list.d/agent-harbor.list` names;
+- DNF/YUM: the key in the RPM database, and `gpgkey=${YUM_REPO_URL}/gpg-key.asc` in
+  `/etc/yum.repos.d/agent-harbor.repo`.
+
+Arch and Alpine hosts trust no key yet: the Arch repository is unsigned
+(`SigLevel = Optional TrustAll`), and so is the Alpine one. They need no transition.
+
+##### The keyring package
+
+`agent-harbor-archive-keyring` owns the release keys on a host, following Debian's
+`debian-archive-keyring`. No maintainer script of any package writes a keyring, a
+`signed-by=` line or a `gpgkey=` line. The package manager installs and replaces the
+package's files, and it can say which package owns each one.
+
+| Format | Files                                                                                                                                                                                                   |
+| ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `.deb` | `/usr/share/keyrings/agent-harbor-archive-keyring.gpg`, a binary keyring of the trusted keys; `/etc/apt/keyrings/agent-harbor.gpg`, a symlink to it, the path every installed host's `signed-by=` names |
+| `.rpm` | `/etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor`, the trusted keys armored, as a plain file (not `%config`), so each upgrade replaces it                                                                     |
+
+- **Trusted keys.** Their public keys are committed under `packaging/keys/`, one file per
+  key, so a change to the trusted set is a reviewed change. The package carries exactly
+  those keys. The release job refuses to sign with a key that is not among them.
+- **The package hierarchy.** `agent-harbor` depends on
+  `agent-harbor-archive-keyring (= <version>)` in the `.deb` and `.rpm` only, like its
+  other components. A new nFPM configuration,
+  `packaging/nfpm/agent-harbor-archive-keyring.yaml`, builds it at the release version,
+  as `Architecture: all` and `noarch`, in those two formats. The Arch and Alpine
+  repositories don't carry it, and `scripts/check-repo-package-names.py` accepts it
+  because an nFPM configuration declares it. It is a component, like `agent-harbor-fs`,
+  so PKG-AREQ10 is unaffected: Agent Harbor is still one package. Signed Arch and Alpine
+  repositories would need their own keyring packages, in pacman's and apk's form. That is
+  outside this rotation.
+- **Taking over the installer's file.** Hosts set up by an earlier install script have
+  `/etc/apt/keyrings/agent-harbor.gpg` as a regular file that no package owns. dpkg
+  replaces an unowned file when it unpacks a package that ships the same path, so the
+  first install of the keyring package turns that file into the package's symlink. No
+  script runs to do it, and the installer's `.list` keeps working unchanged. The
+  package's `preinst` only reads. It refuses the install when that file holds a key
+  outside the trusted set (`gpg --show-keys --with-colons`), or when `gpg` is not there
+  to check, and names the file to move aside. An administrator's own key is never
+  replaced silently.
+
+##### Phases
+
+The keyring package ships from the first release that builds it, release K, with the
+previous key alone. That release changes no trust. It puts installed hosts on the package
+before any new key appears, and it needs no infra change. The rotation proper takes two
+more releases:
+
+1. **Overlap, from release N (N ≥ K).**
+   - The release job holds both keys: the previous one in the `GPG_*` secrets, and the
+     new one in `GPG_*_NEXT` secrets that infra renders from the same age files as oq's
+     placements.
+   - Both keys sign the APT `InRelease` and `Release.gpg` and the YUM
+     `repodata/repomd.xml.asc`, so a client that trusts either key accepts the metadata.
+     `gpg-key.asc` carries both public keys.
+   - The `.rpm` files keep the previous key's signature, because an RPM 4 header carries
+     one OpenPGP signature.
+   - `packaging/keys/` holds both keys, so the keyring package installs both.
+2. **New key only, from release N+1, no sooner than 60 days after N.**
+   - The previous key stops signing. `GPG_*` render from the age files (infra), and the
+     `GPG_*_NEXT` secrets are removed.
+   - The previous key leaves `packaging/keys/` and `gpg-key.asc`, and the `.rpm` files
+     are signed with the new key.
+   - A host that installed no release from N on stops receiving updates with an
+     unknown-key error, and re-runs the install script. Release N+1's notes say so.
+
+##### How installed hosts move
+
+- **APT.** A host takes the keyring package with its first `agent-harbor` upgrade from K
+  on, because the new dependency pulls it in. From then on, its `signed-by=` path
+  resolves to the package's keyring, and each later upgrade updates that keyring. That
+  includes both keys at N, and the new key alone at N+1.
+  - `apt-get upgrade` installs no new package, so it keeps `agent-harbor` back.
+    `apt upgrade`, `apt-get dist-upgrade` and `apt-get install agent-harbor` take it.
+  - Release K's and N's notes say so, and `ah health` reports a Debian-family host whose
+    `/etc/apt/keyrings/agent-harbor.gpg` no package owns.
+- **DNF/YUM.** Nothing rewrites the installer's `.repo`, so a host set up before K keeps
+  `gpgkey=${YUM_REPO_URL}/gpg-key.asc`. It follows the rotation through that URL, which
+  carries both keys during the overlap.
+  - DNF imports a key from `gpgkey=` the first time it meets metadata or a package
+    signed with that key. It asks first, unless run with `-y`.
+  - Such a host trusts the key it fetches from the repository over HTTPS, as it did at
+    its first install. Re-running the install script moves it onto the package's file.
+  - No scriptlet runs `rpm --import`: RPM does not support changing its key store inside
+    a transaction. The previous key stays in the RPM database after N+1 until an
+    administrator removes it (`rpm -e gpg-pubkey-0c8cd19d`).
+
+##### The install script
+
+The install script ([Native Installation Flow](#native-installation-flow), steps 4 and 5)
+changes from release K:
+
+- **APT.** It writes `/etc/apt/keyrings/agent-harbor.gpg` from `gpg-key.asc` as today,
+  but only while no package owns that path. A re-run never writes through the package's
+  symlink. That file only bootstraps trust: it authenticates the first keyring package,
+  which then takes the path over. The `.list` line is unchanged. Step 5 names the
+  package: `apt-get install -y agent-harbor-archive-keyring agent-harbor tmux`. A
+  package installed by name is never autoremoved, so the keyring stays while the
+  repository line does, even after `agent-harbor` is removed.
+- **DNF/YUM.** While no package owns `/etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor`, it
+  writes `gpg-key.asc` there and runs `rpm --import` on that file. It writes `.repo`
+  with `gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor`, and installs
+  `agent-harbor-archive-keyring agent-harbor tmux`. The keyring package then takes the
+  file over.
+- **Fingerprint pinning, both formats.** Before trusting a downloaded `gpg-key.asc`, the
+  script checks that every key in it is in its pinned fingerprint list. That list is
+  generated from `packaging/keys/` and holds both keys during the overlap.
+- **Verify** (step 6). `dpkg-query -S /etc/apt/keyrings/agent-harbor.gpg` or
+  `rpm -qf /etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor` names
+  `agent-harbor-archive-keyring`.
+
+##### Checks
+
+- With two signing keys, the built `InRelease` and `repomd.xml.asc` verify against a
+  keyring of either key alone, and `gpg-key.asc` holds both.
+- `tests/nfpm_package_relations_test.py` reads back the keyring package's files and
+  `agent-harbor`'s versioned dependency on it, in the `.deb` and `.rpm`, and checks that
+  neither appears in the Arch or `.apk` packages.
+- Container hosts installed by the previous install script with only the previous key
+  (debian:12, rockylinux:9) upgrade through K and an overlap release to a release signed
+  with the new key alone, with the real `apt` and `dnf`. On debian:12, the keyring path
+  becomes the package's symlink. On rockylinux:9, the URL `gpgkey=` imports the new key.
+- A fresh install from release K records the keyring package as the owner of the
+  trusted file, in both formats.
+- The `preinst` refuses an `/etc/apt/keyrings/agent-harbor.gpg` that holds a foreign key,
+  and leaves the file unchanged.
+
+##### The infra change
+
+infra adds the `GPG_*_NEXT` placements for phase 1. In phase 2 it moves agent-harbor's
+`GPG_*` placements to the age files. The same change corrects the `release-gpg-signing`
+note that said the previous key had no apt users.
 
 ### Linux Hot-Upgrade Requirements
 
@@ -3947,6 +4098,9 @@ Every host that is not NixOS takes this flow ([Installation Method Selection](#i
      repository (`SigLevel = Never`; `apk add --allow-untrusted`) and why.
    - `${APT_REPO_URL}`, `${YUM_REPO_URL}`, `${ARCH_REPO_URL}` and `${APK_REPO_URL}` default to the
      production URLs and are overridden only by the tests.
+   - Approved, ☐ not implemented ([Release key rotation](#release-key-rotation)): the APT and DNF/YUM keys
+     written here only bootstrap trust, and `agent-harbor-archive-keyring` then takes them over.
+     The DNF/YUM `gpgkey=` names that package's file, and step 5 names the package.
 
 5. **Install or upgrade** `agent-harbor` and `tmux`:
    - APT: `apt-get update`, then `apt-get install -y agent-harbor tmux`.

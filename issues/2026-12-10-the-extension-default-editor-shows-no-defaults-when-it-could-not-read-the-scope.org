@@ -1,0 +1,69 @@
+#+TITLE: The Extension default editor shows "No defaults at this scope." when it could not read the scope
+# cspell:ignore extensionsdefaulteditors
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/pages/settings/SettingsPageView.tsx= (=ExtensionsDefaultEditors=, its =createResource= fetcher)
+  :spec: =specs/Design-System/WebUI/settings.md= SET-8 (Banners), SET-64 (empty scope), SET-56 (error state of the sibling list)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  The fetcher swallows every error (=SettingsPageView.tsx:1363-1373=):
+
+  #+begin_src ts
+  try {
+    return await svc.api.getExtensionDefaults(currentScope);
+  } catch {
+    // Keep the editor usable even when the scope cannot be read.
+    return { scope: currentScope, enabled: [] };
+  }
+  #+end_src
+
+  The panel then renders its empty text, =No defaults at this scope.=
+  (=:1478-1480=). No error, reason or Retry is shown. The sibling list on the
+  same tab, =ExtensionsSettings=, does it right: =role="alert"= "The
+  Extensions could not be read: <reason>" with a Retry button (=:1267-1285=).
+  The tests in =routes/(app)/__tests__/settings.extensions.defaults.test.tsx=
+  cover the loaded, add and remove paths only.
+
+  Severity: medium. A refused or failed read is shown as an empty enabled set;
+  a user may re-add Extensions that are already enabled, or conclude a scope
+  has none.
+
+* Expected
+
+  =settings.md:99-104= SET-8: error banners with =role="alert"=. SET-56
+  (=settings.md:346-351=) gives the Extensions list "an error banner (SET-8)";
+  SET-64 (=:387-389=) reserves "No defaults at this scope." for an empty
+  scope. =specs/Design-System/WebUI/spec-audit.md:285-292= proposes the
+  general rule that a page "never shows an empty state for data it could not
+  read".
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git show origin/agents:webui/app/src/pages/settings/SettingsPageView.tsx | sed -n 1363,1373p=.
+  - A story =components-settings-extensionsdefaulteditors--read-error= would
+    capture the state.
+
+* Related
+
+  - The same "failed read shown as empty" pattern in the executor badge is
+    recorded by another session (=the-executor-badge-shows-no-executors-when-the-summary-cannot-be-read=).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea (inferred from source, not run): a stand-in whose
+    =getExtensionDefaults= rejects with =Error('403 forbidden')=; expect a
+    =role="alert"= naming the reason and a Retry button that calls it again,
+    and no "No defaults at this scope." text.

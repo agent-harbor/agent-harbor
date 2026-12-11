@@ -1,0 +1,46 @@
+#+TITLE: IP-M13-Live-Validation.md cites stale goal sizes, and its =ah plan --iterations=auto= command would run single-pass generation, not iterative planning
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/IP-M13-Live-Validation.md= (§ 1 Test goal, § 2 Command, § 3)
+  :severity: low
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =specs/CLI-FS-Snapshot-Provider-Selection.md= has 214 lines and =specs/Agent-Anti-Halting.md=
+  4742 lines at 61eecd26de (4676 at 0abed1535a). The procedure's command
+  (=ah plan --iterations=auto --related-spec=... --output=...=) runs the single-pass
+  generation path, because the live =ah plan= ignores =--iterations= and =--related-spec=.
+  The offline harness crates/ah-cli/tests/ip_m13_plan_dry_run.rs exercises
+  =parse_iteration_mode= only under =--dry-run=.
+
+* Expected
+
+  specs/IP-M13-Live-Validation.md@0abed1535a: :26 and :32 "(63 lines)"; :49-50 "(2,735
+  lines)"; :5-6 "a reproducible end-to-end run of =ah plan --iterations=auto=" and :57-60 the
+  command; :180-181 claims the dry-run harness gives "Iterations-flag parsing — full
+  coverage", which holds only for the dry-run path.
+
+* Evidence
+
+  Read at 0abed1535a, re-checked at 61eecd26de (code read, not run; only the line counts
+  were taken). =wc -l= of the two specs at 0abed1535a and 61eecd26de. Running the procedure
+  today would record a single-pass plan as an iterative-planning validation.
+
+* Related
+
+  - issues/2026-12-10-ah-plan-runs-single-pass-generation-and-ignores-iterations-related-spec-no-final-review-and-auto-answer.org
+
+* Confirmation
+
+  Not yet confirmed. By reading: the cited lines at 0abed1535a show goal sizes of 63 and
+  2,735 lines where =wc -l= gives 214 and 4676 (4742 at 61eecd26de), and a command whose
+  =--iterations=auto= the live =ah plan= ignores; expected: the procedure cites the current
+  sizes (or no sizes) and runs a command that exercises iterative planning. The command
+  part follows from the linked =ah plan= issue and is demonstrated by that issue's test;
+  the stale sizes need no test.

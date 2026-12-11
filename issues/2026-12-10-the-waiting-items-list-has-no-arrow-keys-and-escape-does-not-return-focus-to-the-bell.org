@@ -1,0 +1,64 @@
+#+TITLE: The waiting-items list has no arrow keys, and Escape does not return focus to the bell
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/components/common/InboxNavigation.tsx= (the list's =onKey= handler, the =role="menu"= list), =webui/shared/src/components/common/InputRequiredIndicator.tsx= (the bell button)
+  :spec: =specs/Design-System/WebUI/status-bar.md= STAT-18 (§ 2.4 The waiting-items list), STAT-37 (§ 6 Interaction states)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  - The list's only key handler is on =document= and handles Escape alone
+    (=webui/app/src/components/common/InboxNavigation.tsx:172-178@70a2eb2cae=):
+    =if (event.key === 'Escape' && open()) { setOpen(false); event.preventDefault(); }=.
+    Focus is not moved back to the bell.
+  - The bell is a plain =<button onClick={props.onActivate}>= with no key handler
+    (=webui/shared/src/components/common/InputRequiredIndicator.tsx:89-97@70a2eb2cae=). Enter and
+    Space open the list through the click, but nothing focuses the first item, and ↓ does nothing.
+  - The list is =role="menu"= (=InboxNavigation.tsx:313=) and its rows are =role="menuitem"=
+    buttons (=:362-374=). No code handles ↑, ↓, Home or End, so the rows are reached by Tab only.
+  - Nothing keeps focus inside the open list.
+
+  Severity: medium. A keyboard user cannot walk the list, and focus is lost
+  when it closes.
+
+* Expected
+
+  =specs/Design-System/WebUI/status-bar.md@70a2eb2cae=:
+  - STAT-18 (=:158-161=): "Keyboard: Enter/Space/↓ on the bell open it with the first item
+    focused; ↑/↓ move, Home/End, Enter opens the item and closes the list, Escape closes and
+    returns focus to the bell; a click outside closes it."
+  - STAT-37 (=:264-265=): "the list and panel trap focus while open and return it."
+
+  A =role="menu"= also promises the menu keyboard model (WAI-ARIA APG Menu).
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =grep -n -E 'onKeyDown|keydown|ArrowDown' webui/app/src/components/common/InboxNavigation.tsx=
+    finds only the =document= listener at =:181=.
+  - Inferred from source, not measured.
+
+* Related
+
+  - =modals-and-popups.md= POP-17 (the shared popup keyboard rules);
+    =issues/2026-12-10-modals-and-popups-md-is-stale-or-inconsistent-in-several-places.org= covers
+    the spec-side wording of the STAT-21/37 trap against POP-17.
+  - =issues/2026-12-10-the-status-bar-differs-from-status-bar-md-in-five-small-details.org=
+    (the All shortcuts panel's focus).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea (a component test of =InboxNavigation= with three stand-in items): focus
+    =input-required-trigger=, press ↓, expect =document.activeElement= to be the first
+    =inbox-list-item=; press ↓ and End, expect the last; press Escape, expect focus on
+    =input-required-trigger= and the list closed.

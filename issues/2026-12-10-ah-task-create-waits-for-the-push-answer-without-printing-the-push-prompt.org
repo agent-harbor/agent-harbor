@@ -1,0 +1,52 @@
+#+TITLE: =ah task create= waits on stdin for the push answer without printing "Push to default remote? [Y/n]:"
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-core/src/push.rs= (=PushHandler::prompt_for_push=), =crates/ah-cli/src/task.rs= (=handle_push=)
+  :spec: =specs/CLI/task.md= § "4.1 ah task", Push and Remote Operations, lines 888-896 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  When neither =--push-to-remote= nor =--yes= is given, =handle_push=
+  (=crates/ah-cli/src/task.rs:3521-3539@0abed1535a=) calls
+  =PushHandler::handle_push=, whose =prompt_for_push=
+  (=crates/ah-core/src/push.rs:78-96=) reads a line from stdin and prints
+  nothing: its comment says "Avoid direct stdout/stderr printing to satisfy
+  clippy policy; read user input silently." No other code prints the
+  prompt (no =[Y/n]= string in =crates/ah-cli= or =crates/ah-core=). The
+  user sees =ah task create= stop with no question, after the agent has
+  already been launched (the push runs at the end of task creation).
+
+* Expected
+
+  =specs/CLI/task.md:889-893@0abed1535a=: "If neither =--push-to-remote= nor
+  =--yes= is set, the CLI MUST prompt exactly: =Push to default remote?
+  [Y/n]:=". The empty-answer and first-letter rules (lines 895-896) are
+  implemented.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading; =milestones/MVP.status.md:474-496= records the
+  exact prompt as done, so this is a regression.
+
+* Related
+
+  =2026-12-10-ah-task-create-leaves-the-new-branch-behind-on-exit-10-and-devshell-errors.org=
+  (the non-interactive variant exits 10 after launch).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  In a repository with =origin=, on a terminal:
+  =ah task create t2 --prompt x --agent mock=: the command blocks with no
+  visible prompt; typing =n= Enter continues.

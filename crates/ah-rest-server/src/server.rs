@@ -1614,6 +1614,11 @@ impl Server {
                 "/voice/calls/:call_id/verdicts",
                 get(handlers::voice_engine_calls::list_verdicts),
             )
+            // Show on… (WCALL-AREQ9).
+            .route(
+                "/voice/calls/:call_id/display",
+                post(handlers::voice_engine_calls::show_call_on),
+            )
             .route(
                 "/voice/calls/:call_id/verdicts/:n",
                 post(handlers::voice_engine_calls::answer_verdict),

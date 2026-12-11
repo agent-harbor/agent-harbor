@@ -1,0 +1,66 @@
+#+TITLE: The WebUI briefs judge dark in Neon Cyan, while the README and THM-5a make Graphite the default dark
+# cspell:ignore neoncyan
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =specs/Design-System/WebUI-Design-Brief.md=, =specs/Design-System/WebUI/top-bar.md=, =specs/Design-System/WebUI/README.md= (spec text); code =webui/app/src/app.css= (=:root= block, =[data-theme='graphite']=), =webui/shared/src/lib/themes.ts= (=SYSTEM_DARK_THEME=)
+  :spec: =specs/Design-System/WebUI-Design-Brief.md= (Inherits; review criterion 12); =specs/Design-System/WebUI/top-bar.md= TOP-54; =specs/Design-System/WebUI/README.md= item 7; =specs/Design-System/Themes.md= THM-5a
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  The briefs name different dark themes as the reference. All lines @70a2eb2cae.
+
+  - =specs/Design-System/WebUI-Design-Brief.md:4-8= ("Inherits: Design-System.md and the two themes,
+    Theme-Dark-NeonCyan.md and Theme-Light-Figma.md"), and review criterion 12 (=:497-499=): "Every
+    criterion holds in dark (NeonCyan) and light (Figma)". Its contrast tables (=:358-367=) are
+    measured on the Neon Cyan tokens.
+  - =specs/Design-System/WebUI/top-bar.md:615-617= (TOP-54): "The bar is the chrome blue
+    (=--surface-section= #111a2e)", which is Neon Cyan's section colour.
+  - =specs/Design-System/WebUI/README.md:71-72= (item 7): "what must hold in every theme of Themes.md
+    THM-1 (captured in Graphite dark and Figma Clean light)".
+  - =specs/Design-System/Themes.md:156-162= (THM-5a): "=system= … shows *Graphite* when the OS prefers
+    dark … Neon Cyan stays a theme to choose (=dark=), no longer the default."
+
+  In code, =:root= (and so any page before a theme is applied) is still the Neon Cyan block
+  (=webui/app/src/app.css:247-262=, =--surface-section: #111a2e=), and Graphite is a separate
+  =[data-theme='graphite']= block (=app.css:1007=). =SYSTEM_DARK_THEME= maps the OS's dark mode to
+  Graphite (=webui/shared/src/lib/themes.ts:62=), as THM-5a says.
+
+  Severity: medium. Reviews of every surface are captured and judged in
+  different dark themes depending on which brief the reviewer reads.
+
+* Expected
+
+  One reference dark theme for the reviews, stated once (README item 7 or WUI criterion 12) and
+  inherited by the per-surface briefs. Proposed, following THM-5a and the README: the brief's
+  "Inherits" line and criterion 12 name Graphite (default dark) and Figma Clean (default light),
+  with "every criterion holds in every THM-1 theme"; TOP-54 states the bar colour as the token
+  (=--surface-chrome=), not a Neon Cyan hex. The operator decides.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Read the lines above at =70a2eb2cae=.
+  - Inferred from source, not measured.
+
+* Related
+
+  - =issues/2026-12-10-design-system-md-says-system-theme-follows-neon-cyan-where-themes-md-and-code-use-graphite.org=
+    (audit ah-ds-a, the same conflict in Design-System.md).
+  - =issues/2026-12-10-theme-dark-neoncyan-md-still-lists-the-pre-fix-token-values-and-glow-and-blur-effects-the-webui-does-not-use.org=
+  - =issues/2026-12-10-the-webui-brief-still-lists-measured-failures-and-a-blurred-navbar-the-code-has-fixed.org=
+
+* Confirmation
+
+  Not yet confirmed. No program run can demonstrate this: two documents
+  disagree. It is confirmed by an independent reader re-checking the quotes
+  in * Observed and * Expected against both documents at the current tip, and
+  closed by the edit that makes them agree.

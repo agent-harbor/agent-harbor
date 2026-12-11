@@ -511,7 +511,7 @@ These events are translated to typed `SessionEvent::SubAgent`, `SessionEvent::De
 
 ### Manager conversation replies
 
-_☐ Proposed 2026-12-10, approval pending._ The main conversation
+_Approved 2026-12-11 by ZK (FM27 Manager conversations)._ The main conversation
 ([ACP.md → The Manager's conversations as ACP sessions](ACP.md#the-managers-conversations-as-acp-sessions))
 advertises the available command `/reply`, whose `input` hint is the
 conversation's title or id. A `session/prompt` to the main conversation that starts

@@ -1,0 +1,45 @@
+#+TITLE: Logging-Guidelines says file logs are JSON and also that plaintext is the default format; the code writes plaintext files
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/Logging-Guidelines.md=, =crates/ah-logging/src/lib.rs= (=CliLoggingArgs::init_with_default_level=)
+  :severity: low
+  :classification: CONTRADICTS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =CliLoggingArgs::init_with_default_level= (crates/ah-logging/src/lib.rs:487-494@0abed1535a)
+  passes =self.log_format.unwrap_or(LogFormat::Plaintext)= to =init_to_file=, so a non-TUI binary
+  given =--log-file= or =--log-dir= writes plaintext. (=ah-fs-snapshots-daemon= is an exception:
+  it hard-codes =LogFormat::Json= for its file, crates/ah-fs-snapshots-daemon/src/main.rs:298-304@0abed1535a.)
+
+* Expected
+
+  The spec decides this both ways:
+  - specs/Logging-Guidelines.md:312@0abed1535a (§ Non-TUI Binaries): "When `--log-file` or
+    `--log-dir` (or both) are specified, output goes to file in JSON format".
+  - :367 (§ `--log-format`): "`plaintext` - Human-readable format (default)", and :653
+    (§ Help Text Standards) "`--log-format <FORMAT>` … [default: plaintext]".
+
+  One of the two must go. The code follows :367/:653.
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged when re-checked at 61eecd26de (code read, not run). No
+  test pins the file format.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. By reading: the cited lines at 0abed1535a show :312 requiring JSON file
+  output and :367/:653 making plaintext the default; expected: one rule. Once the governing
+  line is chosen, a run shows which one the code follows: =ah --log-file /tmp/x.log session
+  list= today leaves plaintext lines in =/tmp/x.log= (expected JSON if :312 governs). Control:
+  the same command with =--log-format json= writes JSON lines, which passes today.

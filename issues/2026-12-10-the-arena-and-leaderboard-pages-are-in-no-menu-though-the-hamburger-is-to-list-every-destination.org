@@ -1,0 +1,71 @@
+#+TITLE: The Arena and Leaderboard pages are in no menu, though the hamburger is to list every destination
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/lib/nav-registry.ts= (=getAppMenuSections=); =webui/app/src/components/layout/HamburgerMenu.tsx=
+  :spec: =specs/Design-System/WebUI/arena-leaderboard.md= § 1 Purpose and top workflows; =specs/WebUI-Task-Details-Page.md= TDP-AREQ8; =specs/Design-System/WebUI/top-bar.md= TOP-8
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  The app's menu sections come from =webui/app/src/lib/nav-registry.ts= (used by
+  =HamburgerMenu=, =Navbar= and the page services). Its entries are the
+  =/portal/*= pages, =/dashboard=, =/analytics=, =/org-chart=, =/settings=,
+  sign-out and the =/admin/*= pages (=nav-registry.ts:60-394@70a2eb2cae=).
+  =git grep -n "arena\|leaderboard" origin/agents -- webui/app/src/lib/nav-registry.ts=
+  finds nothing.
+
+  The routes exist: =webui/app/src/routes/(app)/arena.tsx= and
+  =leaderboard.tsx=. Outside tests, the only link to either in
+  =webui/app/src= and =webui/shared/src= is the leaderboard's empty-state
+  button to =/arena= (=LeaderboardPageView.tsx:127@70a2eb2cae=). The Arena page
+  has no link to the Leaderboard.
+
+  Severity: medium. Two shipped pages can be reached only by typing their URL;
+  the leaderboard's empty state is the only in-app link, and only to =/arena=.
+
+* Expected
+
+  Not specified directly: no brief says where the Arena and Leaderboard are
+  entered from. The specs that touch it:
+
+  - =arena-leaderboard.md:41-52@70a2eb2cae= (§ 1): workflows 1–4 start on these
+    pages ("Run a blind battle", "Read the leaderboard").
+  - =specs/WebUI-Task-Details-Page.md:623-628@70a2eb2cae= (TDP-AREQ8): "a
+    hamburger button whose menu lists every navigation destination", from the
+    operator's "where everything is discoverable".
+  - =top-bar.md:188-191@70a2eb2cae= (TOP-8) enumerates the panel's sections
+    (Dashboard; Portal; Analytics; Org & Heartbeat; Settings; Theme) and does
+    not name Arena or Leaderboard.
+
+  Proposed: add an "Arena" section (Arena, Leaderboard) to the app menu
+  sections and to TOP-8's list, and a "Leaderboard" link from the Arena page
+  header (and "Start a battle" from the Leaderboard, which exists). If the pages
+  are meant to be URL-only, say so in arena-leaderboard.md § 1.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - The grep above; =git grep -n "'/arena'\|\"/arena\"\|href=\"/leaderboard" origin/agents -- webui/app/src webui/shared/src=.
+  - Inferred from source, not exercised.
+
+* Related
+
+  - =specs/WebUI-PRD.md:4520,4581@70a2eb2cae= name the routes =/arena/chat= and
+    =/leaderboard/coding= (and siblings), while the app serves =/arena= and
+    =/leaderboard= with the category as a tab; a menu entry should use the
+    served paths.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea: in the nav-registry test, expect =getAppMenuSections()= to
+    contain items with =href= =/arena= and =/leaderboard=.

@@ -1571,8 +1571,7 @@ message and a fixed list of the workspace's repository and active branch names, 
 answers `{destination: manager | web_chat, reason}` within `[router] timeout` (2 seconds). The
 destination and its reason are recorded on the new conversation and shown with it. The `manager`
 destination starts a new Manager conversation, never the
-[main conversation](Manager-Agent.md#the-main-conversation). _☐ Proposed 2026-12-10 (operator
-ruling relayed by fm-mgr), approval pending._
+[main conversation](Manager-Agent.md#the-main-conversation). _Approved 2026-12-11 by ZK (FM27 Manager conversations)._
 
 **How the call is made.** The routing call is always a one-shot launch of the user's agent
 harness (`[router] agent`, default the user's default agent) on the routing model

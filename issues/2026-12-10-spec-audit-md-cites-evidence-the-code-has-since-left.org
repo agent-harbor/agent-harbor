@@ -1,0 +1,94 @@
+#+TITLE: spec-audit.md cites "today" evidence the code has since left (tabs, sign-in shell, Extras, labels, terminal colour, forbidden page, approval screen)
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =specs/Design-System/WebUI/spec-audit.md= (Settings page, Sign-in gate and portal, Feedback, Center views, missing-spec and implementation-gap lists)
+  :spec: =specs/Design-System/WebUI/spec-audit.md=
+  :kind: stale
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  The code at =70a2eb2cae=, against each "Requires" sentence quoted under
+  Expected:
+
+  - [ ] *SET-50..SET-58*: The page has eleven tabs and calls the tab
+    "Extensions" (=webui/app/src/pages/settings/settings-page-vm.ts:14-27=).
+    (The tab-set gap itself is the 2026-12-10 Settings tabs issue.)
+  - [ ] *AUTH-1, AUTH-34*: The device, invite and verify-email views all
+    render =SignInShell=
+    (=webui/shared/src/components/sign-in/DeviceVerificationView.tsx:85=,
+    =InviteAcceptView.tsx:39=, =VerifyEmailView.tsx:32=).
+  - [ ] *AUTH-63, AUTH-64*: A signed-in non-admin on =/admin/*= sees
+    =HostedAuthDenied= ("Administrator access required",
+    =webui/app/src/components/platform/HostedAuthGate.tsx:33-60=); what
+    remains is its wording and story (the 2026-12-10 auth.md forbidden-page
+    issue).
+  - [ ] *FB-10*: It shows "Acknowledge"
+    (=webui/app/src/components/task-details/FeedbackResponse.tsx:615=).
+  - [ ] *FB-23*: The string is absent from non-test source.
+  - [ ] *VIEW-4, VIEW-58*: It does not; the terminal colours come from
+    =terminalThemeColors=
+    (=webui/app/src/components/task-details/TerminalPanel.tsx:742=).
+  - [ ] *SET-56*: The code now cites =specs/Extensions.md=
+    (=SettingsPageView.tsx:1179=), which exists (EX5 at
+    =specs/Extensions.md:844=), and the UI word is "Extensions".
+  - [ ] *PORT-61, PORT-62, PORT-64*: An approval screen is built
+    (=ExtensionGrants=, shown by =MarketplaceFramework.tsx:207-225= after
+    Install fetches the plan), though inline rather than as a modal;
+    skeleton cards are still missing. (The remaining gaps are the 2026-12-10
+    Marketplace catalog issue.)
+
+  Severity: low. Documentation; the operator decides the proposals on evidence
+  that is no longer true, and two proposals are moot.
+
+* Expected
+
+  spec-audit.md is a list of proposed spec amendments, each with a
+  "Requires" sentence describing the code. These are false at =70a2eb2cae=;
+  the fix is to update or close each item.
+
+  - *SET-50..SET-58 (=:328-334=)*: "eight tabs (...) Extras (default
+    Extras + default editors)".
+  - *AUTH-1, AUTH-34 (=:357-361=)*: "every auth-step page uses
+    SignInShell (the device page does not; invite and verify-email are not
+    mentioned)".
+  - *AUTH-63, AUTH-64 (=:365-370=)*: "Requires: a Forbidden (403) page".
+  - *FB-10 (=:448-450=)*: "the UI shows "Acknowledged"".
+  - *FB-23 (=:451-454=)*: "the status bar says "Feedback requested"".
+  - *VIEW-4, VIEW-58 (=:669-673=)*: "=TerminalPanel.tsx= hard-codes
+    =#0b0f14=".
+  - *SET-56 (=:980-984=)*: "the Extras settings spec the code cites
+    (=specs/Extras.md=, EX5/D9/EX16), which does not exist". The proposal is
+    moot.
+  - *PORT-61, PORT-62, PORT-64 (=:1005-1007=)*: "Capability-approval
+    modal and catalog skeleton cards (...) are not built."
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git grep -n "SignInShell" origin/agents -- webui/shared/src/components/sign-in/=.
+  - =git grep -n "0b0f14" origin/agents -- webui/app/src/components/task-details/TerminalPanel.tsx= → nothing.
+  - =git grep -c "Extras\.md" origin/agents -- webui/ specs/= → only spec-audit.md itself.
+
+* Related
+
+  - The theme-token evidence in spec-audit.md (WUI-HF-4, SET-11, SET-20,
+    SET-32, SET-124 at =:802-825=) is also stale (=app.css= adopted the
+    fixes) but belongs to the theme-token audit (G1), which owns the token
+    tables.
+  - Stale "today" text in the briefs themselves: the settings.md,
+    portal-and-admin.md, feedback.md and auth.md stale issues of 2026-12-10.
+
+* Confirmation
+
+  Not yet confirmed. No program run can demonstrate this: it is documentation
+  text the code has moved past. It is confirmed by an independent reader
+  re-checking the quotes in * Observed against the cited code at the current
+  tip, and closed by the edit to the document.

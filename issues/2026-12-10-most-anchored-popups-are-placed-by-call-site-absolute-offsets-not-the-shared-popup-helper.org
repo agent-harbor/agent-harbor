@@ -1,0 +1,82 @@
+#+TITLE: Most anchored popups are placed by call-site absolute offsets, not the shared popup helper, so they do not flip, clamp or escape clipping
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/shared/src/lib/popup-position.ts= (=anchoredPopupPosition=, =anchoredPopupStyle=) and 14 call sites listed below
+  :spec: =specs/Design-System/WebUI/modals-and-popups.md= POP-54 (Edges settle against the page), POP-12, POP-11 (2.2 Anchoring and placement)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  Only a few popups call the shared helper. =git grep -l anchoredPopupPosition origin/agents -- webui= lists
+  =ShareControl=, =SessionBreadcrumbs= (the session navigator), =TaskProgressViewer=, =StatusRowChips=,
+  =TaskHealthChips=, =ActivityStrip=, =Footer=, =InboxNavigation=, =ChangesTabBar= and =ModelSwitchDialog=.
+
+  These anchored popups are still positioned inside their trigger's box with =absolute … top-full mt-1=
+  (all at =@70a2eb2cae=):
+
+  - =webui/app/src/components/task-details/PriorityLight.tsx:230= (priority menu): =popup-surface popup-list absolute left-0 top-full z-50 mt-1 w-40=
+  - =webui/app/src/components/task-details/OpenInIdeButton.tsx:322= (IDE list) and =:357= (remote instructions, =w-96=)
+  - =webui/app/src/components/layout/HamburgerMenu.tsx:379= (menu panel) and =:286= (the =beside= submenu)
+  - =webui/app/src/components/layout/WorkspaceSwitcher.tsx:294=
+  - =webui/app/src/components/layout/ExecutorSummary.tsx:69=: =absolute right-0 top-full z-50 mt-2= (8 px from the trigger, not 4)
+  - =webui/shared/src/components/task-details/SessionBreadcrumbs.tsx:568= (the Message Manager popover, =w-[640px]=)
+  - =webui/shared/src/components/task-details/SessionSearchBox.tsx:291=
+  - =webui/shared/src/components/task-details/PageTopBar.tsx:383= (search completion)
+  - =webui/shared/src/components/task-details/HistorySearch.tsx:371= (filter completion)
+  - =webui/shared/src/components/common/ModelsDropdown.tsx:425= (flips above or below by room, but is not clamped or portalled)
+  - =webui/app/src/components/task-details/QuestionStrip.tsx:573= ("All N" list, =z-40=)
+  - =webui/app/src/components/changes-sidebar/ChangedFilesPanel.tsx:296= (=z-30=; =FilesTab= gives the panel =overflow-hidden=, =ChangesSidebar.tsx:1120=)
+  - =webui/app/src/components/task-details/TerminalLinksMenu.tsx:104=
+  - =webui/shared/src/components/task-details/FeatureCatalog.tsx:282= (=z-30=)
+
+  None of these is portalled or =fixed=. Apart from the models dropdown, none flips. None is clamped 8 px
+  inside the viewport (several only cap their width with =max-w-[calc(100vw-1rem)]=), and none settles its
+  edges onto nearby rules. Commit =088e833a4= moved only the share menu and the session navigator to the helper.
+
+  Severity: medium. Popups can be clipped by an =overflow-hidden= or scrolling
+  ancestor, or run off the viewport at 900 px; the spec says every anchored
+  popup goes through the helper.
+
+* Expected
+
+  =specs/Design-System/WebUI/modals-and-popups.md:128-143@70a2eb2cae= (POP-54): "The shared popup helper
+  (=anchoredPopupPosition=, =webui/shared/src/lib/popup-position.ts=) places every anchored popup and then
+  settles each movable edge … The share menu and the session navigator are placed by it like every other
+  anchored popup (no =absolute= call-site offsets)."
+
+  =:120-124@70a2eb2cae= (POP-12): "It flips to the other side when it would overflow, and is clamped 8 px inside
+  the viewport; it is never clipped by a scrolling or =overflow-hidden= ancestor (rendered fixed or in a
+  portal)". =:116@70a2eb2cae= (POP-11): "A popover opens 4 px from its trigger".
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git grep -n 'popup-surface.*absolute\|absolute.*popup-surface' origin/agents -- webui= and a read of each site above.
+  - Inferred from source, not measured. Whether each popup is visibly clipped depends on the runtime
+    ancestors; the structural gap is certain.
+  - Repro idea: open the hamburger menu or the Open in IDE list at 900 px wide with the trigger near the right
+    edge, or put the priority menu in a narrow =overflow-hidden= container in a story. The popup is cut off or
+    runs past the viewport.
+
+* Related
+
+  - =issues/2026-12-10-the-all-questions-popup-spans-the-strip-instead-of-hugging-its-button.org= (ah-ds-a; the QuestionStrip popup's width).
+  - =issues/2026-12-10-modals-and-popups-differ-from-modals-and-popups-md-in-small-details.org= (width scale, POP-7).
+  - =issues/2026-12-10-the-share-popup-and-the-executor-fleet-popover-ignore-escape.org= (the executor popover).
+  - =issues/2026-12-10-the-changed-files-popup-ignores-escape-and-outside-clicks.org= (RSB-29/RSB-75; the same popup, which also sits in an =overflow-hidden= panel).
+  - Several sites are top-bar popups (TOP-11 and the hamburger, workspace and search items of =top-bar.md=).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea: a lint-style unit test that fails on any =.popup-surface= positioned with =absolute top-full=
+    outside a =Portal=, or a story test per popup asserting its rect stays 8 px inside the viewport at 900 px.

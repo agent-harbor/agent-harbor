@@ -176,6 +176,14 @@ pub enum RingEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         by: Option<Surface>,
     },
+    /// A call to show on `surface` as its companion display (Show on…,
+    /// WebUI-PRD.md WCALL-AREQ9): the page subscribed as that surface opens it.
+    #[serde(rename_all = "camelCase")]
+    Display {
+        call_id: String,
+        title: String,
+        surface: String,
+    },
 }
 
 /// A change, with the tenant it belongs to.
@@ -439,6 +447,19 @@ impl RingStore {
 
     /// A receiver of every change of every tenant's rings (the engine
     /// bridge follows the ends of the rings it prepared).
+    /// Tells the tenant's ring stream to show `call_id` on `surface` (Show on…).
+    /// A surface that is not subscribed now does not get it later.
+    pub fn announce_display(&self, tenant: &str, call_id: &str, title: &str, surface: &str) {
+        let _ = self.events.send(TenantRingEvent {
+            tenant: tenant.to_string(),
+            event: RingEvent::Display {
+                call_id: call_id.to_string(),
+                title: title.to_string(),
+                surface: surface.to_string(),
+            },
+        });
+    }
+
     pub fn changes(&self) -> broadcast::Receiver<TenantRingEvent> {
         self.events.subscribe()
     }

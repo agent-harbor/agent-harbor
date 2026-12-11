@@ -1,0 +1,102 @@
+#+TITLE: ah review's default reviewer set is not "all non-conditional reviewers": it leaves out concurrency, accessibility and the six focused security reviewers
+# cspell:ignore LHTE
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2ca
+  :area: =crates/ah-cli/src/review/invocation.rs= (=DEFAULT_REVIEWERS=, =resolve_reviewers=, test =default_reviewers_match_non_conditional_set=), =crates/ah-cli/src/review/mod.rs= (=--reviewers= help)
+  :spec: =specs/CLI/review.md= § flags (=--reviewers=); =specs/Code-Review-Agents/Code-Review-Agents-Overview.md= § Available Review Agents; =specs/Long-Horizon-Task-Execution.md= reviewer triggers
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cra, spec-vs-implementation audit of specs/Code-Review-Agents, 2026-12-10
+  :END:
+
+* Observed
+
+  =DEFAULT_REVIEWERS= (=crates/ah-cli/src/review/invocation.rs:29-39@70a2eb2ca=):
+
+  #+begin_src rust
+  pub(crate) const DEFAULT_REVIEWERS: &[&str] = &[
+      "goal-adherence", "test-integrity", "security", "dependency-hygiene",
+      "architecture", "duplication", "idioms", "compatibility", "corner-cases",
+  ];
+  #+end_src
+
+  =resolve_reviewers= returns exactly this list when nothing is selected
+  (=:54-70=, =:65-67=). Left out:
+  - =performance=, the only reviewer the Overview marks "Conditional"
+    (=Code-Review-Agents-Overview.md:76=). The Overview means a severity rule
+    ("blocks only on clear architectural performance bugs ... but warns on
+    micro-optimizations", =Performance-Reviewer.md:10=), but the CLI
+    realizes it as "opt-in, never run unless named";
+  - =concurrency= (=:77=) and =accessibility= (=:79=), both "Warn", the same
+    class as dependency-hygiene, duplication and corner-cases, which are in
+    the default;
+  - the six focused security reviewers (=SECURITY_SUITE_REVIEWERS=, =:41-48=),
+    class "Yes" with =blocking: true= front matter (=:63-68=); they run only
+    with =--security-suite=.
+
+  The unit test =default_reviewers_match_non_conditional_set=
+  (=invocation.rs:1181-1187@70a2eb2ca=) only compares =resolve_reviewers= with
+  the constant itself, so it pins nothing about "non-conditional". The
+  =--reviewers= help repeats the promise: "Default: all non-conditional
+  reviewers." (=crates/ah-cli/src/review/mod.rs:348@70a2eb2ca=).
+
+  Severity: low. A default run never reviews concurrency or accessibility and
+  runs only the broad security reviewer, while the documentation promises
+  every non-conditional reviewer.
+
+* Expected
+
+  =specs/CLI/review.md:63-64@70a2eb2ca=:
+  #+begin_quote
+  --reviewers <LIST>      Comma-separated reviewer types to run (default: all
+                           non-conditional reviewers)
+  #+end_quote
+  With the classes of =Code-Review-Agents-Overview.md:60-79@70a2eb2ca=, read
+  literally that is 17 reviewers (all but performance). No spec defines
+  "conditional".
+  =specs/Long-Horizon-Task-Execution.md:2534-2546@70a2eb2ca= gives performance
+  and concurrency =trigger: 'always'= and =:2566-2571= gives accessibility a
+  UI path trigger (=['**/*.tsx', '**/*.html', '**/*.css', '**/tui/**/*.rs']=).
+
+  The code's choice for security (one broad reviewer by default, the focused
+  suite on request, as
+  =docs/contributors/how-to-confirm-and-fix-security-issues.md:76-77= also
+  describes) is reasonable. Proposed, one of:
+  - state the default set explicitly in =specs/CLI/review.md= and the clap
+    help (the nine names; =--security-suite= adds the six focused reviewers;
+    performance, concurrency and accessibility run only when named, and why),
+    and align LHTE; or
+  - add concurrency (and accessibility, path-triggered) to the default.
+  Either way, make the test pin the documented set against the constant.
+
+* Evidence
+
+  Found by reading code at 70a2eb2ca; nothing was run.
+
+  #+begin_src sh
+  git show origin/agents:crates/ah-cli/src/review/invocation.rs | sed -n 25,70p
+  git show origin/agents:crates/ah-cli/src/review/invocation.rs | sed -n 1178,1190p
+  git show origin/agents:crates/ah-cli/src/review/mod.rs | sed -n 345,350p
+  git show origin/agents:specs/CLI/review.md | sed -n 60,66p
+  #+end_src
+
+* Related
+
+  - =issues/2026-12-10-a-reviewer-classified-warn-or-non-blocking-fails-the-review-run-on-any-blocking-issue-it-writes.org= (the class column the default should derive from)
+  - =[[review_agents]] trigger= is parsed but never evaluated (=crates/ah-extensions/src/role.rs:96-123=); already recorded in =specs/Review-Bench/Current-State.md:43-49=
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction (not run): =ah review changes HEAD~1..HEAD --dry-run
+  --print-prompts= lists nine reviewers, none of them concurrency,
+  accessibility or =security-*=.
+
+  Test idea: derive the expected default from the Overview's class table (or
+  from a class attribute in the registry) and assert =DEFAULT_REVIEWERS=
+  equals it.

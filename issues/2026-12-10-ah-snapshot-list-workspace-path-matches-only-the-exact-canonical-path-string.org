@@ -1,0 +1,65 @@
+#+TITLE: =ah snapshot list --workspace-path= matches only the exact canonical path string, so =.= or a symlinked path lists nothing
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/snapshot_cmd.rs= (=local::list=, =local::capture_target=)
+  :spec: =specs/CLI/snapshot.md= § "ah snapshot", lines 29-36 @0abed1535a
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =local::capture_target= canonicalizes the captured path
+  (=dunce::canonicalize=, =crates/ah-cli/src/snapshot_cmd.rs:334@0abed1535a=), and
+  inside a branch replaces it with the branch's provider path; the
+  starting-point record stores that as =repo_url=
+  (=HostFsStartingPointProvider::capture_snapshot=,
+  =crates/ah-starting-point/src/host_fs.rs:488=). =local::list= filters with
+  =record.repo_url == path= on the raw =--workspace-path= string
+  (=snapshot_cmd.rs:455=), with no canonicalization. So
+  =ah snapshot list --workspace-path .=, a relative path, a path with a
+  trailing slash or through a symlink, or the path a user passed to
+  =create= from inside a branch, matches nothing and prints an empty list
+  with exit 0.
+
+* Expected
+
+  =specs/CLI/snapshot.md:29-30@0abed1535a=: "=--workspace-path= (default: the
+  current directory) names a directory"; =:35-36=: "=list= lists the snapshots
+  =create= recorded here (=--branch= and =--workspace-path= filter them)". A
+  path that names the same directory =create= captured should select its
+  snapshots.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading at 0abed1535a; nothing was built or run.
+
+  #+begin_example
+  $ sed -n 453,456p crates/ah-cli/src/snapshot_cmd.rs
+              .filter(|record| {
+                  args.workspace_path.as_deref().is_none_or(|path| record.repo_url == path)
+              })
+  #+end_example
+
+  No record in =issues/= covers the =list= filter.
+
+* Related
+
+  - =issues/2026-11-20-ah-snapshot-create-has-no-local-form.org= (resolved;
+    introduced the local arm).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  In a directory on a snapshot-capable filesystem: =ah snapshot create= (no
+  flags, captures the canonical current directory), then
+  =ah snapshot list --workspace-path .= prints nothing, while
+  =ah snapshot list --workspace-path "$(pwd -P)"= prints the snapshot.
