@@ -2867,19 +2867,29 @@ list`, `search`, `show` and `status` (its record counts, storage totals
        - on a host an older build migrated (step 4), by a tombstone the
          takeover backfills (`backfill_session_tombstones`) for each
          chat-session record that the legacy tables or the backup list, that
-         `history.sqlite` lacks, and whose deletion `daemon.sqlite` records:
-         a row in `session_deletions` (which a single-user server writes in
-         the transaction that deletes the session, since migration
-         `20261205000300`) or in `direct_session_deletions` (a direct
-         session's deletion its origin has not acknowledged yet). That
-         build's deletions recorded nothing in `history.sqlite`, so only
-         such a row tells a deleted session from one its copy merely missed
-         (landing-mgr's ruling of 2026-12-11, on deleted sessions). A missing
-         `sessions` row does not count: a session is indexed without one. A
-         record with no deletion record is copied (step 4), so a session that
-         build deleted before `session_deletions` existed, or on a server
-         that does not write it, comes back. Adapter conversations are not
-         backfilled: nothing removes one from `history.sqlite`.
+         `history.sqlite` lacks, and whose deletion is recorded:
+         - in `daemon.sqlite`, by a row in `session_deletions` (which a
+           single-user server writes in the transaction that deletes the
+           session, since migration `20261205000300`) or in
+           `direct_session_deletions` (a direct session's deletion its
+           origin has not acknowledged yet);
+         - or by the opener, through the deletion check the takeover is
+           given (`TakeoverOptions::deleted_elsewhere`, a `DeletionCheck`).
+           The REST server's check is the recording's `deleted.json`
+           (`recording_marked_deleted`), which every deletion through the
+           server has written since 2026-11-11 when a recordings directory
+           exists (landing-mgr's ruling of 2026-12-11, on the deletion
+           marker).
+
+         That build's deletions recorded nothing in `history.sqlite`, so
+         only such a record tells a deleted session from one its copy merely
+         missed (landing-mgr's ruling of 2026-12-11, on deleted sessions). A
+         missing `sessions` row does not count: a session is indexed without
+         one. A record with neither is copied (step 4), so a session that
+         build deleted leaving neither (before `session_deletions` existed,
+         on a server with no recordings directory) comes back. Adapter
+         conversations are not backfilled: nothing removes one from
+         `history.sqlite`.
     4. **Hosts an older build migrated** (landing-mgr's ruling of
        2026-12-11: only sessions with a deletion record are taken as
        deleted, the records that build's copy merely missed are copied, and
@@ -2888,10 +2898,29 @@ list`, `search`, `show` and `status` (its record counts, storage totals
        nothing checked, which may have missed records.
        - When the daemon opens `daemon.sqlite` at start, it tightens the
          backup to `0600` (`tighten_pre_migration_backup`).
-       - The first history open of each process start then takes the copy
-         over and checks it as in step 2, whether the legacy tables are still
-         there or were dropped (when they were dropped, the backup is the
-         only other copy):
+       - Only an open given takeover options takes the copy over
+         (`open_history_backend_with_options` with
+         `HistoryOpenOptions::take_over`, a `TakeoverOptions`): the REST
+         server's, which knows of the deletions `daemon.sqlite` does not
+         record (step 3). Any other open (`open_history_backend`,
+         `open_history_backend_with`: `ah chat-history`'s, and the server's
+         until it passes its deletion check) only checks the copy as in
+         step 2:
+         - a complete copy is recorded as verified and its backup removed;
+         - an incomplete one, or a check that cannot run, keeps the older
+           build's marker and the backup, logs that the server's open takes
+           it over, and copies nothing, as such an open cannot tell a
+           session that build deleted from one its copy missed. Opens that
+           only check do not check it again in the same process start; an
+           open that takes it over still does.
+
+         The REST server passes its check through `ah-rest-server`, a change
+         separate from this crate's. Until it does, no open takes an older
+         build's incomplete copy over, and its backup stays.
+       - The first such open of each process start takes the copy over and
+         checks it as in step 2, whether the legacy tables are still there or
+         were dropped (when they were dropped, the backup is the only other
+         copy):
          1. it backfills the tombstones of the recorded deletions (step 3);
          2. it writes each record that only the backup still holds back into
             the legacy tables of `daemon.sqlite`
@@ -2912,13 +2941,32 @@ list`, `search`, `show` and `status` (its record counts, storage totals
          record does not decrypt, a database error), the open keeps the older
          build's marker and the backup, logs why, and the next start takes
          the copy over again; step 5 refuses meanwhile. A record that never
-         decrypts leaves the host so until the operator acts: once written
-         back, it is in the legacy tables as well as in the backup, so
-         removing the backup alone does not end the retries.
+         decrypts, once written back, is in the legacy tables as well as in
+         the backup, so removing the backup alone does not end the retries.
+       - **An unreadable record** (fleet-review-1, 2026-12-11). The
+         operator's way out of those retries is
+         `TakeoverOptions::skip_unreadable_records`. With it, the copy passes
+         over each record whose payload does not decrypt or decode, and lists
+         it in `<history.sqlite>.sds3-skipped` (`SkippedRecords`, readable by
+         its owner only, one line `conversation <id>` or `session <id>` per
+         record). The check does not count a listed record, so the copy
+         verifies, and removing the backup then removes the record's last
+         copy. The report stays across starts; an open that finds no
+         `history.sqlite` removes it with the marker. Without the option,
+         the takeover keeps failing at each start. The server's setting for
+         it is part of the `ah-rest-server` change above.
+       - **Legacy tables refilled** (fleet-review-1, 2026-12-11). When the
+         takeover writes records back into the legacy tables (sub-step 2), it
+         also writes `<history.sqlite>.sds3-legacy-refilled` (readable by
+         its owner only, with the counts written back), and
+         `legacy_tables_refilled_beside` reports it. On a host where
+         `drop-legacy-history` had emptied the tables, this says that it
+         must run again once the copy verifies (step 5).
     5. `ah server maintenance drop-legacy-history` refuses until the copy is
        verified (`migration_recorded_beside` holds only for a verified
        marker), and so does `ah server encrypt-database`, which removes the
-       backup.
+       backup. Once it has dropped the tables, `drop-legacy-history` clears
+       the refill flag (`drop_legacy_history_tables_only`, step 4).
   - **The migration never blocks the server** (**Proposed**, for operator
     approval; the production hub hung on 2026-11-22 because it did). On a
     44 GB `daemon.sqlite` the copy ran at about three records a minute and
