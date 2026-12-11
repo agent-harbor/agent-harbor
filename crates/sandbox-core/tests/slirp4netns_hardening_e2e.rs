@@ -22,15 +22,24 @@
 //!   workspace the workload writes): the binary is named by absolute path;
 //! - a slirp4netns that supports both is accepted and the command runs (the
 //!   control);
+//! - a slirp4netns whose libslirp is older than the floor (4.6.0), or that
+//!   does not report it, is refused (audit #465);
+//! - from inside the confinement the launch gives slirp4netns, a Unix socket
+//!   of the host (by path or abstract) cannot be reached, and a socket the
+//!   launcher left inheritable is not inherited, while Internet sockets work
+//!   (audit #464);
 //! - with the real slirp4netns, the running process has its own mount
-//!   namespace and a seccomp filter while the sandbox has its `tap0` uplink.
+//!   namespace and two stacked seccomp filters (the launch's and its own),
+//!   the sandbox has its `tap0` uplink, and the workload's TCP connection to
+//!   the host reaches it through slirp4netns (the control of #464).
 //!
-//! The first five use a fake `slirp4netns`, a shell script that records how
+//! All but the last use a fake `slirp4netns`, a shell script that records how
 //! it was run and reports ready on `--ready-fd` when given one. A launch runs
 //! only helpers it reaches through root-controlled entries, so these skip
 //! unless the fixtures are root's (run as root). The last needs the real
-//! slirp4netns (with both options) and `/dev/net/tun`, and skips without
-//! them. All need `ip` (the sandbox's loopback) and user namespaces.
+//! slirp4netns (with both options), `/dev/net/tun` and an address of the host
+//! other than loopback, and skips without them. All need `ip` (the sandbox's
+//! loopback) and user namespaces.
 //!
 //! `PATH` and the working directory are process-wide, so every test holds
 //! [`ENV_LOCK`] while it changes them and launches.
@@ -40,7 +49,9 @@
 #[path = "support/scratch_user_env.rs"]
 mod scratch_user_env;
 
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::io::{Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -81,11 +92,26 @@ fn help_text(enable_sandbox: bool, enable_seccomp: bool) -> String {
     help
 }
 
+/// What slirp4netns v1.3.8 prints for `--version`, with `libslirp` as its
+/// library's version, or without that line (slirp4netns before v1.0.0).
+fn version_text(libslirp: Option<&str>) -> String {
+    let mut version = String::from("slirp4netns version 1.3.8\ncommit: 1326659\n");
+    if let Some(libslirp) = libslirp {
+        version.push_str(&format!(
+            "libslirp: {libslirp}\nSLIRP_CONFIG_VERSION_MAX: 6\nlibseccomp: 2.5.5\n"
+        ));
+    }
+    version
+}
+
 /// A fake `slirp4netns` in a directory of its own. It appends `probe` to
 /// `invocations.log` beside it when run with `--help`, and prints the help
-/// text; any other run appends `run <arguments>`, writes `1` to the
-/// descriptor `--ready-fd` names (when it names one), and sleeps until the
-/// launch stops it, like a slirp4netns serving the sandbox.
+/// text, and `version` when run with `--version`, printing the version text
+/// (libslirp 4.9.8 unless [`Self::with_version`] changes it). Any other run
+/// appends `run <arguments>`, runs the `probe` script beside it if a test put
+/// one there, writes `1` to the descriptor `--ready-fd` names (when it names
+/// one), and sleeps until the launch stops it, like a slirp4netns serving the
+/// sandbox.
 struct FakeSlirp4netns {
     dir: PathBuf,
 }
@@ -94,6 +120,8 @@ impl FakeSlirp4netns {
     fn new(dir: &Path, help: &str) -> Self {
         std::fs::create_dir_all(dir).expect("fake slirp4netns dir");
         std::fs::write(dir.join("help.txt"), help).expect("fake help text");
+        std::fs::write(dir.join("version.txt"), version_text(Some("4.9.8")))
+            .expect("fake version text");
         // Its directory is written into it: a launch runs a helper with
         // `argv[0]` set to its bare name, so `$0` does not lead back here.
         // Written by `write_executable`, so it can run at once (no `ETXTBSY`
@@ -109,7 +137,13 @@ if [ "$1" = "--help" ]; then
     cat "$here/help.txt"
     exit 0
 fi
+if [ "$1" = "--version" ]; then
+    echo version >> "$here/invocations.log"
+    cat "$here/version.txt"
+    exit 0
+fi
 echo "run $*" >> "$here/invocations.log"
+if [ -x "$here/probe" ]; then "$here/probe"; fi
 prev=
 for arg in "$@"; do
     if [ "$prev" = "--ready-fd" ]; then eval "printf 1 >&$arg"; fi
@@ -123,6 +157,33 @@ exec sleep 60
         Self {
             dir: dir.to_path_buf(),
         }
+    }
+
+    /// Make `--version` report `libslirp` (or no libslirp line).
+    fn with_version(self, libslirp: Option<&str>) -> Self {
+        std::fs::write(self.dir.join("version.txt"), version_text(libslirp))
+            .expect("fake version text");
+        self
+    }
+
+    /// Run [`slirp4netns_reach_probe`] (this test binary) as slirp4netns,
+    /// before it reports ready, against the given host sockets; it writes its
+    /// report to `report`.
+    fn with_reach_probe(self, report: &Path, unix_path: &Path, abstract_name: &str) -> Self {
+        let exe = std::env::current_exe().expect("this test binary");
+        ah_test_process_tree::write_executable(
+            self.dir.join("probe"),
+            format!(
+                "#!/bin/sh\nexec env {REACH_PROBE_REPORT}='{}' {REACH_PROBE_UNIX}='{}' \
+                 {REACH_PROBE_ABSTRACT}='{abstract_name}' '{}' --exact slirp4netns_reach_probe \
+                 --nocapture --test-threads=1 >/dev/null 2>&1\n",
+                report.display(),
+                unix_path.display(),
+                exe.display()
+            ),
+        )
+        .expect("reach probe script");
+        self
     }
 
     /// The lines of `invocations.log`, in order (empty when never run).
@@ -486,16 +547,234 @@ fn slirp4netns_supporting_both_options_lets_the_command_run() {
     );
 }
 
+/// A slirp4netns whose libslirp is older than 4.6.0, the floor, or that does
+/// not report it, is refused before it serves the sandbox, and the command
+/// does not run (audit #465).
+#[test]
+fn slirp4netns_with_an_old_libslirp_refuses_the_launch() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
+    if !ip_available() {
+        skip_void!("ip (iproute2) not on PATH: a network namespace launch needs it");
+    }
+    if !fixtures_root_controlled() {
+        skip_void!(
+            "the fixtures are not root-controlled, so a launch would not run a fake \
+             slirp4netns from them (run as root, in a tree root controls)"
+        );
+    }
+    for (label, libslirp, expected) in [
+        ("libslirp-4.5.0", Some("4.5.0"), "4.5.0"),
+        ("libslirp-unreported", None, "does not report its libslirp"),
+    ] {
+        let fixture = fixture(label);
+        let fake = FakeSlirp4netns::new(&fixture.path().join("bin"), &help_text(true, true))
+            .with_version(libslirp);
+        let marker = fixture.path().join("command-ran");
+        let outcome = {
+            let _env = ProcessEnv::set(&path_with(&[&fake.dir]), None);
+            launch_with_internet(&["sh", "-c", &format!("echo ran > {}", marker.display())])
+        };
+        let err = outcome.expect_err(&format!("{label}: the launch must be refused"));
+        assert!(
+            err.contains("refusing") && err.contains("4.6.0") && err.contains(expected),
+            "{label}: {err}"
+        );
+        assert!(!marker.exists(), "{label}: the command must not run");
+        assert_eq!(
+            fake.served_run(),
+            None,
+            "{label}: a refused slirp4netns must never serve the sandbox: {:?}",
+            fake.invocations()
+        );
+    }
+}
+
+/// The variables through which a fake slirp4netns asks this binary to probe
+/// what it can reach (see [`slirp4netns_reach_probe`]).
+const REACH_PROBE_REPORT: &str = "AH_SLIRP_REACH_PROBE_REPORT";
+const REACH_PROBE_UNIX: &str = "AH_SLIRP_REACH_PROBE_UNIX";
+const REACH_PROBE_ABSTRACT: &str = "AH_SLIRP_REACH_PROBE_ABSTRACT";
+
+/// How an attempt ended, as the probe reports it.
+fn attempt<T>(result: std::io::Result<T>) -> String {
+    match result {
+        Ok(_) => "reached".to_string(),
+        Err(e) => format!("errno {}", e.raw_os_error().unwrap_or(-1)),
+    }
+}
+
+/// Not a check of its own: what a fake slirp4netns runs (this binary, with
+/// `--exact slirp4netns_reach_probe`) to report, from inside the confinement
+/// a launch gives slirp4netns, which host sockets it can reach. Without its
+/// variables it does nothing.
+#[test]
+fn slirp4netns_reach_probe() {
+    use std::os::linux::net::SocketAddrExt as _;
+    use std::os::unix::net::{SocketAddr, UnixDatagram, UnixStream};
+    let Some(report) = std::env::var_os(REACH_PROBE_REPORT) else {
+        return;
+    };
+    let unix_path = std::env::var_os(REACH_PROBE_UNIX).expect(REACH_PROBE_UNIX);
+    let abstract_name = std::env::var(REACH_PROBE_ABSTRACT).expect(REACH_PROBE_ABSTRACT);
+    // Before this probe opens a socket of its own.
+    let inherited_sockets = std::fs::read_dir("/proc/self/fd")
+        .map(|fds| {
+            fds.filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
+                .filter(|target| target.to_string_lossy().starts_with("socket:"))
+                .count()
+                .to_string()
+        })
+        .unwrap_or_else(|e| format!("unreadable: {e}"));
+    let abstract_addr =
+        SocketAddr::from_abstract_name(abstract_name.as_bytes()).expect("abstract socket address");
+    let seccomp = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix("Seccomp:").map(|v| v.trim().to_string()))
+        })
+        .unwrap_or_default();
+    let lines = [
+        format!("inherited_sockets={inherited_sockets}"),
+        format!("unix_path={}", attempt(UnixStream::connect(&unix_path))),
+        format!(
+            "unix_abstract={}",
+            attempt(UnixStream::connect_addr(&abstract_addr))
+        ),
+        format!("unix_datagram_pair={}", attempt(UnixDatagram::pair())),
+        format!("inet={}", attempt(std::net::UdpSocket::bind("0.0.0.0:0"))),
+        format!("seccomp={seccomp}"),
+    ];
+    std::fs::write(report, lines.join("\n") + "\n").expect("reach probe report");
+}
+
+/// From inside the confinement a launch gives slirp4netns, the host's Unix
+/// sockets are out of reach: one by path (as the session bus is) and one
+/// abstract both fail at `socket(2)` with `EAFNOSUPPORT`, so does a datagram
+/// socket pair (which could be aimed at any datagram path), and a socket the
+/// launcher left inheritable is not inherited. Internet sockets, which
+/// slirp4netns serves the sandbox with, still work (audit #464). The control:
+/// both host sockets accept a connection from the test itself.
+#[test]
+fn slirp4netns_cannot_reach_the_hosts_unix_sockets() {
+    use std::os::fd::AsRawFd as _;
+    use std::os::linux::net::SocketAddrExt as _;
+    use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
+    if !ip_available() {
+        skip_void!("ip (iproute2) not on PATH: a network namespace launch needs it");
+    }
+    if !fixtures_root_controlled() {
+        skip_void!(
+            "the fixtures are not root-controlled, so a launch would not run a fake \
+             slirp4netns from them (run as root, in a tree root controls)"
+        );
+    }
+    let fixture = fixture("reach");
+    let unix_path = fixture.path().join("host.sock");
+    let _path_listener = UnixListener::bind(&unix_path).expect("host path socket");
+    let abstract_name = format!("ah-slirp-reach-{}", std::process::id());
+    let abstract_addr = SocketAddr::from_abstract_name(abstract_name.as_bytes()).unwrap();
+    let _abstract_listener = UnixListener::bind_addr(&abstract_addr).expect("host abstract socket");
+    UnixStream::connect(&unix_path).expect("the control: the path socket is reachable");
+    UnixStream::connect_addr(&abstract_addr).expect("the control: the abstract one too");
+    // A socket a careless library of the launcher left inheritable.
+    let leaked = UnixStream::connect(&unix_path).expect("leaked socket");
+    // SAFETY: clears close-on-exec on a descriptor this test owns.
+    assert_eq!(
+        unsafe { nix::libc::fcntl(leaked.as_raw_fd(), nix::libc::F_SETFD, 0) },
+        0
+    );
+
+    let report = fixture.path().join("reach.report");
+    let fake = FakeSlirp4netns::new(&fixture.path().join("bin"), &help_text(true, true))
+        .with_reach_probe(&report, &unix_path, &abstract_name);
+    let outcome = {
+        let _env = ProcessEnv::set(&path_with(&[&fake.dir]), None);
+        launch_with_internet(&["true"])
+    };
+    drop(leaked);
+    outcome.expect("a launch with a slirp4netns that supports both options runs");
+    let text = std::fs::read_to_string(&report).unwrap_or_else(|e| {
+        panic!(
+            "the reach probe wrote no report ({e}): {:?}",
+            fake.invocations()
+        )
+    });
+    let found: BTreeMap<&str, &str> = text.lines().filter_map(|l| l.split_once('=')).collect();
+    let refused = format!("errno {}", nix::libc::EAFNOSUPPORT);
+    assert_eq!(found.get("unix_path"), Some(&refused.as_str()), "{text}");
+    assert_eq!(
+        found.get("unix_abstract"),
+        Some(&refused.as_str()),
+        "{text}"
+    );
+    let no_pair = format!("errno {}", nix::libc::ESOCKTNOSUPPORT);
+    assert_eq!(
+        found.get("unix_datagram_pair"),
+        Some(&no_pair.as_str()),
+        "{text}"
+    );
+    assert_eq!(found.get("inherited_sockets"), Some(&"0"), "{text}");
+    assert_eq!(
+        found.get("inet"),
+        Some(&"reached"),
+        "Internet sockets still work: {text}"
+    );
+    assert_eq!(
+        found.get("seccomp"),
+        Some(&"2"),
+        "it runs under a filter: {text}"
+    );
+}
+
+/// The variable through which the real-launch test asks this binary, as the
+/// sandbox's workload, to connect to the host (see
+/// [`slirp4netns_guest_client`]).
+const GUEST_CONNECT: &str = "AH_SLIRP_GUEST_CONNECT";
+
+/// Not a check of its own: the sandbox's workload in
+/// [`slirp4netns_real_launch_runs_confined`] runs this binary with
+/// `--exact slirp4netns_guest_client` to send `guest` over TCP to the host,
+/// through slirp4netns. Without its variable it does nothing.
+#[test]
+fn slirp4netns_guest_client() {
+    let Ok(target) = std::env::var(GUEST_CONNECT) else {
+        return;
+    };
+    let address: std::net::SocketAddr = target.parse().expect(GUEST_CONNECT);
+    let mut stream = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(10))
+        .expect("connect to the host through slirp4netns");
+    stream.write_all(b"guest\n").expect("send to the host");
+}
+
+/// An address of this host other than loopback, which the sandbox reaches
+/// through slirp4netns (`--disable-host-loopback` refuses only loopback): the
+/// source address of the default route, if there is one.
+fn host_address() -> Option<std::net::IpAddr> {
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    probe.connect("198.51.100.1:9").ok()?;
+    let address = probe.local_addr().ok()?.ip();
+    (!address.is_loopback() && !address.is_unspecified()).then_some(address)
+}
+
 /// What `/proc/<pid>/status` and `/proc/<pid>/mountinfo` say about a process.
 #[derive(Debug, Clone, Default)]
 struct Confinement {
     /// The `Seccomp:` mode (2 = filter).
     seccomp: Option<u32>,
+    /// `Seccomp_filters:`, the number of stacked filters (Linux 5.10+).
+    seccomp_filters: Option<u32>,
     /// `/proc/<pid>/mountinfo`, to compare with this process's own.
     mountinfo: String,
 }
 
-/// The `slirp4netns` children of this process and their confinement.
+/// The live `slirp4netns` children of this process and their confinement.
+/// A zombie (stopped, not yet reaped) is left out: it has no namespaces left
+/// to read, so its `mountinfo` is empty while its `status` still reads.
 fn slirp4netns_children() -> Vec<(u32, Confinement)> {
     let me = std::process::id();
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -511,12 +790,19 @@ fn slirp4netns_children() -> Vec<(u32, Confinement)> {
             if field("Name:")? != "slirp4netns" || field("PPid:")?.parse::<u32>().ok()? != me {
                 return None;
             }
-            let mountinfo =
-                std::fs::read_to_string(format!("/proc/{pid}/mountinfo")).unwrap_or_default();
+            if field("State:")?.starts_with('Z') {
+                return None;
+            }
+            let mountinfo = std::fs::read_to_string(format!("/proc/{pid}/mountinfo")).ok()?;
+            if mountinfo.is_empty() {
+                // It exited between the two reads.
+                return None;
+            }
             Some((
                 pid,
                 Confinement {
                     seccomp: field("Seccomp:").and_then(|v| v.parse().ok()),
+                    seccomp_filters: field("Seccomp_filters:").and_then(|v| v.parse().ok()),
                     mountinfo,
                 },
             ))
@@ -525,8 +811,11 @@ fn slirp4netns_children() -> Vec<(u32, Confinement)> {
 }
 
 /// With the real slirp4netns: the sandbox gets its `tap0` uplink (the
-/// launch works), and the running slirp4netns has a seccomp filter and a
-/// mount namespace of its own, holding `/etc`.
+/// launch works), the running slirp4netns has two stacked seccomp filters
+/// (the launch's socket filter and its own) and a mount namespace of its
+/// own, holding `/etc`, and the workload's TCP connection to the host, which
+/// slirp4netns opens for it under the socket filter, arrives (the control of
+/// audit #464).
 #[test]
 fn slirp4netns_real_launch_runs_confined() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -548,12 +837,38 @@ fn slirp4netns_real_launch_runs_confined() {
     if std::fs::OpenOptions::new().read(true).write(true).open("/dev/net/tun").is_err() {
         skip_void!("/dev/net/tun cannot be opened: slirp4netns cannot create tap0");
     }
+    let Some(host) = host_address() else {
+        skip_void!("this host has no address other than loopback for the sandbox to reach");
+    };
+    let listener = std::net::TcpListener::bind((host, 0)).expect("host listener");
+    let target = listener.local_addr().expect("listener address");
+    listener.set_nonblocking(true).expect("non-blocking listener");
+    let exe = std::env::current_exe().expect("this test binary");
 
     // Watch this process's slirp4netns children while the launch runs; the
     // last sighting is taken while the command holds the sandbox open, after
     // slirp4netns reported its network ready.
     let done = AtomicBool::new(false);
-    let (outcome, sighting) = std::thread::scope(|scope| {
+    let (outcome, sighting, received) = std::thread::scope(|scope| {
+        let receiver = scope.spawn(|| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                        let mut text = String::new();
+                        let _ = stream.read_to_string(&mut text);
+                        return Some(text);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => return None,
+                }
+            }
+            None
+        });
         let watcher = scope.spawn(|| {
             let mut last = None;
             while !done.load(Ordering::SeqCst) {
@@ -564,23 +879,44 @@ fn slirp4netns_real_launch_runs_confined() {
             }
             last
         });
-        let outcome = launch_with_internet(&[
-            "sh",
-            "-c",
+        let workload = format!(
             "for i in $(seq 1 50); do \
                if ip -4 addr show tap0 2>/dev/null | grep -q 'inet 10.0.2.100/'; then \
+                 {GUEST_CONNECT}='{target}' '{}' --exact slirp4netns_guest_client \
+                   --nocapture --test-threads=1 >/dev/null 2>&1 || exit 8; \
                  sleep 2; exit 0; fi; sleep 0.1; done; exit 7",
-        ]);
+            exe.display()
+        );
+        let outcome = launch_with_internet(&["sh", "-c", &workload]);
         done.store(true, Ordering::SeqCst);
-        (outcome, watcher.join().expect("watcher"))
+        (
+            outcome,
+            watcher.join().expect("watcher"),
+            receiver.join().expect("receiver"),
+        )
     });
-    outcome.expect("the sandbox gets its tap0 uplink (10.0.2.100) from slirp4netns");
+    outcome.expect(
+        "the sandbox gets its tap0 uplink (10.0.2.100) from slirp4netns, and its workload \
+         connects to the host through it (exit 8: the connection failed)",
+    );
+    assert_eq!(
+        received.as_deref(),
+        Some("guest\n"),
+        "the workload's connection to {target} arrives through slirp4netns"
+    );
     let (pid, confinement) = sighting.expect("slirp4netns ran as a child of the launcher");
     assert_eq!(
         confinement.seccomp,
         Some(2),
         "slirp4netns (pid {pid}) must run under a seccomp filter: {confinement:?}"
     );
+    if let Some(filters) = confinement.seccomp_filters {
+        assert!(
+            filters >= 2,
+            "slirp4netns (pid {pid}) must run under the launch's socket filter and its own \
+             --enable-seccomp filter: {confinement:?}"
+        );
+    }
     let own = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
     assert!(
         confinement.mountinfo != own

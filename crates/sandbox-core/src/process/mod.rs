@@ -82,6 +82,12 @@ mod pinned;
 mod setup_helper;
 /// Delivery of the setup helper's `tracing` events to the supervisor.
 mod setup_log;
+/// What a launch adds to slirp4netns's own confinement: its socket filter,
+/// its inherited descriptors and the libslirp version floor.
+mod slirp4netns_confinement;
+pub use slirp4netns_confinement::{
+    HOST_SLIRP4NETNS_POLICY_PATH, HostSlirpPolicy, LIBSLIRP_VERSION_FLOOR, LibslirpVersion,
+};
 /// Captured, asynchronously supervised execution: [`SandboxedChild`].
 mod supervised;
 /// Trusted workload lifecycle observation before namespace teardown.
@@ -538,10 +544,13 @@ fn help_lists_option(help: &str, option: &str) -> bool {
 
 /// slirp4netns as a launch runs it: the helper a launch resolved through
 /// root-controlled entries (see [`network_helpers`]), whose `--help` lists
-/// both hardening options. Only [`prepare_slirp4netns`] makes one.
+/// both hardening options and whose libslirp is not older than
+/// [`LIBSLIRP_VERSION_FLOOR`], and the socket filter it runs under. Only
+/// [`prepare_slirp4netns`] makes one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Slirp4netns {
     helper: network_helpers::TrustedHelper,
+    socket_filter: slirp4netns_confinement::SocketFilter,
 }
 
 impl Slirp4netns {
@@ -571,9 +580,23 @@ impl Slirp4netns {
 /// unfiltered" (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §10).
 ///
 /// `helper` is the slirp4netns [`network_helpers::resolve_for_launch`] found
-/// in a root-controlled location; the probe and the launch run it by its
+/// in a root-controlled location; the probes and the launch run it by its
 /// absolute path, with the fixed helper environment.
+///
+/// Its libslirp, as `slirp4netns --version` reports it, must not be older
+/// than [`LIBSLIRP_VERSION_FLOOR`] (audit #465), unless the host's own
+/// [`HOST_SLIRP4NETNS_POLICY_PATH`] accepts that exact version. Both probes
+/// are bounded in time.
 pub(crate) fn prepare_slirp4netns(helper: &network_helpers::TrustedHelper) -> Result<Slirp4netns> {
+    prepare_slirp4netns_with_policy(helper, &HostSlirpPolicy::load_host)
+}
+
+/// [`prepare_slirp4netns`] with the host policy `load_policy` returns, read
+/// only for a libslirp below the floor.
+fn prepare_slirp4netns_with_policy(
+    helper: &network_helpers::TrustedHelper,
+    load_policy: &dyn Fn() -> HostSlirpPolicy,
+) -> Result<Slirp4netns> {
     let missing = probe_slirp4netns(helper)?.missing();
     if !missing.is_empty() {
         return Err(Error::Execution(format!(
@@ -584,38 +607,29 @@ pub(crate) fn prepare_slirp4netns(helper: &network_helpers::TrustedHelper) -> Re
             missing.join(" or ")
         )));
     }
+    let version = slirp4netns_confinement::probe_command_output(
+        helper.command()?,
+        helper.path(),
+        "--version",
+        slirp4netns_confinement::PROBE_TIMEOUT,
+    )?;
+    slirp4netns_confinement::check_libslirp(helper.path(), &version, load_policy)?;
+    let socket_filter = slirp4netns_confinement::SocketFilter::new()?;
     Ok(Slirp4netns {
         helper: helper.clone(),
+        socket_filter,
     })
 }
 
-/// Run the helper's `--help` and read the hardening options it lists.
+/// Run the helper's `--help` (bounded in time, by its absolute path and with
+/// the fixed helper environment) and read the hardening options it lists.
 fn probe_slirp4netns(helper: &network_helpers::TrustedHelper) -> Result<Slirp4netnsFeatures> {
-    let program = helper.path();
-    let output = helper
-        .command()?
-        .arg("--help")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .reliable_output()
-        .map_err(|e| {
-            Error::Execution(format!(
-                "sandbox network setup cannot be honoured: `{} --help` could not be run ({e}); \
-                 refusing to run the command with internet access",
-                program.display()
-            ))
-        })?;
-    if !output.status.success() {
-        return Err(Error::Execution(format!(
-            "sandbox network setup cannot be honoured: `{} --help` ended with {}; refusing to \
-             run the command with internet access",
-            program.display(),
-            output.status
-        )));
-    }
-    let mut help = String::from_utf8_lossy(&output.stdout).into_owned();
-    help.push_str(&String::from_utf8_lossy(&output.stderr));
+    let help = slirp4netns_confinement::probe_command_output(
+        helper.command()?,
+        helper.path(),
+        "--help",
+        slirp4netns_confinement::PROBE_TIMEOUT,
+    )?;
     Ok(Slirp4netnsFeatures::from_help(&help))
 }
 
@@ -5044,6 +5058,18 @@ impl ProcessManager {
     /// the anchor is stopped. A slirp4netns that does not report ready within
     /// [`SLIRP4NETNS_READY_TIMEOUT`] is stopped, and the launch fails closed.
     ///
+    /// # What the launch adds to slirp4netns's own confinement
+    ///
+    /// Its main process stays in the host's network namespace, and its own
+    /// seccomp filter allows `socket` and `connect`, so the launch confines
+    /// its reach itself (#464): slirp4netns execs under the socket filter of
+    /// [`slirp4netns_confinement::SocketFilter`] (Internet sockets only, no
+    /// Unix sockets, path or abstract, no `io_uring`, no other ABI), and it
+    /// inherits only the descriptors it needs. TCP and UDP to the host's
+    /// loopback and link-local addresses stay within its reach: no rootless
+    /// filter can read a `connect` address
+    /// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §7).
+    ///
     /// Returns the spawned child process so the caller can manage its lifecycle.
     fn spawn_slirp4netns_with_fd(
         &self,
@@ -5082,14 +5108,14 @@ impl ProcessManager {
         };
         debug!("Starting slirp4netns: {:?}", command);
         command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        // SAFETY: `fcntl` is async-signal-safe.
+        // slirp4netns inherits the standard streams, the sandbox's user
+        // namespace (`--userns-path`) and `--ready-fd`, and nothing else: no
+        // socket a library of this launcher left open reaches it (#464).
+        let inherited = [userns_fd, ready_write];
+        let fd_limit = slirp4netns_confinement::descriptor_limit();
+        // SAFETY: `inherit_only` is async-signal-safe.
         unsafe {
-            command.pre_exec(move || {
-                if nix::libc::fcntl(ready_write, nix::libc::F_SETFD, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
+            command.pre_exec(move || slirp4netns_confinement::inherit_only(&inherited, fd_limit));
         }
         if self.launch_options.die_with_parent {
             // slirp4netns is this launcher's child, not the namespace's, so the
@@ -5115,6 +5141,15 @@ impl ProcessManager {
                     Ok(())
                 });
             }
+        }
+        // Last, so it covers slirp4netns from its first instruction and
+        // nothing above needs a call it refuses (see
+        // `slirp4netns_confinement::SocketFilter`).
+        let socket_filter = slirp4netns.socket_filter.clone();
+        // SAFETY: `install` is async-signal-safe: two system calls on the
+        // program built before the fork.
+        unsafe {
+            command.pre_exec(move || socket_filter.install());
         }
         let spawned = command.spawn();
         let _ = close(ready_write);
@@ -5911,8 +5946,9 @@ mod slirp4netns_tests {
     //! launches.
     use super::network_helpers::{HELPER_PATH, NetworkHelper, TrustedHelper};
     use super::{
-        AnchorStep, ROOT_ID_MAP_LINE_MAX, Slirp4netnsFeatures, build_slirp4netns_command,
-        prepare_slirp4netns, root_id_map_line,
+        AnchorStep, HostSlirpPolicy, ROOT_ID_MAP_LINE_MAX, Slirp4netnsFeatures,
+        build_slirp4netns_command, prepare_slirp4netns, prepare_slirp4netns_with_policy,
+        root_id_map_line,
     };
     use nix::unistd::Pid;
     use std::ffi::OsStr;
@@ -5941,17 +5977,39 @@ mod slirp4netns_tests {
     }
 
     /// A fake `slirp4netns` whose `--help` prints `help` and exits with
-    /// `status`, as a resolved helper. Written with `write_executable`, so it
-    /// can run at once (no `ETXTBSY` from a concurrent test's fork).
+    /// `status`, and whose `--version` reports libslirp 4.9.8, as slirp4netns
+    /// v1.3.8 does, as a resolved helper.
     fn fake_helper(help: &str, status: u8) -> (tempfile::TempDir, TrustedHelper) {
+        fake_helper_with_libslirp(help, status, Some("4.9.8"))
+    }
+
+    /// [`fake_helper`] whose `--version` reports `libslirp`, or no libslirp
+    /// line at all (slirp4netns before v1.0.0). Written with
+    /// `write_executable`, so it can run at once (no `ETXTBSY` from a
+    /// concurrent test's fork).
+    fn fake_helper_with_libslirp(
+        help: &str,
+        status: u8,
+        libslirp: Option<&str>,
+    ) -> (tempfile::TempDir, TrustedHelper) {
         let dir = tempfile::tempdir().expect("tempdir");
         let help_file = dir.path().join("help.txt");
         std::fs::write(&help_file, help).expect("help text");
+        let version_file = dir.path().join("version.txt");
+        let mut version = String::from("slirp4netns version 1.3.8\ncommit: 1326659\n");
+        if let Some(libslirp) = libslirp {
+            version.push_str(&format!(
+                "libslirp: {libslirp}\nSLIRP_CONFIG_VERSION_MAX: 6\n"
+            ));
+        }
+        std::fs::write(&version_file, version).expect("version text");
         let program = dir.path().join("slirp4netns");
         ah_test_process_tree::write_executable(
             &program,
             format!(
-                "#!/bin/sh\n[ \"$1\" = --help ] || exit 64\ncat '{}'\nexit {status}\n",
+                "#!/bin/sh\n[ \"$1\" = --version ] && {{ cat '{}'; exit 0; }}\n\
+                 [ \"$1\" = --help ] || exit 64\ncat '{}'\nexit {status}\n",
+                version_file.display(),
                 help_file.display()
             ),
         )
@@ -6023,6 +6081,46 @@ mod slirp4netns_tests {
         let prepared = prepare_slirp4netns(&helper).expect("prepared");
         assert_eq!(prepared.program(), helper.path());
         assert!(prepared.program().is_absolute());
+    }
+
+    /// A slirp4netns whose libslirp is older than the floor, or that does
+    /// not report it, is refused (#465), unless the host's policy accepts
+    /// that exact version.
+    #[test]
+    fn slirp4netns_with_an_old_libslirp_is_refused() {
+        for (old, reported) in [("4.5.0", Some("4.5.0")), ("unreported", None)] {
+            let (_dir, helper) = fake_helper_with_libslirp(&help(true, true), 0, reported);
+            let err = prepare_slirp4netns_with_policy(&helper, &HostSlirpPolicy::default)
+            .expect_err(&format!("libslirp {old} must be refused"))
+            .to_string();
+            assert!(
+                err.contains("refusing") && err.contains("4.6.0"),
+                "{old}: {err}"
+            );
+        }
+        let (_dir, helper) = fake_helper_with_libslirp(&help(true, true), 0, Some("4.6.0"));
+        prepare_slirp4netns_with_policy(&helper, &HostSlirpPolicy::default)
+            .expect("libslirp 4.6.0 is the floor itself");
+    }
+
+    /// The host's policy file accepts the exact libslirp it names.
+    #[test]
+    fn slirp4netns_with_an_accepted_old_libslirp_is_prepared() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let policy_dir = tempfile::tempdir().expect("tempdir");
+        std::fs::set_permissions(policy_dir.path(), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let policy_file = policy_dir.path().join("slirp4netns.toml");
+        std::fs::write(&policy_file, "accept-libslirp-versions = [\"4.4.0\"]\n").unwrap();
+        std::fs::set_permissions(&policy_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let owner = nix::unistd::geteuid().as_raw();
+        let load = || HostSlirpPolicy::load(&policy_file, owner);
+        let (_accepted_dir, accepted) =
+            fake_helper_with_libslirp(&help(true, true), 0, Some("4.4.0"));
+        prepare_slirp4netns_with_policy(&accepted, &load)
+            .expect("the host accepts libslirp 4.4.0");
+        let (_other_dir, other) = fake_helper_with_libslirp(&help(true, true), 0, Some("4.3.1"));
+        prepare_slirp4netns_with_policy(&other, &load).expect_err("the host accepts 4.4.0 only");
     }
 
     #[test]
