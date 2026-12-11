@@ -1272,7 +1272,10 @@ mod tests {
             ("LOCALAPPDATA", r"C:\Users\u\AppData\Local"),
             ("APPDATA", r"C:\Users\u\AppData\Roaming"),
         ];
-        let layouts: [(StatePlatform, &[(&str, &str)], Vec<PathBuf>); 3] = [
+        /// A platform, its environment, and the state roots it hides files
+        /// in.
+        type Layout<'a> = (StatePlatform, &'a [(&'a str, &'a str)], Vec<PathBuf>);
+        let layouts: [Layout<'_>; 3] = [
             (
                 StatePlatform::Linux,
                 &[("HOME", "/home/u")],
