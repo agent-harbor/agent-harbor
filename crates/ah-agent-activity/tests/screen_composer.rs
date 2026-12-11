@@ -221,3 +221,47 @@ fn opencode_edge_window_is_four_rows() {
     assert_eq!(classify("opencode", &screen(4)), Ui::IdlePrompt);
     assert_eq!(classify("opencode", &screen(5)), Ui::Unknown);
 }
+
+/// A draft's continuation rows are the person's text, whatever they start
+/// with: a row that opens with punctuation or a number that is not a numbered
+/// option (`1.` or `1)`) is no menu row, so a composer holding it is still the
+/// idle prompt (a draft never blocks the checkpoint of an agent whose composer
+/// has edges, Live-Upgrades.md § Safe checkpoint).
+#[test]
+fn a_continuation_row_that_opens_with_punctuation_or_a_number_is_draft_text() {
+    for continuation in [
+        "...and then the rest",
+        ") closes the call",
+        ". a full stop first",
+        "42 is the answer",
+        "2026-12-10 is the date",
+    ] {
+        let screen = format!(
+            "● Lab reply.\n\n{RULE}\n❯ first line of the draft\n  {continuation}\n{RULE}\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+        );
+        assert_eq!(
+            classify("claude-code", &screen),
+            Ui::IdlePrompt,
+            "{continuation:?}"
+        );
+    }
+    // A numbered option between the rules is a menu, not a draft.
+    let menu = format!(
+        "● Lab reply.\n\n{RULE}\n❯ first line of the draft\n  2. No, keep it\n{RULE}\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+    );
+    assert_eq!(classify("claude-code", &menu), Ui::Unknown);
+}
+
+/// Cursor CLI's input row is its composer's only between the block's blank
+/// padding rows. A prompt row at the very top of the screen has no padding row
+/// above it to show it is the composer, so the screen is not read as the idle
+/// prompt (unknown blocks the checkpoint, the safe side).
+#[test]
+fn a_cursor_prompt_on_the_screens_first_row_is_not_its_composer() {
+    let screen = "  → \n\n  GPT-5 · 10% used\n  ~/project\n";
+    assert_eq!(classify("cursor-cli", screen), Ui::Unknown);
+    let below_padding = format!("  Cursor Agent\n{screen}");
+    assert_eq!(classify("cursor-cli", &below_padding), Ui::Unknown);
+    let padded = format!("  Cursor Agent\n\n{screen}");
+    assert_eq!(classify("cursor-cli", &padded), Ui::IdlePrompt);
+}
