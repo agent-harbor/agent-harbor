@@ -86,6 +86,25 @@ describe('the live reads', () => {
     expect(acceptExecutors({ samples: [] })).toBeNull();
   });
 
+  it('reads a remedy whose href is null (no page yet) as having no link', () => {
+    // FBAL-M4 serves `"href": null` until the remedy page is specified.
+    const read = acceptRemedies({
+      items: [
+        {
+          id: 'rem_01JD0000000000000000000004',
+          kind: 'operator',
+          action: 'operator.delegate',
+          pool: 'any',
+          summary: 'Make Agent Harbor more autonomous by letting the manager answer',
+          runs_inline: false,
+          href: null,
+        },
+        { id: 'rem_delegate', kind: 'operator', summary: 'With a page', href: '/settings' },
+      ],
+    });
+    expect(read?.map(r => r.href)).toEqual([null, '/settings']);
+  });
+
   it('lists a remedy only with its summary line', () => {
     expect(
       acceptRemedies({
