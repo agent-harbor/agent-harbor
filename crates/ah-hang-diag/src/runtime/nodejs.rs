@@ -358,4 +358,60 @@ mod tests {
         assert_eq!(probe.name(), "node");
         assert!(probe.detect(&mock_process(1, "/usr/bin/node")));
     }
+
+    /// A process ID no process can have, yet a positive `pid_t`: it is above
+    /// Linux's `PID_MAX_LIMIT` (2^22) and macOS's `PID_MAX` (99,999), so
+    /// `kill(2)` fails on it with `ESRCH`.
+    #[cfg(unix)]
+    const NO_SUCH_PID: u32 = 99_999_999;
+
+    /// `capture_is_safe`: "`SIGUSR2` terminates a Node.js process unless it
+    /// was started with `--report-on-signal` and no other `--report-signal`",
+    /// and `specs/Agent-Anti-Halting.md` takes "Node.js reports only with
+    /// `--report-on-signal` on the command line". A process that is not
+    /// Node.js is no safe target for this probe, whatever its flags.
+    #[test]
+    fn test_capture_is_safe_only_with_report_on_signal() {
+        let probe = NodeJsProbe::new();
+        let launched = |exe: &str, args: &[&str]| {
+            let mut process = mock_process(1, exe);
+            process.cmdline.extend(args.iter().map(|arg| arg.to_string()));
+            process
+        };
+
+        let safe: [&[&str]; 2] = [
+            &["--report-on-signal", "app.js"],
+            &["--report-on-signal", "--report-signal=SIGUSR2", "app.js"],
+        ];
+        for args in safe {
+            let process = launched("/usr/bin/node", args);
+            assert!(probe.capture_is_safe(&process), "{:?}", process.cmdline);
+        }
+
+        let not_safe: [&[&str]; 2] = [
+            &["app.js"],
+            &["--report-on-signal", "--report-signal=SIGUSR1", "app.js"],
+        ];
+        for args in not_safe {
+            let process = launched("/usr/bin/node", args);
+            assert!(!probe.capture_is_safe(&process), "{:?}", process.cmdline);
+        }
+
+        let python = launched("/usr/bin/python3", &["--report-on-signal"]);
+        assert!(!probe.capture_is_safe(&python), "{:?}", python.cmdline);
+    }
+
+    /// Capturing from a process that does not exist reports
+    /// `ProbeError::ProcessNotFound` ("the process with the given PID has
+    /// already terminated or never existed") at once, instead of waiting out
+    /// the timeout for a report that cannot come.
+    #[cfg(unix)]
+    #[test]
+    fn test_capture_of_a_missing_process_is_process_not_found() {
+        let result = NodeJsProbe::new().capture(NO_SUCH_PID, Duration::ZERO);
+        assert!(
+            matches!(result, Err(ProbeError::ProcessNotFound)),
+            "{result:?}"
+        );
+    }
 }

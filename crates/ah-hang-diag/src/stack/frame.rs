@@ -436,4 +436,19 @@ mod tests {
         assert!(frame.module.is_none());
         assert!(frame.offset.is_none());
     }
+
+    /// `is_sync_primitive` is "a heuristic based on common function names
+    /// that indicate the thread is waiting on a lock, condition variable, or
+    /// semaphore", and each name counts on its own: a kernel spin lock whose
+    /// symbol names only the lock, and a mutex spinning path whose symbol
+    /// names only the mutex, both read as synchronization primitives.
+    #[test]
+    fn test_is_sync_primitive_matches_each_pattern_on_its_own() {
+        for symbol in ["_raw_spin_lock", "mutex_spin_on_owner"] {
+            assert!(
+                StackFrame::with_symbol(0x1000, symbol).is_sync_primitive(),
+                "{symbol} is a synchronization primitive"
+            );
+        }
+    }
 }

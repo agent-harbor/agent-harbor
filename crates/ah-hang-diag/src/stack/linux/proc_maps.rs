@@ -653,4 +653,24 @@ mod tests {
         let result = read_proc_maps(99999999);
         assert!(matches!(result, Err(StackSampleError::ProcessNotFound)));
     }
+
+    /// The permissions column holds four flags: read, write, execute, then
+    /// private or shared (module docs, "r=read, w=write, x=execute,
+    /// p=private/s=shared"; proc(5)). A line whose permissions stop after
+    /// three does not match the expected format, so `parse_maps_line` gives
+    /// `None` and `parse_proc_maps` skips that line ("Lines that don't parse
+    /// are silently skipped") while keeping the others.
+    #[test]
+    fn test_parse_proc_maps_skips_a_line_with_truncated_permissions() {
+        let valid = "00400000-00401000 r-xp 00000000 08:01 123456 /usr/bin/example";
+        let truncated = "00601000-00602000 r-x 00001000 08:01 123456 /usr/bin/example";
+        assert!(parse_maps_line(valid).is_some());
+        assert!(parse_maps_line(truncated).is_none());
+
+        let content = format!("{valid}\n{truncated}\n");
+        let maps = parse_proc_maps(&content).unwrap_or_else(|_| MemoryMap::empty());
+        assert_eq!(maps.len(), 1);
+        assert!(maps.find(0x00400800).is_some());
+        assert!(maps.find(0x00601500).is_none());
+    }
 }

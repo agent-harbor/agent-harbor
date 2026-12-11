@@ -380,4 +380,96 @@ mod tests {
         let probe = JvmProbe::new();
         assert_eq!(probe.jcmd_command(), "jcmd");
     }
+
+    /// A process ID no process can have, yet a positive `pid_t`: it is above
+    /// Linux's `PID_MAX_LIMIT` (2^22) and macOS's `PID_MAX` (99,999).
+    #[cfg(unix)]
+    const NO_SUCH_PID: u32 = 99_999_999;
+
+    /// A stand-in for `jcmd` that prints `stderr` on its standard error and
+    /// exits with `code`, as `jcmd` does when it cannot attach to its target.
+    /// Returns the directory that holds it, which the caller keeps alive, and
+    /// its path.
+    #[cfg(unix)]
+    fn jcmd_stand_in(stderr: &str, code: i32) -> (tempfile::TempDir, String) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("create a directory for the jcmd stand-in");
+        let path = dir.path().join("jcmd");
+        let script = format!("#!/bin/sh\necho '{stderr}' >&2\nexit {code}\n");
+        std::fs::write(&path, script).expect("write the jcmd stand-in");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("make the jcmd stand-in executable");
+        (dir, path.to_string_lossy().into_owned())
+    }
+
+    /// `probe.capture(NO_SUCH_PID, timeout)`, retried while spawning a freshly
+    /// written stand-in fails with `ETXTBSY`. A child that another test thread
+    /// forks while the script is still open for writing keeps it open until
+    /// that child calls `execve(2)`, and executing the script meanwhile fails
+    /// (<https://github.com/golang/go/issues/22315>; the module docs of
+    /// `ah-test-process-tree`'s `executable`). Like that crate's
+    /// `retry_while_text_file_busy`, it pauses 10 ms between attempts, for
+    /// about ten seconds at most; the pause is a backoff, and no assertion
+    /// depends on it.
+    #[cfg(unix)]
+    fn capture_retrying_while_text_file_busy(
+        probe: &JvmProbe,
+        timeout: Duration,
+    ) -> Result<RuntimeDiagnostic, ProbeError> {
+        let busy = std::io::Error::from_raw_os_error(libc::ETXTBSY).to_string();
+        let mut attempts = 0;
+        loop {
+            let result = probe.capture(NO_SUCH_PID, timeout);
+            attempts += 1;
+            let text_file_busy = match &result {
+                Err(ProbeError::IoError(message)) => message.contains(&busy),
+                _ => false,
+            };
+            if !text_file_busy || attempts >= 1000 {
+                return result;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// `jcmd` reports a target JVM that is gone in more than one way, and
+    /// each report on its own makes the capture `ProbeError::ProcessNotFound`
+    /// ("the process with the given PID has already terminated or never
+    /// existed"; "The target process has exited; no further action needed"),
+    /// not a failed command.
+    #[cfg(unix)]
+    #[test]
+    fn test_jcmd_reporting_a_missing_jvm_is_process_not_found() {
+        for report in [
+            "java.io.IOException: No such process",
+            "Attach failed: target process 99999999 is not running",
+            "AttachNotSupportedException: Unable to open socket file /tmp/.java_pid99999999",
+        ] {
+            let (_dir, jcmd) = jcmd_stand_in(report, 1);
+            let probe = JvmProbe::new().with_jcmd_path(jcmd);
+            let result = capture_retrying_while_text_file_busy(&probe, Duration::from_secs(60));
+            assert!(
+                matches!(result, Err(ProbeError::ProcessNotFound)),
+                "jcmd said {report:?}: {result:?}"
+            );
+        }
+    }
+
+    /// `capture` "must respect its timeout parameter. If capturing
+    /// diagnostics takes longer than the timeout, the method should return a
+    /// `RuntimeDiagnostic` with `timed_out: true` or a `ProbeError::Timeout`"
+    /// (`RuntimeProbe`). The stand-in `jcmd` is `yes`, which never exits by
+    /// itself, so the outcome does not depend on how fast anything runs.
+    #[cfg(unix)]
+    #[test]
+    fn test_capture_gives_up_on_a_jcmd_that_never_finishes() {
+        let probe = JvmProbe::new().with_jcmd_path("yes");
+        let result = probe.capture(NO_SUCH_PID, Duration::ZERO);
+        let timed_out = match &result {
+            Err(error) => matches!(error, ProbeError::Timeout),
+            Ok(diagnostic) => diagnostic.timed_out,
+        };
+        assert!(timed_out, "{result:?}");
+    }
 }

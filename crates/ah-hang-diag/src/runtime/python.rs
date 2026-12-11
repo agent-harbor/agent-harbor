@@ -252,4 +252,32 @@ mod tests {
         assert_eq!(probe.name(), "python");
         assert!(probe.detect(&mock_process(1, "/usr/bin/python3")));
     }
+
+    /// The Python probe never runs unattended. `capture_is_safe` says "Never
+    /// automatically: `SIGUSR1` terminates a Python process unless it called
+    /// `faulthandler.register(signal.SIGUSR1)`, which cannot be seen from
+    /// outside (`-X faulthandler` only covers fatal signals)", and
+    /// `specs/Agent-Anti-Halting.md` runs "the Python `faulthandler` probe
+    /// never unattended". So the default registry offers no safe probe for a
+    /// Python process, not even for one started with `-X faulthandler`.
+    #[test]
+    fn test_capture_is_never_safe_unattended() {
+        let probe = PythonProbe::new();
+        let registry = crate::runtime::RuntimeProbeRegistry::with_defaults();
+        let plain = mock_process(1, "/usr/bin/python3");
+        let mut faulthandler = mock_process(2, "/usr/bin/python3");
+        for arg in ["-X", "faulthandler", "app.py"] {
+            faulthandler.cmdline.push(arg.to_string());
+        }
+        for process in [&plain, &faulthandler] {
+            assert!(probe.detect(process), "{:?}", process.cmdline);
+            assert!(!probe.capture_is_safe(process), "{:?}", process.cmdline);
+            assert_eq!(
+                registry.safe_probes_for(process).count(),
+                0,
+                "{:?}",
+                process.cmdline
+            );
+        }
+    }
 }

@@ -641,4 +641,167 @@ mod tests {
             "More samples should increase confidence"
         );
     }
+
+    /// A window of `count` samples, the `i`-th built by `sample(i)`.
+    fn window_of(count: usize, sample: impl Fn(usize) -> StackSample) -> StackWindow {
+        let mut window = StackWindow::new(count);
+        for i in 0..count {
+            window.push(sample(i));
+        }
+        window
+    }
+
+    /// The CPU thresholds are strict, as `thresholds` and the module docs
+    /// state them ("Busy loop: similarity > 0.95, CPU > 50%"; "Deadlock:
+    /// similarity > 0.9, CPU < 20%, has futex wait"): identical stacks at
+    /// exactly 50% CPU are no busy loop, and identical futex-waiting stacks at
+    /// exactly 20% CPU are no deadlock, while just inside either bound they are.
+    #[test]
+    fn test_cpu_thresholds_are_strict_at_their_documented_boundaries() {
+        let spinning = window_of(10, |_| make_sample(&[0x1000, 0x2000, 0x3000]));
+        assert_eq!(
+            classify_from_window(&spinning, thresholds::BUSYLOOP_CPU_PERCENT, false).0,
+            StackClassification::Indeterminate,
+            "identical stacks at exactly 50% CPU"
+        );
+        assert_eq!(
+            classify_from_window(&spinning, thresholds::BUSYLOOP_CPU_PERCENT + 0.5, false).0,
+            StackClassification::BusyLoop,
+            "identical stacks at 50.5% CPU"
+        );
+
+        let waiting = window_of(10, |_| make_sample_with_symbol(0x1000, "futex_wait"));
+        assert_eq!(
+            classify_from_window(&waiting, thresholds::DEADLOCK_CPU_PERCENT, true).0,
+            StackClassification::Indeterminate,
+            "identical futex-waiting stacks at exactly 20% CPU"
+        );
+        assert_eq!(
+            classify_from_window(&waiting, thresholds::DEADLOCK_CPU_PERCENT - 0.5, true).0,
+            StackClassification::DeadlockOrContention,
+            "identical futex-waiting stacks at 19.5% CPU"
+        );
+    }
+
+    /// Busy-loop confidence follows the calibration that
+    /// `specs/Agent-Anti-Halting.md` § "macOS: confidence by level" records
+    /// for L2, whose windows hold enough samples for full confidence: "every
+    /// sample in one loop at high CPU demand" reads at 0.9 or more, and raw
+    /// stacks that "read as 96% similar" concluded the busy loop "at 0.84"
+    /// (at the full CPU demand the spec takes for a thread that never
+    /// blocked). Less CPU reads lower ("Confidence increases with higher
+    /// similarity and CPU").
+    #[test]
+    fn test_busyloop_confidence_follows_the_spec_calibration() {
+        let spinning = window_of(10, |_| make_sample(&[0x1000, 0x2000, 0x3000]));
+        let (class, identical) = classify_from_window(&spinning, 100.0, false);
+        assert_eq!(class, StackClassification::BusyLoop);
+        assert!(
+            (thresholds::HIGH_CONFIDENCE..=0.99).contains(&identical),
+            "identical stacks at full CPU: {identical}"
+        );
+
+        let (class, full_cpu) = classify_with_metrics(0.96, 100.0, false, 10);
+        assert_eq!(class, StackClassification::BusyLoop);
+        assert!(
+            (full_cpu - 0.84).abs() < 0.005,
+            "96% similar stacks at full CPU: {full_cpu}"
+        );
+
+        let (class, three_quarters) = classify_with_metrics(0.96, 75.0, false, 10);
+        assert_eq!(class, StackClassification::BusyLoop);
+        assert!(
+            three_quarters < full_cpu,
+            "75% CPU ({three_quarters}) reads lower than full CPU ({full_cpu})"
+        );
+    }
+
+    /// Deadlock confidence "increases with higher similarity and lower CPU"
+    /// (`classify_with_metrics`), up to the clearest case: identical stacks
+    /// waiting on a futex at idle CPU over a full window read at high
+    /// confidence (`thresholds::HIGH_CONFIDENCE`).
+    #[test]
+    fn test_deadlock_confidence_rises_with_similarity_and_idleness() {
+        let waiting = window_of(10, |_| make_sample_with_symbol(0x1000, "futex_wait"));
+        let (class, clearest) = classify_from_window(&waiting, 0.0, true);
+        assert_eq!(class, StackClassification::DeadlockOrContention);
+        assert!(
+            (thresholds::HIGH_CONFIDENCE..=0.99).contains(&clearest),
+            "identical futex-waiting stacks at idle CPU: {clearest}"
+        );
+
+        let (class, similar) = classify_with_metrics(0.95, 10.0, true, 10);
+        assert_eq!(class, StackClassification::DeadlockOrContention);
+        let (class, identical) = classify_with_metrics(1.0, 10.0, true, 10);
+        assert_eq!(class, StackClassification::DeadlockOrContention);
+        assert!(
+            similar < identical,
+            "95% similar stacks ({similar}) read lower than identical ones ({identical})"
+        );
+
+        let (class, idle) = classify_with_metrics(0.95, 0.0, true, 10);
+        assert_eq!(class, StackClassification::DeadlockOrContention);
+        assert!(
+            similar < idle,
+            "stacks at 10% CPU ({similar}) read lower than at idle CPU ({idle})"
+        );
+    }
+
+    /// Normal-execution confidence "increases with lower similarity (more
+    /// variation)": stacks that share nothing from one sample to the next, the
+    /// clearest case, read at high confidence (to within float rounding), and
+    /// above stacks that still overlap.
+    #[test]
+    fn test_normal_confidence_rises_with_variation() {
+        let moving = window_of(10, |i| make_sample(&[0x1000 * (i as u64 + 1)]));
+        let (class, disjoint) = classify_from_window(&moving, 30.0, false);
+        assert_eq!(class, StackClassification::NormalExecution);
+        assert!(
+            disjoint >= thresholds::HIGH_CONFIDENCE - f32::EPSILON,
+            "stacks sharing nothing: {disjoint}"
+        );
+
+        let (class, overlapping) = classify_with_metrics(0.25, 30.0, false, 10);
+        assert_eq!(class, StackClassification::NormalExecution);
+        assert!(
+            overlapping < disjoint,
+            "25% similar stacks ({overlapping}) read lower than disjoint ones ({disjoint})"
+        );
+    }
+
+    /// "More samples = more confident" (`classify_with_metrics`): the same
+    /// evidence read from a half-full window (5 samples) is less certain than
+    /// from a full one (10), in each pattern the classifier names.
+    #[test]
+    fn test_confidence_grows_with_the_sample_count_in_every_pattern() {
+        let spinning = |count| window_of(count, |_| make_sample(&[0x1000, 0x2000, 0x3000]));
+        let (half_class, half) = classify_from_window(&spinning(5), 80.0, false);
+        let (full_class, full) = classify_from_window(&spinning(10), 80.0, false);
+        assert_eq!(half_class, StackClassification::BusyLoop);
+        assert_eq!(full_class, StackClassification::BusyLoop);
+        assert!(
+            half < full,
+            "busy loop: {half} from 5 samples, {full} from 10"
+        );
+
+        let waiting = |count| window_of(count, |_| make_sample_with_symbol(0x1000, "futex_wait"));
+        let (half_class, half) = classify_from_window(&waiting(5), 5.0, true);
+        let (full_class, full) = classify_from_window(&waiting(10), 5.0, true);
+        assert_eq!(half_class, StackClassification::DeadlockOrContention);
+        assert_eq!(full_class, StackClassification::DeadlockOrContention);
+        assert!(
+            half < full,
+            "deadlock: {half} from 5 samples, {full} from 10"
+        );
+
+        let moving = |count| window_of(count, |i| make_sample(&[0x1000 * (i as u64 + 1)]));
+        let (half_class, half) = classify_from_window(&moving(5), 30.0, false);
+        let (full_class, full) = classify_from_window(&moving(10), 30.0, false);
+        assert_eq!(half_class, StackClassification::NormalExecution);
+        assert_eq!(full_class, StackClassification::NormalExecution);
+        assert!(
+            half < full,
+            "normal execution: {half} from 5 samples, {full} from 10"
+        );
+    }
 }
