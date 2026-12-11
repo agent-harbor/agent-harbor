@@ -1,0 +1,50 @@
+#+TITLE: Sensitive-Data-Sources (SDS8) says the daemon reads history from daemon.sqlite's chat_sessions and uses no SDS3 store, but it serves history.sqlite
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/handlers/chat_history.rs (open_backend_for_tenant)
+  :spec: =specs/Sensitive-Data-Sources.md= "History conversation model and delivery as implemented (SDS8)"
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =open_backend_for_tenant=
+  (=crates/ah-rest-server/src/handlers/chat_history.rs:346@421bab188b=), the
+  store behind =/api/v1/history/*= and =/api/v1/chat-history/*=, opens
+  =history.sqlite= beside the daemon database on SQLite
+  (=open_history_backend_with=, line 374; doc comment: "SDS3 cutover step
+  3 ... migrated on its first open") and =PgContentStore= on PostgreSQL.
+
+* Expected
+  specs/Sensitive-Data-Sources.md:2015@421bab188b: "=EncryptedHistoryStore=
+  implements it over today's row-encrypted =chat_sessions= in
+  =daemon.sqlite=, since SDS3 has not landed", search "narrows with the
+  blind index and verifies with FTS5 in memory", and (line 2053) "The daemon
+  does not use either SDS3 store yet". The section's description of where
+  history lives, how it is searched and what is on disk is out of date; a
+  reader checking the threat model (what the sandbox must hide, what is
+  plaintext) is told the wrong file.
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  specs/Encrypted-Chat-History-Database.md § Page-level encryption ("The
+  cutover (SDS3 step 3, 2026-11-18)" and the still-open "What the live
+  cutover still needs (open, 2026-11-17)", which also says the daemon does
+  not open =history.sqlite=).
+
+* Confirmation
+  Not yet confirmed. Start a daemon with a SQLite database, read
+  =/api/v1/history/sources= once, and list the data directory:
+  =history.sqlite= appears and serves the reads. Paired with a doc check
+  that =specs/Sensitive-Data-Sources.md:2015= and =:2053= name the store
+  =open_backend_for_tenant= opens. Control: =daemon.sqlite= is in the same
+  directory, so the listing is of the right data directory.
