@@ -1,0 +1,111 @@
+#+TITLE: An archived or native session resume starts the agent without the third-party policy floor check
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor agents @ bb2ee510df (code reading; not run)
+  :area: crates/ah-cli/src/session_resume_archived.rs (=run_under_record=, =run_launch_under_record=, =resume_argv=), crates/ah-cli/src/server/archived_resume_executor.rs, crates/ah-cli/src/server/native_resume_executor.rs
+  :spec: specs/Configuration.md § "Security-critical keys and the monotonic policy floor"
+  :kind: gap
+  :severity: medium
+  :class: security
+  :owner: task D (the =ah-cli= half of the silence-detection scope work)
+  :source: launcher audit for the silence-detection scope work, 2026-12-11
+  :END:
+
+* Observed
+
+  The third-party grant's policy floor is checked in one place:
+  =AgentStartArgs::enforce_third_party_policy_floor=. =AgentStartArgs::run=
+  calls it before any side effect, and it refuses the launch on a floor
+  refusal. Every launcher that reaches =AgentStartArgs::run= takes the check:
+  - =ah agent start=;
+  - the direct launchers (=ah claude= and the rest), recorded or not;
+  - =ah acp client=;
+  - =ah task=;
+  - the Manager;
+  - =ah-core='s agent executor;
+  - the silence investigation.
+
+  The session resumes do not reach it. They run the agent's own binary under
+  =ah agent record --headless … -- <argv>=. That binary is =claude= or
+  =codex=, a pinned version's binary, or Grok Build's resume command. The
+  three paths are:
+  - =ah session resume= of an archived session: =resume_archived_session=,
+    then =run_under_record=, then =run_launch_under_record=;
+  - the server's archived resume, =archived_resume_executor=, which calls
+    =run_under_record_with_env=;
+  - the server's native resume, =native_resume_executor=, which calls
+    =run_launch_under_record=.
+
+  None of these files reads the session policy or applies the floor. They
+  were searched for =SessionPolicy=, =policy_floor=, =security_floor= and
+  =third_party=. So under a third-party grant a resumed session starts with
+  no floor check at all. That covers the silence-detection settings, and the
+  monitoring, sandbox and credential keys as well.
+
+  Whether a session under a grant can reach these paths was not checked. If
+  it can, every floor key is skipped, and this is high.
+
+* Expected
+
+  Every launcher that can start an agent goes through the same floor check,
+  and fails closed: the manager's answer of 2026-12-11, for task D. Under a
+  grant, a resume whose configuration the floor refuses is not launched.
+
+* Evidence
+
+  Found by reading code at agents bb2ee510df. Nothing was run.
+  - =crates/ah-cli/src/agent/start.rs=:
+    - lines 9856-9969: =run=, then =run_launch=, then
+      =enforce_third_party_policy_floor=;
+    - 9691-9830: the check, with =report.into_result()= at 9816.
+  - =crates/ah-cli/src/session_cmd.rs=: line 1723. =ah session resume=
+    calls =resume_archived_session=.
+  - =crates/ah-cli/src/session_resume_archived.rs=:
+    - lines 379-385: =program=, the agent binary or a pinned one;
+    - 391 and 405: =resume_argv= for Claude Code and for Codex;
+    - 782: =resume_argv=;
+    - 1067 and 1113: =resume_archived_session= calls =run_under_record=;
+    - 881-913 and 940-985: =run_launch_under_record= spawns
+      =ah agent record --headless … -- <argv>=.
+  - =crates/ah-cli/src/server/archived_resume_executor.rs=: line 225.
+  - =crates/ah-cli/src/server/native_resume_executor.rs=: line 182.
+  - No existing issue covers it. Searched =issues/= for these functions,
+    and for resume together with the policy floor.
+
+* Suggested direction
+
+  Apply the same check before a resume launches, before =ah agent record=
+  is spawned:
+  1. build the floor's requests from the resumed session's configuration
+     (=key_requests_from_provenance=);
+  2. apply =apply_policy_floor= under =SessionPolicy::from_env()=;
+  3. refuse on =into_result()=.
+
+  One gate shared by =AgentStartArgs= and the resumes keeps the two from
+  drifting apart.
+
+* Related
+
+  - [[file:2026-12-10-a-repository-can-switch-off-the-investigation-a-trusted-scope-asked-for-by-turning-silence-detection-off.org][A repository can switch off the investigation a trusted scope asked for by turning silence detection off]].
+    The grant rule for the silence-detection settings relies on this check.
+
+* Confirmation
+
+  Not yet confirmed. The confirming test lives in =crates/ah-cli=.
+
+  Setup:
+  - the grant is in force through its environment, so
+    =SessionPolicy::from_env()= is =SessionPolicy::THIRD_PARTY=;
+  - the configuration is one the floor refuses under a grant, for example
+    an =ah --config= file with =[anti_halting.proxy_silence] enabled =
+    false= over the user file's =true=.
+
+  Resume an archived session through =resume_archived_session=, with a stub
+  agent binary. Assert that the resume is refused with the floor's refusal
+  id (=third_party_silence_detection_forbidden=), and that the stub never
+  ran. Today the stub runs.
+
+  Control: the same resume with no grant runs.
