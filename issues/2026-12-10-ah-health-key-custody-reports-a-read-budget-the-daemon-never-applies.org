@@ -1,0 +1,60 @@
+#+TITLE: ah health's Key custody section reports a tier-selected read budget that the daemon never applies
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-cli/src/health/key_custody.rs (collect, format_human)
+  :spec: =specs/Sensitive-Store-Key-Custody.md= "Tier 2: kernel-side enforcement" / "Visible degradation" (KC-AREQ1)
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  The CLI, not the daemon, decides the tier from two file probes:
+  =tier1_active()= is "=/run/ah-key-custody/custody.sock= exists"
+  (=crates/ah-cli/src/health/key_custody.rs:27,94@421bab188b=), and
+  =detect_tier= (line 99) maps that to =ProtectionTier=. =format_human=
+  (line 115) prints "read budget N sessions, N snippets, N bytes/window"
+  from =ah_key_custody::budget::limits_for(tier)=. With no custody socket
+  (the default: the NixOS module is dormant) that is =NONE_LIMITS=, 3
+  sessions, 30 snippets and 256 KiB
+  (=crates/ah-key-custody/src/budget.rs:96@421bab188b=).
+
+  The daemon's read budgets do not depend on any tier: =DataAccess= uses the
+  configured =read-budget= (default 30 sessions, 1000 snippets, 4 MiB,
+  =crates/ah-config-types/src/data_sources.rs:159-163@421bab188b=), and
+  =crates/ah-rest-server/src/data_access/budget.rs= has no reference to a
+  tier or to =ah_key_custody=.
+
+* Expected
+  specs/Sensitive-Store-Key-Custody.md:220@421bab188b: "The daemon reports
+  the active protection level ... in =ah health= and in the GUI. With Tier 2
+  absent or failed, read budgets shrink and step-up thresholds tighten
+  automatically." Either the budget shown is the one enforced, or the report
+  does not present a budget at all. Today =ah health= tells the user their
+  history is limited to 3 transcripts an hour while the daemon serves 30.
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  milestones/2026-10-16-Sensitive-Data-Sources.milestones.org SDS21
+  (deliverable "The protection level appears in =ah health=, and budgets
+  tighten when only Tier 1 is active", marked done). The spec itself is
+  =[status:proposed]=. Searched issues/ for key custody and ah health: none.
+
+* Confirmation
+  Not yet confirmed. On a host without
+  =/run/ah-key-custody/custody.sock=: =ah health --json | jq .key_custody.budget=
+  gives =sessions 3=; then fetch four transcripts in an hour through the WebUI
+  with default configuration: all four are served (no
+  =step-up-required=). Expected: the reported and the enforced budgets agree.
+  A test asserts that the session budget =ah health= reports equals the one
+  =DataAccess= enforces. Control: with =read-budget= configured to 3 sessions,
+  the fourth fetch does answer =step-up-required= today, which shows the
+  fetches are counted and only the reported figure is wrong.

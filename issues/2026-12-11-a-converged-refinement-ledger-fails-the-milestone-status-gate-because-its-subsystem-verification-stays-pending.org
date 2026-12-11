@@ -1,0 +1,80 @@
+#+TITLE: A converged refinement ledger fails =ah lint --status-gate=: the writer marks the subsystem =completed= but leaves the subsystem's own verification entry =pending=
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-cli/src/spec.rs (ensure_subsystem_milestone, refresh_subsystem_progress, initial_refinement_ledger)
+  :spec: =specs/Spec-Writing.md= "The refinement ledger (state, resumability, honesty)"
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  =ensure_subsystem_milestone= (crates/ah-cli/src/spec.rs:5174-5232@56b0a9b1b7)
+  creates each subsystem milestone with one verification entry:
+  =test_name: refinement_rounds_recorded_<bundle>= ... =status: pending=
+  (:5217-5220).
+
+  =refresh_subsystem_progress= (:5292-5389) rewrites =:status:= to =completed=
+  when the gate passes (:5310-5318) and ticks the two checkboxes, but never
+  touches that verification entry. =replace_verification_status= is called only
+  for the bootstrap milestone =M0= (=refresh_bootstrap_milestone=, :5478-5482).
+  So every converged subsystem reads =:status: completed= with a =pending= test.
+
+  The ledger's title is =#+TITLE: Spec Refinement Ledger — <project>=
+  (=initial_refinement_ledger=, :3469).
+
+  Measured: a ledger written in exactly this shape (one converged subsystem) gives
+  #+begin_example
+  $ ah lint --status-gate specs/.spec-refinement/demo.milestones.org
+    [STATUS-GATE] Line:64: milestone 'M1: full-spec' is :status: completed but
+    verification test 'refinement_rounds_recorded_full-spec' is 'pending' (not
+    passing); status must be evidence-derived
+  1 error(s)
+  $ ah lint specs/.spec-refinement/demo.milestones.org
+    [WARN] Line:1: Title 'Spec Refinement Ledger — demo' should end with
+    'Milestones', 'Plan', or 'Status' [title.suffix]
+  #+end_example
+
+* Expected
+  specs/Spec-Writing.md:160-165@56b0a9b1b7: refinement state is "recorded in a
+  =.spec-refinement/<project>.milestones.org= file using the standard
+  milestone-file format ... Each *subsystem is a tracked unit* whose =:status:=
+  advances =planned → in_progress → completed= where =completed= means
+  _converged_."
+
+  The standard format's =completed= is evidence-derived: specs/CLI/lint.md:45-50
+  ("fail when a milestone whose =:status: is =completed= has any linked
+  verification test that is not passing. A status must be derived from evidence,
+  not hand-set"). The writer's own verification entry should become passing when
+  it marks the subsystem converged (or the subsystem milestone should not carry a
+  pending entry).
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; lint result measured with the installed =ah 0.6.26-dev= on a hand-built ledger in the writer's format.
+
+  Measured on a hand-built file, as above; the code reading shows the real writer
+  produces the same entries.
+  The =milestone-status-gate= hook is limited to one file today
+  (.pre-commit-config.yaml:1366-1385, "widen this hook to =specs=" once debt is
+  cleared), so a committed ledger under =specs/.spec-refinement/= will fail once
+  it is widened.
+
+* Related
+  - Audit area ah-cli-b recorded that =ah lint --help= calls =--status-gate=
+    combinable with the structure lint though it replaces it; a different
+    defect.
+  - Searched issues/ for "spec-refinement", "refinement ledger", "status gate":
+    nothing on the ledger writer.
+
+* Confirmation
+  Not yet confirmed. Test idea: in =spec::tests=, record enough rounds
+  with =record_round_in_ledger= to converge one subsystem, then run
+  =lint::status_gate::check_file= on the result; it should report no violation.
+  It fails today with the =refinement_rounds_recorded_<bundle>= entry still
+  =pending=. Control: the same ledger before convergence (the subsystem not yet
+  =completed=) passes the gate, as does its bootstrap milestone =M0=, whose
+  verification =refresh_bootstrap_milestone= does update.

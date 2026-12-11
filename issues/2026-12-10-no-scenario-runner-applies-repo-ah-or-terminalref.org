@@ -1,0 +1,55 @@
+#+TITLE: No scenario runner applies repo.init/branch/dir, the ah section or terminalRef
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-scenario-format/src/model.rs (RepoConfig, AhConfig, Scenario.terminal_ref)
+  :spec: =specs/Scenario-Format.md= "Sections"
+  :severity: low
+  :kind: gap
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =Scenario= parses =repo= (=RepoConfig=: =init=, =branch=, =dir=, =files=),
+  =ah= (=AhConfig=: =cmd=, =flags=, =env=) and =terminalRef=
+  (=crates/ah-scenario-format/src/model.rs:16-25,556-576@421bab188b=). The
+  only reader of any of them is
+  =tests/e2e-tests/acp-client-runs-scenario/src/lib.rs:576=, which registers
+  =repo.files= as expected files. No crate or harness reads =repo.init=,
+  =repo.branch=, =repo.dir=, =scenario.ah= or =terminal_ref= (the only
+  =terminal_ref= hits are =None= in struct literals). 62 scenario files
+  declare =repo:=.
+
+* Expected
+  specs/Scenario-Format.md:251-263@421bab188b: =repo.init= "Whether to
+  initialize a temporary git repo"; =repo.dir= "its tree is copied into the
+  temp repo before the run"; =files[]= "Applied after =dir="; =ah.cmd=,
+  =flags[]= ("exact order preserved"), =env{}= "Extra environment variables
+  for the process under test"; =terminalRef= the terminal configuration
+  runners use. Line 1617: "Shell tokens in =ah.flags[]= are not re-parsed;
+  runners pass them verbatim."
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading. =git grep -n 'terminal_ref\|\.repo\b\|scenario\.ah\b' -- crates tests=
+  finds no reader besides the one above. A scenario with
+  =repo: {init: true, branch: feature/x}= runs in whatever workspace the
+  harness made, with no repo and no branch.
+
+* Related
+  =milestones/Scenario-Format.status.md:76= "[ ] Add test runner scenario
+  execution coordination" is open but does not name these sections.
+  Searched issues/ for "repo.dir", "terminalRef".
+
+* Confirmation
+  Not yet confirmed. A harness test (for example in
+  =tests/e2e-tests/acp-client-runs-scenario=) runs a scenario with
+  =repo: {init: true, branch: feature/x}= and =ah.env= set, and asserts that
+  the process under test runs in a fresh git repo on =feature/x= and sees
+  the variable. Today it runs in whatever workspace the harness made.
+  Control: a scenario whose =repo.files= the same harness registers as
+  expected files passes today, so the scenario is parsed and reached.

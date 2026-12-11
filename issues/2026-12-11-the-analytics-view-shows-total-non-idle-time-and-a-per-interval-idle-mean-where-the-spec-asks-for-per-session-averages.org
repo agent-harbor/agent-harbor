@@ -1,0 +1,82 @@
+#+TITLE: The Analytics view shows total non-idle time and a per-interval idle mean where the spec asks for per-session averages
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-analytics/src/views.rs (activity, ActivitySection), crates/ah-rest-server/src/handlers/analytics.rs (get_analytics)
+  :spec: =specs/Session-Analytics.md= "Average session non-idle (active) time", "Average idle time", "Analytics Screen (shared data requirements)"
+  :severity: medium
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  =views::activity= (=crates/ah-analytics/src/views.rs:381@56b0a9b1b7=)
+  fills the screen's activity section from the rolled-up store:
+
+  #+begin_src rust
+  let non_idle_ms = store.counter(scope, &Metric::NonIdleMs, "");
+  ...
+  Metric::IdleMs => { idle_sum += s.value; idle_count += 1; }
+  ...
+  avg_idle_ms: (idle_count > 0).then(|| idle_sum / idle_count as f64),
+  #+end_src
+
+  =NonIdleMs= is a counter that =roll_up= sums over the sessions of the
+  tier (=crates/ah-analytics/src/rollup.rs:59@56b0a9b1b7=). At the project
+  and global tiers, =non_idle_ms= is therefore the total over all sessions,
+  not a mean. The TUI prints it as =non-idle <N> ms=
+  (=crates/ah-tui/src/view/analytics_view.rs:233@56b0a9b1b7=).
+
+  =avg_idle_ms= is the mean length of one idle interval. =ingest_session=
+  writes one =IdleMs= sample per interval and none for a session with no
+  idle time (=crates/ah-analytics/src/pipeline.rs:99@56b0a9b1b7=). So
+  sessions that never went idle do not lower the figure.
+
+  The wire shape =AnalyticsRollup= (counters, samples, snapshot footprint)
+  carries no count of the sessions it rolled up. No client can turn either
+  figure into a per-session mean.
+
+  =rollup::average_activity= (=rollup.rs:118@56b0a9b1b7=) does compute the
+  per-session means, but only =verification.rs= and =user_rollup.rs= call
+  it. The endpoint does not.
+
+* Expected
+  =specs/Session-Analytics.md:177-187@56b0a9b1b7= (§ Average session non-idle
+  (active) time): "The mean non-idle time per session … Unit. Seconds (mean
+  per session). Rollup. Averaged across the sessions in a project and
+  globally."
+
+  :202-214 (§ Average idle time): "The mean idle time per session … Unit.
+  Seconds (mean per session, and optionally mean per idle interval)."
+
+  :362-365 (§ Analytics Screen, project view): "average session non-idle
+  time, average turn time, average idle time".
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading. Nothing was run.
+
+* Related
+  - =issues/2026-10-12-analytics-treats-millisecond-events-as-seconds.org=
+    is about the unit of the interval lengths, not how they are averaged.
+  - =issues/2026-11-30-session-analytics-counts-a-budget-pause-as-active-time-and-adds-overlapping-model-waits.org=
+    is about which intervals count as idle, not the averaging.
+  - Searched =issues/= at 56b0a9b1b7 for =non_idle=, =average idle=,
+    =avg_idle= and =per session= with =analytics=: none found.
+
+* Confirmation
+  Not yet confirmed. A unit test in =crates/ah-analytics=: take project P
+  with three sessions. S1 is active 10 min and idle 20 min
+  in one interval. S2 is active 10 min with no idle. S3 is active 10 min
+  with no idle.
+  - Expected: average non-idle 10 min, average idle per session about
+    6.7 min (20/3).
+  - Actual from =build_view(&rolled, &Scope::Project(P), …)=: non-idle
+    30 min (the sum) and average idle 20 min (one interval).
+  Control: =rollup::average_activity= over the same three sessions already
+  returns the per-session means, and at the session tier for S1 alone
+  =build_view= gives 10 min and 20 min, which agree with the spec.

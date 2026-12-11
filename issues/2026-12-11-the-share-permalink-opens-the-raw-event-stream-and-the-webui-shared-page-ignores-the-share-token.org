@@ -1,0 +1,90 @@
+#+TITLE: The share permalink opens the raw event stream, and the WebUI shared page ignores the share token
+# cspell:ignore unredacted
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/handlers/sharing.rs (stream_permalink); webui/app/src/pages/shared-session/live-services.ts (createLiveSharedSessionPageServices)
+  :spec: =specs/Session-Sharing.md= "Permalink and Token Model", "Read-Only Viewer", "Collaborative Driving"
+  :severity: medium
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  A grantee who opens a share link in a browser gets no viewer.
+
+  - The minted permalink is the server's event-stream route.
+    =ValidatedOrigin::permalink= builds =<origin>/s/<id>?st=<token>=
+    (=crates/ah-rest-api-contract/src/sharing.rs:163-168@56b0a9b1b7=). The
+    server mounts =/s/:session_id= on =stream_permalink=
+    (=crates/ah-rest-server/src/server.rs:4241-4243@56b0a9b1b7=), which always
+    answers with =build_session_event_sse= (=handlers/sharing.rs:788-837@56b0a9b1b7=).
+    The Share control copies exactly that link: =permalink = response.permalink;=
+    then =await write(permalink);= (=webui/shared/src/components/task-details/ShareControl.tsx:402-407@56b0a9b1b7=).
+    Nothing in the WebUI or the server serves a page at =/s/<id>=. A browser
+    gets =text/event-stream= bytes.
+  - The WebUI viewer page lives at =/shared/<id>= and never uses the token.
+    The route reads only the id and the =owner= and =scope= query hints
+    (=webui/app/src/routes/(app)/shared/[id].tsx:23-27@56b0a9b1b7=). Its
+    services are the owner's own calls: =events: subscribeToSession= (the
+    =/api/v1/sessions/{id}/events= stream), =recordingClient.fetchMoments(id)=,
+    =apiClient.diffSnapshots(...)=, =listSessionFsSnapshots=,
+    =listAgentHarborFsBranches= (=webui/app/src/pages/shared-session/live-services.ts:17-36@56b0a9b1b7=).
+    None carries =st=. So a non-member is refused on every call, and a member
+    sees the unredacted owner view. The page never calls =GET /api/v1/shared/{id}=.
+  - The page never enables driving or suggesting.
+    =SharedSessionPageView= passes =sessionId=, =recording=, the event
+    subscription, =ownerName= and =shareScope= only
+    (=webui/app/src/pages/shared-session/SharedSessionPageView.tsx:32-38@56b0a9b1b7=).
+    =SharedSessionView= has =driveMode=, =onDriveSubmit= and =suggestMode=
+    props, but no route sets them, and the JS REST client has no call for
+    =/shared/{id}/join=, =/shared/{id}/drive= or =/s/{id}=.
+
+  The terminal joiner (=ah session join=) is the only surface that uses the
+  token.
+
+* Expected
+  =specs/Session-Sharing.md:304-305@56b0a9b1b7= ("Permalink and Token Model"):
+  "=/s/<session_id>= is a stable, declarative route: the same path resolves to
+  the live view while the session runs and the replay after it ends."
+  =specs/Session-Sharing.md:134-135@56b0a9b1b7= ("The Share Control"): "Copy
+  link — mints the permalink ... and copies it to the clipboard."
+  =specs/Session-Sharing.md:374-376@56b0a9b1b7= ("Read-Only Viewer"): the
+  viewer is "a projection of the session event stream, reusing the same
+  components the owner's own timeline uses", scope-filtered for a grantee.
+  =specs/Session-Sharing.md:463-466@56b0a9b1b7= ("Collaborative Driving"):
+  opening a drive link "Renders the co-driver an InstructionsCard".
+  =specs/Session-Sharing.md:728@56b0a9b1b7= (Deployment table): "Viewer,
+  co-driving, moderated-driving runtimes | ✅ full" in the open-source server.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  - =milestones/Session-Sharing.milestones.org:563@56b0a9b1b7= (M6
+    Outstanding Tasks) recorded "=/s/<id>= serves the SSE stream, not an HTML
+    viewer shell" and deferred the shell to M7; M7 is =completed= without it.
+    M8 (line 665) and M9 (line 788) say the drive and suggest composers live
+    in =SharedSessionView.tsx=; they are not wired to the route.
+  - =issues/2026-11-29-a-token-only-view-join-cannot-check-the-signed-in-or-org-members-scope-that-the-share-grant-names.org=
+    (scope checks on a view join; a different defect).
+  - Searched =issues/= for =SharedSessionView=, =SharedSessionPage=,
+    =shared/[id]=, =/s/= and the cross-session ledger; no other record.
+
+* Confirmation
+  Not yet confirmed. Test idea: start a single-user server, mint a
+  =view= / =anyone_with_link= share from the WebUI Share control, and open
+  the copied link in a browser session that is not signed in. Expected: the
+  read-only viewer with the session's timeline. Actual: an event-stream
+  response at =/s/<id>=. Then open =/shared/<id>?st=<token>= as a user with
+  no credential for the owner's server: expected the redacted viewer;
+  actual: the page's stream, moments and diff calls are refused (or, for a
+  signed-in member, served unredacted, because =st= is never sent). Mint a
+  =drive= link and open it: no composer appears. Control: =ah session join=
+  on the same permalink, against that server with no REST authentication,
+  streams the session's events, so the grant and token are valid.
