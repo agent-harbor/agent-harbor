@@ -1031,6 +1031,7 @@ The normative requirements are:
 - Browser access through the RustDesk web client.
 - Scripted client configuration using generated config strings or equivalent non-interactive config injection.
 - A provider-neutral Agent Harbor remote-view API so a later fork or alternate provider can be added without changing higher layers.
+- Host state only the operator can reach. Each start of a session's RustDesk host gets a state dir made afresh (`0700`) under a private base — `rustdesk` in the user's private runtime base (`$XDG_RUNTIME_DIR` when it is the user's own `0700` directory, else `<temp>/ah-runtime-<uid>`) — each level refused unless it is a real directory owned by the user with no group or other access (checked with `lstat`). Nothing from an earlier start, or placed by anyone else, survives into the host: both config files (`RustDesk2.toml`, `RustDesk.toml`) are created exclusively, `0600`, never through a link, and the permanent password is exactly the token of this start, or none. Stopping the host removes its state dir. The cost is that the host's signing key pair is new on every start; its id, derived from the NIC MAC, is not.
 
 RustDesk is chosen because it is:
 
