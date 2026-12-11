@@ -1,0 +1,90 @@
+#+TITLE: The command allowlist matches any exec that contains a pending command, so an unrelated exec routes remote and spends the entry
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 421bab188b
+  :area: =crates/ah-cmdtrace-allowlist/src/lib.rs= (=Allowlist::take_match=, =position_of_match=, =normalize_for_match=), =crates/ah-command-trace-server/src/lib.rs= (=handle_allowlist_request=)
+  :spec: =specs/Proxy-Driven-Command-Routing.md= § Shared module (Matching algorithm), § Corner cases
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-7, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =position_of_match= (crates/ah-cmdtrace-allowlist/src/lib.rs:188-192@455b516656)
+  strips every ASCII whitespace character, =\'=, ="= and =\= from both the
+  rendered exec and each entry (=normalize_for_match=, lib.rs:270-273) and
+  routes when the entry's stripped form is a substring of the exec's:
+
+  #+begin_src rust
+  let hay = normalize_for_match(cmd_string);
+  self.entries.iter().position(|e| {
+      let needle = normalize_for_match(&e.command);
+      !needle.is_empty() && hay.contains(&needle)
+  })
+  #+end_src
+
+  =take_match= (lib.rs:174) then removes that entry. The server answers every
+  =AllowlistMatchConsume= with it (crates/ah-command-trace-server/src/lib.rs:131-133).
+  So while a tool call =ls= is pending, any exec whose stripped command line
+  contains =ls= -- =node /opt/agent/tools/x.js=, =false=, or =cmake ..= while =make= is pending
+  -- is rewritten to the remote command-exec
+  daemon and spends the entry; the agent's own =ls= then finds nothing and
+  runs on the launcher's host. Removing whitespace also joins argument
+  boundaries, so an entry can match across two arguments.
+
+* Expected
+
+  specs/Proxy-Driven-Command-Routing.md:139@455b516656: "Matching is
+  **signature-based, not string-equal**", tolerating shell wrapping,
+  quoting/whitespace and an =env VAR=...= prefix; and :216-217: "a miss
+  never mis-routes an unrelated exec to the remote". The motivation of the
+  whole design (§ Motivation) is that launch machinery such as =node=,
+  =realpath= and =dirname= stays local.
+
+* Evidence
+
+  Inferred from reading the specifications and the code at =agents=
+  455b516656 (line numbers without a commit suffix refer to it); nothing
+  was built or run. The cited files are unchanged between 421bab188b and
+  455b516656.
+
+* Suggested direction
+
+  Match on argument tokens: unwrap =sh -c=/=bash -lc=/=env= prefixes, then
+  compare the shell-split token sequence of the declared command with the
+  exec's (or require the declared command to be the whole =-c= script).
+
+* Related
+
+  - 2026-11-30-the-command-allowlist-dedups-entries-by-command-so-parallel-calls-of-one-command-lose-a-route-and-a-late-corroboration-recreates-a-spent-one.org
+  - 2026-12-10-command-allowlist-entries-never-expire.org
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a unit test in
+  =crates/ah-cmdtrace-allowlist= (the crate has no =tests/= yet; a
+  =#[cfg(test)]= module in =src/lib.rs= or a new =tests/matching.rs=)
+  that drives =Allowlist::insert= and =Allowlist::take_match= directly:
+
+  - The unit test idea recorded with the finding: =list.insert(AllowlistEntry::new("ls"))=;
+    =assert!(!list.take_match("/usr/bin/node /opt/agent/tools/run.js"))=
+    fails today (the match succeeds and the entry is gone, so a following
+    =take_match("ls")= returns false). The test asserts both: the
+    unrelated exec does not match, and the entry is still there for
+    =take_match("ls")=.
+  - With =make= pending, =take_match("cmake ..")= returns false and
+    =take_match("false")= with =ls= pending returns false.
+  - With =ab= pending, an exec ="a" "b"= (two arguments that join into
+    =ab= once whitespace is stripped) does not match.
+
+  Control, which passes today and must keep passing: with =ls= pending,
+  =take_match("sh -c 'ls'")=, =take_match("env FOO=1 ls")= and
+  =take_match("ls")= each match and consume the entry, as the spec's
+  tolerant-matching rules require. A server-level variant in
+  =crates/ah-command-trace-server= sends =AllowlistMatchConsume= for the
+  =node= exec and asserts a "no match" answer. Platform-independent; exact
+  boolean comparisons.

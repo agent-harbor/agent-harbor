@@ -392,6 +392,17 @@ fn main() -> Result<()> {
             let _ = writeln!(std::io::stderr(), "Error: {error:?}");
             std::process::exit(failed.exit_code());
         }
+        // `ah server restore-barrier`: a refusal exits 3 and a closed
+        // barrier's `status` exits 4 (`specs/CLI/server.md`
+        // § "ah server restore-barrier"), so the restore hook and scripts can
+        // tell them from a failure.
+        if let Some(exit) =
+            error.downcast_ref::<ah_cli::server::restore_barrier::RestoreBarrierExit>()
+        {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "Error: {error}");
+            std::process::exit(exit.code);
+        }
         // A Manager tool run outside a Manager session (specs/CLI/manager.md:
         // "refused (exit 2, naming the reason)").
         if error.downcast_ref::<ah_cli::agent_manager_cmd::ManagerOnlyRefused>().is_some() {
@@ -664,6 +675,14 @@ async fn run() -> Result<()> {
         }
     }
 
+    // LRC-AREQ8 (`specs/LLM-Request-Capture.md`): the local capture keys of
+    // `[llm-proxy]`, exported so every process this one starts (the capture
+    // wrapper's launcher, the recorder, the daemon) finds a session's capture
+    // directory in the same place and applies the same cap, retention and
+    // body policy. A variable already set for this launch wins.
+    // Safety: single-threaded startup, before any agent/proxy launch.
+    unsafe { ah_cli::llm_proxy_client::export_local_capture_settings(&config_result) };
+
     // Determine if this is a command that should log to file
     let should_log_to_file = match &cli.command {
         None => true,
@@ -690,7 +709,8 @@ async fn run() -> Result<()> {
         Some(Commands::Browser(_)) => true,
         // Server runs are long-lived services; harnesses and service managers
         // pass AH_LOG_FILE so startup and health evidence lands in a file.
-        Some(Commands::Server(_)) => true,
+        // `restore-barrier` is the exception: a one-shot hook command.
+        Some(Commands::Server(args)) => !args.logs_to_stderr(),
         Some(Commands::Daemon(_)) => true,
         Some(Commands::Agent { subcommand }) => matches!(
             subcommand.as_ref(),
@@ -755,7 +775,7 @@ async fn run() -> Result<()> {
                     || matches!(s.daemonize, ah_cli::acp::DaemonizeMode::Auto | ah_cli::acp::DaemonizeMode::Never))
     );
     is_access_point = is_access_point
-        || matches!(cli.command, Some(Commands::Server(_)))
+        || matches!(cli.command, Some(Commands::Server(ref args)) if !args.logs_to_stderr())
         || matches!(
             cli.command,
             Some(Commands::Agent { ref subcommand }) if matches!(subcommand.as_ref(), AgentCommands::AccessPoint(_))

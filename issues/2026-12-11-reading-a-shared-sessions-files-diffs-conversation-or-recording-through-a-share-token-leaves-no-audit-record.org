@@ -1,0 +1,65 @@
+#+TITLE: Reading a shared session's files, diffs, conversation or recording through a share token leaves no audit record
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor agents 56b0a9b1b7 (code reading, spec-implementation audit audit/ah-top-9-1210; not run)
+  :area: =crates/ah-rest-server/src/handlers/sharing.rs= (=resolve_share_view_policy=, =audit_share=)
+  :spec: =specs/Session-Sharing.md= "Baseline (enforced by the OSS server)" (Audit)
+  :severity: medium
+  :class: security
+  :END:
+
+* Observed
+  Share audit records are written by =audit_share=
+  (=crates/ah-rest-server/src/handlers/sharing.rs:232-271@56b0a9b1b7=) on
+  mint, revoke, the descriptor resolve (=open=), the =/s/= stream (=view=)
+  and drive, and by the suggestion and downgrade handlers. The other
+  surfaces a grantee reaches with =?st== are not audited:
+  - =resolve_share_view_policy= (=sharing.rs:609-621@56b0a9b1b7=) resolves
+    the token and returns the tenant and redaction policy. It writes no
+    record, and neither do its callers: =get_session_diff=,
+    =list_session_files=, =read_session_file_content=,
+    =get_session_file_diff=, =export_conversation=
+    (=crates/ah-rest-server/src/handlers/sessions.rs:8939=, =9401=, =10110=,
+    =10369=, =17927@56b0a9b1b7=), the snapshot list and the snapshot-by-id
+    routes (=crates/ah-rest-server/src/handlers/snapshots.rs:50=, =179=,
+    =237@56b0a9b1b7=), and the recording moments and seek RPCs
+    (=crates/ah-rest-server/src/handlers/recording_rpc.rs:88-100@56b0a9b1b7=).
+    So a grantee can export the conversation or read file contents with no
+    trace in the audit store.
+  - "From where" is not recorded. The =origin= field of every share record
+    is =resolved_share_origin(&state)=, the server's own configured share
+    origin (=sharing.rs:213-225@56b0a9b1b7=), the same value for every
+    request. On =/s/= the actor is the client-supplied =x-ah-user-id= header
+    (=sharing.rs:818@56b0a9b1b7=).
+  - The Manage panel does not show the trail: =ShareControl.tsx= reads the
+    grants and the roster only, and no WebUI code reads share audit records.
+
+* Expected
+  =specs/Session-Sharing.md:683-686@56b0a9b1b7= ("Baseline (enforced by the
+  OSS server)"): "Audit. Minting, opening, viewing, suggesting, driving,
+  approving, downgrading, and revoking are recorded (who, which grant, when,
+  from where) in the session / server audit log and surfaced in the Manage
+  panel." =specs/Session-Sharing.md:664-666@56b0a9b1b7= lists the surfaces a
+  grantee views: "the live SSE stream, the recording seek/moments grid, and
+  the diff, file, file-content, snapshot and conversation-export responses".
+
+* Evidence
+  Inferred from code reading. Test idea: mint an =anyone_with_link= view
+  grant, then call =GET /api/v1/sessions/{id}/conversation?st=<token>= and
+  =GET /api/v1/sessions/{id}/files/content/<path>?st=<token>= from another
+  address. Query the session's =audit_events=. Expected: one =view= record
+  per read naming the grant and the request's source. Actual: no record for
+  either read; the =/s/= stream's record carries the server origin as
+  =origin=.
+
+* Related
+  - The AgentHarborFS share token has the same gap
+    (=issues/2026-12-10-agentharborfs-share-token-use-is-never-audit-logged-only-issuance-and-revocation-are.org=,
+    another area).
+  - =issues/2026-11-29-a-token-only-view-join-cannot-check-the-signed-in-or-org-members-scope-that-the-share-grant-names.org=
+    notes the =/s/= actor header.
+  - Searched =issues/= for "audit" with share, grant and permalink, and the
+    cross-session ledger; no record for session shares.

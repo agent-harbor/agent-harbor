@@ -1,0 +1,51 @@
+#+TITLE: =ah repo branch create NAME= switches to the new branch even without =--checkout=
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/branch.rs= (=create_branch=), =crates/ah-repo/src/repo.rs= (=VcsRepo::create_local_branch=)
+  :spec: =specs/CLI/repo.md= § "ah repo branch create", lines 199-209 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Without =--from=, =create_branch= calls =vcs_repo.create_local_branch=
+  (=crates/ah-cli/src/branch.rs:571-573@0abed1535a=), whose git command is
+  =git checkout -b NAME= (=crates/ah-repo/src/repo.rs:1093-1100=; Hg
+  =bookmark= + =update=, Fossil =branch new= + =update=, Bzr =switch -b=).
+  The working copy moves to the new branch whatever =-c/--checkout= says.
+  With =--from REF= the branch is made with =git branch NAME REF= and is
+  checked out only with =--checkout=. The JSON reply reports
+  ="checked_out": false= in the first case although it was.
+
+* Expected
+
+  =specs/CLI/repo.md:206-208@0abed1535a=: "=--from <REF>= Base branch or
+  commit to create from (default: current branch)", "=-c, --checkout=
+  Checkout the new branch after creation". Without =--checkout= the current
+  branch stays checked out.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading of =create_branch= and
+  =get_create_local_branch_commands=.
+
+* Related
+
+  =2026-12-10-ah-repo-branch-rejects-branch-names-with-a-slash.org= (same
+  command).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On =main= in a git repository: =ah repo branch create topic --json=;
+  =git branch --show-current= prints =topic=, the JSON says
+  ="checked_out": false=.

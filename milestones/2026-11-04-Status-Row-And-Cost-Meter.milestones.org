@@ -468,36 +468,46 @@
    :executor: the M16 driver
    :END:
 
-   From =issues/2026-12-09-the-local-request-capture-keeps-two-full-copies-of-every-request-body-in-tmp-and-fills-a-hosts-ram.org= (main-manager, 2026-12-09: arch's RAM-backed =/tmp= 22 of 32 GB full, 17 GB of it capture directories). The capture wrapper keeps two full copies of every request body per session, =plaintext/= and the =body= of =requests.jsonl=, in =$TMPDIR=, unbounded and never removed. Proposed as LLM-Request-Capture.md LRC-AREQ8 (=[status:proposed]=); the choices it marks _decision needed_ are the operator's and are asked below, so the milestone starts when they are answered. Every heavy build and test of it runs on bare-003 (main-manager, 2026-12-09).
+   From =issues/2026-12-09-the-local-request-capture-keeps-two-full-copies-of-every-request-body-in-tmp-and-fills-a-hosts-ram.org= (main-manager, 2026-12-09: arch's RAM-backed =/tmp= 22 of 32 GB full, 17 GB of it capture directories; 2026-12-10: the per-user =/tmp= quota exhausted at 01:13-02:05 and 05:35, writes failed with =EDQUOT= and sessions got =502=s). The capture wrapper kept two full copies of every request body per session, =plaintext/= and the =body= of =requests.jsonl=, in =$TMPDIR=, unbounded and never removed. LLM-Request-Capture.md LRC-AREQ8. The operator decided its choices on 2026-12-10: no request bodies in an ordinary session (only with fixtures asked for), a 2 GiB cap per session with the oldest evicted first and each eviction logged, a 30-day retention removed by the next launch, no delta storage; "Everything could be configurable", so each is an =[llm-proxy]= key beside =persist-usage=. Top priority from 2026-12-10, ahead of M9k. Every heavy build and test of it runs on bare-003.
 
 *** Deliverables
-    - [ ] 1. The capture root is the user's state directory (=ah_domain_types::capture_dir::default_capture_root=: =$XDG_STATE_HOME/agent-harbor/request-capture=, the macOS and Windows equivalents), never =$TMPDIR=; =AH_REQUEST_CAPTURE_OUT_DIR= still overrides it; the =0700= / =0600= modes and the Q115 checks hold there. Every reader of a session's directory (=manager_proxy_fed=, the recorder's fallback, =capture-agent-request-fixtures from-log=) finds it through the same function.
-    - [ ] 2. =requests.jsonl= carries =body= only when fixtures are asked for (=--request-fixtures= on the launchers, =AH_REQUEST_FIXTURES=1=); otherwise its lines keep the metadata. =Agent-Request-Fixtures.md= says how to ask.
-    - [ ] 3. A request's =plaintext/= files are removed once its live =LlmRequest= event is in the recording; the recorder's fallback still rebuilds the requests whose events were lost.
-    - [ ] 4. A per-session cap (=--capture-dir-max-bytes=, default per the decision) evicts the oldest recovery bodies first, each recorded as =body_evicted= in =captures.ndjson=, and the fallback reports a request it can no longer rebuild instead of failing.
-    - [ ] 5. A closed session's directory is removed after the retention period (=--capture-dir-retention-days=) by the next launch that opens a capture directory.
-    - [ ] 6. If the operator asks for it: kept bodies are stored as the messages they add to the previous request of the conversation, read back whole.
+    - [ ] 1. The capture root is on disk: the user's cache directory (=ah_domain_types::capture_dir::default_capture_root=: =$XDG_CACHE_HOME/agent-harbor/request-capture=, =~/Library/Caches/…= on macOS, the on-disk =%TEMP%= on Windows), never =$TMPDIR= on Linux, and not under the state roots a sandboxed agent cannot see. =llm-proxy.capture-dir= moves it (exported as =AH_REQUEST_CAPTURE_ROOT=, so every reader finds the same directory); =AH_REQUEST_CAPTURE_OUT_DIR= still overrides one launch; the =0700= / =0600= modes and the Q115 checks hold there.
+    - [ ] 2. =requests.jsonl= carries =body= only when fixtures are asked for (=llm-proxy.request-fixtures=, =AH_REQUEST_FIXTURES=1=, =raw-tls-mitm-launch --request-fixtures=); otherwise each line is the metadata record. =Agent-Request-Fixtures.md= says how to ask.
+    - [ ] 3. An ordinary session writes no per-request =plaintext/= files at all (the launcher passes =--plaintext-artifacts= only with fixtures asked for), so its file count is constant (ah-status-row, 2026-12-10: about 190,000 such files exhausted arch's btrfs metadata). When the writer runs, an exchange's files are removed once its events went to a connected recorder; a session without one keeps them for the recorder's fallback.
+    - [ ] 4. A per-session cap (=llm-proxy.capture-max-bytes=, default 2 GiB, =raw-tls-mitm-launch --capture-dir-max-bytes=) evicts the oldest bodies first, each logged in =body-evictions.ndjson= and the wrapper's log; the fallback reports a request it can no longer rebuild by =seq= and rebuilds the rest.
+    - [ ] 5. A closed session's directory is removed 30 days after its last write (=llm-proxy.capture-retention-days=) by the next launch; a live one (held by its launch) never is.
+    - [ ] 6. The four keys apply only from the operator's layers, and each has a configuration test.
 
 *** Verification
-    - test_name: the capture directory is under the state directory
-      file: crates/ah-domain-types/src/capture_dir.rs and an ah-cli launcher test
-      description: With =XDG_STATE_HOME= and =TMPDIR= set to two temporary directories, a launch's capture directory is under the first and nothing is written under the second; =AH_REQUEST_CAPTURE_OUT_DIR= wins.
+    - test_name: the capture directory is on disk under the cache directory
+      file: crates/ah-domain-types/src/capture_dir.rs (the_capture_root_is_the_users_cache_directory)
+      description: With =XDG_CACHE_HOME=, =HOME= and the temporary directory distinct, the root is under the cache directory (=~/.cache= without =XDG_CACHE_HOME=; =~/Library/Caches= on macOS); only a process with no home falls back to the temporary directory.
       status: pending
       allowed_mocks: none
-    - test_name: an ordinary session keeps no request body
-      file: crates/llm-api-proxy/tests (capture wrapper against the mock provider)
-      description: A session of 200 requests whose live events all reach the recording leaves no =plaintext/= body and no =body= in =requests.jsonl=, whose lines still carry their metadata; the same session with fixtures asked for keeps every body, read back byte for byte.
+    - test_name: a default session writes a constant number of files
+      file: crates/llm-api-proxy/tests/capture_dir_bounded.rs (a_default_session_writes_a_constant_number_of_files), crates/ah-cli/src/agent_launchers.rs (request_capture_wrapper_asks_for_bodies_only_with_fixtures)
+      description: Without fixtures the launcher passes neither =--plaintext-artifacts= nor =--request-fixtures=; a session of 10 requests and one of 60 leave the same files (at most two), no =plaintext/=; control: with the writer on, four files per request.
       status: pending
       allowed_mocks: the mock LLM provider only
-      falsifying_mutation: the plaintext writer not removing recorded bodies fails it.
+    - test_name: recorded exchanges leave no body behind
+      file: crates/llm-api-proxy/tests/capture_dir_bounded.rs (recorded_exchanges_leave_no_body_behind)
+      description: With the writer on and a recorder connected no =plaintext/= body is left and a log without fixtures has no =body=; with =--request-fixtures= the log keeps every request body byte for byte; without a connected recorder =plaintext/= keeps its bodies.
+      status: pending
+      allowed_mocks: the mock LLM provider only
+      falsifying_mutation: the plaintext writer not removing a recorded exchange's files fails it.
     - test_name: a session past its cap keeps its newest bodies
-      file: crates/llm-api-proxy/tests
-      description: With a small cap and no recorder draining, the directory stays within the cap plus the bounded logs, the newest bodies are kept, each eviction is in =captures.ndjson=, and the fallback reports the evicted requests by =seq= and rebuilds the rest.
+      file: crates/llm-api-proxy/tests/capture_dir_bounded.rs (a_session_past_its_cap_keeps_its_newest_bodies)
+      description: With the writer on, a small cap and no recorder connected, =plaintext/= stays within the cap plus one measuring step, the newest bodies are kept, each eviction is in =body-evictions.ndjson=.
       status: pending
       allowed_mocks: the mock LLM provider only
     - test_name: a closed session's directory is removed after the retention period
-      file: crates/ah-domain-types or crates/llm-api-proxy tests
-      description: A closed session's directory whose last write is older than the period is removed by the next launch; a live one, and one inside the period, are kept.
+      file: crates/llm-api-proxy/src/capture_dir.rs (a_closed_session_directory_is_removed_after_the_retention_period)
+      description: A closed session's directory whose last write is older than the period is removed; one inside the period, one with a recent write to a single file, and a live (held) one however old are kept.
+      status: pending
+      allowed_mocks: none
+    - test_name: the local capture keys validate and apply only from the operator's layers
+      file: crates/ah-config-types/src/llm_proxy.rs (llm_proxy_local_capture_keys_validate_and_select_nothing), crates/ah-cli/src/llm_proxy_client.rs (the_local_capture_keys_apply_only_from_the_operators_layers)
+      description: Each key's default (2 GiB, 30 days, no bodies, the platform root) and its refusals (0, a string, a relative directory); a repository that sets them changes nothing.
       status: pending
       allowed_mocks: none
 

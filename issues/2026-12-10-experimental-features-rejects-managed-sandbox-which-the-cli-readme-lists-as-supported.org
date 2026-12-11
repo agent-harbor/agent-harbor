@@ -1,0 +1,54 @@
+#+TITLE: =--experimental-features= rejects =managed-sandbox=, which the CLI README lists as supported
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-domain-types/src/experimental_features.rs= (=ExperimentalFeature=), =crates/ah-cli/src/lib.rs= (=Cli::experimental_features=)
+  :spec: =specs/CLI/README.md= § Global Behavior and Flags, line 77 @0abed1535a
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =Cli::experimental_features= (=crates/ah-cli/src/lib.rs:381-382@0abed1535a=)
+  is a =value_enum= of =ExperimentalFeature=
+  (=crates/ah-domain-types/src/experimental_features.rs:18-27@0abed1535a=),
+  whose variants are =Gemini=, =Copilot=, =CursorCli= and =Goose= only. There
+  is no =managed-sandbox= value, so =ah --experimental-features managed-sandbox …=
+  is rejected by clap as an invalid value. The commands it is said to gate
+  (=ah agent inject-into-parent=, =ah managed-sandbox …=) do not exist either
+  (=AgentCommands= and =Commands= have no such variant).
+
+* Expected
+
+  =specs/CLI/README.md:77@0abed1535a=: "=--experimental-features
+  <gemini|copilot|cursor-cli|goose|managed-sandbox>= … Currently supported: …
+  =managed-sandbox= (gates the provisional =ah agent inject-into-parent= and
+  =ah managed-sandbox …= commands …)". =specs/Managed-Agent-Sandbox-Executor.md:17=
+  § Implementation Status: "Experimental CLI flag: =✓=
+  (=--experimental-features managed-sandbox=)". The commands themselves are
+  planned (same section, "Planned / In Discovery"); the flag value is
+  claimed done.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading: =git grep -n -i "managed-sandbox\|ManagedSandbox" origin/agents -- crates/ah-cli/src crates/ah-domain-types/src=
+  (no match); =git log -S'ManagedSandbox' origin/agents -- crates/ah-domain-types/src/experimental_features.rs=
+  (no commit: the value never existed there).
+
+* Related
+
+  - =milestones/Managed-Agent-Sandbox-Executor.milestones.org= (the provisional commands).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah --experimental-features managed-sandbox config= exits 2 with "invalid
+  value 'managed-sandbox' for '--experimental-features'".

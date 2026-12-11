@@ -847,7 +847,14 @@ async fn forward_captured_request(
         // relay's records, for the recording and the daemon.
         Ok(Request::TrafficSourceRecords(data)) => {
             match traffic_source_event_from_wire(&data, session_id) {
-                Some(event) => (event, "a traffic-source record"),
+                Some(event) => {
+                    // NI-AREQ3: the remote proxy's records of login refusals
+                    // it passed on, for the state feed's next tick.
+                    for at_ms in login_rejections_of(&event) {
+                        feed.note_login_rejected(at_ms);
+                    }
+                    (event, "a traffic-source record")
+                }
                 None => return ControlFlow::Continue(()),
             }
         }
@@ -2567,69 +2574,10 @@ struct RequestCaptureRecord {
     path: String,
 }
 
-fn llm_request_events_from_capture_artifacts(out_dir: &Path) -> Result<Vec<SessionEvent>> {
-    let captures_path = out_dir.join("captures.ndjson");
-    let captures = fs::read_to_string(&captures_path)
-        .with_context(|| format!("read request-capture log {}", captures_path.display()))?;
-    let plaintext_dir = out_dir.join("plaintext");
-    let mut events = Vec::new();
-    let mut encoder = capture_artifact_encoder(out_dir);
-
-    for (idx, line) in captures.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let capture: RequestCaptureRecord = serde_json::from_str(line)
-            .with_context(|| format!("parse request-capture record {}", idx + 1))?;
-        let seq = format!("{:04}", idx + 1);
-        let request_body = fs::read(plaintext_dir.join(format!("{seq}.request.body")))
-            .with_context(|| format!("read request body for capture {seq}"))?;
-        let response_body = fs::read(plaintext_dir.join(format!("{seq}.response.body")))
-            .with_context(|| format!("read response body for capture {seq}"))?;
-        if let Some(event) =
-            session_event_from_capture(&capture, &request_body, &response_body, &mut encoder)
-        {
-            events.push(event);
-        }
-    }
-
-    Ok(events)
-}
-
-fn available_llm_request_events_from_capture_artifacts(
-    out_dir: &Path,
-) -> Result<Vec<SessionEvent>> {
-    let captures_path = out_dir.join("captures.ndjson");
-    let captures = fs::read_to_string(&captures_path)
-        .with_context(|| format!("read request-capture log {}", captures_path.display()))?;
-    let plaintext_dir = out_dir.join("plaintext");
-    let mut events = Vec::new();
-    let mut encoder = capture_artifact_encoder(out_dir);
-
-    for (idx, line) in captures.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let capture: RequestCaptureRecord = serde_json::from_str(line)
-            .with_context(|| format!("parse request-capture record {}", idx + 1))?;
-        let seq = format!("{:04}", idx + 1);
-        let Ok(request_body) = fs::read(plaintext_dir.join(format!("{seq}.request.body"))) else {
-            continue;
-        };
-        let Ok(response_body) = fs::read(plaintext_dir.join(format!("{seq}.response.body"))) else {
-            continue;
-        };
-        if let Some(event) =
-            session_event_from_capture(&capture, &request_body, &response_body, &mut encoder)
-        {
-            events.push(event);
-        }
-    }
-
-    Ok(events)
-}
+mod capture_artifacts;
+use capture_artifacts::{
+    available_llm_request_events_from_capture_artifacts, llm_request_events_from_capture_artifacts,
+};
 
 fn session_event_from_capture(
     capture: &RequestCaptureRecord,
@@ -6039,7 +5987,7 @@ mod login_rejected;
 mod notification_reads;
 use notification_reads::notification_reads_declaration;
 mod passthrough_events;
-use login_rejected::{login_rejected_at, session_event_from_login_rejected};
+use login_rejected::{login_rejected_at, login_rejections_of, session_event_from_login_rejected};
 #[cfg(test)]
 mod login_expired_tests;
 use self::passthrough_events::*;
@@ -15272,9 +15220,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 }
                             }
                             // NI-AREQ3: a login refusal the proxy passed on
-                            // reaches the session's activity.
-                            if let Some(at_ms) = login_rejected_at(&event) {
-                                let signals = vec![ah_agent_activity::Signal::LoginRejected { at_ms }];
+                            // (the local proxy's notice, or a remote proxy's
+                            // record) reaches the session's activity.
+                            let signals: Vec<_> = login_rejections_of(&event)
+                                .into_iter()
+                                .map(|at_ms| ah_agent_activity::Signal::LoginRejected { at_ms })
+                                .collect();
+                            if !signals.is_empty() {
                                 match state_feed.as_mut() {
                                     Some(feed) => {
                                         let emitted = feed.step(&mut activity, |_, _| signals);

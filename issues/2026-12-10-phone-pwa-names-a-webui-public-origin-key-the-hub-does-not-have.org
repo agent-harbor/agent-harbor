@@ -1,0 +1,77 @@
+#+TITLE: Phone-PWA names a [webui] public_origin key the hub does not have
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 421bab188b
+  :area: =crates/ah-rest-server/src/config.rs= (=public_base_url=), =crates/ah-cli/src/daemon/runtime.rs= (=AH_PUBLIC_BASE_URL=), =specs/config.schema.expected.json=
+  :spec: =specs/Phone-PWA.md= § The Origin
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-7, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  No configuration key =public_origin= exists in a =[webui]= table or
+  anywhere in =specs/config.schema.expected.json= at 455b516656. The hub's
+  public origin is =ServerConfig::public_base_url=
+  (crates/ah-rest-server/src/config.rs:1067@455b516656, documented as
+  =service-base-url=, config.rs:681), which the daemon fills from
+  =AH_PUBLIC_BASE_URL= (crates/ah-cli/src/daemon/runtime.rs:2401); badges
+  use it as their public origin (handlers/badges.rs:293-300). The manifest
+  is a static file with root-relative =id=, =start_url= and =scope=
+  (webui/app/public/manifest.webmanifest), so nothing PWA-specific reads an
+  origin setting.
+
+* Expected
+
+  specs/Phone-PWA.md:59-60@455b516656: "The origin is configured once
+  (=[webui] public_origin=) and the manifest's =start_url=, =scope= and
+  =id= are relative to it"; :68 (a self-hosted operator "sets it as
+  =[webui] public_origin=").
+
+* Evidence
+
+  Inferred from reading the specifications and the code at =agents=
+  455b516656 (line numbers without a commit suffix refer to it); nothing
+  was built or run. Of the cited files, =crates/ah-rest-server/src/config.rs=
+  and =crates/ah-cli/src/daemon/runtime.rs= changed between 421bab188b and
+  455b516656; the finding holds at 421bab188b too: =public_base_url= is at
+  config.rs:1060@421bab188b (documented as =service-base-url= at :674),
+  =AH_PUBLIC_BASE_URL= is read at runtime.rs:2369@421bab188b, and neither
+  =specs/config.schema.expected.json= nor =crates/ah-config-types= has a
+  =public_origin= key there.
+
+  =git grep -n 'public_origin' origin/agents -- specs/config.schema.expected.json crates/ah-config-types=
+  finds nothing.
+
+* Suggested direction
+
+  Point the spec at the existing =service-base-url= (=AH_PUBLIC_BASE_URL=)
+  setting, or add the key and make it the source of that value.
+
+* Related
+
+  - PHN-O1 in milestones/2026-11-27-Agent-Harbor-Phone.milestones.org (the origin itself; "no code here")
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a configuration test in
+  =crates/ah-config-types= (or a daemon config test in =crates/ah-cli/tests/=)
+  that loads a config file with
+
+  #+begin_example
+  [webui]
+  public_origin = "https://hub.example.test"
+  #+end_example
+
+  and asserts that the hub's public origin (=ServerConfig::public_base_url=)
+  becomes =https://hub.example.test=, as specs/Phone-PWA.md:59-60 and :68
+  say. Today the key is unknown, so the origin stays unset (or the file is
+  refused). If the fix instead points the spec at =service-base-url=, the
+  test asserts the key the spec then names. Control: the same test with
+  the =AH_PUBLIC_BASE_URL= environment variable set to
+  =https://hub.example.test= sets =public_base_url= and the badges' public
+  origin, before and after the fix.

@@ -1,0 +1,108 @@
+#+TITLE: modals-and-popups.md is stale or inconsistent in 9 places
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =specs/Design-System/WebUI/modals-and-popups.md= (POP-1, POP-4, POP-9, POP-17, POP-20, POP-25, POP-27, POP-33, POP-36, POP-45, POP-52, §2.9 inventory, §9); =webui/app/src/app.css=
+  :spec: =specs/Design-System/WebUI/modals-and-popups.md=; =specs/Design-System/Design-System.md= "Borders" rule 7; =specs/Design-System/WebUI/status-bar.md= STAT-21, STAT-37
+  :kind: stale
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  Each item is a separate edit to the spec. Lines are at =@70a2eb2cae=.
+
+  - [ ] *1. POP-9 asks for a leading bar that Design-System.md forbids.*
+    =modals-and-popups.md:103-105= (POP-9): keyboard-highlighted = "the same fill **plus** a 2 px leading =--brand=
+    indicator (or a stronger fill)". =Design-System.md:117-130= (rule 7, "No left-edge accent bars"): "No card,
+    row, callout, toast or selected item carries a coloured bar … on its left edge … a menu row's keyboard
+    highlight is the hover fill with a 1 px brand outline". The code follows rule 7:
+    =webui/app/src/app.css:2916-2921= (=.popup-item[data-highlighted] { box-shadow: inset 0 0 0 1px var(--brand-primary) }=).
+    POP-9's hover fill is also =--surface-hover=; the code uses a 9 % =--text-primary= tint because
+    =--surface-hover= "is too close to the dark popup fill" (=app.css:2907-2913=). Amend POP-9 to both.
+
+  - [ ] *2. POP-20 and POP-52 give different light backdrops.*
+    =:187-194= (POP-20): light backdrop at "50 % of the theme's own dark ink … (at 30 % in light the inputs beside the
+    Advanced Launch dialog stayed at 2.9:1 …)". =:455-457= (POP-52): "backdrops lighter (slate at 30 %)".
+    The code follows POP-20: =--modal-backdrop: rgb(15 23 42 / 0.5)= (=app.css:621=). POP-52 should say 50 %.
+
+  - [ ] *3. Inventory row 4 lists a modal variant of the progress viewer.*
+    =:352= "Progress viewer (modal variant) … modal ◐ xl". =webui/shared/src/components/task-details/TaskProgressViewer.tsx:56=:
+    "@deprecated The viewer is always the anchored popup". The row should be marked removed.
+
+  - [ ] *4. Inventory rows 29, 31, 32 and 37 still mark fixed popups as weak or unshared.*
+    Row 29 (=:377=, activity row menu, "◐ weak border"): =.af-menu= now uses =--border-popup=, =--surface-popup=,
+    =--shadow-popup= (=webui/shared/src/components/activity-feed/activity-feed.css:1248-1256=).
+    Row 31 (=:379=, LLM toolbar menu, "◐ weak border") and row 32 (=:380=, LLM row menu, "✗"): both are =PopupMenu=,
+    =popup-surface popup-list= (=webui/app/src/components/llm-traffic/TrafficToolbar.tsx:102=, =LlmTrafficView.tsx:606=).
+    Row 37 (=:385=, TomSelect, "✗"): =.ts-dropdown= uses =--border-popup=, =--shadow-popup=, =--surface-popup=
+    (=webui/app/src/styles/tom-select.css:49-53=).
+
+  - [ ] *5. Inventory row 47 says Advanced Launch is xl; POP-29 and the code say md.*
+    =:395= "Advanced Launch … ◐ xl". =:256-257= (POP-29): "a =md= modal". =LaunchOptionsModal.tsx:563=: =size="md"=.
+
+  - [ ] *6. §9 names a row that does not exist and calls removed rows "legacy unmounted".*
+    =:489-490=: "The legacy unmounted rows (#41–#44, #48, #52, #53, #60 and #65)". The table ends at #64 (=:412=).
+    Rows #41–#44, #48, #52 and #53 are marked "(removed)" in the table (=:389-401=), and "modals (#47–#59)" (=:489=)
+    takes in the removed #48, #49, #52, #53, #57 and #58.
+
+  - [ ] *7. Several "today" notes describe defects that are fixed.*
+    - POP-1 (=:60-64=): =border-purple-400/30= on the Manager popover and the =rounded-md border border-bdr-subtle shadow-lg=
+      overrides on the LLM toolbar and row menus are gone (=git grep= finds none in =webui/app/src= or =webui/shared/src=).
+      Only the strip's =backdrop-blur-sm= remains.
+    - POP-4 (=:81-82=): the context tooltip (z-10), the Open in IDE detail (z-20) and the channel menu (z-10) are
+      removed or now z-50. The mix itself remains (filed separately).
+    - POP-25 (=:221-224=): the shared =Tooltip= no longer uses 14 px, 250 px and 200 ms
+      (=Tooltip.tsx:66=, =:69=, =:296=: 450 ms, 320 px, =text-xs=).
+    - POP-27 (=:239-240=): toasts no longer use =bg-gray-700= / =border-cyan-700= (=Toast.tsx:54-61= use status tokens).
+    - POP-33 (=:298-299=): "Today it uses =bg-gray-850=" describes a component that does not exist (see Related).
+    - POP-36 (=:311-312=): =border-white= is gone from =ModelsDropdown=.
+    - POP-45 (=:433-434=): "dark =--text-muted= is 2.39:1 there today". =theme-contrast.test.ts:365= now
+      asserts every text token ≥ 4.5:1 on every surface, =--surface-popup= included.
+
+  - [ ] *8. POP-17's aria-modal note omits the halts panel.*
+    =:172-175= names "the spend/context panel" as =aria-modal= ("fix"). That is still so
+    (=webui/shared/src/components/task-details/StatusRowChips.tsx:906=), and the halts panel has the same
+    pattern (=webui/shared/src/components/task-details/TaskHealthChips.tsx:177=, =aria-modal="true"=). The note
+    should name both.
+
+  - [ ] *9. POP-17 and the status-bar brief do not agree on which anchored panels trap Tab.*
+    =:172-175= (POP-17): anchored panels that are not modal "do not trap Tab beyond their content", naming
+    Share, spend and context. =status-bar.md:178-179= (STAT-21) says the All shortcuts panel's "Tab cycles inside
+    it", and =status-bar.md:264-265= (STAT-37) says "the list and panel trap focus while open". Both are anchored
+    popups of the inventory (#13, #14). One sentence in POP-17 should say which anchored panels trap Tab and why.
+
+  Severity: low. Spec text only; a reviewer working from the brief would chase
+  fixed defects or contradict another rule.
+
+* Expected
+
+  Each item names the lines that disagree. In every case the code already follows one side; the spec text
+  should be brought in line.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Reads of the spec, =Design-System.md=, =status-bar.md= and the code lines named in each item, all at =70a2eb2cae=.
+  - =git grep -n -E 'purple-400|border-white|bg-gray-700|bg-gray-850|border-cyan' origin/agents -- webui/app/src webui/shared/src= finds none.
+  - Inferred from source, not rendered.
+
+* Related
+
+  - =issues/2026-11-30-the-feed-requires-a-timeline-search-whose-overlay-its-own-spec-deleted.org= and
+    =milestones/2026-11-25-Spec-Review-Campaign.data/questions/Q-964.md= (POP-33, =TimelineSearchOverlay= absent).
+  - =issues/2026-12-10-app-toasts-sit-under-open-modals-and-popup-z-levels-are-still-mixed.org= (POP-4).
+  - =issues/2026-12-10-modals-and-popups-differ-from-modals-and-popups-md-in-small-details.org=.
+  - =issues/2026-12-10-left-sidebar-md-lsb-50-asks-for-a-selection-bar-that-lsb-20-forbids.org= (ah-ds-a; the same rule-7 conflict in another brief).
+
+* Confirmation
+
+  Not yet confirmed. No program run can demonstrate this: it is documentation
+  text the code has moved past. It is confirmed by an independent reader
+  re-checking the quotes in * Observed against the cited code at the current
+  tip, and closed by the edit to the document.

@@ -562,6 +562,16 @@
                 }
               }
             }
+          },
+          "423": {
+            "description": "The vault is locked, so the task's one-off provider key cannot be held for the session's recovery; the problem's `code` is `vault-locked` and nothing was created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         }
       }
@@ -11060,6 +11070,9 @@
       "CreateFeedbackRequest": {
         "type": "object",
         "description": "Request body for creating a new feedback request.\n\nPOST /api/v1/tasks/{id}/feedback",
+        "required": [
+          "sessionId"
+        ],
         "properties": {
           "attachments": {
             "type": [
@@ -11135,11 +11148,8 @@
             ]
           },
           "sessionId": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Optional session ID that created this request"
+            "type": "string",
+            "description": "The session that asks. Every feedback request names its session, so an\nasync request is an inbox item of that session; a request without it\nis refused with `400`."
           },
           "timeout": {
             "type": [
@@ -17672,6 +17682,13 @@
               "null"
             ],
             "description": "The connected server the item lives on, on a daemon that merges its\nfleet's inboxes into its own (the `[servers.<name>]` name); absent for\nthe daemon's own items. The pair (`server`, `id`) identifies an item."
+          },
+          "serverOrigin": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The base URL of the connected server the item lives on, alongside\n`server`: the catalog entry's `url` with any path prefix, and no\nuserinfo, query, fragment or trailing `/`. A client opens an item with\nno `session` under it (an `unreviewed_note` at\n`<serverOrigin>/notes?note=<id>`). Absent for the daemon's own items\n(`specs/REST-Service/API.md` § Inbox; approved 2026-12-10)."
           },
           "session": {
             "oneOf": [

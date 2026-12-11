@@ -1,0 +1,43 @@
+#+TITLE: A scenario with sessionStart loads without advertising loadSession
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-scenario-format/src/model.rs (Scenario::validate_acp_requirements_with_base)
+  :spec: =specs/Scenario-Format.md= "Test and Control Events" (=sessionStart=)
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  The alignment check runs only when =acp.capabilities.loadSession= is set
+  (=crates/ah-scenario-format/src/model.rs:380-390@421bab188b=):
+  =if let Some(load_cap) = ...load_session { ... if !load_cap &&
+  has_session_boundary { Err } }=. A scenario with no =acp= section, or with
+  =acp.capabilities= but no =loadSession=, passes with a =sessionStart= in
+  its timeline. =_load_session_enabled= (line 207) is computed and unused.
+
+* Expected
+  specs/Scenario-Format.md:1060-1063@421bab188b: "scenarios that use
+  =sessionStart= MUST advertise =loadSession= in their ACP capabilities."
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  =milestones/Scenario-Format.status.md:45= "[ ] Add loadSession capability
+  validation" is open, but the check exists and only misses the unset case.
+
+* Confirmation
+  Not yet confirmed. A test in =crates/ah-scenario-format= calling
+  =Scenario::from_file= on a scenario whose
+  timeline holds =- sessionStart: {}= and that has no =acp= key. Expected: a
+  load error. Actual (inferred): it loads. The same holds with
+  =acp.capabilities= present but no =loadSession=. Control: the same
+  timeline with =acp.capabilities.loadSession: false= is refused today, and
+  with =loadSession: true= it loads.

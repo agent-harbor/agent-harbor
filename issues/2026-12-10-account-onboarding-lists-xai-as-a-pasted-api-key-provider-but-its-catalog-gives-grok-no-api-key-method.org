@@ -1,0 +1,52 @@
+#+TITLE: Account-Onboarding lists xAI as a pasted-API-key provider, but its own catalog gives Grok no `api_key` method
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Account-Onboarding.md, crates/ah-rest-server/src/handlers/login/onboarding.rs
+  :kind: contradiction
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Account-Onboarding.md (self) vs login onboarding catalog
+  :END:
+
+* Observed
+  specs/Account-Onboarding.md contradicts itself on Grok:
+  - The intro (lines 9-11@0abed1535a) says: "adds a provider account in one step, whatever the
+    provider's auth shape: a pasted API key (MiniMax, Kimi, Z.ai GLM, xAI, Cursor), a Claude
+    setup-token, a Codex or Grok OAuth login, or a browser session as the fallback."
+  - The same spec's §Provider catalog (line 120@0abed1535a) gives `grok` (alias `xai`) only
+    `browser_session`.
+
+  The code follows the catalog. =crates/ah-rest-server/src/handlers/login/onboarding.rs=
+  =onboarding_methods_for=, arm ="grok"=, offers one preferred =browser_session= method. No
+  `api_key` method exists, and there is no Grok =KeyPlan=. The intro's "Grok OAuth login" is
+  also not in the catalog, which has no `cli_login` for grok.
+
+  Meanwhile, specs/Agent-Subscription-Auth.md (line 57) and
+  specs/3rd-Party-Agents/Grok-Build.md §Credentials (line 911) treat `XAI_API_KEY` as the easy,
+  shareable static key. The code classifies an `XAI_API_KEY` payload as `StaticKey`
+  (=crates/ah-credentials/src/kind.rs= test case "api-key").
+
+* Expected
+  The intro and the catalog should agree on which methods `grok` has.
+
+* Evidence
+  Inferred from reading the spec, =onboarding_methods_for= and =kind.rs= at 0abed1535a; nothing
+  was run.
+
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Two options:
+  - Drop xAI and "Grok OAuth login" from the intro.
+  - Add `api_key` (and, if wanted, `cli_login`) to the grok row of the catalog and the
+    descriptor, with a Grok key plan.
+
+* Related
+  specs/Agent-Subscription-Auth.md (Grok row); specs/3rd-Party-Agents/Grok-Build.md §Credentials.
+
+* Confirmation
+  Not yet confirmed. Check: `login_capabilities_for("xai").onboarding_methods` contains an
+  `ApiKey` method if the spec keeps xAI in the intro; otherwise the intro no longer names xAI. Spec
+  review, no runtime test.

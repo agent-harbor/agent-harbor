@@ -1,0 +1,47 @@
+#+TITLE: DAPP-AREQ3 names four notifying inbox kinds and its tests three, but the app notifies six
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Harbor-GUI.md, electron-app/src/main/inbox-notifications.ts
+  :kind: stale
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Harbor-GUI.md vs electron-app/src/main/inbox-notifications.ts
+  :END:
+
+* Observed
+  specs/Agent-Harbor-GUI.md § DAPP-AREQ3, item 4 Notifications (lines 770-775@0abed1535a):
+  "An inbox item that waits for the operator's input (=blocked_question=,
+  =permission_gate=, =login_request= or =ended_turn=; not =async_feedback=) ...
+  raises one OS notification". Its Tests (line 786-787): "only the three
+  awaiting-input kinds notify".
+
+  electron-app/src/main/inbox-notifications.ts =AWAITING_INPUT_KINDS=
+  (lines 38-45@0abed1535a) has six: =blocked_question=, =permission_gate=,
+  =login_request=, =approval_request=, =ended_turn=, =security_approval=. Its
+  doc comment (lines 28-36) cites specs/Inbox-Prioritization.md, which defines
+  =security_approval= (line 122).
+
+* Expected
+  One list in the GUI spec, matching its own test text and the inbox kinds that
+  wait for the operator (Inbox-Prioritization.md).
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Unchanged at
+  origin/agents e7c6710207.
+
+* Suggested direction
+  Replace the enumerated kinds with a reference to the awaiting-input kinds of
+  Inbox-Prioritization.md (and REST-Service/API.md's =kind= list), and fix
+  "three" in the Tests paragraph.
+
+* Related
+  - milestones/2026-11-05-macOS-App-Packaging-and-Fleet-View.milestones.org (DAPP).
+
+* Confirmation
+  Not yet confirmed. The notifier test the spec names
+  (electron-app/src/main/__tests__/inbox-notifications.test.ts) should assert,
+  for each kind in the spec's list, one notification, and none for
+  =async_feedback=; a spec-vs-code check that the spec's list equals
+  =AWAITING_INPUT_KINDS= (today 4 vs 6). Exact set comparison.

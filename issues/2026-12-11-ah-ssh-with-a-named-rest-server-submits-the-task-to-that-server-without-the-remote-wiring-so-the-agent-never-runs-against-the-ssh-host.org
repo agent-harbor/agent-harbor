@@ -1,0 +1,87 @@
+#+TITLE: =ah ssh= with a named REST server submits the task to that server without the remote wiring, so the agent never runs against the SSH host
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-cli/src/task.rs (TaskCreateArgs::run, resolve_execution_route, open_remote_session_and_env), crates/ah-cli/src/ssh.rs (SshArgs::to_task_create_args)
+  :spec: =specs/SSH-Remote-Sessions.md= "3. User-Facing UX"
+  :severity: medium
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  - =crates/ah-cli/src/ssh.rs:159-177@56b0a9b1b7= (=to_task_create_args=)
+    fills the remote fields and leaves the rest at =TaskCreateArgs::default()=,
+    so =execution= is =TaskExecutionMode::Auto=. The =ah task --remote= alias
+    has the same default.
+  - =crates/ah-cli/src/task.rs:1163-1188@56b0a9b1b7= (=resolve_execution_route=):
+    =Auto= becomes =TaskExecutionRoute::Server= whenever
+    =named_rest_base_url= finds a server: =--remote-server=,
+    =AH_API_BASE_URL= / =--api-base-url=, the loop-driver variables, or the
+    =remote-server= configuration key (lines 1105-1125). Neither function looks
+    at =self.remote=.
+  - =task.rs:2049-2052=: =open_remote_session_and_env= runs first. It opens the
+    SSH session (deploys and starts the remote daemon, opens the forwards) and
+    puts the routing variables on =launch_params=. The =DetachedRemoteSession=
+    is dropped at the end of that =if let= block, which releases the hold and
+    forgets the session.
+  - =task.rs:2070-2085=: on the server route the code builds
+    =server_launch_request(...)= and calls =launch_task_via_rest=. That request
+    is built from the prompt, workspace, agents and config; =launch_params=,
+    and with it every =AGENTHARBORFS_INTERPOSE_*= and
+    =AH_REMOTE_COMMAND_EXEC_SOCKET= variable, is not used. The task runs on the
+    server's executor against the server's workspace.
+
+  Result: on a machine where =remote-server= is configured (or inside a
+  Manager session, whose environment carries =AH_API_BASE_URL=),
+  =ah ssh user@host --agent claude -- "..."= reports a created task, but the
+  agent's files and commands never resolve on =user@host=. The SSH
+  ControlMaster and the remote daemon stay up until their one-hour idle
+  timeout.
+
+* Expected
+  =specs/SSH-Remote-Sessions.md:305-309@56b0a9b1b7= (§ 1 Overview): "the agent
+  (and the =ah= driver) runs on the _local_ machine, but the filesystem it sees
+  and the commands it launches resolve on a _remote_ machine. The user-facing
+  command is **=ah ssh user@host …=** ... it is the remote counterpart of =ah
+  task=."
+
+  =specs/SSH-Remote-Sessions.md:417-420@56b0a9b1b7= (§ 3): "=ah ssh
+  user@host[:port]= opens a remote session over SSH (Linux/macOS). By default
+  it runs in **in-place mode, no sandbox** — file ops and commands apply
+  directly to the remote's real filesystem under =--workdir=".
+
+  So =ah ssh= (and =ah task --remote=) should run the agent locally against
+  the SSH host whatever REST server is configured, or refuse the combination
+  before opening the session. It should not hand the task to another
+  executor.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  - =issues/2026-12-10-the-cli-rest-parity-table-still-says-ah-task-create-remote-server-is-not-wired.org=
+    (=--remote-server= routing exists; different defect).
+  - =milestones/SSH-Remote-Sessions.milestones.org= M7 (the pending
+    detached-forward supervision) does not cover routing.
+  - Searched =issues/= for "ah ssh", "task --remote" together with
+    "remote-server", "AH_API_BASE_URL", "execution"; and the audit ledger. None
+    found.
+
+* Confirmation
+  Not yet confirmed. Repro idea: set =remote-server = "http://127.0.0.1:<port>"=
+  in the user config (or export =AH_API_BASE_URL=) with a local =ah= daemon
+  serving it, then run =ah ssh user@localhost --workdir /tmp/ws --agent claude
+  -- "touch probe.txt"=. Expected: =/tmp/ws/probe.txt= on the SSH side. By the
+  code: the CLI prints the REST task/session ids, the session runs in the
+  daemon's workspace, nothing lands in =/tmp/ws=, and a
+  =ah-remote-session-daemon= process stays alive on the SSH host. Unit idea:
+  =SshArgs::to_task_create_args(RemoteTransport::Ssh).resolve_execution_route(&json!({"remote-server": "http://x"}))=
+  returns =Server=; the test asserts a local route (or a refusal). Control:
+  the same call with no =remote-server= key and no =AH_API_BASE_URL= does not
+  return =Server= today.

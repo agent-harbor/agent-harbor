@@ -1,0 +1,62 @@
+#+TITLE: A share link keeps working after the owner who minted it loses access to the session (SECURITY)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor agents 56b0a9b1b7 (code reading, spec-implementation audit audit/ah-top-9-1210; not run)
+  :area: =crates/ah-rest-server/src/handlers/sharing.rs= (=resolve_token=); =crates/ah-local-db/src/share_grants.rs= (=ShareGrantStore::resolve_for_session=)
+  :spec: =specs/Session-Sharing.md= "Owner authority", "Roster, presence, and authority"
+  :severity: medium
+  :class: security
+  :END:
+
+* Observed
+  A grant's authority is checked against its minter only once, at mint.
+  =mint_share= requires the caller's resolved role to pass
+  =role.can_mint_share()= (=crates/ah-rest-server/src/handlers/sharing.rs:335-353@56b0a9b1b7=)
+  and stores =created_by= (=sharing.rs:415-438=). After that nothing looks
+  at the minter again:
+  - Every grantee path resolves the token through =resolve_token=
+    (=sharing.rs:558-588@56b0a9b1b7=): the =(session_id, token)= lookup, then
+    =authorize_token= for mode and expiry. Suggestions use the same lookup
+    (=resolve_suggest_token=, =crates/ah-rest-server/src/handlers/suggestions.rs:243-273@56b0a9b1b7=).
+  - =ShareGrantStore::resolve_for_session= filters only on session, token,
+    =revoked_at IS NULL= and expiry (=crates/ah-local-db/src/share_grants.rs:229-268@56b0a9b1b7=).
+    The hosted resolver body is the same predicate and returns no creator
+    (=share_grants.rs:52-72@56b0a9b1b7=).
+  - No code revokes grants when a member leaves the organization or team,
+    or loses =task.steer= (the only grant that makes a role =Operator=,
+    =derive_workspace_role=, =crates/ah-org-context/src/lib.rs:1028-1034@56b0a9b1b7=).
+    =share_grants= is read or written only by =share_grants.rs=, the
+    migrations and the hosted isolation registry.
+
+  So a member who minted a =drive= link and then left the organization, or
+  was reduced to a role without =task.steer=, still lets every holder of
+  that link view, suggest to or steer the session, until someone else
+  revokes it or it expires (it may have no expiry).
+
+* Expected
+  =specs/Session-Sharing.md:491-493@56b0a9b1b7= ("Owner authority"): "A
+  collaborator's drive grant is bounded by the owner's own access — it can
+  never exceed what the owner may do to the session, and it ends when the
+  owner's access ends."
+  =specs/Session-Sharing.md:592-593@56b0a9b1b7= ("Roster, presence, and
+  authority"): "as everywhere, a grant never exceeds the owner's own access
+  and ends with it."
+
+* Evidence
+  Inferred from code reading. Test idea: a grant whose minter then leaves the
+  organization or loses =task.steer= should stop resolving on the drive and
+  =/s/= paths. From the code it keeps resolving, because neither path reads
+  =created_by= or the minter's current authority.
+
+* Related
+  - =milestones/Session-Sharing.milestones.org:668@56b0a9b1b7= (M8, completed)
+    marks "a grant never exceeds the owner's access and ends with it" done,
+    citing only revoke, expiry and the tenant scope of the session.
+  - M18 (planned, same file) covers revocation, downgrade, expiry, removal
+    and session end reaching open connections, not the end of the owner's
+    access.
+  - Searched =issues/= for "owner's access", =created_by=, "ends with it" and
+    the cross-session ledger; no record.

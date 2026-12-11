@@ -1,0 +1,136 @@
+#+TITLE: Reviewer prompt placeholders reach the reviewer unrendered, and the [code_review.*] config sections are read by nothing
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2ca
+  :area: =ah-lib/loops/review-prompts.ts= (=composeReviewerPrompt=), =ah-lib/loops/utils.ts= (=readAhLibAsset=, =renderSharedReviewHarness=), config loading (no =code_review= key anywhere in =crates/= or =ah-lib/loops=)
+  :spec: =specs/Code-Review-Agents/*-Reviewer.md= § Prompt and § Configuration (12 reviewer files); =specs/Configuration.md= (no =[code_review]= table)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cra, spec-vs-implementation audit of specs/Code-Review-Agents, 2026-12-10
+  :END:
+
+* Observed
+
+  =composeReviewerPrompt= appends each role file exactly as stored:
+  =readAhLibAsset('review-agents', `${promptName}.md`)=
+  (=ah-lib/loops/review-prompts.ts:480-484@70a2eb2ca=); =readAhLibAsset=
+  (=ah-lib/loops/utils.ts:487-498@70a2eb2ca=) is a plain =readFileSync= with
+  no substitution. The only placeholder substituted in the whole prompt is the
+  harness's =${output_file}= (=renderSharedReviewHarness=, =utils.ts:567-568=).
+  The test ="starts with the harness body ..."= pins this: the composed prompt
+  equals =`${harness}\n\nCONTEXT\n\nPROJECT\n\n${role}`= where =role= is the
+  raw file (=ah-lib/tests/review-prompts.test.ts:420-437@70a2eb2ca=).
+
+  So reviewers read these placeholders literally
+  (=ah-lib/review-agents/...@70a2eb2ca=):
+  - =Accessibility-Reviewer.md:22= =${wcag_level}=
+  - =Architecture-Layering-Reviewer.md:56= =${architecture_description}=,
+    introduced by "Verified against the project-specific architecture
+    description provided below:"
+  - =Corner-Cases-Reviewer.md:29= =${target_platforms}=
+  - =Dependency-Hygiene-Reviewer.md:32-33= =${trusted_registries}=,
+    =${review_required_packages}=
+  - =Duplication-DRY-Reviewer.md:28-30= =${min_duplicate_lines}=,
+    =${min_instances}=, =${exclude_paths}=
+  - =Performance-Reviewer.md:28= =${large_collection_threshold}=
+
+  The reviewer also receives each file's YAML front matter, its Rationale and
+  its =## Configuration= TOML block, which is the only place the default
+  values (5, 3, 1000, ="AA"=, ...) appear -- as documentation, not as
+  configuration.
+
+  Twelve reviewer files document a =[code_review.<reviewer>]= table
+  (Accessibility, Architecture-Layering (two tables, incl.
+  =[code_review.architecture.forbidden]=), Compatibility-Policy, Concurrency,
+  Corner-Cases, Dependency-Hygiene, Duplication-DRY, Goal-Adherence,
+  Idioms-Conventions, Performance, Security, Test-Integrity). No code reads
+  any of it:
+
+  : git grep -n -E 'code_review|min_duplicate_lines|large_collection_threshold|conventions_file|status_file_pattern|wcag|target_platforms|trusted_registries|architecture_doc|runtime_validation|product_shipped|stable_paths' origin/agents -- crates ah-lib/loops ah-lib/workflows
+
+  returns nothing (the only other hit for =code_review= is an unrelated
+  =AgentCapability= enum value in =public-repo/api/openapi.json=). So =enabled=
+  (the reviewer set is decided only by flags and =DEFAULT_REVIEWERS=,
+  =crates/ah-cli/src/review/invocation.rs:29-39,54-70@70a2eb2ca=), =blocking=,
+  =model=, the Idioms =conventions_file=, the Goal-Adherence
+  =status_file_pattern=, the Test-Integrity =test_paths=, the Architecture
+  =architecture_doc= (whose default, =specs/architecture.md=, does not exist)
+  and the Compatibility =product_shipped= / =stable_paths= are all inert. A
+  config loader's handling of an unknown =[code_review]= table (ignore, warn,
+  reject) was not checked.
+
+  Inferred from code reading, not run.
+
+  Severity: medium. Seven reviewer prompts show the reviewer literal =${...}=
+  text where a project value was promised, and every documented knob
+  (=enabled=, =blocking=, =model=, thresholds, paths) has no effect and no
+  warning.
+
+* Expected
+
+  Each spec defines its placeholder as filled from configuration, e.g.
+  - =Duplication-DRY-Reviewer.md:27-30@70a2eb2ca= ("CONFIGURATION:" with the
+    three placeholders) and § Configuration =:102-118=
+    (=[code_review.duplication]= =min_duplicate_lines = 5=,
+    =min_instances = 3=, =exclude_paths = [...]=);
+  - =Performance-Reviewer.md:26-28= and =:102-107=
+    (=large_collection_threshold = 1000=);
+  - =Accessibility-Reviewer.md:131-140= (=enabled=, =blocking=,
+    =runtime_validation=, =wcag_level = "AA"=);
+  - =Architecture-Layering-Reviewer.md:113-123=; =Corner-Cases-Reviewer.md:126-133=;
+    =Dependency-Hygiene-Reviewer.md:140-156=; =Concurrency-Reviewer.md:106-110=;
+    =Compatibility-Policy-Reviewer.md:103-114=;
+  - =Idioms-Conventions-Reviewer.md:117-122= (=conventions_file=),
+    =Goal-Adherence-Reviewer.md:114-119= (=status_file_pattern=),
+    =Test-Integrity-Reviewer.md:118-129= (=test_paths=);
+  - =Security-Reviewer.md:166-174= (=enabled = true=, =blocking = true=, model)
+    and =:26= "blocking by default", implying it can be changed.
+
+  =specs/Configuration.md= has no =[code_review]= table at all (only
+  =[[review_agents]]=, =:5893@70a2eb2ca=), so no spec defines where these keys
+  live or how they layer. Not specified. Proposed, one of:
+  (a) render role prompts through template substitution fed from a
+      =[code_review.<reviewer>]= table defined in =specs/Configuration.md=,
+      with the documented defaults when a key is unset (=enabled= adds or
+      removes the reviewer from the default set, =blocking= sets its class --
+      see the blocking-class issue, =model= its model); or
+  (b) remove the placeholders and the =## Configuration= sections, and point
+      projects at =review-agents/fragments/Project-Instructions.md= and
+      overlays, as =Code-Review-Agents-Overview.md:29-35= and
+      =specs/CLI/review.md:470-480= already do.
+  In either case, ship only the =## Prompt= body to the reviewer, not the
+  front matter, rationale and config.
+
+* Evidence
+
+  Found by reading code at 70a2eb2ca; nothing was run.
+
+  #+begin_src sh
+  git show origin/agents:ah-lib/loops/review-prompts.ts | sed -n 467,492p
+  git show origin/agents:ah-lib/loops/utils.ts | sed -n 487,498p
+  git grep -n '\${[a-z_]*}' origin/agents -- ah-lib/review-agents/ | grep -v output_file
+  git grep -n '^\[code_review' origin/agents -- ah-lib/review-agents/
+  git grep -n 'code_review' origin/agents -- crates ah-lib/loops specs/Configuration.md   # no reader, no spec
+  #+end_src
+
+* Related
+
+  - =issues/2026-12-10-a-reviewer-classified-warn-or-non-blocking-fails-the-review-run-on-any-blocking-issue-it-writes.org= (the =blocking= key)
+  - =issues/2026-12-10-the-default-compatibility-reviewer-tells-every-project-it-is-unshipped-and-to-delete-its-legacy-code.org= (=product_shipped= / =stable_paths=)
+  - =issues/2026-12-10-long-horizon-code-review-config-names-reviewers-that-ah-review-does-not-know.org= (a second, different =[code_review]= shape)
+  - public docs =apps/docs.agent-harbor.com/app/guides/workflows/long-horizon-tasks/page.mdx:138= documents a =[code_review]= table that nothing reads
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction (not run): =ah review changes --accessibility --dry-run
+  --print-prompts= and look for =${wcag_level}=; put
+  =[code_review.security]\nenabled = false= in =.agents/config.toml= and the
+  =security= reviewer is still selected.
+
+  Test idea: in =ah-lib/tests/review-prompts.test.ts=, for every built-in
+  reviewer, assert the composed prompt contains no =/\$\{[a-z_]+\}/= token.

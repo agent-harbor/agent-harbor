@@ -1,0 +1,89 @@
+#+TITLE: The Analytics screen's agent wait time and human response time are always empty, because GET /api/v1/analytics stores neither
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/handlers/analytics.rs (get_analytics), crates/ah-analytics/src/pipeline.rs (ingest_session)
+  :spec: =specs/Session-Analytics.md= "Analytics Screen (shared data requirements)", "Agent wait time", "Average human response time to feedback requests"
+  :severity: medium
+  :kind: gap
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  =get_analytics= (=crates/ah-rest-server/src/handlers/analytics.rs:129@56b0a9b1b7=)
+  builds its store from each session's events and nothing else. It uses
+  =MetricProcessor::with_default_generic_derivations()=
+  (=TokenAndModelDerivation=, =ContextOccupancyDerivation=,
+  =crates/ah-analytics/src/processor.rs:88@56b0a9b1b7=), the prevented-halts,
+  git-throughput and deep-research derivations, and =ingest_session=
+  (=crates/ah-analytics/src/pipeline.rs:68@56b0a9b1b7=), which adds only
+  =NonIdleMs=, =TurnMs= and =IdleMs=.
+
+  No production code writes =Metric::AgentWaitMs= or
+  =Metric::HumanResponseMs= into a store. The only writers are the test
+  fixtures in =crates/ah-analytics/src/views.rs= after its
+  =#[cfg(test)]= at line 426. =wait_time::totals= and =feedback::summarize=
+  are never called outside =ah-analytics=. The handler never reads the
+  =feedback_requests= table.
+
+  The screens read exactly those samples. =views::wait_time= sums
+  =AgentWaitMs= samples (=views.rs:267@56b0a9b1b7=), and
+  =views::human_response= averages =HumanResponseMs= samples
+  (=views.rs:411@56b0a9b1b7=). The TUI (=crates/ah-tui/src/view/analytics_view.rs:250@56b0a9b1b7=)
+  and the WebUI mirror (=webui/shared/src/viewmodel/analytics-view-vm.ts=,
+  =METRIC_AGENT_WAIT_MS=, =METRIC_HUMAN_RESPONSE_MS=) therefore always show
+  an empty wait breakdown (0 ms) and an absent human response time, at
+  every tier.
+
+* Expected
+  =specs/Session-Analytics.md:358@56b0a9b1b7= (§ Analytics Screen): the
+  session view shows an "agent wait-time breakdown" and "human response time
+  to its feedback requests". The project view (:362-365) shows "average human
+  response time to feedback requests". The global view (:366) shows rollups of
+  all of these.
+
+  § "Agent wait time" (:163-175) takes its data from request-capture timing
+  and the feedback lifecycle. § "Average human response time" (:216-239)
+  takes it from =feedback_requests= (=created_at=, =updated_at=, =status=)
+  and calls it "computable now at the session/project/global tiers". The
+  feasibility table (:396) rates it "Ready".
+
+  =milestones/Session-Analytics.milestones.org= marks M0 (wait time and
+  human response time, lines 40-46) and M5 (views "rendering all
+  open-source metrics … agent wait time", line 416) completed.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading. Nothing was run.
+
+  - =git grep -n "Metric::AgentWaitMs\|Metric::HumanResponseMs" origin/agents -- crates/=
+    finds only =views.rs= readers and test fixtures, and the =sql_key= map
+    in =store.rs=.
+
+* Related
+  - =issues/2026-11-14-the-per-process-cpu-io-ratio-has-no-production-caller.org=
+    covers the CPU/I-O section, which is empty for the same kind of reason.
+    It is not repeated here.
+  - =issues/2026-11-30-session-analytics-counts-a-budget-pause-as-active-time-and-adds-overlapping-model-waits.org=
+    covers how =wait_time::totals= sums overlapping waits. It notes that
+    =totals= has no production caller but does not record that the
+    screen's wait section is empty.
+  - Searched =issues/= at 56b0a9b1b7 for =human response=, =agent_wait=,
+    =wait time= and =feedback_requests= with =analytics=: nothing else
+    found.
+
+* Confirmation
+  Not yet confirmed. Test idea (in the =crates/ah-rest-server= suite): give
+  a session one answered =feedback_requests= row (a
+  30 s latency) and one captured LLM request with a 2 s model wait. Call
+  =GET /api/v1/analytics?scope=session&id=<id>=. Expected: a
+  =human_response_ms= sample of 30000 and an =agent_wait_ms= sample of
+  2000 in the =category=model= bucket. Actual: neither metric appears.
+  Control: the same response carries the =NonIdleMs= / =TurnMs= samples
+  =ingest_session= writes from the session's events, and the =views.rs=
+  fixtures that insert those samples directly render the wait and response
+  sections, so the gap is the missing writer, not the views.

@@ -1,0 +1,58 @@
+#+TITLE: ah plan lets a feature catalog or spec suite that has no refinement ledger through the build-from-scratch gate, though the spec says it refuses until both ledgers show passed
+# cspell:ignore LHTE
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =ah-lib/loops/rigid/plan.ts= (=enforcePlanGate=)
+  :severity: medium
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =enforcePlanGate= (ah-lib/loops/rigid/plan.ts:148-183@0abed1535a, called at :387)
+  checks the =--from-features= catalog and the =--from-spec= suite. For each, the
+  inner =check= returns without recording a failure when the ledger file is absent
+  (=if (!fs.existsSync(ledgerPath)) return;=, :156). The doc comment states the
+  rule (:145-146): "A directory that never ran a refinement campaign has no ledger
+  and is not gated." So =ah plan new --from-spec <dir>= on a suite that never ran
+  =ah spec refine= (and the same for a catalog that never ran =ah research refine=)
+  proceeds with no refusal and no warning. Only a ledger that exists and has not
+  converged is refused.
+
+* Expected
+
+  specs/Long-Horizon-Task-Execution.md:948-952@0abed1535a (§SPEC_WRITING Strategy):
+  "=ah plan= refuses to enter the planning phase until the =.feature-discovery=
+  catalog has passed completeness and the =.spec-refinement= suite has passed
+  convergence (ledger-checked; =--skip-gate= overrides)." :1314-1317 (§Phase CLI):
+  "=ah plan new --from-spec ... --from-features ...= -> REFUSES until both ledgers
+  show passed (completeness + convergence); =--skip-gate= downgrades the refusal to
+  a warning". A missing ledger has not shown passed. No spec (LHTE,
+  specs/CLI/ai-workflow.md) states the no-ledger exemption. Either the gate must
+  refuse on a missing ledger (with =--skip-gate= as the escape), or LHTE must state
+  the exemption.
+
+* Evidence
+
+  Code reading at 0abed1535a, re-checked at 455b516656, unchanged (code read, not run).
+  ah-lib/tests/plan-pipeline.test.ts:436 ("does not gate a directory that never ran a
+  refinement campaign") asserts the exemption, so the behaviour is deliberate and tested,
+  but it is not the specified one.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: change the case at
+  ah-lib/tests/plan-pipeline.test.ts:436 to run =ah plan new --from-spec specs/<project>/=
+  on a directory with no =.spec-refinement/<project>.milestones.org= and assert it refuses
+  (and, with =--skip-gate=, proceeds with a warning). It fails today: a plan is generated
+  without error or warning. Control: the same run on a directory whose ledger exists and
+  has not converged is refused today. If the owner prefers to keep the exemption, LHTE is
+  the text to change instead, and no code test applies.
