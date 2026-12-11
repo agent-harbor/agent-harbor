@@ -115,7 +115,12 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn registration_overrides_are_read_from_their_own_config_keys() {
-        let cases: [(&[(&str, &str)], [Option<&str>; 3]); 3] = [
+        /// A registration's `config` entries, and its `[agent, workspace, model]` overrides.
+        type Case = (
+            &'static [(&'static str, &'static str)],
+            [Option<&'static str>; 3],
+        );
+        let cases: [Case; 3] = [
             (
                 &[
                     ("agent", "codex"),
