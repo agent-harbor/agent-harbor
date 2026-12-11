@@ -1383,6 +1383,10 @@ impl VaultSyncClient {
         let floors = self.begin(vault, report).await?;
         let list = self.transport.list_objects().await?;
         let refused = integrity::record_listing(report, &floors, &list.objects);
+        // The objects the migration step left in format 1 for the relay's
+        // format-2 copies: each is fetched at the version the ledger holds
+        // too. Asked once per pass, as the answer reads every object at rest.
+        let awaiting = vault.objects_awaiting_relay_format_2()?;
         let mut fetched = Vec::new();
         for summary in list.objects {
             let id = summary.object_id;
@@ -1391,10 +1395,7 @@ impl VaultSyncClient {
                 continue;
             }
             let local_version = Self::local_version(vault, &id)?;
-            // An object the migration step left in format 1 for the relay's
-            // format-2 copy is fetched at the version the ledger holds too.
-            let awaited =
-                summary.version as u64 == local_version && vault.awaits_relay_format_2(&id)?;
+            let awaited = summary.version as u64 == local_version && awaiting.contains(&id);
             if (summary.version as u64) <= local_version && local_version != 0 && !awaited {
                 if !report.pushed.contains(&id) && !report.pulled.contains(&id) {
                     report.unchanged.push(id.clone());

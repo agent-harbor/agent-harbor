@@ -842,7 +842,7 @@ therefore fixed:
 > (`Vault::take_relay_format_2`); a step on a device that saw the vault
 > migrated elsewhere leaves the objects in sync with a relay for the relay's
 > format-2 copies (`FormatMigration::left_for_relay`,
-> `Vault::awaits_relay_format_2`), and a resumed step records the writes an
+> `Vault::objects_awaiting_relay_format_2`), and a resumed step records the writes an
 > interrupted run left; a copy whose `kind` tag is not the kind the device
 > holds the object as is refused; and `VaultSyncClient::read_object` and
 > `read_listed_objects` read relay copies for a reader that does not install

@@ -15,7 +15,7 @@
 //! the format of from the relay's objects that open
 //! ([`Vault::take_relay_format_2`], "A new device's first pass").
 
-use super::{LocalObject, Vault, write_private};
+use super::{Vault, write_private};
 use crate::error::{Result, VaultError};
 use crate::object::{
     HANDOVER_PREFIX, ObjectFormat, SEALED_OBJECT_FORMAT_2, SealedObject, SyncState,
@@ -30,7 +30,7 @@ use ah_vault_crypto::vault_format::{
 };
 use ah_vault_crypto::{CryptoError, SymmetricKey};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use zeroize::Zeroizing;
@@ -145,7 +145,8 @@ pub struct FormatMigration {
     /// content may be what a relay served this device (format 1 binds
     /// nothing), and the step certifies none of it. A pull replaces each with
     /// the relay's format-2 copy once one opens
-    /// ([`Vault::awaits_relay_format_2`]); until then the device refuses it.
+    /// ([`Vault::objects_awaiting_relay_format_2`]); until then the device
+    /// refuses it.
     pub left_for_relay: Vec<String>,
 }
 
@@ -540,25 +541,30 @@ impl Vault {
         write_private(&path, &serde_json::to_vec_pretty(&record)?)
     }
 
-    /// Whether this device awaits the relay's format-2 copy of `object_id`: it
-    /// holds the object as a personal object in format 1 at rest, on a vault
-    /// it migrated, with the vault unlocked (the step left it for the relay,
-    /// [`FormatMigration::left_for_relay`]). A pull fetches such an object
-    /// even at the version the ledger holds, so that a format-2 copy that
-    /// opens under the relay's labels replaces it. A handover object, which
-    /// stays in format 1, never does; neither does an object of a locked
+    /// The objects this device awaits the relay's format-2 copies of: those it
+    /// holds as personal objects in format 1 at rest, on a vault it migrated,
+    /// with the vault unlocked (the step left them for the relay,
+    /// [`FormatMigration::left_for_relay`]). A pull fetches each of them even
+    /// at the version the ledger holds, so that a format-2 copy that opens
+    /// under the relay's labels replaces it. A handover object, which stays
+    /// in format 1, is never among them; neither is any object of a locked
     /// vault, whose marker cannot be opened.
-    pub fn awaits_relay_format_2(&mut self, object_id: &str) -> Result<bool> {
-        if !self.is_unlocked() || object_id.starts_with(HANDOVER_PREFIX) {
-            return Ok(false);
+    ///
+    /// A pull asks once per pass, before it walks the listing: the verdict
+    /// reads every object at rest, so asking per listed object would read the
+    /// whole vault once for each of its objects.
+    pub fn objects_awaiting_relay_format_2(&mut self) -> Result<BTreeSet<String>> {
+        if !self.is_unlocked() || self.object_format_verdict()? != MarkerVerdict::Migrated {
+            return Ok(BTreeSet::new());
         }
-        let Some(LocalObject::Personal(object)) = self.read_object(object_id)? else {
-            return Ok(false);
-        };
-        if object.format() != ObjectFormat::Format1 {
-            return Ok(false);
-        }
-        Ok(self.object_format_verdict()? == MarkerVerdict::Migrated)
+        Ok(self
+            .personal_objects_at_rest()?
+            .into_iter()
+            .filter(|(id, object)| {
+                !id.starts_with(HANDOVER_PREFIX) && object.format() == ObjectFormat::Format1
+            })
+            .map(|(id, _)| id)
+            .collect())
     }
 
     /// The object a relay presented in format 2 on this vault, which this
@@ -1058,5 +1064,41 @@ mod tests {
 
         // Resumed once more on a completed vault, it refuses to run.
         assert!(vault.migrate_to_format_2().is_err());
+    }
+
+    /// **The objects a pull re-fetches for format 2 are known once per pass.**
+    /// On a vault this device has not migrated, none; after a step that left
+    /// an object in sync with the relay in format 1, that object, and neither
+    /// the object the step re-sealed nor a handover object (which stays in
+    /// format 1); on a locked vault, none, as its marker cannot be opened.
+    #[test]
+    fn the_objects_awaiting_the_relays_format_2_copies_are_listed_at_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut vault = Vault::open(dir.path().join("credentials"));
+        vault.create("passphrase").expect("create the vault");
+        vault.unlock("passphrase").expect("unlock the vault");
+        let synced = crate::object::object_id("work", "claude");
+        let written = crate::object::object_id("home", "claude");
+        let handover = format!("{HANDOVER_PREFIX}device-b_{synced}");
+        vault.seal_personal_with_id(&synced, br#"{"token":"work-1"}"#).expect("seal");
+        vault.set_object_version(&synced, 3).expect("acknowledged at 3");
+        vault.seal_personal_with_id(&written, br#"{"token":"home-1"}"#).expect("seal");
+        vault.seal_personal_with_id(&handover, br#"{"token":"work-1"}"#).expect("seal");
+        assert!(
+            vault.objects_awaiting_relay_format_2().expect("awaiting").is_empty(),
+            "an unmigrated vault awaits nothing"
+        );
+
+        vault.record_format_2_seen(&synced).expect("seen migrated elsewhere");
+        let step = vault.migrate_to_format_2().expect("the step");
+        assert_eq!(step.left_for_relay, vec![synced.clone()], "{step:?}");
+        assert_eq!(step.resealed, vec![written.clone()], "{step:?}");
+        assert_eq!(
+            vault.objects_awaiting_relay_format_2().expect("awaiting"),
+            BTreeSet::from([synced.clone()])
+        );
+
+        vault.lock();
+        assert!(vault.objects_awaiting_relay_format_2().expect("awaiting").is_empty());
     }
 }
