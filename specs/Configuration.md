@@ -4301,8 +4301,9 @@ threshold or include attended sessions either, even where the user left the
 setting unset. This replaces the earlier rule that these three keys carried
 no floor and a repository might set them.
 
-**Under a third-party grant only a configured scope may set them** (decided
-2026-12-10; fleet-review-1, finding 4). The four take
+**Under a third-party grant only a configured scope may set them.** Decided
+by landing-mgr on 2026-12-10 (fleet-review-1, finding 4); the operator may
+override. The four take
 `GrantFloor::ConfiguredScopesOnly` under both spellings, as approval posture
 and the hook toggles do. A value from the invoking user's own input (the
 command line, `--config`, the environment, the managed configuration), or
@@ -4319,7 +4320,14 @@ default, which for `proxy_silence.enabled` is off.
 **What reads these settings today.** The floor decides the four
 (`ah config --explain-security` shows its decisions), and `ah agent start`
 applies it to every security-critical key and refuses a launch the floor
-refuses, so the grant rule above already holds there. The launcher and the
+refuses, so the grant rule above already holds there. Every launcher that
+reaches `AgentStartArgs::run` takes the same check: the direct launchers,
+`ah acp client`, `ah task`, `ah-core`'s agent executor and the silence
+investigation. The archived and native session resumes, which run the
+agent's own binary under `ah agent record`, take no floor check yet
+([issue](../issues/2026-12-11-an-archived-or-native-session-resume-starts-the-agent-without-the-third-party-policy-floor-check.org));
+every launcher that can start an agent is to take it, failing closed (task
+D). The launcher and the
 stall monitor do **not** read the floor's values yet. The proxy's silence
 flags (`agent_launchers::proxy_silence_launch_args`) and the stall monitor
 (`live_anti_halting::settings_from_resolved`) read the merged
@@ -4351,7 +4359,8 @@ accessor exists and is tested; its rules:
   four.
 - A trusted layer's value the setting cannot take (a switch that is not a
   boolean, a threshold without a unit) falls back to that setting's default
-  and leaves the others as they are. The default of `[anti_halting] enabled`
+  and leaves the others as they are. The launcher reports it as malformed,
+  naming the key, the layer and the value. The default of `[anti_halting] enabled`
   is `true`, so a malformed master switch leaves detection on; a malformed
   `proxy_silence.enabled` reads as unset (`false`).
 - Under a grant, a refused request reads as the configured scopes' value,

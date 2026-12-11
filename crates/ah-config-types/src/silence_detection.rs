@@ -75,7 +75,8 @@
 //! 4. A trusted value the setting cannot take (a switch that is not a
 //!    boolean, a threshold that is not a duration with a unit) falls back to
 //!    the setting's **default**, and the decision records the value
-//!    ([`SilenceDetectionSource::MalformedTrustedValue`]). The default of
+//!    ([`SilenceDetectionSource::MalformedTrustedValue`]) for the launcher to
+//!    report as malformed. The default of
 //!    `[anti_halting] enabled` is `true`, so a malformed master switch leaves
 //!    detection on; and one malformed setting never resets the others, as a
 //!    failed parse of the whole table does.
@@ -103,6 +104,16 @@
 //!   over the `AntiHaltingSettings` they hold before anything reads them,
 //!   matching exhaustively on [`SilenceDetectionSetting`].
 //! - **Refuse the launch** on a [`SilenceDetectionRefusal`].
+//! - **Report a malformed trusted value as malformed**: for each decision
+//!   whose source is [`SilenceDetectionSource::MalformedTrustedValue`], name
+//!   the key, the layer and the value, and say that the setting's default
+//!   applies.
+//! - **Every launcher** that can start an agent goes through the same floor
+//!   check, failing closed. Today that check is
+//!   `AgentStartArgs::enforce_third_party_policy_floor`, which every launcher
+//!   reaching `AgentStartArgs::run` takes. The archived and native session
+//!   resumes, which run the agent's own binary under `ah agent record`, take
+//!   none yet.
 //! - **The stall monitor too.** `[anti_halting] enabled` is also
 //!   `AntiHaltingSettings::enabled`, which decides whether live command
 //!   execution is monitored at all. The floored value replaces the merged
