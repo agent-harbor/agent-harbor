@@ -722,3 +722,60 @@ fn the_channel_directory_is_private_whatever_the_umask() {
         },
     );
 }
+
+/// A command whose root exits while a process it started still runs is not
+/// done yet: the supervisor (the subreaper that adopted that process) retires
+/// it, and reports the run complete only once nothing it adopted is left.
+/// The check runs in the supervisor's process as soon as the supervisor
+/// returns: a process left running would still be there.
+#[test]
+#[serial_test::serial(process_state)]
+fn a_run_is_complete_only_once_what_the_command_left_running_is_gone() {
+    logged(
+        "a_run_is_complete_only_once_what_the_command_left_running_is_gone",
+        |log| {
+            let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+            let left = dir.path().join("left");
+            let script = format!("sleep 30 & echo $! > '{}'", left.display());
+            let (mut ours, theirs) = UnixStream::pair().map_err(|e| e.to_string())?;
+            let supervisor = fork_child(theirs, move |report| {
+                let mut command = Command::new("sh");
+                command.arg("-c").arg(&script).stdin(std::process::Stdio::null());
+                let exit =
+                    supervise_command(command, |_| {}).map_err(|e| format!("supervise: {e}"))?;
+                let pid: libc::pid_t = std::fs::read_to_string(&left)
+                    .map_err(|e| format!("read the pid the command left: {e}"))?
+                    .trim()
+                    .parse()
+                    .map_err(|e| format!("parse the pid the command left: {e}"))?;
+                // SAFETY: probes the process the command left behind.
+                let running = unsafe { libc::kill(pid, 0) } == 0;
+                if running {
+                    // SAFETY: ends that process, so the test leaves nothing behind.
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                }
+                write!(
+                    report,
+                    "code {} {:?}; {pid} running: {running}",
+                    exit.code, exit.retirement
+                )
+                .map_err(|e| e.to_string())?;
+                if running || exit.code != 0 || exit.retirement != RetirementState::Complete {
+                    return Err("the run was reported before what it left was gone".to_owned());
+                }
+                Ok(())
+            })?;
+            let status = wait_child(supervisor);
+            let report = rest(&mut ours);
+            log.line(format!(
+                "supervisor side exited {status:?}, reported {report:?}"
+            ));
+            ensure!(
+                log,
+                status == Some(0),
+                "the run is complete once nothing is left: {report}"
+            );
+            Ok(())
+        },
+    );
+}
