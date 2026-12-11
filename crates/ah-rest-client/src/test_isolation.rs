@@ -160,6 +160,15 @@ mod tests {
         assert!(off_host_refusal_with("not a url", test_run, unresolvable).is_some());
     }
 
+    /// A name that resolves to no address at all is refused too: nothing
+    /// shows it is on this host.
+    #[test]
+    fn a_name_that_resolves_to_no_address_is_refused_under_a_test_run() {
+        let refusal = off_host_refusal_with("http://hub.example:39030", test_run, resolver(&[]))
+            .expect("refused");
+        assert!(refusal.contains("http://hub.example:39030"), "{refusal}");
+    }
+
     /// Outside a test run nothing is refused and nothing is resolved.
     #[test]
     fn production_is_never_refused() {
