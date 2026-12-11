@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # cspell:words LASTEXITCODE vswhere
 
-name: Windows sandbox state hiding
+name: Windows sandbox state hiding (mutation proofs, scratch)
 
 # The Windows sandbox hides Agent Harbor's sensitive state from its workload
 # (specs/Sandboxing/Local-Sandboxing-on-Windows.md § 5.3.1), checked on a real
@@ -39,6 +39,7 @@ on:
       - crates/ah-cli/src/agent/start.rs
       - crates/ah-cli/src/agent/windows_state_hiding.rs
       - .github/workflows/windows-sandbox-state-hiding.yml
+      - ci-mutants/**
   pull_request:
     branches:
       - dev
@@ -53,6 +54,7 @@ on:
       - crates/ah-cli/src/agent/start.rs
       - crates/ah-cli/src/agent/windows_state_hiding.rs
       - .github/workflows/windows-sandbox-state-hiding.yml
+      - ci-mutants/**
   workflow_dispatch:
 
 concurrency:
@@ -147,26 +149,25 @@ jobs:
           }
           Write-Host "Visual Studio developer environment from $vs"
 
-      - name: Hiding plan and derived SIDs (unit tests)
+      # SCRATCH BRANCH ONLY (ahsec-win/sec-windows-hide-set-mutants): the
+      # falsifying mutations of state_hiding_tests.rs. Each patch in
+      # ci-mutants/ breaks one mechanism; the end-to-end suite must FAIL
+      # under every one of them. Never lands.
+      - name: Every mutation is caught (mutation proofs)
         shell: pwsh
         run: |
-          cargo test --locked -p ah-domain-types --lib windows_state_hiding
-          if ($LASTEXITCODE -ne 0) { throw "ah-domain-types tests failed ($LASTEXITCODE)" }
-          cargo test --locked -p ah-sandbox-windows --lib state_hiding
-          if ($LASTEXITCODE -ne 0) { throw "ah-sandbox-windows tests failed ($LASTEXITCODE)" }
-
-      # One at a time: the tests point the process environment at their
-      # scratch profile (they are #[serial] as well).
-      - name: The real sandbox hides each path (end to end)
-        shell: pwsh
-        run: |
-          cargo test --locked -p ah-sandbox-windows-e2e-tests --test state_hiding_tests -- --test-threads=1
-          if ($LASTEXITCODE -ne 0) { throw "state_hiding_tests failed ($LASTEXITCODE)" }
-
-      # `ah agent start` launches through the hiding; the Windows test shards
-      # exclude ah-cli (ci.yml), so its Windows branch is type-checked here.
-      - name: ah agent start's Windows launch compiles (type check)
-        shell: pwsh
-        run: |
-          cargo check --locked -p ah-cli
-          if ($LASTEXITCODE -ne 0) { throw "ah-cli type check failed ($LASTEXITCODE)" }
+          $survivors = @()
+          foreach ($patch in Get-ChildItem ci-mutants\*.patch | Sort-Object Name) {
+            Write-Host "::group::mutant $($patch.BaseName)"
+            git apply --ignore-whitespace $patch.FullName
+            if ($LASTEXITCODE -ne 0) { throw "cannot apply $($patch.Name)" }
+            $log = Join-Path $env:RUNNER_TEMP "$($patch.BaseName).log"
+            cargo test --locked -p ah-sandbox-windows-e2e-tests --test state_hiding_tests -- --test-threads=1 *> $log
+            $rc = $LASTEXITCODE
+            Select-String -Path $log -Pattern '^test .* (FAILED|ok)$|panicked at|Unenforced|still has|lacks' | ForEach-Object { $_.Line }
+            git checkout -- .
+            Write-Host "::endgroup::"
+            if ($rc -eq 0) { Write-Host "::error::mutant $($patch.BaseName) SURVIVED (suite passed)"; $survivors += $patch.BaseName }
+            else { Write-Host "mutant $($patch.BaseName): KILLED (suite exit $rc)" }
+          }
+          if ($survivors.Count -gt 0) { throw "surviving mutants: $($survivors -join ', ')" }

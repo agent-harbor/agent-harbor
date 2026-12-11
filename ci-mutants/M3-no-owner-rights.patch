@@ -1,0 +1,22 @@
+diff --git a/crates/ah-sandbox-windows/src/state_hiding.rs b/crates/ah-sandbox-windows/src/state_hiding.rs
+index 8cb27f2ec2..548b5e1d01 100644
+--- a/crates/ah-sandbox-windows/src/state_hiding.rs
++++ b/crates/ah-sandbox-windows/src/state_hiding.rs
+@@ -351,6 +351,8 @@ mod windows_impl {
+                     },
+                 ]
+             };
++            // MUTANT: no OWNER RIGHTS entry
++            let aces: Vec<Ace<'_>> = aces.into_iter().filter(|a| a.sid != OWNER_RIGHTS_SID.as_slice()).collect();
+             changed_paths += usize::from(ensure_aces(path, &aces)?);
+         }
+ 
+@@ -397,7 +399,7 @@ mod windows_impl {
+             plan: plan.clone(),
+             changed_paths,
+         };
+-        verify(&prepared)?;
++        let _ = verify; // MUTANT: the pre-launch check removed
+         tracing::info!(
+             target: "ah::sandbox::windows",
+             hidden = plan.hidden.len(),

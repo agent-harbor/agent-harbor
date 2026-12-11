@@ -1,0 +1,16 @@
+diff --git a/crates/ah-sandbox-windows/src/lib.rs b/crates/ah-sandbox-windows/src/lib.rs
+index 36a2a17bcc..6887e99d43 100644
+--- a/crates/ah-sandbox-windows/src/lib.rs
++++ b/crates/ah-sandbox-windows/src/lib.rs
+@@ -920,7 +920,10 @@ fn run_in_job_object_with_dlls_and_device_map(
+         // The workload's token: the restricted token of the state hiding
+         // (`state_hiding`, `Local-Sandboxing-on-Windows.md` § 5.3.1) when
+         // the launch carries one, else the launcher's own.
+-        let primary_token = hiding.map(|h| h.primary_token());
++        let primary_token: Option<windows_sys::Win32::Foundation::HANDLE> = {
++            let _ = hiding; // MUTANT: launch without the restricted token (base behaviour)
++            None
++        };
+ 
+         let api_name;
+         let result = if dll_ptrs.is_empty() && primary_token.is_some() {
