@@ -19,7 +19,13 @@
 #   - AH_ROOT_INSTALL_PREFIX: where the sudoers drop-ins' root-owned copies are
 #     installed (scripts/manage-agent-iteration-sudoers.sh,
 #     scripts/manage-bpf-debug-sudoers.sh);
-#   - ah_sudoers_word_ok: a value that is safe to splice into a sudoers line.
+#   - ah_sudoers_word_ok: a value that is safe to splice into a sudoers line;
+#   - ah_sudo_command / ah_sudo: sudo by an absolute, root-owned path, never
+#     the one first on the caller's PATH;
+#   - ah_run_as_real_user: run a step on a developer path as the developer;
+#   - ah_root_state_dir_for_workspace / ah_prepare_root_state_dir: the
+#     root-owned directory where root keeps its own state (daemon records),
+#     never next to the developer's socket.
 #
 # specs/Privileged-Session-Prerequisites.md states the rule this enforces: a
 # caller-selected or developer-writable artifact never runs as host root.
@@ -39,14 +45,48 @@ AH_ROOT_PATH_CANDIDATES="/run/wrappers/bin:/run/current-system/sw/bin:/usr/local
 # name. Each drop-in gets one subdirectory per worktree.
 AH_ROOT_INSTALL_PREFIX="/usr/local/libexec/agent-harbor"
 
+# The directories the ownership checks below take `stat` and `readlink` from,
+# in order: fixed system locations only (the usual FHS ones, macOS's /usr/bin,
+# NixOS's system profile). Never AH_ROOT_PATH_CANDIDATES as a whole: those
+# are the very directories being checked, and one of them may be writable by
+# the developer (a Homebrew /usr/local/bin owned by the user), where a planted
+# `stat` printing "0 755" would vouch for its own directory. Both tools must
+# come from the same directory, and that pair must pass the ownership checks
+# run with itself (ah_trusted_tools_init); otherwise every check fails.
+AH_TRUSTED_TOOL_DIRS="/usr/bin /bin /run/current-system/sw/bin"
+# Set by ah_trusted_tools_init; never taken from the environment.
+AH_STAT_BIN=""
+AH_READLINK_BIN=""
+
+# Pick the stat/readlink pair (see AH_TRUSTED_TOOL_DIRS). Idempotent; fails
+# when no candidate directory holds a root-owned pair.
+ah_trusted_tools_init() {
+  # The callers may have IFS set to ':' (ah_root_path); the list is
+  # space-separated.
+  local dir IFS=' '
+  [ -z "$AH_STAT_BIN" ] || return 0
+  for dir in $AH_TRUSTED_TOOL_DIRS; do
+    [ -x "$dir/stat" ] && [ -x "$dir/readlink" ] || continue
+    AH_STAT_BIN="$dir/stat"
+    AH_READLINK_BIN="$dir/readlink"
+    if ah_root_owned_file_ok "$dir/stat" && ah_root_owned_file_ok "$dir/readlink"; then
+      return 0
+    fi
+  done
+  AH_STAT_BIN=""
+  AH_READLINK_BIN=""
+  return 1
+}
+
 # Print "<uid> <octal mode>" for PATH, without following a final symlink.
-# GNU stat first, BSD/macOS stat second. The stat binary itself comes from
-# the fixed candidate PATH, so a stat planted on the caller's PATH cannot vouch
-# for a directory.
+# GNU stat first, BSD/macOS stat second, by the absolute path
+# ah_trusted_tools_init chose: neither the caller's PATH nor the candidate
+# directories being checked can supply it.
 ah_stat_uid_mode() {
   local path="$1"
-  PATH="$AH_ROOT_PATH_CANDIDATES" stat -c '%u %a' -- "$path" 2>/dev/null ||
-    PATH="$AH_ROOT_PATH_CANDIDATES" stat -f '%u %Lp' -- "$path" 2>/dev/null
+  ah_trusted_tools_init || return 1
+  "$AH_STAT_BIN" -c '%u %a' -- "$path" 2>/dev/null ||
+    "$AH_STAT_BIN" -f '%u %Lp' -- "$path" 2>/dev/null
 }
 
 # Succeed when DIR, after resolving symlinks, and every directory above it are
@@ -56,6 +96,7 @@ ah_stat_uid_mode() {
 # be writable by anyone else, sticky or not, or anyone could add a tool to it.
 ah_root_owned_dir_chain_ok() {
   local resolved current meta uid mode
+  ah_trusted_tools_init || return 1
   resolved="$(cd -P -- "$1" 2>/dev/null && pwd -P)" || return 1
   current="$resolved"
   while :; do
@@ -79,6 +120,7 @@ ah_root_owned_dir_chain_ok() {
 # root-owned file reached through a developer-owned symlink is refused.
 ah_root_owned_file_ok() {
   local path="$1" dir base meta hops=0
+  ah_trusted_tools_init || return 1
   while :; do
     dir="${path%/*}"
     [ -n "$dir" ] || dir="/"
@@ -90,7 +132,8 @@ ah_root_owned_file_ok() {
     hops=$((hops + 1))
     [ "$hops" -le 16 ] || return 1
     local target
-    target="$(PATH="$AH_ROOT_PATH_CANDIDATES" readlink -- "$path")" || return 1
+    ah_trusted_tools_init || return 1
+    target="$("$AH_READLINK_BIN" -- "$path")" || return 1
     case "$target" in
     /*) path="$target" ;;
     *) path="$dir/$target" ;;
@@ -146,6 +189,164 @@ ah_sudoers_word_ok() {
   [ "$value" != "ALL" ]
 }
 
+# Directories sudo itself is taken from, in order: NixOS's setuid wrapper
+# first, then the system's. Never the caller's PATH: in a dev shell that starts
+# with directories the developer can write (the checkout's dev-bin,
+# node_modules/.bin), and a `sudo` planted there would be handed the
+# developer's password.
+AH_SUDO_CANDIDATE_DIRS="/run/wrappers/bin /usr/bin /bin"
+# The sudo ah_sudo runs; empty means "resolve with ah_resolve_sudo". Never
+# taken from the environment (tests set it after sourcing this file).
+AH_SUDO_BIN=""
+
+# Print the absolute path of the first `sudo` in AH_SUDO_CANDIDATE_DIRS that
+# passes ah_root_owned_file_ok. Fails, with a message, when there is none.
+ah_resolve_sudo() {
+  local dir IFS=' '
+  for dir in $AH_SUDO_CANDIDATE_DIRS; do
+    [ -x "$dir/sudo" ] || continue
+    if ah_root_owned_file_ok "$dir/sudo"; then
+      printf '%s\n' "$dir/sudo"
+      return 0
+    fi
+  done
+  echo "ERROR: no root-owned sudo in $AH_SUDO_CANDIDATE_DIRS." >&2
+  return 1
+}
+
+# Print the sudo to run: AH_SUDO_BIN when set (by code that sourced this
+# file), else the test stand-in AH_TEST_SUDO_STUB when it passes
+# ah_test_sudo_stub_ok, else ah_resolve_sudo. A stand-in that is set but
+# refused is an error, never a fall-back to the real sudo, so a test whose
+# seam breaks fails loudly instead of reaching the real sudo.
+ah_sudo_command() {
+  if [ -n "$AH_SUDO_BIN" ]; then
+    printf '%s\n' "$AH_SUDO_BIN"
+  elif [ -n "${AH_TEST_SUDO_STUB:-}" ]; then
+    if ! ah_test_sudo_stub_ok; then
+      echo "ERROR: refusing AH_TEST_SUDO_STUB=$AH_TEST_SUDO_STUB (see ah_test_sudo_stub_ok); not falling back to the real sudo." >&2
+      return 1
+    fi
+    printf '%s\n' "$AH_TEST_SUDO_STUB"
+  else
+    ah_resolve_sudo
+  fi
+}
+
+# The test seam for scripts that tests run as separate processes (the daemon
+# start script): AH_TEST_SUDO_STUB names a recording sudo stand-in inside the
+# test's own temporary directory AH_TEST_TMP_ROOT. Accepted only when:
+#   - we are not root (as root, under the agent-iteration drop-in, sudo's
+#     env_reset drops the caller's environment anyway, and root never takes a
+#     command from it);
+#   - AH_TEST_TMP_ROOT is an absolute, real (non-symlink) directory we own;
+#   - the stand-in is an executable regular file, not a symlink, that we own,
+#     at a path inside AH_TEST_TMP_ROOT without `.` or `..` segments.
+# Why an environment variable is safe here: it only ever changes which
+# program an *unprivileged* run hands its sudo steps to, and whoever can set
+# that run's environment already controls it completely (BASH_ENV, PATH,
+# LD_PRELOAD): no process gains anything it did not already have. It can
+# never make a root run use another sudo.
+ah_test_sudo_stub_ok() {
+  local stub="${AH_TEST_SUDO_STUB:-}" root="${AH_TEST_TMP_ROOT:-}"
+  [ "$(id -u)" != "0" ] || return 1
+  case "$root" in
+  /*) ;;
+  *) return 1 ;;
+  esac
+  case "$stub/" in
+  "${root%/}"/*/) ;;
+  *) return 1 ;;
+  esac
+  case "$stub/" in
+  */./* | */../*) return 1 ;;
+  esac
+  [ -d "$root" ] && [ ! -L "$root" ] && [ -O "$root" ] || return 1
+  [ -f "$stub" ] && [ ! -L "$stub" ] && [ -x "$stub" ] && [ -O "$stub" ]
+}
+
+# Run COMMAND [ARG...] as the developer when we are root on their behalf
+# (REAL_UID/REAL_GID as the daemon scripts' identity normalization sets them,
+# else SUDO_UID/SUDO_GID, which sudo sets), else as is. Root uses this for
+# every step on a path the developer can write or redirect (their runtime and
+# log directories, the socket next to them): as the developer, a planted
+# symlink or FIFO can only lead where the developer could go anyway. Fails
+# when it cannot drop privileges, rather than running the step as root.
+ah_run_as_real_user() {
+  local uid="${REAL_UID:-${SUDO_UID:-}}" gid="${REAL_GID:-${SUDO_GID:-}}"
+  if [ "$(id -u)" != "0" ] || [ -z "$uid" ] || [ "$uid" = "0" ]; then
+    "$@"
+    return
+  fi
+  if [ -z "$gid" ] || [ "$gid" = "0" ]; then
+    gid="$(id -g "$uid" 2>/dev/null)" || return 1
+  fi
+  if command -v setpriv >/dev/null 2>&1; then
+    setpriv --reuid="$uid" --regid="$gid" --clear-groups -- "$@"
+  else
+    sudo -n -u "#$uid" -g "#$gid" -- "$@"
+  fi
+}
+
+# Where root keeps its own state for the root-owned copies of a worktree's
+# daemon scripts (the launch records stop-ah-fs-snapshots-daemon.sh trusts):
+# a directory under /run that only root can create or write, and that no
+# other component owns: not /run/agent-harbor, which is the enrollment
+# daemon's systemd RuntimeDirectory (owned by its service user and removed
+# when it stops; specs/FS-Snapshots/FS-Snapshots-Overview.md), and not
+# /run/agentharborfsd, the system daemon's socket directory. The developer's
+# runtime directory, where the socket is, is never used for that: anything
+# root reads there the developer chose, and anything root writes there by
+# name follows whatever the developer planted at that name.
+case "${OSTYPE:-}" in
+darwin*) AH_ROOT_STATE_PREFIX="/private/var/run/agentharborfsd-iteration" ;;
+*) AH_ROOT_STATE_PREFIX="/run/agentharborfsd-iteration" ;;
+esac
+
+# Print the root state directory of workspace ID (see AH_ROOT_STATE_PREFIX).
+# Fails for an ID that is not a plain word.
+ah_root_state_dir_for_workspace() {
+  ah_sudoers_word_ok "$1" || return 1
+  printf '%s\n' "$AH_ROOT_STATE_PREFIX/$1"
+}
+
+# As root, create DIR and its parent when missing (root:root, 0755: the
+# developer may read the records, as their own stop script does, but never
+# change them) and check them, the parent before anything is created in it:
+# real directories, not symlinks, the physical path equal to the one given,
+# and everything up to / root-owned and writable by root alone
+# (ah_root_owned_dir_chain_ok). A pre-existing parent another user owns (a
+# service's RuntimeDirectory, say) is refused. Fails, with a message,
+# otherwise and when not root.
+ah_prepare_root_state_dir() {
+  local dir="$1" level
+  if [ "$(id -u)" != "0" ]; then
+    echo "ERROR: only root prepares the root state directory $dir." >&2
+    return 1
+  fi
+  case "$dir" in
+  /*/*) ;;
+  *)
+    echo "ERROR: $dir is not an absolute path below a parent directory." >&2
+    return 1
+    ;;
+  esac
+  for level in "${dir%/*}" "$dir"; do
+    # mkdir never follows a symlink at the name it creates: it fails instead.
+    if [ ! -L "$level" ] && [ ! -e "$level" ]; then
+      (umask 022 && mkdir -m 0755 -- "$level") 2>/dev/null || true
+    fi
+    if [ -L "$level" ] || [ ! -d "$level" ]; then
+      echo "ERROR: $level is not a directory (or is a symlink); refusing to keep root's state there." >&2
+      return 1
+    fi
+    if [ "$(cd -P -- "$level" 2>/dev/null && pwd -P)" != "$level" ] || ! ah_root_owned_dir_chain_ok "$level"; then
+      echo "ERROR: $level or a directory above it is not a root-owned directory only root can write; refusing to keep root's state there." >&2
+      return 1
+    fi
+  done
+}
+
 # ---------------------------------------------------------------------------
 # Installing a sudoers drop-in and the root-owned copies it names.
 #
@@ -156,22 +357,24 @@ ah_sudoers_word_ok() {
 # developer's other processes could swap for a symlink is never handed to root.
 # ---------------------------------------------------------------------------
 
-# Run COMMAND [ARG...] as root on the fixed root PATH. sudo starts /bin/sh by
-# its absolute path, and that shell sets PATH to ah_root_path before it looks
+# Run COMMAND [ARG...] as root on the fixed root PATH. sudo itself is run by
+# its absolute, root-owned path (ah_sudo_command); it starts /bin/sh by its
+# absolute path, and that shell sets PATH to ah_root_path before it looks
 # COMMAND up. Where sudoers sets no secure_path (macOS, some distributions),
 # a bare `sudo sh` or `sudo install` is looked up on the caller's PATH, and in
 # a dev shell that starts with directories the developer can write (the
 # checkout's dev-bin, node_modules/.bin): whatever another process put there
 # would run as root.
 ah_sudo() {
-  local root_path
+  local root_path sudo_bin
   root_path="$(ah_root_path)"
   if [ -z "$root_path" ]; then
     echo "ERROR: found no root-owned tool directory for a root step." >&2
     return 1
   fi
+  sudo_bin="$(ah_sudo_command)" || return 1
   # shellcheck disable=SC2016 # expanded by that shell
-  sudo -- /bin/sh -c 'PATH=$1; export PATH; shift; exec "$@"' sh "$root_path" "$@"
+  "$sudo_bin" -- /bin/sh -c 'PATH=$1; export PATH; shift; exec "$@"' sh "$root_path" "$@"
 }
 
 # Write stdin to the root-owned file DEST with MODE (octal).
@@ -284,8 +487,9 @@ ah_install_root_owned_tree() {
 # the drop-in appears as a rule source and that its options include
 # `!authenticate`. Prints the NixOS hint and fails otherwise.
 ah_report_drop_in_loaded() {
-  local drop_in="$1" command="$2" rules
-  rules="$(sudo -nll 2>/dev/null || true)"
+  local drop_in="$1" command="$2" rules sudo_bin
+  sudo_bin="$(ah_sudo_command)" || return 1
+  rules="$("$sudo_bin" -nll 2>/dev/null || true)"
   if printf '%s\n' "$rules" | grep -qF "Sudoers entry: $drop_in" &&
     printf '%s\n' "$rules" | awk -v p="$command" '
             index($0, "Sudoers entry: ") == 1 { next }

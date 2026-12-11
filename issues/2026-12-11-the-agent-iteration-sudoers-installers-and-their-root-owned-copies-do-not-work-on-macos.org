@@ -1,0 +1,39 @@
+#+TITLE: The agent-iteration sudoers installer and its root-owned copies do not work on macOS
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 646a67ed1d (branch ahfix-b/sec-dev-sudoers)
+  :area: scripts/lib/root-owned-install.sh, scripts/manage-agent-iteration-sudoers.sh, scripts/start-ah-fs-snapshots-daemon.sh
+  :kind: portability
+  :severity: low
+  :source: review-ahsec-dev-sudoers-root-owned-scripts, finding F10 (info)
+  :END:
+
+* Observed
+
+  - =ah_install_sudoers_drop_in= runs =install -d -o root -g root=; macOS has
+    no =root= group (it is =wheel=), so =enable= fails there. This predates
+    the sudoers rework.
+  - The generated wrapper runs the copies with the root-owned bash it finds,
+    which on macOS is /bin/bash 3.2; the start/stop scripts and their
+    libraries are not checked against bash 3.2.
+  - The root-owned copies need the FUSE host binary
+    (=REQUIRED_BINARIES=), which macOS does not build without macFUSE.
+  - Run as root, the start script no longer changes the owner of the
+    interpose runtime directory (=chown -R= by a path in the developer's
+    directories follows what they planted there); it prints a note instead.
+    The unprivileged start script still does it with sudo.
+
+  Not a regression: the installer never worked on macOS. The rest of finding
+  F10 (two SC2034 false positives in =scripts/tests/test-stale-mount-point.sh=)
+  is fixed.
+
+* Expected
+
+  Either the installer refuses macOS up front with a clear message, or it
+  supports it: =-g wheel= (=id -gn root=), a bash >= 4 from a root-owned
+  location, an optional FUSE host, and an interpose runtime directory the
+  root side creates and hands over through a file descriptor rather than by
+  path.

@@ -20,15 +20,16 @@
 #     directory, which pins it for everything after, and then removes the
 #     entry relative to it: `rm` unlinks a symlink it is handed and never
 #     follows one inside the tree, so nothing swapped in later leads outside;
-#   - runs /bin/sh with a PATH of root-owned directories (ah_root_path), never
-#     a tool found on the caller's PATH.
+#   - runs sudo by its absolute, root-owned path (ah_sudo_command), and /bin/sh
+#     with a PATH of root-owned directories (ah_root_path), never a tool found
+#     on the caller's PATH.
 # A removal as the developer is tried first and needs none of this. When the
 # caller is already root, as under an automation wrapper's sudo with the
 # developer's $HOME, that plain removal would be root's, so it goes through
 # the checked removal directly.
 #
-# Needs ah_root_path (scripts/lib/root-owned-install.sh), sourced here when
-# the caller has not.
+# Needs ah_root_path and ah_sudo_command (scripts/lib/root-owned-install.sh),
+# sourced here when the caller has not.
 
 if ! declare -F ah_root_path >/dev/null 2>&1; then
   # shellcheck source=root-owned-install.sh
@@ -103,7 +104,11 @@ ah_remove_cache_dir() {
   if [ "$(id -u)" = "0" ]; then
     /bin/sh -c "$AH_CACHE_DIR_ROOT_REMOVAL" sh "$parent_physical" "$name" "$root_path"
   else
+    # sudo by its absolute, root-owned path (ah_sudo_command): one planted
+    # first on the caller's PATH would be handed the developer's password.
+    local sudo_bin
+    sudo_bin="$(ah_sudo_command)" || return 1
     echo "  $cache_dir holds root-owned leftovers from another worktree; removing with sudo..."
-    sudo -- /bin/sh -c "$AH_CACHE_DIR_ROOT_REMOVAL" sh "$parent_physical" "$name" "$root_path"
+    "$sudo_bin" -- /bin/sh -c "$AH_CACHE_DIR_ROOT_REMOVAL" sh "$parent_physical" "$name" "$root_path"
   fi
 }

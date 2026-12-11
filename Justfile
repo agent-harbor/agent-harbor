@@ -3611,6 +3611,16 @@ test-remove-cache-dir:
 test-root-owned-install:
     scripts/tests/test-root-owned-install.sh
 
+# Verify that the daemon start/stop scripts, run as root the way the
+# agent-iteration sudoers drop-in runs their root-owned copies, never read,
+# write or signal anything named by a path in the developer's directories:
+# records live in root's state directory, developer-side steps run as the
+# developer, and only the installed daemon binary's root process is signalled
+# (in a temporary directory, with stand-ins for systemd-run, systemctl, sudo
+# and the daemon; needs root and is skipped otherwise; Linux only).
+test-root-daemon-records:
+    scripts/tests/test-root-daemon-records.sh
+
 # Verify that the test-suite wrapper hands Windows tests a PATH cmd.exe can
 # still search: duplicates and missing entries dropped, order and lookups
 # kept (scripts/lib/windows-search-path.sh). The identity elsewhere.
@@ -3943,6 +3953,14 @@ user-fuse-setup:
 #
 # Use `just disable-agent-iteration-on-daemon` to remove the drop-in and
 # the copies.
+#
+# NOT YET A SECURITY BOUNDARY: the root daemon this starts still lets any
+# process running as you get root through its own socket API (a FUSE mount
+# request that chowns any directory to you; a symlinked FUSE runtime
+# directory). Until the daemon confines mount points and runtime
+# directories in dev mode too, this drop-in amounts to passwordless root for
+# every process running as you.
+# See issues/2026-12-11-the-root-test-snapshots-daemon-writes-and-mounts-at-paths-in-the-developers-directories.org.
 enable-agent-iteration-on-daemon:
     @cargo build --quiet --release --package ah-fs-snapshots-daemon --bins
     @cargo build --quiet --release --package agentharborfs-fuse-host --features fuse

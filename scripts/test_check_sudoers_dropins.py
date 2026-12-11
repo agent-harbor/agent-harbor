@@ -10,7 +10,8 @@ requires the checker to accept them. A tree whose installers predate their
 `render` action is read through `enable` with a stand-in `sudo` that captures
 the drop-in instead of installing it, so the same test can judge an older
 tree. `CheckerControlsTest` proves each refusal on a fragment that must fail,
-and `KprobeHelperTest` the helper's argument validation.
+`ReviewGapsTest` that the sudoers forms the earlier checker let through are
+refused, and `KprobeHelperTest` the helper's argument validation.
 
 Run: python3 -m unittest scripts/test_check_sudoers_dropins.py
 Each run writes its subprocess output to target/test-logs/; a failure names
@@ -37,6 +38,9 @@ LOG_DIR = REPO / "target" / "test-logs"
 LOG_FILE = LOG_DIR / f"sudoers-dropins-{os.getpid()}-{time.time_ns()}.log"
 WORKSPACE_ID = "agent-harbor-1a2b3c4d"
 PREFIX = "/usr/local/libexec/agent-harbor"
+# The installed commands the generated drop-ins name (the checker's allowlist).
+ITER = f"{PREFIX}/iteration-x/ah-iteration-daemon"
+KPROBE = f"{PREFIX}/bpf-debug-x/ah-tracefs-kprobe"
 
 
 def log(text: str) -> None:
@@ -87,6 +91,9 @@ class Sandbox:
 
     def env(self, with_stub_sudo: bool = False) -> dict[str, str]:
         env = dict(os.environ)
+        # Daemon settings the installer pins; a test sets them itself.
+        for name in ("AGENTHARBORFS_FUSE_BACKSTORE", "AGENTHARBORFS_FUSE_HOSTFS_ROOT"):
+            env.pop(name, None)
         path = f"{self.root / 'fakebin'}:{env.get('PATH', '/usr/bin:/bin')}"
         if with_stub_sudo:
             path = f"{self.root / 'stubbin'}:{path}"
@@ -190,8 +197,63 @@ class GeneratedDropInsTest(unittest.TestCase):
         self.assertIn('--no-build', text)
 
 
+    def test_hostfs_root_in_checkout_or_home_is_refused(self) -> None:
+        # Finding F8: with the hostfs backstore, the root FUSE host keeps the
+        # mount's files under AGENTHARBORFS_FUSE_HOSTFS_ROOT; inside the
+        # checkout (the default) or $HOME the developer controls them.
+        # Falsifying mutation: make hostfs_root_ok return 0 unconditionally in
+        # manage-agent-iteration-sudoers.sh; the first two renders then
+        # succeed and this test fails.
+        script = str(REPO / "scripts" / "manage-agent-iteration-sudoers.sh")
+        home = self.sandbox.root / "home"
+        for label, root in (("default (checkout)", None), ("$HOME", str(home / "hostfs"))):
+            env = self.sandbox.env()
+            env["AGENTHARBORFS_FUSE_BACKSTORE"] = "hostfs"
+            env.pop("AGENTHARBORFS_FUSE_HOSTFS_ROOT", None)
+            if root is not None:
+                env["AGENTHARBORFS_FUSE_HOSTFS_ROOT"] = root
+            proc = run(["bash", script, "render-wrapper"], env)
+            if proc.returncode == 64:
+                self.skipTest("this tree's installer has no render-wrapper action")
+            self.assertNotEqual(proc.returncode, 0, f"accepted a hostfs root in the {label}; see {LOG_FILE}")
+        env = self.sandbox.env()
+        env.update(AGENTHARBORFS_FUSE_BACKSTORE="hostfs", AGENTHARBORFS_FUSE_HOSTFS_ROOT="/var/lib/ah-hostfs-test")
+        proc = run(["bash", script, "render-wrapper"], env)
+        self.assertEqual(proc.returncode, 0, f"refused a hostfs root outside the checkout and $HOME; see {LOG_FILE}")
+        self.assertIn("export AGENTHARBORFS_FUSE_HOSTFS_ROOT=/var/lib/ah-hostfs-test", proc.stdout)
+        env = self.sandbox.env()
+        env.pop("AGENTHARBORFS_FUSE_BACKSTORE", None)
+        proc = run(["bash", script, "render-wrapper"], env)
+        self.assertEqual(proc.returncode, 0, f"render-wrapper failed; see {LOG_FILE}")
+        self.assertNotIn("AGENTHARBORFS_FUSE_HOSTFS_ROOT", proc.stdout, "a hostfs root was pinned without the hostfs backstore")
+
+    def test_iteration_wrapper_pins_the_root_state_directory(self) -> None:
+        # Finding F1: root keeps its launch records in a root-owned
+        # directory, never next to the developer's socket. Falsifying
+        # mutation: drop the AH_ITERATION_STATE_DIR line from render_wrapper.
+        proc = run(
+            ["bash", str(REPO / "scripts" / "manage-agent-iteration-sudoers.sh"), "render-wrapper"],
+            self.sandbox.env(),
+        )
+        if proc.returncode == 64:
+            self.skipTest("this tree's installer has no render-wrapper action")
+        self.assertEqual(proc.returncode, 0, f"render-wrapper failed; see {LOG_FILE}")
+        # Not /run/agent-harbor: the enrollment daemon's RuntimeDirectory.
+        state = "/private/var/run/agentharborfsd-iteration" if sys.platform == "darwin" else "/run/agentharborfsd-iteration"
+        self.assertIn(f"export AH_ITERATION_STATE_DIR={state}/{WORKSPACE_ID}\n", proc.stdout)
+        self.assertNotIn("/run/agent-harbor/", proc.stdout)
+
+
 class CheckerControlsTest(unittest.TestCase):
-    """Each refusal, on a fragment that must fail; and a fragment that must pass."""
+    """Each refusal, on a fragment that must fail; and the generated shapes, which must pass.
+
+    The checker accepts only the shapes the installers generate, so every
+    other sudoers form is refused. The `ReviewGapsTest` cases are the forms
+    the previous, parsing checker let through (each one granted passwordless
+    root or kept the environment under sudo 1.9.15p5 in the review of
+    review-ahsec-dev-sudoers-root-owned-scripts); a checker that parses
+    sudoers again instead of matching the generated shapes lets them through.
+    """
 
     FORBIDDEN = ["/home/dev/src/agent-harbor", "/home/dev"]
 
@@ -202,41 +264,171 @@ class CheckerControlsTest(unittest.TestCase):
 
     def test_repo_path_is_refused(self) -> None:
         self.refused("dev ALL=(root) NOPASSWD: /home/dev/src/agent-harbor/scripts/start-ah-fs-snapshots-daemon.sh start\n")
+        self.refused(
+            "Cmnd_Alias A = /home/dev/src/agent-harbor/scripts/start-ah-fs-snapshots-daemon.sh start\n"
+            "dev ALL=(root) NOPASSWD: A\n"
+        )
 
     def test_env_keep_is_refused(self) -> None:
         self.refused(
-            f'Cmnd_Alias A = {PREFIX}/x/w start\nDefaults!A env_keep += "AH_DEV_MODE"\ndev ALL=(root) NOPASSWD: A\n'
+            f'Cmnd_Alias A = {ITER} start\nDefaults!A env_keep += "AH_DEV_MODE"\ndev ALL=(root) NOPASSWD: A\n'
         )
 
     def test_setenv_tag_is_refused(self) -> None:
-        self.refused(f"dev ALL=(root) SETENV: NOPASSWD: {PREFIX}/x/w start\n")
+        self.refused(f"Cmnd_Alias A = {ITER} start\ndev ALL=(root) SETENV: NOPASSWD: A\n")
 
     def test_open_arguments_for_tracers_and_readers_are_refused(self) -> None:
         for command in ("/usr/bin/perf", "/usr/bin/bpftrace", "/usr/bin/cat", "/usr/bin/ls", "/usr/bin/dmesg *"):
             self.refused(f"Cmnd_Alias A = /usr/bin/true \"\", {command}\ndev ALL=(root) NOPASSWD: A\n")
 
-    def test_tags_are_sticky_and_aliases_expand(self) -> None:
+    def test_nested_aliases_are_refused_and_every_alias_is_checked(self) -> None:
         problems = self.refused(
-            "Cmnd_Alias INNER = /home/dev/bin/tool x\nCmnd_Alias OUTER = INNER\n"
-            "dev ALL=(root) NOPASSWD: /usr/bin/true \"\", \\\n  OUTER\n"
+            "Cmnd_Alias INNER = /home/dev/bin/tool x\nCmnd_Alias OUTER = INNER\ndev ALL=(root) NOPASSWD: OUTER\n"
         )
         self.assertTrue(any("/home/dev/bin/tool" in reason for _, reason in problems), problems)
+        self.assertTrue(any("INNER" in reason for _, reason in problems), problems)
 
     def test_all_and_wildcard_paths_are_refused(self) -> None:
         self.refused("dev ALL=(root) NOPASSWD: ALL\n")
-        self.refused("dev ALL=(root) NOPASSWD: /usr/bin/*\n")
+        self.refused("Cmnd_Alias A = /usr/bin/* \"\"\ndev ALL=(root) NOPASSWD: A\n")
+        self.refused("Cmnd_Alias A = ALL\ndev ALL=(root) NOPASSWD: A\n")
+        self.refused(f"Cmnd_Alias A = {ITER} start\nALL ALL=(root) NOPASSWD: A\n")
 
     def test_installed_helper_needs_a_literal_subcommand(self) -> None:
-        self.refused(f"dev ALL=(root) NOPASSWD: {PREFIX}/b/helper\n")
-        self.refused(f"dev ALL=(root) NOPASSWD: {PREFIX}/b/helper *\n")
+        self.refused(f"Cmnd_Alias A = {PREFIX}/b/helper\ndev ALL=(root) NOPASSWD: A\n")
+        self.refused(f"Cmnd_Alias A = {PREFIX}/b/helper *\ndev ALL=(root) NOPASSWD: A\n")
+        self.refused(f"Cmnd_Alias A = {PREFIX}/b/helper install * *\ndev ALL=(root) NOPASSWD: A\n")
 
-    def test_password_rules_and_fixed_commands_pass(self) -> None:
+    def test_undefined_alias_and_unknown_lines_are_refused(self) -> None:
+        self.refused("dev ALL=(root) NOPASSWD: AH_NOT_DEFINED\n")
+        self.refused(f"Cmnd_Alias A = {ITER} start\ndev ALL=(root) NOPASSWD: A\nsomething else\n")
+        self.refused(f"Cmnd_Alias A = {ITER} start\ndev ALL=(root) /usr/bin/perf\n")
+        self.refused(f"Cmnd_Alias A = {ITER} start\n@includedir /etc/sudoers.d\n")
+        self.refused(f"Cmnd_Alias A = {ITER} start\n#include /tmp/x\n")
+
+    def test_only_the_generated_commands_are_allowed(self) -> None:
+        # Delta review D3: an allowlist, not a blocklist. Each of these takes
+        # a job, a password or commands on stdin, or is an interpreter or
+        # editor under a name a blocklist misses. Falsifying mutation: accept
+        # any system tool not on a dangerous-tool list (the previous
+        # NEVER_GRANTED check); these then pass and this test fails.
+        for command in (
+            "/usr/bin/python3.12",
+            "/usr/bin/perl5.38.2",
+            "/usr/bin/tclsh8.6",
+            "/usr/bin/vim.basic",
+            "/usr/bin/vim.tiny",
+            "/usr/bin/crontab",
+            "/usr/bin/at",
+            "/usr/bin/openssl",
+            "/usr/bin/passwd",
+            "/usr/bin/tmux",
+        ):
+            self.refused(f'Cmnd_Alias A = {command} ""\ndev ALL=(root) NOPASSWD: A\n')
+        # Installed commands: only the generated file names and subcommands.
+        for member in (
+            f"{PREFIX}/iteration-x/ah-iteration-daemon status",
+            f"{PREFIX}/iteration-x/ah-iteration-daemon start *",
+            f"{PREFIX}/iteration-x/other-helper start",
+            f"{PREFIX}/bpf-debug-x/ah-iteration-daemon start",
+            f"{PREFIX}/iteration-/ah-iteration-daemon start",
+            f"{PREFIX}/bpf-debug-x/ah-tracefs-kprobe install",
+            f"{PREFIX}/bpf-debug-x/ah-tracefs-kprobe list *",
+            f"{PREFIX}/bpf-debug-x/ah-tracefs-kprobe exec *",
+        ):
+            self.refused(f"Cmnd_Alias A = {member}\ndev ALL=(root) NOPASSWD: A\n")
+
+    def test_generated_shapes_pass(self) -> None:
         text = (
-            f"Cmnd_Alias A = {PREFIX}/i/w start, {PREFIX}/i/w stop, {PREFIX}/b/h install *, /usr/bin/dmesg \"\"\n"
+            "# Managed by 'just enable-agent-iteration-on-daemon' for worktree:\n"
+            "#     /home/dev/src/agent-harbor\n"
+            "#\n"
+            f"Cmnd_Alias A = {ITER} start, {ITER} stop, {ITER} restart\n"
             "dev ALL=(root) NOPASSWD: A\n"
-            "dev ALL=(root) /usr/bin/perf\n"
+            "\n"
+            f"Cmnd_Alias B = {KPROBE} list, {KPROBE} install *, /usr/bin/dmesg \"\", "
+            '/run/current-system/sw/bin/dmesg ""\n'
+            "dev ALL=(root) NOPASSWD: B\n"
         )
         self.assertEqual(checker.check_text(text, self.FORBIDDEN), [])
+
+
+class ReviewGapsTest(unittest.TestCase):
+    """Standard sudoers forms the previous checker accepted; each must be refused.
+
+    Numbered as in finding F4 of review-ahsec-dev-sudoers-root-owned-scripts.
+    Falsifying mutation: restore the previous parsing checker
+    (`git show HEAD:scripts/check_sudoers_dropins.py`); cases 1-12 then pass
+    the checker and this test fails.
+    """
+
+    W = f"{ITER}"
+
+    def assert_refused(self, label: str, text: str) -> None:
+        problems = checker.check_text(text, CheckerControlsTest.FORBIDDEN)
+        log(f"review gap {label}: {problems}")
+        self.assertNotEqual(problems, [], f"case {label} accepted:\n{text}")
+
+    def test_01_runas_group_hides_the_rest_of_the_line(self) -> None:
+        self.assert_refused("1", "dev ALL=(root:root) NOPASSWD: /bin/sh\n")
+        self.assert_refused("1a", f"Cmnd_Alias A = {self.W} start\ndev ALL=(root:root) NOPASSWD: A\n")
+
+    def test_02_all_all(self) -> None:
+        self.assert_refused("2", "dev ALL=(ALL:ALL) NOPASSWD: ALL\n")
+
+    def test_03_digest(self) -> None:
+        self.assert_refused("3", f"dev ALL=(root) NOPASSWD: sha256:{'0' * 64} /usr/bin/true, NOPASSWD: /bin/sh\n")
+        self.assert_refused("3a", f"Cmnd_Alias A = sha256:{'0' * 64} {self.W} start\ndev ALL=(root) NOPASSWD: A\n")
+
+    def test_04_uid_runas_read_as_a_comment(self) -> None:
+        self.assert_refused("4", "dev ALL=( #0 ) NOPASSWD: /bin/sh\n")
+        self.assert_refused("4a", f"Cmnd_Alias A = {self.W} start\ndev ALL=( #0 ) NOPASSWD: A\n")
+
+    def test_05_spaced_option(self) -> None:
+        self.assert_refused("5", "dev ALL=(root) TIMEOUT = 1h NOPASSWD: /bin/sh\n")
+        self.assert_refused("5a", f"Cmnd_Alias A = {self.W} start\ndev ALL=(root) TIMEOUT = 1h NOPASSWD: A\n")
+
+    def test_06_negated_alias(self) -> None:
+        self.assert_refused("6", "Cmnd_Alias AH_X = !ALL\ndev ALL=(root) NOPASSWD: !AH_X\n")
+        self.assert_refused("6a", f"Cmnd_Alias A = {self.W} start, !/bin/sh \"\"\ndev ALL=(root) NOPASSWD: A\n")
+
+    def test_07_dot_dot_path(self) -> None:
+        self.assert_refused("7", 'Cmnd_Alias A = /usr/bin/../../home/dev/evil ""\ndev ALL=(root) NOPASSWD: A\n')
+        self.assert_refused("7a", f"Cmnd_Alias A = {PREFIX}/../../../home/dev/w start\ndev ALL=(root) NOPASSWD: A\n")
+        self.assert_refused("7b", 'Cmnd_Alias A = /usr/bin/./dmesg ""\ndev ALL=(root) NOPASSWD: A\n')
+
+    def test_08_shells_editors_and_pagers_whatever_their_arguments(self) -> None:
+        for command in ('/bin/bash ""', '/usr/bin/vim ""', "/usr/bin/vim /etc/motd", '/usr/bin/less ""', '/usr/bin/python3 ""'):
+            self.assert_refused(f"8 {command}", f"Cmnd_Alias A = {command}\ndev ALL=(root) NOPASSWD: A\n")
+
+    def test_09_defaults_not_authenticate(self) -> None:
+        self.assert_refused("9", "Defaults:dev !authenticate\ndev ALL=(root) ALL\n")
+        self.assert_refused("9a", f"Defaults:dev !authenticate\nCmnd_Alias A = {self.W} start\ndev ALL=(root) NOPASSWD: A\n")
+
+    def test_10_continuation_with_trailing_space(self) -> None:
+        self.assert_refused(
+            "10",
+            f'Cmnd_Alias A = {self.W} start\nDefaults lecture=never, \\ \nenv_keep += "X"\ndev ALL=(root) NOPASSWD: A\n',
+        )
+        self.assert_refused("10a", f"Cmnd_Alias A = {self.W} start, \\\n  /bin/sh\ndev ALL=(root) NOPASSWD: A\n")
+
+    def test_11_defaults_with_space_after_colon(self) -> None:
+        self.assert_refused("11", f'Cmnd_Alias A = {self.W} start\nDefaults: dev env_keep += "X"\ndev ALL=(root) NOPASSWD: A\n')
+
+    def test_12_env_check(self) -> None:
+        self.assert_refused("12", f'Cmnd_Alias A = {self.W} start\nDefaults env_check += "X"\ndev ALL=(root) NOPASSWD: A\n')
+
+    def test_chroot_runchroot_and_logfile(self) -> None:
+        self.assert_refused("CHROOT", f"Cmnd_Alias A = {self.W} start\ndev ALL=(root) CHROOT=* NOPASSWD: A\n")
+        self.assert_refused("runchroot", f"Cmnd_Alias A = {self.W} start\nDefaults runchroot=*\ndev ALL=(root) NOPASSWD: A\n")
+        self.assert_refused(
+            "logfile", f"Cmnd_Alias A = {self.W} start\nDefaults logfile=/etc/ld.so.preload\ndev ALL=(root) NOPASSWD: A\n"
+        )
+
+    def test_unparsable_bytes_fail_closed(self) -> None:
+        self.assert_refused("CR", f"Cmnd_Alias A = {self.W} start\r\ndev ALL=(root) NOPASSWD: A\n")
+        self.assert_refused("VT", f"Cmnd_Alias A = {self.W} start\x0bdev ALL=(root) NOPASSWD: /bin/sh\ndev ALL=(root) NOPASSWD: A\n")
+        self.assert_refused("non-ASCII", f"Cmnd_Alias A = {self.W} st\u00e4rt\ndev ALL=(root) NOPASSWD: A\n")
 
 
 class KprobeHelperTest(unittest.TestCase):
@@ -267,6 +459,20 @@ class KprobeHelperTest(unittest.TestCase):
             ("fpo", "p:fpo fuse_passthrough_open $arg1:x64 c=$comm"),
         ):
             self.assertEqual(self.validate(name, definition), 0, definition)
+
+    def test_symbols_outside_the_allowlist_are_refused(self) -> None:
+        # Each passes the character filter and the fetch-argument checks, so
+        # only the symbol allowlist refuses it. Falsifying mutation: in
+        # validate_definition, `ok=0` -> `ok=1` (allowlist off); these then
+        # exit 0 and this test fails.
+        for name, definition in (
+            ("x", "p:x commit_creds $arg1"),
+            ("x", "r:x commit_creds $retval"),
+            ("x", "r:x fuse_file_io_ope $retval"),
+            ("x", "r:x fuse_file_io_openx $retval"),
+            ("x", "r:x xfuse_file_io_open $retval"),
+        ):
+            self.assertEqual(self.validate(name, definition), 64, definition)
 
     def test_other_symbols_and_memory_reads_are_refused(self) -> None:
         for name, definition in (

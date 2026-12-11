@@ -14,7 +14,17 @@
 # a planted `zfs`, and stand-ins for everything privileged: a `sudo` that
 # records each command instead of running it (and so never escalates), a
 # daemonctl that answers the path queries and pings once the "launch" is
-# recorded, and `systemd-run`/`systemctl` shims. Then it checks the PATH
+# recorded, and `systemd-run`/`systemctl` shims. The script takes sudo by an
+# absolute, root-owned path (ah_sudo_command), so the recording sudo is
+# handed to it through the test seam AH_TEST_SUDO_STUB (accepted only for an
+# unprivileged run and for a stand-in this test owns inside its own temporary
+# directory, AH_TEST_TMP_ROOT; see ah_test_sudo_stub_ok); a refused stand-in
+# makes the script fail instead of falling back to the real sudo, and the test
+# fails when the sudo check did not reach the stand-in or anything asked for a
+# password. Run as root, the script is in its root mode (the one the
+# agent-iteration drop-in runs, with no sudo at all and its records in a
+# state directory redirected into the test's temporary directory), and the
+# launch is read from the systemd-run stand-in instead. Then it checks the PATH
 # handed to `systemd-run --setenv=PATH=`: absolute, root-owned directories
 # only, none of them dev-bin, node_modules, the checkout or the sandbox.
 # Restore `DAEMON_PATH="/run/wrappers/bin:$PATH"` and it fails.
@@ -91,8 +101,14 @@ done
 [ "\${1:-}" = tee ] || [ "\${2:-}" = tee ] && cat >/dev/null
 exit 0
 EOF
-write_exe "$STUBS/systemd-run" <<'EOF'
-#!/bin/sh
+# Reached directly only in root mode (unprivileged, the sudo stand-in records
+# the launch and runs nothing); records the same way.
+write_exe "$STUBS/systemd-run" <<EOF
+#!/usr/bin/env bash
+printf 'systemd-run' >>"$RECORD"
+printf ' %q' "\$@" >>"$RECORD"
+printf '\n' >>"$RECORD"
+: >"$LAUNCHED"
 exit 0
 EOF
 write_exe "$STUBS/systemctl" <<EOF
@@ -127,8 +143,20 @@ EOF
 # then a developer-owned directory with a planted zfs, then the stand-ins.
 CALLER_PATH="$REPO_ROOT/dev-bin:$PLANTED:$STUBS:$PATH"
 
+# Root mode keeps its launch records in a root-owned state directory: keep it
+# inside the temporary directory too (as the generated wrapper pins it).
+# Unprivileged, the recording sudo goes in through the test seam (root never
+# takes it, and runs no sudo at all).
+if [ "$(id -u)" = "0" ]; then
+  MODE_ENV=(AH_ITERATION_STATE_DIR="$(cd -P "$TMP_ROOT" && pwd -P)/state/root-daemon-path-test")
+  echo "running as root: the start script's root mode is tested" >>"$LOG_FILE"
+else
+  MODE_ENV=(AH_TEST_TMP_ROOT="$TMP_ROOT" AH_TEST_SUDO_STUB="$STUBS/sudo")
+fi
+
 set +e
-env -u SUDO_UID -u SUDO_GID -u SUDO_USER \
+env -u SUDO_UID -u SUDO_GID -u SUDO_USER -u AH_TEST_SUDO_STUB -u AH_TEST_TMP_ROOT \
+  "${MODE_ENV[@]}" \
   PATH="$CALLER_PATH" \
   HOME="$TMP_ROOT/home" \
   XDG_RUNTIME_DIR="$RUNTIME" \
@@ -144,9 +172,16 @@ set -e
   echo "--- recorded privileged commands:"
   cat "$RECORD" 2>/dev/null || true
 } >>"$LOG_FILE"
+if grep -qiE 'terminal is required|password is required|\[sudo\] password' "$LOG_FILE"; then
+  fail "the start script reached a real sudo (it asked for a password) instead of the recording stand-in"
+fi
 [ "$status" -eq 0 ] || fail "start-ah-fs-snapshots-daemon.sh exited $status"
+if [ "$(id -u)" != "0" ]; then
+  [ "$(head -1 "$RECORD" 2>/dev/null)" = "sudo -n true" ] ||
+    fail "the sudo check did not reach the recording stand-in (first recorded command: '$(head -1 "$RECORD" 2>/dev/null)')"
+fi
 
-launch="$(grep -E '^sudo systemd-run ' "$RECORD" || true)"
+launch="$(grep -E '^(sudo )?systemd-run ' "$RECORD" || true)"
 [ -n "$launch" ] || fail "no systemd-run launch was recorded"
 daemon_path="$(printf '%s\n' "$launch" | grep -oE -- '--setenv=PATH=[^ ]+' | head -1)"
 daemon_path="${daemon_path#--setenv=PATH=}"
