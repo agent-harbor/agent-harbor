@@ -523,11 +523,12 @@ mod tests {
             body();
             return;
         }
+        use ah_process_output::ReliableOutput;
         let exe = std::env::current_exe().expect("path of this test binary");
         let output = std::process::Command::new(exe)
             .args(["--exact", test, "--test-threads=1", "--nocapture"])
             .env(OWN_PROCESS_ENV, "1")
-            .output()
+            .reliable_output()
             .expect("run the test in its own process");
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
