@@ -171,7 +171,9 @@ pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// of 16 MiB, is 16 GiB, which one session's processes could make the server
 /// hold by sending every frame but its last byte. With the budget a session
 /// can pin at most this much plus one read chunk per connection (64 MiB +
-/// 1024 x 64 KiB = 128 MiB), whatever it sends. Frames cross a local socket
+/// 1024 x 64 KiB = 128 MiB), whatever it sends. That bounds what is held,
+/// not what decoding allocates on the way: a request is counted once it is
+/// decoded (see [`decoded_request_bytes`]). Frames cross a local socket
 /// in microseconds to milliseconds, so legitimate traffic holds a few frames'
 /// worth of it at any moment: 64 MiB is several hundred concurrent 190 KB
 /// starts.
@@ -1175,9 +1177,11 @@ fn heap_bytes(capacity: usize) -> usize {
     }
 }
 
-/// What a byte string costs on the heap.
-fn bytes_cost(bytes: &[u8]) -> usize {
-    heap_bytes(bytes.len())
+/// What a byte string costs on the heap: its buffer at its capacity. The
+/// decoder (`ethereum_ssz` 0.8) collects a byte string byte by byte, so its
+/// buffer starts at 8 bytes and doubles, ending at up to twice the length.
+fn bytes_cost(bytes: &Vec<u8>) -> usize {
+    heap_bytes(bytes.capacity())
 }
 
 /// What a list of byte strings costs on the heap: its own buffer of
@@ -1199,11 +1203,13 @@ fn list_cost(list: &Vec<Vec<u8>>) -> usize {
 /// request; with one-byte strings, 5 MB and 56 MB. So the decoded request is
 /// counted against the session's budget on its own ([`read_request`]).
 ///
-/// It is counted once decoded: what the decoder allocates on the way (the
-/// same buffers, and a list's spare capacity while it grows) is not. Decoding
-/// does not yield, so that is at most one frame's worth per thread decoding
-/// at the time, and it is released (or counted) before the next request is
-/// read.
+/// It is counted once decoded. What the decoder allocates on the way is
+/// the same buffers, built before they are counted: the item headers of a
+/// list (allocated whole, at its item count) and each string, about 11
+/// times the frame for a list of one-byte strings, so some 180 MiB for a
+/// 16 MiB frame. Decoding does not yield, so that peak happens at most once
+/// per thread decoding at the time; charging it before decoding, from the
+/// frame's SSZ offsets, is open work for #640.
 pub fn decoded_request_bytes(request: &Request) -> usize {
     let owned = match request {
         Request::Handshake(handshake) => {
@@ -1217,8 +1223,8 @@ pub fn decoded_request_bytes(request: &Request) -> usize {
         Request::CommandEnd(_) => 0,
         Request::FileWrite(write) => bytes_cost(&write.path),
         Request::AllowlistInsert(insert) => bytes_cost(&insert.command)
-            .saturating_add(insert.cwd.as_deref().map_or(0, bytes_cost))
-            .saturating_add(insert.tool_use_id.as_deref().map_or(0, bytes_cost)),
+            .saturating_add(insert.cwd.as_ref().map_or(0, bytes_cost))
+            .saturating_add(insert.tool_use_id.as_ref().map_or(0, bytes_cost)),
         Request::AllowlistMatchConsume(matched) => bytes_cost(&matched.command),
         Request::ExecCheck(check) => bytes_cost(&check.cwd)
             .saturating_add(bytes_cost(&check.executable))
@@ -2036,6 +2042,37 @@ mod answer_write_tests {
         let mut frame = u32::try_from(body.len()).expect("frame length").to_le_bytes().to_vec();
         frame.extend_from_slice(&body);
         frame
+    }
+
+    /// A byte string is counted at its capacity, not its length: the
+    /// decoder leaves a buffer up to twice as long as what it holds.
+    #[test]
+    fn a_byte_string_is_counted_at_its_capacity() {
+        let mut data = Vec::with_capacity(4096);
+        data.extend_from_slice(&[b'x'; 1000]);
+        let chunk = Request::CommandChunk(ah_command_trace_proto::CommandChunk {
+            command_id: 1,
+            stream_type: 1,
+            sequence_no: 0,
+            data,
+            pty_offset: None,
+            timestamp_ns: 0,
+        });
+        assert_eq!(
+            decoded_request_bytes(&chunk),
+            std::mem::size_of::<Request>() + heap_bytes(4096)
+        );
+
+        // And what the decoder leaves is what is counted.
+        let decoded: Request = decode_ssz(&encode_ssz(&chunk)).expect("decode the chunk");
+        let Request::CommandChunk(decoded_chunk) = &decoded else {
+            panic!("decoded {decoded:?}");
+        };
+        assert!(decoded_chunk.data.capacity() >= 1000);
+        assert_eq!(
+            decoded_request_bytes(&decoded),
+            std::mem::size_of::<Request>() + heap_bytes(decoded_chunk.data.capacity())
+        );
     }
 
     #[test]
