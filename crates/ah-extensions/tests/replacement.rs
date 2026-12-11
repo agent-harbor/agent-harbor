@@ -224,6 +224,36 @@ fn replacement_reports_every_break_in_a_fixed_order() {
                 ContinuityBreak::ReleaseOrdering(ReleaseRelation::Downgrade),
             ]
         );
+
+        // All four at once: another Extension from another publisher that
+        // reuses the installed version, so no order can be established.
+        let reused = revision_of("other", "mallory", "cd", "2.0.0", "b");
+        let result = check(
+            InstallerRole::PlatformAdmin,
+            InstallScope::Shared,
+            Some(&installed),
+            &reused,
+        );
+        writeln!(log, "{result:?}")?;
+        assert_eq!(
+            breaks(result),
+            vec![
+                ContinuityBreak::ExtensionChanged {
+                    installed: EXTENSION.into(),
+                    incoming: "other".into(),
+                },
+                ContinuityBreak::PublisherChanged {
+                    installed_account: ACME.into(),
+                    installed_key: ACME_KEY.repeat(32),
+                    incoming_account: "mallory".into(),
+                    incoming_key: "cd".repeat(32),
+                },
+                ContinuityBreak::ImmutableVersionChanged {
+                    version: "2.0.0".into(),
+                },
+                ContinuityBreak::ReleaseOrdering(ReleaseRelation::Unknown),
+            ]
+        );
         Ok(())
     });
 }
@@ -282,10 +312,15 @@ fn replacement_refuses_a_tenant_admin_on_a_shared_extension_and_permits_a_platfo
         // Install (nothing installed yet), update (a valid upgrade) and an
         // identical reinstall: a tenant administrator writes none of them on
         // a shared Extension.
-        for (what, current, incoming) in [
-            ("install", None, &upgrade),
-            ("update", Some(&installed), &upgrade),
-            ("reinstall", Some(&installed), &installed),
+        for (what, current, incoming, permits) in [
+            ("install", None, &upgrade, Replacement::FirstInstall),
+            ("update", Some(&installed), &upgrade, Replacement::Upgrade),
+            (
+                "reinstall",
+                Some(&installed),
+                &installed,
+                Replacement::AlreadyInstalled,
+            ),
         ] {
             let refused = check(tenant_a, InstallScope::Shared, current, incoming);
             writeln!(log, "tenant-a {what} on shared: {refused:?}")?;
@@ -309,7 +344,7 @@ fn replacement_refuses_a_tenant_admin_on_a_shared_extension_and_permits_a_platfo
                 incoming,
             );
             writeln!(log, "platform admin {what} on shared: {permitted:?}")?;
-            assert!(permitted.is_ok(), "{permitted:?}");
+            assert_eq!(permitted, Ok(permits));
         }
 
         // Its own tenant's Extension is a tenant administrator's to write;
@@ -487,6 +522,28 @@ fn evaluate_update_reports_the_shared_replacement_decision() {
                 );
             }
         }
+
+        // The comparator's own blockers, written out rather than derived from
+        // the shared decision: the order `evaluate_update` reported before it
+        // delegated (Extension, publisher, immutable version, release order).
+        let swapped = revision_of("other", "mallory", "cd", "1.5.0", "b");
+        let decision = evaluate_update(
+            &installed,
+            &swapped,
+            &policies,
+            ReleaseRelation::Unknown,
+            &checks,
+        );
+        writeln!(log, "swapped: {:?}", decision.blockers)?;
+        assert_eq!(
+            decision.blockers,
+            vec![
+                UpdateBlocker::ExtensionChanged,
+                UpdateBlocker::PublisherChanged,
+                UpdateBlocker::ImmutableVersionChanged,
+                UpdateBlocker::ReleaseOrdering(ReleaseRelation::Unknown),
+            ]
+        );
         Ok(())
     });
 }
