@@ -84,22 +84,22 @@ Sparse checkout at b7b7b366bb. Other crates were read through `git show`.
 Each was confirmed by a second reader at the tip and reported to audit-mgr
 before filing. All six are `:class: security`.
 
-| #   | Issue                                      |
-| --- | ------------------------------------------ |
-| 1   | a security record held until its fix lands |
-| 2   | a security record held until its fix lands |
-| 3   | a security record held until its fix lands |
-| 4   | a security record held until its fix lands |
-| 5   | a security record held until its fix lands |
-| 6   | a security record held until its fix lands |
+| #   | Issue                                                                                                                                  |
+| --- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | tracked as #526                                                                                                                        |
+| 2   | tracked as #527                                                                                                                        |
+| 3   | issues/2026-12-10-a-cloud-vm-guest-is-given-a-plain-http-server-url-and-renews-its-svid-and-uploads-its-recording-over-it-security.org |
+| 4   | tracked as #530                                                                                                                        |
+| 5   | tracked as #531                                                                                                                        |
+| 6   | tracked as #540                                                                                                                        |
 
 **Chains**: HELD, fix pending. <!-- 4b: neutralised -->
 
 ## New evidence for already-routed items (not refiled)
 
-- **Enrollment**: HELD, fix pending. <!-- 4b: neutralised -->
-- **Session dispatch**: HELD, fix pending. <!-- 4b: neutralised -->
-- **Recipes**: HELD, fix pending. <!-- 4b: neutralised -->
+- **Enrollment**: issues/2026-12-10-a-cloud-vm-guest-is-given-a-plain-http-server-url-and-renews-its-svid-and-uploads-its-recording-over-it-security.org.
+- **Session dispatch**: tracked as #272.
+- **Recipes**: tracked as #469-#471.
 - **#129 (IMDSv1):** no new evidence. Image selection is `Owner=self` plus the
   `ah-name` tag, or Canonical's owner id (`crates/ah-cloud-vm/src/aws.rs:1305-1320`,
   `aws_images.rs:424`). An explicit `ami-…` is used as given. Nothing checks a
@@ -110,10 +110,10 @@ before filing. All six are `:class: security`.
 The first four were confirmed by a second reader. The rest are unconfirmed
 candidates from the sweep.
 
-1. a security record held until its fix lands
-2. a security record held until its fix lands
-3. a security record held until its fix lands
-4. a security record held until its fix lands
+1. tracked as #541
+2. tracked as #542
+3. tracked as #543
+4. tracked as #544
 5. **Local VM launcher**: HELD, fix pending. <!-- 4b: neutralised -->
 6. **Lima backend**: HELD, fix pending. <!-- 4b: neutralised -->
 7. **Executor gateway**: HELD, fix pending. <!-- 4b: neutralised -->
