@@ -804,7 +804,7 @@ impl ProcessManager {
                     let has_net_ns =
                         self.namespace_config.as_ref().map(|c| c.net_ns).unwrap_or(false);
                     if has_net_ns {
-                        if let Err(e) = self.setup_network_isolation() {
+                        if let Err(e) = self.setup_network_isolation(&prepared.network_helpers) {
                             // FAIL CLOSED (agent-harbor#647): a sandbox
                             // whose network namespace is not set up
                             // must not run the command.
@@ -838,10 +838,11 @@ impl ProcessManager {
                             let dynamic = !self.config.egress_allowlist_hosts.is_empty()
                                 || self.config.resolver_control_fd.is_some();
                             let static_ip = !dynamic && self.has_static_egress_allowlist();
+                            let helpers = &prepared.network_helpers;
                             let outcome = if dynamic {
-                                self.setup_dynamic_egress_firewall()
+                                self.setup_dynamic_egress_firewall(helpers)
                             } else if static_ip {
-                                self.setup_egress_firewall()
+                                self.setup_egress_firewall(helpers)
                             } else {
                                 Ok(())
                             };
@@ -855,7 +856,7 @@ impl ProcessManager {
                             }
                             // slirp4netns kept the host loopback only for
                             // these ports; narrow it to them (fail closed).
-                            if let Err(e) = self.setup_host_loopback_firewall() {
+                            if let Err(e) = self.setup_host_loopback_firewall(helpers) {
                                 abort_sandbox_setup(format_args!(
                                     "Failed to narrow the host loopback to its allowed \
                                      ports: {} — aborting session rather than exposing \
@@ -865,7 +866,7 @@ impl ProcessManager {
                             }
                             // An address admitted for one service is
                             // narrowed to its ports (fail closed).
-                            if let Err(e) = self.setup_egress_port_restriction_firewall() {
+                            if let Err(e) = self.setup_egress_port_restriction_firewall(helpers) {
                                 abort_sandbox_setup(format_args!(
                                     "Failed to narrow admitted egress addresses to their \
                                      allowed ports: {} — aborting session rather than \
@@ -1299,6 +1300,18 @@ mod tests {
                 "/home/u/.local/share/agent-harbor/step-up-factors.json",
             )),
         };
+        // The helpers the parent resolved reach the setup by absolute path.
+        let network_helpers = super::super::network_helpers::NetworkHelpers {
+            ip: Some(super::super::network_helpers::TrustedHelper::unchecked(
+                super::super::network_helpers::NetworkHelper::Ip,
+                PathBuf::from("/nix/store/0-iproute2/bin/ip"),
+            )),
+            nft: Some(super::super::network_helpers::TrustedHelper::unchecked(
+                super::super::network_helpers::NetworkHelper::Nft,
+                PathBuf::from("/usr/sbin/nft"),
+            )),
+            slirp4netns: None,
+        };
         let prepared = PreparedLaunch {
             hosts_file: Some("127.0.0.1 example.org\n".into()),
             syscall_filter: Some(program.clone()),
@@ -1307,6 +1320,7 @@ mod tests {
                 PathBuf::from("/home/u/.local/state/agent-harbor"),
                 PathBuf::from("/ah"),
             ],
+            network_helpers: network_helpers.clone(),
         };
         let cwd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/not-utf8-\xff"));
         let payload = SetupPayload::new(
@@ -1341,6 +1355,7 @@ mod tests {
             Some("127.0.0.1 example.org\n")
         );
         assert_eq!(decoded.prepared.protected_config, protected_config);
+        assert_eq!(decoded.prepared.network_helpers, network_helpers);
         assert_eq!(
             decoded.prepared.state_roots,
             [

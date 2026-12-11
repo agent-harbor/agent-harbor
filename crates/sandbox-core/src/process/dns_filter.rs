@@ -37,7 +37,7 @@ use std::io::BufRead;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::process::CommandExt;
-use std::process::Command as StdCommand;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -90,6 +90,13 @@ pub struct ResolverConfig {
     /// broker/supervisor holding the peer fd may send `AddHost`. `None` ⇒ the
     /// allowlist is fixed for the session (the EX8b static behavior).
     pub control_fd: Option<RawFd>,
+    /// The `nft` the resolver runs to admit resolved addresses: the absolute
+    /// path the launcher resolved through root-controlled entries before the
+    /// sandbox forked (`ProcessManager` does this). The resolver runs it on
+    /// every allowed lookup, while the workload runs, with `CAP_NET_ADMIN`, so
+    /// it is never a name looked up on a `PATH` the workload could plant a
+    /// program on. A path that is not absolute is never run.
+    pub nft: PathBuf,
 }
 
 // The resolver control-channel wire format lives in the cross-platform
@@ -517,7 +524,7 @@ fn forward_upstream(upstream: SocketAddr, query: &[u8]) -> std::io::Result<Vec<u
 /// `max(record TTL, min_ttl)`. Best-effort: an `nft` failure is logged but does
 /// not fail the query (the connection would then simply be dropped —
 /// fail-closed).
-fn populate_nft_sets(ips: &[(IpAddr, u32)], min_ttl: u32) {
+fn populate_nft_sets(nft: &Path, ips: &[(IpAddr, u32)], min_ttl: u32) {
     let mut v4: Vec<String> = Vec::new();
     let mut v6: Vec<String> = Vec::new();
     for (ip, ttl) in ips {
@@ -528,17 +535,29 @@ fn populate_nft_sets(ips: &[(IpAddr, u32)], min_ttl: u32) {
         }
     }
     if !v4.is_empty() {
-        add_elements(NFT_SET_V4, &v4);
+        add_elements(nft, NFT_SET_V4, &v4);
     }
     if !v6.is_empty() {
-        add_elements(NFT_SET_V6, &v6);
+        add_elements(nft, NFT_SET_V6, &v6);
     }
 }
 
-/// `nft add element inet <table> <set> { <elem>, ... }`.
-fn add_elements(set: &str, elems: &[String]) {
+/// `nft add element inet <table> <set> { <elem>, ... }`, with the `nft` at the
+/// absolute path `nft` and a fixed environment (`network_helpers`): never a
+/// bare name looked up on `PATH`, where the workload could have planted its
+/// own `nft` to run with this process's `CAP_NET_ADMIN` and delete the egress
+/// tables.
+fn add_elements(nft: &Path, set: &str, elems: &[String]) {
     let spec = format!("{{ {} }}", elems.join(", "));
-    let mut nft_cmd = StdCommand::new("nft");
+    let Some(mut nft_cmd) = super::network_helpers::helper_command(nft, "nft") else {
+        tracing::warn!(
+            target: "ah::sandbox::dns",
+            nft = %nft.display(),
+            "EX8b: refusing to run an nft that is not an absolute path; the dynamic \
+             egress set is not updated (fail-closed)"
+        );
+        return;
+    };
     nft_cmd.args(["add", "element", "inet", NFT_TABLE, set, &spec]);
     // EG4: the filtering resolver is forked from the sandbox grandchild and runs
     // under the production non-root `uid_map`, so an execve of `nft` here would
@@ -567,18 +586,27 @@ fn add_elements(set: &str, elems: &[String]) {
     }
 }
 
-/// Run the in-netns filtering resolver.
+/// Run the in-netns filtering resolver. The calling process becomes the
+/// resolver: call it in a process forked for it, from a single thread.
 ///
-/// Binds `cfg.bind_addr`; on success signals readiness by writing a single byte
-/// to `ready_fd` (so the caller can proceed to exec the guest only once the
-/// resolver is listening); then loops **forever** serving queries. Returns
-/// `Err` only when the initial bind fails (before the readiness signal), so the
-/// caller can fail the session closed.
+/// Binds `cfg.bind_addr`, then confines the process to `CAP_NET_ADMIN` under
+/// `NO_NEW_PRIVS` (see `resolver_confinement`; the bind comes first because
+/// port 53 needs `CAP_NET_BIND_SERVICE`). On success it signals readiness by
+/// writing a single byte to `ready_fd` (so the caller can proceed to exec the
+/// guest only once the resolver is listening, confined); then it loops
+/// **forever** serving queries. Returns `Err` only when the bind or the
+/// confinement fails (before the readiness signal), so the caller can fail the
+/// session closed.
 pub fn run_filtering_resolver(cfg: &ResolverConfig, ready_fd: RawFd) -> std::io::Result<()> {
     // The allowlist is shared behind an `RwLock` so the EG0 control channel can
     // widen it at runtime (grant application) while the DNS loop reads it.
     let matcher = Arc::new(RwLock::new(AllowlistMatcher::new(&cfg.allow_hosts)));
     let sock = UdpSocket::bind(cfg.bind_addr)?;
+
+    // Before any thread starts (capabilities are per thread, and the control
+    // thread must inherit the confined set) and before readiness, so a guest
+    // never runs beside an unconfined resolver.
+    super::resolver_confinement::confine_to_net_admin()?;
 
     // Spawn the runtime control channel (EG0) if the trusted launcher wired one:
     // a background thread applies `AddHost` grants from the egress broker.
@@ -647,7 +675,7 @@ pub fn run_filtering_resolver(cfg: &ResolverConfig, ready_fd: RawFd) -> std::io:
         if question.qtype == QTYPE_A || question.qtype == QTYPE_AAAA {
             let ips = extract_answer_ips(&response);
             if !ips.is_empty() {
-                populate_nft_sets(&ips, cfg.min_ttl_secs);
+                populate_nft_sets(&cfg.nft, &ips, cfg.min_ttl_secs);
                 tracing::debug!(
                     target: "ah::sandbox::dns",
                     qname = %question.name,
