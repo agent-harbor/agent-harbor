@@ -1,0 +1,48 @@
+#+TITLE: A rules block cannot supply a list, so the spec's timeline rules example is refused
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-scenario-format/src/loader.rs (resolve_rules_recursive, merge_into_mapping)
+  :spec: =specs/Scenario-Format.md= "Rules and Conditional Configuration", "Realistic Examples"
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =resolve_rules_recursive= only looks for a =rules= key inside a mapping and
+  merges the result into that mapping
+  (=crates/ah-scenario-format/src/loader.rs:175-198@421bab188b=).
+  =merge_into_mapping= refuses any config that is not a mapping: "Rules config
+  must be a mapping" (lines 211-227). A rule cannot add items to a sequence
+  such as =timeline=.
+
+* Expected
+  specs/Scenario-Format.md:61@421bab188b: rules "can appear at any level in
+  the YAML structure"; line 103: "The merged configuration is inlined as if
+  written directly in place of the =rules= field". The example "Timeline
+  Events Based on Protocol Version" (lines 159-188) uses rules whose =config=
+  is a list of =userInputs= events. That example is also not valid YAML: a
+  =rules:= key sits beside the =timeline= list items.
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading. Either support list configs (splice into the
+  parent sequence) or state that rules only merge mappings and fix the
+  example.
+
+* Related
+  None found. Searched issues/ for "rules", "Rules config".
+
+* Confirmation
+  Not yet confirmed. A loader test in =crates/ah-scenario-format=: load a
+  scenario whose timeline holds
+  =- rules: [{default: true, config: [{userInputs: [{relativeTime: 0, input: "x"}]}]}]=.
+  Expected per the spec: one =userInputs= event. Actual (inferred): load
+  fails with "Rules config must be a mapping". Control: a =rules= block
+  whose =config= is a mapping, placed inside a mapping, loads and merges
+  today, so the failure is specific to list configs.

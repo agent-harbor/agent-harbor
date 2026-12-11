@@ -177,26 +177,26 @@ if [[ "${REPO_MODE}" == "local" ]]; then
 
             echo "[2/6] Configuring YUM repository..."
             # Check if we have a GPG key
+            # A signed repository (it publishes gpg-key.asc) is installed with
+            # the configuration users get: both the metadata and each package
+            # are checked (specs/Packaging.md, "RPM package signatures"). An
+            # unsigned local test repository can pass neither check.
             if [[ -f /srv/repo/gpg-key.asc ]]; then
                 GPG_KEY="${REPO_URL}/gpg-key.asc"
+                GPG_CHECK=1
             else
                 echo "      WARNING: No GPG key found (repository may be unsigned)"
                 GPG_KEY=""
+                GPG_CHECK=0
             fi
 
-            # Create the repo configuration
-            # Note: gpgcheck=0 because individual RPM packages are not signed.
-            # Package integrity is guaranteed by the signed repository metadata
-            # (repomd.xml.asc) and checksum verification during download.
-            # repo_gpgcheck=0 because DNF does not reliably import GPG keys
-            # for repo-level verification via the gpgkey= directive alone.
             cat > /etc/yum.repos.d/agent-harbor.repo <<EOF
 [agent-harbor]
 name=Agent Harbor Repository (Local Test)
 baseurl=${REPO_URL}
 enabled=1
-gpgcheck=0
-repo_gpgcheck=0
+gpgcheck=${GPG_CHECK}
+repo_gpgcheck=${GPG_CHECK}
 gpgkey=${GPG_KEY}
 EOF
             echo "      Repository configured"
@@ -317,17 +317,16 @@ else
             if curl -fsSL "${REPO_URL}/agent-harbor.repo" -o /etc/yum.repos.d/agent-harbor.repo 2>/dev/null; then
                 echo "      Repository configuration downloaded"
             else
-                # Create manually if .repo file is not available
-                # Note: gpgcheck=0 because individual RPM packages are not
-                # signed. repo_gpgcheck=0 because DNF does not reliably import
-                # GPG keys for repo-level verification via gpgkey= alone.
+                # Create manually if .repo file is not available, with the
+                # checks the install script sets: the published repository
+                # signs its metadata and each package.
                 cat > /etc/yum.repos.d/agent-harbor.repo <<EOF
 [agent-harbor]
 name=Agent Harbor Repository
 baseurl=${REPO_URL}
 enabled=1
-gpgcheck=0
-repo_gpgcheck=0
+gpgcheck=1
+repo_gpgcheck=1
 gpgkey=${REPO_URL}/gpg-key.asc
 EOF
                 echo "      Repository configuration created manually"

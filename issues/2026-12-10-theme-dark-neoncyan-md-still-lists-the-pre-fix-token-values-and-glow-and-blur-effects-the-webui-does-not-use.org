@@ -1,0 +1,97 @@
+#+TITLE: Theme-Dark-NeonCyan.md still lists the pre-fix =--text-muted= and border values, and glow and blur effects the WebUI does not use
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =specs/Design-System/Theme-Dark-NeonCyan.md=; =webui/app/src/app.css= (=:root= tokens, =.neon-text=, =.bg-grid-pattern=, =.shadow-brand-glow=, =.modal-backdrop=)
+  :spec: =specs/Design-System/Theme-Dark-NeonCyan.md= (Token Values, Effects); =specs/Design-System/Themes.md= THM-6, THM-7; =specs/Design-System/WebUI-Design-Brief.md= ("Mainstream, not themed"); =specs/Design-System/WebUI/modals-and-popups.md= POP-20
+  :kind: stale
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  The code fixed the Neon Cyan tokens for contrast. The theme file was not
+  updated, and it still describes effects the WebUI brief has since ruled out.
+  Each item below can be fixed on its own.
+
+  - [ ] *=--text-muted=.* The file says =#475c85=
+    (=Theme-Dark-NeonCyan.md:24=). The code has
+    =--text-muted: #8190b5;= (=webui/app/src/app.css:270=), with the comment
+    "was #475c85, 2.3-2.6:1" (=:268-269=).
+  - [ ] *=--border-default=.* The file says =#2d3a54= (=:32=). The code has
+    =#243049= (=app.css:280=).
+  - [ ] *=--border-subtle=.* The file says =#111a2e= (=:33=). The code has
+    =#0c1220= (=app.css:281=).
+  - [ ] *Glow and grid usage.* The file says =.neon-text= is "Applied to hero
+    headings, brand logo text, and accent labels" (=:82=), the dot grid is
+    "used behind hero sections" (=:94=), =.shadow-brand-glow= is "Used on
+    hover states for primary cards and action elements" (=:104=), and cards
+    take =hover:shadow-[0_0_15px_rgba(143,245,255,0.06)]= (=:108=). The
+    classes are defined (=app.css:2052-2070=), but no =.tsx= or =.ts= file
+    under =webui/= uses them, and the card-hover glow appears nowhere.
+  - [ ] *Modal blur.* The file says "Modals and overlays use
+    =backdrop-blur-md= for depth" (=:110-112=). =backdrop-blur-md= is 12 px.
+    =.modal-backdrop= is colour only (=app.css:2868-2870=:
+    =background-color: var(--modal-backdrop);=), and
+    =webui/shared/src/components/common/Modal.tsx= has no blur.
+
+  The rest of the file's token tables match =app.css=.
+
+  Severity: medium. The file's own =--text-muted= fails the THM-6 4.5:1 rule;
+  anyone styling from this file gets unreadable metadata.
+
+* Expected
+
+  =specs/Design-System/Themes.md:261,264= (THM-7, Token values) gives =dark=
+  =--text-muted= =#8190b5= and =--border-default= =#243049=, which is what the
+  code ships. =Theme-Dark-NeonCyan.md:49= itself says "=webui/app/src/app.css=
+  is the source of truth". THM-6 requires informational text at 4.5:1 or more;
+  =#475c85= is 2.3-2.6:1 per the code's own comment.
+
+  =specs/Design-System/WebUI-Design-Brief.md:28-30=: "No neon glow on UI text,
+  no decorative gradients, no grid-dot backgrounds inside the app (the dark
+  theme's =.neon-text= and =.bg-grid-pattern= are for marketing surfaces
+  only)."
+
+  =specs/Design-System/WebUI/modals-and-popups.md:186-191= (POP-20 Backdrop):
+  "One backdrop for every modal ... with at most a 4 px blur
+  (=backdrop-blur-sm=)."
+
+  The theme file should list the shipped values, and should say that the glow
+  and grid classes are for marketing surfaces and that modals blur at most
+  4 px (or not at all).
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git show origin/agents:specs/Design-System/Theme-Dark-NeonCyan.md | sed -n 20,35p=
+    against =git show origin/agents:webui/app/src/app.css | sed -n 265,282p=.
+  - =git grep -n 'neon-text\|bg-grid-pattern\|shadow-brand-glow\|0_0_15px' origin/agents -- 'webui/*.tsx' 'webui/*.ts'=
+    returns nothing.
+  - =git grep -n 'backdrop-blur\|backdrop-filter' origin/agents -- webui/shared/src/components/common/Modal.tsx webui/app/src/app.css=
+    finds no modal blur.
+  - Inferred from source, not measured.
+
+* Related
+
+  - Theme-Light-Figma.md has the same drift:
+    =issues/2026-12-10-theme-light-figma-md-still-lists-the-pre-fix-token-values-and-names-figma-as-the-light-themes-source-of-truth.org=.
+  - =specs/Design-System/WebUI/spec-audit.md:800-813= (WUI-HF-4, SET-11)
+    flagged =#475c85= and the border as failing; the code took the fix, the
+    theme file did not. Its SET-11 note also quotes an older app.css border
+    (=#151c2c=), which is now stale too.
+  - =WebUI/settings.md= SET-11/SET-121 still cite the old dark values; that
+    file belongs to another audit group.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea: a unit test next to =webui/app/src/lib/__tests__/theme-contrast.test.ts=
+    that parses the token tables of both theme =.md= files and asserts each
+    value against =tokensOf(':root')= / =tokensOf(':root.light')=.

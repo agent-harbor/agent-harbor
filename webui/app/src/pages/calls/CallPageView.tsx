@@ -88,7 +88,13 @@ export function CallPageView(props: { vm: CallPageVM }): JSX.Element {
           {call => (
             <Switch>
               <Match when={vm.large()}>
-                <LargeScreenCall vm={call()} microphone="live" />
+                {/* The call alone, over the shell (WCALL-AREQ9). */}
+                <div
+                  class="fixed inset-0 z-[60] overflow-auto bg-surface-page"
+                  data-testid="call-page-large"
+                >
+                  <LargeScreenCall vm={call()} microphone="live" />
+                </div>
               </Match>
               <Match when={!vm.large()}>
                 <div class="mx-auto h-full w-full max-w-xl" data-testid="call-page-here">
@@ -112,7 +118,12 @@ export function CallPageView(props: { vm: CallPageVM }): JSX.Element {
         <Match when={vm.state() === 'ended' && vm.record()}>
           {record => (
             <div class="p-6" data-testid="call-page-ended">
-              <CallRecord record={record()} />
+              <CallRecord
+                record={record()}
+                onAnswerVerdict={vm.answerVerdict}
+                verdictBusy={vm.verdictBusy()}
+                verdictError={vm.verdictError()}
+              />
             </div>
           )}
         </Match>

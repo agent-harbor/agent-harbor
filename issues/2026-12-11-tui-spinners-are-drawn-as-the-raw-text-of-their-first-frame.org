@@ -1,0 +1,84 @@
+#+TITLE: TUI spinners are drawn as the raw text of their first frame: =awaiting_confirmation= never animates, and a spinner's colour and inline role tags are never applied
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 56b0a9b1b
+  :area: crates/ah-tui/src/view/agent_session_view.rs (unconfirmed input card), crates/ah-tui/src/view/dashboard_view.rs (=idle_pause=), crates/ah-tui/src/view/card_rendering.rs (=format_user_input_card_content=), crates/ah-tui/src/theme.rs (=Spinner=)
+  :spec: specs/TUI-Color-Theme.md § Spinners (Structure, Theme Overrides, Standard Spinners, Theme Configuration)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  =Theme= parses spinners as the spec describes (=Spinner= with frames,
+  per-frame durations, an interval and a colour; =current_frame(elapsed)=
+  cycles them; =theme.rs:39-100@56b0a9b1b=), but the two places that draw one
+  use only the text of a frame:
+
+  - The Agent Activity view's unconfirmed user input
+    (=crates/ah-tui/src/view/agent_session_view.rs:980-985@56b0a9b1b=):
+
+    #+begin_example
+    if let Some(spinner) = theme.spinners.get("awaiting_confirmation") {
+        let frame = spinner.current_frame(std::time::Duration::ZERO);
+        format!("{content}  {}", frame.text)
+    #+end_example
+
+    The elapsed time is always zero, so it always shows the first frame
+    (=⠋=); the frame is appended to the card text, so it takes the card's
+    style, not the spinner's colour (=color:muted=); and a frame's inline tags
+    such as ={error}x{muted}y= would be drawn literally, braces included.
+    Nothing parses those tags; =strip_color_tags= (=theme.rs:103=) is used only
+    to measure width.
+  - The dashboard's =idle_pause= (=dashboard_view.rs:1091-1098=) takes
+    =current_frame(now).text= and colours it with the card state's colour, not
+    the spinner's.
+  - =format_user_input_card_content= (=card_rendering.rs:877-893=) appends a
+    fixed ="  ..."= and does not use the spinner at all, its comment saying "The
+    actual spinner animation is handled by the spinner system in the theme".
+  - =Spinner= has no =Alt= text, and no setting turns animations off.
+
+* Expected
+
+  =specs/TUI-Color-Theme.md:120@56b0a9b1b=: "Spinners are animated indicators
+  [...] defined by a named sequence of characters (frames), a color, and a
+  timing interval." =:127-130=: "Frames: A sequence of frames to be drawn
+  cyclically [...] Inline Colors: The text string supports inline semantic
+  color tags in the format ={role}= [...] These tags map to the corresponding
+  theme colors." "Color: The default semantic color role used for the spinner
+  if no inline color is specified." =:141-148= (=awaiting_confirmation=):
+  braille frames, 80 ms, =color:muted=, Alt =...=.
+
+* Evidence
+
+  Found by reading code at 56b0a9b1b; nothing was run. Inferred from code, not
+  measured.
+
+  - =rg -n 'spinners\.get|current_frame' crates/ah-tui/src= finds the two draw
+    sites above and the =Spinner= tests in =theme.rs=.
+  - Not part of this record: the Alt text as a localized =tui= message, which
+    Localization.md marks planned as a whole.
+
+* Related
+
+  - issues/2026-12-11-a-tui-theme-file-that-uses-the-role-names-tui-color-theme-md-lists-changes-nothing.org
+  - specs/Agent-Activity-TUI-PRD.md (the unconfirmed input card's spinner indicator)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  What would demonstrate it: a TestBackend render test in
+  =crates/ah-tui/tests/agent_session/= that shows an unconfirmed user input
+  card at two instants 80 ms apart (driving the view's clock) and asserts that
+  the indicator cell changes from =⠋= to =⠙= and is drawn in the theme's
+  =muted= colour; today both renders show =⠋= in the card's text colour. A
+  second render with a theme file whose =awaiting_confirmation= frames are
+  =["{error}x"]= asserts a red =x= and no =}= in the buffer. Control: the
+  dashboard's =idle_pause= indicator, which takes =current_frame(now)=, does
+  change frame between the same two instants, so the clock drive works.
+  Platform independent.

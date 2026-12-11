@@ -1,0 +1,49 @@
+#+TITLE: The log-file-sources and [log-level-by-component] config keys and the AH_LOG variable are specified but not implemented
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-logging/src/logging_config.rs= (=LoggingConfig=)
+  :severity: low
+  :classification: MISSING
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =LoggingConfig= (crates/ah-logging/src/logging_config.rs:13-26@0abed1535a) has only
+  =log-level=, =log-format=, =log-dir= and =log-file=; it is flattened into the CLI =Config=
+  (crates/ah-cli/src/config.rs:121@0abed1535a). =git grep -n 'log-file-sources\|log-level-by-component\|log_file_sources\|log_level_by_component\|"AH_LOG"' origin/agents -- crates=
+  finds nothing. An unknown key in the TOML is ignored, so a user's
+  =[log-level-by-component]= table has no effect and no error.
+
+* Expected
+
+  specs/Logging-Guidelines.md@0abed1535a:
+  - :697-705 (§ Configuration File): =log-file-sources = false  # Include file:line in development=
+    and =[log-level-by-component] ah_core = "debug" ah_agents = "warn"=;
+  - :244 (§ Environment Variables): "`AH_LOG`: Agent Harbor specific log configuration
+    (deprecated, prefer `RUST_LOG`)".
+
+  Either implement them or remove them from the spec (=AH_LOG= is described as deprecated
+  already, and only specs/Scenario-Format.md:210 mentions it elsewhere).
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged at 61eecd26de (re-checked at 61eecd26de; code read,
+  not run). No test covers these keys.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a test in =crates/ah-cli/tests= that puts
+  =[log-level-by-component]= with =ah_core = "debug"= in config.toml, runs an =ah= command at the
+  default level, and expects =ah_core= DEBUG records in the log while other targets stay at the
+  default level. It fails today: no =ah_core= DEBUG records appear. Control: the same command
+  with =--log-level debug= writes =ah_core= DEBUG records today. A second case sets
+  =log-file-sources = true= and expects =file:line= in each record. If the keys are instead
+  removed from the spec, no test is owed.

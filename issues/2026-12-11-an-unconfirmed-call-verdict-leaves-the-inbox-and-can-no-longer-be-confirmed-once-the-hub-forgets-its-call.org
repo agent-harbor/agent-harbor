@@ -1,0 +1,94 @@
+#+TITLE: An unconfirmed call verdict leaves the inbox, and can no longer be confirmed, once the hub forgets its call: at a restart, or after 64 later calls end
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b7b7b366b
+  :area: crates/ah-rest-server/src/voice_engine.rs (=ENDED_CALLS_KEPT=, =forget_ended=, =verdicts_to_confirm=, =call=); crates/ah-rest-server/src/inbox.rs (=caller_call_verdicts=); crates/ah-rest-server/src/handlers/voice_engine_calls.rs (=answer_verdict=)
+  :spec: specs/Voice-Channel.md § The Prepared Call ("How it ends"), § The Inbox Voice Mode; specs/Inbox-Prioritization.md § Inbox Items (=call_verdict=)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  A call's verdicts live only on the answered call the hub holds in memory
+  (=EngineCall::verdicts=). When a call ends, =forget_ended= queues it, and once
+  more than =ENDED_CALLS_KEPT= (64) ended calls are queued the oldest is
+  removed from the hub's calls (=voice_engine.rs:50=, =681-692@b7b7b366b=). The
+  queue is one for the whole hub, not one per organization. A restart empties
+  it.
+
+  Everything that acts on a verdict reads that map:
+
+  - the =call_verdict= inbox items come from =verdicts_to_confirm=, which walks
+    the calls in memory (=voice_engine.rs:518-537@b7b7b366b=;
+    =inbox.rs:2001-2016@b7b7b366b=);
+  - =POST /api/v1/voice/calls/{callId}/verdicts/{n}= finds the call with
+    =engine.call(...)= and answers =404= "no such call" when it is gone
+    (=handlers/voice_engine_calls.rs:224-232@b7b7b366b=).
+
+  So a verdict the user has not yet confirmed drops out of the inbox at the
+  next restart, or after 64 more calls end anywhere on the hub, and from then
+  on cannot be confirmed or discarded: the confirm is =404=, and the decision is
+  never relayed to the call's origin. The call record keeps the verdict with
+  state =to_confirm= (=call_records.rs=), so the call history still shows a
+  verdict waiting for a confirm that no route accepts. The call records were
+  made durable "so it survives a restart"; the verdict's review was not.
+
+* Expected
+
+  =specs/Inbox-Prioritization.md:180-183@b7b7b366b=: "A *call verdict to
+  confirm* (=call_verdict=) is the verdict of a call that the user has not yet
+  confirmed or discarded"; =:207=: "It leaves the inbox when it is confirmed
+  or discarded, on any surface."
+
+  =specs/Voice-Channel.md:1100@b7b7b366b=: "A verdict left unconfirmed stays an
+  inbox item, "A verdict to confirm"." =:159-161=: "The hub keeps every
+  call's record (its outcome, duration, decisions, and verdicts with their
+  states) in its own store, so it survives a restart; the call history reads
+  it". =:166-167=: "the user confirms the verdict, and only then does the
+  Manager relay the decision".
+
+  REST-Service/API.md (=GET /api/v1/voice/call-records=) says only that "A
+  verdict answered after the hub forgot its call is not recorded"; it does not
+  say the verdict can then no longer be answered or that it leaves the inbox.
+
+  Proposed: the inbox's =call_verdict= items and the confirm and discard
+  routes read the verdict from the call records, so an unconfirmed verdict
+  stays answerable across a restart and past the in-memory window.
+
+* Evidence
+
+  Found by reading code at b7b7b366b; nothing was built or run.
+
+  - Code read: =voice_engine.rs:40-55=, =505-547=, =640-692=, =860-873=;
+    =inbox.rs:2001-2040=; =handlers/voice_engine_calls.rs:222-250=;
+    =call_records.rs:1-80=.
+  - =vcp_1e_call_records_outlive_a_restart= (=tests/voice_engine_bridge.rs:1339=)
+    checks that the record survives a restart; no test answers a verdict, or
+    lists the inbox, after one.
+  - Inferred from code, not measured.
+
+* Related
+
+  - issues/2026-12-11-a-confirmed-call-verdict-whose-origin-is-a-session-never-reaches-the-sessions-owning-manager.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction: take a call through to a written verdict and leave it
+  unconfirmed; restart the hub. =GET /api/v1/inbox= no longer lists
+  =verdict:<callId>=, =POST /api/v1/voice/calls/<callId>/verdicts/1= with
+  =confirm= answers =404=, and =GET /api/v1/voice/call-records= still shows the
+  verdict as =to_confirm=.
+
+  Test idea: extend =vcp_1e_call_records_outlive_a_restart= to list the inbox
+  on the restarted hub and assert that =verdict:<callId>= is still listed,
+  then confirm the verdict and assert =200= and a =confirmed= record; and a
+  second case that ends 65 scripted calls and asserts the same for the first
+  one's verdict. Control: the same confirm before the restart answers =200=
+  today.

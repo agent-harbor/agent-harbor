@@ -1,0 +1,59 @@
+#+TITLE: Scheduled-Tasks.md says no jitter cap is enforced, and also that REST rejects jitter above the cap
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Scheduled-Tasks.md, crates/ah-scheduled-tasks-parser/src/next_fire.rs (DEFAULT_JITTER_CAP_SECS, check_jitter)
+  :spec: =specs/Scheduled-Tasks.md= "Relationship to existing systems" and "Jitter"
+  :severity: low
+  :kind: contradiction
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  The code enforces a fixed cap. =DEFAULT_JITTER_CAP_SECS= is 3600
+  (=crates/ah-scheduled-tasks-parser/src/next_fire.rs:77@421bab188b=).
+  =check_jitter= (same file) refuses a larger value. The REST surface calls it
+  on create, =PATCH=, =resume= and =validate-schedule=
+  (=crates/ah-rest-server/src/handlers/scheduled_tasks.rs:97= and =:807@421bab188b=)
+  and answers =400 scheduled_task_schedule_invalid=. No configuration key
+  overrides the cap.
+
+* Expected
+  The spec says two different things:
+
+  - =specs/Scheduled-Tasks.md:109@421bab188b= ("Relationship to existing
+    systems", Configuration row): "No =scheduled_tasks.*= key exists today; the
+    lateness threshold is fixed at 300 s and no jitter cap is enforced."
+  - =specs/Scheduled-Tasks.md:383-386@421bab188b= ("Jitter"):
+    "implementations cap =jitter_secs= at a host-config limit (default 3600)
+    ... Larger values are rejected at the REST layer."
+
+  The code matches the "Jitter" section on the 3600 default, though the cap is
+  a constant, not host config. Line 109 should say that the cap is fixed at
+  3600 s, as it does for the lateness threshold.
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+  =POST /api/v1/scheduled-tasks/validate-schedule= with
+  ={"schedule": {"trigger": {"kind": "cron", "expression": "0 * * * *"}, "jitter_secs": 3601}}=
+  answers =400= with ="kind": "JitterTooLarge"=. Line 109 says that would be
+  accepted.
+
+* Related
+  =issues/2026-11-30-the-scheduler-has-no-skip-misfire-policy-and-reconciles-missed-fires-only-at-startup.org=
+  records that the cap is not bounded by the shortest base-fire interval. That
+  is a different gap. No issue records this contradiction. Searched =issues/=
+  and the audit-claim ledger for "jitter".
+
+* Confirmation
+  Not yet confirmed. A doc check that =specs/Scheduled-Tasks.md:109= no
+  longer says "no jitter cap is enforced" while =check_jitter= exists, backed
+  by a REST test: =validate-schedule= with =jitter_secs: 3601= answers =400=
+  =JitterTooLarge=, contradicting line 109. Control: the same request with
+  =jitter_secs: 3600= is accepted, so the rejection is the cap and not the
+  rest of the schedule.

@@ -55,3 +55,17 @@
     CLI needs to load rules (and then running the row), or, if the CLI loads
     rules only on a condition Agent Harbor cannot control, reporting the
     rule accordingly.
+  - 2026-12-10 (arch, agy 1.5.18, against the stand-in with a dummy
+    sign-in, under =--home-isolation host=): agy also leaves out a rule
+    delivered to the workspace's =.agents/rules/house-style.md= and the
+    workspace =AGENTS.md=; its system instruction has no rules or AGENTS.md
+    section at all. The stand-in answers =listExperiments= with
+    ={"experimentIds":[]}= and =fetchAdminControls= with ={}=; the binary's
+    experiment keys include =WAVE_8_RULES_ENABLED= (and
+    =WAVE_8_KNOWLEDGE_ENABLED=), a candidate gate, not measured.
+  - One run on the operator's real Google login was approved (2026-12-10,
+    relayed by sac-mgr) on condition that no credential is stored. It was not
+    made: agy keeps its login only in the token file in the operator's home,
+    so the run had to be a host-home launch, and the capture writes request
+    heads with their =Authorization= bearer unredacted
+    (=issues/2026-12-10-the-captures-plaintext-request-heads-record-authorization-headers-verbatim.org=).

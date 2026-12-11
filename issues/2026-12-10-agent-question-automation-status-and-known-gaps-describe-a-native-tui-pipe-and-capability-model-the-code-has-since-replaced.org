@@ -1,0 +1,108 @@
+#+TITLE: Agent-Question-Automation's "Status & Known Gaps" and code map describe a native-TUI pipe and capability model the code has since replaced
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Question-Automation.md, crates/ah-agents/src/pty_running_agent.rs, crates/ah-tui/src/native_tui_question_pipe.rs, crates/ah-scenario-format/src/agent_question/capabilities.rs, webui/shared/src/components/task-details/cards/AgentQuestionCard.tsx
+  :kind: stale
+  :severity: medium
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Question-Automation.md vs ah-agents / ah-tui / ah-scenario-format / webui
+  :END:
+
+* Observed
+  The spec's "read this first" section states as current fact a state of the
+  tree that no longer holds, and its own later sections already contradict it.
+
+  1. =specs/Agent-Question-Automation.md= § "Gap 1 — real-agent coverage is
+     ACP-only", lines 49-73@0abed1535a: the recognizer/driver are "pure
+     functions with ZERO production callers"; =PtyRunningAgent= "does **not**
+     emulate a vt100 screen ... does **not** call =recognize()=";
+     =respond_to_permission= "returns =NotSupported= (\"permission responses
+     require keystroke macros (TODO)\")"; the native-TUI matrices "contain
+     **zero =agentQuestion= scenarios**"; "when a real agent asks a question
+     in native TUI, Agent Harbor does nothing ... true for **every** agent."
+     The same claim is repeated in § "Third-Party-Agent TUI Question Model",
+     line 1168@0abed1535a ("Not yet wired to production").
+
+     Code at 0abed1535a:
+     - =crates/ah-agents/src/pty_running_agent.rs= section "Native-TUI question
+       pipe (Agent-Question-Automation M12)" (line 522) and =park_question=
+       (line 594) call =native_tui_question::recognize_from_bytes=;
+       =respond_to_permission= (line 1294) parks and drives the prompt; it
+       returns =NotSupported= only without a =QuestionAgent= identity.
+     - =crates/ah-tui/src/native_tui_question_pipe.rs= (=RecorderQuestionPipe=,
+       calls =recognize_from_bytes= at lines 432, 517) is constructed in
+       production by =crates/ah-tui/src/record.rs:13476=,
+       =crates/ah-tui/src/passthrough_control_bridge.rs:1027= and
+       =crates/ah-tui/src/record/passthrough_questions.rs:112=.
+     - =tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs=
+       has 30 matches of =agent_?question= (rg -c -i), and
+       =crates/ah-cli/tests/remote_agent_matrix.rs= 18.
+     - The spec's own § "Answering a permission gate" (line ~352, "✓ Built
+       (2026-11-24)") and AQA-AREQ1 describe the recorder pipe recognizing,
+       driving and confirming native questions.
+
+  2. § "Gap 2 — the capability model is aligned to the wrong agent set",
+     lines 84-110@0abed1535a: =QuestionAgent= "models ... **Cline**,
+     **Continue**, **Aider**", "**omits** ... **Copilot**, **Qwen**,
+     **Cursor**, **Amp**", fixtures "exist for only **5** agents".
+     Code: =crates/ah-scenario-format/src/agent_question/capabilities.rs=
+     =enum QuestionAgent= (line 52) has Claude, Gemini, Codex, Grok, OpenCode,
+     Goose, Copilot, Qwen, Cursor, Amp, AntiGravity, Zcode, MinimaxCode; its
+     doc (line 47) says Cline/Continue/Aider are "deliberately NOT modeled".
+     =agent-requests/= holds amp, claude-code, codex, copilot, gemini,
+     gemini-cli, goose, grok, minimax-code, muse, opencode, qwen, zcode.
+     =milestones/Agent-Question-Automation.milestones.org= M13 (the
+     realignment) is =:status: completed=.
+
+  3. AQA-AREQ3, line 762@0abed1535a: "☐ Not built: a =question_not_held= or
+     =session_closed= refusal should also close the card's input ... today
+     the card stays answerable for every reason." Code:
+     =webui/shared/src/lib/agent-prompt.ts= =refusalClosesPrompt= (line 111)
+     returns true for exactly those two reasons and
+     =webui/shared/src/components/task-details/cards/AgentQuestionCard.tsx=
+     line 212 calls =setClosed(true)= on them.
+
+  4. § "Implementation", line 1307@0abed1535a lists =crates/ah-workflows=
+     ("Workflow execution graphs and automated plan resolver"). That crate
+     (=src/lib.rs=: workflow =/command= expansion and the =/plan= resolver)
+     has no question code (=rg -l question crates/ah-workflows/src= finds
+     nothing). The section omits the crates that implement the spec:
+     =ah-scenario-format/src/agent_question/=, =ah-agents/src/native_tui_question.rs=,
+     =ah-tui/src/native_tui_question_pipe.rs=,
+     =ah-rest-server/src/handlers/session_question_answer.rs=,
+     =ah-rest-server/src/blocking_question_bridge.rs=,
+     =ah-domain-types/src/task.rs= (=AutoAnswerCategory=),
+     =ah-cli/src/auto_answer.rs=.
+
+* Expected
+  The status section is labelled "read this first" so that nobody mistakes
+  the state of the feature; it should say what is built and what is not
+  (today: the pipe is wired and M12/M14/M15 are in progress, M13 is done),
+  and the code map should name the crates that hold the feature.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read: the spec
+  sections above, the milestone file's M12-M15 headers, and the code files
+  cited (searches: =rg -n 'recognize|native_tui_question' crates/ah-agents/src/pty_running_agent.rs=,
+  =rg -n 'RecorderQuestionPipe' crates --glob '!**/tests/**'=,
+  =rg -n 'enum QuestionAgent' -A30 crates/ah-scenario-format/src/agent_question/=,
+  =rg -n refusalClosesPrompt webui=).
+
+* Suggested direction
+  Fix the spec: rewrite "Status & Known Gaps" to the current state (keep
+  Gap 3, which is measured in Agent-Prompt-Parity.md), drop the "Not yet
+  wired" note, remove the AREQ3 "Not built" marker, and replace the
+  Implementation list.
+
+* Related
+  milestones/Agent-Question-Automation.milestones.org (M12, M13, M14, M15);
+  specs/Agent-Prompt-Parity.md.
+
+* Confirmation
+  Not yet confirmed. A doc check, no runtime test: grep the spec for "ZERO
+  production callers" and "aligned to the wrong agent set" and compare with
+  =rg -n 'RecorderQuestionPipe::new' crates/ah-tui/src= (expect at least one
+  non-test hit) and with =QuestionAgent::ALL= (expect Copilot, Qwen, Cursor,
+  Amp present; Cline, Continue, Aider absent). Any platform.

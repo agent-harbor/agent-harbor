@@ -1,0 +1,48 @@
+#+TITLE: A granted =intent.open-page= from an Extension is always answered =unavailable=, with a reason that names the completed M9h as not built
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-rest-server/src/plugin_intents.rs= (=decide=, =viewer_intent=)
+  :severity: medium
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  In =decide= (crates/ah-rest-server/src/plugin_intents.rs@0abed1535a), a =Decision::Run=
+  has a dispatch only for an account switch (:319-343) and for forms =viewer_intent=
+  maps (:353-401). =viewer_intent= (:190-205) maps only =SessionPopup= and
+  =AccountSwitch=; =OpenPage= returns =None=. A granted open-page link therefore falls to
+  the catch-all (:402-410), answered =INTENT_ERROR_UNAVAILABLE= with "holds {capability},
+  but the intent is not about the session its viewer shows, which needs the any path (M9h,
+  not built yet)". M9h is =completed=
+  (milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org:1530-1532), and a page link
+  is not about a session. The module doc (:29-32) records that "every other granted form
+  ... has [no] delivery path from a hosted plugin yet".
+
+* Expected
+
+  specs/Intents.md:184@0abed1535a (§ Deciding table): Open a page, "=extension= with the
+  grant: runs"; INT-AREQ3. (A granted =input-command/prepare= being =unavailable= is
+  allowed by § Prepare an input command; open-page is not.)
+
+* Evidence
+
+  Code reading at 0abed1535a, re-checked at 61eecd26de, unchanged (code read, not run). No test covers
+  a granted open-page intent.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a test in =crates/ah-rest-server/tests=
+  that grants a plugin =intent.open-page= with =targets: ["task"]=, runs
+  =agent-harbor://task/<id>= from the plugin and asserts the answer is =ok= and the page
+  opens. It fails today: the answer is =unavailable=, with the "M9h, not built yet" reason.
+  Control: the same plugin granted an account switch for the session its viewer shows gets
+  that intent dispatched.

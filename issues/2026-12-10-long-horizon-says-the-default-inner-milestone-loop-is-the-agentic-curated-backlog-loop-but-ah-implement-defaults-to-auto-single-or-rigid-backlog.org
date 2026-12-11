@@ -1,0 +1,66 @@
+#+TITLE: Long-Horizon-Task-Execution.md says the default inner milestone loop is the agentic curated-backlog loop and that auto sends every non-small milestone to it, while ai-workflow.md, Milestones-Files.md and ah implement send only large milestones to the rigid backlog loop
+# cspell:ignore LHTE
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/Long-Horizon-Task-Execution.md= §Axis B, =crates/ah-cli/src/implement.rs= (=MilestoneStrategy=, =build_loop_driver_args= auto resolution), =packages/loop-driver/src/milestone-strategy.ts=
+  :severity: medium
+  :classification: CONTRADICTS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =MilestoneStrategy= (crates/ah-cli/src/implement.rs:63-69@0abed1535a) has three
+  values, =Single=, =Backlog= and =Auto=; =--milestone-strategy= defaults to =auto=
+  (:130). The auto resolution in =build_loop_driver_args= (:1928-1932) is
+  =MilestoneStrategy::Auto => milestone_complexity == Some("large")=: only a
+  =large= milestone gets the backlog loop; =small=, =medium= and an absent
+  =:complexity:= get single-shot. packages/loop-driver/src/milestone-strategy.ts:10-11,
+  :38-39 resolves =auto= the same way. =backlog= is the fixed TypeScript curated-backlog
+  loop driven by the loop driver. No =--milestone-strategy= value selects an agent
+  that curates the milestone backlog itself; =agentic-backlog= is refused by clap.
+
+* Expected
+
+  The specs disagree:
+
+  - specs/Long-Horizon-Task-Execution.md:1188@0abed1535a (§Axis B — Inner
+    Per-Milestone Loop): "*agentic curated-backlog loop (default)* — the milestone
+    is handed to an *agent* ...". :1212-1215: "=--milestone-strategy auto= selects
+    among these from the milestone's optional =:complexity:= property ...:
+    trivial/small → single-shot; otherwise → the agentic curated-backlog loop."
+  - specs/CLI/ai-workflow.md:777-796@0abed1535a: =auto= "(default) pick from the
+    milestone's :complexity: property (=large= -> backlog, otherwise single)", and
+    "NOT ACCEPTED TODAY: =agentic-backlog=".
+  - specs/Milestones-Files.md:400, :404-411@0abed1535a (symlink to
+    ah-lib/specs/Milestones-Files.md): =:complexity:= is one of =small=, =medium=,
+    =large= (no =trivial=); =large= → curated-backlog loop; "=medium= is treated as
+    =small=".
+
+  The code follows ai-workflow.md and Milestones-Files.md. LHTE §Axis B must state
+  the shipped default and auto mapping (and mark the agentic inner loop as not
+  accepted), or the code must change to match it.
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged when re-checked at 455b516656 (code read, not run;
+  no diff to implement.rs, packages/loop-driver/ or the three specs). implement.rs unit tests
+  cover =auto= with =large=, matching ai-workflow.md.
+
+* Related
+
+  - specs/CLI/ai-workflow.md:790-796 records porting =agentic-backlog= to ah-lib as an
+    open item under M10 of ah-workflow-commands.milestones.org; LHTE was not updated
+    to match.
+
+* Confirmation
+
+  Not yet confirmed. Reproduction that would show the behaviour LHTE expects: =ah implement
+  --dry-run= on a plan whose first milestone has =:complexity: medium= prints "Milestone
+  strategy: auto" and forwards the agentic curated-backlog inner loop. Today it forwards a
+  single-shot inner loop. Control: the same dry run on a milestone with =:complexity: large=
+  forwards the backlog loop, which passes today. The specs disagree, so which one governs must
+  be chosen first; the code follows ai-workflow.md and Milestones-Files.md.

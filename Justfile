@@ -684,9 +684,10 @@ test-nixos-hub-pg-failover:
 
 # The hub database's backups (FHA-M6): LUKS volumes, an encrypted SFTP
 # repository, the restore drill, and a point-in-time restore behind the
-# restore-barrier hook (t_hub_pg_backup_restore).
+# restore barrier, raised and obeyed by the locally built `ah` (build it
+# first; t_hub_pg_backup_restore, Durable-HA M20).
 test-nixos-hub-pg-backup-restore:
-    {{nix}} build -L ".#checks.$({{nix}} eval --impure --expr builtins.currentSystem --raw).ah-hub-pg-backup-restore-test"
+    {{root-dir}}/tests/nix-nixos-hub-pg-backup-restore/run-hub-pg-backup-restore-test.sh
 
 # The hub database modules without a VM: their evaluation and refusals, and
 # the alert rules' promtool unit tests (FHA-M6).
@@ -5166,6 +5167,12 @@ test-release-repo-package-names:
 # repository is only built from the release's own package files.
 test-release-linux-repo-packages:
     @"{{root-dir}}/tests/release-linux-repo-packages-test"
+
+# Validate that the YUM repository signs every .rpm with the release key and
+# refuses one that is unsigned or signed with another key (specs/Packaging.md,
+# "RPM package signatures"). Throwaway keys; real nFPM, rpmsign and createrepo_c.
+test-yum-repo-rpm-signing:
+    @"{{root-dir}}/tests/yum-repo-rpm-signing-test"
 
 # Validate that the release bundles only agent-harbor-fs with the Nix bundler
 # and that its 2 GiB asset guard fails instead of moving a file (BPP-M2n).

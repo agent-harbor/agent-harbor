@@ -1,0 +1,99 @@
+#+TITLE: On a multi-tenant server, any authenticated member can rewrite the server host's tool selections and onboarding state, because only two of the /api/onboard write routes carry the single-user-only guard
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-rest-server/src/handlers/onboard.rs (=select_tools=, =complete=, =enable_fskit=, =set_mode=, =import_credentials=, =reauth_provider=), crates/ah-rest-server/src/server.rs (=onboard_routes=)
+  :kind: divergence
+  :severity: medium
+  :class: security
+  :source: audit-ah-misc-p6, out-of-scope ledger note verified by audit-mgr, 2026-12-10
+  :spec: specs/REST-Service/API.md § Onboarding (/api/onboard/*); specs/Account-Onboarding.md
+  :END:
+
+* Observed
+
+  =crates/ah-rest-server/src/server.rs:4176-4212@3f2dea326c= builds
+  =onboard_routes=, and =:4249= mounts them at =/api= on every server,
+  hosted or not. They are not tenant-exempt
+  (=middleware/tenant.rs:636-…=), so any authenticated member of any
+  organization reaches them.
+
+  =handlers/onboard.rs:302-310@3f2dea326c= defines
+  =ensure_local_browser_profile_onboarding=, which refuses in
+  =DeploymentMode::MultiTenant=. Only =get_browser_profiles= (=:930=) and
+  =migrate_cookies= (=:972=) call it. The other write handlers have no
+  such guard and no caller or role check, and they act on the server
+  HOST, not the caller's organization:
+  - =select_tools= (=:771-…=): =persist_selections_at(user_config_path(), …)=
+    rewrites the server user's config file;
+  - =complete= (=:1025=): =ah_core::onboard::mark_onboarding_completed()=;
+  - =enable_fskit= (=:1048=): enables the host's FSKit extension (macOS);
+  - =set_mode= (=:684=), =import_credentials= (=:836=), =reauth_provider=
+    (=:877=): go through the injected =OnboardingBackend=. The standalone
+    server wires none (=dependencies.rs:6495= =onboarding: None=, so they
+    return 501 there); only the local daemon wires one
+    (=ah-cli/src/daemon/runtime.rs:2711=).
+
+  Severity: medium. A missing multi-tenant guard on host-global writes:
+  a member of one organization changes the server host's configuration
+  that every organization shares.
+
+* Expected
+
+  =specs/REST-Service/API.md:9552@3f2dea326c=: the onboarding flow is the
+  host's "one-time setup wizard". It "persists the resulting
+  configuration" for the machine's user. On a multi-tenant server no
+  tenant member may change the host's configuration. The guard that two
+  of the routes already apply must cover every write route, or the
+  routes must not be mounted in multi-tenant mode.
+
+* Evidence
+
+  Found by reading code and spec at 3f2dea326c; nothing was run. The
+  finding came from an out-of-scope note in the audit-ah-misc-p6 ledger
+  and was verified by reading at landing-mgr's request.
+
+  Chain: =server.rs:4176-4212,4249= (mounted unconditionally) →
+  =tenant.rs:636= (not exempt, so any tenant principal passes) →
+  =onboard.rs:771= =select_tools= / =:1025= =complete= (no
+  =ensure_local_browser_profile_onboarding=, unlike =:930,:972=) →
+  host config writes.
+
+  At the current origin/agents (021fbcf905) =onboard.rs= is unchanged
+  (the guard is still called only at =:930= and =:972=), and
+  =onboard_routes= is built at =server.rs:4181= and nested at =:4254=.
+
+* Suggested direction
+
+  Apply =ensure_local_browser_profile_onboarding= (renamed to a general
+  single-user guard) to every =/api/onboard= write route, or mount
+  =onboard_routes= only when =deployment_mode= is single-user. Add the
+  rule to =REST-Service/API.md= § Onboarding (Proposed).
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A REST test in =crates/ah-rest-server/tests/= (beside
+  =onboard_api_test.rs=) builds the router with =deployment_mode =
+  multi-tenant=, two organizations, and the server user's config path
+  pointed at a temporary directory. It asserts the expected behaviour, so
+  it fails today and passes once fixed:
+
+  - a member's =POST /api/onboard/select-tools= is refused with =403= and
+    the same message as the browser-profile routes, and the config file
+    (=ah_core::onboard::user_config_path()=) is unchanged;
+  - a member's =POST /api/onboard/complete= is refused and the host's
+    onboarding marker is not set;
+  - =enable_fskit=, =set_mode=, =import_credentials= and =reauth_provider=
+    are refused the same way.
+
+  Control: in single-user mode the same requests succeed. Mutation:
+  dropping the guard call from =select_tools= must turn the test red.

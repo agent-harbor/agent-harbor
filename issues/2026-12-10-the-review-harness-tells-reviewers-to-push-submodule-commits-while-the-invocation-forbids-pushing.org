@@ -1,0 +1,59 @@
+#+TITLE: The review harness tells reviewers to push submodule commits while the same prompt forbids pushing
+# cspell:ignore gitlinks
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2ca
+  :area: =ah-lib/review-agents/Shared-Review-Harness.md= (§ COMMIT, submodule bullet), =ah-lib/loops/review-prompts.ts= (=mergePolicyParagraph=)
+  :spec: =specs/Code-Review-Agents/Shared-Review-Harness.md= § OPERATIONAL PROTOCOL step 4; =specs/Code-Review-Agents/Code-Review-Agents-Overview.md= § Usage
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-cra, spec-vs-implementation audit of specs/Code-Review-Agents, 2026-12-10
+  :END:
+
+* Observed
+
+  =composeReviewerPrompt= (ah-lib/loops/review-prompts.ts:467-495@70a2eb2ca)
+  joins the harness and the invocation context into one prompt. The harness
+  says, at Shared-Review-Harness.md:38@70a2eb2ca: "Either push the submodule
+  commit to a submodule remote and then commit the updated pointer, or keep
+  your change inside the superproject". The invocation context says, for both
+  merge policies (=mergePolicyParagraph=, review-prompts.ts:187-200@70a2eb2ca):
+  "Do not push changes yourself."
+
+  Severity: low. The reviewer gets contradictory instructions, and the one
+  that wins publishes to a remote from a review sandbox.
+
+* Expected
+
+  Code-Review-Agents-Overview.md:163-164@70a2eb2ca: "These are coordinator
+  policies; reviewers must not push from their own workspaces." The supervisor
+  already refuses an unpublished submodule pointer (merge.rs:1543
+  =ensure_reviewer_gitlinks_published=).
+
+  Proposed: drop the "push the submodule commit" option from the harness. A
+  reviewer whose fix needs a submodule change keeps it out of the gitlink and
+  reports it as a blocking issue or warning, naming the submodule commit
+  needed. If pushing a submodule is meant to be allowed, the Overview's "must
+  not push" and the invocation text should name that one exception
+  explicitly.
+
+* Evidence
+
+  Found by reading code at 70a2eb2ca; nothing was run.
+
+  - =git show 70a2eb2ca:ah-lib/review-agents/Shared-Review-Harness.md | sed -n 38p=
+  - =git show 70a2eb2ca:ah-lib/loops/review-prompts.ts | sed -n 187,200p=
+
+* Related
+
+  - c59e716e4d fix(review)!: refuse to merge or push an unpublished submodule pointer (added the harness bullet)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea: a composed reviewer prompt (ah-lib/tests/review-prompts.test.ts)
+    must not contain both "Do not push" and "push the submodule commit".

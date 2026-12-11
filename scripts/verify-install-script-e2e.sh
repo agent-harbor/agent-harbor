@@ -25,7 +25,7 @@
 #   -h, --help              Show this help message
 #
 # Supported Distros:
-#   ubuntu:24.04, ubuntu:22.04, debian:12, debian:11
+#   ubuntu:24.04, ubuntu:22.04, debian:12
 #   fedora:40, fedora:41, rockylinux:9, almalinux:9
 #   archlinux:latest
 #   alpine:latest
@@ -53,7 +53,7 @@ SKIP_WEBUI=false
 TEST_ALL=false
 
 # Supported distros grouped by package manager
-DEBIAN_DISTROS=("ubuntu:24.04" "ubuntu:22.04" "debian:12" "debian:11")
+DEBIAN_DISTROS=("ubuntu:24.04" "ubuntu:22.04" "debian:12")
 RHEL_DISTROS=("fedora:40" "fedora:41" "rockylinux:9" "almalinux:9")
 ARCH_DISTROS=("archlinux:latest")
 ALPINE_DISTROS=("alpine:latest")
