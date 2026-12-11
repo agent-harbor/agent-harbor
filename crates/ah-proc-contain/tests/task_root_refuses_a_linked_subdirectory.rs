@@ -609,3 +609,45 @@ fn a_link_inside_the_repository_is_admitted_only_where_the_kernel_shows_it_stays
         },
     );
 }
+
+/// A child started through the task root runs in the directory that was
+/// checked, even when an earlier agent swaps the checked path for a link out
+/// of the repository between the check and the start.
+#[test]
+fn a_child_starts_in_the_checked_directory_after_its_path_is_swapped_for_a_link() {
+    logged(
+        "a_child_starts_in_the_checked_directory_after_its_path_is_swapped_for_a_link",
+        |log| {
+            let layout = Layout::new()?;
+            let src = layout.repo.join("src");
+            let root =
+                resolve_task_root(&layout.repo, &src).map_err(|e| format!("resolve: {e}"))?;
+            // The swap: the checked directory moves aside, and its name
+            // becomes a link to the directory outside the repository.
+            let moved = layout.repo.join("src-checked");
+            std::fs::rename(&src, &moved).map_err(|e| format!("rename: {e}"))?;
+            layout.plant_link("src", &layout.outside)?;
+            let mut command = std::process::Command::new("pwd");
+            command.arg("-P");
+            root.set_child_directory(&mut command)
+                .map_err(|e| format!("set_child_directory: {e}"))?;
+            // #681: not `Command::output`.
+            let output = ah_process_output::ReliableOutput::reliable_output(&mut command)
+                .map_err(|e| format!("spawn pwd: {e}"))?;
+            let printed = String::from_utf8_lossy(&output.stdout).trim_end().to_owned();
+            log.record(format!("child pwd -P: {printed} ({})", output.status));
+            if !output.status.success() {
+                return Err(format!("pwd -P failed: {}", output.status));
+            }
+            if Path::new(&printed) != moved {
+                return Err(format!(
+                    "the child started in {printed}, not in the checked directory {} \
+                     (the link to {} decided where the child runs)",
+                    moved.display(),
+                    layout.outside.display()
+                ));
+            }
+            Ok(())
+        },
+    );
+}

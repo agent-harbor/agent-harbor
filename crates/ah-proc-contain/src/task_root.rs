@@ -120,6 +120,39 @@ impl TaskRoot {
         use std::os::fd::AsFd as _;
         self.directory.as_fd()
     }
+
+    /// Make `command`'s child start in the directory this task root holds
+    /// open, not in whatever [`Self::path`] names when the child starts. The
+    /// child calls `fchdir(2)` on a duplicate of [`Self::directory`] after
+    /// any `Command::current_dir` and before `exec`, so a link an earlier
+    /// agent puts at the path between the check and the start does not move
+    /// the child out of the repository.
+    ///
+    /// <https://pubs.opengroup.org/onlinepubs/9799919799/functions/fchdir.html>
+    ///
+    /// # Errors
+    ///
+    /// The held descriptor cannot be duplicated. A failing `fchdir` in the
+    /// child fails the spawn.
+    #[cfg(unix)]
+    pub fn set_child_directory(&self, command: &mut std::process::Command) -> io::Result<()> {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::process::CommandExt as _;
+        let directory = self.directory.try_clone()?;
+        // SAFETY: the closure runs in the child between `fork` and `exec`
+        // and calls only `fchdir`, which is async-signal-safe; the descriptor
+        // it owns stays open as long as `command` does.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fchdir(directory.as_raw_fd()) == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Why a launch directory was refused as a task root.
