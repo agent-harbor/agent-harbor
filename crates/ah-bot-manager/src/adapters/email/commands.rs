@@ -255,4 +255,50 @@ mod tests {
         let body = "hi there\n\n> /bind abc";
         assert!(parse_command("Re: hello", body).is_none());
     }
+
+    /// `Display` renders a command as its canonical slash verb and never
+    /// includes the bind token, so a parsed command can be logged or echoed
+    /// back to the sender without leaking the single-use JWT it carries.
+    #[test]
+    fn display_renders_the_verb_without_the_token() {
+        let cases = [
+            (
+                ParsedCommand::Bind {
+                    token: "secret-user-bind-jwt".to_string(),
+                },
+                "/bind",
+            ),
+            (
+                ParsedCommand::BindProject {
+                    token: "secret-project-bind-jwt".to_string(),
+                },
+                "/bind-project",
+            ),
+            (ParsedCommand::Unbind, "/unbind"),
+            (ParsedCommand::Help, "/help"),
+        ];
+        for (cmd, expected) in cases {
+            let rendered = cmd.to_string();
+            assert_eq!(rendered, expected, "Display of {cmd:?}");
+            assert!(
+                !rendered.contains("secret"),
+                "Display must not include the token: {rendered:?}"
+            );
+        }
+    }
+
+    /// The first body line is still parsed when the Subject is empty or
+    /// shorter than the `Re:` / `Fwd:` / `FW:` prefixes the Subject stripper
+    /// looks for (mail clients that drop the Subject send exactly that).
+    #[test]
+    fn body_command_found_when_subject_is_empty_or_shorter_than_a_prefix() {
+        assert_eq!(parse_command("", "/help"), Some(ParsedCommand::Help));
+        assert_eq!(parse_command("Hi", "/unbind"), Some(ParsedCommand::Unbind));
+        assert_eq!(
+            parse_command("Re", "bind tok-2"),
+            Some(ParsedCommand::Bind {
+                token: "tok-2".to_string()
+            })
+        );
+    }
 }
