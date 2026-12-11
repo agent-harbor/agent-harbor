@@ -939,6 +939,109 @@ async fn session_kill_tears_down_the_whole_sandbox() {
     );
 }
 
+/// Set in the copy of this test binary that runs as a sandbox's init: the
+/// script it becomes once it has disarmed its parent-death signal.
+const DISARMED_INIT_SCRIPT_ENV: &str = "AH_TEST_DISARMED_INIT_SCRIPT";
+
+/// `kill` signals the sandbox's process group, not only its first child, so it
+/// reaches a PID-namespace init that disarmed the parent-death signal it was
+/// launched with. Any process may reset its own `PR_SET_PDEATHSIG`; without
+/// the group kill, such an init would outlive the first child and keep the
+/// whole namespace running.
+///
+/// The sandbox runs this test binary as its init: it resets the signal with
+/// `prctl(2)` and execs a shell script, which therefore runs as the init
+/// itself (PID 1), not as its child. (`setpriv --pdeathsig clear` cannot do
+/// it: it also sets `PR_SET_KEEPCAPS`, which the locked securebits refuse.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_kill_reaches_an_init_without_a_parent_death_signal() {
+    if let Some(script) = std::env::var_os(DISARMED_INIT_SCRIPT_ENV) {
+        become_disarmed_init(&script);
+    }
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
+    let mut log = TestLog::new("session_kill_reaches_an_init_without_a_parent_death_signal");
+    if !host_supports_unprivileged_sandboxes(&mut log) {
+        return;
+    }
+    let workspace = tempfile::TempDir::new().expect("workspace");
+    let exe = std::env::current_exe().expect("this test binary");
+    let mut config = SessionSandboxConfig::isolated(workspace.path(), Vec::new());
+    config.readable_paths.push(exe.clone());
+    let sandbox = SessionSandbox::new(config).expect("valid session sandbox config");
+    let token = unique_token();
+    let init = workspace.path().join(format!("init-{token}.sh"));
+    let started = workspace.path().join("started");
+    std::fs::write(
+        &init,
+        format!("echo up > '{}'\nsleep 600\n", started.display()),
+    )
+    .expect("write init script");
+    let command = SessionCommand::new([
+        exe.to_string_lossy().into_owned(),
+        "--exact".to_string(),
+        "session_kill_reaches_an_init_without_a_parent_death_signal".to_string(),
+        "--nocapture".to_string(),
+    ])
+    .env("PATH", host_path())
+    .env(
+        DISARMED_INIT_SCRIPT_ENV,
+        init.to_string_lossy().into_owned(),
+    );
+    let child = sandbox.spawn(&command).await.expect("spawn");
+    log.note(format!("spawned sandbox, first child pid {}", child.id()));
+    let up = eventually(Duration::from_secs(20), || started.exists()).await;
+    if !up {
+        child.kill().expect("kill");
+        let output = child.wait_with_output().await.expect("wait after kill");
+        log.record("never started", &output);
+        panic!("the sandboxed init never started; {}", log.hint());
+    }
+    let visible = eventually(Duration::from_secs(5), || {
+        !host_processes_with(&token).is_empty()
+    })
+    .await;
+    check!(log, visible, "the init must be visible from the host");
+
+    child.kill().expect("kill");
+    let output = child.wait_with_output().await.expect("wait after kill");
+    log.record("killed", &output);
+    check!(
+        log,
+        !output.success(),
+        "a killed sandbox must not report success"
+    );
+    let gone = eventually(Duration::from_secs(10), || {
+        host_processes_with(&token).is_empty()
+    })
+    .await;
+    let survivors = host_processes_with(&token);
+    // Leave nothing running when the kill missed the init.
+    for survivor in &survivors {
+        if let Some(pid) = survivor.split(':').next().and_then(|pid| pid.parse::<i32>().ok()) {
+            // SAFETY: plain kill(2) with a constant signal.
+            unsafe { nix::libc::kill(pid, nix::libc::SIGKILL) };
+        }
+    }
+    check!(log, gone, "the init survived the kill: {survivors:?}");
+}
+
+/// In the sandbox, as its init: reset the parent-death signal, then become
+/// `sh <script>`. Never returns.
+fn become_disarmed_init(script: &std::ffi::OsStr) -> ! {
+    // SAFETY: plain prctl on the calling thread, which then execs, with
+    // constant arguments.
+    let rc = unsafe { nix::libc::prctl(nix::libc::PR_SET_PDEATHSIG, 0, 0, 0, 0) };
+    assert_eq!(
+        rc,
+        0,
+        "resetting the parent-death signal failed: {}",
+        std::io::Error::last_os_error()
+    );
+    let error = std::process::Command::new("sh").arg(script).exec();
+    panic!("exec sh {script:?}: {error}");
+}
+
 /// A deadline kills the sandbox and is reported as a timeout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_timeout_kills_and_reports_timed_out() {
