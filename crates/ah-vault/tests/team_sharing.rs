@@ -229,3 +229,41 @@ fn a_lazily_rotated_object_is_rewrapped_once() {
     ));
     std::fs::write(&log, format!("{id} rewrapped to epoch {}\n", new_key.epoch)).expect("log");
 }
+
+/// A shared object pulled from the platform is installed as it came, with
+/// the platform's version recorded as in step (so the next push leaves it
+/// alone) and the epoch of the Team Key that wraps it.
+#[test]
+fn a_pulled_shared_object_is_installed_at_the_platforms_version() {
+    let log = log_file("a_pulled_shared_object_is_installed_at_the_platforms_version");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut vault = new_vault(&dir);
+    let me = vault.identity_x25519_public().expect("identity");
+    let signer = vault.identity_ed25519_public().expect("identity");
+    let team_key = vault.create_team("platform", &[("alice".into(), me)]).expect("team");
+    vault
+        .set_team_default_refresher("platform", "alice", signer)
+        .expect("refresher");
+    let id = vault
+        .seal_shared_credential_signed("platform", &team_key, "work", "claude", SECRET, "alice")
+        .expect("seal signed");
+    let pulled = vault.read_shared_object(&id).expect("read").expect("a shared object");
+
+    let other = tempfile::tempdir().expect("tempdir");
+    let mut receiver = new_vault(&other);
+    receiver.write_shared_object_with_version(&pulled, 7).expect("install");
+    let installed = receiver.read_shared_object(&id).expect("read").expect("installed");
+    assert_eq!(
+        serde_json::to_value(&installed).expect("json"),
+        serde_json::to_value(&pulled).expect("json"),
+        "installed as it came"
+    );
+    let state = receiver.read_sync_state().expect("ledger").objects[&id].clone();
+    assert_eq!((state.version, state.synced_version), (7, Some(7)));
+    assert_eq!(state.epoch, pulled.team_key_epoch);
+    assert!(
+        !state.changed_since_sync(),
+        "a pulled copy is not pushed back"
+    );
+    std::fs::write(&log, format!("{id} at version {}\n", state.version)).expect("log");
+}
