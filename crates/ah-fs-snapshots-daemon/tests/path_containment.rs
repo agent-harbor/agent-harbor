@@ -35,7 +35,8 @@ use std::sync::LazyLock;
 use ah_fs_snapshots_daemon::server::{ActiveSessions, DaemonState, PeerCred};
 use ah_fs_snapshots_daemon::types::{
     AgentHarborFsFuseBackstore, AgentHarborFsFuseMountRequest, AgentHarborFsInterposeMountHints,
-    AgentHarborFsInterposeMountRequest, AgentHarborFsMaterializationMode, Request, Response,
+    AgentHarborFsInterposeMountRequest, AgentHarborFsMaterializationMode,
+    AgentHarborFsRamDiskBackstore, Request, Response,
 };
 
 /// Serializes the tests here: they set process-wide environment variables.
@@ -498,5 +499,249 @@ async fn contain_valid_paths_under_the_user_root_are_served() {
         runtime_meta,
         Some((uid, gid, 0o770)),
         "the runtime directory is the caller's"
+    );
+}
+
+/// Mount points under `dir` now (field 5 of `/proc/self/mountinfo`; empty
+/// where there is no such file).
+fn mounts_under(dir: &Path) -> Vec<String> {
+    let prefix = dir.to_string_lossy().into_owned();
+    std::fs::read_to_string("/proc/self/mountinfo")
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.split(' ').nth(4))
+        .filter(|mount_point| mount_point.starts_with(&prefix))
+        .map(str::to_string)
+        .collect()
+}
+
+/// What a caller who owned the FUSE runtime directory could swap in it.
+#[derive(Clone, Copy, Debug)]
+enum Swap {
+    /// The directory itself, for a symlink to the root-owned `/etc`.
+    Directory,
+    /// Nothing: the directory is the caller's own, as the daemon used to
+    /// chown it to its last requester.
+    CallersDirectory,
+    /// The entry of this name, for a symlink to `/etc/shadow` (to `/etc`
+    /// for the tmpfs directory). `true` when its write is one the mount
+    /// cannot go on without, so the request itself is refused.
+    Entry(&'static str, bool),
+}
+
+/// The FUSE runtime directory is the daemon's alone. A root daemon writes
+/// the host's config, mount point record, status, PID and log files there
+/// and mounts a RamDisk's tmpfs in it; it used to chown the directory to the
+/// requester first and then do all of that by path, following symlinks, so
+/// the requester could swap the directory or an entry in it for a symlink
+/// to a root-owned target between those steps and have root write or mount
+/// there (the landing review's pre-existing HIGH). Now the directory must
+/// be the daemon's and is used only through a descriptor opened without
+/// following a symlink, each file is written `O_NOFOLLOW` and checked, and
+/// the tmpfs directory is made and checked beneath it. Each swap such a
+/// requester could have left is refused or ignored with nothing outside
+/// written or mounted; and while a mount is served the requester cannot
+/// swap anything, since the directory is not theirs to write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn contain_fuse_runtime_dir_swapped_for_a_symlink_is_refused() {
+    use std::os::unix::process::CommandExt;
+    let _lock = ENV_LOCK.lock().await;
+    let (uid, gid) = requester();
+    // SAFETY: geteuid has no preconditions.
+    let daemon_uid = unsafe { libc::geteuid() };
+    let log = log_path("contain_fuse_runtime_dir_swapped_for_a_symlink_is_refused");
+    let mut report = String::new();
+    let mut failures = Vec::new();
+
+    let mut cases = vec![
+        ("the runtime directory is a symlink", Swap::Directory, false),
+        (
+            "the mount point record is a symlink",
+            Swap::Entry("mountpoint", true),
+            false,
+        ),
+        (
+            "the host config is a symlink",
+            Swap::Entry("fs-config.json", true),
+            false,
+        ),
+        (
+            "the host log is a symlink",
+            Swap::Entry("agentharborfs-fuse-host.log", true),
+            false,
+        ),
+        (
+            "the status file is a symlink",
+            Swap::Entry("status.json", false),
+            false,
+        ),
+        (
+            "the PID file is a symlink",
+            Swap::Entry("agentharborfs-fuse-host.pid", false),
+            false,
+        ),
+    ];
+    if uid != daemon_uid {
+        // Only a daemon serving another user can meet a directory of the
+        // requester's; a tmpfs needs root.
+        cases.push((
+            "the runtime directory is the requester's",
+            Swap::CallersDirectory,
+            false,
+        ));
+        if cfg!(target_os = "linux") {
+            cases.push((
+                "the tmpfs directory is a symlink",
+                Swap::Entry("tmpfs-backstore", true),
+                true,
+            ));
+        }
+    }
+
+    for (what, swap, ram_disk) in cases {
+        let root = Root::new();
+        let runtime = root.temp.path().join("fuse-runtime");
+        match swap {
+            Swap::Directory => symlink(&root.etc, &runtime).unwrap(),
+            Swap::CallersDirectory => {
+                std::fs::create_dir(&runtime).unwrap();
+                std::os::unix::fs::chown(&runtime, Some(uid), Some(gid)).unwrap();
+            }
+            Swap::Entry(name, _) => {
+                std::fs::create_dir(&runtime).unwrap();
+                std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let target = if name == "tmpfs-backstore" {
+                    &root.etc
+                } else {
+                    &root.shadow
+                };
+                symlink(target, runtime.join(name)).unwrap();
+            }
+        }
+        let state = root.state();
+        let mount_point = root.user_root(uid).join("mnt");
+        let mut request = fuse_request(&mount_point, uid, gid);
+        if ram_disk {
+            if let Request::MountAgentHarborFsFuse(mount) = &mut request {
+                mount.backstore =
+                    AgentHarborFsFuseBackstore::RamDisk(AgentHarborFsRamDiskBackstore {
+                        size_mb: 8,
+                    });
+            }
+        }
+        let before = (root.snapshot(), std::fs::read(&root.shadow).ok());
+        let mounts_before = mounts_under(root.temp.path());
+        let response = send(&state, request, uid, gid).await;
+        let after = (root.snapshot(), std::fs::read(&root.shadow).ok());
+        let mounts_after = mounts_under(root.temp.path());
+        let unmounted = send(
+            &state,
+            Request::UnmountAgentHarborFsFuse(
+                mount_point.to_string_lossy().into_owned().into_bytes(),
+            ),
+            uid,
+            gid,
+        )
+        .await;
+        let text = refusal_text(&response);
+        report.push_str(&format!(
+            "== {what} ({swap:?}, ram disk {ram_disk})\nresponse: {text:?} ({response:?})\n\
+             before: {before:?}\nafter: {after:?}\nmounts before: {mounts_before:?}\n\
+             mounts after: {mounts_after:?}\nunmount: {unmounted:?}\n"
+        ));
+        if after != before {
+            failures.push(format!("{what}: /etc or /etc/shadow changed"));
+        }
+        if mounts_after.iter().any(|m| !m.starts_with(&*mount_point.to_string_lossy())) {
+            failures.push(format!(
+                "{what}: something was mounted outside the mount point"
+            ));
+        }
+        // The directory is refused by name; a planted entry the mount needs
+        // fails the request; one it can do without (status, PID) is only
+        // never followed.
+        let refused = match swap {
+            Swap::Directory | Swap::CallersDirectory => {
+                text.as_deref().is_some_and(|t| t.contains("refused"))
+            }
+            Swap::Entry(_, true) => text.is_some(),
+            Swap::Entry(_, false) => true,
+        };
+        if !refused {
+            failures.push(format!("{what}: the mount was not refused"));
+        }
+    }
+
+    // Between the supervisor's steps: while a mount is served, the requester
+    // can swap nothing in the runtime directory, which is not theirs.
+    if uid != daemon_uid {
+        let root = Root::new();
+        let runtime = root.temp.path().join("fuse-runtime");
+        let state = root.state();
+        let mount_point = root.user_root(uid).join("mnt");
+        let response = send(&state, fuse_request(&mount_point, uid, gid), uid, gid).await;
+        let attempts = [
+            format!(
+                "ln -sfn '{}' '{}/fs-config.json'",
+                root.shadow.display(),
+                runtime.display()
+            ),
+            format!(
+                "ln -sfn '{}' '{}/status.json'",
+                root.shadow.display(),
+                runtime.display()
+            ),
+            format!(
+                "ln -sfn '{}' '{}/tmpfs-backstore'",
+                root.etc.display(),
+                runtime.display()
+            ),
+            format!("mv '{}' '{}.moved'", runtime.display(), runtime.display()),
+        ];
+        let mut swapped = Vec::new();
+        for attempt in &attempts {
+            let status = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("{attempt} 2>/dev/null"))
+                .uid(uid)
+                .gid(gid)
+                .status()
+                .expect("run a swap as the requester");
+            if status.success() {
+                swapped.push(attempt.clone());
+            }
+        }
+        let runtime_owner = stat(&runtime).map(|(u, _, m)| (u, m & 0o777));
+        let unmounted = send(
+            &state,
+            Request::UnmountAgentHarborFsFuse(
+                mount_point.to_string_lossy().into_owned().into_bytes(),
+            ),
+            uid,
+            gid,
+        )
+        .await;
+        report.push_str(&format!(
+            "== a served mount\nresponse: {response:?}\nruntime directory: {runtime_owner:?}\n\
+             swaps that succeeded: {swapped:?}\nunmount: {unmounted:?}\n"
+        ));
+        if !matches!(response, Response::AgentHarborFsFuseStatus(_)) {
+            failures.push(format!("a valid mount was not served: {response:?}"));
+        }
+        if runtime_owner != Some((daemon_uid, 0o755)) {
+            failures.push(format!(
+                "the runtime directory is not the daemon's 0755: {runtime_owner:?}"
+            ));
+        }
+        if !swapped.is_empty() {
+            failures.push(format!("the requester swapped {swapped:?}"));
+        }
+    }
+
+    std::fs::write(&log, format!("{report}\nfailures: {failures:?}\n")).unwrap();
+    assert!(
+        failures.is_empty(),
+        "runtime-directory swaps were not contained: {failures:?}; log {}",
+        log.display()
     );
 }

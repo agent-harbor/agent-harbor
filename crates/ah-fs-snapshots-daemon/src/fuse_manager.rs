@@ -5,7 +5,7 @@
 use ah_process_output::ReliableOutput;
 #[cfg(unix)]
 use std::ffi::CString;
-use std::fs::{self, OpenOptions};
+use std::fs;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -20,7 +20,7 @@ use tokio::time::{Duration, Instant, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::containment::{ContainedPath, UserRoot};
+use crate::containment::{self, ContainedPath, UserRoot};
 use crate::helper_bin::{FUSE_HOST, is_terminal_spawn_error};
 use crate::supervisor_process::{
     OwnedSupervisor, ProcessGroupGuard, TRANSPORT_TERMINATION_POLICY, configure_owned_process,
@@ -32,6 +32,8 @@ use crate::types::{
     AgentHarborFsFuseBackstore, AgentHarborFsFuseMountRequest, AgentHarborFsFuseState,
     AgentHarborFsFuseStatusData,
 };
+use std::ffi::CStr;
+use std::os::fd::{AsFd, OwnedFd};
 
 const DEFAULT_MOUNT_TIMEOUT_MS: u32 = 15_000;
 const UNMOUNT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -335,6 +337,19 @@ impl AgentHarborFsFuseManager {
         let tmpfs_mount = if let (Some(tmpfs_path), AgentHarborFsFuseBackstore::RamDisk(opts)) =
             (tmpfs_path.as_deref(), &request.backstore)
         {
+            // The tmpfs goes on a directory the daemon makes, or finds as
+            // its own, beneath the runtime directory's descriptor and never
+            // through a symlink: an entry planted there must not carry the
+            // mount elsewhere. No one else may change the runtime directory,
+            // so the path the mount command resolves next names this one.
+            let (uid, gid) = daemon_ids();
+            containment::make_dir_at(runtime.dir.as_fd(), TMPFS_DIR, uid, gid, RUNTIME_DIR_MODE)
+                .map_err(|e| {
+                    FuseError::runtime(format!(
+                        "FUSE tmpfs backstore {} refused: {e}",
+                        tmpfs_path.display()
+                    ))
+                })?;
             let mount = TmpfsMount::create(tmpfs_path, opts.size_mb)?;
 
             // Chown the tmpfs to the requesting user so the FUSE host (which
@@ -628,9 +643,34 @@ impl FuseSupervisorSnapshot {
 /// `create_dir_all` gave it before, under the usual umask).
 const MOUNT_POINT_MODE: libc::mode_t = 0o755;
 
+/// Mode of a FUSE runtime directory and of the tmpfs directory in it: the
+/// daemon's, readable and searchable by the host it runs as the requester.
+const RUNTIME_DIR_MODE: libc::mode_t = 0o755;
+/// Mode of the files the supervisor writes in a FUSE runtime directory.
+const RUNTIME_FILE_MODE: libc::mode_t = 0o644;
+/// The entries of a FUSE runtime directory.
+const CONFIG_FILE: &CStr = c"fs-config.json";
+const PID_FILE: &CStr = c"agentharborfs-fuse-host.pid";
+const STATUS_FILE: &CStr = c"status.json";
+const MOUNTPOINT_FILE: &CStr = c"mountpoint";
+const LOG_FILE: &CStr = c"agentharborfs-fuse-host.log";
+#[cfg(target_os = "linux")]
+const TMPFS_DIR: &CStr = c"tmpfs-backstore";
+
+/// The daemon's effective uid and gid.
+fn daemon_ids() -> (u32, u32) {
+    // SAFETY: geteuid and getegid have no preconditions.
+    unsafe { (libc::geteuid(), libc::getegid()) }
+}
+
+/// The runtime directory of a FUSE mount: its path (for the host's
+/// arguments and the status) and a descriptor of it, opened without
+/// following a symlink and checked to be the daemon's, through which every
+/// file is written and the tmpfs directory made (`containment`).
 #[derive(Clone)]
 struct FuseRuntimePaths {
     root: PathBuf,
+    dir: Arc<OwnedFd>,
     config_path: PathBuf,
     pid_path: PathBuf,
     status_path: PathBuf,
@@ -655,31 +695,37 @@ impl FuseRuntimePaths {
         request: &AgentHarborFsFuseMountRequest,
         user_root: &UserRoot,
     ) -> Result<Self, FuseError> {
-        // SAFETY: geteuid has no preconditions.
-        let daemon_uid = unsafe { libc::geteuid() };
-        let root = if std::env::var_os("AGENTHARBORFS_FUSE_RUNTIME_DIR").is_none()
+        let (daemon_uid, _) = daemon_ids();
+        let (root, dir) = if std::env::var_os("AGENTHARBORFS_FUSE_RUNTIME_DIR").is_none()
             && request.uid != daemon_uid
         {
             let root = user_root.path().join("fuse-runtime");
-            user_root
+            let dir = user_root
                 .contain("FUSE runtime directory", &root)
                 .and_then(|dir| dir.ensure_daemon_dir())
                 .map_err(|e| FuseError::runtime(e.to_string()))?;
-            root
+            (root, dir)
         } else {
+            // The directory the daemon's environment names (or the
+            // default): made if missing, then opened without following a
+            // symlink and kept only if it is the daemon's, made 0755
+            // through the descriptor. One a requester owns (an earlier
+            // daemon chowned it to its last requester) or one reached
+            // through a symlink is refused before anything is written or
+            // mounted in it.
             let root = runtime_dir_from_env();
             fs::create_dir_all(&root)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut perms = fs::metadata(&root)?.permissions();
-                perms.set_mode(0o755);
-                fs::set_permissions(&root, perms)?;
-            }
-            root
+            let dir = containment::open_daemon_dir(&root, Some(RUNTIME_DIR_MODE)).map_err(|e| {
+                FuseError::runtime(format!(
+                    "FUSE runtime directory {} refused: {e}",
+                    root.display()
+                ))
+            })?;
+            (root, dir)
         };
 
         let runtime = Self {
+            dir: Arc::new(dir),
             root: root.clone(),
             config_path: root.join("fs-config.json"),
             pid_path: root.join("agentharborfs-fuse-host.pid"),
@@ -694,11 +740,36 @@ impl FuseRuntimePaths {
         Ok(runtime)
     }
 
+    /// Write `bytes` to the file `name` of the runtime directory, through
+    /// its descriptor and never through a symlink or a hard link
+    /// (`containment::write_file_at`).
+    fn write(&self, name: &CStr, bytes: &[u8]) -> std::io::Result<()> {
+        let (uid, gid) = daemon_ids();
+        containment::write_file_at(self.dir.as_fd(), name, bytes, uid, gid, RUNTIME_FILE_MODE)
+    }
+
+    /// Remove the file `name` of the runtime directory (the entry itself,
+    /// never what a symlink there names); a missing one is fine.
+    fn remove(&self, name: &CStr) -> std::io::Result<()> {
+        containment::remove_at(self.dir.as_fd(), name, false)
+    }
+
+    /// Open the host's log in the runtime directory for appending, with the
+    /// checks of [`Self::write`].
+    fn open_log(&self) -> std::io::Result<fs::File> {
+        let (uid, gid) = daemon_ids();
+        containment::append_file_at(self.dir.as_fd(), LOG_FILE, uid, gid, RUNTIME_FILE_MODE)
+    }
+
     fn persist_config(&self, config: &FsConfig) -> Result<(), FuseError> {
         let buf = serde_json::to_vec_pretty(config)
             .map_err(|e| FuseError::runtime(format!("failed to serialize config: {e}")))?;
-        fs::write(&self.config_path, buf)?;
-        Ok(())
+        self.write(CONFIG_FILE, &buf).map_err(|e| {
+            FuseError::runtime(format!(
+                "failed to write FUSE config {}: {e}",
+                self.config_path.display()
+            ))
+        })
     }
 
     fn persist_status(&self, status: &AgentHarborFsFuseStatusData) {
@@ -719,41 +790,38 @@ impl FuseRuntimePaths {
             "backstore": describe_backstore(&status.backstore),
         });
 
-        if let Err(err) = fs::write(
-            &self.status_path,
-            serde_json::to_string_pretty(&doc).unwrap(),
+        if let Err(err) = self.write(
+            STATUS_FILE,
+            serde_json::to_string_pretty(&doc).unwrap().as_bytes(),
         ) {
             warn!(error = %err, path = %self.status_path.display(), "failed to persist status summary");
         }
     }
 
     fn persist_pid(&self, pid: u32) {
-        if let Err(err) = fs::write(&self.pid_path, pid.to_string()) {
+        if let Err(err) = self.write(PID_FILE, pid.to_string().as_bytes()) {
             warn!(error = %err, path = %self.pid_path.display(), "failed to persist PID file");
         }
     }
 
     fn clear_pid(&self) {
-        if let Err(err) = fs::remove_file(&self.pid_path) {
-            if err.kind() != std::io::ErrorKind::NotFound {
-                warn!(error = %err, path = %self.pid_path.display(), "failed to remove PID file");
-            }
+        if let Err(err) = self.remove(PID_FILE) {
+            warn!(error = %err, path = %self.pid_path.display(), "failed to remove PID file");
         }
     }
 
     fn persist_mountpoint_path(&self, mount_point: &Path) -> Result<(), FuseError> {
-        fs::write(
-            &self.mountpoint_path,
-            mount_point.to_string_lossy().into_owned().into_bytes(),
-        )?;
-        Ok(())
+        self.write(MOUNTPOINT_FILE, mount_point.as_os_str().as_bytes()).map_err(|e| {
+            FuseError::runtime(format!(
+                "failed to write FUSE mount point record {}: {e}",
+                self.mountpoint_path.display()
+            ))
+        })
     }
 
     fn clear_mountpoint(&self) {
-        if let Err(err) = fs::remove_file(&self.mountpoint_path) {
-            if err.kind() != std::io::ErrorKind::NotFound {
-                warn!(error = %err, path = %self.mountpoint_path.display(), "failed to remove mountpoint metadata");
-            }
+        if let Err(err) = self.remove(MOUNTPOINT_FILE) {
+            warn!(error = %err, path = %self.mountpoint_path.display(), "failed to remove mountpoint metadata");
         }
     }
 }
@@ -1320,7 +1388,7 @@ async fn spawn_agentharborfs_host(
     cmd.arg(request.materialization_mode.to_cli_arg());
     cmd.arg(mount_point);
 
-    let stdout_file = OpenOptions::new().create(true).append(true).open(&runtime.log_path)?;
+    let stdout_file = runtime.open_log()?;
     let stderr_file = stdout_file.try_clone()?;
     cmd.stdout(Stdio::from(stdout_file));
     cmd.stderr(Stdio::from(stderr_file));
@@ -1924,20 +1992,32 @@ async fn lazy_unmount_and_remove(mount_point: &Path) {
 /// status that cannot be read or parsed is left untouched.
 #[cfg(target_os = "linux")]
 fn reap_stale_runtime_status(runtime_root: &Path) {
-    let status_path = runtime_root.join("status.json");
-    let Ok(meta) = std::fs::metadata(&status_path) else {
+    // Only a runtime directory that is the daemon's own is touched, and its
+    // files only through its descriptor, never through a symlink: one an
+    // earlier daemon chowned to a requester may hold an entry its owner
+    // planted (`containment`).
+    let Ok(dir) = containment::open_daemon_dir(runtime_root, None) else {
         return;
     };
+    let status_path = runtime_root.join("status.json");
+    let Ok(meta) = containment::stat_entry(dir.as_fd(), STATUS_FILE) else {
+        return;
+    };
+    if meta.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return;
+    }
     // Min-age guard: do not touch a status a concurrent/just-started instance
     // may be mid-write on.
-    if let Ok(modified) = meta.modified() {
-        if let Ok(age) = std::time::SystemTime::now().duration_since(modified) {
-            if age < STALE_RUNTIME_MIN_AGE {
-                return;
-            }
+    let modified = std::time::UNIX_EPOCH + Duration::from_secs(meta.st_mtime.max(0) as u64);
+    if let Ok(age) = std::time::SystemTime::now().duration_since(modified) {
+        if age < STALE_RUNTIME_MIN_AGE {
+            return;
         }
     }
-    let Ok(raw) = std::fs::read_to_string(&status_path) else {
+    let Ok(raw) =
+        containment::open_beneath(dir.as_fd(), STATUS_FILE, libc::O_RDONLY | libc::O_NONBLOCK)
+            .and_then(|fd| std::io::read_to_string(fs::File::from(fd)))
+    else {
         return;
     };
     let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
@@ -1977,11 +2057,18 @@ fn reap_stale_runtime_status(runtime_root: &Path) {
         );
     }
     if let Ok(serialized) = serde_json::to_string_pretty(&doc) {
-        let _ = std::fs::write(&status_path, serialized);
+        let (uid, gid) = daemon_ids();
+        let _ = containment::write_file_at(
+            dir.as_fd(),
+            STATUS_FILE,
+            serialized.as_bytes(),
+            uid,
+            gid,
+            RUNTIME_FILE_MODE,
+        );
     }
     // Drop the stale pid file so nothing reads a dead pid as live.
-    let pid_path = runtime_root.join("agentharborfs-fuse-host.pid");
-    let _ = std::fs::remove_file(pid_path);
+    let _ = containment::remove_at(dir.as_fd(), PID_FILE, false);
 }
 
 /// Whether `mount_point` is a live (responsive) mount: it exists and does not
