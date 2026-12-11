@@ -1078,4 +1078,72 @@ mod tests {
             "the attacker's IP must never be admitted to the allow set"
         );
     }
+
+    /// A `*.suffix` rule admits a name only with a non-empty sub-label
+    /// before the suffix: not the suffix itself with a leading dot (an empty
+    /// sub-label), and not an unrelated name, however long it is.
+    #[test]
+    fn a_suffix_rule_needs_a_non_empty_sub_label_before_the_suffix() {
+        let m = AllowlistMatcher::new(&["*.cdn.example.net".to_string()]);
+        assert!(m.is_allowed("a.cdn.example.net"));
+        assert!(!m.is_allowed(".cdn.example.net"));
+        assert!(!m.is_allowed("a-much-longer-unrelated-host.example.org"));
+        assert!(!m.is_allowed("cdn.example.net.attacker.test"));
+    }
+
+    /// The refusal's flags (RFC 1035 §4.1.1): QR, RA and RCODE 3 set, the
+    /// query's opcode and RD echoed, AA and TC cleared, whatever else the
+    /// query's flag byte claimed; and no answer, authority or additional
+    /// records.
+    #[test]
+    fn nxdomain_echoes_only_the_opcode_and_rd_of_the_query() {
+        let mut query = build_query(0x0102, "denied.example.com", QTYPE_A);
+        let resp = build_nxdomain(&query).expect("nxdomain");
+        assert_eq!(resp[2], 0x81, "QR + RD: {:#04x}", resp[2]);
+        assert_eq!(resp[3], 0x83, "RA + RCODE 3: {:#04x}", resp[3]);
+        assert_eq!(&resp[6..12], &[0; 6]);
+
+        // Opcode 2 (STATUS) with AA and TC claimed and no RD.
+        query[2] = (2 << 3) | 0x04 | 0x02;
+        let resp = build_nxdomain(&query).expect("nxdomain");
+        assert_eq!(resp[2], 0x80 | (2 << 3), "{:#04x}", resp[2]);
+        assert_eq!(resp[3], 0x83, "{:#04x}", resp[3]);
+    }
+
+    /// An address record whose RDATA has the wrong length for its type is
+    /// skipped and the walk goes on to the next answer: a malformed upstream
+    /// answer neither stops the resolver nor yields an address.
+    #[test]
+    fn an_address_record_of_the_wrong_length_is_skipped() {
+        fn answer(msg: &mut Vec<u8>, name_ptr: u16, rtype: u16, rdata: &[u8]) {
+            msg.extend_from_slice(&name_ptr.to_be_bytes());
+            msg.extend_from_slice(&rtype.to_be_bytes());
+            msg.extend_from_slice(&1u16.to_be_bytes()); // CLASS IN
+            msg.extend_from_slice(&60u32.to_be_bytes()); // TTL
+            msg.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            msg.extend_from_slice(rdata);
+        }
+        let good = Ipv4Addr::new(203, 0, 113, 9);
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&0x4321u16.to_be_bytes()); // id
+        msg.extend_from_slice(&0x8180u16.to_be_bytes()); // QR+RD+RA
+        msg.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+        msg.extend_from_slice(&3u16.to_be_bytes()); // ANCOUNT
+        msg.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
+        msg.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
+        let name_ptr = 0xc000u16 | msg.len() as u16;
+        msg.extend_from_slice(&encode_name("host.example.com"));
+        msg.extend_from_slice(&QTYPE_AAAA.to_be_bytes());
+        msg.extend_from_slice(&1u16.to_be_bytes()); // QCLASS
+        // An AAAA record carrying 4 bytes, an A record carrying 16.
+        answer(&mut msg, name_ptr, QTYPE_AAAA, &[192, 0, 2, 66]);
+        answer(
+            &mut msg,
+            name_ptr,
+            QTYPE_A,
+            &Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x42).octets(),
+        );
+        answer(&mut msg, name_ptr, QTYPE_A, &good.octets());
+        assert_eq!(extract_answer_ips(&msg), vec![(IpAddr::V4(good), 60)]);
+    }
 }

@@ -369,4 +369,20 @@ mod tests {
             "passwd: files\ngroup: files\nshadow: files\nhosts: files\n"
         );
     }
+
+    /// The length limit is inclusive: a name of exactly 253 characters is a
+    /// host name ("longer than 253 characters" is the refusal), one more is
+    /// too long.
+    #[test]
+    fn a_name_of_exactly_the_maximum_length_is_accepted() {
+        let label = "a".repeat(MAX_LABEL_LEN);
+        // Three 63-character labels, one of 61, and three dots.
+        let longest = format!("{label}.{label}.{label}.{}", "b".repeat(61));
+        assert_eq!(longest.len(), MAX_NAME_LEN);
+        assert_eq!(validate_hostname(&longest), Ok(()));
+        assert!(matches!(
+            validate_hostname(&format!("{longest}c")),
+            Err(HostnameError::TooLong(_))
+        ));
+    }
 }
