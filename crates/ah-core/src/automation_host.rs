@@ -83,8 +83,9 @@ impl AutomationHostProblem {
     pub fn remedy(&self) -> String {
         match self {
             Self::AppMissing { searched } => format!(
-                "{}\nOr run from a development checkout with a built electron-app, or set \
-                 AH_ELECTRON_PATH to an Electron binary.\nChecked:\n{searched}",
+                "{}\nOr, with a development build, set AH_ELECTRON_DEV_CHECKOUT to the absolute \
+                 path of a checkout with a built electron-app, or set AH_ELECTRON_PATH to an \
+                 Electron binary.\nChecked:\n{searched}",
                 install_app_hint()
             ),
             Self::LibrariesMissing { .. } => {
@@ -289,7 +290,8 @@ pub fn diagnose() -> AutomationHostDiagnosis {
             None
         }
         Err(other) => {
-            // A development checkout whose Electron app is not built.
+            // A bare Electron with no built app, or a development checkout
+            // that AH_ELECTRON_DEV_CHECKOUT names but that is refused.
             problems.push(AutomationHostProblem::AppMissing {
                 searched: format!("  {other}"),
             });

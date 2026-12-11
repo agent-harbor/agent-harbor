@@ -94,6 +94,19 @@ pub enum NodejsInterpreterError {
     /// (specs/Packaging.md § Package Hierarchy; BPP-M2p).
     #[error("{0}")]
     AutomationHost(crate::automation_host::AutomationHostProblem),
+
+    /// The development checkout named by [`ELECTRON_DEV_CHECKOUT_ENV`] may
+    /// not supply the automation host: `path` (the variable's value, or an
+    /// entry of the checkout the host would run) is not an absolute
+    /// directory, or not this user's own and private.
+    #[error(
+        "Refusing {} from the development checkout named by AH_ELECTRON_DEV_CHECKOUT: {}. The \
+         automation host runs a checkout's Electron and app only when this user owns them and \
+         no one else can write them; unset AH_ELECTRON_DEV_CHECKOUT to use the installed app.",
+        .path.display(),
+        .reason
+    )]
+    UntrustedDevCheckout { path: PathBuf, reason: String },
 }
 
 /// Result type for Node.js interpreter operations.
@@ -106,9 +119,11 @@ pub type Result<T> = std::result::Result<T, NodejsInterpreterError>;
 /// Configuration for launching Electron in automation mode.
 ///
 /// In an installed environment, the Electron binary is the packaged Agent Harbor
-/// app and needs no extra arguments. In a dev workspace, the Electron binary
-/// comes from `node_modules/electron/dist/` and requires the app directory
-/// (`electron-app/`) as a leading argument.
+/// app and needs no extra arguments. With a development checkout named through
+/// [`ELECTRON_DEV_CHECKOUT_ENV`], the Electron binary may be a bare one (the
+/// checkout's `node_modules/electron/dist/`, or `AH_ELECTRON_PATH`), which
+/// requires the checkout's app directory (`electron-app/`) as a leading
+/// argument ([`find_electron_for_automation`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ElectronLaunchConfig {
     /// Path to the Electron binary.
@@ -677,33 +692,69 @@ fn electron_paths_help(candidates: &[PathBuf]) -> String {
 // Electron for Automation Mode
 // =============================================================================
 
+/// The variable that opts a development build into taking the automation
+/// host from a development checkout: the absolute path of an agent-harbor
+/// checkout whose `node_modules/electron` and built `electron-app/` should
+/// run. [`find_electron_for_automation`] says what is checked before either
+/// is used.
+pub const ELECTRON_DEV_CHECKOUT_ENV: &str = "AH_ELECTRON_DEV_CHECKOUT";
+
 /// Find the Electron binary for GUI automation mode.
 ///
-/// This is the main entry point for the `ah ask`, `ah research`, and
-/// `ah agent ask-expert` commands that need to spawn Electron with
-/// `--automation-mode`.
+/// This is the main entry point for the commands that start Electron with
+/// `--automation-mode`: `ah ask`, `ah browser`, `ah agent ask-expert`,
+/// `ah desktop login-session` and the browser step of `ah credentials`, and
+/// `ah health`'s check of them. The automation host runs with the operator's
+/// browser profiles and credentials, so it must only ever run the operator's
+/// own code.
 ///
-/// Binary resolution and app directory detection are independent concerns:
+/// **Binary** (first match wins):
+/// 1. `AH_ELECTRON_PATH`: an Electron binary the operator names (the nix dev
+///    shell sets it to a nix-managed Electron).
+/// 2. With the development opt-in: the named checkout's
+///    `node_modules/electron/dist/` binary (Yarn hoists Electron to the
+///    checkout's root), else the one under its `electron-app/`.
+/// 3. The installed Agent Harbor app ([`find_electron_binary`]).
 ///
-/// **Binary resolution** (first match wins):
-/// 1. `AH_ELECTRON_PATH` environment variable (e.g., nix-managed electron on NixOS)
-/// 2. Dev workspace `node_modules/electron/dist/` binary
-/// 3. Installed Agent Harbor app at platform-specific locations
+/// **App directory** (with the development opt-in only): the named
+/// checkout's built `electron-app/` (one with `dist-electron/index.js`). It
+/// is passed as a leading argument, so that a bare Electron binary knows
+/// where the app's entry point is. The installed app is self-contained and
+/// gets no such argument.
 ///
-/// **App directory detection** (for dev mode):
-/// Walks up from the current executable and CWD looking for an `electron-app/`
-/// directory with a built `dist-electron/index.js`. When found, the app dir is
-/// passed as a leading argument so the bare Electron binary knows where the app
-/// entry point is. When not found (installed mode), no extra args are needed
-/// because the installed binary is self-contained.
+/// **The development opt-in** is [`ELECTRON_DEV_CHECKOUT_ENV`], set to the
+/// checkout's absolute path. Only a `dev`-channel build honours it. A
+/// `release` build, which is what packages ship, ignores it, as it ignores
+/// `AH_DEV_MODE` ([`ah_domain_types::workspace::dev_mode_for`]), so an
+/// installed `ah` resolves the installed app only.
+///
+/// The checkout's Electron and app are used only if the checkout and every
+/// path from it down to the Electron binary, and to the app's `package.json`
+/// and entry, is owned by the effective uid and writable by neither group nor
+/// others. Otherwise the resolution fails and names the entry; it never falls
+/// back to something else.
+///
+/// Nothing is looked up from the current directory or its ancestors. A
+/// cloned repository, or a directory under `/tmp` that another user can
+/// write, could otherwise plant `node_modules/electron/dist/electron` or an
+/// `electron-app/` and have it run as the operator.
 pub fn find_electron_for_automation() -> Result<ElectronLaunchConfig> {
-    // Step 1: Detect dev app directory (independent of binary source)
-    let dev_app_dir = find_dev_app_dir();
+    // Step 1: the development checkout, when this build honours the opt-in.
+    let dev_checkout = dev_checkout_for(
+        ah_domain_types::BUILD_CHANNEL,
+        std::env::var_os(ELECTRON_DEV_CHECKOUT_ENV),
+    )?;
 
-    // Step 2: Resolve the electron binary
-    let binary_path = resolve_electron_binary(&dev_app_dir)?;
+    // Step 2: its built app directory (independent of the binary's source).
+    let dev_app_dir = match &dev_checkout {
+        Some(checkout) => checkout.built_app_dir()?,
+        None => None,
+    };
 
-    // Step 3: Build pre_args from app dir if in dev mode
+    // Step 3: Resolve the electron binary
+    let binary_path = resolve_electron_binary(dev_checkout.as_ref(), dev_app_dir.is_some())?;
+
+    // Step 4: Build pre_args from the app dir, if the checkout has one
     let pre_args = match dev_app_dir {
         Some(app_dir) => vec![app_dir.to_string_lossy().into_owned()],
         None => vec![],
@@ -714,9 +765,10 @@ pub fn find_electron_for_automation() -> Result<ElectronLaunchConfig> {
             message: format!(
                 "Resolved bare Electron binary at {}, but no built Agent Harbor Electron app was \
                  found. Browser automation needs either the Agent Harbor app of the installed \
-                 agent-harbor package or a development checkout with \
-                 electron-app/dist-electron/index.js. Run the Electron app build before using \
-                 browser automation from a checkout.",
+                 agent-harbor package or, in a development build, a checkout with a built \
+                 electron-app/dist-electron/index.js named by {ELECTRON_DEV_CHECKOUT_ENV} (its \
+                 absolute path; the current directory is never searched). Run the Electron app \
+                 build before using browser automation from a checkout.",
                 binary_path.display()
             ),
         });
@@ -751,9 +803,12 @@ pub fn find_electron_for_automation() -> Result<ElectronLaunchConfig> {
 ///
 /// Search order:
 /// 1. `AH_ELECTRON_PATH` env var (explicit override, e.g., nix devshell)
-/// 2. Dev workspace `node_modules/electron/dist/` binary
+/// 2. The named development checkout's `node_modules/electron/dist/` binary
 /// 3. Installed Agent Harbor app binary
-fn resolve_electron_binary(dev_app_dir: &Option<PathBuf>) -> Result<PathBuf> {
+fn resolve_electron_binary(
+    dev_checkout: Option<&DevCheckout>,
+    dev_app_found: bool,
+) -> Result<PathBuf> {
     // 1. Env var override (e.g., nix devshell sets this to a nix-managed electron)
     if let Ok(path_str) = std::env::var("AH_ELECTRON_PATH") {
         if !path_str.is_empty() {
@@ -769,9 +824,11 @@ fn resolve_electron_binary(dev_app_dir: &Option<PathBuf>) -> Result<PathBuf> {
         }
     }
 
-    // 2. Dev workspace node_modules binary
-    if let Some(path) = find_dev_electron_binary() {
-        return Ok(path);
+    // 2. The named development checkout's node_modules binary
+    if let Some(checkout) = dev_checkout {
+        if let Some(path) = checkout.electron_binary()? {
+            return Ok(path);
+        }
     }
 
     // 3. Installed binary
@@ -781,10 +838,10 @@ fn resolve_electron_binary(dev_app_dir: &Option<PathBuf>) -> Result<PathBuf> {
 
     // Name the package the app belongs to, then where it was looked for
     // (BPP-M2p; specs/Packaging.md § Package Hierarchy).
-    let dev_hint = if dev_app_dir.is_some() {
-        "  Found electron-app/ but no usable Electron binary: on NixOS set \
-         AH_ELECTRON_PATH in the nix devshell, otherwise run `yarn install` to get \
-         node_modules/electron.\n"
+    let dev_hint = if dev_app_found {
+        "  Found the development checkout's electron-app/ but no usable Electron binary: on \
+         NixOS set AH_ELECTRON_PATH in the nix devshell, otherwise run `yarn install` in the \
+         checkout to get node_modules/electron.\n"
     } else {
         ""
     };
@@ -795,127 +852,160 @@ fn resolve_electron_binary(dev_app_dir: &Option<PathBuf>) -> Result<PathBuf> {
     ))
 }
 
-/// Find the dev `electron-app/` directory by walking up from exe and CWD.
+/// The development checkout that `value`, the opt-in variable's value,
+/// names, if a build of `channel` honours it.
 ///
-/// Returns the path to the `electron-app/` directory if it exists and is built
-/// (i.e., contains `dist-electron/index.js`).
-fn find_dev_app_dir() -> Option<PathBuf> {
-    // Prefer CWD so an unbuilt checkout cannot accidentally borrow a built
-    // app directory from the current executable's checkout.
-    if let Ok(cwd) = std::env::current_dir() {
-        match find_app_dir_from(cwd.as_path()) {
-            AppDirSearch::Found(dir) => return Some(dir),
-            AppDirSearch::Unbuilt => return None,
-            AppDirSearch::Missing => {}
-        }
-    }
-
-    // Try walking up from the current executable (works for `cargo run`).
-    if let Ok(exe) = std::env::current_exe() {
-        if let AppDirSearch::Found(dir) = find_app_dir_from(&exe) {
-            return Some(dir);
-        }
-    }
-
-    None
-}
-
-enum AppDirSearch {
-    Found(PathBuf),
-    Unbuilt,
-    Missing,
-}
-
-/// Walk up from a starting path looking for an electron-app/ directory.
-fn find_app_dir_from(start: &Path) -> AppDirSearch {
-    let mut dir = if start.is_dir() {
-        start
-    } else {
-        let Some(parent) = start.parent() else {
-            return AppDirSearch::Missing;
-        };
-        parent
+/// `Ok(None)` when the variable is unset or empty, and in a `release` build,
+/// which ignores it. A value that is not an absolute path is refused: a
+/// relative one would be read against the current directory, which can be
+/// any checkout. So is a value that is not a directory.
+fn dev_checkout_for(
+    channel: ah_domain_types::BuildChannel,
+    value: Option<std::ffi::OsString>,
+) -> Result<Option<DevCheckout>> {
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return Ok(None);
     };
-
-    for _ in 0..6 {
-        match check_dir_for_app(dir) {
-            AppDirSearch::Missing => {}
-            result => return result,
-        }
-        let Some(parent) = dir.parent() else {
-            return AppDirSearch::Missing;
-        };
-        dir = parent;
-    }
-    AppDirSearch::Missing
-}
-
-/// Check if a directory contains a built electron-app/.
-fn check_dir_for_app(dir: &Path) -> AppDirSearch {
-    let electron_app_dir = dir.join("electron-app");
-    if !electron_app_dir.is_dir() {
-        return AppDirSearch::Missing;
-    }
-
-    let app_entry = electron_app_dir.join("dist-electron").join("index.js");
-    if !app_entry.exists() {
-        tracing::debug!(
-            "Found electron-app/ at {} but dist-electron/index.js is missing. \
-             Run: cd electron-app && npm run build:dev",
-            electron_app_dir.display()
+    if channel != ah_domain_types::BuildChannel::Dev {
+        tracing::warn!(
+            "{ELECTRON_DEV_CHECKOUT_ENV} is set, but a {} build resolves the installed Agent \
+             Harbor app only: ignoring it",
+            channel.as_str()
         );
-        return AppDirSearch::Unbuilt;
+        return Ok(None);
     }
-
-    AppDirSearch::Found(electron_app_dir)
+    let root = PathBuf::from(value);
+    if !root.is_absolute() {
+        return Err(untrusted_dev_checkout(
+            &root,
+            "it is not an absolute path (a relative one would be read against the current \
+             directory)",
+        ));
+    }
+    if !root.is_dir() {
+        return Err(untrusted_dev_checkout(&root, "it is not a directory"));
+    }
+    Ok(Some(DevCheckout { root }))
 }
 
-/// Find the Electron binary from node_modules in a dev workspace.
-fn find_dev_electron_binary() -> Option<PathBuf> {
-    // Try walking up from the current executable
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(path) = walk_up_for_electron_binary(&exe) {
-            return Some(path);
+/// A development checkout named through [`ELECTRON_DEV_CHECKOUT_ENV`]: an
+/// absolute path to a directory. An entry of it is used only once
+/// [`DevCheckout::check_private`] has passed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DevCheckout {
+    root: PathBuf,
+}
+
+impl DevCheckout {
+    /// The checkout's built `electron-app/`, checked. `None` when the
+    /// checkout has none, or it is not built (`dist-electron/index.js` is
+    /// missing).
+    fn built_app_dir(&self) -> Result<Option<PathBuf>> {
+        let app_dir = self.root.join("electron-app");
+        if !app_dir.is_dir() {
+            return Ok(None);
+        }
+        let entry = app_dir.join("dist-electron").join("index.js");
+        if !entry.exists() {
+            tracing::debug!(
+                "Found electron-app/ at {} but dist-electron/index.js is missing. \
+                 Run: cd electron-app && npm run build:dev",
+                app_dir.display()
+            );
+            return Ok(None);
+        }
+        // Electron reads `main` from package.json, then loads the entry.
+        let manifest = app_dir.join("package.json");
+        if manifest.exists() {
+            self.check_private(&manifest)?;
+        }
+        self.check_private(&entry)?;
+        Ok(Some(app_dir))
+    }
+
+    /// The checkout's Electron binary, checked: the one under
+    /// `node_modules/electron` at the checkout's root, else the one under
+    /// `electron-app/`. `None` when neither exists.
+    fn electron_binary(&self) -> Result<Option<PathBuf>> {
+        for base in [self.root.clone(), self.root.join("electron-app")] {
+            let Some(binary) = dev_electron_binary_path(&base) else {
+                continue;
+            };
+            if binary.exists() {
+                self.check_private(&binary)?;
+                return Ok(Some(binary));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Refuses `entry` unless the checkout, and every path from it down to
+    /// `entry`, is owned by the effective uid and writable by neither group
+    /// nor others. Then no other user can have put it there, or can replace
+    /// it before Electron starts. Links are followed: what counts is the
+    /// file Electron opens.
+    #[cfg(unix)]
+    fn check_private(&self, entry: &Path) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let below = entry
+            .strip_prefix(&self.root)
+            .map_err(|_| untrusted_dev_checkout(entry, "it is not inside the checkout"))?;
+        // SAFETY: geteuid(2) has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        let mut path = self.root.clone();
+        let mut components = below.components();
+        loop {
+            let metadata = std::fs::metadata(&path).map_err(|error| {
+                untrusted_dev_checkout(&path, &format!("it cannot be inspected ({error})"))
+            })?;
+            if let Some(reason) = private_entry_refusal(metadata.uid(), metadata.mode(), euid) {
+                return Err(untrusted_dev_checkout(&path, &reason));
+            }
+            match components.next() {
+                Some(component) => path.push(component),
+                None => return Ok(()),
+            }
         }
     }
 
-    // Also try from CWD
-    if let Ok(cwd) = std::env::current_dir() {
-        if let Some(path) = check_dir_for_electron_binary(&cwd) {
-            return Some(path);
-        }
-        if let Some(path) = walk_up_for_electron_binary(cwd.as_path()) {
-            return Some(path);
-        }
+    /// Ownership and modes are a Unix notion. Elsewhere (Windows) only the
+    /// opt-in itself, an absolute path the developer names, guards the lookup.
+    #[cfg(not(unix))]
+    fn check_private(&self, _entry: &Path) -> Result<()> {
+        Ok(())
     }
+}
 
+/// Why an entry owned by `owner`, with permission bits `mode`, may not be
+/// run by a process whose effective uid is `euid`; `None` when it may.
+#[cfg(unix)]
+fn private_entry_refusal(owner: u32, mode: u32, euid: u32) -> Option<String> {
+    if owner != euid {
+        return Some(format!(
+            "it is owned by uid {owner}, not by this user (uid {euid})"
+        ));
+    }
+    if mode & 0o020 != 0 {
+        return Some(format!(
+            "it is group-writable (mode {:04o}; `chmod g-w` it)",
+            mode & 0o7777
+        ));
+    }
+    if mode & 0o002 != 0 {
+        return Some(format!(
+            "it is world-writable (mode {:04o}; `chmod o-w` it)",
+            mode & 0o7777
+        ));
+    }
     None
 }
 
-/// Walk up from a starting path looking for node_modules/electron/dist/.
-fn walk_up_for_electron_binary(start: &Path) -> Option<PathBuf> {
-    let mut dir = start.parent()?;
-    for _ in 0..6 {
-        if let Some(path) = check_dir_for_electron_binary(dir) {
-            return Some(path);
-        }
-        dir = dir.parent()?;
+fn untrusted_dev_checkout(path: &Path, reason: &str) -> NodejsInterpreterError {
+    NodejsInterpreterError::UntrustedDevCheckout {
+        path: path.to_path_buf(),
+        reason: reason.to_string(),
     }
-    None
-}
-
-/// Check if a directory has a node_modules/electron/dist/ binary.
-fn check_dir_for_electron_binary(dir: &Path) -> Option<PathBuf> {
-    let binary = dev_electron_binary_path(dir)?;
-    if binary.exists() {
-        return Some(binary);
-    }
-    // Also check under electron-app's own node_modules
-    let binary = dev_electron_binary_path(&dir.join("electron-app"))?;
-    if binary.exists() {
-        return Some(binary);
-    }
-    None
 }
 
 /// Return the platform-specific path to the Electron binary within node_modules.
@@ -1072,29 +1162,45 @@ mod tests {
 
     fn electron_resolution_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
+        // A test that fails while holding the lock must not fail every later
+        // test with a PoisonError instead of its own assertion.
+        LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Restores the cwd, `AH_ELECTRON_PATH` and the dev-checkout opt-in. It
+    /// clears the opt-in, so that one a developer exported cannot decide a
+    /// test written without it.
     struct EnvCwdGuard {
         cwd: PathBuf,
         ah_electron_path: Option<std::ffi::OsString>,
+        dev_checkout: Option<std::ffi::OsString>,
     }
 
     impl EnvCwdGuard {
         fn capture() -> Self {
-            Self {
+            let guard = Self {
                 cwd: std::env::current_dir().unwrap(),
                 ah_electron_path: std::env::var_os("AH_ELECTRON_PATH"),
-            }
+                dev_checkout: std::env::var_os(ELECTRON_DEV_CHECKOUT_ENV),
+            };
+            std::env::remove_var(ELECTRON_DEV_CHECKOUT_ENV);
+            guard
         }
     }
 
     impl Drop for EnvCwdGuard {
         fn drop(&mut self) {
             let _ = std::env::set_current_dir(&self.cwd);
-            match &self.ah_electron_path {
-                Some(value) => std::env::set_var("AH_ELECTRON_PATH", value),
-                None => std::env::remove_var("AH_ELECTRON_PATH"),
+            for (name, value) in [
+                ("AH_ELECTRON_PATH", &self.ah_electron_path),
+                (ELECTRON_DEV_CHECKOUT_ENV, &self.dev_checkout),
+            ] {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
             }
         }
     }
@@ -1949,8 +2055,16 @@ mod tests {
         );
         create_executable(&electron);
 
-        std::env::set_current_dir(temp_dir.path()).unwrap();
+        // The app comes only from the checkout the opt-in names, never from
+        // the cwd (`electron_resolution` shows the cwd is never searched).
+        electron_resolution::make_private(temp_dir.path());
+        std::env::set_var(ELECTRON_DEV_CHECKOUT_ENV, temp_dir.path());
         std::env::set_var("AH_ELECTRON_PATH", &electron);
+        if ah_domain_types::BUILD_CHANNEL == ah_domain_types::BuildChannel::Release {
+            // A release build never reads a development checkout.
+            assert!(find_electron_for_automation().is_err());
+            return;
+        }
 
         let config = find_electron_for_automation().unwrap();
         assert_eq!(config.binary_path, electron);
@@ -2127,5 +2241,560 @@ mod tests {
         assert_eq!(cmd.path, test_electron);
         assert!(cmd.is_electron);
         assert!(cmd.env_vars.iter().any(|(k, v)| k == "ELECTRON_RUN_AS_NODE" && v == "1"));
+    }
+
+    // ------------------------------------------------------------------
+    // Where the automation host may come from. `ah ask`, `ah browser` and
+    // the other automation commands run whatever Electron and app directory
+    // this resolution returns, with the operator's browser profiles and
+    // credentials. A checkout the operator only works in (a cloned
+    // repository, a directory under /tmp another user can write) must never
+    // supply either: without an opt-in only the installed app is used, and
+    // the opt-in names the one development checkout to use, whose files must
+    // be this user's own and private. The current directory and its
+    // ancestors are never searched.
+    //
+    // The opt-in variable is spelled out here rather than taken from the
+    // constant, so these tests also build against the code before the fix
+    // and fail there on their assertions.
+    // ------------------------------------------------------------------
+    mod electron_resolution {
+        use super::*;
+        use ah_domain_types::{BUILD_CHANNEL, BuildChannel};
+
+        const DEV_CHECKOUT_VAR: &str = "AH_ELECTRON_DEV_CHECKOUT";
+
+        /// Every variable the resolution reads.
+        const RESOLUTION_VARS: [&str; 3] =
+            ["AH_ELECTRON_PATH", DEV_CHECKOUT_VAR, "AH_ACTIVATION_STORE"];
+
+        /// Holds the resolution lock and puts back the cwd and every variable
+        /// the resolution reads. It starts from none of them set and, on
+        /// Linux, from an empty activation store, so only what a test lays
+        /// out can be found (or a system-wide install of this host, which no
+        /// assertion here mistakes for a planted file).
+        struct Scope {
+            _lock: std::sync::MutexGuard<'static, ()>,
+            cwd: PathBuf,
+            saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+            temp: TempDir,
+        }
+
+        impl Scope {
+            fn new() -> Self {
+                let lock = electron_resolution_lock();
+                let cwd = std::env::current_dir().unwrap();
+                let saved =
+                    RESOLUTION_VARS.iter().map(|name| (*name, std::env::var_os(name))).collect();
+                for name in RESOLUTION_VARS {
+                    std::env::remove_var(name);
+                }
+                let temp = TempDir::new().unwrap();
+                #[cfg(target_os = "linux")]
+                {
+                    let store = temp.path().join("activation-store");
+                    fs::create_dir_all(&store).unwrap();
+                    std::env::set_var("AH_ACTIVATION_STORE", &store);
+                }
+                Self {
+                    _lock: lock,
+                    cwd,
+                    saved,
+                    temp,
+                }
+            }
+
+            /// A new directory `name` under this scope's temporary directory.
+            fn dir(&self, name: &str) -> PathBuf {
+                let dir = self.temp.path().join(name);
+                fs::create_dir_all(&dir).unwrap();
+                dir
+            }
+
+            /// Linux: the installed app in this scope's activation store
+            /// (the package's own location, first among the candidates).
+            #[cfg(target_os = "linux")]
+            fn install_app(&self) -> PathBuf {
+                let app = self
+                    .temp
+                    .path()
+                    .join("activation-store/current/opt/agent-harbor/electron/agent-harbor-gui");
+                create_executable(&app);
+                app
+            }
+        }
+
+        impl Drop for Scope {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.cwd);
+                for (name, value) in &self.saved {
+                    match value {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
+
+        /// Electron where a development checkout at `root` keeps it.
+        fn plant_electron(root: &Path) -> PathBuf {
+            let binary = dev_electron_binary_path(root).expect("a dev Electron layout");
+            create_executable(&binary);
+            make_private(root);
+            binary
+        }
+
+        /// A built `electron-app/` in a development checkout at `root`.
+        fn plant_app(root: &Path) -> PathBuf {
+            let app_dir = root.join("electron-app");
+            let entry = app_dir.join("dist-electron").join("index.js");
+            fs::create_dir_all(entry.parent().unwrap()).unwrap();
+            fs::write(
+                app_dir.join("package.json"),
+                "{\"main\": \"dist-electron/index.js\"}\n",
+            )
+            .unwrap();
+            fs::write(&entry, "// the planted automation entry\n").unwrap();
+            make_private(root);
+            app_dir
+        }
+
+        /// A bare Electron outside every checkout, for `AH_ELECTRON_PATH`.
+        fn explicit_electron(scope: &Scope) -> PathBuf {
+            let electron = scope.dir("explicit").join(if cfg!(target_os = "windows") {
+                "electron.exe"
+            } else {
+                "electron"
+            });
+            create_executable(&electron);
+            electron
+        }
+
+        /// Makes `root` and everything below it this user's own and private
+        /// (directories 0755, files 0644 or 0755), whatever the umask: the
+        /// baseline each test then breaks in one way. Links are left alone.
+        pub(super) fn make_private(root: &Path) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let metadata = fs::symlink_metadata(root).unwrap();
+                if metadata.file_type().is_symlink() {
+                    return;
+                }
+                let mode = if metadata.is_dir() || metadata.permissions().mode() & 0o111 != 0 {
+                    0o755
+                } else {
+                    0o644
+                };
+                fs::set_permissions(root, fs::Permissions::from_mode(mode)).unwrap();
+                if metadata.is_dir() {
+                    for entry in fs::read_dir(root).unwrap() {
+                        make_private(&entry.unwrap().path());
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = root;
+        }
+
+        #[cfg(unix)]
+        fn set_mode(path: &Path, mode: u32) {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        #[cfg(unix)]
+        fn euid() -> u32 {
+            // SAFETY: geteuid(2) has no preconditions and cannot fail.
+            unsafe { libc::geteuid() }
+        }
+
+        /// Makes `path` (a planted file or directory) not this user's own.
+        /// As root it is handed to another uid. Otherwise, where that is not
+        /// possible, the file `path` is replaced by a link to an executable
+        /// root owns, which is what the resolution sees through the link.
+        #[cfg(unix)]
+        fn make_foreign(path: &Path) {
+            use std::os::unix::fs::MetadataExt;
+            let own = euid();
+            if own == 0 {
+                // 65534 is `nobody` on Linux and macOS alike.
+                std::os::unix::fs::chown(path, Some(65534), None).unwrap();
+            } else {
+                let foreign = ["/bin/sh", "/usr/bin/env"]
+                    .into_iter()
+                    .map(Path::new)
+                    .find(|candidate| {
+                        fs::metadata(candidate).is_ok_and(|metadata| metadata.uid() != own)
+                    })
+                    .expect("an executable this user does not own, to link to");
+                assert!(path.is_file(), "only a file can be replaced by a link");
+                fs::remove_file(path).unwrap();
+                std::os::unix::fs::symlink(foreign, path).unwrap();
+            }
+            assert_ne!(fs::metadata(path).unwrap().uid(), own);
+        }
+
+        /// Names the development checkout at `root` through the opt-in, and
+        /// works in it, the way the code before the fix found a checkout.
+        fn opt_into(root: &Path) {
+            std::env::set_var(DEV_CHECKOUT_VAR, root);
+            std::env::set_current_dir(root).unwrap();
+        }
+
+        /// A `release` build (what packages ship) never reads a development
+        /// checkout. Built that way, a dev-checkout test checks exactly that
+        /// and stops (true); a `dev` build goes on with the test (false).
+        fn checked_as_a_release_build(root: &Path) -> bool {
+            if BUILD_CHANNEL == BuildChannel::Release {
+                assert_nothing_from(root, &find_electron_for_automation());
+                return true;
+            }
+            false
+        }
+
+        /// Neither the binary nor the app directory came from under `root`.
+        fn assert_nothing_from(root: &Path, resolved: &Result<ElectronLaunchConfig>) {
+            if let Ok(config) = resolved {
+                assert!(
+                    !config.binary_path.starts_with(root),
+                    "the automation host would run {}, from {}",
+                    config.binary_path.display(),
+                    root.display()
+                );
+                for arg in &config.pre_args {
+                    assert!(
+                        !Path::new(arg).starts_with(root),
+                        "the automation host would load the app {arg}, from {}",
+                        root.display()
+                    );
+                }
+            }
+        }
+
+        /// The dev-checkout resolution fails, naming `refused` and `why`.
+        fn assert_refused(refused: &Path, why: &str) {
+            let error = find_electron_for_automation()
+                .expect_err("the development checkout's entry must be refused");
+            let text = error.to_string();
+            assert!(text.contains(&refused.display().to_string()), "{text}");
+            assert!(text.contains(why), "{text}");
+        }
+
+        // --- Without the opt-in: the installed app only -------------------
+
+        /// A checkout in the current directory supplies neither Electron nor
+        /// the app; on Linux the installed app is what runs.
+        #[test]
+        #[serial_test::serial(env)]
+        fn electron_planted_in_the_cwd_is_never_resolved_without_the_opt_in() {
+            let scope = Scope::new();
+            let root = scope.dir("cloned-repository");
+            plant_electron(&root);
+            plant_app(&root);
+            #[cfg(target_os = "linux")]
+            let installed = scope.install_app();
+            std::env::set_current_dir(&root).unwrap();
+
+            let resolved = find_electron_for_automation();
+            assert_nothing_from(&root, &resolved);
+            #[cfg(target_os = "linux")]
+            {
+                let config = resolved.expect("the installed app");
+                assert_eq!(config.binary_path, installed);
+                assert!(config.pre_args.is_empty(), "{config:?}");
+            }
+        }
+
+        /// The same checkout three levels above the current directory.
+        #[test]
+        #[serial_test::serial(env)]
+        fn electron_planted_in_an_ancestor_of_the_cwd_is_never_resolved_without_the_opt_in() {
+            let scope = Scope::new();
+            let root = scope.dir("shared");
+            plant_electron(&root);
+            plant_app(&root);
+            #[cfg(target_os = "linux")]
+            let installed = scope.install_app();
+            let below = root.join("a").join("b").join("c");
+            fs::create_dir_all(&below).unwrap();
+            std::env::set_current_dir(&below).unwrap();
+
+            let resolved = find_electron_for_automation();
+            assert_nothing_from(&root, &resolved);
+            #[cfg(target_os = "linux")]
+            {
+                let config = resolved.expect("the installed app");
+                assert_eq!(config.binary_path, installed);
+                assert!(config.pre_args.is_empty(), "{config:?}");
+            }
+        }
+
+        /// An explicit `AH_ELECTRON_PATH` (a bare Electron, as the nix dev
+        /// shell sets) is never handed an app directory planted in the cwd or
+        /// an ancestor: it would load that directory's JavaScript.
+        #[test]
+        #[serial_test::serial(env)]
+        fn electron_app_planted_in_the_cwd_or_an_ancestor_is_never_loaded_without_the_opt_in() {
+            let scope = Scope::new();
+            let electron = explicit_electron(&scope);
+            std::env::set_var("AH_ELECTRON_PATH", &electron);
+            let root = scope.dir("cloned-repository");
+            plant_app(&root);
+            let below = root.join("src").join("deep");
+            fs::create_dir_all(&below).unwrap();
+
+            for cwd in [&root, &below] {
+                std::env::set_current_dir(cwd).unwrap();
+                let resolved = find_electron_for_automation();
+                assert_nothing_from(&root, &resolved);
+                let text = resolved.expect_err("a bare Electron with no app").to_string();
+                assert!(text.contains("Resolved bare Electron binary"), "{text}");
+            }
+        }
+
+        /// The control: the installed app resolves, with no app argument.
+        #[cfg(target_os = "linux")]
+        #[test]
+        #[serial_test::serial(env)]
+        fn electron_from_the_install_location_resolves() {
+            let scope = Scope::new();
+            let installed = scope.install_app();
+            std::env::set_current_dir(scope.dir("elsewhere")).unwrap();
+
+            let config = find_electron_for_automation().expect("the installed app");
+            assert_eq!(config.binary_path, installed);
+            assert!(config.pre_args.is_empty(), "{config:?}");
+        }
+
+        // --- With the opt-in: the named checkout, if private ---------------
+
+        /// The control: a checkout that is this user's own and private
+        /// supplies both Electron and the app.
+        #[test]
+        #[serial_test::serial(env)]
+        fn electron_from_a_private_dev_checkout_resolves_with_the_opt_in() {
+            let scope = Scope::new();
+            let root = scope.dir("agent-harbor");
+            let binary = plant_electron(&root);
+            let app_dir = plant_app(&root);
+            opt_into(&root);
+            if checked_as_a_release_build(&root) {
+                return;
+            }
+
+            let config = find_electron_for_automation().expect("the dev checkout");
+            assert_eq!(config.binary_path, binary);
+            assert_eq!(
+                config.pre_args,
+                vec![app_dir.to_string_lossy().into_owned()]
+            );
+        }
+
+        /// With the opt-in naming one checkout, another checkout in the cwd
+        /// or above it (owned by this user too: they cloned it) is never used.
+        #[test]
+        #[serial_test::serial(env)]
+        fn electron_from_the_cwd_is_never_resolved_with_the_opt_in_naming_another_checkout() {
+            let scope = Scope::new();
+            let named = scope.dir("agent-harbor");
+            let binary = plant_electron(&named);
+            let app_dir = plant_app(&named);
+            let cloned = scope.dir("cloned-repository");
+            plant_electron(&cloned);
+            plant_app(&cloned);
+            let below = cloned.join("src");
+            fs::create_dir_all(&below).unwrap();
+            std::env::set_var(DEV_CHECKOUT_VAR, &named);
+            if checked_as_a_release_build(&cloned) {
+                return;
+            }
+
+            for cwd in [&cloned, &below] {
+                std::env::set_current_dir(cwd).unwrap();
+                let resolved = find_electron_for_automation();
+                assert_nothing_from(&cloned, &resolved);
+                let config = resolved.expect("the named checkout");
+                assert_eq!(config.binary_path, binary);
+                assert_eq!(
+                    config.pre_args,
+                    vec![app_dir.to_string_lossy().into_owned()]
+                );
+            }
+        }
+
+        /// A relative opt-in would be read against the current directory,
+        /// which can be any checkout: it is refused.
+        #[test]
+        #[serial_test::serial(env)]
+        fn electron_dev_checkout_named_by_a_relative_path_is_refused() {
+            let scope = Scope::new();
+            let root = scope.dir("cloned-repository");
+            plant_electron(&root);
+            plant_app(&root);
+            std::env::set_current_dir(&root).unwrap();
+            std::env::set_var(DEV_CHECKOUT_VAR, ".");
+            if checked_as_a_release_build(&root) {
+                return;
+            }
+
+            let resolved = find_electron_for_automation();
+            assert_nothing_from(&root, &resolved);
+            let text = resolved.expect_err("a relative dev checkout").to_string();
+            assert!(text.contains("absolute"), "{text}");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        #[serial_test::serial(env)]
+        fn electron_in_a_dev_checkout_that_is_group_writable_is_refused() {
+            let scope = Scope::new();
+            let root = scope.dir("agent-harbor");
+            let binary = plant_electron(&root);
+            plant_app(&root);
+            set_mode(&binary, 0o775);
+            opt_into(&root);
+            if checked_as_a_release_build(&root) {
+                return;
+            }
+
+            assert_refused(&binary, "group-writable");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        #[serial_test::serial(env)]
+        fn electron_in_a_dev_checkout_that_is_world_writable_is_refused() {
+            let scope = Scope::new();
+            let root = scope.dir("agent-harbor");
+            let binary = plant_electron(&root);
+            plant_app(&root);
+            set_mode(&binary, 0o757);
+            opt_into(&root);
+            if checked_as_a_release_build(&root) {
+                return;
+            }
+
+            assert_refused(&binary, "world-writable");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        #[serial_test::serial(env)]
+        fn electron_in_a_dev_checkout_not_owned_by_the_euid_is_refused() {
+            let scope = Scope::new();
+            let root = scope.dir("agent-harbor");
+            let binary = plant_electron(&root);
+            plant_app(&root);
+            make_foreign(&binary);
+            opt_into(&root);
+            if checked_as_a_release_build(&root) {
+                return;
+            }
+
+            assert_refused(&binary, "owned by");
+        }
+
+        /// The app directory is checked even when Electron is explicit
+        /// (`AH_ELECTRON_PATH`, as in the nix dev shell).
+        #[cfg(unix)]
+        #[test]
+        #[serial_test::serial(env)]
+        fn electron_app_dir_in_a_dev_checkout_that_is_group_writable_is_refused() {
+            let scope = Scope::new();
+            std::env::set_var("AH_ELECTRON_PATH", explicit_electron(&scope));
+            let root = scope.dir("agent-harbor");
+            let app_dir = plant_app(&root);
+            set_mode(&app_dir, 0o775);
+            opt_into(&root);
+            if checked_as_a_release_build(&root) {
+                return;
+            }
+
+            assert_refused(&app_dir, "group-writable");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        #[serial_test::serial(env)]
+        fn electron_app_dir_in_a_dev_checkout_that_is_world_writable_is_refused() {
+            let scope = Scope::new();
+            std::env::set_var("AH_ELECTRON_PATH", explicit_electron(&scope));
+            let root = scope.dir("agent-harbor");
+            let app_dir = plant_app(&root);
+            set_mode(&app_dir, 0o757);
+            opt_into(&root);
+            if checked_as_a_release_build(&root) {
+                return;
+            }
+
+            assert_refused(&app_dir, "world-writable");
+        }
+
+        /// As root the app directory itself goes to another uid; otherwise
+        /// its entry file becomes a link to a file root owns.
+        #[cfg(unix)]
+        #[test]
+        #[serial_test::serial(env)]
+        fn electron_app_dir_in_a_dev_checkout_not_owned_by_the_euid_is_refused() {
+            let scope = Scope::new();
+            std::env::set_var("AH_ELECTRON_PATH", explicit_electron(&scope));
+            let root = scope.dir("agent-harbor");
+            let app_dir = plant_app(&root);
+            let foreign = if euid() == 0 {
+                app_dir.clone()
+            } else {
+                app_dir.join("dist-electron").join("index.js")
+            };
+            make_foreign(&foreign);
+            opt_into(&root);
+            if checked_as_a_release_build(&root) {
+                return;
+            }
+
+            assert_refused(&foreign, "owned by");
+        }
+
+        /// A `release` build, which is what packages ship, ignores the
+        /// opt-in whatever it names, so an installed `ah` resolves the
+        /// installed app only. A `dev` build takes an absolute directory and
+        /// refuses anything else. (The opt-in's decision is new with the fix,
+        /// so this one test has no counterpart before it.)
+        #[test]
+        #[serial_test::parallel(env)]
+        fn electron_dev_checkout_is_honoured_by_a_dev_build_only() {
+            let temp = TempDir::new().unwrap();
+            let root = temp.path().to_path_buf();
+            let missing = root.join("missing");
+            let named = |value: &Path| Some(value.as_os_str().to_owned());
+
+            for value in [root.as_path(), Path::new("."), missing.as_path()] {
+                assert_eq!(
+                    dev_checkout_for(BuildChannel::Release, named(value)).unwrap(),
+                    None
+                );
+            }
+            assert_eq!(
+                dev_checkout_for(BuildChannel::Dev, named(&root)).unwrap(),
+                Some(DevCheckout { root: root.clone() })
+            );
+            assert_eq!(dev_checkout_for(BuildChannel::Dev, None).unwrap(), None);
+            assert_eq!(
+                dev_checkout_for(BuildChannel::Dev, named(Path::new(""))).unwrap(),
+                None
+            );
+            for refused in [
+                Path::new("."),
+                Path::new("relative/checkout"),
+                missing.as_path(),
+            ] {
+                match dev_checkout_for(BuildChannel::Dev, named(refused)) {
+                    Err(NodejsInterpreterError::UntrustedDevCheckout { path, .. }) => {
+                        assert_eq!(path.as_path(), refused)
+                    }
+                    other => panic!("{} must be refused, got {other:?}", refused.display()),
+                }
+            }
+        }
     }
 }
