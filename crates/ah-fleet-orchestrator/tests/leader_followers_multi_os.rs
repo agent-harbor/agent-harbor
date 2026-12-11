@@ -282,7 +282,9 @@ async fn integration_multi_os_select_targets_for_all_three_oses() {
 
 /// `integration_multi_os_run_everywhere_propagates_transport_error`:
 /// transport-level failures from the [`HostCommandRunner`] surface as
-/// per-host `error` entries (not as a global failure).
+/// per-host `error` entries (not as a global failure). An untyped error
+/// does not say whether the command was dispatched, so the host is
+/// `unknown`, not `failed` (specs/Multi-OS-Testing.md § Failure Modes).
 #[tokio::test]
 async fn integration_multi_os_run_everywhere_propagates_transport_error() {
     // Custom runner that always fails for one host with a transport
@@ -326,12 +328,17 @@ async fn integration_multi_os_run_everywhere_propagates_transport_error() {
         .find(|r| r.host == "macos-follower")
         .expect("macos result");
     assert!(macos.error.is_some(), "macos should have transport error");
-    // An untyped runner error means the host did not run the command:
-    // failed, with no exit code, and not unknown.
-    assert_eq!(macos.outcome, HostRunOutcome::Failed);
+    // An untyped runner error may have happened after dispatch, so the
+    // command may have run: unknown, with no exit code, and not listed
+    // among the failures.
+    assert_eq!(macos.outcome, HostRunOutcome::Unknown);
     assert_eq!(macos.exit_code, None);
-    assert_eq!(outcome.failures(), vec!["macos-follower"]);
-    assert!(outcome.unknown().is_empty());
+    assert_eq!(outcome.unknown(), vec!["macos-follower"]);
+    assert!(
+        outcome.failures().is_empty(),
+        "got: {:?}",
+        outcome.failures()
+    );
     assert!(
         macos.error.as_ref().unwrap().contains("simulated SSH timeout"),
         "got: {:?}",

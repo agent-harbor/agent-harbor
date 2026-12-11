@@ -60,7 +60,9 @@
 //!   by [`RunEverywhereOutcome::unknown`] apart from the failures, and is
 //!   never resent (a resend could repeat a side effect). Lost before
 //!   dispatch, it ran nothing and is [`HostRunOutcome::Failed`] with the
-//!   transport error. Either way `is_success` is false.
+//!   transport error. Any other runner error does not say whether the
+//!   command was dispatched, so it is also treated as unknown, the safer
+//!   answer. In every case `is_success` is false.
 //! - Sync divergence: surfaced via [`SyncFenceOutcome::divergent`]
 //!   when fenced flush returns no snapshot reference (typically because
 //!   the underlying provider could not reconcile state). Callers can
@@ -453,11 +455,13 @@ pub async fn fs_snapshot_and_sync(
 pub enum HostRunOutcome {
     /// The command exited with code 0.
     Passed,
-    /// The command exited non-zero, or the host could not run it (a
-    /// transport or adapter error before dispatch).
+    /// The command exited non-zero, or the connection was lost before
+    /// dispatch so the host ran nothing
+    /// ([`DispatchPhase::BeforeDispatch`]).
     Failed,
-    /// The connection was lost after dispatch: the command may have run,
-    /// partly or fully, and there is no exit code. Never resent
+    /// The connection was lost after dispatch, or the runner failed
+    /// without saying whether the command was dispatched: the command may
+    /// have run, partly or fully, and there is no exit code. Never resent
     /// automatically, because a resend could repeat a side effect.
     Unknown,
 }
@@ -474,9 +478,9 @@ pub struct HostRunResult {
     pub adapted_command: String,
     /// Outcome of the host: passed, failed or unknown.
     pub outcome: HostRunOutcome,
-    /// Exit code of the command, when it produced one. `None` when the
-    /// host never ran it (a pre-dispatch error) and always `None` for
-    /// [`HostRunOutcome::Unknown`].
+    /// Exit code of the command, when it produced one. `None` whenever
+    /// the runner returned an error: always for
+    /// [`HostRunOutcome::Unknown`], and for a host lost before dispatch.
     pub exit_code: Option<i32>,
     /// Captured stdout.
     pub stdout: String,
@@ -519,17 +523,19 @@ impl HostRunResult {
         }
     }
 
-    /// Build the result of a runner error. A transport loss after
-    /// dispatch is `unknown`; every other error, including a loss before
-    /// dispatch, means the host did not run the command and is `failed`.
-    /// Neither carries an exit code.
+    /// Build the result of a runner error. Only a transport loss reported
+    /// as [`DispatchPhase::BeforeDispatch`] proves the host ran nothing,
+    /// so only it is `failed`. Every other error, a loss after dispatch
+    /// or an untyped one, may have come after the command reached the
+    /// host, and is `unknown`: reporting `failed` would claim the
+    /// command did not take effect. Neither carries an exit code.
     fn from_error(vm: &VmConfig, adapted_command: String, err: &LeaderFollowersError) -> Self {
         let outcome = match err {
             LeaderFollowersError::HostLost {
-                phase: DispatchPhase::AfterDispatch,
+                phase: DispatchPhase::BeforeDispatch,
                 ..
-            } => HostRunOutcome::Unknown,
-            _ => HostRunOutcome::Failed,
+            } => HostRunOutcome::Failed,
+            _ => HostRunOutcome::Unknown,
         };
         Self {
             host: vm.name.clone(),
@@ -565,14 +571,15 @@ impl RunEverywhereOutcome {
         self.hosts_with(HostRunOutcome::Passed)
     }
 
-    /// Names of hosts that failed (non-zero exit, or an error before the
-    /// command was dispatched). Hosts with an unknown outcome are listed
-    /// by [`Self::unknown`] instead.
+    /// Names of hosts that failed (non-zero exit, or a connection lost
+    /// before the command was dispatched). Hosts with an unknown outcome
+    /// are listed by [`Self::unknown`] instead.
     pub fn failures(&self) -> Vec<&str> {
         self.hosts_with(HostRunOutcome::Failed)
     }
 
-    /// Names of hosts lost after dispatch, whose command may have run.
+    /// Names of hosts whose command may have run but produced no exit
+    /// code (lost after dispatch, or an untyped runner error).
     pub fn unknown(&self) -> Vec<&str> {
         self.hosts_with(HostRunOutcome::Unknown)
     }
@@ -600,8 +607,9 @@ pub trait HostCommandRunner: Send + Sync {
     /// A runner that loses its connection reports
     /// [`LeaderFollowersError::HostLost`], with
     /// [`DispatchPhase::AfterDispatch`] once the command may have
-    /// reached the host. Any other error is taken to mean the host did
-    /// not run the command.
+    /// reached the host. Only [`DispatchPhase::BeforeDispatch`] makes the
+    /// host `failed`; any other error is taken to mean the command may
+    /// have run, and the host is `unknown`.
     async fn run(&self, vm: &VmConfig, adapted_command: &str) -> Result<(i32, String, String)>;
 }
 
@@ -671,7 +679,7 @@ pub async fn run_everywhere(
             warn!(
                 host = %host_result.host,
                 error = ?host_result.error,
-                "run_everywhere: host lost after dispatch; outcome unknown, not resent"
+                "run_everywhere: host may have run the command; outcome unknown, not resent"
             );
         }
         debug!(
@@ -1045,9 +1053,24 @@ workspace = "S:\\proj"
                 message: "boom".into(),
             },
         );
-        assert_eq!(errored.outcome, HostRunOutcome::Failed);
+        // Untyped: the error does not say whether the command was
+        // dispatched, so the outcome is unknown.
+        assert_eq!(errored.outcome, HostRunOutcome::Unknown);
         assert_eq!(errored.exit_code, None);
         assert!(!errored.is_success());
+
+        let lost_before = HostRunResult::from_error(
+            &vm,
+            String::new(),
+            &LeaderFollowersError::HostLost {
+                host: vm.name.clone(),
+                phase: DispatchPhase::BeforeDispatch,
+                message: "refused".into(),
+            },
+        );
+        assert_eq!(lost_before.outcome, HostRunOutcome::Failed);
+        assert_eq!(lost_before.exit_code, None);
+        assert!(!lost_before.is_success());
 
         let lost = HostRunResult::from_error(
             &vm,
