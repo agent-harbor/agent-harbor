@@ -11,6 +11,7 @@
 //! proper terminal window management and session isolation.
 
 use crate::db::DatabaseManager;
+use crate::scan_budget;
 use crate::session_workspace_cleanup::SessionWorkspaceLifecycle;
 use crate::structured_prompt::{PromptSubscriberRegistry, exchange_prompt_request};
 use crate::task_manager::{
@@ -108,14 +109,33 @@ enum AnsiParseState {
     OscEscape,
 }
 
+/// The byte and item caps of [`PtyLineExtractor`] (audit-mgr #681; the rule
+/// and the table of every scanner's caps are in [`crate::scan_budget`]):
+///
+/// - a line keeps its first 4096 bytes, what the dashboard shows of it, and
+///   ends in [`scan_budget::TRUNCATION_MARKER`] when it was longer; a partial
+///   line also keeps its last 4096, where a TUI draws its status line;
+/// - one PTY chunk yields at most 4096 lines and 1 MiB of them, the latest:
+///   the classifier and the dashboard's "last N lines" need the newest
+///   output, so when a chunk holds more, its earliest lines are left out and
+///   one marker line ([`scan_budget::Truncation::marker`]) says how many.
+///
+/// The recorder sends PTY chunks of up to `MAX_TASK_MANAGER_FRAME_BYTES`
+/// (16 MiB), and a line can span any number of them, so neither the line
+/// buffer nor a chunk's lines may grow with the output.
+const PTY_LINE_BUDGET: scan_budget::ScanBudget = scan_budget::ScanBudget::new(4096, 4096, 1 << 20);
+
 /// Extracts plain-text lines from streamed PTY bytes, stripping ANSI control sequences.
 ///
 /// This is intentionally minimal and only needs to support "last N lines" style activity
 /// rendering in the dashboard. It does not attempt to reconstruct a full terminal screen.
+/// What it keeps and emits is bounded by [`PTY_LINE_BUDGET`].
 #[derive(Debug)]
 struct PtyLineExtractor {
     state: AnsiParseState,
-    current: Vec<u8>,
+    /// The line being written: its first and last
+    /// `PTY_LINE_BUDGET.max_item_bytes` bytes.
+    current: scan_budget::BoundedBytes,
     last_partial_status_line: Option<String>,
 }
 
@@ -123,28 +143,33 @@ impl Default for PtyLineExtractor {
     fn default() -> Self {
         Self {
             state: AnsiParseState::Ground,
-            current: Vec::new(),
+            current: scan_budget::BoundedBytes::with_tail(PTY_LINE_BUDGET.max_item_bytes),
             last_partial_status_line: None,
         }
     }
 }
 
 impl PtyLineExtractor {
+    /// Feed one PTY chunk; returns the lines it completed, at most
+    /// [`PTY_LINE_BUDGET`]'s items and bytes of them (the latest), preceded
+    /// by a marker line when it left earlier ones out.
     fn push(&mut self, data: &[u8]) -> Vec<String> {
-        let mut lines = Vec::new();
+        let mut lines = PTY_LINE_BUDGET.emission(scan_budget::Keep::Last);
 
         for &byte in data {
             match byte {
                 b'\n' => {
                     if let Some(line) = self.finish_line() {
-                        lines.push(line);
+                        let bytes = line.len();
+                        lines.push(line, bytes);
                     }
                 }
                 b'\r' => {
                     // Treat carriage returns as "line updates": flush the current line if it has
                     // meaningful content, then start a new line.
                     if let Some(line) = self.finish_line() {
-                        lines.push(line);
+                        let bytes = line.len();
+                        lines.push(line, bytes);
                     }
                 }
                 0x08 => {
@@ -155,6 +180,10 @@ impl PtyLineExtractor {
             }
         }
 
+        let (mut lines, truncation) = lines.into_parts();
+        if truncation.is_truncated() {
+            lines.insert(0, truncation.marker("lines"));
+        }
         lines
     }
 
@@ -175,17 +204,19 @@ impl PtyLineExtractor {
             return None;
         }
 
-        let mut line = String::from_utf8_lossy(&self.current).into_owned();
-        const MAX_BYTES: usize = 4096;
-        if line.len() > MAX_BYTES {
-            // Keep the tail of large partial buffers: prompt/status markers
-            // usually appear at the end of the screen snapshot.
-            let mut start = line.len().saturating_sub(MAX_BYTES);
-            while start < line.len() && !line.is_char_boundary(start) {
-                start += 1;
-            }
-            line = line[start..].to_string();
-        }
+        // Keep the tail of large partial buffers: prompt/status markers
+        // usually appear at the end of the screen snapshot. The buffer keeps
+        // the line's last `max_item_bytes` bytes; a cut start skips to the
+        // next character. The status line is a view of the screen's end, not
+        // an emission of the line, and the classifier matches its start, so
+        // it carries no marker; the line itself does once it completes.
+        let tail = self.current.last_bytes(PTY_LINE_BUDGET.max_item_bytes);
+        let tail = if self.current.is_truncated() {
+            scan_budget::utf8_suffix(&tail)
+        } else {
+            &tail[..]
+        };
+        let line = String::from_utf8_lossy(tail);
         let line = line.trim_end().to_string();
         if line.is_empty() {
             return None;
@@ -215,20 +246,24 @@ impl PtyLineExtractor {
         if self.current.is_empty() {
             return None;
         }
-        let mut line = String::from_utf8_lossy(&self.current).into_owned();
+        // The line's first `max_item_bytes` bytes, cut at a character
+        // boundary; a longer line is marked as cut.
+        let (line, cut) =
+            scan_budget::decode_prefix(self.current.head(), PTY_LINE_BUDGET.max_item_bytes);
+        let cut = cut || self.current.is_truncated();
         self.current.clear();
         self.last_partial_status_line = None;
-        // Avoid embedding trailing whitespace noise in the dashboard.
-        const MAX_BYTES: usize = 4096;
-        if line.len() > MAX_BYTES {
-            let mut end = MAX_BYTES;
-            while end > 0 && !line.is_char_boundary(end) {
-                end -= 1;
-            }
-            line.truncate(end);
+        // Avoid embedding trailing whitespace noise in the dashboard. A line
+        // whose kept part is blank stays unemitted, cut or not, as before:
+        // a lone marker would be noise in the dashboard and the classifier.
+        let mut line = line.trim_end().to_string();
+        if line.is_empty() {
+            return None;
         }
-        let line = line.trim_end().to_string();
-        if line.is_empty() { None } else { Some(line) }
+        if cut {
+            scan_budget::mark_cut(&mut line);
+        }
+        Some(line)
     }
 
     fn push_byte(&mut self, byte: u8) {
@@ -5753,6 +5788,182 @@ esac
             line.contains("100% contex"),
             "tail-preserving truncation should keep truncated context hint"
         );
+    }
+
+    /// The most bytes a `PtyLineExtractor` may allocate for its line, whatever
+    /// the output (audit-mgr #681): its first and last 4096 bytes, with room
+    /// for allocator rounding. An unbounded buffer passes it within the
+    /// first megabyte.
+    const PTY_LINE_HELD_MAX: usize = 4 * 4096;
+
+    /// The longest line a `PtyLineExtractor` emits: 4096 bytes, a space and
+    /// the truncation marker.
+    const PTY_LINE_EMITTED_MAX: usize = 4096 + 1 + crate::scan_budget::TRUNCATION_MARKER.len();
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn pty_line_extractor_bounds_a_100_mib_line_and_marks_it() {
+        // #681: one line of 100 MiB, fed in 1 MiB chunks with the partial
+        // status probe the session loop runs after each.
+        let mut log = TestLog::new("pty_line_extractor_bounds_a_100_mib_line_and_marks_it");
+        let mut extractor = PtyLineExtractor::default();
+        let chunk = vec![b'x'; 1 << 20];
+        for index in 0..100 {
+            let lines = extractor.push(&chunk);
+            let partial = extractor.maybe_partial_status_line();
+            assert!(
+                lines.is_empty() && partial.is_none(),
+                "chunk {index}: {} lines, partial {:?} (log: {})",
+                lines.len(),
+                partial.map(|(line, _)| line.len()),
+                log.path.display()
+            );
+            assert!(
+                extractor.current.capacity() <= PTY_LINE_HELD_MAX,
+                "chunk {index}: the line buffer holds {} bytes (log: {})",
+                extractor.current.capacity(),
+                log.path.display()
+            );
+        }
+        let lines = extractor.push(b"\n");
+        let _ = writeln!(
+            log.file,
+            "line lengths: {:?}",
+            lines.iter().map(String::len).collect::<Vec<_>>()
+        );
+        assert_eq!(lines.len(), 1, "log: {}", log.path.display());
+        let line = &lines[0];
+        assert!(
+            line.starts_with(&"x".repeat(4096)),
+            "log: {}",
+            log.path.display()
+        );
+        assert!(
+            line.ends_with(crate::scan_budget::TRUNCATION_MARKER),
+            "the cut line carries no truncation marker: ...{:?} (log: {})",
+            &line[line.len().saturating_sub(32)..],
+            log.path.display()
+        );
+        assert!(
+            line.len() <= PTY_LINE_EMITTED_MAX,
+            "log: {}",
+            log.path.display()
+        );
+
+        // The control: a normal line after it is unchanged.
+        assert_eq!(
+            extractor.push(b"normal \x1b[1mline\x1b[0m\n"),
+            vec!["normal line".to_string()]
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn pty_line_extractor_bounds_a_million_lines_in_one_chunk() {
+        // #681: one PTY chunk of a million lines.
+        let mut log = TestLog::new("pty_line_extractor_bounds_a_million_lines_in_one_chunk");
+        let mut extractor = PtyLineExtractor::default();
+        let mut chunk = Vec::new();
+        for index in 0..1_000_000 {
+            chunk.extend_from_slice(format!("line {index}\n").as_bytes());
+        }
+        let lines = extractor.push(&chunk);
+        let _ = writeln!(
+            log.file,
+            "{} lines; first {:?}; last {:?}",
+            lines.len(),
+            lines.first(),
+            lines.last()
+        );
+        assert!(
+            lines.len() <= 4096 + 1,
+            "one chunk emitted {} lines (log: {})",
+            lines.len(),
+            log.path.display()
+        );
+        let bytes: usize = lines.iter().map(String::len).sum();
+        assert!(bytes <= (1 << 20) + 128, "one chunk emitted {bytes} bytes");
+        // The latest lines are kept, after a marker that counts the others.
+        assert!(
+            lines[0].starts_with(crate::scan_budget::TRUNCATION_MARKER),
+            "no truncation marker first: {:?} (log: {})",
+            lines[0],
+            log.path.display()
+        );
+        let kept = lines.len() - 1;
+        assert!(
+            lines[0].contains(&format!(" {} lines ", 1_000_000 - kept)),
+            "the marker does not count the lines left out: {:?}",
+            lines[0]
+        );
+        assert_eq!(lines.last().map(String::as_str), Some("line 999999"));
+        assert_eq!(lines[1], format!("line {}", 1_000_000 - kept));
+
+        // The control: a chunk within the budget is unchanged.
+        assert_eq!(
+            extractor.push(b"one\ntwo\r\nthree\n"),
+            ["one", "two", "three"]
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn pty_line_extractor_stays_bounded_on_fuzzed_and_nested_output() {
+        // #681: 16 MiB of seeded random output mixing deeply nested,
+        // never-closed escape introducers, long runs without a line end,
+        // line ends, backspaces and random bytes.
+        let mut log = TestLog::new("pty_line_extractor_stays_bounded_on_fuzzed_and_nested_output");
+        let mut extractor = PtyLineExtractor::default();
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut lines_seen = 0usize;
+        for round in 0..64 {
+            let mut chunk = Vec::with_capacity(320 * 1024);
+            while chunk.len() < 256 * 1024 {
+                match next() % 8 {
+                    0 => {
+                        for _ in 0..1024 {
+                            chunk.extend_from_slice(b"\x1b[\x1b]\x1b");
+                        }
+                    }
+                    1 => {
+                        let byte = b'a' + (next() % 26) as u8;
+                        chunk.extend(std::iter::repeat_n(byte, 64 * 1024));
+                    }
+                    2 => chunk.push(b'\n'),
+                    3 => chunk.push(b'\r'),
+                    4 => chunk.push(0x08),
+                    _ => chunk.push((next() & 0xff) as u8),
+                }
+            }
+            let lines = extractor.push(&chunk);
+            let _ = extractor.maybe_partial_status_line();
+            lines_seen += lines.len();
+            assert!(
+                lines.len() <= 4096 + 1,
+                "round {round}: {} lines",
+                lines.len()
+            );
+            if let Some(long) = lines.iter().find(|line| line.len() > PTY_LINE_EMITTED_MAX) {
+                panic!(
+                    "round {round}: a line of {} bytes (log: {})",
+                    long.len(),
+                    log.path.display()
+                );
+            }
+            assert!(
+                extractor.current.capacity() <= PTY_LINE_HELD_MAX,
+                "round {round}: the line buffer holds {} bytes (log: {})",
+                extractor.current.capacity(),
+                log.path.display()
+            );
+        }
+        let _ = writeln!(log.file, "lines seen: {lines_seen}");
     }
 
     #[test]

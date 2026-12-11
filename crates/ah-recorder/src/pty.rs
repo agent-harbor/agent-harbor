@@ -1731,6 +1731,16 @@ impl RecordingSession {
         let emissions = scanner.push(data);
         let mut records = Vec::new();
         for line in emissions {
+            if line.truncation.is_truncated() {
+                // The span and target budgets (#680) left part of the line's
+                // links out; the stored event holds the rest.
+                debug!(
+                    line_index = line.line_index,
+                    dropped_items = line.truncation.dropped_items,
+                    dropped_bytes = line.truncation.dropped_bytes,
+                    "link-span emission truncated by its budget"
+                );
+            }
             let event = ah_rest_api_contract::SessionEvent::link_spans(
                 ah_rest_api_contract::SPAN_TERMINAL,
                 line.spans,
