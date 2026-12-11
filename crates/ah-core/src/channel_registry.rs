@@ -107,4 +107,44 @@ mod tests {
         assert_eq!(registry.channels.len(), 0);
         assert!(!registry.leave("nonexistent"));
     }
+
+    /// A registration's per-channel overrides are its own `config` entries, and one it does not
+    /// pin is `None`: the agent ("Returns `None` when the channel registration didn't pin an
+    /// agent — the dispatcher then falls back to its global default"), the workspace ("Returns
+    /// `None` to defer to the server's default") and the model.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn registration_overrides_are_read_from_their_own_config_keys() {
+        let cases: [(&[(&str, &str)], [Option<&str>; 3]); 3] = [
+            (
+                &[
+                    ("agent", "codex"),
+                    ("workspace", "/srv/repo"),
+                    ("model", "gpt-5.5"),
+                    ("bot_token", "123:abc"),
+                ],
+                [Some("codex"), Some("/srv/repo"), Some("gpt-5.5")],
+            ),
+            (
+                &[("workspace", "/srv/other")],
+                [None, Some("/srv/other"), None],
+            ),
+            (&[("bot_token", "123:abc")], [None, None, None]),
+        ];
+        for (entries, expected) in cases {
+            let channel = ChannelRegistration {
+                channel_type: "telegram".to_string(),
+                config: entries
+                    .iter()
+                    .map(|&(key, value)| (key.to_string(), value.to_string()))
+                    .collect(),
+                registered_at: "2026-01-01T00:00:00+00:00".to_string(),
+            };
+            assert_eq!(
+                [channel.agent(), channel.workspace(), channel.model()],
+                expected,
+                "config: {entries:?}"
+            );
+        }
+    }
 }
