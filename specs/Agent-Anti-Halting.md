@@ -862,16 +862,16 @@ support. They are the calibrated minimums the fixture tests assert
 `crates/ah-command-trace-server/src/anti_halting/tests.rs`); "final" is the ladder's result
 with `sample(1)` available, "no L2" without it.
 
-| Fixture                                 | Category               | L0 (snapshot)                                                                                             | L1 (two snapshots)                      | L2 (`sample(1)` stacks)                                          | Final                | No L2         |
-| --------------------------------------- | ---------------------- | --------------------------------------------------------------------------------------------------------- | --------------------------------------- | ---------------------------------------------------------------- | -------------------- | ------------- |
-| `hang_stdin_block` (pty)                | `Interactive`          | 0.6 — tty stdin, all threads blocked                                                                      | 0.7 — no CPU, no syscalls               | 0.9 — blocked in `read()` under `Stdin::read`/`fgets`, tty stdin | ≥ 0.9                | 0.7           |
-| `hang_deadlock`                         | `DeadlockOrContention` | 0.45 — several threads blocked, nothing to wait on                                                        | 0.55                                    | 0.9 — ≥ 2 threads in `__psynch_mutexwait`/lock waits, quiescent  | ≥ 0.85               | 0.55          |
-| `hang_busyloop_cpu`                     | `BusyLoop`             | 0.5 — a running thread at ≥ 50% CPU (0.3 `Unknown` while the scheduler's decayed usage is still climbing) | 0.8 — ≥ 80% CPU, < 20 syscalls/s        | ≥ 0.9 — every sample in one loop at high CPU demand              | ≥ 0.9                | 0.8           |
-| `hang_busyloop_sleep`                   | `BusyLoop`             | 0.3 (`Unknown`)                                                                                           | 0.6 — idle but ≥ 5 syscalls/s (polling) | 0.75 — the same `nanosleep` stack, polling                       | ≥ 0.7                | 0.6           |
-| `hang_network_connect`                  | `Network`              | 0.85 — TCP socket in `SYN_SENT`                                                                           | 0.9                                     | 0.95 (`__connect`)                                               | ≥ 0.85 (stops at L1) | 0.9           |
-| `hang_network_recv`                     | `Network`              | 0.55 — established socket, nothing queued                                                                 | 0.65                                    | 0.85 — blocked in `__recvfrom` on it                             | ≥ 0.8                | 0.65          |
-| `hang_pipe_read`                        | `WaitingForEvent`      | 0.5 — holds empty pipes                                                                                   | 0.6                                     | 0.8 — blocked in `read()`, only pipes to read                    | ≥ 0.8                | 0.6           |
-| `progress_compile`, `progress_download` | —                      | —                                                                                                         | progressing (file I/O)                  | —                                                                | not concluded        | not concluded |
+| Fixture                                 | Category               | L0 (snapshot)                                                                                             | L1 (two snapshots)                      | L2 (`sample(1)` stacks)                                          | Final                | No L2           |
+| --------------------------------------- | ---------------------- | --------------------------------------------------------------------------------------------------------- | --------------------------------------- | ---------------------------------------------------------------- | -------------------- | --------------- |
+| `hang_stdin_block` (pty)                | `Interactive`          | 0.6 — tty stdin, all threads blocked                                                                      | 0.7 — no CPU, no syscalls               | 0.9 — blocked in `read()` under `Stdin::read`/`fgets`, tty stdin | ≥ 0.9                | 0.7             |
+| `hang_deadlock`                         | `DeadlockOrContention` | 0.45 — several threads blocked, nothing to wait on                                                        | 0.55                                    | 0.9 — ≥ 2 threads in `__psynch_mutexwait`/lock waits, quiescent  | ≥ 0.85               | 0.55            |
+| `hang_busyloop_cpu`                     | `BusyLoop`             | 0.5 — a running thread at ≥ 50% CPU (0.3 `Unknown` while the scheduler's decayed usage is still climbing) | 0.8 — ≥ 80% CPU, < 20 syscalls/s        | ≥ 0.9 — every sample in one loop at high CPU demand              | ≥ 0.9                | `Unknown` ≤ 0.4 |
+| `hang_busyloop_sleep`                   | `WaitingForEvent`      | 0.3 (`Unknown`)                                                                                           | 0.6 — idle but ≥ 5 syscalls/s (polling) | 0.75 — the same `nanosleep` stack, polling                       | ≥ 0.7                | 0.6             |
+| `hang_network_connect`                  | `Network`              | 0.85 — TCP socket in `SYN_SENT`                                                                           | 0.9                                     | 0.95 (`__connect`)                                               | ≥ 0.85 (stops at L1) | 0.9             |
+| `hang_network_recv`                     | `Network`              | 0.55 — established socket, nothing queued                                                                 | 0.65                                    | 0.85 — blocked in `__recvfrom` on it                             | ≥ 0.8                | 0.65            |
+| `hang_pipe_read`                        | `WaitingForEvent`      | 0.5 — holds empty pipes                                                                                   | 0.6                                     | 0.8 — blocked in `read()`, only pipes to read                    | ≥ 0.8                | 0.6             |
+| `progress_compile`, `progress_download` | —                      | —                                                                                                         | progressing (file I/O)                  | —                                                                | not concluded        | not concluded   |
 
 What macOS cannot distinguish without stacks, it does not guess: a blocked process with a
 terminal on stdin may be waiting on a timer, and two blocked threads may be joining rather than
@@ -896,6 +896,39 @@ its process made not a single system call never blocked — blocking takes one �
 throughout and the scheduler, not the thread, held it below a full CPU: its demand is taken as a
 full CPU, and the evidence says so. (macOS's per-process `ri_runnable_time` would measure this
 directly, but reads as 0 for other processes.)
+
+#### What a busy loop is
+
+_Approved 2026-12-10 by ZK (busy-loop definition)._ The operator's ruling, verbatim: "I would
+expect a busy loop to consume all the CPU while making no progress, staying in roughly the same
+stack trace, etc."
+
+So a diagnosis concludes `BusyLoop` only on all three, on every platform and whatever level named
+it first:
+
+- **Measured high CPU.** The command's process tree used close to a full core over the progress
+  window (at least 80% of one, from the progress samples' CPU time), or its demand was a full core.
+  Demand is counted as a full core when the tree used at least 10% of one and made no system call
+  over the window, so it never blocked (above).
+- **No progress.** The verdict is a stall, not progress.
+- **A stack that stays roughly the same.** L2 sampled the stacks, and its stack classifier named
+  a busy loop from them: the hot thread's samples stay in one place at a busy loop's CPU (§
+  "Multi-Sample Stack Classification (L2)"; on macOS, its demand). Steady stacks alone are not
+  enough, since an idle thread parked in one wait shows the same stack in every sample. A reading
+  L2 only carried, because it could not sample (`sample(1)` timed out, or the host cannot read
+  `/proc/<pid>/task/*/stack`), does not count.
+
+The ladder does not stop before L2 on a `BusyLoop` reading, however confident, since only L2 can
+show the stack. The reading is settled within L2, before it reports and before the stop
+decision, so that a reading set aside still lets the ladder go on to L3. When the three are not all there, the reading is not kept:
+
+- If the tree used under 5% of a core, it is `WaitingForEvent`: it waits, waking up now and then.
+  A zero-CPU sleep-poll loop (`hang_busyloop_sleep`) is this case, and so is the session's own
+  notification channel polling its database.
+- Otherwise it stays `Unknown` at no more than 0.4: busy enough to be a loop, but the stacks were
+  not seen (`sample(1)` timed out or the level did not run) or they moved.
+
+Either way, the evidence says which condition was missing.
 
 ### "Blocked-On-What" Detection (L0/L1)
 
@@ -2564,7 +2597,15 @@ relays every trace notification to it, so no bridge shadows another.
   - **Agent Harbor's own hooks** — the notification hook (`ah agent notification-hook`), the
     snapshot hook (`ah agent fs snapshot`) and the compaction observer (its command starts with
     `OBSERVER_HOOK_PREFIX`), which Agent Harbor installs into Claude Code, Codex and Gemini CLI and
-    those run through a shell;
+    those run through a shell, and the notification channel (`ah agent notifications`, or its
+    alias `ah agent monitor`), which the agent runs as a background command and which waits by
+    design. A word for each is in the shell's command string. For the channel, the
+    program has to start a command, and it may also be in the argument of an `eval`,
+    which is how Claude Code's tools wrap every command
+    (`… && eval '<command>' < /dev/null && pwd -P …`). So the shell is recognised at its start,
+    from its parent's spawn report,
+    even when the shell itself runs untraced (`/bin/zsh` on macOS has no drop-in replacement)
+    and the channel it starts is never reported;
   - **Claude Code's harness shells** — Claude Code tags itself `AI_AGENT=claude-code_<v>_harness`
     and replaces the tag with `…_agent` for its Bash tool's shells, so its hooks, status line,
     shell-environment snapshot, probes and helper shells carry `…_harness` (an agent started from
@@ -4373,7 +4414,7 @@ Implement small binaries that deterministically reproduce each stuck state:
 | `hang_stdin_block`     | Block on `read(0, ...)` with TTY stdin                                | `Interactive`                           | ≥0.9                |
 | `hang_deadlock`        | Two threads mutex deadlock                                            | `DeadlockOrContention`                  | ≥0.85               |
 | `hang_busyloop_cpu`    | `while(true) {}` with high CPU                                        | `BusyLoop`                              | ≥0.9                |
-| `hang_busyloop_sleep`  | `while(true) { sleep(1ms) }`                                          | `BusyLoop` (lower confidence)           | ≥0.7                |
+| `hang_busyloop_sleep`  | `while(true) { sleep(1ms) }`                                          | `WaitingForEvent` (polling, no CPU)     | ≥0.7                |
 | `hang_network_connect` | `connect()` to non-routable IP                                        | `Network`                               | ≥0.85               |
 | `hang_network_recv`    | `recv()` on established socket, no data                               | `Network`                               | ≥0.8                |
 | `hang_pipe_read`       | `read()` on pipe with no writer                                       | `WaitingForEvent`                       | ≥0.8                |

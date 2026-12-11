@@ -1,0 +1,37 @@
+#+TITLE: Removing a draft task deletes it at once, with no undo toast and no confirmation when it has text
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/task-feed/draft/DraftTaskCardView.tsx= (remove button), =webui/app/src/components/task-feed/draft/DraftTaskCard.tsx= (=onRemove=)
+  :spec: =specs/Design-System/WebUI/instruction-card.md= CARD-39, § 2.6 States of the card
+  :severity: medium -- a typed draft is lost on one click with no way back
+  :END:
+
+* Observed
+
+  The remove button calls =props.onRemove()= directly (DraftTaskCardView.tsx:80-84@0abed1535a);
+  =DraftTaskCard= wires it to =void state.removeDraft()= (DraftTaskCard.tsx:122-123@0abed1535a),
+  which deletes the draft on the server and drops it locally
+  (webui/app/src/state/live-store.ts:488-500@0abed1535a). No toast, undo or confirm on the path.
+
+* Expected
+
+  specs/Design-System/WebUI/instruction-card.md:376-377@0abed1535a (CARD-39): "the remove-draft `×` is ≥ 24 px and asks nothing (undo
+  toast) or confirms when the draft has text."
+
+* Evidence
+
+  =grep -rn "undo\|confirm(" webui/shared/src/components/task-feed webui/app/src/components/task-feed=
+  finds nothing on the remove path. Code reading.
+
+* Reproduction / test idea
+
+  Dashboard test: type into a draft, click =Remove draft=, expect either a confirmation
+  dialog or an "Undo" toast that restores the draft and its text.
+
+* Related
+
+  —

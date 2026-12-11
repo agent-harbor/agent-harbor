@@ -59,6 +59,9 @@ pub const DEFAULT_POLL_INTERVAL_MS: u64 = 2_000;
 /// How often an account's usage probe is read while `session/new` chooses
 /// an account (as `ah cloud launch`'s default).
 const PROBE_POLL: Duration = Duration::from_secs(10);
+/// The queue depth a banked-reset claim is decided with when no account
+/// is usable: the adapter launches one session, the one its prompt waits on.
+const LAUNCH_QUEUE_DEPTH: u32 = 1;
 /// A turn without a `result` event ends once the worker has been idle for
 /// this many consecutive reads after it showed activity.
 const IDLE_READS_TO_END: u32 = 2;
@@ -597,7 +600,7 @@ impl ProviderBackend for ClaudeWeb {
         }
         let account = self
             .launcher
-            .select_account(&self.ctx, &account, PROBE_POLL)
+            .select_account(&self.ctx, &account, PROBE_POLL, LAUNCH_QUEUE_DEPTH)
             .await
             .map_err(launch_error)?;
         let id = input

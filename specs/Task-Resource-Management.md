@@ -458,11 +458,15 @@ space the host has. A lease expires whenever its renewer is gone, and a lane
 restored without its branch (2026-12-09, after a power event) left live
 branches with unsaved work behind expired leases; the reaper destroyed them
 the next time the disk fell below its floor. Only an operator's explicit
-`--include-branch-clones` makes them candidates, and even then a branch this
-host's branch catalog still records is kept, as is every branch workspace
-when the catalog cannot be read ([CLI/gc.md](CLI/gc.md#ah-gc-zfs-snapshots)).
-A branch record whose workspace is gone says so in `ah branch list` and
-`ah branch show`, rather than listing the branch as if nothing had happened.
+`--include-branch-clones` makes them candidates, and even then only those whose
+branch the invoking user's own catalog records as deleted (`ah branch rm` ran):
+the owner's decision, never the absence of a record. Only that user's catalog
+is consulted, read-only; a branch it does not know (another user's) is kept,
+and a run as root, which owns no user's catalog, or one whose catalog cannot be
+read keeps every branch workspace ([CLI/gc.md](CLI/gc.md#ah-gc-zfs-snapshots)).
+A branch record whose ZFS workspace is not there (unmounted, or destroyed
+outside `ah branch rm`) says so in `ah branch list` and `ah branch show`,
+rather than listing the branch as if nothing had happened.
 
 Destruction goes through the privileged snapshots daemon's exact operations
 (which re-check the AH properties under the daemon's mutation fence), so the

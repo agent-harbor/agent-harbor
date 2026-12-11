@@ -21273,9 +21273,17 @@ impl SessionStateFeed {
             ));
         }
         if update.park {
+            // An expired login parks under its own refinement (NI-AREQ3);
+            // every other park the feed emits is a turn end.
+            let kind = match update.park_kind {
+                Some(ah_agent_activity::ParkKind::LoginExpired) => {
+                    ah_rest_api_contract::AwaitingInputKind::LoginExpired
+                }
+                _ => ah_rest_api_contract::AwaitingInputKind::TurnEnded,
+            };
             events.extend(SessionEvent::awaiting_input_pair(
                 "claude-stop-hook",
-                ah_rest_api_contract::AwaitingInputKind::TurnEnded,
+                kind,
                 now_ms,
             ));
         }
@@ -21664,6 +21672,65 @@ mod activity_wiring_tests {
             ah_agent_activity::Observed::Known(Vec::new())
         );
         assert_eq!(observed(&feed.observe_followed(true)), 0, "only once");
+    }
+
+    /// NI-AREQ3 (`specs/Session-Activity-States.md` § An expired login): a
+    /// turn that ends on an expired login is parked at once, with the
+    /// `login_expired` refinement, and its published state names the reason;
+    /// an ordinary turn end keeps its `turn_ended` refinement.
+    #[test]
+    fn an_expired_login_parks_at_once_with_its_own_refinement() {
+        let refinements =
+            |events: &[SessionEvent]| -> Vec<ah_rest_api_contract::AwaitingInputKind> {
+                events
+                    .iter()
+                    .filter_map(|event| match event {
+                        SessionEvent::SessionAwaitingInputKind(kind) => Some(kind.kind),
+                        _ => None,
+                    })
+                    .collect()
+            };
+        let followed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut feed = SessionStateFeed::for_launch(Some("claude"), Some(followed), None)
+            .expect("Claude Code with a watcher has a feed");
+        let mut tracker = ah_agent_activity::ActivityTracker::new(
+            ah_agent_activity::ClaudeTaskLedger::observability(),
+        );
+        tracker.apply(ah_agent_activity::Signal::TurnStarted);
+        let _ = feed.publish(&tracker, 1_000);
+        tracker.apply(ah_agent_activity::Signal::ParkedAt {
+            kind: ah_agent_activity::ParkKind::LoginExpired,
+            at_ms: 2_000,
+        });
+        let events = feed.publish(&tracker, 2_000);
+        assert_eq!(
+            refinements(&events),
+            vec![ah_rest_api_contract::AwaitingInputKind::LoginExpired],
+            "parked at once, as an expired login"
+        );
+        assert!(events.iter().any(|event| matches!(event,
+            SessionEvent::SessionActivityObservation(observation)
+                if String::from_utf8_lossy(&observation.payload).contains(r#""reason":"login_expired""#))));
+
+        // A plain turn end waits for the quiet period, and is a turn end.
+        let followed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut feed = SessionStateFeed::for_launch(Some("claude"), Some(followed), None)
+            .expect("Claude Code with a watcher has a feed");
+        let mut tracker = ah_agent_activity::ActivityTracker::new(
+            ah_agent_activity::ClaudeTaskLedger::observability(),
+        );
+        tracker.apply(ah_agent_activity::Signal::TurnStarted);
+        let _ = feed.publish(&tracker, 1_000);
+        tracker.apply(ah_agent_activity::Signal::ParkedAt {
+            kind: ah_agent_activity::ParkKind::TurnEnded,
+            at_ms: 2_000,
+        });
+        assert!(refinements(&feed.publish(&tracker, 2_000)).is_empty());
+        let later = 2_000 + ah_agent_activity::QUIET_PERIOD_MS;
+        assert_eq!(
+            refinements(&feed.publish(&tracker, later)),
+            vec![ah_rest_api_contract::AwaitingInputKind::TurnEnded]
+        );
     }
 
     /// RA-M4: an idle recorder's flush runs every few seconds, so a step

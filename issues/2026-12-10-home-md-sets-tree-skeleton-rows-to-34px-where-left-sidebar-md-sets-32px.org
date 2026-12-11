@@ -1,0 +1,35 @@
+#+TITLE: home.md HOME-23 sets the tree skeleton rows to 34 px while left-sidebar.md sets every row and skeleton to 32 px
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =specs/Design-System/WebUI/home.md= (HOME-23); =specs/Design-System/WebUI/left-sidebar.md= (LSB-11, LSB-24)
+  :spec: =specs/Design-System/WebUI/home.md= HOME-23, § 2.5 Page states
+  :severity: low -- spec contradiction; code follows LSB (32 px)
+  :END:
+
+* Observed
+
+  =LoadingRows= draws =h-8= (32 px) skeleton rows (WorkspaceSidebar.tsx:313-327@0abed1535a), matching the 32 px
+  rows (=Row=, =min-h-8=, line 177).
+
+* Expected
+
+  - home.md:175-176@0abed1535a, HOME-23: "the tree shows skeleton rows of the real row height (34 px) per group".
+  - left-sidebar.md:182@0abed1535a, LSB-11: "**Row box:** 32 px tall for a one-line row"; left-sidebar.md:255,
+    LSB-24: "skeleton rows at the 32 px row rhythm".
+  Proposed: HOME-23 reads "(32 px, LSB-11)" — 34 px was the baseline measurement (baseline-review.md:1034).
+
+* Evidence
+
+  Read of both briefs and =LoadingRows=. Inferred from code reading.
+
+* Reproduction / test idea
+
+  Spec edit only.
+
+* Related
+
+  LSB-38, LSB-54.

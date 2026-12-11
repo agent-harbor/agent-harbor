@@ -5167,6 +5167,12 @@ test-release-repo-package-names:
 test-release-linux-repo-packages:
     @"{{root-dir}}/tests/release-linux-repo-packages-test"
 
+# Validate that the YUM repository signs every .rpm with the release key and
+# refuses one that is unsigned or signed with another key (specs/Packaging.md,
+# "RPM package signatures"). Throwaway keys; real nFPM, rpmsign and createrepo_c.
+test-yum-repo-rpm-signing:
+    @"{{root-dir}}/tests/yum-repo-rpm-signing-test"
+
 # Validate that the release bundles only agent-harbor-fs with the Nix bundler
 # and that its 2 GiB asset guard fails instead of moving a file (BPP-M2n).
 test-nix-bundler-release-outputs:

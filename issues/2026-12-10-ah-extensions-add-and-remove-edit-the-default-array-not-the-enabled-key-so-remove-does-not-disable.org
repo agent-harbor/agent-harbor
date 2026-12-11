@@ -1,0 +1,56 @@
+#+TITLE: =ah extensions add/remove= (CLI and REST) edit the =[extensions] default= array, not =extensions.<name>.enabled=, so =remove= does not disable an enabled Extension
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-extensions/src/manage.rs, crates/ah-rest-server/src/handlers/extensions.rs
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :class: security
+  :END:
+
+* Observed
+
+  =add_extra= / =remove_extra= (=manage.rs:584, :628@3f2dea326c=) call
+  =write_extras_default= (:502), which patches the =extensions.default=
+  array in a user, repo or repo-user config file; the REST handlers
+  (=handlers/extensions.rs:246, :293=) reuse them. Nothing writes
+  =.enabled= or the =extensions= database fragment, so =remove X= leaves
+  an Extension that is on through =extensions.X.enabled = true=
+  (=ah extensions enable=, the WebUI, or a built-in =default_enabled=) in
+  the launch set.
+
+* Expected
+
+  =specs/Extensions.md= § CLI / GUI Surface (:2088-2091@3f2dea326c):
+  "=add= / =remove= write the =extensions.<name>.enabled= key in the
+  =extensions= fragment at the chosen scope"; =specs/CLI/extensions.md=
+  (:69-71, :85-86) agrees, and :236-238 says =remove= "clears the
+  =extensions.<NAME>.disabled= state".
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item EXT-2 of
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  - =issues/2026-12-10-extensions-md-gives-add-and-remove-two-different-scope-sets.org=, from the ah-cli-a audit (scope value sets only).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A CLI integration test in =crates/ah-cli/tests= with an isolated config
+  home and an installed Extension =foo=: run
+  =ah extensions enable foo --scope user=, then
+  =ah extensions remove foo --scope user=, then resolve the launch set. Assert that =foo= is not in it and that
+  =extensions.foo.enabled= is false or absent at that scope. It fails
+  today: =foo= stays effective. Control: after the =enable= alone, =foo=
+  is in the launch set. Repeat through the REST remove handler
+  (=handlers/extensions.rs= =remove_extra=) with the same assertion.

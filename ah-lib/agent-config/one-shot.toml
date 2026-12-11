@@ -10,8 +10,9 @@
 # measured through `ah <agent> --non-interactive` (xps-nixos, 2026-12-08/09).
 # A row applies from its `min-version` on; an agent with no row, or installed
 # below every row's `min-version`, cannot serve one-shot calls
-# (`no_one_shot_mode`). Keep the rows current per agent version, like
-# model-tiers.toml.
+# (`no_one_shot_mode`). Keep the rows current per agent version, like the
+# capability model's built-in model catalogs (specs/Agent-Capability-Model.md
+# § Configuration Facet).
 #
 # Keys of a row:
 # - `agent`: the agent's `ah` launcher name (`ah <agent>`).

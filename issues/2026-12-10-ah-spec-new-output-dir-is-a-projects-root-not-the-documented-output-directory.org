@@ -1,0 +1,66 @@
+#+TITLE: =ah spec new --output-dir DIR= writes the suite to =DIR/<project>/=, not to DIR as documented, unlike =ah research new --output-dir=
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/spec.rs= (=SpecNewArgs::output_dir=), =ah-lib/loops/rigid/spec-new.ts=
+  :spec: =specs/CLI/ai-workflow.md= "ah spec", OPTIONS (new) =--output-dir=
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =SpecNewArgs::output_dir= (crates/ah-cli/src/spec.rs:180-187@0abed1535a) is a
+  projects root:
+
+  #+begin_src rust
+  /// Projects root the suite is written under.
+  ///
+  /// The suite lands in `<output-dir>/<project-name>/`, so the default
+  /// produces `specs/<Project>/` ...
+  #[arg(long, default_value = "specs")]
+  pub output_dir: PathBuf,
+  #+end_src
+
+  and the loop joins the project name onto it
+  (ah-lib/loops/rigid/spec-new.ts:216-217@0abed1535a):
+  =const outputDir = flagString(args, 'output-dir', 'specs');=
+  =const projectDir = path.resolve(outputDir, projectName);=
+
+  So =ah spec new --output-dir specs/billing "Billing module"= writes
+  =specs/billing/<derived-project-name>/=.
+
+  =ah research new --output-dir= is the opposite: it is the catalog
+  directory itself (ah-lib/loops/rigid/research.ts:196-198; the clap help says
+  "--output-dir overrides the whole path", research_cmd.rs:393-394).
+
+* Expected
+
+  specs/CLI/ai-workflow.md:422@0abed1535a (ah spec, OPTIONS (new)):
+  "=--output-dir <DIR>= Output directory (default: specs/<Project>/)" — i.e.
+  DIR is where the suite goes, the same meaning as research's
+  "=--output-dir <DIR>= Feature catalog dir (default: specs/<Project>/features/)"
+  (:270).
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading, not measured.
+
+* Related
+
+  - 2026-12-10-the-spec-plan-and-research-configuration-blocks-name-keys-nothing-reads.org
+    (=[spec] output-dir= is not read either).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  With a mocked provider, =ah spec new --output-dir out/suite --project-name P
+  "x"=; spec: files under =out/suite/=; today under =out/suite/P/=. Either
+  document =--output-dir= as the projects root or make it the suite directory.

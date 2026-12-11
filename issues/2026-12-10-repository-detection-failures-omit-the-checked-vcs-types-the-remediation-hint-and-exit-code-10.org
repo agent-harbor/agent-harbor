@@ -1,0 +1,42 @@
+#+TITLE: Repository detection failures name no VCS types or remediation hint, and =--non-interactive= does not exit with code 10
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a29
+  :area: crates/ah-repo/src/repo.rs (find_repo_root), crates/ah-repo/src/error.rs, crates/ah-cli/src/task.rs
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =VcsRepo::find_repo_root= (=crates/ah-repo/src/repo.rs:801@0abed1535a29=) returns =VcsError::RepositoryNotFound(start_path)=, rendered as
+  : #[error("Repository not found from path: {0}")]
+  (=crates/ah-repo/src/error.rs:8@0abed1535a29=). =ah task= wraps it as "Failed to initialize VCS repository at <path>" (=crates/ah-cli/src/task.rs:1746@0abed1535a29=, =:2421=). The message names neither the VCS types checked (.git/.hg/.bzr/.fslckout/_FOSSIL_) nor a remediation such as "pass --repo <PATH>". A URL =--repo= that matches no catalog row falls through to =PathBuf::from(url)= (=crates/ah-cli/src/repo.rs:1292@0abed1535a29=) and fails with the same message about a "path" that is a URL. The failure propagates as an ordinary =anyhow= error; the only =exit(10)= calls in =task.rs= (=:1856=, =:3577=, =:3596=) concern a missing prompt, not repository resolution, regardless of =--non-interactive=.
+
+  Severity: error text and exit-code contract; scripts cannot distinguish "repo
+  required" from other failures.
+
+* Expected
+
+  =specs/CLI-Repository-Selection.md:178@0abed1535a29= (Error semantics): failures "MUST include: The starting path …; The list of VCS types checked or the condition that failed; A remediation hint (e.g., \"Run inside a repository or pass --repo <PATH>\")". Line 185 (Non-interactive behavior): "When =--non-interactive= is set and a repository cannot be resolved, commands MUST return the interactive-required exit code (10) with a message indicating that =--repo= is required." Line 149: an unknown URL must "abort with an actionable error that suggests adding the repo locally". Example text at line 194: "Repository required. Run inside a supported VCS repository or pass --repo <PATH>".
+
+* Evidence
+
+  Found by reading code at 0abed1535a29; nothing was run. Re-checked unchanged
+  at 3ea0520f0533.
+
+  Read the functions above; grepped =crates/ah-cli/src= and =crates/ah-repo/src= for "Run inside", "pass --repo", "exit(10)". Not run.
+
+* Related
+
+  specs/CLI-Repository-Selection.md; specs/CLI/README.md exit codes.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: run =ah task --non-interactive --prompt x= in an empty temp dir; assert exit status 10 and that stderr contains "--repo" and "git".

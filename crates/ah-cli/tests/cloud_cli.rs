@@ -608,7 +608,7 @@ fn assert_no_token_in(dir: &Path) {
     }
 }
 
-/// `send` to a session waiting on an approval is refused (exit 15,
+/// `send` to a session waiting on an approval is refused (exit 17,
 /// `approval_pending`) and posts nothing, because a message supersedes the
 /// pending request and the session may ask again (spec § Commands, `send`;
 /// live on 2026-12-10: a send to a session waiting on `add_repo` took it to
@@ -660,7 +660,7 @@ async fn send_refuses_while_an_approval_is_pending() {
             &mut log,
         )
         .await;
-    assert_eq!(run.status, 15, "{}", run.stdout);
+    assert_eq!(run.status, 17, "{}", run.stdout);
     assert_eq!(run.error_code(), "approval_pending");
     assert!(run.stdout.contains("add_repo"), "{}", run.stdout);
     assert_eq!(

@@ -83,8 +83,8 @@ OPTIONS
                                 (`ah:lifecycle=retained-snapshot`).
   --include-branch-clones       Also select branch workspaces
                                 (`ah:lifecycle=ephemeral-workspace` clones and
-                                their origin snapshots) whose lease expired,
-                                except a branch this host's catalog records.
+                                their origin snapshots) whose branch the
+                                invoking user deleted (`ah branch rm`).
                                 Without it they are never selected.
   --min-age-hours <HOURS>       Only destroy resources at least this old
                                 (default: 24). 0 for immediate cleanup.
@@ -100,13 +100,13 @@ Behavior:
   whatever their lease and `--min-age-hours`: nothing on them tells a finished
   session's workspace from a persistent branch that may hold unsaved work
   ([Task-Resource-Management.md](../Task-Resource-Management.md), "Leases alone
-  never destroy a branch"). With the flag, a branch that this host's branch
-  catalog (what `ah branch list` reads) still records is kept, and if the
-  catalog cannot be read every branch workspace is kept. Each kept one is
-  listed with the reason. Before 2026-12-10 the flag was ignored and an expired
-  lease selected a branch workspace on its own; the hourly reaper of
-  nixos-ci-bare-003 destroyed live branches that way
-  (`issues/2026-12-10-the-hourly-zfs-reaper-destroyed-live-branches-whose-leases-had-expired.org`).
+  never destroy a branch"). With the flag, one is selected only when the
+  invoking user's branch catalog (the `daemon.sqlite` `ah branch list` reads,
+  opened read-only and never created or migrated) records its branch as deleted
+  and not live: its owner's decision. A branch the catalog records live, one it
+  does not know (another user's, a session's), and every one when the catalog
+  cannot be read (no file, no catalog table, a run as root, which owns no
+  user's catalog) are kept. Each kept one is listed with the reason.
 - **Authority.** A resource is selected only by its locally-set `ah:owner`
   (this deployment), `ah:branch`, `ah:lease-id` and `ah:lifecycle`, never by
   its name, and every selected resource is re-validated against those
