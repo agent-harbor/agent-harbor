@@ -534,7 +534,9 @@ pub struct ProcessConfig {
     /// to provide filesystem isolation while maintaining path consistency.
     pub agentharborfs_overlay: Option<AgentHarborFsOverlayConfig>,
     /// Host directory containing the AgentHarborFS interpose driver's per-session
-    /// socket (e.g. `$XDG_RUNTIME_DIR/agentharborfs-interpose-sessions/agentharborfs-driver-XYZ`).
+    /// socket (e.g. `/run/agentharborfsd/<uid>/interpose-sessions/<session>`,
+    /// beneath the snapshot daemon's per-user root; with a daemon that predates
+    /// per-user roots, `$XDG_RUNTIME_DIR/agentharborfs-interpose-sessions/agentharborfs-driver-XYZ`).
     /// When set, the sandbox preserves this path across any tmpfs shadow
     /// applied to its parent (`/tmp` for the isolated temp filesystem, or
     /// typically `/run` when init_files target `/run/ah/...`), so the

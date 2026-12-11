@@ -172,6 +172,13 @@ pub struct FuseHarness {
     mount_point: PathBuf,
     repo_root: PathBuf,
     env_socket_override: bool,
+    /// The base of the per-user roots of a daemon this harness starts
+    /// (`AGENTHARBORFSD_USER_ROOT`): the daemon serves a mount point only
+    /// strictly beneath `<base>/<uid>/`, which it makes itself.
+    user_root_base: PathBuf,
+    /// Whether the daemon makes the mount point (it lies under a per-user
+    /// root, whose directories the daemon owns) rather than the harness.
+    daemon_makes_mount_point: bool,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -182,6 +189,9 @@ pub struct FuseDaemonGuard {
     log_path: PathBuf,
     runtime_dir: Option<PathBuf>,
     log_dir: Option<PathBuf>,
+    /// The base of the per-user roots this guard's daemon was given; its
+    /// empty directories are removed once the daemon is gone.
+    user_root_base: Option<PathBuf>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -282,6 +292,11 @@ impl FuseDaemonGuard {
                 let _ = std::fs::remove_dir(parent);
             }
         }
+        // Best-effort: only empty directories, never across a mount (a mount
+        // point the daemon could not unmount stays, with what is above it).
+        if let Some(base) = self.user_root_base.take() {
+            remove_empty_dirs(&base, 3);
+        }
         if let Some(runtime_dir) = self.runtime_dir.take() {
             if let Err(error) = std::fs::remove_dir_all(&runtime_dir) {
                 if error.kind() != std::io::ErrorKind::NotFound {
@@ -333,6 +348,33 @@ fn signal_process_group(process_group: libc::pid_t, signal: libc::c_int) -> std:
     }
 }
 
+/// Remove `dir` and the empty directories beneath it, `depth` levels deep,
+/// without descending into another filesystem (a mount point) and without
+/// removing anything but empty directories.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn remove_empty_dirs(dir: &Path, depth: usize) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return;
+    };
+    if !meta.is_dir() {
+        return;
+    }
+    if depth > 0 {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let child = entry.path();
+                let same_fs = std::fs::symlink_metadata(&child)
+                    .is_ok_and(|child_meta| child_meta.is_dir() && child_meta.dev() == meta.dev());
+                if same_fs {
+                    remove_empty_dirs(&child, depth - 1);
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn remove_file_if_present(path: &Path, errors: &mut Vec<String>) {
     if let Err(error) = std::fs::remove_file(path) {
@@ -360,18 +402,41 @@ impl FuseHarness {
         let socket_path = std::env::var_os(ENV_SOCKET_PATH)
             .map(PathBuf::from)
             .unwrap_or_else(|| default_test_socket_path(&harness_id));
-        let mount_point = std::env::var_os(ENV_MOUNT_POINT)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| default_test_mount_point(&harness_id));
+        let client = DaemonClient::with_socket_path(&socket_path);
+        let user_root_base = harness_user_root_base(&harness_id);
+        let leaf = format!("agentharborfs-test-{harness_id}");
+        let (mount_point, daemon_makes_mount_point) = match std::env::var_os(ENV_MOUNT_POINT) {
+            // An explicit mount point is used verbatim (a contained daemon
+            // refuses it unless it lies beneath the caller's per-user root).
+            Some(explicit) => (PathBuf::from(explicit), false),
+            // A daemon the caller named, already running, is reused
+            // (`ensure_daemon_running`): it names its own per-user root, or
+            // predates per-user roots and serves the former location.
+            None if env_socket_override && client.ping().is_ok() => {
+                let (uid, gid) = current_ids();
+                match client
+                    .clone()
+                    .with_io_timeout(std::time::Duration::from_secs(5))
+                    .user_root_if_supported(uid, gid)
+                {
+                    Ok(Some(root)) => (root.join(leaf), true),
+                    _ => (default_test_mount_point(&harness_id), false),
+                }
+            }
+            // Otherwise the harness starts the daemon, with its own base.
+            None => (own_user_root(&user_root_base).join(leaf), true),
+        };
         let repo_root = std::env::var_os(ENV_REPO_PARENT)
             .map(PathBuf::from)
             .unwrap_or_else(|| mount_point.join("fs-snapshots"));
         Ok(Self {
-            client: DaemonClient::with_socket_path(&socket_path),
+            client,
             socket_path,
             mount_point,
             repo_root,
             env_socket_override,
+            user_root_base,
+            daemon_makes_mount_point,
         })
     }
 
@@ -390,7 +455,6 @@ impl FuseHarness {
         // The socket lives in a private 0700 subdirectory, never directly in
         // the shared temp root: the daemon client refuses socket directories
         // that another local identity could write to.
-        let isolated_root = test_agentharborfs_base_dir();
         let socket_dir_name = format!("ah-agentharborfs-{harness_id}");
         let socket_dir = {
             let preferred = std::env::temp_dir().join(&socket_dir_name);
@@ -406,7 +470,11 @@ impl FuseHarness {
         std::fs::set_permissions(&socket_dir, std::fs::Permissions::from_mode(0o700))
             .with_context(|| format!("securing socket dir {}", socket_dir.display()))?;
         let socket_path = socket_dir.join("daemon.sock");
-        let mount_point = isolated_root.join(format!("isolated-mount-{harness_id}"));
+        // The harness always starts this daemon, with its own base of the
+        // per-user roots; the mount point lies beneath this user's root.
+        let user_root_base = harness_user_root_base(&harness_id);
+        let mount_point =
+            own_user_root(&user_root_base).join(format!("isolated-mount-{harness_id}"));
         let repo_root = mount_point.join("fs-snapshots");
         Ok(Self {
             client: DaemonClient::with_socket_path(&socket_path),
@@ -414,6 +482,8 @@ impl FuseHarness {
             mount_point,
             repo_root,
             env_socket_override: false,
+            user_root_base,
+            daemon_makes_mount_point: true,
         })
     }
 
@@ -443,6 +513,7 @@ impl FuseHarness {
                 log_path: PathBuf::new(),
                 runtime_dir: None,
                 log_dir: None,
+                user_root_base: None,
             });
         }
 
@@ -494,6 +565,23 @@ impl FuseHarness {
                 socket_dir.display()
             )
         })?;
+
+        // The daemon contains every mount point and interpose socket under
+        // `<base>/<uid>/`; the base must be its user's and written by no one
+        // else.
+        create_dir_resilient(&self.user_root_base).with_context(|| {
+            format!(
+                "failed to create the per-user root base {}",
+                self.user_root_base.display()
+            )
+        })?;
+        std::fs::set_permissions(&self.user_root_base, std::fs::Permissions::from_mode(0o755))
+            .with_context(|| {
+                format!(
+                    "failed to secure the per-user root base {}",
+                    self.user_root_base.display()
+                )
+            })?;
 
         let base_runtime_dir = std::env::var_os("AGENTHARBORFS_FUSE_RUNTIME_DIR")
             .map(PathBuf::from)
@@ -548,6 +636,7 @@ impl FuseHarness {
             .arg("--log-level")
             .arg("debug")
             .env("AGENTHARBORFS_FUSE_RUNTIME_DIR", &runtime_dir)
+            .env("AGENTHARBORFSD_USER_ROOT", &self.user_root_base)
             .env("AGENTHARBORFS_FUSE_HOST_BIN", &host_bin)
             .env("AGENTHARBORFS_INTERPOSE_DAEMON_BIN", &interpose_daemon_bin)
             .stdin(Stdio::null())
@@ -578,6 +667,7 @@ impl FuseHarness {
             log_path,
             runtime_dir: Some(runtime_dir),
             log_dir: Some(log_dir),
+            user_root_base: Some(self.user_root_base.clone()),
         };
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
@@ -692,7 +782,9 @@ impl FuseHarness {
                 ah_fs_snapshots_daemon::types::AgentHarborFsMaterializationMode::lazy(),
         };
 
-        if !self.mount_point.exists() {
+        // Under a per-user root the daemon makes the mount point (every
+        // directory above it is the daemon's); elsewhere the harness does.
+        if !self.daemon_makes_mount_point && !self.mount_point.exists() {
             create_dir_resilient(&self.mount_point).with_context(|| {
                 format!(
                     "failed to create mount point {}",
@@ -840,7 +932,38 @@ impl FuseHarness {
     }
 }
 
-/// Returns a test-owned mount point for AgentHarborFS FUSE.
+/// The effective uid and gid this process names in its mount requests.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn current_ids() -> (u32, u32) {
+    // SAFETY: geteuid and getegid have no preconditions and cannot fail.
+    unsafe { (libc::geteuid(), libc::getegid()) }
+}
+
+/// The base of the per-user roots a daemon this harness starts gets
+/// (`AGENTHARBORFSD_USER_ROOT`). Short, because an interpose session's socket
+/// lies four levels below it and must fit a Unix socket path (`unix(7)`): the
+/// runner's temp root when that is short, else `/tmp`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn harness_user_root_base(harness_id: &Uuid) -> PathBuf {
+    let id = harness_id.to_string();
+    let name = format!("ahfs-{}", &id[..8]);
+    let preferred = std::env::temp_dir().join(&name);
+    if preferred.as_os_str().as_encoded_bytes().len() <= 32 {
+        preferred
+    } else {
+        Path::new("/tmp").join(name)
+    }
+}
+
+/// This user's per-user root under `base` (`<base>/<euid>`), as a daemon this
+/// harness starts makes it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn own_user_root(base: &Path) -> PathBuf {
+    base.join(current_ids().0.to_string())
+}
+
+/// Returns a test-owned mount point for AgentHarborFS FUSE beside the
+/// production default: for a reused daemon that predates per-user roots.
 ///
 /// The production default mount point is worktree-scoped, which is useful for
 /// a live user daemon but still collides when multiple test processes run the
@@ -1179,6 +1302,7 @@ mod tests {
             log_path: log_path.clone(),
             runtime_dir: Some(runtime_dir.clone()),
             log_dir: None,
+            user_root_base: None,
         };
 
         let started = Instant::now();
