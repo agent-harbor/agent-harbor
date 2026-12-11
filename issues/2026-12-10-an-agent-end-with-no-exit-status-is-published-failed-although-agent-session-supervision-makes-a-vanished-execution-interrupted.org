@@ -66,7 +66,7 @@
 * Related
   specs/Session-Activity-States.md (NI-OD5, decision 2); milestones/2026-11-05-Needs-Input-Classifier.milestones.org
   (NI-M3); milestones/Agent-Session-Supervision.milestones.org M3/M5. Issue
-  2026-11-29-session-lifecycle-calls-an-ended-session-dormant-and-resumable-... (neighbouring
+  2026-11-29-session-lifecycle-calls-an-ended-session-dormant-and-resumable-at-any-time-while-the-glossary-says-completed-failed-and-cancelled-end-the-work.org (neighbouring
   terminology question, different defect).
 
 * Confirmation

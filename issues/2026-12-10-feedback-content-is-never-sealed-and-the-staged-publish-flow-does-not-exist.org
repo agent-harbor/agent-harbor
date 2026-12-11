@@ -8,6 +8,7 @@
   :kind: divergence
   :severity: medium
   :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Feedback.md vs crates/ah-rest-server/src/handlers/feedback.rs
+  :class: security
   :END:
 
 * Observed

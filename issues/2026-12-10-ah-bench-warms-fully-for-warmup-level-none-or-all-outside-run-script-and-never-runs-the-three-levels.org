@@ -57,7 +57,7 @@
 
 * Related
   specs/Agent-Harbor-Benchmarks.md § Output Format (warmup comparison in bench-results.html). The HTML report gap is
-  drafted separately (2026-12-10-the-benchmark-html-report-has-no-agent-request-timeline-gaps-or-warmup-comparison.org).
+  recorded in 2026-12-10-ah-bench-agent-mode-timing-metrics-reach-no-output-file.org.
   No milestone covers it: `rg -il warmup milestones/` finds nothing about ah_bench.
 
 * Confirmation

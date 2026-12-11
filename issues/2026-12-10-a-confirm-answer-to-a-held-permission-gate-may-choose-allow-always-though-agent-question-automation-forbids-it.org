@@ -8,6 +8,7 @@
   :kind: contradiction
   :severity: medium
   :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Question-Automation.md vs ah-rest-server session_question_answer
+  :class: security
   :END:
 
 * Observed

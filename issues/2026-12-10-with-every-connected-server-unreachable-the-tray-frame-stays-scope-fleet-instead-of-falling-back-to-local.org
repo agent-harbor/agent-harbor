@@ -28,7 +28,7 @@
 * Evidence
   Inferred from reading =MultiServerAggregator::{configure, merge}= and =MultiServerSubscriber::merged= at
   0abed1535a; nothing was run. Whether the trays ever receive this frame depends on the scope defect recorded
-  separately (2026-12-10-the-tray-never-shows-the-fleet-…). This one is about the frame's content once they do.
+  separately (2026-12-10-the-tray-never-shows-the-fleet-because-the-daemon-merges-connected-servers-only-for-scope-fleet-and-no-tray-asks-for-it.org). This one is about the frame's content once they do.
 
   Re-checked at f358c1fb7f: still present. =merge= is at tray_metrics.rs:1028 (=scope: TrayScope::Fleet= at
   :1066) and =degraded_to_local= at :825.

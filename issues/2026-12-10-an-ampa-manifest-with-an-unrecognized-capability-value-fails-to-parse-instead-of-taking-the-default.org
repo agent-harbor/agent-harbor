@@ -70,6 +70,8 @@
 * Related
   - [[file:../specs/Agent-Messaging-and-Presence-Adapters.md][Agent-Messaging-and-Presence-Adapters.md]] § 7, § 7.1, § 12.2.
   - [[file:../milestones/AMPA-v1.1.milestones.org][AMPA-v1.1.milestones.org]] E.1 (parser), E.4b (discovery loader).
+  - [[file:2026-12-10-every-ampa-manifest-example-is-written-in-a-form-the-in-tree-manifest-parser-rejects.org][2026-12-10-every-ampa-manifest-example-is-written-in-a-form-the-in-tree-manifest-parser-rejects.org]]
+    (a different defect that reaches the same "skip malformed manifest" path).
 
 * Confirmation
   Not yet confirmed. A test in =crates/ah-ampa-manifest/tests/parse_manifests.rs=:
