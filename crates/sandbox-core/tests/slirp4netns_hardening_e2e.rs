@@ -53,6 +53,16 @@
 //! needs root; they skip without it, and leave out its IPv6 half on a kernel
 //! without IPv6. All need `ip` (the sandbox's loopback) and user namespaces.
 //!
+//! The helpers they need are this test binary, run as the test that hosts
+//! the helper's role with that role's variable set ([`FAKE_READY_ROLE`],
+//! [`REACH_PROBE_ROLE`], [`GUEST_CONNECT`], [`OWNER_DEATH_LAUNCHER`]). A
+//! role is played before the test makes its scratch user environment
+//! (`support/scratch_user_env.rs`), which the roles that run as slirp4netns
+//! or in the sandbox could not make; only the killed launcher launches, in
+//! the scratch home of the test that spawned it. So every test function here
+//! is a check, and makes a scratch user environment before it launches, as
+//! `src/tests.rs` checks of every integration test that can launch one.
+//!
 //! `PATH` and the working directory are process-wide, so every test holds
 //! [`ENV_LOCK`] while it changes them and launches.
 
@@ -125,10 +135,10 @@ fn version_text(libslirp: Option<&str>) -> String {
 /// (libslirp 4.9.8 unless [`Self::with_version`] changes it). Any other run
 /// appends `run <arguments>`, runs the `probe` script beside it if a test put
 /// one there, writes `1` to the descriptor `--ready-fd` names (when it names
-/// one; through [`slirp4netns_fake_ready`], this test binary: `dash`
-/// redirects single-digit descriptors only, and reopening the pipe through
-/// `/proc/self/fd` is refused to nobody, which a root launch runs it as, as
-/// the pipe is root's), and sleeps until the launch stops it, like a
+/// one; through this test binary, in the role [`FAKE_READY_ROLE`] names:
+/// `dash` redirects single-digit descriptors only, and reopening the pipe
+/// through `/proc/self/fd` is refused to nobody, which a root launch runs it
+/// as, as the pipe is root's), and sleeps until the launch stops it, like a
 /// slirp4netns serving the sandbox.
 struct FakeSlirp4netns {
     dir: PathBuf,
@@ -172,7 +182,7 @@ if [ -x "$here/probe" ]; then "$here/probe"; fi
 prev=
 for arg in "$@"; do
     if [ "$prev" = "--ready-fd" ]; then
-        env @READY@="$arg" '@EXE@' --exact slirp4netns_fake_ready --nocapture \
+        env @READY@="$arg" '@EXE@' --exact @ROLE@ --nocapture \
             --test-threads=1 >/dev/null 2>&1
     fi
     prev=$arg
@@ -181,6 +191,7 @@ exec sleep 60
 "#
             .replace("@HERE@", here)
             .replace("@READY@", FAKE_READY_FD)
+            .replace("@ROLE@", FAKE_READY_ROLE)
             .replace("@EXE@", &exe),
         )
         .expect("fake slirp4netns");
@@ -196,9 +207,9 @@ exec sleep 60
         self
     }
 
-    /// Run [`slirp4netns_reach_probe`] (this test binary) as slirp4netns,
-    /// before it reports ready, against the given host sockets; it writes its
-    /// report to `report`.
+    /// Run [`reach_probe`] (this test binary, in the role
+    /// [`REACH_PROBE_ROLE`] names) as slirp4netns, before it reports ready,
+    /// against the given host sockets; it writes its report to `report`.
     fn with_reach_probe(self, report: &Path, unix_path: &Path, abstract_name: &str) -> Self {
         self.with_reach_probe_of(report, unix_path, abstract_name, "")
     }
@@ -221,7 +232,7 @@ exec sleep 60
             format!(
                 "#!/bin/sh\nexec env {REACH_PROBE_REPORT}='{}' {REACH_PROBE_UNIX}='{}' \
                  {REACH_PROBE_ABSTRACT}='{abstract_name}' {REACH_PROBE_INET}='{inet_targets}' \
-                 '{}' --exact slirp4netns_reach_probe --nocapture --test-threads=1 \
+                 '{}' --exact {REACH_PROBE_ROLE} --nocapture --test-threads=1 \
                  >/dev/null 2>&1\n",
                 report.display(),
                 unix_path.display(),
@@ -582,6 +593,12 @@ fn slirp4netns_is_never_taken_from_a_relative_path_entry() {
 /// the command runs.
 #[test]
 fn slirp4netns_supporting_both_options_lets_the_command_run() {
+    // Run by a fake slirp4netns to report ready ([`FAKE_READY_ROLE`]): it
+    // launches nothing, and as nobody could make no scratch user environment.
+    if let Ok(fd) = std::env::var(FAKE_READY_FD) {
+        report_fake_ready(&fd);
+        return;
+    }
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _user_env = scratch_user_env::ScratchUserEnv::new();
     if !ip_available() {
@@ -653,7 +670,7 @@ fn slirp4netns_with_an_old_libslirp_refuses_the_launch() {
 }
 
 /// The variables through which a fake slirp4netns asks this binary to probe
-/// what it can reach (see [`slirp4netns_reach_probe`]).
+/// what it can reach (see [`reach_probe`]).
 const REACH_PROBE_REPORT: &str = "AH_SLIRP_REACH_PROBE_REPORT";
 const REACH_PROBE_UNIX: &str = "AH_SLIRP_REACH_PROBE_UNIX";
 const REACH_PROBE_ABSTRACT: &str = "AH_SLIRP_REACH_PROBE_ABSTRACT";
@@ -706,18 +723,18 @@ fn attempt<T>(result: std::io::Result<T>) -> String {
     }
 }
 
-/// The variable that names the descriptor [`slirp4netns_fake_ready`] writes
-/// `1` to: a fake slirp4netns's `--ready-fd`.
+/// The variable that names the descriptor [`report_fake_ready`] writes `1`
+/// to: a fake slirp4netns's `--ready-fd`.
 const FAKE_READY_FD: &str = "AH_SLIRP_FAKE_READY_FD";
 
-/// Not a check of its own: how a fake slirp4netns (see [`FakeSlirp4netns`])
-/// reports ready, writing `1` to the descriptor [`FAKE_READY_FD`] names,
-/// which it inherited. Without the variable it does nothing.
-#[test]
-fn slirp4netns_fake_ready() {
-    let Ok(fd) = std::env::var(FAKE_READY_FD) else {
-        return;
-    };
+/// The test a fake slirp4netns runs this binary as, with [`FAKE_READY_FD`]
+/// set, to report ready (see [`report_fake_ready`]).
+const FAKE_READY_ROLE: &str = "slirp4netns_supporting_both_options_lets_the_command_run";
+
+/// How a fake slirp4netns (see [`FakeSlirp4netns`]) reports ready: it runs
+/// this binary as [`FAKE_READY_ROLE`], which writes `1` to the descriptor
+/// `fd` ([`FAKE_READY_FD`]), inherited.
+fn report_fake_ready(fd: &str) {
     let fd: i32 = fd.parse().expect(FAKE_READY_FD);
     // SAFETY: writes one byte of a static buffer to a descriptor this
     // process inherited.
@@ -730,17 +747,17 @@ fn slirp4netns_fake_ready() {
     );
 }
 
-/// Not a check of its own: what a fake slirp4netns runs (this binary, with
-/// `--exact slirp4netns_reach_probe`) to report, from inside the confinement
-/// a launch gives slirp4netns, which host sockets it can reach. Without its
-/// variables it does nothing.
-#[test]
-fn slirp4netns_reach_probe() {
+/// The test a fake slirp4netns runs this binary as, with
+/// [`REACH_PROBE_REPORT`] set, to probe what it can reach (see
+/// [`reach_probe`]).
+const REACH_PROBE_ROLE: &str = "slirp4netns_cannot_reach_the_hosts_unix_sockets";
+
+/// What a fake slirp4netns runs (this binary, as [`REACH_PROBE_ROLE`]) to
+/// write to `report`, from inside the confinement a launch gives
+/// slirp4netns, which host sockets it can reach.
+fn reach_probe(report: &OsStr) {
     use std::os::linux::net::SocketAddrExt as _;
     use std::os::unix::net::{SocketAddr, UnixDatagram, UnixStream};
-    let Some(report) = std::env::var_os(REACH_PROBE_REPORT) else {
-        return;
-    };
     let unix_path = std::env::var_os(REACH_PROBE_UNIX).expect(REACH_PROBE_UNIX);
     let abstract_name = std::env::var(REACH_PROBE_ABSTRACT).expect(REACH_PROBE_ABSTRACT);
     // Before this probe opens a socket of its own.
@@ -791,6 +808,13 @@ fn slirp4netns_cannot_reach_the_hosts_unix_sockets() {
     use std::os::fd::AsRawFd as _;
     use std::os::linux::net::SocketAddrExt as _;
     use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+    // Run by a fake slirp4netns as its reach probe ([`REACH_PROBE_ROLE`]),
+    // for this test and the next: confined, and nobody on a root launch, it
+    // launches nothing and could make no scratch user environment.
+    if let Some(report) = std::env::var_os(REACH_PROBE_REPORT) {
+        reach_probe(&report);
+        return;
+    }
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _user_env = scratch_user_env::ScratchUserEnv::new();
     if !ip_available() {
@@ -1064,19 +1088,13 @@ fn slirp4netns_cannot_reach_the_hosts_loopback_metadata_or_lan() {
 }
 
 /// The variable through which the real-launch test asks this binary, as the
-/// sandbox's workload, to connect to the host (see
-/// [`slirp4netns_guest_client`]).
+/// sandbox's workload, to connect to the host (see [`guest_client`]).
 const GUEST_CONNECT: &str = "AH_SLIRP_GUEST_CONNECT";
 
-/// Not a check of its own: the sandbox's workload in
-/// [`slirp4netns_real_launch_runs_confined`] runs this binary with
-/// `--exact slirp4netns_guest_client` to send `guest` over TCP to the host,
-/// through slirp4netns. Without its variable it does nothing.
-#[test]
-fn slirp4netns_guest_client() {
-    let Ok(target) = std::env::var(GUEST_CONNECT) else {
-        return;
-    };
+/// What the sandbox's workload in [`slirp4netns_real_launch_runs_confined`]
+/// runs (this binary, as that test with [`GUEST_CONNECT`] set) to send
+/// `guest` over TCP to `target` on the host, through slirp4netns.
+fn guest_client(target: &str) {
     let address: std::net::SocketAddr = target.parse().expect(GUEST_CONNECT);
     let mut stream = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(10))
         .expect("connect to the host through slirp4netns");
@@ -1175,6 +1193,12 @@ fn slirp4netns_children_of(me: u32) -> Vec<(u32, Confinement)> {
 /// ambient capability; a user's runs as the user (audit #561).
 #[test]
 fn slirp4netns_real_launch_runs_confined() {
+    // Run by this test's own workload as the guest client ([`guest_client`]):
+    // inside the sandbox, it launches nothing.
+    if let Ok(target) = std::env::var(GUEST_CONNECT) {
+        guest_client(&target);
+        return;
+    }
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _user_env = scratch_user_env::ScratchUserEnv::new();
     if !ip_available() {
@@ -1255,8 +1279,9 @@ fn slirp4netns_real_launch_runs_confined() {
             });
             let client = |target: SocketAddr| {
                 format!(
-                    "{GUEST_CONNECT}='{target}' '{}' --exact slirp4netns_guest_client \
-                     --nocapture --test-threads=1 >/dev/null 2>&1",
+                    "{GUEST_CONNECT}='{target}' '{}' --exact \
+                     slirp4netns_real_launch_runs_confined --nocapture --test-threads=1 \
+                     >/dev/null 2>&1",
                     exe.display()
                 )
             };
@@ -1350,15 +1375,19 @@ fn slirp4netns_real_launch_runs_confined() {
 /// [`slirp4netns_dies_with_its_killed_launcher`] kills.
 const OWNER_DEATH_LAUNCHER: &str = "AH_SLIRP_OWNER_DEATH_LAUNCHER";
 
-/// Not a check of its own: the launcher that
-/// [`slirp4netns_dies_with_its_killed_launcher`] kills, a launch with
-/// internet access that dies with it, whose command sleeps. Without its
-/// variable it does nothing.
-#[test]
-fn slirp4netns_owner_death_launcher() {
-    if std::env::var_os(OWNER_DEATH_LAUNCHER).is_none() {
-        return;
-    }
+/// The launcher that [`slirp4netns_dies_with_its_killed_launcher`] kills
+/// (this binary, as that test with [`OWNER_DEATH_LAUNCHER`] set): a launch
+/// with internet access that dies with it, whose command sleeps. It launches
+/// in the scratch user environment of the test that spawned it, inherited,
+/// and makes none of its own: killed, it could not remove one.
+fn owner_death_launcher() -> ! {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    assert!(
+        home.as_deref()
+            .is_some_and(|home| home.starts_with(scratch_user_env::fixture_base())),
+        "the killed launcher runs in the scratch home of the test that spawned it, \
+         not in {home:?}"
+    );
     let outcome = internet_launch(&["sleep", "60"]).dying_with_parent().exec_as_pid1();
     panic!("the launch was to be killed, and ended: {outcome:?}");
 }
@@ -1370,6 +1399,10 @@ fn slirp4netns_owner_death_launcher() {
 /// running once its launcher is gone (audit #561).
 #[test]
 fn slirp4netns_dies_with_its_killed_launcher() {
+    // Run by this test as the launcher it kills ([`owner_death_launcher`]).
+    if std::env::var_os(OWNER_DEATH_LAUNCHER).is_some() {
+        owner_death_launcher();
+    }
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _user_env = scratch_user_env::ScratchUserEnv::new();
     if !ip_available() {
@@ -1393,7 +1426,7 @@ fn slirp4netns_dies_with_its_killed_launcher() {
     let mut launcher = std::process::Command::new(&exe)
         .args([
             "--exact",
-            "slirp4netns_owner_death_launcher",
+            "slirp4netns_dies_with_its_killed_launcher",
             "--nocapture",
             "--test-threads=1",
         ])
