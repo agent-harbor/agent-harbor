@@ -3398,4 +3398,90 @@ mod tests {
             assert_eq!(r.loop_detection, config.loop_detection);
         }
     }
+
+    /// The presets scale the output **byte** limit along with the line
+    /// limit: `non_interactive` is stricter than the default (5 MB),
+    /// `permissive` allows more (100 MB).
+    #[test]
+    fn test_presets_scale_the_output_byte_limit() {
+        let default = AntiHaltingConfig::default();
+        let strict = AntiHaltingConfig::non_interactive();
+        let permissive = AntiHaltingConfig::permissive();
+        assert_eq!(strict.max_output_bytes, 5 * 1024 * 1024);
+        assert_eq!(permissive.max_output_bytes, 100 * 1024 * 1024);
+        assert!(strict.max_output_bytes < default.max_output_bytes);
+        assert!(permissive.max_output_bytes > default.max_output_bytes);
+    }
+
+    /// A monitor configuration that does not say whether the monitor runs is
+    /// an enabled one (`enabled` defaults to true), and an explicit `false`
+    /// survives the round trip.
+    #[test]
+    fn test_a_config_that_omits_enabled_runs_the_monitor() {
+        let mut wire =
+            serde_json::to_value(AntiHaltingConfig::default()).expect("the config serializes");
+        wire.as_object_mut().expect("the config is a table").remove("enabled");
+        let config: AntiHaltingConfig =
+            serde_json::from_value(wire).expect("the config loads without `enabled`");
+        assert!(config.enabled);
+
+        let disabled: AntiHaltingConfig = serde_json::from_value(
+            serde_json::to_value(AntiHaltingConfig::default().with_enabled(false))
+                .expect("the config serializes"),
+        )
+        .expect("the config loads");
+        assert!(!disabled.enabled);
+    }
+
+    /// The engine's smoothing factor and stable-stack count are checked
+    /// against their ranges, edges included: `ewma_alpha` must lie in
+    /// (0, 1] and `stable_stack_samples` must be a whole count of at least 1;
+    /// anything else is reported as falling back to the engine's default.
+    #[test]
+    fn test_engine_tuning_values_outside_their_range_are_reported() {
+        let reported = |key: &str, value: serde_json::Value| {
+            let (table, field) = key.split_once('.').expect("a dotted key");
+            settings_notices(&serde_json::json!({ table: { field: value } }))
+                .iter()
+                .any(|notice| notice.key == key && notice.level == NoticeLevel::Warn)
+        };
+        for alpha in [
+            serde_json::json!(0.5),
+            serde_json::json!(1.0),
+            serde_json::json!(1),
+        ] {
+            assert!(
+                !reported("timeouts.ewma_alpha", alpha.clone()),
+                "{alpha} is a smoothing factor"
+            );
+        }
+        for alpha in [
+            serde_json::json!(0.0),
+            serde_json::json!(-0.5),
+            serde_json::json!(1.5),
+            serde_json::json!("0.5"),
+        ] {
+            assert!(
+                reported("timeouts.ewma_alpha", alpha.clone()),
+                "{alpha} is not a smoothing factor"
+            );
+        }
+        for samples in [serde_json::json!(1), serde_json::json!(5)] {
+            assert!(
+                !reported("timeouts.stable_stack_samples", samples.clone()),
+                "{samples} is a sample count"
+            );
+        }
+        for samples in [
+            serde_json::json!(0),
+            serde_json::json!(-1),
+            serde_json::json!(2.5),
+            serde_json::json!("3"),
+        ] {
+            assert!(
+                reported("timeouts.stable_stack_samples", samples.clone()),
+                "{samples} is not a sample count"
+            );
+        }
+    }
 }
