@@ -103,7 +103,7 @@ fn average_turn_time_of_sessions_without_turns_is_unknown() {
     let mut log = TestLog::new("analytics-average-without-turns");
     let quiet = SessionActivity::default();
     let averages = average_activity([&quiet, &quiet]);
-    log.record("averages", &averages);
+    log.record("averages", averages);
     assert_eq!(averages.session_count, 2);
     assert_eq!(averages.avg_turn_secs, None);
     assert_eq!(averages.avg_non_idle_secs, Some(0.0));
@@ -126,7 +126,7 @@ fn cpu_io_wait_ratio_without_wait_is_undefined() {
         .io_wait_us(Some(500))
         .build();
     let ratio = ratio_between(&previous, &current);
-    log.record("ratio", &ratio);
+    log.record("ratio", ratio);
     assert_eq!(ratio.basis, IoBasis::WaitSeconds);
     assert_eq!(ratio.io_wait_us, Some(0));
     assert_eq!(ratio.ratio, None);

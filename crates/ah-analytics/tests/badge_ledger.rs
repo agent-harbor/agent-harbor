@@ -236,7 +236,7 @@ fn ledger_records_only_the_sessions_real_pull_requests() {
     let observations = ledger_observations(SESSION, &events);
     log.record("observations", &observations);
 
-    let recorded: Vec<(&str, &str, u64, Option<&str>, BadgePullRequestAction, u64)> = observations
+    let recorded: Vec<_> = observations
         .pull_requests
         .iter()
         .map(|request| {
