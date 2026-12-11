@@ -229,13 +229,17 @@ async fn a_frame_over_the_cap_is_dropped_and_its_connection_stays_in_step() {
     under.stop().await;
 }
 
-/// With a 256 KiB budget held whole by a client that declared a 256 KiB
+/// With a 512 KiB budget held whole by a client that declared a 512 KiB
 /// frame and sent a little of it, another client's 100 KiB start is dropped
 /// (its connection stays in step) while its 1 KiB start is served. Once the
 /// holder goes, the 100 KiB start is served again.
+///
+/// The budget is what the 100 KiB start costs, and more: its frame, and the
+/// 192 KiB its decoding holds at its peak (its one string's 128 KiB buffer,
+/// and the 64 KiB one that buffer doubled from), 292 KiB in all.
 #[tokio::test]
 async fn while_the_buffer_budget_is_held_long_frames_are_dropped_and_short_ones_served() {
-    const BUDGET: usize = 256 * 1024;
+    const BUDGET: usize = 512 * 1024;
     let server = serve_with(|limits| limits.max_buffered_bytes = BUDGET).await;
 
     let mut holder = server.connect().await;

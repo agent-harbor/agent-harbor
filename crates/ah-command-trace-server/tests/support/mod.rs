@@ -116,13 +116,20 @@ impl Serving {
     }
 }
 
-/// Write `request` as one frame: its length as 4 little-endian bytes, then
-/// its SSZ encoding.
-pub async fn send(stream: &mut UnixStream, request: &Request) {
+/// `request` as one frame: its length as 4 little-endian bytes, then its SSZ
+/// encoding.
+pub fn frame(request: &Request) -> Vec<u8> {
     let bytes = encode_ssz(request);
     let len = u32::try_from(bytes.len()).expect("a test frame fits a u32 length");
-    stream.write_all(&len.to_le_bytes()).await.expect("write the frame length");
-    stream.write_all(&bytes).await.expect("write the frame body");
+    let mut frame = Vec::with_capacity(4 + bytes.len());
+    frame.extend_from_slice(&len.to_le_bytes());
+    frame.extend_from_slice(&bytes);
+    frame
+}
+
+/// Write `request` as one frame (see [`frame`]).
+pub async fn send(stream: &mut UnixStream, request: &Request) {
+    stream.write_all(&frame(request)).await.expect("write the frame");
     stream.flush().await.expect("flush the frame");
 }
 

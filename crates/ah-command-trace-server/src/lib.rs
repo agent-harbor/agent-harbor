@@ -151,17 +151,43 @@ pub enum ServerError {
 /// [`ServerError::FrameTooLarge`]); `0xFFFF_FFFF` is one.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
+/// The longest `CommandStart` or `ExecCheck` frame a server reads: 8 MiB.
+///
+/// These two requests carry an exec's arguments (and a start its
+/// environment) as lists of strings, and decode to many times their frame:
+/// SSZ spends 4 bytes on a string's offset, and a decoded string is a 24-byte
+/// `Vec` and a heap buffer of at least 32 bytes, so a list of one-byte
+/// strings decodes to about 11 times its frame. What decoding holds is drawn
+/// from the session's budget before decoding starts (see [`read_request`]);
+/// this cap is the second bound, on the frame itself, judged from its first
+/// byte (which request it is) before the rest of its body is read. A longer
+/// start or check is discarded like a frame over [`MAX_FRAME_BYTES`].
+///
+/// Sized from the longest exec there can be. Linux counts an exec's argument
+/// and environment strings, their NULs and their pointers against a quarter
+/// of the stack limit, and never more than 6 MiB (`bprm_stack_limits` in
+/// [`fs/exec.c`](https://github.com/torvalds/linux/blob/master/fs/exec.c));
+/// SSZ spends 4 bytes per string where the kernel counts 9, so no start or
+/// check of an exec the kernel ran is longer than what it counted. Measured
+/// on Linux 6.18 with an unlimited stack limit: the longest exec accepted
+/// carried 47 arguments of 128 KiB, 5.875 MiB, and a 48th was refused with
+/// `E2BIG`; its arguments encode to 5.875 MiB. macOS admits 1 MiB
+/// (`ARG_MAX`). 8 MiB is a third over the longest.
+pub const MAX_EXEC_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
 /// Bytes of frame bodies and decoded requests one server holds at once,
 /// across all of its connections: 64 MiB, four frames of [`MAX_FRAME_BYTES`].
 ///
 /// A frame longer than [`FRAME_READ_CHUNK_BYTES`] holds its declared length
 /// of this budget from the moment its length is read until its request has
 /// been decoded; one the budget cannot cover at that moment is discarded like
-/// an oversized frame. A decoded request longer than
+/// an oversized frame. A request whose decoded form is longer than
 /// [`DECODED_REQUEST_EXEMPT_BYTES`] (by [`decoded_request_bytes`], which can
-/// be several times its frame) then holds its own size of the budget until
-/// it has been answered or handed to the handler; one the budget cannot cover
-/// is refused with [`BUSY_REASON`], never queued. Shorter frames and requests
+/// be several times its frame) then draws what decoding it holds, priced from
+/// the frame's SSZ offsets before any of it is decoded, and keeps its decoded
+/// size of that until it has been answered or handed to the handler; one the
+/// budget cannot cover is refused with [`BUSY_REASON`] without being decoded,
+/// never queued. Shorter frames and requests
 /// (every handshake, exec check, allowlist op and end, and most starts) never
 /// wait on it, so a client holding the budget cannot stop the others'
 /// handshakes or exec checks.
@@ -171,9 +197,9 @@ pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// of 16 MiB, is 16 GiB, which one session's processes could make the server
 /// hold by sending every frame but its last byte. With the budget a session
 /// can pin at most this much plus one read chunk per connection (64 MiB +
-/// 1024 x 64 KiB = 128 MiB), whatever it sends. That bounds what is held,
-/// not what decoding allocates on the way: a request is counted once it is
-/// decoded (see [`decoded_request_bytes`]). Frames cross a local socket
+/// 1024 x 64 KiB = 128 MiB), whatever it sends, and decoding allocates no
+/// more than that: a request is charged what decoding it holds before it is
+/// decoded (see [`read_request`]). Frames cross a local socket
 /// in microseconds to milliseconds, so legitimate traffic holds a few frames'
 /// worth of it at any moment: 64 MiB is several hundred concurrent 190 KB
 /// starts.
@@ -310,6 +336,9 @@ const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 pub struct ServerLimits {
     /// The longest frame body buffered; see [`MAX_FRAME_BYTES`].
     pub max_frame_bytes: usize,
+    /// The longest `CommandStart` or `ExecCheck` frame body buffered; see
+    /// [`MAX_EXEC_FRAME_BYTES`].
+    pub max_exec_frame_bytes: usize,
     /// Bytes of frame bodies buffered at once across all connections; see
     /// [`MAX_BUFFERED_FRAME_BYTES`]. A frame longer than this and than
     /// [`FRAME_READ_CHUNK_BYTES`] is always discarded.
@@ -333,6 +362,7 @@ impl Default for ServerLimits {
     fn default() -> Self {
         Self {
             max_frame_bytes: MAX_FRAME_BYTES,
+            max_exec_frame_bytes: MAX_EXEC_FRAME_BYTES,
             max_buffered_bytes: MAX_BUFFERED_FRAME_BYTES,
             max_connections: MAX_CONNECTIONS,
             frame_read_timeout: FRAME_READ_TIMEOUT,
@@ -924,16 +954,17 @@ where
                 }
                 continue;
             }
-            Incoming::OverBudget { request, decoded } => {
+            Incoming::OverBudget { kind, cost } => {
                 if let Some(left_out) = session.denials.note(Instant::now()) {
                     warn!(
-                        decoded,
+                        ?kind,
+                        cost,
                         left_out,
                         "Refused a command trace request the session's buffer budget cannot hold \
                          (left_out: denials not logged since the last)"
                     );
                 }
-                refusal_response(&request, &over_budget_reason(decoded, limits))
+                refusal_response(kind, &over_budget_reason(cost, limits))
             }
             Incoming::Request { request, held } => {
                 // Held while the request is answered (or handed to the
@@ -1002,8 +1033,10 @@ enum Frame {
 ///
 /// - longer than any client sends: [`ServerError::FrameTooLarge`], and the
 ///   caller closes the connection;
-/// - longer than `limits.max_frame_bytes`, or longer than one read chunk with
-///   no room left in `budget`: [`Frame::Discarded`];
+/// - longer than `limits.max_frame_bytes`, a `CommandStart` or `ExecCheck`
+///   longer than `limits.max_exec_frame_bytes` (told by the body's first
+///   byte, the only one read), or longer than one read chunk with no room
+///   left in `budget`: [`Frame::Discarded`];
 /// - otherwise the body is read with [`read_body`], growing with what
 ///   arrives.
 async fn read_frame<R, I>(
@@ -1044,12 +1077,29 @@ where
                 why: "longer than the frame limit",
             });
         }
+        // Only a frame over the exec limit needs to say what it is before
+        // the rest of it is read: its first byte, the request's SSZ union
+        // selector, is read on its own.
+        let mut selector = None;
+        if declared > limits.max_exec_frame_bytes {
+            let mut first = [0u8; 1];
+            reader.read_exact(&mut first).await?;
+            if RequestKind::from_selector(first[0]).is_some_and(RequestKind::carries_an_exec) {
+                discard(reader, declared - 1).await?;
+                return Ok(Frame::Discarded {
+                    declared,
+                    why: "longer than the limit for a command start or exec check",
+                });
+            }
+            selector = Some(first[0]);
+        }
+        let unread = declared - usize::from(selector.is_some());
         let held = if declared > FRAME_READ_CHUNK_BYTES {
             let permit = u32::try_from(declared)
                 .ok()
                 .and_then(|bytes| Arc::clone(budget).try_acquire_many_owned(bytes).ok());
             if permit.is_none() {
-                discard(reader, declared).await?;
+                discard(reader, unread).await?;
                 return Ok(Frame::Discarded {
                     declared,
                     why: "the session's frame buffer budget is spent",
@@ -1059,7 +1109,7 @@ where
         } else {
             None
         };
-        let bytes = read_body(reader, declared).await?;
+        let bytes = read_body(reader, declared, selector).await?;
         Ok(Frame::Body {
             bytes,
             budget: held,
@@ -1071,15 +1121,17 @@ where
     }
 }
 
-/// Read exactly `len` bytes, at most [`FRAME_READ_CHUNK_BYTES`] per read,
-/// into a buffer whose capacity doubles with what has arrived and never
-/// passes `len`: a client that declares a long frame and sends little of it
-/// holds little memory.
-async fn read_body<R>(reader: &mut R, len: usize) -> std::io::Result<Vec<u8>>
+/// Read a body of exactly `len` bytes, `first` of them already read (the
+/// selector [`read_frame`] reads on its own), at most
+/// [`FRAME_READ_CHUNK_BYTES`] per read, into a buffer whose capacity doubles
+/// with what has arrived and never passes `len`: a client that declares a
+/// long frame and sends little of it holds little memory.
+async fn read_body<R>(reader: &mut R, len: usize, first: Option<u8>) -> std::io::Result<Vec<u8>>
 where
     R: AsyncRead + Unpin,
 {
     let mut body = Vec::new();
+    body.extend(first);
     while body.len() < len {
         let filled = body.len();
         let want = (len - filled).min(FRAME_READ_CHUNK_BYTES);
@@ -1153,21 +1205,81 @@ enum Incoming {
         request: Request,
         held: Option<OwnedSemaphorePermit>,
     },
-    /// A decoded request of `decoded` bytes that the session's budget cannot
-    /// hold. It is answered "busy" if it expects an answer, and dropped; the
-    /// connection stays in step.
-    OverBudget { request: Request, decoded: usize },
+    /// A request of `kind` whose decoding would hold `cost` bytes, more than
+    /// the session's budget has free. It is not decoded: it is answered
+    /// "busy" if it expects an answer, and dropped; the connection stays in
+    /// step.
+    OverBudget { kind: RequestKind, cost: usize },
 }
 
-/// Read one frame with [`read_frame`] and decode its request, counting the
-/// decoded request against `budget` (see [`decoded_request_bytes`]).
+/// Which request a frame carries: its first byte, the SSZ union selector of
+/// [`Request`], is the index of the variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestKind {
+    Handshake,
+    CommandStart,
+    CommandChunk,
+    CommandEnd,
+    FileWrite,
+    AllowlistInsert,
+    AllowlistMatchConsume,
+    ExecCheck,
+}
+
+impl RequestKind {
+    /// The request a frame whose first byte is `selector` carries; `None`
+    /// for a selector no variant has, which the decoder rejects.
+    fn from_selector(selector: u8) -> Option<Self> {
+        Some(match selector {
+            0 => Self::Handshake,
+            1 => Self::CommandStart,
+            2 => Self::CommandChunk,
+            3 => Self::CommandEnd,
+            4 => Self::FileWrite,
+            5 => Self::AllowlistInsert,
+            6 => Self::AllowlistMatchConsume,
+            7 => Self::ExecCheck,
+            _ => return None,
+        })
+    }
+
+    /// The kind of a decoded `request`.
+    fn of(request: &Request) -> Self {
+        match request {
+            Request::Handshake(_) => Self::Handshake,
+            Request::CommandStart(_) => Self::CommandStart,
+            Request::CommandChunk(_) => Self::CommandChunk,
+            Request::CommandEnd(_) => Self::CommandEnd,
+            Request::FileWrite(_) => Self::FileWrite,
+            Request::AllowlistInsert(_) => Self::AllowlistInsert,
+            Request::AllowlistMatchConsume(_) => Self::AllowlistMatchConsume,
+            Request::ExecCheck(_) => Self::ExecCheck,
+        }
+    }
+
+    /// The two requests that carry an exec's argument list (and a start its
+    /// environment), which [`MAX_EXEC_FRAME_BYTES`] caps.
+    fn carries_an_exec(self) -> bool {
+        matches!(self, Self::CommandStart | Self::ExecCheck)
+    }
+}
+
+/// Read one frame with [`read_frame`] and decode its request, counting it
+/// against `budget` from before it is decoded until it is dropped.
 ///
-/// The decoded request is counted while the frame body still holds its own
-/// share, so that at the moment both exist both are counted; the body and its
-/// share go as soon as the request is counted. A request the budget cannot
-/// hold is [`Incoming::OverBudget`]: refused, never queued, so what a session
-/// can make the server hold in requests is bounded by the budget however
-/// slowly they are answered.
+/// Decoding allocates the request's buffers before anything could count
+/// them, and for a list of short strings that is many times the frame (see
+/// [`MAX_EXEC_FRAME_BYTES`]). So the frame is priced first, from its SSZ
+/// offsets alone ([`price_frame`]): its decoded size, and the most decoding
+/// holds on the way to it. That most is drawn from `budget` before decoding
+/// starts, and once the request is decoded, what it keeps drawn is its
+/// decoded size ([`decoded_request_bytes`]). A request whose price the budget
+/// cannot cover is [`Incoming::OverBudget`]: refused without being decoded,
+/// never queued, so what a session can make the server allocate in requests,
+/// and hold, is bounded by the budget however slowly they are answered.
+///
+/// The frame body keeps its own share until the request is decoded, so at
+/// every moment everything that exists is counted.
 async fn read_request<R, I>(
     reader: &mut R,
     limits: &ServerLimits,
@@ -1186,14 +1298,276 @@ where
             bytes,
             budget: _encoded,
         } => {
+            // A frame whose layout the decoder would reject is not priced,
+            // and fails as its decoding would.
+            let (kind, price) = price_frame(&bytes).ok_or(ServerError::SszDecode)?;
+            let Some(drawn) = hold_decoded(price.peak, budget) else {
+                return Ok(Incoming::OverBudget {
+                    kind,
+                    cost: price.peak,
+                });
+            };
             let request: Request = decode_ssz(&bytes).map_err(|_| ServerError::SszDecode)?;
             let decoded = decoded_request_bytes(&request);
-            match hold_decoded(decoded, budget) {
+            debug_assert_eq!(
+                decoded, price.held,
+                "a request's price before decoding must be its decoded size"
+            );
+            match settle(drawn, decoded, budget) {
                 Some(held) => Incoming::Request { request, held },
-                None => Incoming::OverBudget { request, decoded },
+                None => Incoming::OverBudget {
+                    kind,
+                    cost: decoded,
+                },
             }
         }
     })
+}
+
+/// What a request decoded to `decoded` bytes keeps of `budget`, out of the
+/// share `drawn` its price took before it was decoded: nothing within
+/// [`DECODED_REQUEST_EXEMPT_BYTES`], else `decoded` bytes. The surplus (what
+/// decoding held only on the way) goes back. A shortfall, which an exact
+/// price never leaves ([`price_frame`]), is drawn now; `None` when the budget
+/// cannot cover it.
+fn settle(
+    drawn: Option<OwnedSemaphorePermit>,
+    decoded: usize,
+    budget: &Arc<Semaphore>,
+) -> Option<Option<OwnedSemaphorePermit>> {
+    if decoded <= DECODED_REQUEST_EXEMPT_BYTES {
+        return Some(None);
+    }
+    let Some(mut held) = drawn else {
+        return hold_decoded(decoded, budget);
+    };
+    let have = held.num_permits();
+    if have >= decoded {
+        drop(held.split(have - decoded));
+    } else {
+        let shortfall = u32::try_from(decoded - have).ok()?;
+        held.merge(Arc::clone(budget).try_acquire_many_owned(shortfall).ok()?);
+    }
+    Some(Some(held))
+}
+
+/// What decoding a request holds on the heap, priced from its frame before
+/// any of it is decoded (see [`price_frame`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Price {
+    /// What the decoded request holds: [`decoded_request_bytes`] of it.
+    held: usize,
+    /// The most decoding holds at any moment on the way to it: `held`, and
+    /// the buffer the longest byte string is copied out of when the decoder
+    /// doubles it for the last time.
+    peak: usize,
+}
+
+/// The length of an SSZ offset, and of a list's item offset.
+const SSZ_OFFSET_BYTES: usize = 4;
+
+/// The capacity the decoder (`ethereum_ssz` 0.8) gives a byte string of
+/// `len` bytes: none when it is empty, else 8 doubled until it holds `len`.
+/// It collects a `Vec<u8>` byte by byte, into a buffer that starts at 8 bytes
+/// and doubles when full (`Vec`'s growth for an iterator whose length it is
+/// not told).
+fn decoded_capacity(len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        len.checked_next_power_of_two().unwrap_or(usize::MAX).max(8)
+    }
+}
+
+/// The SSZ offset at `at` in `bytes`: 4 little-endian bytes.
+fn offset_at(bytes: &[u8], at: usize) -> Option<usize> {
+    let raw = bytes.get(at..at.checked_add(SSZ_OFFSET_BYTES)?)?;
+    let raw: [u8; SSZ_OFFSET_BYTES] = raw.try_into().ok()?;
+    usize::try_from(u32::from_le_bytes(raw)).ok()
+}
+
+/// The variable-size fields of the SSZ container `bytes`, whose fixed part is
+/// `fixed` bytes long and holds the fields' offsets at the positions `at`, in
+/// field order. A field runs from its offset to the next field's (the last
+/// to the end). `None` where the decoder rejects the container
+/// (`ethereum_ssz`'s `SszDecoderBuilder`): shorter than its fixed part, a first offset
+/// other than `fixed`, or offsets that decrease or run past the end.
+fn variable_fields<const N: usize>(
+    bytes: &[u8],
+    fixed: usize,
+    at: [usize; N],
+) -> Option<[&[u8]; N]> {
+    if bytes.len() < fixed {
+        return None;
+    }
+    let mut starts = [0usize; N];
+    for (start, position) in starts.iter_mut().zip(at) {
+        *start = offset_at(bytes, position)?;
+    }
+    if starts.first().is_some_and(|&first| first != fixed) {
+        return None;
+    }
+    let mut fields = [&bytes[..0]; N];
+    for (index, field) in fields.iter_mut().enumerate() {
+        let end = starts.get(index + 1).copied().unwrap_or(bytes.len());
+        *field = bytes.get(starts[index]..end)?;
+    }
+    Some(fields)
+}
+
+/// Adds up what the decoder builds from a request's byte strings and lists
+/// of them, from their encoded lengths and offsets alone.
+#[derive(Default)]
+struct Pricer {
+    /// What the request's buffers hold once decoded.
+    held: usize,
+    /// The longest byte string seen.
+    longest: usize,
+}
+
+impl Pricer {
+    /// A byte string (`Vec<u8>`) encoded as `bytes`: its buffer, at the
+    /// capacity the decoder gives it.
+    fn bytes(&mut self, bytes: &[u8]) {
+        let buffer = heap_bytes(decoded_capacity(bytes.len()));
+        self.held = self.held.saturating_add(buffer);
+        self.longest = self.longest.max(bytes.len());
+    }
+
+    /// An `Option<Vec<u8>>` encoded as `bytes`, an SSZ union: a selector
+    /// byte, 0 for none (the rest ignored) or 1 for a string, then the
+    /// string. `None` where the decoder rejects it.
+    fn optional_bytes(&mut self, bytes: &[u8]) -> Option<()> {
+        match bytes.split_first()? {
+            (0, _) => {}
+            (1, string) => self.bytes(string),
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// A list of byte strings (`Vec<Vec<u8>>`) encoded as `bytes`: one
+    /// offset per string, then the strings. The decoder allocates the list's
+    /// `Vec` headers at once, at the count its first offset gives, then each
+    /// string. `None` where it rejects the offsets
+    /// (`ethereum_ssz`'s `decode_list_of_variable_length_items`).
+    fn list(&mut self, bytes: &[u8]) -> Option<()> {
+        if bytes.is_empty() {
+            return Some(());
+        }
+        let first = offset_at(bytes, 0)?;
+        if first > bytes.len() || first % SSZ_OFFSET_BYTES != 0 || first < SSZ_OFFSET_BYTES {
+            return None;
+        }
+        let items = first / SSZ_OFFSET_BYTES;
+        let headers = heap_bytes(items.saturating_mul(std::mem::size_of::<Vec<u8>>()));
+        self.held = self.held.saturating_add(headers);
+        let mut start = first;
+        for item in 1..=items {
+            let end = if item == items {
+                bytes.len()
+            } else {
+                let next = offset_at(bytes, item * SSZ_OFFSET_BYTES)?;
+                if next < start || next > bytes.len() {
+                    return None;
+                }
+                next
+            };
+            self.bytes(&bytes[start..end]);
+            start = end;
+        }
+        Some(())
+    }
+
+    /// The price of the request these were the buffers of.
+    fn price(self) -> Price {
+        let held = std::mem::size_of::<Request>().saturating_add(self.held);
+        // The last time the longest string's buffer doubles, the half it is
+        // copied out of is still held; a string of 8 bytes or fewer never
+        // grows.
+        let capacity = decoded_capacity(self.longest);
+        let growing = if capacity > 8 {
+            heap_bytes(capacity / 2)
+        } else {
+            0
+        };
+        Price {
+            held,
+            peak: held.saturating_add(growing),
+        }
+    }
+}
+
+/// Price a frame, one request's SSZ body (the union selector, then the
+/// variant's container), before it is decoded: which request it is, and what
+/// decoding it holds, from its offsets alone. It walks each list's offsets
+/// once and allocates nothing.
+///
+/// `None` where the decoder would reject the frame's layout (an unknown
+/// selector, a container or list whose offsets it refuses). Every frame the
+/// decoder accepts is priced, and its price's `held` is exactly
+/// [`decoded_request_bytes`] of what it decodes to; the unit tests hold the
+/// two to that, and the decoder to [`decoded_capacity`].
+fn price_frame(frame: &[u8]) -> Option<(RequestKind, Price)> {
+    let (&selector, body) = frame.split_first()?;
+    let kind = RequestKind::from_selector(selector)?;
+    let mut pricer = Pricer::default();
+    // Each container's fixed part, in field order (`ah-command-trace-proto`'s
+    // `messages.rs`): a `u64` is 8 bytes, a `u32` 4, a `u8` or `bool` 1, and
+    // each variable-size field (a `Vec` or an `Option`) a 4-byte offset.
+    match kind {
+        RequestKind::Handshake => {
+            // version, pid: u32, platform
+            let [version, platform] = variable_fields(body, 12, [0, 8])?;
+            pricer.bytes(version);
+            pricer.bytes(platform);
+        }
+        RequestKind::CommandStart => {
+            // command_id: u64, pid: u32, ppid: u32, cwd, executable, args,
+            // env, start_time_ns: u64
+            let [cwd, executable, args, env] = variable_fields(body, 40, [16, 20, 24, 28])?;
+            pricer.bytes(cwd);
+            pricer.bytes(executable);
+            pricer.list(args)?;
+            pricer.list(env)?;
+        }
+        RequestKind::CommandChunk => {
+            // command_id: u64, stream_type: u8, sequence_no: u64, data,
+            // pty_offset: Option<u64> (nothing on the heap), timestamp_ns: u64
+            let [data, _pty_offset] = variable_fields(body, 33, [17, 21])?;
+            pricer.bytes(data);
+        }
+        // Fixed-size fields only: nothing on the heap.
+        RequestKind::CommandEnd => {}
+        RequestKind::FileWrite => {
+            // command_id: u64, path, bytes_written: u64, is_create: bool,
+            // timestamp_ns: u64
+            let [path] = variable_fields(body, 29, [8])?;
+            pricer.bytes(path);
+        }
+        RequestKind::AllowlistInsert => {
+            // command, cwd: Option<Vec<u8>>, tool_use_id: Option<Vec<u8>>
+            let [command, cwd, tool_use_id] = variable_fields(body, 12, [0, 4, 8])?;
+            pricer.bytes(command);
+            pricer.optional_bytes(cwd)?;
+            pricer.optional_bytes(tool_use_id)?;
+        }
+        RequestKind::AllowlistMatchConsume => {
+            // command
+            let [command] = variable_fields(body, 4, [0])?;
+            pricer.bytes(command);
+        }
+        RequestKind::ExecCheck => {
+            // command_id: u64, pid: u32, ppid: u32, cwd, executable, args,
+            // session_id
+            let [cwd, executable, args, session_id] = variable_fields(body, 32, [16, 20, 24, 28])?;
+            pricer.bytes(cwd);
+            pricer.bytes(executable);
+            pricer.list(args)?;
+            pricer.bytes(session_id);
+        }
+    }
+    Some((kind, pricer.price()))
 }
 
 /// The share of `budget` a decoded request of `decoded` bytes holds:
@@ -1257,13 +1631,11 @@ fn list_cost(list: &Vec<Vec<u8>>) -> usize {
 /// request; with one-byte strings, 5 MB and 56 MB. So the decoded request is
 /// counted against the session's budget on its own ([`read_request`]).
 ///
-/// It is counted once decoded. What the decoder allocates on the way is
-/// the same buffers, built before they are counted: the item headers of a
-/// list (allocated whole, at its item count) and each string, about 11
-/// times the frame for a list of one-byte strings, so some 180 MiB for a
-/// 16 MiB frame. Decoding does not yield, so that peak happens at most once
-/// per thread decoding at the time; charging it before decoding, from the
-/// frame's SSZ offsets, is open work for SEC-640.
+/// The decoder builds these buffers before anything could count them, so
+/// [`read_request`] does not wait for them: it prices the frame first, from
+/// its SSZ offsets ([`price_frame`], whose price is this size exactly), and
+/// draws that, and the buffer the longest string grows out of, before it
+/// decodes.
 pub fn decoded_request_bytes(request: &Request) -> usize {
     let owned = match request {
         Request::Handshake(handshake) => {
@@ -1289,9 +1661,9 @@ pub fn decoded_request_bytes(request: &Request) -> usize {
 }
 
 /// The reason a request the session's budget cannot hold is refused with.
-fn over_budget_reason(decoded: usize, limits: &ServerLimits) -> String {
+fn over_budget_reason(cost: usize, limits: &ServerLimits) -> String {
     format!(
-        "{BUSY_REASON}: the request decodes to {decoded} bytes, more than is free of this session's {}-byte request budget",
+        "{BUSY_REASON}: decoding the request takes {cost} bytes, more than is free of this session's {}-byte request budget",
         limits.max_buffered_bytes
     )
 }
@@ -1334,18 +1706,24 @@ where
         Refusal::ProcessPool => &session.budget,
     };
     let answer = async {
-        let (request, held, over_budget) =
+        let (request, held) =
             match read_request(&mut stream, &limits, budget, std::future::pending()).await {
-                Ok(Incoming::Request { request, held }) => (request, held, None),
-                Ok(Incoming::OverBudget { request, decoded }) => (
-                    request,
-                    None,
-                    Some(over_budget_reason(decoded, &session.limits)),
-                ),
+                Ok(Incoming::Request { request, held }) => (request, held),
+                Ok(Incoming::OverBudget { kind, cost }) => {
+                    // Over its own share, the share is what the session is
+                    // told of, whatever else its request would have cost.
+                    let reason = match refusal {
+                        Refusal::ProcessPool => over_budget_reason(cost, &session.limits),
+                        Refusal::SessionShare => refusal.reason(session),
+                    };
+                    if let Some(response) = refusal_response(kind, &reason) {
+                        let _ = write_response(&mut stream, &response).await;
+                    }
+                    return;
+                }
                 _ => return,
             };
         let judged_anyway = refusal == Refusal::ProcessPool
-            && over_budget.is_none()
             && matches!(
                 request,
                 Request::ExecCheck(_)
@@ -1355,13 +1733,7 @@ where
         let response = if judged_anyway {
             session.dispatch.answer(request).await
         } else {
-            // Over its own share, the share is what the session is told of,
-            // whatever else its request would have cost.
-            let reason = match (refusal, over_budget) {
-                (Refusal::ProcessPool, Some(over_budget)) => over_budget,
-                _ => refusal.reason(session),
-            };
-            let response = refusal_response(&request, &reason);
+            let response = refusal_response(RequestKind::of(&request), &refusal.reason(session));
             drop(request);
             response
         };
@@ -1380,27 +1752,27 @@ where
 /// untraced; a denied exec check refuses the exec (fail closed, as a server
 /// with no policy does); no route runs the command locally; a notification
 /// gets no answer, as always.
-fn refusal_response(request: &Request, reason: &str) -> Option<Response> {
-    match request {
-        Request::Handshake(_) => Some(Response::Handshake(HandshakeResponse {
+fn refusal_response(kind: RequestKind, reason: &str) -> Option<Response> {
+    match kind {
+        RequestKind::Handshake => Some(Response::Handshake(HandshakeResponse {
             success: false,
             error_message: Some(reason.as_bytes().to_vec()),
         })),
-        Request::ExecCheck(_) => Some(Response::ExecCheck(ExecCheckResponse {
+        RequestKind::ExecCheck => Some(Response::ExecCheck(ExecCheckResponse {
             allow: false,
             reason: reason.as_bytes().to_vec(),
             policy_version: REMOVAL_POLICY_VERSION,
         })),
-        Request::AllowlistInsert(_) => Some(Response::AllowlistInsert(AllowlistInsertResponse {
+        RequestKind::AllowlistInsert => Some(Response::AllowlistInsert(AllowlistInsertResponse {
             inserted: false,
         })),
-        Request::AllowlistMatchConsume(_) => Some(Response::AllowlistMatchConsume(
+        RequestKind::AllowlistMatchConsume => Some(Response::AllowlistMatchConsume(
             AllowlistMatchConsumeResponse { route: false },
         )),
-        Request::CommandStart(_)
-        | Request::CommandChunk(_)
-        | Request::CommandEnd(_)
-        | Request::FileWrite(_) => None,
+        RequestKind::CommandStart
+        | RequestKind::CommandChunk
+        | RequestKind::CommandEnd
+        | RequestKind::FileWrite => None,
     }
 }
 
@@ -1771,7 +2143,7 @@ mod limit_tests {
             pid: 1,
             platform: b"linux".to_vec(),
         });
-        match refusal_response(&handshake, reason) {
+        match refusal_response(RequestKind::of(&handshake), reason) {
             Some(Response::Handshake(answer)) => {
                 assert!(!answer.success);
                 assert_eq!(answer.error_message.as_deref(), Some(reason.as_bytes()));
@@ -1787,7 +2159,7 @@ mod limit_tests {
             args: vec![b"rm".to_vec(), b"-rf".to_vec(), b"build".to_vec()],
             session_id: Vec::new(),
         });
-        match refusal_response(&exec_check, reason) {
+        match refusal_response(RequestKind::of(&exec_check), reason) {
             Some(Response::ExecCheck(verdict)) => {
                 assert!(!verdict.allow, "a refused exec check must fail closed");
                 assert_eq!(verdict.reason, reason.as_bytes());
@@ -1801,7 +2173,7 @@ mod limit_tests {
             tool_use_id: None,
         });
         assert!(matches!(
-            refusal_response(&insert, reason),
+            refusal_response(RequestKind::of(&insert), reason),
             Some(Response::AllowlistInsert(AllowlistInsertResponse {
                 inserted: false
             }))
@@ -1810,7 +2182,7 @@ mod limit_tests {
             command: b"printf remote-only".to_vec(),
         });
         assert!(matches!(
-            refusal_response(&matched, reason),
+            refusal_response(RequestKind::of(&matched), reason),
             Some(Response::AllowlistMatchConsume(
                 AllowlistMatchConsumeResponse { route: false }
             ))
@@ -1821,7 +2193,7 @@ mod limit_tests {
             signal: 0,
             end_time_ns: 0,
         });
-        assert!(refusal_response(&end, reason).is_none());
+        assert!(refusal_response(RequestKind::of(&end), reason).is_none());
     }
 }
 
@@ -2215,5 +2587,209 @@ mod answer_write_tests {
             other => panic!("expected the answer's write to time out, got {other:?}"),
         }
         drop(client);
+    }
+}
+
+#[cfg(test)]
+mod price_tests {
+    use super::*;
+    use ah_command_trace_proto::{
+        AllowlistInsert, AllowlistMatchConsume, CommandChunk, CommandEnd, CommandStart,
+        ExecCheckRequest, FileWrite, HandshakeMessage,
+    };
+
+    /// `len` bytes of string.
+    fn string(len: usize) -> Vec<u8> {
+        vec![b'x'; len]
+    }
+
+    /// Requests of every kind, with strings around the decoder's growth
+    /// steps (empty, within its first 8 bytes, one past a doubling), empty
+    /// and longer lists, and both sides of every `Option`.
+    fn samples() -> Vec<Request> {
+        let mut requests = Vec::new();
+        for len in [0usize, 1, 7, 8, 9, 16, 17, 1000, 1025] {
+            requests.push(Request::Handshake(HandshakeMessage {
+                version: string(len),
+                pid: 7,
+                platform: string(len / 2),
+            }));
+            requests.push(Request::CommandStart(CommandStart {
+                command_id: 1,
+                pid: 2,
+                ppid: 3,
+                cwd: string(len),
+                executable: string(len + 1),
+                args: (0..len.min(20)).map(string).collect(),
+                env: vec![string(len); len.min(5)],
+                start_time_ns: 4,
+            }));
+            requests.push(Request::CommandChunk(CommandChunk {
+                command_id: 1,
+                stream_type: 2,
+                sequence_no: 3,
+                data: string(len * 70),
+                pty_offset: (len % 2 == 1).then_some(len as u64),
+                timestamp_ns: 5,
+            }));
+            requests.push(Request::FileWrite(FileWrite {
+                command_id: 1,
+                path: string(len),
+                bytes_written: 2,
+                is_create: len % 2 == 0,
+                timestamp_ns: 3,
+            }));
+            requests.push(Request::AllowlistInsert(AllowlistInsert {
+                command: string(len),
+                cwd: (len % 3 != 0).then(|| string(len / 3)),
+                tool_use_id: (len % 2 == 0).then(|| string(len + 2)),
+            }));
+            requests.push(Request::AllowlistMatchConsume(AllowlistMatchConsume {
+                command: string(len),
+            }));
+            requests.push(Request::ExecCheck(ExecCheckRequest {
+                command_id: 1,
+                pid: 2,
+                ppid: 3,
+                cwd: string(len),
+                executable: string(9),
+                args: vec![string(len % 4); len.min(100)],
+                session_id: string(len.min(36)),
+            }));
+        }
+        requests.push(Request::CommandEnd(CommandEnd {
+            command_id: 1,
+            exit_code: 2,
+            signal: 3,
+            end_time_ns: 4,
+        }));
+        requests
+    }
+
+    /// The price of every kind of request, from its frame alone, is the
+    /// size [`decoded_request_bytes`] gives it once decoded, and its kind is
+    /// the variant: the layouts [`price_frame`] reads are the decoder's.
+    #[test]
+    fn every_request_is_priced_at_its_decoded_size() {
+        for request in samples() {
+            let frame = encode_ssz(&request);
+            let (kind, price) =
+                price_frame(&frame).unwrap_or_else(|| panic!("not priced: {request:?}"));
+            assert_eq!(kind, RequestKind::of(&request));
+            let decoded: Request = decode_ssz(&frame).expect("decode a sample");
+            assert_eq!(
+                price.held,
+                decoded_request_bytes(&decoded),
+                "the price of a {kind:?} of {} bytes",
+                frame.len()
+            );
+            assert!(price.peak >= price.held);
+        }
+    }
+
+    /// The decoder gives a byte string the capacity [`decoded_capacity`]
+    /// says, and a list of strings its item count: the two facts the price
+    /// rests on, held to the decoder this crate builds with.
+    #[test]
+    fn the_decoder_allocates_what_the_price_assumes() {
+        for len in [
+            0usize, 1, 7, 8, 9, 15, 16, 17, 100, 1000, 1024, 1025, 70_000,
+        ] {
+            let decoded: Vec<u8> = decode_ssz(&vec![7u8; len]).expect("decode a byte string");
+            assert_eq!(
+                decoded.capacity(),
+                decoded_capacity(len),
+                "the capacity of a decoded {len}-byte string"
+            );
+        }
+        for items in [0usize, 1, 3, 1000] {
+            let list = vec![vec![1u8; 3]; items];
+            let decoded: Vec<Vec<u8>> = decode_ssz(&encode_ssz(&list)).expect("decode a list");
+            assert_eq!(
+                decoded.capacity(),
+                items,
+                "the capacity of a decoded list of {items} strings"
+            );
+        }
+    }
+
+    /// Every frame the decoder accepts, however it was cut short or altered,
+    /// is priced at exactly what it decodes to: the price never lets a frame
+    /// through cheaper than its decoding, and never rejects one the decoder
+    /// would take.
+    #[test]
+    fn any_frame_the_decoder_accepts_is_priced_at_its_decoded_size() {
+        // A fixed pseudo-random sequence (a 64-bit shift-and-xor generator),
+        // so a failure replays.
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut accepted = 0usize;
+        let mut check = |bytes: &[u8]| {
+            if let Ok(decoded) = decode_ssz::<Request>(bytes) {
+                accepted += 1;
+                assert_eq!(
+                    price_frame(bytes).map(|(_, price)| price.held),
+                    Some(decoded_request_bytes(&decoded)),
+                    "a frame the decoder accepts: {bytes:02x?}"
+                );
+            }
+        };
+        for request in samples() {
+            let frame = encode_ssz(&request);
+            let cuts: Vec<usize> = if frame.len() <= 512 {
+                (0..frame.len()).collect()
+            } else {
+                (0..64).map(|_| (next() as usize) % frame.len()).collect()
+            };
+            for cut in cuts {
+                check(&frame[..cut]);
+            }
+            for _ in 0..64 {
+                let mut altered = frame.clone();
+                let at = (next() as usize) % altered.len();
+                altered[at] = next() as u8;
+                check(&altered);
+            }
+        }
+        assert!(
+            accepted > 1000,
+            "only {accepted} altered frames decoded: too few to tell anything"
+        );
+    }
+
+    /// Frames the decoder rejects for their layout are not priced: an
+    /// unknown selector, a container shorter than its fixed part, a first
+    /// offset past the fixed part, a list whose offsets decrease.
+    #[test]
+    fn a_layout_the_decoder_rejects_is_not_priced() {
+        assert!(price_frame(&[]).is_none());
+        assert!(price_frame(&[8]).is_none());
+        let start = encode_ssz(&samples()[1]);
+        assert!(price_frame(&start[..20]).is_none());
+        let mut skipped = start.clone();
+        skipped[1 + 16] = skipped[1 + 16].wrapping_add(4);
+        assert!(price_frame(&skipped).is_none());
+        assert!(decode_ssz::<Request>(&skipped).is_err());
+        // An exec check whose second argument's offset runs back before the
+        // first's.
+        let check = Request::ExecCheck(ExecCheckRequest {
+            command_id: 1,
+            pid: 2,
+            ppid: 3,
+            cwd: string(1),
+            executable: string(1),
+            args: vec![string(2), string(2), string(2)],
+            session_id: string(1),
+        });
+        let mut decreasing = encode_ssz(&check);
+        let args = 1 + 32 + 1 + 1;
+        decreasing[args + 4] = 0;
+        assert!(price_frame(&decreasing).is_none());
+        assert!(decode_ssz::<Request>(&decreasing).is_err());
     }
 }
