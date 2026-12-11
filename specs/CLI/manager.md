@@ -216,8 +216,8 @@ OPTIONS
   --workspace <DIR>  The workspace root repository.
   --print-seed       Print the assembled seed as JSON (the script, the system
                      prompt, the allowed tools, the watches and the names of
-                     the inherited variables, never their values, and the
-                     sandbox) and launch nothing.
+                     the inherited variables, never their values, the
+                     sandbox and the model) and launch nothing.
   --no-sandbox       Run the Manager and every fork of it without a sandbox.
                      Default: the workspace's [manager_agent.seed] sandbox,
                      else the local sandbox with the network allowed.
@@ -241,6 +241,11 @@ S, the operator's fork and the event forks run on one stored account
 (Manager-Agent.md § The seed script, "One account"): the command passes
 `--account` to S and the operator's fork and registers it in the launch
 configuration, so the event forks run on it too.
+S, the operator's fork and the event forks run one model, the workspace's
+`manager.model` as the precedence chain resolves it there (Manager-Agent.md
+§ The seed script, "One model"): the command passes `--model` to S and the
+operator's fork and registers it in the launch configuration. With
+`manager.model` unset, no process names a model.
 S, the operator's fork and the event forks run in the local sandbox with the
 network allowed unless the workspace (`sandbox = "none"`) or `--no-sandbox`
 turns it off (operator ruling 2026-12-04; Manager-Agent.md § The seed script,
