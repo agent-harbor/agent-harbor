@@ -17,6 +17,9 @@
 //! the log's path and size when it fails.
 
 mod data_sources;
+mod key_scopes;
+mod policy_floor;
+mod sandbox_profiles;
 
 use std::fs;
 use std::io::Write as _;
