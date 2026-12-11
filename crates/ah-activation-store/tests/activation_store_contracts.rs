@@ -985,6 +985,370 @@ fn test_activation_mutation_gate_must_be_a_regular_file_in_the_store() {
     }
 }
 
+// --- Package-manager GC roots ------------------------------------------------
+
+/// Pinning an immutable package root with a GC root creates that root as a
+/// link to the payload (creating its directory), an idempotent retry keeps
+/// it, and terminal release removes the link but never the payload.
+#[test]
+fn test_activation_obligation_gc_root_lifecycle() {
+    let mut log = TestLog::new("test_activation_obligation_gc_root_lifecycle");
+    let temp = TempDir::new().expect("tempdir");
+    let store = ActivationStore::open(temp.path().join("store")).expect("open store");
+    let payload_root = temp.path().join("immutable-payload");
+    fs::create_dir(&payload_root).expect("create payload");
+    fs::write(payload_root.join("ah"), b"payload").expect("write payload");
+    let gc_root = temp.path().join("gcroots/agent-harbor/session-runtime");
+    let values = vec![immutable_payload(&payload_root, &gc_root)];
+
+    let receipt = pin(&store, "obligation", "session", &values, "capability")
+        .unwrap_or_else(|error| panic!("pin: {error:?}; {}", log.failure_hint()));
+    writeln!(log.file, "pinned with GC root {}", gc_root.display()).expect("write log");
+    assert_eq!(
+        fs::read_link(&gc_root).expect("GC root link"),
+        payload_root,
+        "{}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        receipt.references()[0].runtime_root.gc_root.as_deref(),
+        Some(gc_root.as_path()),
+        "{}",
+        log.failure_hint()
+    );
+
+    let retry = pin(&store, "obligation", "session", &values, "capability")
+        .unwrap_or_else(|error| panic!("retry: {error:?}; {}", log.failure_hint()));
+    assert_eq!(
+        retry.references(),
+        receipt.references(),
+        "{}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        fs::read_link(&gc_root).expect("GC root link"),
+        payload_root,
+        "{}",
+        log.failure_hint()
+    );
+
+    assert_eq!(
+        release(&store, "obligation", "session", &values, "capability").expect("release"),
+        1,
+        "{}",
+        log.failure_hint()
+    );
+    assert!(
+        fs::symlink_metadata(&gc_root).is_err(),
+        "GC root survived; {}",
+        log.failure_hint()
+    );
+    assert!(payload_root.join("ah").is_file(), "{}", log.failure_hint());
+}
+
+/// A GC root path that already holds something the store does not own, or
+/// that cannot be inspected, stops the pin before its live reference is
+/// published, and the foreign object is left as it was. Removing a generic
+/// reference whose GC link was re-pointed by someone else is refused the
+/// same way.
+#[test]
+fn test_activation_foreign_gc_root_is_never_adopted_or_removed() {
+    let mut log = TestLog::new("test_activation_foreign_gc_root_is_never_adopted_or_removed");
+    let temp = TempDir::new().expect("tempdir");
+    let store = ActivationStore::open(temp.path().join("store")).expect("open store");
+    let payload_root = temp.path().join("immutable-payload");
+    fs::create_dir(&payload_root).expect("create payload");
+    let elsewhere = temp.path().join("someone-elses-payload");
+    fs::create_dir(&elsewhere).expect("create foreign payload");
+    let gcroots = temp.path().join("gcroots");
+    fs::create_dir(&gcroots).expect("create GC roots dir");
+
+    let foreign_link = gcroots.join("foreign-link");
+    std::os::unix::fs::symlink(&elsewhere, &foreign_link).expect("foreign link");
+    let foreign_file = gcroots.join("foreign-file");
+    fs::write(&foreign_file, b"not a link").expect("foreign file");
+    let below_file = foreign_file.join("gc-root");
+
+    for (label, gc_root) in [
+        ("link to another payload", &foreign_link),
+        ("regular file", &foreign_file),
+        ("path below a regular file", &below_file),
+    ] {
+        let result = pin(
+            &store,
+            "obligation",
+            "session",
+            &[immutable_payload(&payload_root, gc_root)],
+            "capability",
+        );
+        writeln!(
+            log.file,
+            "pin over {label}: {:?}",
+            result.as_ref().map(|_| ())
+        )
+        .expect("write log");
+        let refused = match label {
+            "link to another payload" => matches!(
+                &result,
+                Err(ActivationStoreError::GcRootConflict { path, expected })
+                    if path == gc_root && expected == &payload_root
+            ),
+            "regular file" => matches!(
+                &result,
+                Err(ActivationStoreError::UnsafeGcRoot { path }) if path == gc_root
+            ),
+            _ => matches!(&result, Err(ActivationStoreError::Io { .. })),
+        };
+        assert!(
+            refused,
+            "pin over {label}: {:?}; {}",
+            result.as_ref().map(|_| ()),
+            log.failure_hint()
+        );
+        assert!(
+            snapshot_live_references(&store).is_empty(),
+            "pin over {label} published a reference; {}",
+            log.failure_hint()
+        );
+    }
+    assert_eq!(
+        fs::read_link(&foreign_link).expect("foreign link"),
+        elsewhere,
+        "{}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        fs::read(&foreign_file).expect("foreign file"),
+        b"not a link",
+        "{}",
+        log.failure_hint()
+    );
+
+    let owned_link = gcroots.join("runner");
+    std::os::unix::fs::symlink(&payload_root, &owned_link).expect("owned link");
+    let runner = gc_rooted_runner("runner", &payload_root, &owned_link);
+    store.write_live_reference(&runner).expect("write runner");
+    fs::remove_file(&owned_link).expect("drop owned link");
+    std::os::unix::fs::symlink(&elsewhere, &owned_link).expect("re-point link");
+    let removal = store.remove_live_reference("runner");
+    writeln!(log.file, "remove over re-pointed link: {removal:?}").expect("write log");
+    assert!(
+        matches!(&removal, Err(ActivationStoreError::GcRootConflict { path, .. }) if path == &owned_link),
+        "{removal:?}; {}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        fs::read_link(&owned_link).expect("re-pointed link"),
+        elsewhere,
+        "{}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        store.live_references().expect("list"),
+        vec![runner],
+        "{}",
+        log.failure_hint()
+    );
+}
+
+/// GC links are released one link at a time. Removing a reference whose link
+/// is already gone, or whose peer's link is gone, succeeds and leaves every
+/// other link alone. A peer link that cannot be inspected might be the same
+/// link, so removal fails closed and keeps ours.
+#[test]
+fn test_activation_gc_link_release_tolerates_absence_but_not_ambiguity() {
+    let mut log =
+        TestLog::new("test_activation_gc_link_release_tolerates_absence_but_not_ambiguity");
+    let temp = TempDir::new().expect("tempdir");
+    let store = ActivationStore::open(temp.path().join("store")).expect("open store");
+    let payload_root = temp.path().join("immutable-payload");
+    fs::create_dir(&payload_root).expect("create payload");
+    let gcroots = temp.path().join("gcroots");
+    fs::create_dir(&gcroots).expect("create GC roots dir");
+    let write = |id: &str, link: &Path| {
+        store
+            .write_live_reference(&gc_rooted_runner(id, &payload_root, link))
+            .expect("write reference");
+    };
+
+    // Our link was never created (interrupted publication); the peer's exists.
+    let absent = gcroots.join("absent");
+    let peer_link = gcroots.join("peer");
+    std::os::unix::fs::symlink(&payload_root, &peer_link).expect("peer link");
+    write("absent", &absent);
+    write("peer", &peer_link);
+    let removal = store.remove_live_reference("absent");
+    writeln!(log.file, "remove with absent own link: {removal:?}").expect("write log");
+    assert!(removal.is_ok(), "{removal:?}; {}", log.failure_hint());
+    assert_eq!(
+        fs::read_link(&peer_link).expect("peer link"),
+        payload_root,
+        "{}",
+        log.failure_hint()
+    );
+    assert_eq!(reference_ids(&store), ["peer"], "{}", log.failure_hint());
+
+    // The peer's link is gone (its owner's release was interrupted); ours is
+    // still there and is removed with our reference.
+    let owned = gcroots.join("owned");
+    std::os::unix::fs::symlink(&payload_root, &owned).expect("owned link");
+    write("owned", &owned);
+    fs::remove_file(&peer_link).expect("drop peer link");
+    let removal = store.remove_live_reference("owned");
+    writeln!(log.file, "remove with absent peer link: {removal:?}").expect("write log");
+    assert!(removal.is_ok(), "{removal:?}; {}", log.failure_hint());
+    assert!(
+        fs::symlink_metadata(&owned).is_err(),
+        "owned link survived; {}",
+        log.failure_hint()
+    );
+    assert_eq!(reference_ids(&store), ["peer"], "{}", log.failure_hint());
+
+    // A peer link below a regular file cannot be inspected.
+    let kept = gcroots.join("kept");
+    std::os::unix::fs::symlink(&payload_root, &kept).expect("kept link");
+    write("kept", &kept);
+    fs::write(gcroots.join("file"), b"regular file").expect("regular file");
+    write("unidentifiable", &gcroots.join("file/link"));
+    let removal = store.remove_live_reference("kept");
+    writeln!(
+        log.file,
+        "remove next to an uninspectable peer link: {removal:?}"
+    )
+    .expect("write log");
+    assert!(
+        matches!(removal, Err(ActivationStoreError::Io { .. })),
+        "{removal:?}; {}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        fs::read_link(&kept).expect("kept link"),
+        payload_root,
+        "{}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        reference_ids(&store),
+        ["kept", "peer", "unidentifiable"],
+        "{}",
+        log.failure_hint()
+    );
+}
+
+/// A peer GC root that exists but is no entry of its directory listing
+/// cannot be told apart from ours, so it is treated as possibly ours:
+/// removal fails closed and keeps our link and our reference. A path that
+/// ends in `..` is such a root on any filesystem; on a case-insensitive one,
+/// a differently cased spelling is another.
+#[test]
+fn test_activation_unidentifiable_peer_gc_root_keeps_our_link() {
+    let mut log = TestLog::new("test_activation_unidentifiable_peer_gc_root_keeps_our_link");
+    let temp = TempDir::new().expect("tempdir");
+    let store = ActivationStore::open(temp.path().join("store")).expect("open store");
+    let payload_root = temp.path().join("immutable-payload");
+    fs::create_dir(&payload_root).expect("create payload");
+    let gcroots = temp.path().join("gcroots");
+    let peer_dir = gcroots.join("peer-dir");
+    fs::create_dir_all(&peer_dir).expect("create GC roots dirs");
+    // A single unrelated entry: the only candidate a lax identification
+    // could settle on.
+    fs::write(peer_dir.join("unrelated"), b"unrelated").expect("unrelated entry");
+    let ours = gcroots.join("ours");
+    std::os::unix::fs::symlink(&payload_root, &ours).expect("our link");
+    let peer_root = peer_dir.join("..");
+    for (id, link) in [("ours", &ours), ("peer", &peer_root)] {
+        store
+            .write_live_reference(&gc_rooted_runner(id, &payload_root, link))
+            .expect("write reference");
+    }
+
+    let removal = store.remove_live_reference("ours");
+    writeln!(log.file, "remove next to a `..` peer root: {removal:?}").expect("write log");
+    assert!(
+        matches!(&removal, Err(ActivationStoreError::UnsafeGcRoot { path }) if path == &peer_root),
+        "{removal:?}; {}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        fs::read_link(&ours).expect("our link"),
+        payload_root,
+        "{}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        reference_ids(&store),
+        ["ours", "peer"],
+        "{}",
+        log.failure_hint()
+    );
+}
+
+/// The store never forgets a GC root it failed to remove. When the link
+/// cannot be unlinked, removing its reference fails and the reference, the
+/// only record of who owns the root, stays. `/proc/self/exe` stands in for
+/// such a link: it is a symlink that no process may unlink.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_activation_reference_outlives_a_gc_root_it_cannot_remove() {
+    let mut log = TestLog::new("test_activation_reference_outlives_a_gc_root_it_cannot_remove");
+    let temp = TempDir::new().expect("tempdir");
+    let store = ActivationStore::open(temp.path().join("store")).expect("open store");
+    let gc_root = Path::new("/proc/self/exe");
+    let executable = fs::read_link(gc_root).expect("read /proc/self/exe");
+    let runner = gc_rooted_runner("runner", &executable, gc_root);
+    store.write_live_reference(&runner).expect("write runner");
+
+    let removal = store.remove_live_reference("runner");
+    writeln!(log.file, "remove with an undeletable GC root: {removal:?}").expect("write log");
+    assert!(
+        matches!(&removal, Err(ActivationStoreError::Io { path, .. }) if path == gc_root),
+        "{removal:?}; {}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        store.live_references().expect("list"),
+        vec![runner],
+        "{}",
+        log.failure_hint()
+    );
+}
+
+/// An immutable package root pinned by an obligation, retained by `gc_root`.
+fn immutable_payload(root: &Path, gc_root: &Path) -> ActivationPayloadIdentity {
+    ActivationPayloadIdentity {
+        component: "runtime".into(),
+        version: "1.0.0".into(),
+        root: root.to_str().expect("utf-8 root").into(),
+        source: ActivationPayloadSource::ImmutablePackageRoot {
+            channel: "nix".into(),
+            gc_root: Some(gc_root.to_str().expect("utf-8 GC root").into()),
+        },
+    }
+}
+
+/// A runner's reference to the immutable package root `root`, retained by
+/// the package-manager GC root `gc_root`.
+fn gc_rooted_runner(reference_id: &str, root: &Path, gc_root: &Path) -> LiveReference {
+    LiveReference::immutable_package_root_with_gc_root(
+        reference_id,
+        LiveReferenceKind::Runner,
+        Some(1),
+        "nix",
+        root,
+        Some(gc_root.to_path_buf()),
+    )
+}
+
+/// The ids of every live reference, in the store's (sorted) order.
+fn reference_ids(store: &ActivationStore) -> Vec<String> {
+    store
+        .live_references()
+        .expect("list live references")
+        .into_iter()
+        .map(|reference| reference.reference_id)
+        .collect()
+}
+
 // --- Shared fixtures ---------------------------------------------------------
 
 /// Leaves a Unix socket at `path`. Opening a socket fails with ENXIO, so it
