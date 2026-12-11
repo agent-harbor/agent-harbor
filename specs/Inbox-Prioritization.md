@@ -87,6 +87,7 @@ manager's **draft answer** is shown on the item once it exists
 | Ended turn awaiting the user | stopped                    | yes           |
 | Permission gate              | stopped                    | yes           |
 | Login request                | stopped or degraded        | yes           |
+| Expired login                | stopped, rotation runs     | yes           |
 | Approval request             | stopped                    | yes           |
 | Async feedback request       | still working              | no            |
 | Budget approval required     | paused by budget           | yes           |
@@ -739,7 +740,10 @@ in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inb
 - **Kinds.** A question whose options carry ACP permission kinds is a permission
   gate ([Agent-Question-Automation.md → Answering a permission gate](Agent-Question-Automation.md#answering-a-permission-gate));
   any other question or a pending-question refinement is a blocked question; a
-  login request is a login request; any other park is an ended turn. A pending
+  login request is a login request; a park refined as `login_expired` is an
+  expired login, handed to credential rotation
+  ([Session-Activity-States.md § An expired login](Session-Activity-States.md#an-expired-login));
+  any other park is an ended turn. A pending
   question no question event explains is listed as a blocked question, and the
   Manager treats it as a gate. A native agent's tool-approval dialog the recorder
   recognizes is listed as a blocked question until its options are marked.
