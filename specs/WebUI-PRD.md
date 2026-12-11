@@ -3918,7 +3918,7 @@ page with `?display=large`. A surface in it declares `screen = "large"`
   shows the call held on another of the user's surfaces, with no audio of its own.
   - **Show on…** in the call panel lists the user's online surfaces that have a screen, and
     sends the call to the one chosen.
-  - That surface opens `/calls/{id}?display=large` (WCALL-AREQ7). ☐ The hub tells it
+  - That surface opens `/calls/{id}?display=large` (WCALL-AREQ7). ✓ The hub tells it
     on the ring stream, which each page subscribes to as its surface; a page that is not
     open on that surface then misses it, and **Show on…** can be chosen again.
     _Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 5)._

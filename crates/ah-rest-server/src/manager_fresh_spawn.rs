@@ -28,6 +28,7 @@
 //! A multi-tenant server installs one Manager per tenant, when the tenant
 //! first needs it ([`ensure_installed`]).
 
+use ah_domain_types::manager_feed_launch::{MODEL_FALLBACK_SETTING, NO_MODEL_FALLBACK_ENV};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -366,7 +367,7 @@ impl FreshSpawnHost {
             self.state.config.manager_executor.as_deref(),
             prompt,
             role,
-            settings,
+            with_model_fallback(settings, self.state.config.manager_model_fallback),
             parent,
         )
     }
@@ -517,6 +518,37 @@ pub fn manager_executor(
 pub struct FixedDir<'a> {
     pub path: &'a str,
     pub unpinned_runs_here: bool,
+}
+
+/// The environment the long-lived ACP host's Manager session starts with:
+/// the server's agent variables, and with `manager.model-fallback = false`
+/// `CLAUDE_CODE_NO_MODEL_FALLBACK=1`, which holds the session to its model.
+fn manager_acp_env(config: &crate::config::ServerConfig) -> Vec<(String, String)> {
+    let mut env = config.execution.agent_env_overrides.clone();
+    if !config.manager_model_fallback {
+        env.push((NO_MODEL_FALLBACK_ENV.to_string(), "1".to_string()));
+    }
+    env
+}
+
+/// `settings` with `settings.modelFallback = false` added when
+/// `manager.model-fallback` is false (`model_fallback`): the session then fails
+/// a turn whose model is refused rather than continue on another (the
+/// executor turns the setting into `CLAUDE_CODE_NO_MODEL_FALLBACK=1`). A fork
+/// of a baseline launched from the command line follows its launch
+/// configuration's `env` instead, so it gets no setting.
+pub fn with_model_fallback(
+    mut settings: serde_json::Map<String, serde_json::Value>,
+    model_fallback: bool,
+) -> serde_json::Map<String, serde_json::Value> {
+    if !model_fallback && feed_launch(&settings).is_none_or(|launch| launch.launch_config.is_none())
+    {
+        settings.insert(
+            MODEL_FALLBACK_SETTING.to_string(),
+            serde_json::Value::Bool(false),
+        );
+    }
+    settings
 }
 
 /// The task request of one Manager session: `prompt` for `choice`'s agent
@@ -1029,7 +1061,7 @@ fn acp_host(
         log_dir: spawn.feed_state.join("acp-host-logs"),
         request_timeout: ACP_REQUEST_TIMEOUT,
         recorder: Some(recorder.clone()),
-        env: state.config.execution.agent_env_overrides.clone(),
+        env: manager_acp_env(&state.config),
     };
     // agy's feeds are real model turns: nothing answers them, so there is
     // no ledger to check, and nothing registers with the feed stage.
@@ -1474,5 +1506,72 @@ mod tests {
         assert_eq!(unnamed["agents"][0]["model"], "sonnet");
         let neither = request(None, serde_json::json!({ "workdir": "/w" }));
         assert_eq!(neither["agents"][0]["model"], "");
+    }
+
+    /// With `manager.model-fallback = false`, an unseeded Manager session's
+    /// task request carries `settings.modelFallback = false`; a fork of a
+    /// seeded baseline does not (its launch configuration's `env` decides);
+    /// with the default, no request carries it.
+    #[test]
+    fn an_unseeded_manager_session_without_model_fallback_asks_for_none() {
+        let choice = ManagerAgentChoice {
+            agent: AgentSoftware::Claude,
+            model: Some("opus".to_string()),
+        };
+        let request = |settings: serde_json::Map<String, serde_json::Value>, fallback: bool| {
+            manager_task_request(
+                &choice,
+                FixedDir {
+                    path: "/var/lib/ah/manager-workdir",
+                    unpinned_runs_here: true,
+                },
+                None,
+                "evaluate".to_string(),
+                "evaluation",
+                with_model_fallback(settings, fallback),
+                None,
+            )
+        };
+        let held = request(serde_json::Map::new(), false);
+        assert_eq!(held["agents"][0]["settings"]["modelFallback"], false);
+        let free = request(serde_json::Map::new(), true);
+        assert!(
+            free["agents"][0]
+                .get("settings")
+                .is_none_or(|s| s.get("modelFallback").is_none())
+        );
+        let mut seeded = serde_json::Map::new();
+        seeded.insert(
+            "managerFeed".to_string(),
+            serde_json::json!({
+                "conversation": "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f",
+                "launch": "fork",
+                "stateDir": "/state",
+                "launchConfig": { "workdir": "/w" },
+            }),
+        );
+        let fork = request(seeded, false);
+        assert!(fork["agents"][0]["settings"].get("modelFallback").is_none());
+    }
+
+    /// With `manager.model-fallback = false`, the long-lived ACP host's
+    /// Manager session starts with `CLAUDE_CODE_NO_MODEL_FALLBACK=1` after the
+    /// server's agent variables; with the default it does not.
+    #[test]
+    fn the_acp_hosts_session_without_model_fallback_is_held_to_its_model() {
+        let mut config = crate::config::ServerConfig::default();
+        config.execution.agent_env_overrides = vec![("A".to_string(), "1".to_string())];
+        assert_eq!(
+            manager_acp_env(&config),
+            vec![("A".to_string(), "1".to_string())]
+        );
+        config.manager_model_fallback = false;
+        assert_eq!(
+            manager_acp_env(&config),
+            vec![
+                ("A".to_string(), "1".to_string()),
+                ("CLAUDE_CODE_NO_MODEL_FALLBACK".to_string(), "1".to_string()),
+            ]
+        );
     }
 }
