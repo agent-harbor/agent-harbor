@@ -1,0 +1,84 @@
+#+TITLE: Workspace-Templates.md says GET /api/v1/extensions without a category is 400 and only workspace-template is served, but the server answers the enablement listing and two more categories
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b7b7b366b
+  :area: specs/Workspace-Templates.md, crates/ah-rest-server/src/handlers/workspace_templates.rs (=list_extensions=, module documentation)
+  :spec: specs/Workspace-Templates.md § WebUI Implementation Details ("Template catalog")
+  :kind: stale
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  =list_extensions=
+  (=crates/ah-rest-server/src/handlers/workspace_templates.rs:187-222@b7b7b366b=),
+  the handler of =GET /api/v1/extensions= (=crates/ah-rest-server/src/server.rs:1656-1660=):
+
+  #+begin_example
+  let category = match query.category.as_deref() {
+      Some(
+          category @ (WORKSPACE_TEMPLATE_CATEGORY
+          | SAAS_CONNECTOR_CATEGORY
+          | DEPARTMENT_PRESET_CATEGORY),
+      ) => category.to_string(),
+      Some(other) => { return Err(ServerError::BadRequest(...)); }
+      None => {
+          return Ok(Json(ExtensionCategoryCatalogResponse::Listing(
+              super::extensions_defaults::extension_listing(&state, &team_ctx).await?,
+          )));
+      }
+  };
+  #+end_example
+
+  So a request without a category answers =200= with every offered
+  Extension and its enablement (=extension_listing=,
+  =crates/ah-rest-server/src/handlers/extensions_defaults.rs:414=), and
+  =saas-connector= and =department-preset= are served besides
+  =workspace-template=. The route's own comment (=server.rs:1652-1655=)
+  says so.
+
+  The module documentation of the same file still says the opposite
+  (=:19-23=): "The wider =GET /api/v1/extensions= listing ... is a separate
+  surface that does not exist yet; asking for it, or for another category,
+  is a =400=".
+
+* Expected
+
+  =specs/Workspace-Templates.md:1208-1210@b7b7b366b= is the statement being
+  contradicted: "The REST API's wider =GET /api/v1/extensions= listing
+  (enablement state across scopes) is not implemented: only
+  =category=workspace-template= is served, and a missing or other category
+  is =400= rather than an empty list."
+
+  The code follows =specs/REST-Service/API.md= § Extensions, which
+  describes the listing. Workspace-Templates.md and the module comment
+  should say that a missing category answers the listing and name the
+  served categories; only an unknown category is =400=.
+
+* Evidence
+
+  Found by reading code at =b7b7b366b=; nothing was run.
+
+  - =grep -n 'SERVED_CATEGORIES' crates/ah-rest-server/src/handlers/workspace_templates.rs=
+    shows =workspace-template, saas-connector or department-preset= (=:172=).
+  - Inferred from code, not measured.
+
+* Related
+
+  - specs/REST-Service/API.md § Extensions
+  - specs/Department-SaaS-Connectors.md (the connector catalog categories)
+
+* Confirmation
+
+  Not yet confirmed. No behaviour test is needed for the stale text; the
+  code's answer is the one API.md governs. What would show the drift: a
+  handler test that calls =GET /api/v1/extensions= with no query and
+  asserts a =200= listing (the opposite of the spec's =400=), next to the
+  existing category tests.
+
+  Control: =GET /api/v1/extensions?category=unknown= answers =400= today,
+  the one case the spec and the code agree on.
