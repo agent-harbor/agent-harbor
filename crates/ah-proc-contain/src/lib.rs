@@ -26,6 +26,10 @@
 //!   that kills the probe's whole process group when it does not answer.
 //! - [`reap_on_drop`]: [`ReapOnDrop`], the child handle a long-lived process
 //!   drops to let a helper go without leaving it a zombie once it exits.
+//! - [`task_root`]: [`task_root::resolve_task_root`], the trusted task root of
+//!   an agent launch, walked from the repository root without following a
+//!   symbolic link, so a link an earlier agent planted in the repository cannot
+//!   move the next session's trust boundary.
 //!
 //! # Containment Tiers
 //!
@@ -193,6 +197,7 @@ pub mod identity;
 pub mod launch_secrets;
 pub mod reap_on_drop;
 pub mod server_secrets;
+pub mod task_root;
 pub mod tier;
 pub mod timeout;
 pub mod traits;

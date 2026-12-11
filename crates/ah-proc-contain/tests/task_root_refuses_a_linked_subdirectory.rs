@@ -1,0 +1,439 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The trusted task root of an agent launch is resolved from the repository
+//! root without following a symbolic link (`ah_proc_contain::task_root`).
+//!
+//! An earlier session's agent writes the repository's tree, so it can turn a
+//! subdirectory into a link to any directory (`$HOME`, another checkout).
+//! When the user then launches from inside that subdirectory, the task root
+//! must be refused rather than become the link's target. A launch from a
+//! plain subdirectory, and one through the user's own links above the
+//! repository, must still resolve.
+//!
+//! Each test writes its full output to its own log
+//! (`ah_proc_contain::contract::TestLog`), named on stderr only when it
+//! fails.
+
+#![cfg(unix)]
+
+use ah_proc_contain::contract::TestLog;
+use ah_proc_contain::task_root::{
+    TaskRoot, TaskRootError, logical_dir, resolve_launch_task_root, resolve_task_root,
+};
+use std::os::unix::fs::{MetadataExt as _, symlink};
+use std::path::{Path, PathBuf};
+
+/// Run `body` with its own log; on failure, record why and fail with the
+/// log's path (printed by the log's `Drop`).
+fn logged(name: &str, body: impl FnOnce(&mut TestLog) -> Result<(), String>) {
+    let mut log = match TestLog::new(name) {
+        Ok(log) => log,
+        Err(error) => panic!("{name}: cannot create the test log: {error}"),
+    };
+    log.record(format!("test: {name}"));
+    if let Err(message) = body(&mut log) {
+        log.record(format!("FAILED: {message}"));
+        panic!("{name} failed; see {}", log.path().display());
+    }
+    log.record("result: ok");
+}
+
+/// A repository with a `.git` directory and a plain `src/deep` directory,
+/// beside a directory `outside` the repository with something in it.
+struct Layout {
+    _temp: tempfile::TempDir,
+    /// The temporary directory, physical (no link in it).
+    base: PathBuf,
+    repo: PathBuf,
+    outside: PathBuf,
+}
+
+impl Layout {
+    fn new() -> Result<Self, String> {
+        let temp = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+        // Physical, so the user's own links above it (macOS `/var`) are out
+        // of the comparisons below.
+        let base = temp.path().canonicalize().map_err(|e| format!("canonicalize: {e}"))?;
+        let repo = base.join("repo");
+        let outside = base.join("outside");
+        for dir in [
+            repo.join(".git"),
+            repo.join("src/deep"),
+            outside.join("secret"),
+        ] {
+            std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+        }
+        Ok(Self {
+            _temp: temp,
+            base,
+            repo,
+            outside,
+        })
+    }
+
+    /// Whether `dir` is a repository root (it holds a `.git` entry) inside
+    /// this layout, so a checkout that happens to hold the temporary
+    /// directory plays no part.
+    fn is_root(&self, dir: &Path) -> bool {
+        dir.starts_with(&self.base) && dir.join(".git").symlink_metadata().is_ok()
+    }
+
+    /// Turn `repo/<name>` into a link to `target`, as an earlier agent can.
+    fn plant_link(&self, name: &str, target: &Path) -> Result<PathBuf, String> {
+        let link = self.repo.join(name);
+        symlink(target, &link).map_err(|e| format!("symlink {}: {e}", link.display()))?;
+        Ok(link)
+    }
+}
+
+/// The device and inode of `path`.
+fn identity_of_path(path: &Path) -> Result<(u64, u64), String> {
+    let metadata = std::fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+/// The device and inode of the directory a task root holds open.
+fn identity_of_root(root: &TaskRoot) -> Result<(u64, u64), String> {
+    let owned = root.directory().try_clone_to_owned().map_err(|e| format!("dup: {e}"))?;
+    let metadata = std::fs::File::from(owned).metadata().map_err(|e| format!("fstat: {e}"))?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+/// Check that `result` is the refusal of the link `link` to `target`.
+fn expect_link_refusal(
+    log: &mut TestLog,
+    what: &str,
+    result: Result<Option<TaskRoot>, TaskRootError>,
+    link: &Path,
+    target: &Path,
+) -> Result<(), String> {
+    match result {
+        Err(error @ TaskRootError::ThroughALink { .. }) => {
+            let message = error.to_string();
+            log.record(format!("{what}: refused: {message}"));
+            let TaskRootError::ThroughALink {
+                link: named,
+                target: read,
+                ..
+            } = &error
+            else {
+                return Err(format!("{what}: matched variant changed: {error:?}"));
+            };
+            if named != link {
+                return Err(format!(
+                    "{what}: the refusal names {} instead of the link {}",
+                    named.display(),
+                    link.display()
+                ));
+            }
+            if read.as_deref() != Some(target) {
+                return Err(format!(
+                    "{what}: the refusal says the link points to {read:?}, not {}",
+                    target.display()
+                ));
+            }
+            for part in ["symbolic link", "not followed", &link.display().to_string()] {
+                if !message.contains(part) {
+                    return Err(format!("{what}: the message lacks {part:?}: {message}"));
+                }
+            }
+            Ok(())
+        }
+        Err(other) => Err(format!("{what}: refused for another reason: {other:?}")),
+        Ok(Some(root)) => Err(format!(
+            "{what}: resolved to {} (relative {}), through the link to {}: the link's \
+             target became the trusted task root",
+            root.path().display(),
+            root.relative().display(),
+            target.display()
+        )),
+        Ok(None) => Err(format!("{what}: no task root, not a refusal")),
+    }
+}
+
+/// The defect: a repository subdirectory turned into a link to a directory
+/// outside the repository, and a launch from inside it. The task root is
+/// refused; it never becomes the link's target.
+#[test]
+fn launch_from_inside_a_subdirectory_linked_out_of_the_repository_is_refused() {
+    logged(
+        "launch_from_inside_a_subdirectory_linked_out_of_the_repository_is_refused",
+        |log| {
+            let layout = Layout::new()?;
+            let link = layout.plant_link("sub", &layout.outside)?;
+            log.record(format!(
+                "{} -> {}",
+                link.display(),
+                layout.outside.display()
+            ));
+
+            // At the link itself, and below it.
+            for launch in [link.clone(), link.join("secret")] {
+                let what = format!("resolve_task_root from {}", launch.display());
+                expect_link_refusal(
+                    log,
+                    &what,
+                    resolve_task_root(&layout.repo, &launch).map(Some),
+                    &link,
+                    &layout.outside,
+                )?;
+                let what = format!("resolve_launch_task_root from {}", launch.display());
+                expect_link_refusal(
+                    log,
+                    &what,
+                    resolve_launch_task_root(&launch, |dir| layout.is_root(dir)),
+                    &link,
+                    &layout.outside,
+                )?;
+            }
+            Ok(())
+        },
+    );
+}
+
+/// The control: a launch from a plain subdirectory, and from the repository
+/// root itself, resolves to that directory, which the task root holds open.
+#[test]
+fn launch_from_a_plain_subdirectory_resolves_inside_the_repository() {
+    logged(
+        "launch_from_a_plain_subdirectory_resolves_inside_the_repository",
+        |log| {
+            let layout = Layout::new()?;
+            for (launch, relative) in [
+                (layout.repo.join("src/deep"), PathBuf::from("src/deep")),
+                (layout.repo.join("src"), PathBuf::from("src")),
+                (layout.repo.clone(), PathBuf::new()),
+            ] {
+                let root = resolve_task_root(&layout.repo, &launch)
+                    .map_err(|e| format!("{}: refused: {e}", launch.display()))?;
+                log.record(format!(
+                    "{} resolved to {}",
+                    launch.display(),
+                    root.path().display()
+                ));
+                if root.path() != launch || root.relative() != relative {
+                    return Err(format!(
+                        "{}: resolved to {} (relative {}), expected relative {}",
+                        launch.display(),
+                        root.path().display(),
+                        root.relative().display(),
+                        relative.display()
+                    ));
+                }
+                if identity_of_root(&root)? != identity_of_path(&launch)? {
+                    return Err(format!(
+                        "{}: the held directory is another one",
+                        launch.display()
+                    ));
+                }
+                let found = resolve_launch_task_root(&launch, |dir| layout.is_root(dir))
+                    .map_err(|e| {
+                        format!("{}: refused from the outermost root: {e}", launch.display())
+                    })?
+                    .ok_or_else(|| format!("{}: no repository found", launch.display()))?;
+                if found.path() != launch || found.relative() != relative {
+                    return Err(format!(
+                        "{}: resolve_launch_task_root resolved to {}",
+                        launch.display(),
+                        found.path().display()
+                    ));
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// A link planted at `repo/sub` to a directory that holds its own `.git`
+/// makes `repo/sub` look like the nearest repository root. The walk starts
+/// at the outermost root, so the link is still refused.
+#[test]
+fn link_to_a_directory_with_its_own_repository_is_refused_from_the_outermost_root() {
+    logged(
+        "link_to_a_directory_with_its_own_repository_is_refused_from_the_outermost_root",
+        |log| {
+            let layout = Layout::new()?;
+            let other = layout.base.join("home");
+            for dir in [other.join(".git"), other.join("projects")] {
+                std::fs::create_dir_all(&dir)
+                    .map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+            }
+            let link = layout.plant_link("sub", &other)?;
+            log.record(format!(
+                "{} -> {} (holds .git)",
+                link.display(),
+                other.display()
+            ));
+            for launch in [link.clone(), link.join("projects")] {
+                let what = format!("resolve_launch_task_root from {}", launch.display());
+                expect_link_refusal(
+                    log,
+                    &what,
+                    resolve_launch_task_root(&launch, |dir| layout.is_root(dir)),
+                    &link,
+                    &other,
+                )?;
+            }
+            Ok(())
+        },
+    );
+}
+
+/// Links at or above the repository root belong to the user (an agent
+/// writes below the root), and are followed.
+#[test]
+fn links_at_or_above_the_repository_root_are_followed() {
+    logged(
+        "links_at_or_above_the_repository_root_are_followed",
+        |log| {
+            let layout = Layout::new()?;
+            // `named/repo` is the repository through the user's own link.
+            let named = layout.base.join("named");
+            symlink(&layout.base, &named).map_err(|e| format!("symlink: {e}"))?;
+            // `checkout` links to the repository root itself.
+            let checkout = layout.base.join("checkout");
+            symlink(&layout.repo, &checkout).map_err(|e| format!("symlink: {e}"))?;
+            for (repo, launch) in [
+                (named.join("repo"), named.join("repo/src/deep")),
+                (checkout.clone(), checkout.join("src")),
+            ] {
+                let root = resolve_task_root(&repo, &launch)
+                    .map_err(|e| format!("{}: refused: {e}", launch.display()))?;
+                log.record(format!(
+                    "{} resolved to {}",
+                    launch.display(),
+                    root.path().display()
+                ));
+                if root.path() != launch {
+                    return Err(format!(
+                        "{}: resolved to {}",
+                        launch.display(),
+                        root.path().display()
+                    ));
+                }
+                if identity_of_root(&root)? != identity_of_path(&launch)? {
+                    return Err(format!(
+                        "{}: the held directory is another one",
+                        launch.display()
+                    ));
+                }
+            }
+            let found =
+                resolve_launch_task_root(&named.join("repo/src"), |dir| layout.is_root(dir))
+                    .map_err(|e| format!("refused through the user's link: {e}"))?;
+            if found.as_ref().map(TaskRoot::relative) != Some(Path::new("src")) {
+                return Err(format!("through the user's link: {found:?}"));
+            }
+            Ok(())
+        },
+    );
+}
+
+/// A launch directory outside the repository, a relative path, a `..`
+/// component, a component that is not a directory, and a missing one are
+/// refused, each for its own reason. Without a repository there is no
+/// task root to resolve.
+#[test]
+fn launch_outside_the_repository_or_named_ambiguously_is_refused() {
+    logged(
+        "launch_outside_the_repository_or_named_ambiguously_is_refused",
+        |log| {
+            let layout = Layout::new()?;
+            let file = layout.repo.join("src/file");
+            std::fs::write(&file, b"x").map_err(|e| format!("write: {e}"))?;
+            let cases: [(&str, PathBuf, PathBuf); 6] = [
+                ("outside", layout.repo.clone(), layout.outside.clone()),
+                (
+                    "sibling prefix",
+                    layout.repo.clone(),
+                    layout.base.join("repository"),
+                ),
+                ("relative", layout.repo.clone(), PathBuf::from("repo/src")),
+                (
+                    "dot-dot",
+                    layout.repo.clone(),
+                    layout.repo.join("src/../src"),
+                ),
+                ("file", layout.repo.clone(), file.join("below")),
+                (
+                    "missing",
+                    layout.repo.clone(),
+                    layout.repo.join("gone/deeper"),
+                ),
+            ];
+            for (case, repo, launch) in cases {
+                let result = resolve_task_root(&repo, &launch);
+                log.record(format!("{case}: {result:?}"));
+                let fits = match (case, &result) {
+                    (
+                        "outside" | "sibling prefix",
+                        Err(TaskRootError::OutsideRepository { .. }),
+                    ) => true,
+                    ("relative", Err(TaskRootError::NotAbsolute { .. })) => true,
+                    ("dot-dot", Err(TaskRootError::ParentComponent { .. })) => true,
+                    ("file", Err(TaskRootError::NotADirectory { path, .. })) => *path == file,
+                    ("missing", Err(TaskRootError::Io { source, .. })) => {
+                        source.kind() == std::io::ErrorKind::NotFound
+                    }
+                    _ => false,
+                };
+                if !fits {
+                    return Err(format!("{case}: unexpected result {result:?}"));
+                }
+            }
+            match resolve_launch_task_root(&layout.outside, |dir| layout.is_root(dir)) {
+                Ok(None) => Ok(()),
+                other => Err(format!(
+                    "no repository: expected no task root, got {other:?}"
+                )),
+            }
+        },
+    );
+}
+
+/// `getcwd` hides the link: the launch directory the walk needs is the one
+/// the user named, which `PWD` keeps (`pwd -L`).
+#[test]
+fn pwd_names_the_launch_directory_only_when_it_names_the_current_directory() {
+    logged(
+        "pwd_names_the_launch_directory_only_when_it_names_the_current_directory",
+        |log| {
+            let layout = Layout::new()?;
+            let link = layout.plant_link("sub", &layout.outside)?;
+            // `cd repo/sub` leaves `getcwd` at `outside` and `PWD` at the link.
+            let physical = layout.outside.clone();
+            let named = logical_dir(Some(link.as_os_str()), &physical);
+            log.record(format!(
+                "PWD={} getcwd={} -> {}",
+                link.display(),
+                physical.display(),
+                named.display()
+            ));
+            if named != link {
+                return Err(format!(
+                    "PWD naming the current directory was not used: {}",
+                    named.display()
+                ));
+            }
+            let dotted = format!("{}/./sub", layout.repo.display());
+            let dot_dotted = format!("{}/src/../sub", layout.repo.display());
+            let another = layout.repo.join("src");
+            for pwd in [
+                None,
+                Some(PathBuf::from("repo/sub")),
+                Some(PathBuf::from(dotted)),
+                Some(PathBuf::from(dot_dotted)),
+                Some(another),
+                Some(layout.base.join("missing")),
+            ] {
+                let chosen = logical_dir(pwd.as_deref().map(Path::as_os_str), &physical);
+                log.record(format!("PWD={pwd:?} -> {}", chosen.display()));
+                if chosen != physical {
+                    return Err(format!("PWD={pwd:?} was used: {}", chosen.display()));
+                }
+            }
+            Ok(())
+        },
+    );
+}
