@@ -27,8 +27,12 @@
 //! (<https://man7.org/linux/man-pages/man2/execve.2.html>). (nextest runs
 //! each test in a process of its own; `cargo test` does not.) Such a test
 //! also takes the `inheritance_race` serial key
-//! (`#[serial_test::serial(inheritance_race)]`), so that one race at a time
-//! keeps its threads busy.
+//! (`#[serial_test::serial(inheritance_race)]`): one race at a time keeps its
+//! threads busy, and the test waiting on it holds a few descriptors in this
+//! process meanwhile (the re-run's output, its log), which raise the number
+//! the next descriptor made here gets. `launch_secrets`'
+//! `a_child_reads_the_descriptor_once`, whose `sh` reads only a single-digit
+//! descriptor, takes the key too.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;

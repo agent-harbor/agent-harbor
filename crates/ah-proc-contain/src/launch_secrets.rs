@@ -374,7 +374,13 @@ mod tests {
 
     /// A real child: it gets the pipe, can read it once, and its own child, spawned
     /// after, has the descriptor neither open nor named.
+    ///
+    /// `sh` (dash) takes `<&N` only for a single-digit `N`, so this runs apart
+    /// from the inheritance races (`serial(inheritance_race)`): the descriptors
+    /// the test waiting on a race holds in this process meanwhile pushed the
+    /// pipe's number past 9 in two of three runs of this crate's unit tests.
     #[test]
+    #[serial_test::serial(inheritance_race)]
     fn a_child_reads_the_descriptor_once() {
         let read = open_descriptor(&both()).unwrap();
         let fd = read.as_raw_fd();
