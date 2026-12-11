@@ -93,6 +93,12 @@ impl Serving {
         }
     }
 
+    /// The socket the server listens on, for a client that must see a
+    /// failed `connect` rather than wait for one to succeed.
+    pub fn socket(&self) -> &std::path::Path {
+        &self.socket
+    }
+
     /// The requests other than handshakes the handler was given so far.
     pub fn received(&self) -> Vec<Request> {
         self.received.lock().expect("the record lock").clone()

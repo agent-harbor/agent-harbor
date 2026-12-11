@@ -52,11 +52,12 @@ use ah_ipc::IpcListener as PlatformListener;
 use futures::future::Future;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 use tracing::{debug, error, info, warn};
 
 // Anti-halting subsystem for hang detection and diagnosis
@@ -64,12 +65,16 @@ pub mod anti_halting;
 /// Public-telemetry-badge attribution of the commits and pull/merge requests
 /// the session's traced processes create. @spec specs/Public-Telemetry-Badges.md
 pub mod badge_attribution;
+/// The connection slots every server in a process shares, sized from the
+/// open-file limit (agent-harbor #640).
+pub mod connection_pool;
 /// The exec-time veto's removal policy: versioned data judged over resolved
 /// paths. @spec specs/Agent-Safety-Prompts.md § "The destructive class and
 /// the policy"
 pub mod exec_policy;
 pub use anti_halting::{AgentFeedback, AntiHaltingConfig, AntiHaltingMonitor};
 pub use badge_attribution::{AttributionJob, BadgeAttributionObserver};
+pub use connection_pool::ConnectionPool;
 pub use exec_policy::{
     Criticality, ExecDecision, REMOVAL_POLICY_VERSION, RemovalPolicy, handle_exec_check_request,
 };
@@ -147,15 +152,20 @@ pub enum ServerError {
 /// [`ServerError::FrameTooLarge`]); `0xFFFF_FFFF` is one.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
-/// Bytes of frame bodies one server buffers at once, across all of its
-/// connections: 64 MiB, four frames of [`MAX_FRAME_BYTES`].
+/// Bytes of frame bodies and decoded requests one server holds at once,
+/// across all of its connections: 64 MiB, four frames of [`MAX_FRAME_BYTES`].
 ///
 /// A frame longer than [`FRAME_READ_CHUNK_BYTES`] holds its declared length
 /// of this budget from the moment its length is read until its request has
 /// been decoded; one the budget cannot cover at that moment is discarded like
-/// an oversized frame. Shorter frames (every handshake, exec check, allowlist
-/// op and end, and most starts) never wait on it, so a client holding the
-/// budget cannot stop the others' handshakes or exec checks.
+/// an oversized frame. A decoded request longer than
+/// [`DECODED_REQUEST_EXEMPT_BYTES`] (by [`decoded_request_bytes`], which can
+/// be several times its frame) then holds its own size of the budget until
+/// it has been answered or handed to the handler; one the budget cannot cover
+/// is refused with [`BUSY_REASON`], never queued. Shorter frames and requests
+/// (every handshake, exec check, allowlist op and end, and most starts) never
+/// wait on it, so a client holding the budget cannot stop the others'
+/// handshakes or exec checks.
 ///
 /// Why a budget at all: the frame cap bounds one frame and the connection cap
 /// bounds the frames at once, but their product, [`MAX_CONNECTIONS`] frames
@@ -168,16 +178,20 @@ pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// starts.
 pub const MAX_BUFFERED_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
-/// The connections one server serves at once: 1024.
+/// The connections one server serves at once, at most: 1024. The process's
+/// [`ConnectionPool`] may give a session a smaller share (a quarter of the
+/// pool, which is sized from the open-file limit).
 ///
 /// One server serves one socket, and every production caller binds one
 /// socket per agent session (the recorder's `cmdtrace.sock`, the REST
 /// executor's per-session bridge, the in-VM services' per-session socket, the
 /// per-session allowlist service), so this is a **per-session** cap. The REST
 /// executor and the in-VM services host many sessions' servers in one
-/// process; a global cap would let one session's runaway or hostile
-/// processes take every other session's tracing, exec-time veto and
-/// allowlist with it, where a per-session one confines them to their own.
+/// process, so every server also draws its connections from the process's
+/// [`ConnectionPool`]: 1024 connections is the whole default soft
+/// `RLIMIT_NOFILE`, and without the pool one session's runaway or hostile
+/// processes could take every other session's tracing, exec-time veto and
+/// allowlist with it.
 ///
 /// Why 1024. The shim opens one connection per thread that reports an event
 /// and keeps it, idle, for the thread's life (`ah-command-trace-shim`'s
@@ -191,18 +205,53 @@ pub const MAX_BUFFERED_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// A connection over the cap is not left waiting (a shim blocked in `connect`
 /// or on its handshake would hang the traced process) and is not simply
 /// closed (the shim's next `write(2)` would raise `SIGPIPE`). It is answered:
-/// its first frame is read and told no (a failed handshake, a denied exec
-/// check, a no-route allowlist match), then it is closed. The thread runs
-/// untraced, and an exec check fails closed.
+/// its first frame is read and told no, with a reason that starts with
+/// [`BUSY_REASON`] (a failed handshake, a denied exec check, a no-route
+/// allowlist match), then it is closed. The thread runs untraced, and the
+/// session's own exec check fails closed.
 pub const MAX_CONNECTIONS: usize = 1024;
+
+/// What every refusal a limit makes starts with: a refused handshake's error,
+/// a refused exec check's denial reason.
+pub const BUSY_REASON: &str = "trace server busy";
+
+/// How long a connection must have been idle between frames before the
+/// server may close it to make room for one of its own session's new
+/// connections: 10 minutes.
+///
+/// A connection idle past this is closed only when its session has just
+/// been refused a connection (at its share, or at the process's pool
+/// capacity), one idle connection per refused one, never merely for being
+/// idle. An idle shim connection is a thread that is working, or waiting on a
+/// child, and the shim neither suppresses `SIGPIPE` nor notices a closed
+/// connection: closing it under a long `make` or a shell waiting on a long
+/// build would kill that program at its next trace write (see
+/// `issues/2026-12-11-the-shim-sends-a-whole-write-as-one-command-chunk-and-a-closed-trace-connection-raises-sigpipe-in-the-traced-program.org`).
+/// So a session that is not short of connections keeps its idle ones, and a
+/// session that is gets back the ones idle the longest, rather than having
+/// its new threads go untraced and its exec checks refused for good.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Requests whose decoded form is at most this long (64 KiB) are not counted
+/// against the session's buffer budget, so a client holding the whole budget
+/// cannot stop another's handshakes or exec checks; longer ones are (see
+/// [`decoded_request_bytes`]).
+pub const DECODED_REQUEST_EXEMPT_BYTES: usize = FRAME_READ_CHUNK_BYTES;
+
+/// Refused connections whose sessions may each have one connection idle past
+/// [`ServerLimits::idle_timeout`] closed, outstanding at once. A refusal that
+/// no idle connection could answer is not owed for ever: at most this many
+/// closures wait for connections to pass the idle timeout.
+const MAX_PENDING_RECLAIMS: usize = 4;
 
 /// How long the rest of a frame may take to arrive once its first byte has:
 /// 30 seconds.
 ///
 /// Only a started frame is timed. A connection idle **between** frames is the
 /// shim's normal state (a thread that reported its start and is now working,
-/// for as long as it lives), so it is never closed for idleness; the
-/// per-session [`MAX_CONNECTIONS`] is what bounds those. A client that starts
+/// for as long as it lives), so it is closed for idleness only when its
+/// session needs the slot (see [`IDLE_TIMEOUT`]); the per-session share and
+/// the process's [`ConnectionPool`] are what bound those. A client that starts
 /// a frame and stalls is what this deadline is for: it bounds how long such a
 /// client can pin what it has sent and its share of the buffer budget. A
 /// whole 16 MiB frame crosses a local socket in milliseconds, and the client
@@ -249,11 +298,16 @@ pub struct ServerLimits {
     /// [`MAX_BUFFERED_FRAME_BYTES`]. A frame longer than this and than
     /// [`FRAME_READ_CHUNK_BYTES`] is always discarded.
     pub max_buffered_bytes: usize,
-    /// Connections served at once; see [`MAX_CONNECTIONS`].
+    /// Connections this session's server serves at once, at most; see
+    /// [`MAX_CONNECTIONS`]. The share it gets is the smaller of this and the
+    /// [`ConnectionPool::session_share`] of the pool it draws from.
     pub max_connections: usize,
     /// How long a started frame may take to complete; see
     /// [`FRAME_READ_TIMEOUT`].
     pub frame_read_timeout: Duration,
+    /// How long a connection must have been idle before it may be closed to
+    /// make room for its session; see [`IDLE_TIMEOUT`].
+    pub idle_timeout: Duration,
 }
 
 impl Default for ServerLimits {
@@ -263,6 +317,7 @@ impl Default for ServerLimits {
             max_buffered_bytes: MAX_BUFFERED_FRAME_BYTES,
             max_connections: MAX_CONNECTIONS,
             frame_read_timeout: FRAME_READ_TIMEOUT,
+            idle_timeout: IDLE_TIMEOUT,
         }
     }
 }
@@ -347,6 +402,9 @@ pub struct CommandTraceServer {
     exec_policy: Option<SharedExecPolicy>,
     /// The frame-size, connection and frame-time limits clients are held to.
     limits: ServerLimits,
+    /// The process-wide pool this server's connections are drawn from;
+    /// `None` for [`ConnectionPool::process`].
+    pool: Option<Arc<ConnectionPool>>,
 }
 
 impl CommandTraceServer {
@@ -358,6 +416,7 @@ impl CommandTraceServer {
             allowlist: None,
             exec_policy: None,
             limits: ServerLimits::default(),
+            pool: None,
         }
     }
 
@@ -371,6 +430,15 @@ impl CommandTraceServer {
     /// The limits this server holds its clients to.
     pub fn limits(&self) -> ServerLimits {
         self.limits
+    }
+
+    /// Draw this server's connections from `pool` instead of the process's
+    /// ([`ConnectionPool::process`]). Servers given the same pool share its
+    /// capacity, each up to its share. Takes effect for the next
+    /// [`run`](Self::run).
+    pub fn with_connection_pool(mut self, pool: Arc<ConnectionPool>) -> Self {
+        self.pool = Some(pool);
+        self
     }
 
     /// Attach a server-owned allowlist so this server answers the allowlist ops
@@ -426,24 +494,40 @@ impl CommandTraceServer {
         info!(path = %self.socket_path.display(), "Command trace server listening");
 
         let limits = self.limits;
-        // One slot per connection being served, held by its task and so
-        // released however the task ends (returned, failed, or cancelled
-        // with its runtime). `Semaphore::new` panics above MAX_PERMITS.
-        let slots = Arc::new(Semaphore::new(
-            limits.max_connections.min(Semaphore::MAX_PERMITS),
-        ));
-        // The session's buffer budget, in bytes, shared by every connection.
-        let budget = Arc::new(Semaphore::new(
-            limits.max_buffered_bytes.min(Semaphore::MAX_PERMITS),
-        ));
+        let pool = self.pool.clone().unwrap_or_else(ConnectionPool::process);
+        // This session's share of the pool: its own cap, and never more than
+        // the pool lets one session hold. `Semaphore::new` panics above
+        // MAX_PERMITS.
+        let share = limits.max_connections.min(pool.session_share()).min(Semaphore::MAX_PERMITS);
+        // One slot of the session's share per connection being served, held
+        // by its task (with its slot of the process's pool) and so released
+        // however the task ends (returned, failed, or cancelled with its
+        // runtime).
+        let slots = Arc::new(Semaphore::new(share));
+        let session = Arc::new(Session {
+            dispatch: Dispatch {
+                handler,
+                allowlist: self.allowlist.clone(),
+                exec_policy: self.exec_policy.clone(),
+            },
+            limits,
+            // The session's buffer budget, in bytes, shared by every
+            // connection: frame bodies and decoded requests alike.
+            budget: Arc::new(Semaphore::new(
+                limits.max_buffered_bytes.min(Semaphore::MAX_PERMITS),
+            )),
+            reclaims: Reclaims::default(),
+            share,
+            pool_capacity: pool.capacity(),
+        });
         // Refusals are bounded too, so a flood of connections over the cap
         // costs at most this many short-lived tasks; the rest are closed
         // straight away.
         let refusals = Arc::new(Semaphore::new(MAX_REFUSALS_IN_FLIGHT));
-        // Whether the last connection was refused, and whether the last
+        // The limit the last connection was refused by, and whether the last
         // accept failed, so a burst logs one warning rather than one per
         // connection.
-        let mut refusing = false;
+        let mut refusing: Option<Refusal> = None;
         let mut accept_failing = false;
 
         loop {
@@ -484,29 +568,42 @@ impl CommandTraceServer {
                     return Err(ServerError::Io(e));
                 }
             };
-            let slot = match Arc::clone(&slots).try_acquire_owned() {
+            // A slot of the session's share first, then one of the
+            // process's pool: a session at its share is refused without
+            // touching the pool the other sessions draw from.
+            let admitted = match Arc::clone(&slots).try_acquire_owned() {
+                Err(_) => Err(Refusal::SessionShare),
                 Ok(slot) => {
-                    if refusing {
-                        info!(
-                            max_connections = limits.max_connections,
-                            "Command trace server is below its connection limit again"
-                        );
-                        refusing = false;
-                    }
-                    slot
+                    pool.try_acquire().map(|pooled| (slot, pooled)).ok_or(Refusal::ProcessPool)
                 }
-                Err(_) => {
-                    if !refusing {
-                        warn!(
-                            max_connections = limits.max_connections,
-                            "Command trace server is at its connection limit; refusing new connections"
+            };
+            let (slot, pooled) = match admitted {
+                Ok(admitted) => {
+                    if let Some(refusal) = refusing.take() {
+                        info!(
+                            limit = %refusal.reason(&session),
+                            "Command trace server is taking new connections again"
                         );
-                        refusing = true;
                     }
+                    admitted
+                }
+                Err(refusal) => {
+                    if refusing != Some(refusal) {
+                        warn!(
+                            limit = %refusal.reason(&session),
+                            "Command trace server is refusing new connections"
+                        );
+                        refusing = Some(refusal);
+                    }
+                    // One of the session's own connections idle past the
+                    // idle timeout may now be closed to make room for its
+                    // next one; another session's never are.
+                    session.reclaims.request();
                     match Arc::clone(&refusals).try_acquire_owned() {
                         Ok(permit) => {
+                            let session = Arc::clone(&session);
                             tokio::spawn(async move {
-                                refuse_connection(stream, limits.max_connections).await;
+                                answer_refused(stream, refusal, &session).await;
                                 drop(permit);
                             });
                         }
@@ -516,21 +613,10 @@ impl CommandTraceServer {
                 }
             };
             debug!("Accepted connection");
-            let handler = handler.clone();
-            let allowlist = self.allowlist.clone();
-            let exec_policy = self.exec_policy.clone();
-            let budget = Arc::clone(&budget);
+            let session = Arc::clone(&session);
             tokio::spawn(async move {
-                let result = Self::handle_connection(
-                    stream,
-                    handler,
-                    allowlist,
-                    exec_policy,
-                    limits,
-                    budget,
-                )
-                .await;
-                drop(slot);
+                let result = handle_connection(stream, &session).await;
+                drop((slot, pooled));
                 match result {
                     Ok(()) => {}
                     // A client held to a limit is the limit working, not a
@@ -543,84 +629,209 @@ impl CommandTraceServer {
             });
         }
     }
+}
 
-    /// Handle a single client connection: read frames until the client
-    /// closes it, each held to `limits` and the session's `budget` (see
-    /// [`read_frame`]), and answer them.
-    async fn handle_connection<S, F, Fut>(
-        mut stream: S,
-        handler: F,
-        allowlist: Option<SharedAllowlist>,
-        exec_policy: Option<SharedExecPolicy>,
-        limits: ServerLimits,
-        budget: Arc<Semaphore>,
-    ) -> Result<(), ServerError>
-    where
-        S: AsyncRead + AsyncWrite + Unpin,
-        F: Fn(Request) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Option<Response>> + Send + 'static,
-    {
-        loop {
-            let request: Request = match read_frame(&mut stream, &limits, &budget).await? {
-                Frame::Closed => break,
-                Frame::Discarded { declared, why } => {
-                    warn!(declared, reason = why, "Discarded a command trace frame");
-                    continue;
-                }
-                // Decoded while the body still holds its share of the
-                // budget; both are released before the request is handled.
-                Frame::Body {
-                    bytes,
-                    budget: _held,
-                } => decode_ssz(&bytes).map_err(|_| ServerError::SszDecode)?,
-            };
+/// What every connection of one server shares: how its requests are
+/// answered, the limits they are held to, and its session's budget.
+struct Session<F> {
+    dispatch: Dispatch<F>,
+    limits: ServerLimits,
+    /// Bytes of frame bodies and decoded requests the session's connections
+    /// hold at once; see [`MAX_BUFFERED_FRAME_BYTES`].
+    budget: Arc<Semaphore>,
+    /// Idle connections the session may close to make room for new ones.
+    reclaims: Reclaims,
+    /// The session's share of the pool, for the refusal reasons.
+    share: usize,
+    /// The pool's capacity, for the refusal reasons.
+    pool_capacity: usize,
+}
 
-            // Server-owned allowlist ops (Proxy-Driven-Command-Routing): when an
-            // allowlist is attached, answer AllowlistInsert / AllowlistMatchConsume
-            // directly (the single authority for consume-on-match) and skip the
-            // user handler. Every other request falls through to the handler.
-            if let Some(allowlist) = allowlist.as_ref() {
-                if let Some(response) = handle_allowlist_request(allowlist, &request) {
-                    write_response(&mut stream, &response).await?;
-                    continue;
-                }
+/// Who answers a request: the server-owned allowlist ops first, then the
+/// exec-time veto, then the user's handler.
+struct Dispatch<F> {
+    handler: F,
+    /// Optional server-owned allowlist; see [`CommandTraceServer::with_allowlist`].
+    allowlist: Option<SharedAllowlist>,
+    /// The removal policy; see [`CommandTraceServer::with_exec_policy`].
+    exec_policy: Option<SharedExecPolicy>,
+}
+
+impl<F, Fut> Dispatch<F>
+where
+    F: Fn(Request) -> Fut,
+    Fut: Future<Output = Option<Response>>,
+{
+    /// The answer to `request`, or `None` for a notification.
+    async fn answer(&self, request: Request) -> Option<Response> {
+        // Server-owned allowlist ops (Proxy-Driven-Command-Routing): when an
+        // allowlist is attached, answer AllowlistInsert / AllowlistMatchConsume
+        // directly (the single authority for consume-on-match) and skip the
+        // user handler. Every other request falls through to the handler.
+        if let Some(allowlist) = self.allowlist.as_ref() {
+            if let Some(response) = handle_allowlist_request(allowlist, &request) {
+                return Some(response);
             }
+        }
 
-            // The exec-time veto (Agent-Safety-Prompts M-S2). The shim is
-            // blocked on this answer with a destructive-class command in
-            // hand, so it is answered here, ahead of the user handler, and
-            // answered even when no policy is attached — with a denial.
-            if let Request::ExecCheck(_) = &request {
-                let response = match exec_policy.as_ref() {
-                    Some(policy) => handle_exec_check_request(policy, &request),
-                    None => Some(Response::ExecCheck(
-                        ah_command_trace_proto::ExecCheckResponse {
-                            allow: false,
-                            reason: NO_POLICY_REASON.as_bytes().to_vec(),
-                            policy_version: REMOVAL_POLICY_VERSION,
-                        },
-                    )),
-                };
-                if let Some(response) = response {
+        // The exec-time veto (Agent-Safety-Prompts M-S2). The shim is
+        // blocked on this answer with a destructive-class command in
+        // hand, so it is answered here, ahead of the user handler, and
+        // answered even when no policy is attached — with a denial.
+        if let Request::ExecCheck(_) = &request {
+            return match self.exec_policy.as_ref() {
+                Some(policy) => handle_exec_check_request(policy, &request),
+                None => Some(Response::ExecCheck(ExecCheckResponse {
+                    allow: false,
+                    reason: NO_POLICY_REASON.as_bytes().to_vec(),
+                    policy_version: REMOVAL_POLICY_VERSION,
+                })),
+            };
+        }
+
+        (self.handler)(request).await
+    }
+}
+
+/// The limit a connection was refused by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal {
+    /// Its session already holds its whole share of connections. The
+    /// session's own request is told it is busy, exec checks included: the
+    /// session that filled its share is the one that pays for it.
+    SessionShare,
+    /// The process's pool is full while the session is under its share. Its
+    /// exec checks and allowlist ops, which need the connection only for one
+    /// answer, are still answered as if served; only a handshake, which
+    /// would hold the connection for a thread's life, is told it is busy. So
+    /// other sessions filling the pool never cost a session its exec checks.
+    ProcessPool,
+}
+
+impl Refusal {
+    /// The reason a refused request is given: it starts with
+    /// [`BUSY_REASON`] and names the limit.
+    fn reason<F>(self, session: &Session<F>) -> String {
+        match self {
+            Self::SessionShare => format!(
+                "{BUSY_REASON}: the command trace server is already serving its limit of {} connections for this session",
+                session.share
+            ),
+            Self::ProcessPool => format!(
+                "{BUSY_REASON}: this process is already serving its limit of {} command trace connections across all sessions",
+                session.pool_capacity
+            ),
+        }
+    }
+}
+
+/// The idle connections a session may close: one per connection it was
+/// refused, at most [`MAX_PENDING_RECLAIMS`] owed at once, each taken by a
+/// connection that has been idle for the idle timeout (see [`IDLE_TIMEOUT`]).
+#[derive(Default)]
+struct Reclaims {
+    /// Closures owed and not yet taken.
+    owed: AtomicUsize,
+    /// Wakes one connection that is idle past the timeout and waiting to be
+    /// told it may close.
+    wake: Notify,
+}
+
+impl Reclaims {
+    /// The session was refused a connection: one of its connections idle
+    /// past the timeout may close.
+    fn request(&self) {
+        let _ = self.owed.fetch_update(Ordering::AcqRel, Ordering::Acquire, |owed| {
+            (owed < MAX_PENDING_RECLAIMS).then_some(owed + 1)
+        });
+        // Wakes the connection that has waited longest, or, with none
+        // waiting, the next one to wait.
+        self.wake.notify_one();
+    }
+
+    /// Take one owed closure, if there is one.
+    fn take(&self) -> bool {
+        self.owed
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |owed| {
+                owed.checked_sub(1)
+            })
+            .is_ok()
+    }
+
+    /// Complete once a connection that is idle from now has been idle for
+    /// `idle_timeout` and has taken an owed closure. Dropped (cancelled) as
+    /// soon as the connection's next frame starts.
+    async fn idle_past(&self, idle_timeout: Duration) {
+        tokio::time::sleep(idle_timeout).await;
+        while !self.take() {
+            self.wake.notified().await;
+        }
+    }
+}
+
+/// Serve one client connection: read frames until the client closes it,
+/// each held to the session's limits and budget (see [`read_request`]), and
+/// answer them. A connection idle between frames past the idle timeout is
+/// closed when its session needs the room (see [`IDLE_TIMEOUT`]).
+async fn handle_connection<S, F, Fut>(
+    mut stream: S,
+    session: &Session<F>,
+) -> Result<(), ServerError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: Fn(Request) -> Fut,
+    Fut: Future<Output = Option<Response>>,
+{
+    let limits = &session.limits;
+    loop {
+        let idle = session.reclaims.idle_past(limits.idle_timeout);
+        // `_held` is the decoded request's share of the budget: held until
+        // the request has been answered (or handed to the handler, for a
+        // notification), then released.
+        let (request, _held) = match read_request(&mut stream, limits, &session.budget, idle)
+            .await?
+        {
+            Incoming::Closed => break,
+            Incoming::Reclaimed => {
+                info!(
+                    idle_timeout = ?limits.idle_timeout,
+                    "Closed an idle command trace connection to make room for its session's new one"
+                );
+                break;
+            }
+            Incoming::Discarded { declared, why } => {
+                warn!(declared, reason = why, "Discarded a command trace frame");
+                continue;
+            }
+            Incoming::OverBudget { request, decoded } => {
+                warn!(
+                    decoded,
+                    "Refused a command trace request the session's buffer budget cannot hold"
+                );
+                if let Some(response) =
+                    refusal_response(&request, &over_budget_reason(decoded, limits))
+                {
                     write_response(&mut stream, &response).await?;
                 }
                 continue;
             }
-
-            // Call the handler
-            if let Some(response) = handler(request).await {
-                write_response(&mut stream, &response).await?;
-            }
+            Incoming::Request { request, held } => (request, held),
+        };
+        if let Some(response) = session.dispatch.answer(request).await {
+            write_response(&mut stream, &response).await?;
         }
-
-        Ok(())
     }
+
+    Ok(())
 }
 
 /// One frame off the wire, as [`read_frame`] saw it.
 enum Frame {
     /// The peer closed the connection between frames.
     Closed,
+    /// The connection was idle past the idle timeout and its session needed
+    /// the room; nothing of a frame had arrived.
+    Reclaimed,
     /// A whole frame body. `budget` holds the body's share of the session's
     /// buffer budget (`None` for a frame within one read chunk) until it is
     /// dropped.
@@ -637,9 +848,10 @@ enum Frame {
 /// SSZ body.
 ///
 /// The wait for a frame's first byte is untimed (an idle connection is
-/// normal, see [`FRAME_READ_TIMEOUT`]); from that byte on, the rest of the
-/// prefix and the body must arrive within `limits.frame_read_timeout`. The
-/// declared length is judged before any of the body is read:
+/// normal, see [`FRAME_READ_TIMEOUT`]), but ends with [`Frame::Reclaimed`] if
+/// `idle` completes first; from that byte on, the rest of the prefix and the
+/// body must arrive within `limits.frame_read_timeout`. The declared length
+/// is judged before any of the body is read:
 ///
 /// - longer than any client sends: [`ServerError::FrameTooLarge`], and the
 ///   caller closes the connection;
@@ -647,16 +859,23 @@ enum Frame {
 ///   no room left in `budget`: [`Frame::Discarded`];
 /// - otherwise the body is read with [`read_body`], growing with what
 ///   arrives.
-async fn read_frame<R>(
+async fn read_frame<R, I>(
     reader: &mut R,
     limits: &ServerLimits,
     budget: &Arc<Semaphore>,
+    idle: I,
 ) -> Result<Frame, ServerError>
 where
     R: AsyncRead + Unpin,
+    I: Future<Output = ()>,
 {
     let mut prefix = [0u8; 4];
-    let first = reader.read(&mut prefix).await?;
+    // `read` is cancel-safe: when `idle` wins, no byte has been taken.
+    let first = tokio::select! {
+        biased;
+        read = reader.read(&mut prefix) => read?,
+        () = idle => return Ok(Frame::Reclaimed),
+    };
     if first == 0 {
         return Ok(Frame::Closed);
     }
@@ -772,34 +991,212 @@ where
     stream.flush().await
 }
 
-/// Turn away a connection over the per-session cap without leaving its
-/// client hanging or writing into a closed socket: read its first frame (the
-/// shim's handshake; the one-shot exec-check and allowlist clients send their
-/// request straight away), answer it with the refusal [`refusal_response`]
-/// gives, and close. Bounded by [`REFUSAL_TIMEOUT`] and by the read chunk.
-async fn refuse_connection<S>(mut stream: S, max_connections: usize)
+/// One request off the wire, as [`read_request`] saw it.
+enum Incoming {
+    /// The peer closed the connection between frames.
+    Closed,
+    /// See [`Frame::Reclaimed`].
+    Reclaimed,
+    /// See [`Frame::Discarded`].
+    Discarded { declared: usize, why: &'static str },
+    /// A decoded request, and its share of the session's buffer budget
+    /// (`None` for one within [`DECODED_REQUEST_EXEMPT_BYTES`]), held until
+    /// it is dropped.
+    Request {
+        request: Request,
+        held: Option<OwnedSemaphorePermit>,
+    },
+    /// A decoded request of `decoded` bytes that the session's budget cannot
+    /// hold. It is answered "busy" if it expects an answer, and dropped; the
+    /// connection stays in step.
+    OverBudget { request: Request, decoded: usize },
+}
+
+/// Read one frame with [`read_frame`] and decode its request, counting the
+/// decoded request against `budget` (see [`decoded_request_bytes`]).
+///
+/// The decoded request is counted while the frame body still holds its own
+/// share, so that at the moment both exist both are counted; the body and its
+/// share go as soon as the request is counted. A request the budget cannot
+/// hold is [`Incoming::OverBudget`]: refused, never queued, so what a session
+/// can make the server hold in requests is bounded by the budget however
+/// slowly they are answered.
+async fn read_request<R, I>(
+    reader: &mut R,
+    limits: &ServerLimits,
+    budget: &Arc<Semaphore>,
+    idle: I,
+) -> Result<Incoming, ServerError>
+where
+    R: AsyncRead + Unpin,
+    I: Future<Output = ()>,
+{
+    Ok(match read_frame(reader, limits, budget, idle).await? {
+        Frame::Closed => Incoming::Closed,
+        Frame::Reclaimed => Incoming::Reclaimed,
+        Frame::Discarded { declared, why } => Incoming::Discarded { declared, why },
+        Frame::Body {
+            bytes,
+            budget: _encoded,
+        } => {
+            let request: Request = decode_ssz(&bytes).map_err(|_| ServerError::SszDecode)?;
+            let decoded = decoded_request_bytes(&request);
+            match hold_decoded(decoded, budget) {
+                Some(held) => Incoming::Request { request, held },
+                None => Incoming::OverBudget { request, decoded },
+            }
+        }
+    })
+}
+
+/// The share of `budget` a decoded request of `decoded` bytes holds:
+/// `Some(None)` for one within [`DECODED_REQUEST_EXEMPT_BYTES`], which draws
+/// nothing; `Some(permit)` when the budget has room; `None` when it has not.
+fn hold_decoded(decoded: usize, budget: &Arc<Semaphore>) -> Option<Option<OwnedSemaphorePermit>> {
+    if decoded <= DECODED_REQUEST_EXEMPT_BYTES {
+        return Some(None);
+    }
+    let permits = u32::try_from(decoded).ok()?;
+    Arc::clone(budget).try_acquire_many_owned(permits).ok().map(Some)
+}
+
+/// What one heap allocation is counted as costing beyond the bytes it holds:
+/// the allocator's header and rounding. glibc's `malloc` spends 8 bytes of
+/// header and rounds to 16, so a 1-byte string occupies a 32-byte chunk.
+const HEAP_ALLOCATION_OVERHEAD_BYTES: usize = 16;
+
+/// What a buffer of `capacity` bytes costs on the heap (nothing when empty:
+/// an empty `Vec` allocates nothing).
+fn heap_bytes(capacity: usize) -> usize {
+    if capacity == 0 {
+        0
+    } else {
+        capacity.saturating_add(HEAP_ALLOCATION_OVERHEAD_BYTES)
+    }
+}
+
+/// What a byte string costs on the heap.
+fn bytes_cost(bytes: &[u8]) -> usize {
+    heap_bytes(bytes.len())
+}
+
+/// What a list of byte strings costs on the heap: its own buffer of
+/// `Vec` headers, and each string's.
+fn list_cost(list: &Vec<Vec<u8>>) -> usize {
+    let headers = heap_bytes(list.capacity().saturating_mul(std::mem::size_of::<Vec<u8>>()));
+    list.iter().fold(headers, |sum, item| sum.saturating_add(bytes_cost(item)))
+}
+
+/// The memory a decoded request occupies: the [`Request`] itself, and every
+/// heap buffer it owns at its capacity plus
+/// [`HEAP_ALLOCATION_OVERHEAD_BYTES`].
+///
+/// This, not the frame's length, is what a request costs the server while it
+/// is held, and the two can differ several times over: SSZ spends 4 bytes on
+/// an element of a list of strings (its offset), and the decoded element is a
+/// 24-byte `Vec` header plus its own allocation. A `CommandStart` whose
+/// environment is a million empty strings is a 4 MB frame and a 24 MB
+/// request; with one-byte strings, 5 MB and 41 MB. So the decoded request is
+/// counted against the session's budget on its own ([`read_request`]).
+pub fn decoded_request_bytes(request: &Request) -> usize {
+    let owned = match request {
+        Request::Handshake(handshake) => {
+            bytes_cost(&handshake.version).saturating_add(bytes_cost(&handshake.platform))
+        }
+        Request::CommandStart(start) => bytes_cost(&start.cwd)
+            .saturating_add(bytes_cost(&start.executable))
+            .saturating_add(list_cost(&start.args))
+            .saturating_add(list_cost(&start.env)),
+        Request::CommandChunk(chunk) => bytes_cost(&chunk.data),
+        Request::CommandEnd(_) => 0,
+        Request::FileWrite(write) => bytes_cost(&write.path),
+        Request::AllowlistInsert(insert) => bytes_cost(&insert.command)
+            .saturating_add(insert.cwd.as_deref().map_or(0, bytes_cost))
+            .saturating_add(insert.tool_use_id.as_deref().map_or(0, bytes_cost)),
+        Request::AllowlistMatchConsume(matched) => bytes_cost(&matched.command),
+        Request::ExecCheck(check) => bytes_cost(&check.cwd)
+            .saturating_add(bytes_cost(&check.executable))
+            .saturating_add(list_cost(&check.args))
+            .saturating_add(bytes_cost(&check.session_id)),
+    };
+    std::mem::size_of::<Request>().saturating_add(owned)
+}
+
+/// The reason a request the session's budget cannot hold is refused with.
+fn over_budget_reason(decoded: usize, limits: &ServerLimits) -> String {
+    format!(
+        "{BUSY_REASON}: the request decodes to {decoded} bytes, more than is free of this session's {}-byte request budget",
+        limits.max_buffered_bytes
+    )
+}
+
+/// Turn away a connection that `refusal` refused, without leaving its client
+/// hanging or writing into a closed socket: read its first frame (the shim's
+/// handshake; the one-shot exec-check and allowlist clients send their
+/// request straight away), answer it, and close. Bounded by
+/// [`REFUSAL_TIMEOUT`], and by the session's limits and budget.
+///
+/// Over the session's share, the request is answered with the refusal
+/// [`refusal_response`] gives, and a frame longer than one read chunk is not
+/// read at all. At the process's pool capacity, an exec check or allowlist op
+/// is answered as a served connection's would be (see
+/// [`Refusal::ProcessPool`]); anything else is refused.
+async fn answer_refused<S, F, Fut>(mut stream: S, refusal: Refusal, session: &Session<F>)
 where
     S: AsyncRead + AsyncWrite + Unpin,
+    F: Fn(Request) -> Fut,
+    Fut: Future<Output = Option<Response>>,
 {
-    let limits = ServerLimits {
-        max_frame_bytes: FRAME_READ_CHUNK_BYTES,
-        max_buffered_bytes: 0,
-        max_connections,
-        frame_read_timeout: REFUSAL_TIMEOUT,
+    let limits = match refusal {
+        // No frame this reads is longer than one chunk, so none draws on the
+        // (empty) budget below.
+        Refusal::SessionShare => ServerLimits {
+            max_frame_bytes: FRAME_READ_CHUNK_BYTES,
+            max_buffered_bytes: 0,
+            frame_read_timeout: REFUSAL_TIMEOUT,
+            ..session.limits
+        },
+        Refusal::ProcessPool => ServerLimits {
+            frame_read_timeout: REFUSAL_TIMEOUT,
+            ..session.limits
+        },
     };
-    // No frame this reads is longer than one chunk, so none draws on it.
-    let budget = Arc::new(Semaphore::new(0));
-    let reason = format!(
-        "the command trace server is already serving its limit of {max_connections} connections for this session"
-    );
+    let no_budget = Arc::new(Semaphore::new(0));
+    let budget = match refusal {
+        Refusal::SessionShare => &no_budget,
+        Refusal::ProcessPool => &session.budget,
+    };
     let answer = async {
-        let Ok(Frame::Body { bytes, .. }) = read_frame(&mut stream, &limits, &budget).await else {
-            return;
+        let (request, _held, over_budget) =
+            match read_request(&mut stream, &limits, budget, std::future::pending()).await {
+                Ok(Incoming::Request { request, held }) => (request, held, None),
+                Ok(Incoming::OverBudget { request, decoded }) => (
+                    request,
+                    None,
+                    Some(over_budget_reason(decoded, &session.limits)),
+                ),
+                _ => return,
+            };
+        let judged_anyway = refusal == Refusal::ProcessPool
+            && over_budget.is_none()
+            && matches!(
+                request,
+                Request::ExecCheck(_)
+                    | Request::AllowlistInsert(_)
+                    | Request::AllowlistMatchConsume(_)
+            );
+        let response = if judged_anyway {
+            session.dispatch.answer(request).await
+        } else {
+            // Over its own share, the share is what the session is told of,
+            // whatever else its request would have cost.
+            let reason = match (refusal, over_budget) {
+                (Refusal::ProcessPool, Some(over_budget)) => over_budget,
+                _ => refusal.reason(session),
+            };
+            refusal_response(&request, &reason)
         };
-        let Ok(request) = decode_ssz::<Request>(&bytes) else {
-            return;
-        };
-        if let Some(response) = refusal_response(&request, &reason) {
+        if let Some(response) = response {
             let _ = write_response(&mut stream, &response).await;
         }
     };

@@ -1997,6 +1997,7 @@ dependencies = [
  "ah-test-process-tree",
  "ethereum_ssz",
  "futures",
+ "libc",
  "regex",
  "serde",
  "serde_json",

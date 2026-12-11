@@ -42,12 +42,35 @@ use ah_command_trace_proto::Request;
 use ah_rest_api_contract::SessionEvent;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// How much of a forge command's output is kept to find the request it
 /// reports. The URL or `#N` reference is printed in the first lines; the cap
 /// bounds memory for a command that prints far more.
 const MAX_CAPTURED_OUTPUT: usize = 64 * 1024;
+
+/// The most started commands the observer keeps at once while they await
+/// their end (agent-harbor #640).
+///
+/// The map is filled from the session's own trace, so without a bound a
+/// session could grow it without end: a `CommandStart` for a `git commit`
+/// under a new command id costs one frame, and a process that never sends its
+/// `CommandEnd` (it was killed, or it lies) is never removed. A session runs
+/// a handful of commit-creating or forge commands at a time, so 256 is far
+/// above legitimate use. When the map is full, the command that started
+/// first is dropped for the new one: it is the likeliest to have died without
+/// an end, and a commit it made is still attributed by the session's
+/// `start..end` range at finalization.
+pub const MAX_TRACKED_COMMANDS: usize = 256;
+
+/// The longest directory a tracked command is kept with: 64 KiB, far above
+/// any path the platforms resolve (Linux's `PATH_MAX` is 4096 bytes, a
+/// Windows long path 32,767 UTF-16 units). With [`MAX_CAPTURED_OUTPUT`] and
+/// [`MAX_TRACKED_COMMANDS`], it bounds what the map holds at 256 x 128 KiB =
+/// 32 MiB, whatever the trace says. A command started in a longer one is not
+/// tracked.
+pub const MAX_TRACKED_DIRECTORY_BYTES: usize = 64 * 1024;
 
 /// The Git subcommands that create commits in the current repository.
 const COMMIT_CREATING_SUBCOMMANDS: &[&str] =
@@ -68,6 +91,9 @@ struct Tracked {
     cwd: PathBuf,
     start_secs: i64,
     output: Vec<u8>,
+    /// The order the command was tracked in; the smallest is dropped first
+    /// when the map is full.
+    order: u64,
 }
 
 /// Watches one session's command trace for commit-creating Git commands and
@@ -76,6 +102,8 @@ pub struct BadgeAttributionObserver {
     session_id: String,
     workspace_root: Option<PathBuf>,
     commands: Mutex<HashMap<u64, Tracked>>,
+    /// The next [`Tracked::order`].
+    next_order: AtomicU64,
     /// `(repo_fingerprint, commit_sha)` / request keys already emitted, so a
     /// `git rebase` and the `git commit` it runs record a commit once.
     emitted: Arc<Mutex<HashSet<String>>>,
@@ -90,6 +118,7 @@ impl BadgeAttributionObserver {
             session_id: session_id.into(),
             workspace_root,
             commands: Mutex::new(HashMap::new()),
+            next_order: AtomicU64::new(0),
             emitted: Arc::new(Mutex::new(HashSet::new())),
         }
     }
@@ -111,14 +140,39 @@ impl BadgeAttributionObserver {
                     .collect();
                 let cwd = PathBuf::from(String::from_utf8_lossy(&start.cwd).into_owned());
                 let (kind, cwd) = classify(&args, &cwd)?;
+                if cwd.as_os_str().len() > MAX_TRACKED_DIRECTORY_BYTES {
+                    tracing::debug!(
+                        bytes = cwd.as_os_str().len(),
+                        "not tracking a command started in a directory longer than any path"
+                    );
+                    return None;
+                }
                 let start_secs = i64::try_from(start.start_time_ns / 1_000_000_000).ok()?;
-                self.commands().insert(
+                let order = self.next_order.fetch_add(1, Ordering::Relaxed);
+                let mut commands = self.commands();
+                if commands.len() >= MAX_TRACKED_COMMANDS
+                    && !commands.contains_key(&start.command_id)
+                {
+                    let first = commands
+                        .iter()
+                        .min_by_key(|(_, tracked)| tracked.order)
+                        .map(|(command_id, _)| *command_id);
+                    if let Some(first) = first {
+                        commands.remove(&first);
+                        tracing::debug!(
+                            dropped = first,
+                            "badge attribution is tracking its limit of commands; dropped the oldest"
+                        );
+                    }
+                }
+                commands.insert(
                     start.command_id,
                     Tracked {
                         kind,
                         cwd,
                         start_secs,
                         output: Vec::new(),
+                        order,
                     },
                 );
                 None
@@ -409,5 +463,58 @@ mod tests {
         assert_eq!(observer.tracked_commands(), 0);
         assert!(observer.observe(&start(8)).is_none());
         assert!(observer.observe(&end(8, 0)).is_some());
+    }
+
+    /// The map of started commands is bounded (agent-harbor #640): a trace
+    /// that starts more commit-creating commands than the limit and never
+    /// ends them keeps the limit, the command that started first is the one
+    /// dropped, and a command in a directory longer than any path is not
+    /// kept at all.
+    #[test]
+    fn the_tracked_commands_are_bounded_and_the_oldest_is_dropped_first() {
+        use ah_command_trace_proto::{CommandEnd, CommandStart};
+        let observer = BadgeAttributionObserver::new("ses", None);
+        let start = |command_id, cwd: Vec<u8>| {
+            Request::CommandStart(CommandStart {
+                command_id,
+                pid: 1,
+                ppid: 0,
+                cwd,
+                executable: b"/usr/bin/git".to_vec(),
+                args: vec![b"git".to_vec(), b"commit".to_vec()],
+                env: Vec::new(),
+                start_time_ns: 1_700_000_000_000_000_000,
+            })
+        };
+        let end = |command_id| {
+            Request::CommandEnd(CommandEnd {
+                command_id,
+                exit_code: 0,
+                signal: 0,
+                end_time_ns: 1_700_000_001_000_000_000,
+            })
+        };
+        let over = MAX_TRACKED_COMMANDS as u64 + 10;
+        for command_id in 1..=over {
+            assert!(observer.observe(&start(command_id, b"/w".to_vec())).is_none());
+        }
+        assert_eq!(observer.tracked_commands(), MAX_TRACKED_COMMANDS);
+        assert!(
+            observer.observe(&end(1)).is_none(),
+            "the first command started should have been dropped for a later one"
+        );
+        assert!(
+            observer.observe(&end(over)).is_some(),
+            "the last command started should still be tracked"
+        );
+
+        let fresh = BadgeAttributionObserver::new("ses", None);
+        let long = vec![b'd'; MAX_TRACKED_DIRECTORY_BYTES + 1];
+        assert!(fresh.observe(&start(5, long)).is_none());
+        assert_eq!(
+            fresh.tracked_commands(),
+            0,
+            "a command in a directory longer than any path was kept"
+        );
     }
 }
