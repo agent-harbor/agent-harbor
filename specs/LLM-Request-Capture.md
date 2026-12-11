@@ -206,7 +206,19 @@ The production-grade path is transparent capture:
 3. The agent trusts the MITM leaf certificate through process-scoped trust
    injection when supported by the runtime.
 4. The MITM terminates TLS, observes plaintext HTTP/1.1 or HTTP/2 traffic, and
-   classifies each request. A redirected connection is routed by its TLS SNI,
+   classifies each request. An inference request body sent in a
+   `Content-Encoding` the proxy round-trips (`gzip`, `deflate` or `zstd`;
+   Copilot CLI sends every interactive model request as a zstd frame) is read
+   decoded: the request record, the usage record (a replayed fault's too) and
+   its classification, the semantic events and the account cache read the
+   shielded plaintext, and the body goes upstream in the agent's coding
+   ([Outbound-Secret-Shielding.md](Outbound-Secret-Shielding.md#limitations)).
+   The plaintext artifacts keep the body as sent, with its `Content-Encoding`;
+   the AHR traffic capture decodes the same codings itself and stores the
+   text redacted
+   ([Halt-Discovery.md § How the capture works](Halt-Discovery.md#how-the-capture-works)).
+   A body in another coding is read as sent.
+   A redirected connection is routed by its TLS SNI,
    not by the address it was made to: several host names can share one
    provider address (Copilot CLI's `api.githubcopilot.com` and
    `api.individual.githubcopilot.com`), so a connection redirected for one

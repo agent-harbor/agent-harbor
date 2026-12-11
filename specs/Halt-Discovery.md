@@ -1263,7 +1263,7 @@ uses.
   sees. An exchange that breaks off (the stream fails, the agent disconnects,
   a turn never ends) is stored with `incomplete: true`, since an interrupted
   exchange is the evidence a halt investigation most needs. A body that is
-  not text after decoding its `Content-Encoding` (gzip, deflate) is not
+  not text after decoding its `Content-Encoding` (gzip, deflate, zstd) is not
   stored, only noted, because it cannot be scanned for credentials.
 - **Redaction** (`ah_credentials::traffic_redaction`), in the proxy before the
   exchange leaves the process and again in the recorder: the values of the

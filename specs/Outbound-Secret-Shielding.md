@@ -338,11 +338,17 @@ recording a `degraded` event. See
   a base64 occurrence round-trips to the base64 form, a hex occurrence to hex, and a
   raw occurrence to the raw value, so a shielded config value is written back in the
   exact form the model emitted it, not silently re-decoded. In addition,
-  an outbound request body carrying `Content-Encoding: gzip`/`deflate` is
+  an outbound request body carrying `Content-Encoding: gzip`/`deflate`/`zstd` is
   **decompressed, scanned/tokenized, and re-compressed** before relay (in `strict`
-  mode an undecompressible body fails closed). The pattern backstop still covers
-  undeclared secrets. Truly arbitrary, nested, or custom codecs cannot be
-  exhaustively decoded and remain backstop-only.
+  mode an undecompressible body fails closed). Copilot CLI's interactive session
+  sends every model request as a zstd frame (RFC 8878 § 7.2). A zstd frame is
+  decoded only within the 8 MiB window of the HTTP coding and up to the proxy's
+  16 MiB body limit; a frame past either is undecompressible. The MITM's capture
+  and classification read the body decoded from these same codings, so they never
+  see plaintext this scan did not shield
+  ([LLM-Request-Capture.md](LLM-Request-Capture.md#transparent-interposemitm-path)).
+  The pattern backstop still covers undeclared secrets. Truly arbitrary, nested,
+  or custom codecs cannot be exhaustively decoded and remain backstop-only.
 - **Placeholder mangling.** If the model does not echo a placeholder verbatim
   (reformats, splits, translates it), that instance cannot be restored. The
   placeholder format minimizes this; partial restoration is not attempted. As of

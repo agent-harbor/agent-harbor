@@ -1120,7 +1120,8 @@ fn render_part(
 }
 
 /// A captured body as text: decoded from a `Content-Encoding` the proxy can
-/// decode (gzip, deflate), and `None` when the result is not UTF-8.
+/// decode (gzip, deflate, zstd: [`crate::mitm::BodyCodec`], the codings the
+/// MITM shields and records decoded), and `None` when the result is not UTF-8.
 pub fn decode_body(content_encoding: Option<&str>, body: &[u8]) -> Option<String> {
     let decoded =
         match content_encoding.and_then(|value| crate::mitm::BodyCodec::from_header(Some(value))) {
@@ -1437,6 +1438,59 @@ mod tests {
         let head: LlmTrafficHead = serde_json::from_slice(&events[0].head_json).expect("head");
         assert!(head.body_omitted);
         assert!(String::from_utf8_lossy(&events[0].body).starts_with("[body omitted: 4 bytes"));
+    }
+
+    /// A zstd-coded request (Copilot CLI codes its requests so) is stored as
+    /// its decoded text and redacted like any other, not omitted as binary,
+    /// and its linked `LlmApiCall` reads the model from the decoded text.
+    ///
+    /// Regression: issues/2026-12-08-the-capture-reads-no-zstd-coded-request-body.org.
+    /// @spec specs/LLM-Request-Capture.md#transparent-interposemitm-path
+    #[test]
+    fn a_zstd_request_is_stored_decoded_and_redacted() {
+        let (tx, mut rx) = broadcast::channel(64);
+        let capture = capture(1 << 20);
+        let text = r#"{"model":"gpt-x","input":"echo test-key-main_agent"}"#;
+        let mut start = start("");
+        start.request_headers.push(("content-encoding".to_string(), "zstd".to_string()));
+        start.request_body =
+            zstd::stream::encode_all(text.as_bytes(), zstd::DEFAULT_COMPRESSION_LEVEL)
+                .expect("zstd");
+        let mut exchange = capture.begin(&tx, start).expect("open");
+        let _link = exchange.link_llm_request();
+        exchange.complete();
+
+        let (mut parts, mut calls) = (Vec::new(), Vec::new());
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                ExpectedEventRequest::LlmTraffic(data) => parts.push(data),
+                ExpectedEventRequest::LlmApiCall(call) => calls.push(call),
+                _ => {}
+            }
+        }
+        let request = parts
+            .iter()
+            .find(|part| part.kind == llm_traffic_kinds::REQUEST)
+            .expect("a request part");
+        let head: LlmTrafficHead = serde_json::from_slice(&request.head_json).expect("head");
+        let body = String::from_utf8_lossy(&request.body);
+        assert!(
+            !head.body_omitted,
+            "a zstd body is decoded, not omitted: {body}"
+        );
+        assert!(
+            body.starts_with(r#"{"model":"gpt-x","input":"echo "#),
+            "{body}"
+        );
+        assert!(
+            !body.contains("test-key-main_agent"),
+            "the decoded text is redacted: {body}"
+        );
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(
+            calls[0].model, b"gpt-x",
+            "the call reads the decoded request"
+        );
     }
 
     /// Every chunk carries the cap and the size its exchange was charged, so

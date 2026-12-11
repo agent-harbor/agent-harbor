@@ -2063,8 +2063,9 @@ pub(crate) trait UpstreamRequestHooks: Send + Sync {
     /// Observe one finished inference exchange with its bodies, for its usage
     /// record (`specs/LLM-Request-Capture.md` LRC-AREQ1): the remote proxy
     /// emits a record with no body for each request of a capture session.
-    /// `response_body` is the response's summary (its head and its end,
-    /// where the usage events are). Called after
+    /// `request_body` is the request as relayed, decoded from its coding
+    /// ([`observed_request_body`]); `response_body` is the response's summary
+    /// (its head and its end, where the usage events are). Called after
     /// [`UpstreamRequestHooks::record_exchange`]; must not block. The default
     /// records nothing.
     fn record_usage(
@@ -2089,7 +2090,10 @@ pub(crate) trait UpstreamRequestHooks: Send + Sync {
     /// answered locally, so never reached the agent: an upstream response
     /// all the same, counted by the usage metrics under `attempt`, the
     /// account it was sent on ([`UpstreamRequestHooks::attempt_account`],
-    /// `specs/Remote-LLM-Proxy-Usage-Metrics.md` RUM-AREQ2). Must not block.
+    /// `specs/Remote-LLM-Proxy-Usage-Metrics.md` RUM-AREQ2). `request_body`
+    /// is the request decoded from its coding ([`observed_request_body`]),
+    /// as [`UpstreamRequestHooks::record_usage`] reads it, so a fault and the
+    /// exchange that follows it count under the same model. Must not block.
     /// The default records nothing.
     fn record_replayed_fault(
         &self,
@@ -2471,11 +2475,13 @@ async fn send_upstream_with_replays(
                 | ReplayDecision::Answer(_)
         ) && is_known_llm_inference_endpoint(origin_host, method, upstream_url.path())
         {
+            // Read decoded, as the relayed exchange's usage record is
+            // (`publish_usage`); the replay itself resends the coded bytes.
             hooks.record_replayed_fault(
                 origin_host,
                 upstream_url.path(),
                 status,
-                request_body,
+                &observed_request_body(true, agent_headers, request_body),
                 attempt.as_ref(),
             );
         }
@@ -3840,6 +3846,12 @@ where
         }
         FeedStageOutcome::Forward(body) => body,
     };
+    // The request as every reader of its content sees it from here on (the
+    // span, the spend gate, the events, the usage record, the account cache,
+    // the request record): decoded from the coding the agent sent it in, as
+    // Copilot CLI codes each interactive model request as a zstd frame.
+    // `request_body` itself goes upstream in that coding.
+    let observed_body = observed_request_body(inference_endpoint, &request.headers, &request_body);
 
     // OpenTelemetry (M1): the exchange's LLM span, started on the shielded body.
     let (otel_span, mut content_tap) = start_mitm_llm_span(
@@ -3848,7 +3860,7 @@ where
         &request.headers,
         &request.method,
         &request.target,
-        &request_body,
+        &observed_body,
     );
 
     // RAR1: present the active account's credential material in place of the
@@ -3895,7 +3907,7 @@ where
     // a refused turn is answered on this connection, and nothing is sent
     // upstream.
     if let Some(gate) = context.spend_gate.as_ref().filter(|_| inference_endpoint) {
-        let model = mitm_request_model(&request_body);
+        let model = mitm_request_model(&observed_body);
         if let Some(refusal) = crate::spend_gate::admit(gate, &model).await? {
             if let Some(tx) = context.event_tx.as_ref() {
                 crate::spend_gate::send_signals(tx, &refusal.signals);
@@ -3917,7 +3929,7 @@ where
                 &context.completed_tools,
                 &context.consumed_codex_collaboration_messages,
                 &request.target,
-                &request_body,
+                &observed_body,
             );
             DeferredRequestToolResultsGuard::new(
                 tx.clone(),
@@ -4033,7 +4045,7 @@ where
         content_tap,
         MitmSpanExchange {
             capture: &capture,
-            request_body: &request_body,
+            request_body: &observed_body,
             response_body: &response_summary,
             waits: &overload.waits,
             active_credential: active_credential.as_ref(),
@@ -4054,7 +4066,7 @@ where
         &context,
         inference_endpoint,
         &capture,
-        &request_body,
+        &observed_body,
         &response_summary,
         detour.as_deref(),
     );
@@ -4063,7 +4075,7 @@ where
     // raised go to the session's recorder.
     if let Some(gate) = context.spend_gate.as_ref().filter(|_| inference_endpoint) {
         let dialect = ah_llm_cost::UsageDialect::from_path(&capture.path);
-        let model = mitm_request_model(&request_body);
+        let model = mitm_request_model(&observed_body);
         let request_id = uuid::Uuid::now_v7().to_string();
         let turn = crate::spend_gate::WireTurn {
             request_id: &request_id,
@@ -4085,7 +4097,7 @@ where
             &context.completed_tools,
             &context.consumed_codex_collaboration_messages,
             &capture,
-            &request_body,
+            &observed_body,
             &response_summary,
             Some(&context.cost_capture),
             traffic
@@ -4100,7 +4112,7 @@ where
             capture: &capture,
             active: active_credential.as_ref(),
             forwarded_headers: &forwarded_headers,
-            request_body: &request_body,
+            request_body: &observed_body,
             response_body: &response_summary,
             retry_after: retry_after.as_deref(),
         },
@@ -4112,7 +4124,7 @@ where
         context.request_record_tee.as_ref(),
         inference_endpoint,
         &capture.origin_host,
-        &request_body,
+        &observed_body,
     );
     // A cut stream was published above as the exchange it was; its traffic
     // capture is left to publish itself incomplete, and the error ends the
@@ -4328,6 +4340,8 @@ async fn handle_h2_request(
         }
         FeedStageOutcome::Forward(body) => body,
     };
+    // See the HTTP/1.1 path.
+    let observed_body = observed_request_body(inference_endpoint, &request_headers, &request_body);
 
     // OpenTelemetry (M1): see the HTTP/1.1 path.
     let (otel_span, mut content_tap) = start_mitm_llm_span(
@@ -4336,7 +4350,7 @@ async fn handle_h2_request(
         &request_headers,
         &method,
         target,
-        &request_body,
+        &observed_body,
     );
 
     // RAR1: see the HTTP/1.1 path.
@@ -4379,7 +4393,7 @@ async fn handle_h2_request(
     // Spend circuit-breaker (`specs/Spend-Circuit-Breakers.md` §"Boundary 1"):
     // a refused turn is answered on this stream, and nothing is sent upstream.
     if let Some(gate) = context.spend_gate.as_ref().filter(|_| inference_endpoint) {
-        let model = mitm_request_model(&request_body);
+        let model = mitm_request_model(&observed_body);
         if let Some(refusal) = crate::spend_gate::admit(gate, &model).await? {
             if let Some(tx) = context.event_tx.as_ref() {
                 crate::spend_gate::send_signals(tx, &refusal.signals);
@@ -4400,7 +4414,7 @@ async fn handle_h2_request(
                 &context.completed_tools,
                 &context.consumed_codex_collaboration_messages,
                 target,
-                &request_body,
+                &observed_body,
             );
             DeferredRequestToolResultsGuard::new(
                 tx.clone(),
@@ -4519,7 +4533,7 @@ async fn handle_h2_request(
         content_tap,
         MitmSpanExchange {
             capture: &capture,
-            request_body: &request_body,
+            request_body: &observed_body,
             response_body: &response_summary,
             waits: &overload.waits,
             active_credential: active_credential.as_ref(),
@@ -4540,7 +4554,7 @@ async fn handle_h2_request(
         &context,
         inference_endpoint,
         &capture,
-        &request_body,
+        &observed_body,
         &response_summary,
         detour.as_deref(),
     );
@@ -4549,7 +4563,7 @@ async fn handle_h2_request(
     // raised go to the session's recorder.
     if let Some(gate) = context.spend_gate.as_ref().filter(|_| inference_endpoint) {
         let dialect = ah_llm_cost::UsageDialect::from_path(&capture.path);
-        let model = mitm_request_model(&request_body);
+        let model = mitm_request_model(&observed_body);
         let request_id = uuid::Uuid::now_v7().to_string();
         let turn = crate::spend_gate::WireTurn {
             request_id: &request_id,
@@ -4571,7 +4585,7 @@ async fn handle_h2_request(
             &context.completed_tools,
             &context.consumed_codex_collaboration_messages,
             &capture,
-            &request_body,
+            &observed_body,
             &response_summary,
             Some(&context.cost_capture),
             traffic
@@ -4586,7 +4600,7 @@ async fn handle_h2_request(
             capture: &capture,
             active: active_credential.as_ref(),
             forwarded_headers: &forwarded_headers,
-            request_body: &request_body,
+            request_body: &observed_body,
             response_body: &response_summary,
             retry_after: retry_after.as_deref(),
         },
@@ -4599,7 +4613,7 @@ async fn handle_h2_request(
         context.request_record_tee.as_ref(),
         inference_endpoint,
         &capture.origin_host,
-        &request_body,
+        &observed_body,
     );
     // A cut stream was published above as the exchange it was; its traffic
     // capture is left to publish itself incomplete, and the error ends the
@@ -4626,8 +4640,9 @@ async fn handle_h2_request(
 /// MITM carries; Cursor bodies are Connect/protobuf, so `from_slice` fails,
 /// yielding empty tools and a `Null` body — which stays corpus-exempt purely AS
 /// DATA (`first_tool_bearing_body` skips empty-tools records), with no special
-/// case. The SHIELDED body is what we record (placeholders in place of secrets);
-/// tool schemas themselves are not secrets.
+/// case. The SHIELDED body is what we record (placeholders in place of secrets),
+/// decoded from the coding it was sent in ([`observed_request_body`]); tool
+/// schemas themselves are not secrets.
 fn tee_request_record(
     tee: Option<&RequestRecordTee>,
     inference_endpoint: bool,
@@ -6829,8 +6844,9 @@ async fn send_h2_upstream_response_stream(
 /// pre-rehydration content tap when the session exports content.
 ///
 /// `shielded_request_body` is the body **after** request shielding, so the
-/// prompt event carries placeholders, not secrets. A compressed body is not
-/// valid UTF-8 and contributes no prompt event. Nothing is started for a
+/// prompt event carries placeholders, not secrets, decoded from its coding
+/// ([`observed_request_body`]). A body in a coding the proxy does not read is
+/// not valid UTF-8 and contributes no prompt event. Nothing is started for a
 /// non-inference request or when telemetry is not configured.
 fn start_mitm_llm_span(
     context: &MitmProxyContext,
@@ -6874,7 +6890,8 @@ fn start_mitm_llm_span(
 struct MitmSpanExchange<'a> {
     /// The exchange's capture record (path, host, status, latency).
     capture: &'a MitmCapture,
-    /// The request body as relayed upstream (shielded).
+    /// The request body as relayed upstream (shielded), decoded from its
+    /// coding ([`observed_request_body`]).
     request_body: &'a [u8],
     /// The provider's response, as the bounded head-and-tail summary the
     /// capture keeps (usage sits at the stream's start and end).
@@ -7831,6 +7848,36 @@ fn decode_request_body<'a>(
         None => std::borrow::Cow::Borrowed(body),
     };
     Some((codec, decoded))
+}
+
+/// An inference request's body as the proxy observes it, once the stages that
+/// rewrite it have run: decoded from its `Content-Encoding` when that is a
+/// codec this proxy round-trips ([`BodyCodec`]: `gzip`, `deflate`, `zstd`),
+/// and the bytes as sent otherwise (no coding, a coding this proxy does not
+/// read, or a body that does not decode, which then parses as nothing).
+///
+/// Every reader of a request's content after those stages reads this: the
+/// LLM span, the spend gate, the semantic events, the usage record and its
+/// role classification, the account cache and the request record
+/// (`specs/LLM-Request-Capture.md`, transparent MITM path, step 4: the MITM
+/// observes the plaintext of the traffic and classifies each request). The
+/// bytes forwarded upstream keep the agent's coding. Secret shielding decodes
+/// the same codings ([`shield_outbound_request_body`]), so a coded body
+/// reaches each reader exactly as shielded as the same body sent uncoded: a
+/// coding shielding cannot read stays unread here too.
+///
+/// Each of those readers acts only on an inference request, so another
+/// request's body is returned as it is, not decoded for nobody.
+fn observed_request_body<'a>(
+    inference_endpoint: bool,
+    headers: &[(String, String)],
+    body: &'a [u8],
+) -> std::borrow::Cow<'a, [u8]> {
+    if !inference_endpoint {
+        return std::borrow::Cow::Borrowed(body);
+    }
+    decode_request_body(headers, body)
+        .map_or(std::borrow::Cow::Borrowed(body), |(_, decoded)| decoded)
 }
 
 /// The bytes to forward for a rewritten `payload`: serialized and re-encoded
@@ -8907,14 +8954,20 @@ enum OutboundShieldResult {
 /// while the provider still receives a validly-encoded body. Anything else
 /// (identity, unknown, or a compound list we do not recognize) is left as-is and
 /// scanned verbatim — the entropy backstop is the only line of defense there.
+/// The codings classified here are also the ones every other reader of an
+/// inference request's content reads decoded ([`observed_request_body`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BodyCodec {
     Gzip,
     Deflate,
+    /// `zstd` (RFC 8878 § 7.2, <https://www.rfc-editor.org/rfc/rfc8878#section-7.2>):
+    /// Copilot CLI's interactive session sends every model request as one
+    /// zstd frame.
+    Zstd,
 }
 
 impl BodyCodec {
-    /// Classify a `Content-Encoding` header value. Only the two single-step
+    /// Classify a `Content-Encoding` header value. Only the three single-step
     /// codecs we can round-trip are recognized; `identity`, an empty header, a
     /// compound list (e.g. `gzip, br`), or any unknown token returns `None` so
     /// the body is scanned as-is.
@@ -8926,6 +8979,7 @@ impl BodyCodec {
         match raw.to_ascii_lowercase().as_str() {
             "gzip" | "x-gzip" => Some(BodyCodec::Gzip),
             "deflate" => Some(BodyCodec::Deflate),
+            "zstd" => Some(BodyCodec::Zstd),
             _ => None,
         }
     }
@@ -8940,6 +8994,21 @@ impl BodyCodec {
             BodyCodec::Gzip => flate2::read::GzDecoder::new(body).read_to_end(&mut out).is_ok(),
             BodyCodec::Deflate => {
                 flate2::read::ZlibDecoder::new(body).read_to_end(&mut out).is_ok()
+            }
+            // A zstd frame declares the window its decoder must keep, so a
+            // hostile one could make libzstd reserve far more memory than the
+            // body itself. It is read through the proxy's bounded decoder,
+            // which refuses a window past the 8 MiB of the HTTP coding
+            // ([`crate::content_coding::ZSTD_WINDOW_LOG_MAX`]) and output past
+            // the largest body this proxy reads ([`MAX_BODY_BYTES`]); a frame
+            // refused either way does not decode, like a corrupt one.
+            BodyCodec::Zstd => {
+                return crate::content_coding::decode_content_coding(
+                    Some("zstd"),
+                    body,
+                    MAX_BODY_BYTES,
+                )
+                .map(std::borrow::Cow::into_owned);
             }
         };
         ok.then_some(out)
@@ -8962,6 +9031,10 @@ impl BodyCodec {
                 enc.write_all(body)?;
                 enc.finish()
             }
+            // The library's default level (3) streams with a 2 MiB window
+            // (`ZSTD_defaultCParameters` in zstd's `lib/compress/clevels.h`),
+            // inside the 8 MiB a decoder of the HTTP coding may insist on.
+            BodyCodec::Zstd => zstd::stream::encode_all(body, zstd::DEFAULT_COMPRESSION_LEVEL),
         }
     }
 }
@@ -8978,7 +9051,7 @@ impl BodyCodec {
 /// the original bytes are forwarded unchanged.
 ///
 /// `content_encoding` is the request's `Content-Encoding` header value, if any.
-/// When it names a codec we can round-trip (`gzip`/`deflate`), the body is
+/// When it names a codec we can round-trip (`gzip`/`deflate`/`zstd`), the body is
 /// decompressed, the existing tokenization runs over the plaintext, and the
 /// result is re-compressed before relay so the provider still receives a validly
 /// encoded body — now with secrets tokenized. If decompression fails, in `strict`
@@ -14149,19 +14222,25 @@ data: [DONE]
             BodyCodec::from_header(Some("deflate")),
             Some(BodyCodec::Deflate)
         );
+        assert_eq!(BodyCodec::from_header(Some("zstd")), Some(BodyCodec::Zstd));
+        assert_eq!(
+            BodyCodec::from_header(Some(" ZSTD ")),
+            Some(BodyCodec::Zstd)
+        );
         assert_eq!(BodyCodec::from_header(Some("identity")), None);
         assert_eq!(BodyCodec::from_header(Some("br")), None);
         // Compound list: not round-trippable, scan as-is.
         assert_eq!(BodyCodec::from_header(Some("gzip, br")), None);
+        assert_eq!(BodyCodec::from_header(Some("gzip, zstd")), None);
         assert_eq!(BodyCodec::from_header(Some("")), None);
         assert_eq!(BodyCodec::from_header(None), None);
     }
 
-    /// gzip and deflate encode→decode round-trips losslessly.
+    /// gzip, deflate and zstd encode→decode round-trips losslessly.
     #[test]
     fn body_codec_encode_decode_round_trip() {
         let payload = br#"{"messages":[{"role":"user","content":"hello world payload"}]}"#;
-        for codec in [BodyCodec::Gzip, BodyCodec::Deflate] {
+        for codec in [BodyCodec::Gzip, BodyCodec::Deflate, BodyCodec::Zstd] {
             let encoded = codec.encode(payload).unwrap();
             assert_ne!(
                 encoded.as_slice(),
@@ -14173,6 +14252,272 @@ data: [DONE]
         }
         // Corrupt stream fails to decode (so strict can fail closed).
         assert!(BodyCodec::Gzip.decode(b"\x00\x01not a gzip stream").is_none());
+        assert!(BodyCodec::Zstd.decode(b"\x28\xb5\x2f\xfdnot a zstd frame").is_none());
+    }
+
+    /// A zstd frame with `window_log` declared in its header and `payload` as
+    /// its content: valid zstd, whatever window it declares.
+    fn zstd_frame_with_window_log(window_log: u32, payload: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+        encoder.window_log(window_log).unwrap();
+        encoder.write_all(payload).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    /// The zstd codec decodes within the bounds of the HTTP coding: a frame
+    /// that declares a window past its 8 MiB, or that expands past the largest
+    /// body the proxy reads, does not decode, so a hostile frame costs neither
+    /// its window nor its expansion; a body exactly at the bound decodes.
+    #[test]
+    fn zstd_body_codec_refuses_an_oversized_window_and_a_bomb() {
+        let payload = br#"{"messages":[{"role":"user","content":"hello"}]}"#;
+        let wide =
+            zstd_frame_with_window_log(crate::content_coding::ZSTD_WINDOW_LOG_MAX + 1, payload);
+        assert_eq!(
+            zstd::stream::decode_all(&wide[..]).unwrap(),
+            payload,
+            "the wide frame is valid zstd"
+        );
+        assert!(
+            BodyCodec::Zstd.decode(&wide).is_none(),
+            "a window past 8 MiB is refused"
+        );
+        let within =
+            zstd_frame_with_window_log(crate::content_coding::ZSTD_WINDOW_LOG_MAX, payload);
+        assert_eq!(BodyCodec::Zstd.decode(&within).unwrap(), payload);
+
+        let bomb = BodyCodec::Zstd.encode(&vec![b' '; MAX_BODY_BYTES + 1]).unwrap();
+        assert!(bomb.len() < 64 * 1024, "the bomb is small: {}", bomb.len());
+        assert!(
+            BodyCodec::Zstd.decode(&bomb).is_none(),
+            "output past MAX_BODY_BYTES is refused"
+        );
+        let at_bound = BodyCodec::Zstd.encode(&vec![b' '; MAX_BODY_BYTES]).unwrap();
+        assert_eq!(
+            BodyCodec::Zstd.decode(&at_bound).map(|body| body.len()),
+            Some(MAX_BODY_BYTES)
+        );
+    }
+
+    /// The readers of a request's content see an inference body decoded from
+    /// exactly the codings secret shielding decodes. A coding the proxy does
+    /// not read, a corrupt frame and a body with no coding are the bytes as
+    /// sent, and so is any body of a request that is not an inference request,
+    /// which no reader looks at.
+    #[test]
+    fn observed_request_body_decodes_the_codings_shielding_reads() {
+        let payload = br#"{"model":"claude-test","messages":[]}"#;
+        let coded = |coding: &str| vec![("Content-Encoding".to_string(), coding.to_string())];
+        for (coding, codec) in [
+            ("gzip", BodyCodec::Gzip),
+            ("deflate", BodyCodec::Deflate),
+            ("zstd", BodyCodec::Zstd),
+        ] {
+            let encoded = codec.encode(payload).unwrap();
+            assert_eq!(
+                observed_request_body(true, &coded(coding), &encoded).as_ref(),
+                payload,
+                "{coding}"
+            );
+            assert_eq!(
+                observed_request_body(false, &coded(coding), &encoded).as_ref(),
+                encoded.as_slice(),
+                "{coding}: not an inference request"
+            );
+        }
+        assert_eq!(observed_request_body(true, &[], payload).as_ref(), payload);
+        let unread = b"\x1b\x00\x00 a coding the proxy does not read";
+        assert_eq!(
+            observed_request_body(true, &coded("br"), unread).as_ref(),
+            unread.as_slice()
+        );
+        let corrupt = b"\x28\xb5\x2f\xfd a corrupt frame";
+        assert_eq!(
+            observed_request_body(true, &coded("zstd"), corrupt).as_ref(),
+            corrupt.as_slice()
+        );
+    }
+
+    /// The upstream hooks of a test that replays every `529` at once and
+    /// records the request body each replayed fault is counted with.
+    #[derive(Default)]
+    struct FaultRecordingHooks {
+        faults: std::sync::Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl UpstreamRequestHooks for FaultRecordingHooks {
+        fn rewrite_upstream_url(&self, _url: &mut reqwest::Url) {}
+
+        fn rewrite_upstream_headers<'a>(
+            &'a self,
+            _origin_host: &'a str,
+            headers: &'a [(String, String)],
+        ) -> futures::future::BoxFuture<'a, std::result::Result<UpstreamHeaders, UpstreamRefusal>>
+        {
+            Box::pin(async move {
+                Ok(UpstreamHeaders {
+                    headers: headers.to_vec(),
+                    credential_generation: None,
+                })
+            })
+        }
+
+        fn observe_upstream_status<'a>(
+            &'a self,
+            _origin_host: &'a str,
+            _status: u16,
+            _attempt: UpstreamAttempt<'a>,
+        ) -> futures::future::BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+
+        fn replays_on(&self, status: u16) -> bool {
+            status == 529
+        }
+
+        fn replay_decision<'a>(
+            &'a self,
+            _origin_host: &'a str,
+            _status: u16,
+            _headers: &'a [(String, String)],
+            _body: &'a [u8],
+            _history: &'a mut ReplayHistory,
+        ) -> futures::future::BoxFuture<'a, ReplayDecision> {
+            Box::pin(async {
+                ReplayDecision::Replay {
+                    after: std::time::Duration::ZERO,
+                }
+            })
+        }
+
+        fn record_exchange(&self, _capture: &MitmCapture, _detour: Option<&str>) {}
+
+        fn record_replayed_fault(
+            &self,
+            _origin_host: &str,
+            _path: &str,
+            _status: u16,
+            request_body: &[u8],
+            _attempt: Option<&AttemptAccount>,
+        ) {
+            self.faults.lock().expect("replayed faults").push(request_body.to_vec());
+        }
+    }
+
+    /// A plain-HTTP upstream that answers its first request `529` and every
+    /// later one `200`, each on a connection of its own; the bodies it was
+    /// sent, as sent, go to the returned receiver.
+    async fn spawn_overloaded_once_upstream()
+    -> (reqwest::Url, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind upstream");
+        let address = listener.local_addr().expect("upstream address");
+        let (sent_tx, sent_rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut answered = 0_usize;
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                let body = loop {
+                    let Ok(read) = socket.read(&mut chunk).await else {
+                        return;
+                    };
+                    if read == 0 {
+                        return;
+                    }
+                    request.extend_from_slice(&chunk[..read]);
+                    let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n")
+                    else {
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                    let length = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if request.len() >= end + 4 + length {
+                        break request[end + 4..end + 4 + length].to_vec();
+                    }
+                };
+                let _ = sent_tx.send(body);
+                let (status, body) = if answered == 0 {
+                    (
+                        "529 Site Overloaded",
+                        r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+                    )
+                } else {
+                    ("200 OK", r#"{"ok":true}"#)
+                };
+                answered += 1;
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(answer.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        let url = reqwest::Url::parse(&format!("http://{address}/v1/messages")).expect("url");
+        (url, sent_rx)
+    }
+
+    /// A fault the hooks replay is counted with the request decoded from its
+    /// coding, as the relayed exchange's usage record reads it, so both name
+    /// the request's model; the replay itself resends the coded bytes.
+    #[tokio::test]
+    async fn a_replayed_fault_is_recorded_with_the_decoded_request() {
+        let mut log = TestLog::new("a_replayed_fault_is_recorded_with_the_decoded_request");
+        let hooks = Arc::new(FaultRecordingHooks::default());
+        let context = MitmProxyContext {
+            http_client: reqwest::Client::builder().no_proxy().build().expect("client"),
+            upstream_hooks: Some(hooks.clone() as Arc<dyn UpstreamRequestHooks>),
+            ..plain_context()
+        };
+        let (upstream_url, mut sent) = spawn_overloaded_once_upstream().await;
+        log.record("upstream_url", &upstream_url.as_str());
+        let request = br#"{"model":"claude-test","messages":[{"role":"user","content":"hi"}]}"#;
+        let coded = BodyCodec::Zstd.encode(request).unwrap();
+        let headers = vec![
+            ("content-type".to_string(), "application/json".to_string()),
+            ("content-encoding".to_string(), "zstd".to_string()),
+        ];
+
+        let outcome = send_upstream_with_replays(
+            &context,
+            "api.test.local",
+            "POST",
+            &upstream_url,
+            &headers,
+            &coded,
+            ((headers.clone(), None), None),
+            "send the replay test request",
+        )
+        .await
+        .expect("the request is sent");
+
+        match outcome {
+            UpstreamSend::Response { response, .. } => assert_eq!(response.status(), 200),
+            UpstreamSend::Refused(_) => panic!("the replay was refused"),
+        }
+        let faults = hooks.faults.lock().expect("replayed faults").clone();
+        log.record(
+            "faults",
+            &faults
+                .iter()
+                .map(|body| String::from_utf8_lossy(body).into_owned())
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            faults,
+            vec![request.to_vec()],
+            "one replayed fault, counted with the decoded request"
+        );
+        for attempt in 0..2 {
+            let body = sent.recv().await.expect("an attempt reached the upstream");
+            log.record("attempt_body_len", &body.len());
+            assert_eq!(body, coded, "attempt {attempt} carries the coded bytes");
+        }
     }
 
     fn shield_context_with_runtime(
@@ -14459,6 +14804,66 @@ data: [DONE]
             text.contains("[AH_TKN_"),
             "placeholder missing from the relayed (decompressed) body: {text}"
         );
+    }
+
+    /// A zstd `Content-Encoding` request body (as Copilot CLI sends every
+    /// interactive model request) with an embedded known secret is decoded,
+    /// tokenized and coded again before relay, like a gzip one: the relayed
+    /// body is still a zstd frame, holding the placeholder and never the
+    /// secret.
+    #[test]
+    fn zstd_request_body_secret_is_tokenized_and_recompressed() {
+        let secret = "supersecret-db-password-1234";
+        let runtime = runtime_with_secret(SecretShieldMode::On, secret);
+        let context = shield_context_with_runtime(runtime);
+        let plaintext =
+            format!(r#"{{"messages":[{{"role":"user","content":"connect with {secret}"}}]}}"#);
+        let coded = BodyCodec::Zstd.encode(plaintext.as_bytes()).unwrap();
+
+        let relayed = match shield_outbound_request_body(
+            &context,
+            true,
+            "api.test.local",
+            &coded,
+            Some("zstd"),
+        ) {
+            OutboundShieldResult::Forward(bytes) => bytes,
+            OutboundShieldResult::Blocked(reason) => panic!("unexpected block: {reason}"),
+        };
+
+        let decoded = zstd::stream::decode_all(&relayed[..])
+            .expect("the relayed body must still be a zstd frame");
+        let text = String::from_utf8(decoded).unwrap();
+        assert!(
+            !text.contains(secret) && !text.contains("password-1234"),
+            "the secret or a fragment of it leaked into the relayed body: {text}"
+        );
+        assert!(
+            text.contains("[AH_TKN_"),
+            "placeholder missing from the relayed body: {text}"
+        );
+    }
+
+    /// In strict mode a zstd body the bounded decoder refuses (its frame
+    /// declares a window past the 8 MiB of the HTTP coding) is blocked, not
+    /// relayed unscanned.
+    #[test]
+    fn strict_zstd_body_past_the_window_limit_is_blocked() {
+        let runtime = runtime_with_secret(SecretShieldMode::Strict, "a-declared-secret");
+        let context = shield_context_with_runtime(runtime);
+        let wide = zstd_frame_with_window_log(
+            crate::content_coding::ZSTD_WINDOW_LOG_MAX + 1,
+            br#"{"messages":[{"role":"user","content":"a-declared-secret"}]}"#,
+        );
+        match shield_outbound_request_body(&context, true, "api.test.local", &wide, Some("zstd")) {
+            OutboundShieldResult::Blocked(reason) => {
+                assert!(!reason.is_empty());
+                assert!(!reason.contains("declared-secret"));
+            }
+            OutboundShieldResult::Forward(_) => {
+                panic!("strict mode must block a zstd body it cannot decode");
+            }
+        }
     }
 
     /// M5 follow-up: in strict mode, a body that declares `Content-Encoding: gzip`
