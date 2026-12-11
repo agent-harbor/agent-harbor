@@ -46,6 +46,7 @@
 //!   the correct M2 behavior).
 
 use super::mime::ParsedEmail;
+use super::text::strip_prefix_ignore_ascii_case;
 
 /// Classification of a bounce / complaint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,26 +144,29 @@ pub fn parse_dsn_text(body: &str) -> Option<BounceInfo> {
 
     for line in body.lines() {
         let trimmed = line.trim();
-        if let Some(rest) = strip_ci_prefix(trimmed, "Status:") {
+        // Each line is untrusted UTF-8 (a forged `postmaster@` sender is
+        // enough to get here): the field-name comparison must not cut it
+        // inside a multi-byte character (audit-mgr #641).
+        if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "Status:") {
             status = rest.trim().to_string();
-        } else if let Some(rest) = strip_ci_prefix(trimmed, "Action:") {
+        } else if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "Action:") {
             action = rest.trim().to_ascii_lowercase();
-        } else if let Some(rest) = strip_ci_prefix(trimmed, "Original-Recipient:") {
+        } else if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "Original-Recipient:") {
             recipient = normalize_recipient(rest.trim());
         } else if recipient.is_empty() {
-            if let Some(rest) = strip_ci_prefix(trimmed, "Final-Recipient:") {
+            if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "Final-Recipient:") {
                 recipient = normalize_recipient(rest.trim());
             }
         }
-        if let Some(rest) = strip_ci_prefix(trimmed, "Feedback-Type:") {
+        if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "Feedback-Type:") {
             feedback_type = rest.trim().to_ascii_lowercase();
         }
-        if let Some(rest) = strip_ci_prefix(trimmed, "Original-Rcpt-To:") {
+        if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "Original-Rcpt-To:") {
             if recipient.is_empty() {
                 recipient = rest.trim().to_ascii_lowercase();
             }
         }
-        if let Some(rest) = strip_ci_prefix(trimmed, "Message-ID:") {
+        if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "Message-ID:") {
             if original_message_id.is_empty() {
                 original_message_id =
                     rest.trim().trim_start_matches('<').trim_end_matches('>').to_string();
@@ -227,19 +231,6 @@ pub fn classify_status(status: &str) -> BounceKind {
         BounceKind::Soft
     } else {
         BounceKind::Hard
-    }
-}
-
-/// Strip a case-insensitive prefix.  Returns the remainder if matched.
-fn strip_ci_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() < prefix.len() {
-        return None;
-    }
-    let head = &s[..prefix.len()];
-    if head.eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
-    } else {
-        None
     }
 }
 
@@ -398,5 +389,103 @@ mod tests {
     fn regular_inbound_returns_none() {
         let parsed = parsed_with("alice@example.com", "Hello agent", "please help me");
         assert!(parse_bounce(&parsed).is_none());
+    }
+
+    // ---- audit-mgr #641: untrusted UTF-8 never panics the parser ----
+
+    use crate::adapters::email::text::test_support::{
+        AUDIT_641_TEXTS, mail_text, multibyte_char_across_byte, no_panic_config,
+    };
+    use proptest::prelude::*;
+
+    /// The DSN and ARF field names `parse_dsn_text` compares each line with
+    /// (7 to 19 bytes long).
+    const DSN_FIELDS: [&str; 7] = [
+        "Status:",
+        "Action:",
+        "Original-Recipient:",
+        "Final-Recipient:",
+        "Feedback-Type:",
+        "Original-Rcpt-To:",
+        "Message-ID:",
+    ];
+
+    /// Lines whose cut for one of the field names falls inside a character:
+    /// the audit's named inputs and every character width at every offset
+    /// across each field name's length.
+    fn lines_cut_inside_a_character() -> Vec<String> {
+        let mut lines: Vec<String> = AUDIT_641_TEXTS.iter().map(|s| s.to_string()).collect();
+        for field in DSN_FIELDS {
+            lines.extend(multibyte_char_across_byte(field.len()));
+        }
+        lines
+    }
+
+    #[test]
+    fn non_latin_lines_from_a_bounce_sender_do_not_panic() {
+        for line in lines_cut_inside_a_character() {
+            assert_eq!(parse_dsn_text(&line), None, "{line:?}");
+            // A forged `postmaster@` sender is enough to reach the line scan,
+            // over the body and the report parts alike.
+            let mut parsed = parsed_with("postmaster@mta.example.com", &line, &line);
+            parsed.report_text = line.clone();
+            assert_eq!(parse_bounce(&parsed), None, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_dsn_with_non_latin_lines_still_parses() {
+        let mut body = String::new();
+        for line in lines_cut_inside_a_character() {
+            body.push_str(&line);
+            body.push('\n');
+        }
+        body.push_str(
+            "Action: failed\nStatus: 5.1.1\nFinal-Recipient: rfc822; Dealer@Example.test\n",
+        );
+        let parsed = parsed_with("MAILER-DAEMON@mta.example.com", "Undelivered Mail", &body);
+        let info = parse_bounce(&parsed).expect("DSN detected");
+        assert_eq!(info.failed_recipient, "dealer@example.test");
+        assert_eq!(info.code, "5.1.1");
+        assert_eq!(info.kind, BounceKind::Hard);
+    }
+
+    /// The field names plus the values that make a line scan reach every
+    /// branch.
+    const DSN_WORDS: &[&str] = &[
+        "Status:",
+        "Action:",
+        "Original-Recipient:",
+        "Final-Recipient:",
+        "Feedback-Type:",
+        "Original-Rcpt-To:",
+        "Message-ID:",
+        " failed",
+        " 5.1.1",
+        " rfc822; a@b.example",
+        "abuse",
+    ];
+
+    proptest! {
+        #![proptest_config(no_panic_config())]
+
+        /// No Subject, body or report part panics the bounce parser. The
+        /// bounce sender makes it scan every line of the body and the
+        /// report parts.
+        #[test]
+        fn parse_bounce_never_panics(
+            subject in mail_text(DSN_WORDS),
+            body in mail_text(DSN_WORDS),
+            report in mail_text(DSN_WORDS),
+        ) {
+            let mut parsed = parsed_with("postmaster@mta.example.com", &subject, &body);
+            parsed.report_text = report;
+            let _ = parse_bounce(&parsed);
+        }
+
+        #[test]
+        fn parse_dsn_text_never_panics_on_arbitrary_text(body in any::<String>()) {
+            let _ = parse_dsn_text(&body);
+        }
     }
 }

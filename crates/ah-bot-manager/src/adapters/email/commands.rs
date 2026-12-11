@@ -35,6 +35,8 @@
 
 use std::fmt;
 
+use super::text::strip_prefix_ignore_ascii_case;
+
 /// Parsed command + optional argument.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedCommand {
@@ -96,11 +98,14 @@ pub fn parse_command(subject: &str, body: &str) -> Option<ParsedCommand> {
 /// a bind command.
 fn strip_subject_prefixes(subject: &str) -> &str {
     let trimmed = subject.trim_start();
-    if let Some(rest) = strip_ci(trimmed, "Re:") {
+    // The Subject is untrusted UTF-8: the prefix comparison must not cut it
+    // inside a multi-byte character (audit-mgr #641), so it goes through the
+    // char-boundary-safe helper.
+    if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "Re:") {
         rest.trim_start()
-    } else if let Some(rest) = strip_ci(trimmed, "Fwd:") {
+    } else if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "Fwd:") {
         rest.trim_start()
-    } else if let Some(rest) = strip_ci(trimmed, "FW:") {
+    } else if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "FW:") {
         rest.trim_start()
     } else {
         trimmed
@@ -147,18 +152,6 @@ fn parse_line(line: &str) -> Option<ParsedCommand> {
         "unbind" => Some(ParsedCommand::Unbind),
         "help" => Some(ParsedCommand::Help),
         _ => None,
-    }
-}
-
-/// Case-insensitive prefix strip.
-fn strip_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() < prefix.len() {
-        return None;
-    }
-    if s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
-    } else {
-        None
     }
 }
 
@@ -254,5 +247,123 @@ mod tests {
         // we only inspect the first non-empty line.
         let body = "hi there\n\n> /bind abc";
         assert!(parse_command("Re: hello", body).is_none());
+    }
+
+    // ---- audit-mgr #641: untrusted UTF-8 never panics the parser ----
+
+    use crate::adapters::email::text::test_support::{
+        AUDIT_641_TEXTS, mail_text, multibyte_char_across_byte, no_panic_config,
+    };
+    use proptest::prelude::*;
+
+    /// Subjects whose byte 3 or 4 (the cut of `Re:`/`FW:` and of `Fwd:`)
+    /// falls inside a character: the audit's named inputs and every
+    /// character width at every offset, bare and after leading whitespace
+    /// (the parser trims it first).
+    fn subjects_cut_inside_a_character() -> Vec<String> {
+        let mut subjects: Vec<String> = AUDIT_641_TEXTS.iter().map(|s| s.to_string()).collect();
+        subjects.extend(multibyte_char_across_byte(3));
+        subjects.extend(multibyte_char_across_byte(4));
+        let indented: Vec<String> = subjects.iter().map(|s| format!(" \t{s}")).collect();
+        subjects.extend(indented);
+        subjects
+    }
+
+    #[test]
+    fn non_latin_subject_is_not_a_command_and_does_not_panic() {
+        for subject in subjects_cut_inside_a_character() {
+            assert_eq!(parse_command(&subject, ""), None, "subject {subject:?}");
+            assert_eq!(parse_command("", &subject), None, "body {subject:?}");
+            assert_eq!(parse_command(&subject, &subject), None, "both {subject:?}");
+        }
+    }
+
+    #[test]
+    fn non_latin_subject_falls_through_to_the_body_command() {
+        for subject in subjects_cut_inside_a_character() {
+            assert_eq!(
+                parse_command(&subject, "/help"),
+                Some(ParsedCommand::Help),
+                "{subject:?}"
+            );
+            assert_eq!(
+                parse_command(&subject, "\n  /bind tok-1\n"),
+                Some(ParsedCommand::Bind {
+                    token: "tok-1".to_string()
+                }),
+                "{subject:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prefixed_command_with_non_latin_argument_parses() {
+        for prefix in ["Re:", "RE: ", "Fwd:", "fwd: ", "FW:", "  fw:  "] {
+            for token in AUDIT_641_TEXTS.iter().filter(|t| !t.is_empty()) {
+                assert_eq!(
+                    parse_command(&format!("{prefix}/bind {token}"), ""),
+                    Some(ParsedCommand::Bind {
+                        token: token.to_string()
+                    }),
+                    "{prefix:?} {token:?}"
+                );
+            }
+            assert_eq!(
+                parse_command(&format!("{prefix}help"), ""),
+                Some(ParsedCommand::Help)
+            );
+            // A prefix followed by non-Latin text is not a command either.
+            for text in AUDIT_641_TEXTS {
+                assert_eq!(
+                    parse_command(&format!("{prefix}{text}"), ""),
+                    None,
+                    "{prefix:?}"
+                );
+            }
+        }
+    }
+
+    /// The verbs and Subject prefixes the parser looks for.
+    const COMMAND_WORDS: &[&str] = &[
+        "/",
+        "bind",
+        "bind-project",
+        "start",
+        "unbind",
+        "help",
+        "Re:",
+        "RE:",
+        "Fwd:",
+        "FW:",
+        ":",
+        "tok",
+    ];
+
+    proptest! {
+        #![proptest_config(no_panic_config())]
+
+        /// No Subject or body panics the parser, and a parsed token is
+        /// always non-empty text taken from the message.
+        #[test]
+        fn parse_command_never_panics(
+            subject in mail_text(COMMAND_WORDS),
+            body in mail_text(COMMAND_WORDS),
+        ) {
+            match parse_command(&subject, &body) {
+                Some(ParsedCommand::Bind { token } | ParsedCommand::BindProject { token }) => {
+                    prop_assert!(!token.is_empty());
+                    prop_assert!(subject.contains(&token) || body.contains(&token));
+                }
+                Some(ParsedCommand::Unbind | ParsedCommand::Help) | None => {}
+            }
+        }
+
+        #[test]
+        fn parse_command_never_panics_on_arbitrary_text(
+            subject in any::<String>(),
+            body in any::<String>(),
+        ) {
+            let _ = parse_command(&subject, &body);
+        }
     }
 }

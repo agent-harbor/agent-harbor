@@ -62,6 +62,7 @@ pub mod mime;
 pub mod relay;
 pub mod smtp;
 pub mod spf;
+mod text;
 
 #[cfg(test)]
 mod tests;

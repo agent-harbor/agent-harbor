@@ -25,6 +25,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 use super::client::{EmailError, OutboundEmail};
+use super::text::strip_prefix_ignore_ascii_case;
 
 /// SMTP transport handle.  Wraps `lettre`'s `AsyncSmtpTransport` so
 /// the call sites can stay decoupled from the lettre type names.
@@ -322,9 +323,12 @@ async fn read_smtp_response<R: AsyncBufReadExt + Unpin>(
 /// Returns the subject with a single `Re: ` prefix.  Idempotent: a
 /// subject already prefixed with `Re:` (any case) is returned
 /// unchanged.
+///
+/// `subject` is the triggering inbound's Subject, untrusted UTF-8: the
+/// comparison must not cut it inside a multi-byte character, as
+/// `trimmed[..3]` did for `Привет` (audit-mgr #641).
 pub fn ensure_reply_prefix(subject: &str) -> String {
-    let trimmed = subject.trim_start();
-    if trimmed.len() >= 3 && trimmed[..3].eq_ignore_ascii_case("re:") {
+    if strip_prefix_ignore_ascii_case(subject.trim_start(), "re:").is_some() {
         subject.to_string()
     } else {
         format!("Re: {subject}")
@@ -341,5 +345,64 @@ mod tests_unit {
         assert_eq!(ensure_reply_prefix("Re: Hello"), "Re: Hello");
         assert_eq!(ensure_reply_prefix("RE: Hello"), "RE: Hello");
         assert_eq!(ensure_reply_prefix("re: Hello"), "re: Hello");
+    }
+
+    // ---- audit-mgr #641: untrusted UTF-8 never panics the reply builder ----
+
+    use crate::adapters::email::text::test_support::{
+        AUDIT_641_TEXTS, mail_text, multibyte_char_across_byte, no_panic_config,
+    };
+    use proptest::prelude::*;
+
+    #[test]
+    fn ensure_reply_prefix_prefixes_non_latin_subjects_without_panicking() {
+        let mut subjects: Vec<String> = AUDIT_641_TEXTS.iter().map(|s| s.to_string()).collect();
+        subjects.extend(multibyte_char_across_byte(3));
+        for subject in subjects {
+            assert_eq!(
+                ensure_reply_prefix(&subject),
+                format!("Re: {subject}"),
+                "{subject:?}"
+            );
+            let indented = format!("  {subject}");
+            assert_eq!(
+                ensure_reply_prefix(&indented),
+                format!("Re: {indented}"),
+                "{subject:?}"
+            );
+            let replied = format!("RE: {subject}");
+            assert_eq!(ensure_reply_prefix(&replied), replied, "{subject:?}");
+        }
+    }
+
+    #[test]
+    fn build_reply_to_a_non_latin_subject_prefixes_it() {
+        let triggering = crate::adapters::email::mime::ParsedEmail {
+            message_id: "m1@example.test".to_string(),
+            from: "alice@example.test".to_string(),
+            subject: "Привет".to_string(),
+            ..Default::default()
+        };
+        let reply = build_reply("bot@example.test", &triggering, "hi");
+        assert_eq!(reply.subject, "Re: Привет");
+        assert_eq!(reply.in_reply_to.as_deref(), Some("m1@example.test"));
+    }
+
+    /// Reply prefixes in several cases, for the generated subjects.
+    const REPLY_WORDS: &[&str] = &["Re:", "re:", "RE: ", "Fwd:", " "];
+
+    proptest! {
+        #![proptest_config(no_panic_config())]
+
+        /// No Subject panics the reply builder, and the reply's Subject is
+        /// either the original (already a reply) or the original after a
+        /// single `Re: `.
+        #[test]
+        fn ensure_reply_prefix_never_panics(subject in mail_text(REPLY_WORDS)) {
+            let reply = ensure_reply_prefix(&subject);
+            let prefixed = format!("Re: {subject}");
+            prop_assert!(reply == subject || reply == prefixed);
+            prop_assert!(reply.trim_start().to_ascii_lowercase().starts_with("re:"));
+        }
     }
 }
