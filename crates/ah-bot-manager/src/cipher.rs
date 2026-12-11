@@ -325,4 +325,18 @@ mod tests {
         let err = TokenCipher::from_file_contents(bad.as_bytes()).unwrap_err();
         assert!(matches!(err, BotManagerError::MasterKey(_)));
     }
+
+    /// `TokenCipher`'s `Debug` output identifies the cipher but never
+    /// renders the key material, so a cipher reached through `{:?}` in a
+    /// log line does not leak the master key.
+    #[test]
+    fn debug_output_identifies_the_cipher_without_the_key() {
+        let cipher = TokenCipher::from_key_bytes(&[0xA5; KEY_LEN]).expect("cipher");
+        let rendered = format!("{cipher:?}");
+        assert!(rendered.starts_with("TokenCipher"), "{rendered:?}");
+        assert!(
+            !rendered.to_ascii_lowercase().contains("a5") && !rendered.contains("165"),
+            "Debug must not render the key bytes: {rendered:?}"
+        );
+    }
 }
