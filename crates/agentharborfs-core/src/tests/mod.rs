@@ -49,9 +49,19 @@ mod windows_open_created;
 /// host content kept, exclusive creates collide, nothing reaches the host.
 mod windows_overlay_cache_open;
 
+/// Each event subscription receives events until it alone is cancelled.
+mod event_subscriptions;
+/// A name the branch deleted and made again names the new object on every open.
+mod made_again_after_delete;
+/// What `mknod` makes: the file type and the permission bits its mode names.
+mod mknod_kinds;
+/// Names that are not UTF-8 are distinct entries, each found by its own bytes.
+mod non_utf8_names;
 /// Removing a directory the lower layer provides: empty means empty in the
 /// branch's merged view (lower entries minus whiteouts plus branch entries).
 mod overlay_rmdir;
+/// Removing an object only the branch has takes nothing from the lower layer.
+mod removing_what_the_branch_made;
 
 /// Making a new name in a lower-only directory through the branch-explicit
 /// entry points copies the directory up, as the plain entry points do.
