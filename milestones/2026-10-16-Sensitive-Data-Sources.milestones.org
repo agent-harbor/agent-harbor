@@ -424,6 +424,18 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
   file: crates/ah-local-db/tests/sds3_migration.rs
   description: Issue #71, fleet-review-1's Low of 2026-12-11. On a host where drop-legacy-history dropped the legacy tables, a takeover that writes a record only the backup holds back into them raises history.sqlite.sds3-legacy-refilled (=legacy_tables_refilled_beside=), and =drop_legacy_history_tables_only= clears it; a takeover that writes nothing back raises none.
   status: passing 2026-12-11 (Linux)
+- test_name: a_takeover_stopped_by_a_record_it_cannot_read_names_the_record_and_the_way_out
+  file: crates/ah-local-db/tests/sds3_migration.rs
+  description: Issue #71, fleet-review-1's Low of 2026-12-11. When the takeover of an older build's copy stops at a record it cannot read (the control's backup-only conversation), the warning it logs names that record (=adapter conversation <id> could not be copied=) and the way out (=skip_unreadable_records=); the older build's marker stays for the next start.
+  status: passing 2026-12-11 (Linux)
+- test_name: an_unverified_copy_is_neither_copied_again_nor_taken_over
+  file: crates/ah-local-db/tests/sds3_migration.rs
+  description: Issue #71, fleet-review-1's Low D. On a host whose copy this build recorded unverified, with the legacy tables in place, a chat-session record they list that history.sqlite lacks, with no record of its removal, stays out of history.sqlite even through the server's open: nothing is copied again, nothing is taken over, no backup is taken, and the copy is recorded unverified again. It pins both mutants the review named (copy, or take over, an =Unverified= copy).
+  status: passing 2026-12-11 (Linux)
+- test_name: removing_the_backup_empties_it_for_a_reader_that_still_has_it_open
+  file: crates/ah-local-db/tests/sds3_migration.rs
+  description: Issue #71, fleet-review-1's Low (a plain unlink). Removing the backup empties each of its files that holds records before unlinking it, so a process that still has the backup open reads nothing further; the -shm file is only unlinked, a hard link elsewhere keeps the content, and the target of a symbolic link put in a backup file's place is not emptied. Unix only.
+  status: passing 2026-12-11 (Linux)
 - test_name: a_record_written_after_an_older_builds_copy_is_taken_over, a_record_an_older_builds_copy_missed_is_copied_from_its_backup
   file: crates/ah-local-db/tests/sds3_migration.rs
   description: Issue #71, landing-mgr's ruling of 2026-12-11: the records an older build's copy missed are copied. A conversation an older binary wrote to the legacy tables after that copy is taken over at the next start. A conversation only the backup holds (with the legacy tables in place and dropped) is written back into daemon.sqlite and copied, and only then is the backup removed. Each copy is then verified.
