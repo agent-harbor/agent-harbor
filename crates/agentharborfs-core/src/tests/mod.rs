@@ -23,6 +23,14 @@ mod persistence;
 mod unix;
 
 mod case_sensitivity;
+/// What a persistent store commits: every link kind, and the changes of a failed commit.
+mod persistent_store_commits;
+/// Reflink capability answers: known capabilities, and probes that agree with a clone.
+mod reflink_capability_answers;
+/// Session backstores made under one parent and prefix never share a name.
+mod session_backstore_names;
+/// What storage backends promise a core: honest capacity and usage, and `fallocate`.
+mod storage_backend_promises;
 
 /// Windows copy-up ladder (clone → bounded copy →
 /// `FORWARDING_UNAVAILABLE`) and reflink-aware backstore placement.
