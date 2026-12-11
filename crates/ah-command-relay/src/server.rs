@@ -167,11 +167,26 @@ pub struct TakenOverExit {
 }
 
 /// The takeover socket of a recorded session.
+///
+/// It holds no descriptor besides its listener and its connections: its
+/// accept thread notices [`Drop`] by polling with a timeout
+/// ([`ACCEPT_WAIT_MS`]), not through a wake-up pipe.
 pub struct TakeoverServer {
     shared: Arc<Shared>,
-    wake: OwnedFd,
     accept: Option<JoinHandle<()>>,
 }
+
+/// How long the accept thread waits for a relay to connect before it looks
+/// again at whether the server is stopping: the longest [`TakeoverServer`]'s
+/// `Drop` waits for that thread.
+///
+/// The server used to wake that thread with a pipe written on `Drop`. Where
+/// there is no `pipe2` (macOS), creating a pipe takes two system calls (make
+/// it, then mark it close-on-exec), and the recorder hosting this server
+/// spawns processes from other threads, any of which could fork between the
+/// two and leave the pipe to its child (#666). A timed poll needs no
+/// descriptor at all.
+const ACCEPT_WAIT_MS: libc::c_int = 100;
 
 impl std::fmt::Debug for TakeoverServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -190,7 +205,6 @@ impl TakeoverServer {
     pub fn bind(path: &Path) -> io::Result<Self> {
         let listener = UnixListener::bind(path)?;
         listener.set_nonblocking(true)?;
-        let (wake_read, wake) = crate::stdio::pipe()?;
         let shared = Arc::new(Shared {
             path: path.to_path_buf(),
             stopping: AtomicBool::new(false),
@@ -203,7 +217,7 @@ impl TakeoverServer {
             let shared = Arc::clone(&shared);
             std::thread::Builder::new()
                 .name("ah-takeover-accept".into())
-                .spawn(move || accept_loop(&listener, &wake_read, &shared))?
+                .spawn(move || accept_loop(&listener, &shared))?
         };
         info!(
             component = "ah-command-relay",
@@ -213,7 +227,6 @@ impl TakeoverServer {
         );
         Ok(Self {
             shared,
-            wake,
             accept: Some(accept),
         })
     }
@@ -342,8 +355,7 @@ fn run_takeover<T>(
 impl Drop for TakeoverServer {
     fn drop(&mut self) {
         self.shared.stopping.store(true, Ordering::SeqCst);
-        // SAFETY: a one-byte write to the wake pipe.
-        unsafe { libc::write(self.wake.as_raw_fd(), b"x".as_ptr().cast(), 1) };
+        // The accept thread sees `stopping` within `ACCEPT_WAIT_MS`.
         if let Some(accept) = self.accept.take() {
             let _ = accept.join();
         }
@@ -363,23 +375,17 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Accept connections until the server stops.
-fn accept_loop(listener: &UnixListener, wake: &OwnedFd, shared: &Arc<Shared>) {
+/// Accept connections until the server stops, looking at
+/// [`Shared::stopping`] at least every [`ACCEPT_WAIT_MS`].
+fn accept_loop(listener: &UnixListener, shared: &Arc<Shared>) {
     loop {
-        let mut fds = [
-            libc::pollfd {
-                fd: listener.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: wake.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        // SAFETY: polling two live pollfds.
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        let mut fds = [libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        // SAFETY: polling one live pollfd.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 1, ACCEPT_WAIT_MS) };
         if shared.stopping.load(Ordering::SeqCst) {
             return;
         }

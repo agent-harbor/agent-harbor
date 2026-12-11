@@ -1,0 +1,133 @@
+#+TITLE: The recorder process still hands terminal and relay descriptors to children it spawns on other threads: the takeover server's on macOS, the agent's terminal everywhere
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 792c8e7cc4
+  :area: crates/ah-command-relay/src/server.rs, crates/ah-command-relay/src/protocol.rs, crates/ah-agents/src/command_trace_bridge/relay_takeover.rs, crates/ah-agents/src/pty_running_agent.rs, crates/ah-recorder/src/pty_utils.rs, crates/ah-tui/src/record.rs
+  :kind: defect
+  :severity: medium
+  :source: fleet-review-1 of claude/fd-cloexec-atomicity-5g5uua @ 792c8e7cc4 (the #666 descriptor-inheritance class), 2026-12-11
+  :END:
+
+* Observed
+
+  The recorder (=ah-tui/src/record.rs:9043@792c8e7cc4= binds
+  =ah_agents::RelayTakeover=, which binds =ah_command_relay::TakeoverServer=,
+  =relay_takeover.rs:49@792c8e7cc4=) is multi-threaded: the takeover server
+  runs an accept thread and one reader thread per relay connection, beside the
+  threads that spawn the agent and other processes. A descriptor that is
+  inheritable for even one instruction there can be inherited by a child
+  another thread forks at that moment (#666).
+
+  *On macOS*, three kinds of descriptor the takeover server holds are made
+  inheritable and marked close-on-exec by a second system call, because macOS
+  has no atomic form for them:
+
+  1. The listening socket, in =TakeoverServer::bind= (=UnixListener::bind=:
+     the standard library calls =socket(2)= and then =ioctl(FIOCLEX)= where
+     =SOCK_CLOEXEC= does not exist). Once per session. A child holding it can
+     accept the session's relay connections.
+  2. Each relay connection, in =accept_loop= (=UnixListener::accept=:
+     =accept(2)= and then =ioctl(FIOCLEX)= where there is no =accept4=). Once
+     per relayed command. A child holding it can read and inject the relay
+     protocol.
+  3. Each descriptor a relay or keeper sends, in =FrameReader::fill=
+     (=protocol.rs:399-405@792c8e7cc4=): =recvmsg(2)= without
+     =MSG_CMSG_CLOEXEC= (macOS has none), then =set_cloexec=. These are the
+     taken-over command's terminal master or pipes, so a child holding one can
+     read the command's output and type into it.
+
+  The relay and the keeper are single-threaded, so the macOS two-step
+  creations they make (=stdio::pipe=, =protocol::socket_pair=) have no other
+  thread that could fork in the window. The takeover server's fourth macOS
+  site, its wake-up pipe (=pipe(2)= then =fcntl=, =server.rs:193@792c8e7cc4=),
+  is removed by the commit that files this record: the accept thread now polls
+  with a timeout. On Linux every one of these is created close-on-exec
+  (=SOCK_CLOEXEC=, =accept4=, =MSG_CMSG_CLOEXEC=), as =cloexec_tests= in
+  =ah-command-relay= checks.
+
+  *On every platform*, the agent's own terminal is never close-on-exec.
+  =ah_recorder::create_pty_pair= (=pty_utils.rs:838-866@792c8e7cc4=) uses
+  =openpty(3)=, whose master and slave are inheritable, and
+  =ah_recorder::dup_fd= (=pty_utils.rs:1193@792c8e7cc4=) duplicates with a
+  plain =dup=. =PtyRunningAgent= (=pty_running_agent.rs:245-262@792c8e7cc4=)
+  keeps the pair's master and slave open while it spawns the agent with
+  =std::process::Command= and a =pre_exec= (fork and exec), so the agent, and
+  any child the recorder spawns while the pair is open, starts with the
+  terminal's master: the agent's tool commands can inherit it in turn.
+
+* Expected
+
+  Not specified. Proposed: no child of the recorder starts with a descriptor of
+  another session's or command's I/O. A descriptor is close-on-exec from the
+  moment it exists, and where the platform cannot create it so (macOS: sockets,
+  accepted connections, received descriptors) the spawning side guarantees it:
+  a child receives only the descriptors it is given.
+
+* Evidence
+
+  Inferred from the code, not measured on macOS (no macOS host was available
+  to the session that recorded this):
+
+  - The standard library's Unix socket code creates and accepts with
+    =SOCK_CLOEXEC= / =accept4= only on Linux-like targets and sets the flag
+    with =ioctl(FIOCLEX)= afterwards elsewhere
+    (<https://github.com/rust-lang/rust/tree/master/library/std/src/sys>,
+    =Socket::new= and =Socket::accept=).
+  - macOS's =recv(2)= documents no =MSG_CMSG_CLOEXEC=; =RECV_FLAGS= in
+    =protocol.rs= is =0= there.
+  - =openpty(3)= returns both ends without =FD_CLOEXEC= (measured on Linux,
+    glibc 2.39: =fcntl(F_GETFD)= is =0= on both).
+  - That the agent and the recorder's other children start with the pair is
+    inferred from =pty_running_agent.rs=: the pair stays open across
+    =cmd.spawn()= and nothing marks it. Not measured.
+
+  On Linux the property is measured: =cargo test -p ah-command-relay --lib
+  cloexec_tests= runs a seccomp-filtered check and a 1000-child concurrent
+  spawn check over every descriptor =ah-command-relay= makes or receives.
+
+* Suggested direction
+
+  Close it on the spawning side, since macOS gives no atomic form for 1–3:
+
+  - Spawn the recorder process's children through one helper that uses
+    =posix_spawn= with Apple's =POSIX_SPAWN_CLOEXEC_DEFAULT=, so a child
+    receives only the descriptors its file actions name (0, 1, 2 and any
+    passed on purpose), whatever another thread holds at that moment. A
+    =pre_exec= closure forces the standard library onto =fork=, so the agent's
+    terminal setup (=setup_controlling_terminal=: =setsid=, =TIOCSCTTY=,
+    =dup2=) moves into the spawn attributes (=POSIX_SPAWN_SETSID=) and file
+    actions, or into a small exec helper. Every spawn site in the process has
+    to use the helper, the agent's (=pty_running_agent.rs=) first.
+  - Where a spawn cannot go through =posix_spawn=, a process-wide lock: every
+    two-step creation (create, then mark) holds it exclusively, every spawn
+    holds it shared. =ah-command-relay= would expose it for its macOS paths
+    (=FrameReader::fill=, =TakeoverServer::bind=, =accept_loop=).
+  - Independently of both, and on every platform: =create_pty_pair= opens both
+    ends with =O_CLOEXEC= (as =ah_command_relay::keeper::open_pty= does:
+    =posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC)= on Linux, =open("/dev/ptmx",
+    … | O_CLOEXEC)= on macOS, then the slave with =O_CLOEXEC= and
+    =TIOCSWINSZ=), and =dup_fd= uses =F_DUPFD_CLOEXEC=. The agent's direct
+    path is unaffected (its =pre_exec= =dup2=s the slave onto 0–2); the
+    static-supervise path passes the slave's number as =--pty-slave-fd= with
+    no =pre_exec=, so it then needs one that clears =FD_CLOEXEC= on that
+    descriptor in the child only.
+
+  The test that closes this on macOS: children spawned through the helper
+  while other threads accept relay connections and receive descriptors in a
+  loop, each child's descriptors listed with =proc_pidinfo(PROC_PIDLISTFDS)=,
+  with a positive control (a plain =Command= spawn does inherit a raw
+  two-step descriptor). For =create_pty_pair=: both ends carry =FD_CLOEXEC=,
+  and a child spawned meanwhile holds neither (=/proc/<pid>/fd= on Linux).
+
+* Related
+
+  - The #666 descriptor-inheritance class; =ah-command-relay= fixed in
+    =claude/fd-cloexec-atomicity-5g5uua= (792c8e7cc4 and the commit filing
+    this record).
+  - =crates/ah-cli/src/sandbox.rs:7344@792c8e7cc4= (macOS =launch_via_daemon=)
+    =dup=s the same =create_pty_pair= master with a plain =dup=, and
+    =sandbox.rs:7569-7571= =dup=s the standard streams the same way: the same
+    class in the same kind of process.

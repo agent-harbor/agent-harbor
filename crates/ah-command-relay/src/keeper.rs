@@ -1263,30 +1263,30 @@ const SEND_FLAGS: libc::c_int = libc::MSG_NOSIGNAL;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 const SEND_FLAGS: libc::c_int = 0;
 
-/// A new pseudo-terminal: `(master, slave)`, both close-on-exec.
+/// A new pseudo-terminal: `(master, slave)`, both close-on-exec **from the
+/// moment they exist**, on every platform.
 ///
-/// On Linux both are close-on-exec **from the moment they exist**: the
-/// master is opened with `O_CLOEXEC` (glibc's, musl's and bionic's
-/// `posix_openpt` open `/dev/ptmx` with the flags given), the slave too. A
-/// master made inheritable and marked afterwards is inherited by any child
+/// A master made inheritable and marked afterwards is inherited by any child
 /// forked in between, which could then read the command's terminal output
-/// and type into it. macOS's `posix_openpt` is documented for `O_RDWR` and
-/// `O_NOCTTY` only, so there the flag is set right after it.
+/// and type into it. So both ends are opened with `O_CLOEXEC`. On Linux the
+/// master comes from `posix_openpt` (glibc's, musl's and bionic's open
+/// `/dev/ptmx` with the flags given). macOS's `posix_openpt` is documented
+/// for `O_RDWR` and `O_NOCTTY` only, so there the `/dev/ptmx` clone device
+/// is opened directly; `grantpt`, `unlockpt` and `ptsname` take any master
+/// opened from it.
 pub(crate) fn open_pty() -> io::Result<(OwnedFd, OwnedFd)> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    let flags = libc::O_RDWR | libc::O_NOCTTY;
     // SAFETY: the POSIX pseudo-terminal calls; ptsname's static buffer is
     // read at once (the keeper is single-threaded).
     unsafe {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let master = libc::posix_openpt(flags);
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let master = libc::open(c"/dev/ptmx".as_ptr(), flags);
         if master < 0 {
             return Err(io::Error::last_os_error());
         }
         let master = OwnedFd::from_raw_fd(master);
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        crate::protocol::set_cloexec(master.as_raw_fd());
         if libc::grantpt(master.as_raw_fd()) != 0 || libc::unlockpt(master.as_raw_fd()) != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -1299,5 +1299,55 @@ pub(crate) fn open_pty() -> io::Result<(OwnedFd, OwnedFd)> {
             return Err(io::Error::last_os_error());
         }
         Ok((master, OwnedFd::from_raw_fd(slave)))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::os::fd::{AsRawFd as _, RawFd};
+    use std::sync::{Mutex, PoisonError};
+
+    use crate::test_log::TestLog;
+
+    /// `ptsname(3)` answers in a static buffer, so the tests that open
+    /// terminals through [`super::open_pty`] take turns (the keeper that
+    /// calls it is single-threaded).
+    pub(crate) static OPEN_PTY: Mutex<()> = Mutex::new(());
+
+    /// Whether `fd` is close-on-exec.
+    fn is_cloexec(fd: RawFd) -> bool {
+        // SAFETY: F_GETFD only queries.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(
+            flags >= 0,
+            "F_GETFD on {fd}: {}",
+            std::io::Error::last_os_error()
+        );
+        flags & libc::FD_CLOEXEC != 0
+    }
+
+    /// Both ends of the command's terminal are close-on-exec, on every
+    /// platform. On macOS this is the check that `/dev/ptmx` and the slave
+    /// are opened with `O_CLOEXEC`: nothing there marks them afterwards. (On
+    /// Linux `cloexec_tests` also proves the flag is set by the creating call
+    /// itself, under a seccomp filter refusing any later marking.)
+    #[test]
+    fn open_pty_makes_both_ends_close_on_exec() {
+        let mut log = TestLog::new("open_pty_makes_both_ends_close_on_exec");
+        let (master, slave) = {
+            let _turn = OPEN_PTY.lock().unwrap_or_else(PoisonError::into_inner);
+            super::open_pty().unwrap_or_else(|error| panic!("open_pty: {error}; {log}"))
+        };
+        let (master, slave) = (
+            is_cloexec(master.as_raw_fd()),
+            is_cloexec(slave.as_raw_fd()),
+        );
+        log.line(format!(
+            "master FD_CLOEXEC={master}, slave FD_CLOEXEC={slave}"
+        ));
+        assert!(
+            master && slave,
+            "an end of the new terminal is inheritable; {log}"
+        );
     }
 }

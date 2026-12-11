@@ -9,67 +9,38 @@
 //! between. The recorder runs the [takeover server](crate::server) among
 //! threads that spawn processes, so a relay pipe, socket pair or terminal
 //! master leaked that way would let an unrelated child read or inject a
-//! command's I/O. Two checks, on Linux:
+//! command's I/O. Three checks, on Linux:
 //!
 //! * [`filtered::every_descriptor_is_close_on_exec_when_created`] makes every kind of
 //!   descriptor the crate makes on a thread whose seccomp filter refuses
 //!   `fcntl(F_SETFD)` and `ioctl(FIOCLEX)`, so a descriptor can be
 //!   close-on-exec there only if it was created so. Deterministic: a creation
 //!   that marks its descriptor afterwards fails every run.
+//! * [`filtered::the_takeover_server_keeps_no_wake_up_channel`] runs the
+//!   takeover server where no pipe, socket pair or eventfd can be made: the
+//!   server in the multi-threaded recorder creates nothing that macOS, lacking
+//!   `pipe2`, would have to mark afterwards.
 //! * [`a_child_spawned_meanwhile_inherits_none_of_them`] spawns unrelated
 //!   children while other threads create descriptors in a loop, and reads
 //!   what each child holds in `/proc/<pid>/fd`: the property itself, end to
 //!   end.
 
 use std::collections::HashSet;
-use std::io::{self, Write as _};
+use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt as _;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-/// Per-test log file, named (with its size) in assertion messages.
-struct TestLog {
-    path: PathBuf,
-    file: std::fs::File,
-}
-
-impl TestLog {
-    fn new(test: &str) -> Self {
-        let dir = std::env::temp_dir().join("ah-command-relay-test-logs");
-        std::fs::create_dir_all(&dir).expect("create the test log directory");
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_nanos())
-            .unwrap_or(0);
-        let path = dir.join(format!("{test}-{}-{nanos}.log", std::process::id()));
-        let file = std::fs::File::create(&path).expect("create the test log");
-        Self { path, file }
-    }
-
-    fn line(&mut self, message: impl AsRef<str>) {
-        let _ = writeln!(self.file, "{}", message.as_ref());
-    }
-}
-
-impl std::fmt::Display for TestLog {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let size = std::fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
-        write!(f, "log={} ({size} bytes)", self.path.display())
-    }
-}
-
-/// `ptsname(3)` answers in a static buffer, so the tests that open terminals
-/// take turns (the keeper that calls [`crate::keeper::open_pty`] is
-/// single-threaded).
-static PTY: Mutex<()> = Mutex::new(());
+use crate::test_log::TestLog;
 
 /// [`crate::keeper::open_pty`], one thread at a time.
 fn open_pty() -> io::Result<(OwnedFd, OwnedFd)> {
-    let _turn = PTY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = crate::keeper::tests::OPEN_PTY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     crate::keeper::open_pty()
 }
 
@@ -81,7 +52,8 @@ fn open_pty() -> io::Result<(OwnedFd, OwnedFd)> {
 ))]
 mod filtered {
     use super::*;
-    use std::time::Duration;
+    use std::mem::offset_of;
+    use std::time::{Duration, Instant};
 
     use crate::protocol::{FrameReader, KeeperMessage};
 
@@ -116,32 +88,10 @@ mod filtered {
     /// unprivileged thread install it. The program is classic BPF over
     /// `struct seccomp_data` (<https://docs.kernel.org/userspace-api/seccomp_filter.html>).
     fn refuse_marking_close_on_exec() -> io::Result<()> {
-        use std::mem::offset_of;
-        let load = |offset: usize| libc::sock_filter {
-            code: (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16,
-            jt: 0,
-            jf: 0,
-            k: offset as u32,
-        };
-        // Jump `then` instructions ahead when the accumulator is `value`,
-        // `otherwise` ahead when it is not.
-        let jump_if = |value: u32, then: u8, otherwise: u8| libc::sock_filter {
-            code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
-            jt: then,
-            jf: otherwise,
-            k: value,
-        };
-        let answer = |verdict: u32| libc::sock_filter {
-            code: (libc::BPF_RET | libc::BPF_K) as u16,
-            jt: 0,
-            jf: 0,
-            k: verdict,
-        };
         // The low half of the second argument (little-endian): fcntl's command,
         // ioctl's request.
         let second = offset_of!(libc::seccomp_data, args) + std::mem::size_of::<u64>();
-        let refuse = libc::SECCOMP_RET_ERRNO | (libc::EPERM as u32 & libc::SECCOMP_RET_DATA);
-        let program = [
+        install(&[
             /* 0 */ load(offset_of!(libc::seccomp_data, arch)),
             /* 1 */ jump_if(AUDIT_ARCH, 0, 7), // another table: 9
             /* 2 */ load(offset_of!(libc::seccomp_data, nr)),
@@ -152,10 +102,72 @@ mod filtered {
             /* 7 */ load(second),
             /* 8 */ jump_if(libc::FIOCLEX as u32, 1, 0), // FIOCLEX: 10, else 9
             /* 9 */ answer(libc::SECCOMP_RET_ALLOW),
-            /* 10 */ answer(refuse),
+            /* 10 */ answer(REFUSE),
+        ])
+    }
+
+    /// Refuse every system call that makes a pipe, a socket pair or an
+    /// eventfd to the calling thread (and to the threads it starts) with
+    /// `EPERM`: whatever runs there from then on holds no such channel.
+    fn refuse_making_channels() -> io::Result<()> {
+        let mut calls = vec![libc::SYS_pipe2, libc::SYS_socketpair, libc::SYS_eventfd2];
+        // The older calls aarch64 never had.
+        #[cfg(target_arch = "x86_64")]
+        calls.extend([libc::SYS_pipe, libc::SYS_eventfd]);
+        let count = u8::try_from(calls.len()).expect("a handful of calls");
+        let mut program = vec![
+            load(offset_of!(libc::seccomp_data, arch)),
+            jump_if(AUDIT_ARCH, 0, count + 1), // another table: allow
+            load(offset_of!(libc::seccomp_data, nr)),
         ];
+        for (checked, call) in (0..count).zip(&calls) {
+            // A match jumps past the remaining checks and the allowance.
+            program.push(jump_if(*call as u32, count - checked, 0));
+        }
+        program.push(answer(libc::SECCOMP_RET_ALLOW));
+        program.push(answer(REFUSE));
+        install(&program)
+    }
+
+    /// The verdict refusing a call with `EPERM`.
+    const REFUSE: u32 = libc::SECCOMP_RET_ERRNO | (libc::EPERM as u32 & libc::SECCOMP_RET_DATA);
+
+    /// `A = *(u32 *)(seccomp_data + offset)`.
+    fn load(offset: usize) -> libc::sock_filter {
+        libc::sock_filter {
+            code: (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16,
+            jt: 0,
+            jf: 0,
+            k: offset as u32,
+        }
+    }
+
+    /// Jump `then` instructions ahead when the accumulator is `value`,
+    /// `otherwise` ahead when it is not.
+    fn jump_if(value: u32, then: u8, otherwise: u8) -> libc::sock_filter {
+        libc::sock_filter {
+            code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
+            jt: then,
+            jf: otherwise,
+            k: value,
+        }
+    }
+
+    /// Return `verdict`.
+    fn answer(verdict: u32) -> libc::sock_filter {
+        libc::sock_filter {
+            code: (libc::BPF_RET | libc::BPF_K) as u16,
+            jt: 0,
+            jf: 0,
+            k: verdict,
+        }
+    }
+
+    /// Install `program` as the calling thread's seccomp filter, inherited
+    /// by the threads it starts afterwards.
+    fn install(program: &[libc::sock_filter]) -> io::Result<()> {
         let filter = libc::sock_fprog {
-            len: program.len() as u16,
+            len: u16::try_from(program.len()).expect("a short program"),
             filter: program.as_ptr().cast_mut(),
         };
         let (on, none): (libc::c_ulong, libc::c_ulong) = (1, 0);
@@ -271,6 +283,51 @@ mod filtered {
             inheritable.is_empty(),
             "created inheritable and close-on-exec only by a second step, which a fork on \
              another thread can precede: {inheritable:?}; {log}"
+        );
+    }
+
+    /// The takeover server wakes its accept thread with no channel of its
+    /// own: it binds, accepts and stops on a thread (and its threads) that
+    /// cannot make a pipe, a socket pair or an eventfd, and it stops promptly.
+    ///
+    /// It used to keep a wake-up pipe. Where there is no `pipe2` (macOS) that
+    /// pipe was made inheritable and marked afterwards, in the multi-threaded
+    /// recorder hosting the server: the window this crate's descriptors must
+    /// not have. Making that pipe now fails `TakeoverServer::bind` here.
+    #[test]
+    fn the_takeover_server_keeps_no_wake_up_channel() {
+        let mut log = TestLog::new("the_takeover_server_keeps_no_wake_up_channel");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("takeover.sock");
+        let stopped = std::thread::Builder::new()
+            .name("no-channels".into())
+            .spawn(move || -> Result<Duration, String> {
+                refuse_making_channels()
+                    .map_err(|error| format!("installing the seccomp filter failed: {error}"))?;
+                // The filter is in force: without this the test would pass
+                // against a server keeping a pipe on a kernel that ignored it.
+                if crate::stdio::pipe().is_ok() {
+                    return Err("the seccomp filter let a pipe through".into());
+                }
+                let server = crate::server::TakeoverServer::bind(&socket)
+                    .map_err(|error| format!("TakeoverServer::bind: {error}"))?;
+                // The accept thread takes a connection under the filter too.
+                let connection = std::os::unix::net::UnixStream::connect(&socket)
+                    .map_err(|error| format!("connect: {error}"))?;
+                let stopping = Instant::now();
+                drop(server);
+                let stopped = stopping.elapsed();
+                drop(connection);
+                Ok(stopped)
+            })
+            .expect("spawn the filtered thread")
+            .join()
+            .expect("the filtered thread panicked")
+            .unwrap_or_else(|error| panic!("{error}; {log}"));
+        log.line(format!("the server stopped in {stopped:?}"));
+        assert!(
+            stopped < Duration::from_secs(2),
+            "dropping the server took {stopped:?}; {log}"
         );
     }
 }

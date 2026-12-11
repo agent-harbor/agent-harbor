@@ -49,6 +49,8 @@ pub mod relay;
 pub mod server;
 pub mod signals;
 pub mod stdio;
+#[cfg(test)]
+mod test_log;
 /// Checks the tests of this transport share (a stale helper binary is a
 /// vacuous test).
 pub mod testing;

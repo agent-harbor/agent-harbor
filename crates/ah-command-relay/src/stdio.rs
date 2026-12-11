@@ -173,12 +173,14 @@ pub fn set_nonblocking(fd: RawFd) -> io::Result<()> {
 /// (`pipe2(O_CLOEXEC)`,
 /// <https://man7.org/linux/man-pages/man2/pipe.2.html>). A pipe made
 /// inheritable and marked close-on-exec afterwards is inherited by any child
-/// another thread of this process forks in between — the recorder, which
-/// creates these in its takeover server, spawns processes from other threads
-/// — and that child could then read or inject the I/O the pipe carries.
+/// another thread of the process forks in between, and that child could then
+/// read or inject the I/O the pipe carries.
 ///
 /// macOS has no `pipe2`, so there the flag is set right after `pipe(2)`, as
-/// the Rust standard library does for its own pipes on that platform.
+/// the Rust standard library does for its own pipes on that platform. That
+/// leaves the window open there, so this is for single-threaded callers on
+/// macOS: the relay and the keeper call it, never the recorder's
+/// multi-threaded [takeover server](crate::server::TakeoverServer).
 ///
 /// # Errors
 ///

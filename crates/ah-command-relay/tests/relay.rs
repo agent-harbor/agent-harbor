@@ -460,19 +460,18 @@ fn test_relay_is_transparent_for_streams_and_descriptor_types() {
 }
 
 /// Open a pseudo-terminal pair `(master, slave)`, both close-on-exec from
-/// creation where the platform can (see [`pipe`]).
+/// creation (see [`pipe`]), as `ah_command_relay`'s keeper does: macOS's
+/// `posix_openpt` is documented for `O_RDWR` and `O_NOCTTY` only, so there
+/// the `/dev/ptmx` clone device is opened directly.
 fn open_pty() -> (OwnedFd, OwnedFd) {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
-    // macOS's `posix_openpt` is documented for O_RDWR and O_NOCTTY only.
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    let flags = libc::O_RDWR | libc::O_NOCTTY;
     // SAFETY: the POSIX pseudo-terminal calls on fresh descriptors.
     unsafe {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let master = libc::posix_openpt(flags);
-        assert!(master >= 0, "posix_openpt");
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
+        let master = libc::open(c"/dev/ptmx".as_ptr(), flags);
+        assert!(master >= 0, "opening a pseudo-terminal master");
         assert_eq!(libc::grantpt(master), 0);
         assert_eq!(libc::unlockpt(master), 0);
         let name = libc::ptsname(master);
