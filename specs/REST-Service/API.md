@@ -7946,8 +7946,8 @@ Body (optional): `{ "reason"?: string }`. `200 AreqEntry` with
   "waiting": { "proposedAreqs": 2, "feedbackRequests": 0 },  // badge; feedbackRequests is 0 until forks link to the inbox
   "summary": null,                      // written on expiry (FM-AREQ48), Markdown
   "currentSessionId": "s_01JD...",      // the session that answered the latest Manager turn, which takes the next message within conversation-stickiness-secs; null before one
-  "sessionId": "s_conv_01JD...",        // ☐ Proposed 2026-12-10: the conversation's own session id, whose event stream is the fused stream
-  "main": false,                        // ☐ Proposed 2026-12-10: the Manager's main conversation (one per Manager; never settled or hidden; listed first)
+  "sessionId": "s_conv_01JD...",        // the conversation's own session id, whose event stream is the fused stream
+  "main": false,                        // the Manager's main conversation (one per Manager; never settled or hidden; listed first)
 }
 ```
 
@@ -8032,7 +8032,7 @@ live conversation.
 
 ###### `GET /api/v1/manager/conversations/{id}/events` (SSE)
 
-_☐ Proposed 2026-12-10, approval pending._ The conversation's fused stream
+_Approved 2026-12-11 by ZK (FM27 Manager conversations)._ The conversation's fused stream
 ([Manager-Agent.md → A conversation is a session](../Manager-Agent.md#a-conversation-is-a-session)).
 It replays from the start, or from after `Last-Event-ID` or `from`, and then
 follows the conversation live. It has three frame types:
@@ -8068,12 +8068,12 @@ fresh fork from the latest journal, whose kick-off prompt names the conversation
 and its history (the template is
 `ah-lib/agents/manager/Conversation-Kickoff.md`). When the server runs no
 Manager, or the fork fails, a `system` turn says so. The answer arrives as a
-later turn and streams on the conversation's events (☐ Proposed 2026-12-10).
+later turn and streams on the conversation's events.
 
 ###### `POST /api/v1/manager/conversations/{id}/settle`
 
 Body: `{ "note"?: string }`. `200 ConversationSummary`. `409 Conflict` for the
-main conversation (☐ Proposed 2026-12-10), and while a
+main conversation, and while a
 proposed AREQ belongs to it; its `detail` names their keys (FM-AREQ46). An open feedback request of the
 conversation refuses it too (FM-AREQ46). ☐ Later (ux-ledger): the conversation's
 forks are not linked to the inbox yet, so v1 checks proposed AREQs only.
