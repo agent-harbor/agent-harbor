@@ -60,6 +60,7 @@ import { readExecutorSummary, type ExecutorSummaryService } from '../../services
 import { RingToast } from '../calls/RingToast';
 import { microphoneHelpUrl } from '../../lib/voice/calls/microphone-help';
 import { ActiveCall } from '../calls/ActiveCall';
+import { LargeRingBanner } from '../calls/large-screen/LargeRingBanner';
 import { ShellCallsContext } from '../calls/shell-calls';
 import {
   browserLargeScreenOptions,
@@ -160,6 +161,8 @@ function ShellRings(props: {
       {props.children}
       <RingToast
         vm={vm}
+        largeScreen={largeScreen.enabled}
+        inCall={() => active() !== undefined}
         // A blocked microphone's notice links to this browser's help (WCALL-AREQ3).
         microphoneHelpUrl={microphoneHelpUrl(
           typeof navigator === 'undefined' ? '' : navigator.userAgent,
@@ -176,6 +179,19 @@ function ShellRings(props: {
             onDismiss={() => setActive(undefined)}
             onCallVM={setCallVM}
             largeScreen={largeScreen.enabled}
+            ring={
+              <Show when={vm.shown().filter(stillRinging)[0]}>
+                {item => (
+                  <LargeRingBanner
+                    kind={item().ring.kind === 'urgent_call' ? 'urgent' : 'call_request'}
+                    title={item().ring.title}
+                    whyNow={item().ring.whyNow}
+                    answer={() => void vm.answer(item().ring.ringId)}
+                    decline={() => void vm.decline(item().ring.ringId)}
+                  />
+                )}
+              </Show>
+            }
           />
         )}
       </Show>

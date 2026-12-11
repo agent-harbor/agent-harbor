@@ -1690,7 +1690,7 @@
 
 ** M22: Named API key files held to the shared key file's rule
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M3
    :complexity: small
    :requires: os.linux
