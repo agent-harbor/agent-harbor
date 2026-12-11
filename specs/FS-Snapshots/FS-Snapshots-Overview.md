@@ -737,8 +737,7 @@ running a test selects it itself:
 hook) fails when a dev environment sets it or a test entry point does not.
 
 **A missing production daemon is reported, never replaced by the test daemon**
-(operator decision, 2026-11-23,
-[issue](../../issues/2026-11-17-ah-autostarts-the-snapshots-daemon-with-the-checkouts-test-daemon-script.org)).
+(operator decision, 2026-11-23).
 When a workspace needs the privileged snapshots daemon and its ping fails
 outside dev mode, `ah` starts nothing. It fails the launch with a message that
 names the missing production daemon, the socket it tried and the command that
@@ -750,8 +749,7 @@ example after a reboot) therefore refuses snapshot-backed launches until the
 daemon is started, instead of silently working on a daemon that allows only the
 test dataset.
 
-**`ah` never runs a daemon start script from a repository checkout**
-([issue](../../issues/2026-12-10-ah-runs-the-snapshots-daemon-start-script-of-the-workspace-repository-outside-the-sandbox.org)).
+**`ah` never runs a daemon start script from a repository checkout.**
 Not the workspace's `scripts/start-ah-fs-snapshots-daemon.sh`, not the one
 beside the `ah` binary's build directory, and not any other file of any
 checkout. The repository `ah` works in is not trusted, and a daemon start runs
@@ -775,7 +773,7 @@ only, and only on an explicit opt-in:
   (`/run/user/<uid>/agentharborfsd/<workspace-id>/ah-fs-snapshots-daemon`).
   `just enable-agent-iteration-on-daemon` installs it, with root-owned copies of the
   lifecycle scripts and daemon binaries and a sudoers drop-in naming exactly
-  `<wrapper> start`. `ah` runs `sudo -n <wrapper> start`, with a root-owned
+  `<wrapper> start`. `ah` runs `sudo -n -- <wrapper> start`, with a root-owned
   `sudo` from fixed system locations (never `PATH`), from `/`. The layout is one
   constant in `crates/ah-cli/src/agent/workspace.rs`
   (`INSTALLED_TEST_DAEMON_STARTER`, read only by `installed_test_daemon_starter`),
@@ -790,7 +788,8 @@ only, and only on an explicit opt-in:
   installs). The path must end at a regular executable file outside the
   workspace's repository and outside every checkout (no directory above it
   holds `.git`). `ah` runs the resolved path. The `sudo` it uses passes the
-  same checks. A
+  same ownership walk (it comes from a fixed system location, which is never
+  inside a checkout). A
   missing or refused wrapper fails the launch with the reason and the install
   command, `just enable-agent-iteration-on-daemon`, run in the Agent Harbor
   checkout whose daemon is under test.

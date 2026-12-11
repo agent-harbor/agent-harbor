@@ -1995,8 +1995,7 @@ pub(crate) fn detect_best_cow_provider(repo_path: &Path) -> Option<FsSnapshotsTy
 // never runs a daemon start script from a repository checkout"): never a file
 // of the repository being worked on, nor of any other checkout, because the
 // repository is not trusted and the start runs outside the sandbox, as the
-// operator and through sudo as root
-// (`issues/2026-12-10-ah-runs-the-snapshots-daemon-start-script-of-the-workspace-repository-outside-the-sandbox.org`).
+// operator and through sudo as root.
 
 /// The explicit opt-in that lets `ah` start the per-worktree *test* daemon
 /// (dev mode only) from its installed, root-owned starter. Unset, `ah` starts
@@ -4586,9 +4585,17 @@ mod tests {
         std::os::unix::fs::symlink(&outside, iteration_dir).expect("symlink iteration dir");
         let context = test_start_context(&workspace, &root, true, true);
         let message = refused_dev_autostart(&log, &context, &marker);
+        // The specific reason: every refusal message mentions "outside every
+        // checkout", so a bare "outside" check would pass under the mutation.
+        let expected = format!(
+            "points at {}, outside {}",
+            outside.display(),
+            root.display()
+        );
         assert!(
-            message.contains("outside"),
-            "a symlink leaving the trust root must be refused: {message}"
+            message.contains(&expected),
+            "a symlink leaving the trust root must be refused for leaving it \
+             ({expected}): {message}"
         );
     }
 
