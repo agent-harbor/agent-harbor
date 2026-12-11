@@ -1051,6 +1051,62 @@ mod tests {
         SESSION_LEADER.store(false, Ordering::SeqCst);
     }
 
+    /// Through the real handler: the SIGCONT goes with a terminal hangup
+    /// alone. A launcher that leads its session passes a `SIGTERM`, and a
+    /// `SIGHUP` sent with `kill(2)` rather than by the terminal, on by
+    /// themselves — a SIGCONT after them would wake a command that was
+    /// stopped on purpose (a paused session).
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::serial(process_state)]
+    fn a_session_leader_pairs_a_sigcont_with_a_terminal_hangup_alone() {
+        let _sighup = DefaultDisposition::set(libc::SIGHUP);
+        let _sigterm = DefaultDisposition::set(libc::SIGTERM);
+        let dir = tempfile::tempdir().expect("temp dir");
+        let log = dir.path().join("signals");
+        let ready = log.with_extension("ready");
+        let child = Owned(
+            std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    &format!(
+                        "trap 'echo HUP >> {log}' HUP; trap 'echo TERM >> {log}' TERM; \
+                         trap 'echo CONT >> {log}' CONT; touch {ready}; \
+                         while :; do sleep 0.02; done",
+                        log = log.display(),
+                        ready = ready.display()
+                    ),
+                ])
+                .spawn()
+                .expect("spawn the recording shell"),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the recording shell did not start"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let forwarding = Forwarding::install().expect("install");
+        // As above: the session-leader case is set directly.
+        SESSION_LEADER.store(true, Ordering::SeqCst);
+        forwarding.target(child.0.id() as libc::pid_t);
+        for signal in [libc::SIGTERM, libc::SIGHUP] {
+            // SAFETY: plain syscall to this process; the handler is installed.
+            unsafe { libc::kill(libc::getpid(), signal) };
+            settle();
+        }
+        let seen = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(
+            seen.lines().collect::<Vec<_>>(),
+            vec!["TERM", "HUP"],
+            "each is passed on once, with no SIGCONT: {seen:?}"
+        );
+        drop(forwarding);
+        SESSION_LEADER.store(false, Ordering::SeqCst);
+    }
+
     #[cfg(target_os = "linux")]
     fn kernel_info(signal: libc::c_int) -> libc::siginfo_t {
         // SAFETY: an all-zero siginfo_t is valid; only the header is read.
