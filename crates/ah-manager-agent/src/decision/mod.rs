@@ -106,7 +106,10 @@ pub use draft_inputs::{
     read_operator_answers, session_status_of,
 };
 pub use framework::{DecisionError, DecisionFramework, DecisionOutcome};
-pub use llm::{ConversationReply, HttpManagerLlm, ManagerLlm, ManagerLlmError, ScriptedManagerLlm};
+pub use llm::{
+    ConversationReply, HttpManagerLlm, ManagerLlm, ManagerLlmError, NoTurnObserver,
+    ScriptedManagerLlm, TurnObserver,
+};
 pub use personal_assistant::{
     DmResolution, DmWorkspacePinStore, InMemoryDmWorkspacePinStore, InMemoryWorkspaceDirectory,
     PersonalAssistantError, PersonalAssistantRole, RecordingSubPromptDispatcher,

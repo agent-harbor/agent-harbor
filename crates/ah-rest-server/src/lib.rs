@@ -149,6 +149,7 @@ pub mod manager_event_forks;
 pub mod manager_fresh_spawn;
 pub mod manager_proxy_fed;
 pub mod manager_session;
+pub mod manager_turn_router;
 pub mod matrix_inbound;
 pub mod middleware;
 pub mod milestone_parser;
