@@ -825,7 +825,9 @@ mod tests {
 
     /// Deleting validates the ID the way loading does: an ID holding a path
     /// separator or a parent-directory component is refused as invalid
-    /// input before the store is searched.
+    /// input before the store is searched. Each kind of separator counts on
+    /// its own: a backslash is a separator on Windows even in an ID with no
+    /// slash and no `..`.
     #[test]
     fn test_artifact_delete_rejects_ids_that_loading_rejects() {
         let temp_dir = TempDir::new().expect("temp dir");
@@ -836,6 +838,7 @@ mod tests {
             "..\\windows\\system32",
             "foo/../bar",
             "foo/bar",
+            "foo\\bar",
         ] {
             let err = match store.delete_bundle(id) {
                 Err(e) => e,
