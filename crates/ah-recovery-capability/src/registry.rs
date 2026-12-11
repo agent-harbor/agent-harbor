@@ -1484,6 +1484,10 @@ fn codex_app_server() -> RecoveryCapability {
 fn copilot_native() -> RecoveryCapability {
     let software = AgentSoftware::Copilot;
     let mut entry = base(software, Backend::NativeCli, IdentityKind::LocalSession);
+    // r2 (2026-12-11): the sources no longer cite `ah-cli resume_launch.rs
+    // RESUME_OPTION`, a constant gone since M2 P2, when resume_launch.rs
+    // began rendering this registry's recipe (`Registry::native_resume`).
+    entry.revision = 2;
     entry.identity.discovery = DiscoveryMethod::NativeStore {
         location: s("$HOME/.copilot/"),
     };
@@ -1513,7 +1517,6 @@ fn copilot_native() -> RecoveryCapability {
     entry.credentials = declared("GH_TOKEN/GITHUB_TOKEN (llm_credentials.rs copilot role)");
     entry.probe = version_probe("copilot");
     entry.sources = vec![
-        s("ah-cli resume_launch.rs RESUME_OPTION (`--resume <id>`)"),
         s("ah-core session_forker.rs agent_restore_support (`--resume[=<id>]`; no writer)"),
         s("ah-agents copilot.rs launcher (--model, --allow-all-tools)"),
         s("specs/3rd-Party-Agents/GitHub-Copilot-CLI.md (`copilot --resume session-id`)"),
@@ -1525,13 +1528,17 @@ fn copilot_native() -> RecoveryCapability {
 /// decision 2026-11-15, `specs/Agent-Session-Supervision.md` SS-9). The
 /// classification's recipe, `copilot --resume <id>`, measured on 1.0.40 and
 /// proven by the native-id cell of the native resume history matrix
-/// (2026-11-15).
+/// (2026-11-15). r2 (2026-12-11) is r1 without the classification's stale
+/// `resume_launch.rs` source; a launch that probed 1.0.40 recorded r1, so r1
+/// migrates to r2 by an explicit pair.
 fn copilot_native_1_0_40() -> RecoveryCapability {
-    native_id_version_entry(
+    let mut entry = native_id_version_entry(
         copilot_native(),
         "1.0.40",
         supported_by_native_resume_history_matrix(),
-    )
+    );
+    entry.revision = 2;
+    entry
 }
 
 fn gemini_native() -> RecoveryCapability {

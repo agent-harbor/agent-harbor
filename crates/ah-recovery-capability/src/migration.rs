@@ -116,6 +116,17 @@ const CURSOR_PROMOTED: &str = "M2 P7 changed only the disposition of the Cursor 
      reads are identical. M2 P6 builds recorded r1 for a launch that probed 2026.9.28, because \
      admission records the selected entry whatever its disposition.";
 
+/// What the removal of the stale `resume_launch.rs` source (2026-12-11)
+/// changed in each entry it bumped: the sources only.
+const RESUME_OPTION_SOURCE_REMOVED: &str = "The entry no longer lists \"ah-cli \
+     resume_launch.rs RESUME_OPTION (`--resume <id>`)\" among its sources: resume_launch.rs has \
+     had no such constant since M2 P2, when its agent_resume_args began rendering the registry's \
+     own recipe (Registry::native_resume). Sources name what the entry was read from, and \
+     recovery reads none of them; the tested range, identity and its discovery, state \
+     authority, materialization, resume recipe, wake behavior and completion predicate are \
+     identical in both revisions, so a session recorded under the old one recovers exactly as \
+     under the new one.";
+
 /// The compatible migrations in force.
 ///
 /// Production launches have recorded a revision since commit c8c607caf6.
@@ -132,6 +143,10 @@ const CURSOR_PROMOTED: &str = "M2 P7 changed only the disposition of the Cursor 
 /// (r4). Qwen Code r1 was recorded up to b7de599dbb and r2 up to M2 P5, which
 /// made it r3. Each recorded revision has its own pair to the current one,
 /// stated directly rather than chained.
+///
+/// The removal of the stale `resume_launch.rs` source (2026-12-11) bumped
+/// each entry that cited it. The Copilot CLI 1.0.40 entry's r1 was recorded
+/// from M2 P6 (1c320ce1b7) up to that removal, which made it r2.
 ///
 /// A pair is listed only when the two revisions agree on every field a
 /// resume reads (the resume argv, identity discovery, state authority,
@@ -199,6 +214,11 @@ pub const COMPATIBLE_MIGRATIONS: &[CompatibleMigration<'static>] = &[
         from: "qwen/native_cli@undeclared#r2+sha256:1cd258aecfd421a7e34bc261a684dbbbf04eceb4551715af6d7f3a9d8ac58760",
         to: "qwen/native_cli@undeclared#r3+sha256:14647c492187025abf87f2750c94081bea341c2a406646628829d8f119006d74",
         justification: P5_DECLARATIONS,
+    },
+    CompatibleMigration {
+        from: "copilot/native_cli@1.0.40..=1.0.40#r1+sha256:2040db64e694a365266d7ac10fbd81d088aa9f7990d2d8d562207bae6d753508",
+        to: "copilot/native_cli@1.0.40..=1.0.40#r2+sha256:2a5a8d6c36adf4df69131bcdcc9bb9912c0cc4c477349b4111e25e5ec9f16f1f",
+        justification: RESUME_OPTION_SOURCE_REMOVED,
     },
 ];
 

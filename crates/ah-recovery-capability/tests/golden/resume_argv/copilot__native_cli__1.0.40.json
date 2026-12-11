@@ -175,7 +175,7 @@
   },
   "key": "copilot/native_cli@1.0.40..=1.0.40",
   "program": "copilot",
-  "revision_id": "copilot/native_cli@1.0.40..=1.0.40#r1+sha256:2040db64e694a365266d7ac10fbd81d088aa9f7990d2d8d562207bae6d753508",
+  "revision_id": "copilot/native_cli@1.0.40..=1.0.40#r2+sha256:2a5a8d6c36adf4df69131bcdcc9bb9912c0cc4c477349b4111e25e5ec9f16f1f",
   "version_boundaries": {
     "above_max": {
       "refused": {
@@ -186,11 +186,11 @@
       "version": "1.0.41"
     },
     "at_max": {
-      "selected": "copilot/native_cli@1.0.40..=1.0.40#r1+sha256:2040db64e694a365266d7ac10fbd81d088aa9f7990d2d8d562207bae6d753508",
+      "selected": "copilot/native_cli@1.0.40..=1.0.40#r2+sha256:2a5a8d6c36adf4df69131bcdcc9bb9912c0cc4c477349b4111e25e5ec9f16f1f",
       "version": "1.0.40"
     },
     "at_min": {
-      "selected": "copilot/native_cli@1.0.40..=1.0.40#r1+sha256:2040db64e694a365266d7ac10fbd81d088aa9f7990d2d8d562207bae6d753508",
+      "selected": "copilot/native_cli@1.0.40..=1.0.40#r2+sha256:2a5a8d6c36adf4df69131bcdcc9bb9912c0cc4c477349b4111e25e5ec9f16f1f",
       "version": "1.0.40"
     },
     "below_min": {

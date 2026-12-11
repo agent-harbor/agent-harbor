@@ -1115,6 +1115,16 @@ const CURSOR_R1: &str = "cursor-cli/native_cli@2026.9.28..=2026.9.28#r1+sha256:6
 const CURSOR_R1_UNPROVEN: &str = "the native-id cell of \
      test_session_supervision_native_resume_history_matrix has not passed on this version";
 
+/// The source five entries listed until 2026-12-11, when each lost it in a
+/// change of its own: `resume_launch.rs` has had no `RESUME_OPTION` since
+/// M2 P2. A revision recorded before the removal is rebuilt by putting it
+/// back where it stood.
+const RESUME_OPTION_SOURCE: &str = "ah-cli resume_launch.rs RESUME_OPTION (`--resume <id>`)";
+
+/// The Copilot CLI 1.0.40 revision builds recorded from M2 P6 (1c320ce1b7)
+/// until the removal of its stale resume_launch.rs source made it r2.
+const COPILOT_R1: &str = "copilot/native_cli@1.0.40..=1.0.40#r1+sha256:2040db64e694a365266d7ac10fbd81d088aa9f7990d2d8d562207bae6d753508";
+
 /// The live-upgrade sub-agent report Claude Code r1 declared (62a30b2450^).
 const CLAUDE_R1_SUB_AGENT_REPORT: &str = "Agent tool: PreToolUse (matcher Agent) at the call, SubagentStop at the end (verified, 2.1.312)";
 
@@ -1154,8 +1164,8 @@ fn rebuilt_revision(
 }
 
 /// SS-8: every revision production builds recorded for Claude Code (r1, r2,
-/// r3), Qwen Code (r1, r2), Grok Build (r1, r2) and Cursor CLI 2026.9.28
-/// (r1) recovers under the entry's current revision
+/// r3), Qwen Code (r1, r2), Grok Build (r1, r2), Cursor CLI 2026.9.28 (r1)
+/// and Copilot CLI 1.0.40 (r1) recovers under the entry's current revision
 /// through its own explicit pair, because the revisions differ from the
 /// current one in declarations only (operator rule, 2026-11-14: a pair is
 /// listed when the resume argv, identity discovery, state authority and
@@ -1167,7 +1177,8 @@ fn rebuilt_revision(
 /// sub-agent report of NI-M5; Qwen Code: the Blocked disposition, sources
 /// and compaction reason of M2 P5, the bare mode of M2 P3; Grok Build: the
 /// structured_context mode of M2 P7, the bare mode of M2 P3; Cursor CLI: the
-/// Unproven disposition of M2 P7) reproduces each
+/// Unproven disposition of M2 P7; Copilot CLI: the stale resume_launch.rs
+/// source removed on 2026-12-11) reproduces each
 /// recorded digest from the current entry, so every resume-relevant field is
 /// byte-for-byte the recorded one. A resume-relevant change (the resume
 /// recipe, the identity format) on top refuses every old revision, and pairs
@@ -1195,15 +1206,27 @@ fn test_session_supervision_recorded_revisions_migrate_to_current() {
             &cursor_version,
         )
         .expect("the cursor 2026.9.28 entry");
+    let copilot = registry
+        .entry_for_version(
+            AgentSoftware::Copilot,
+            Backend::NativeCli,
+            &semver::Version::new(1, 0, 40),
+        )
+        .expect("the copilot 1.0.40 entry");
     let r4 = claude.revision_id();
     let qwen_r3 = qwen.revision_id();
     let grok_r3 = grok.revision_id();
     let cursor_r2 = cursor.revision_id();
+    let copilot_r2 = copilot.revision_id();
     log.line(format!(
         "grok current={grok_r3}\ncursor current={cursor_r2}"
     ));
     if grok.revision != 3 || cursor.revision != 2 {
         fail(format!("grok is {grok_r3}, cursor is {cursor_r2}"));
+    }
+    log.line(format!("copilot current={copilot_r2}"));
+    if copilot.revision != 2 {
+        fail(format!("copilot is {copilot_r2}"));
     }
     log.line(format!("claude current={r4}\nqwen current={qwen_r3}"));
     if claude.revision != 4 || !claude.supervision_promised() {
@@ -1253,7 +1276,19 @@ fn test_session_supervision_recorded_revisions_migrate_to_current() {
         value["disposition"] =
             serde_json::json!({ "kind": "unproven", "reason": CURSOR_R1_UNPROVEN });
     };
+    // 2026-12-11: the stale resume_launch.rs source back at `index`, the
+    // place it held among the entry's sources.
+    let revert_resume_option = |value: &mut serde_json::Value, index: usize| {
+        value["sources"]
+            .as_array_mut()
+            .expect("sources")
+            .insert(index, serde_json::json!(RESUME_OPTION_SOURCE));
+    };
     let rebuilt = [
+        (
+            COPILOT_R1,
+            rebuilt_revision(copilot, 1, |value| revert_resume_option(value, 0)),
+        ),
         (
             GROK_R2,
             rebuilt_revision(grok, 2, |value| revert_p7_grok(value)),
@@ -1385,6 +1420,12 @@ fn test_session_supervision_recorded_revisions_migrate_to_current() {
             "2026.9.28",
             cursor_r2.as_str(),
         ),
+        (
+            AgentSoftware::Copilot,
+            COPILOT_R1,
+            "1.0.40",
+            copilot_r2.as_str(),
+        ),
     ] {
         let tag = decide(registry, software, recorded, version, COMPATIBLE_MIGRATIONS);
         log.line(format!("{recorded}: {tag}"));
@@ -1404,6 +1445,7 @@ fn test_session_supervision_recorded_revisions_migrate_to_current() {
         (GROK_R1, grok_r3.as_str()),
         (GROK_R2, grok_r3.as_str()),
         (CURSOR_R1, cursor_r2.as_str()),
+        (COPILOT_R1, copilot_r2.as_str()),
         (CLAUDE_R1, r4.as_str()),
         (CLAUDE_R2, r4.as_str()),
         (CLAUDE_R3, r4.as_str()),
@@ -1484,6 +1526,12 @@ fn test_session_supervision_recorded_revisions_migrate_to_current() {
                 cursor,
                 vec![CURSOR_R1, cursor_r2.as_str()],
                 "2026.9.28",
+            ),
+            (
+                AgentSoftware::Copilot,
+                copilot,
+                vec![COPILOT_R1, copilot_r2.as_str()],
+                "1.0.40",
             ),
         ] {
             let mut changed = original.clone();

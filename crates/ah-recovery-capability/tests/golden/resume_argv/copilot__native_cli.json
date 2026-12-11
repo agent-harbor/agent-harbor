@@ -175,7 +175,7 @@
   },
   "key": "copilot/native_cli@undeclared",
   "program": "copilot",
-  "revision_id": "copilot/native_cli@undeclared#r1+sha256:2e7101843186bde77d1c238884fe7f8e816a8bb142ab0e4d4f97b8627436c15a",
+  "revision_id": "copilot/native_cli@undeclared#r2+sha256:e749b2628bcf2efb8233612d7b12790af44b165262ab72c3ad01e32f0f071117",
   "version_boundaries": {
     "any": {
       "refused": {
