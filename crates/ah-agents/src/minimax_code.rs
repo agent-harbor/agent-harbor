@@ -1825,7 +1825,8 @@ pub(crate) mod tests {
     /// logins in the environment the parent gave it, and checks the
     /// `MAVIS_REGION` each one's `mcode` sees (`-`: none, which `mcode` reads
     /// as China) and each login's `--region` (none when `MAVIS_REGION` is
-    /// none, `global` for `en`, `cn` for `cn`).
+    /// none, `global` for `en`, `cn` for `cn`). `!` expects every launch and
+    /// login to be refused for an unknown `MAVIS_REGION`.
     #[tokio::test]
     async fn minimax_code_region_probe_child() {
         let Ok(expected) = std::env::var(PROBE_EXPECT_ENV) else {
@@ -1870,6 +1871,34 @@ pub(crate) mod tests {
             ),
             ("acp", None, MinimaxCodeLaunchMode::Acp),
         ];
+        // `!`: the MAVIS_REGION is not one mcode knows, so every launch and
+        // login is refused, naming the variable, and the home is not written.
+        if expected.as_deref() == Some("!") {
+            let refused = |result: AgentResult<Command>, what: &str| match result {
+                Err(AgentError::ConfigurationError(msg)) if msg.contains(MAVIS_REGION_ENV) => {}
+                other => panic!(
+                    "{what}: expected a refusal naming {MAVIS_REGION_ENV}, got {:?}",
+                    other.map(|cmd| envs(&cmd).get(MAVIS_REGION_ENV).cloned())
+                ),
+            };
+            for (surface, endpoint, mode) in surfaces {
+                refused(
+                    agent.prepare_launch_mode(config(endpoint), mode).await,
+                    surface,
+                );
+            }
+            for surface in [MinimaxCodeLoginSurface::Cli, MinimaxCodeLoginSurface::Acp] {
+                refused(
+                    agent.prepare_login(&config(None), surface),
+                    &format!("{surface:?} login"),
+                );
+            }
+            assert!(
+                !home.path().join(CONFIG_FILE).exists(),
+                "a refused launch writes no config.yaml"
+            );
+            return;
+        }
         for (surface, endpoint, mode) in surfaces {
             let cmd = agent
                 .prepare_launch_mode(config(endpoint), mode)
@@ -1962,6 +1991,53 @@ pub(crate) mod tests {
         run_region_probe(&log, None, None, "-", "-");
         run_region_probe(&log, Some("global"), None, "-", "-");
         run_region_probe(&log, Some("cn"), Some(" "), "-", "-");
+    }
+
+    /// `mcode` knows only `en` and `cn`. A `MAVIS_REGION` that would reach it
+    /// with any other value (given at launch level or inherited, with no
+    /// account region to override it) refuses the launch and the login with
+    /// an error naming the variable, before the home is written, rather than
+    /// being passed on for `mcode` to read as it likes. A known account
+    /// region still overrides it, and any letter case of `en`/`cn` is
+    /// accepted and passed on in lower case.
+    #[test]
+    fn minimax_code_an_unknown_mavis_region_is_refused() {
+        let log = TestLog::new("minimax_code_an_unknown_mavis_region_is_refused");
+        run_region_probe(&log, None, Some("eu"), "-", "!");
+        run_region_probe(&log, None, Some("global"), "-", "!");
+        run_region_probe(&log, None, Some(" CN "), "-", "cn");
+        run_region_probe(&log, Some("cn"), Some("eu"), "cn", "cn");
+    }
+
+    /// An unknown launch-level `MAVIS_REGION` is refused the same way.
+    #[tokio::test]
+    async fn minimax_code_an_unknown_launch_level_mavis_region_is_refused() {
+        let agent = MinimaxCodeAgent::with_binary("mcode");
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let mut config = base_config(home.path(), work.path()).prompt("hello");
+        config.env_vars = vec![(MAVIS_REGION_ENV.to_string(), "us".to_string())];
+        let launch = agent
+            .prepare_launch_mode(
+                config.clone(),
+                MinimaxCodeLaunchMode::Exec { session: None },
+            )
+            .await;
+        assert!(
+            matches!(&launch, Err(AgentError::ConfigurationError(msg))
+                if msg.contains(MAVIS_REGION_ENV) && msg.contains("\"us\"")),
+            "an unknown MAVIS_REGION refuses the launch: {:?}",
+            launch.as_ref().err()
+        );
+        assert!(
+            matches!(agent.prepare_login(&config, MinimaxCodeLoginSurface::Cli),
+                Err(AgentError::ConfigurationError(msg)) if msg.contains(MAVIS_REGION_ENV)),
+            "an unknown MAVIS_REGION refuses the login"
+        );
+        assert!(
+            !home.path().join(CONFIG_FILE).exists(),
+            "a refused launch writes no config.yaml"
+        );
     }
 
     /// Review findings on the MAVIS_REGION fix. (1) Until the launch names its
