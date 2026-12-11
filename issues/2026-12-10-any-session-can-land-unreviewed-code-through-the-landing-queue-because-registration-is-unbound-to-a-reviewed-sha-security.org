@@ -38,8 +38,8 @@
     =active=). It accepts any branch name. The only authentication is write
     access to the store's git remote, which every session has.
     =registered_by= is =$USER@hostname= from the registering process (=:3477=).
-    All 798 entries in the store read =zahary@<host>=, so the field names no
-    session or reviewer.
+    Every entry in the store names the same account on some host, so the
+    field names no session or reviewer.
   - =collect()= (=:1636-1685=) lists every =active= registration and lands
     whatever tip =git ls-remote= reports for the branch. Its checks are R1
     (descends from the last handled snapshot), R2 (contains the last landing merge)
@@ -70,7 +70,7 @@
   - The code paths above, read at b7b7b366bb. Store contents were read with
     =git show= at =2e128955=: 640 of 798 entries have =state = "active"=. The
     =audit/ah-3p-c-1210= entry was registered 2026-12-10T09:11:12Z by
-    =zahary@high-mem-server= (its own session) and landed at 12:11:24Z.
+    its own session (a fleet host) and landed at 12:11:24Z.
   - Confirmed by a second, independent reader at Medium. Hostile credential
     holders gain no new capability, but the reviewed-sha binding the fleet assumes
     is absent and stale registrations stay live.
