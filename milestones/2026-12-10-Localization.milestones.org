@@ -11,14 +11,15 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Make Agent Harbor's user interface available in English and the seven first-wave languages, with layouts that work right to left, as specs/Localization.md designs it: runtimes per surface, per-namespace catalogs, a catalog checker, source-code checks, string extraction by WebUI area, one catalog task per language, and pseudo-locale screenshot runs.
-  :related_specs: [[file:../specs/Localization.md][Localization]] (L10N-AREQ1 to L10N-AREQ3; D-L10N-2 to D-L10N-6), [[file:../specs/WebUI-PRD.md][WebUI PRD § Accessibility and i18n]], [[file:../specs/WebUI-Testing-Architecture.md][WebUI Testing Architecture]], [[file:../specs/Editor-Support/VS-Code-Extension-PRD.md][VS Code Extension PRD]], [[file:../specs/TUI-Color-Theme.md][TUI Color Theme]], [[file:../specs/Slint-Tier1-Launcher-PRD.md][Slint Tier 1 Launcher PRD]], [[file:../specs/Agent-Harbor-Electron.md][Agent Harbor Electron]], [[file:../specs/Configuration.md][Configuration]], [[file:Docs-Site.status.md][Docs Site status]]
+  :related_specs: [[file:../specs/Localization.md][Localization]] (L10N-AREQ1 to L10N-AREQ4; D-L10N-2 to D-L10N-6), [[file:../specs/WebUI-PRD.md][WebUI PRD § Accessibility and i18n]], [[file:../specs/WebUI-Testing-Architecture.md][WebUI Testing Architecture]], [[file:../specs/Editor-Support/VS-Code-Extension-PRD.md][VS Code Extension PRD]], [[file:../specs/TUI-Color-Theme.md][TUI Color Theme]], [[file:../specs/Slint-Tier1-Launcher-PRD.md][Slint Tier 1 Launcher PRD]], [[file:../specs/Agent-Harbor-Electron.md][Agent Harbor Electron]], [[file:../specs/Configuration.md][Configuration]], [[file:Docs-Site.status.md][Docs Site status]]
   :END:
 
   The product is defined in [[file:../specs/Localization.md][Localization.md]]; each
   milestone names its work and how it is verified, and links there for the behaviour.
 
-  *Open decisions.* D-L10N-2 to D-L10N-6 are proposals the operator has not answered.
-  Deliverables that depend on one say so (=assumes D-L10N-3 A=); D-L10N-4 is decided
+  *Open decisions.* D-L10N-2, D-L10N-3, D-L10N-5 and D-L10N-6 are proposals the
+  operator has not answered. Deliverables that depend on one say so
+  (=assumes D-L10N-3 A=); D-L10N-4 is decided
   (option C, spec L10N-AREQ4), so nothing assumes it any more. Before starting a
   milestone, its executor reads the decision blocks in the spec: if the operator chose
   another option and the spec has not been updated for it, the executor stops and
@@ -91,7 +92,7 @@
     - [ ] =webui/l10n/namespaces.json=, the whole namespace map of spec § Namespaces, and =webui/l10n/en/= and =webui/l10n/templates/= with an empty PO catalog and template per namespace.
     - [ ] The runtime =webui/shared/src/l10n/= exported as =@agent-harbor/webui-shared/l10n=: on the =messageformat= package (MessageFormat 2): negotiation, per-namespace loading (the =assets= provider) of PO catalogs compiled to modules by the Vite plugin with fuzzy entries left out, =en= fallback, pseudo-locale transforms on MessageFormat 2 text parts, =<html lang dir>=, server rendering from the locale cookie or =Accept-Language= (spec § WebUI, § Message format and message IDs).
     - [ ] The locale as an account preference, synced like the theme, and the language picker in the settings page with the "beta" label and the feedback link (assumes D-L10N-3 A).
-    - [ ] The catalog checker, =just l10n-check= and its pre-commit hook on catalog files, with rules 1 to 5 of spec § Catalog checker over Fluent trees and VS Code NLS and =l10n= files (rule 3 assumes D-L10N-3 A).
+    - [ ] The catalog checker, =just l10n-check= and its pre-commit hook on catalog files, with rules 1 to 5 of spec § Catalog checker over PO trees (PO and MessageFormat 2) and VS Code NLS and =l10n= files (rule 3 assumes D-L10N-3 A).
     - [ ] The ESLint literal-string rule and the physical-direction architecture test of spec § Source-code checks, applied to files that import the runtime.
     - [ ] The Playwright configurations pin =locale: 'en-US'= (spec § Tests).
     - [ ] The TypeScript message API of spec § Message API: the branded =Msg= type, =verbatim=, the =t= tag and =tn=, the Vite/Vitest plugin that rewrites tags into keys (§ Message API, Keys), generates =msg= typed IDs from the =en= catalogs, fails the build on a non-static tag, a non-identifier interpolation, an unknown argument or a key collision, and selects the providers of spec § Catalog providers (=static=, =assets=, =overrides=, =source=); =vars= and =.input= declarations for gender selection in the source-text form.
@@ -141,7 +142,6 @@
       status: pending
     - test_name: l10n_ts_gender_literal
       description: t({ vars: { gender } })`${user} is online` renders English for every gender and, from a fixture es catalog selecting on $gender with .match, the feminine and the default variants.
-      status: pending
       status: pending
 
 ** L10N.T5: The ah-l10n crate
@@ -614,7 +614,7 @@
 
 *** Deliverables
     - [ ] =@tr()= in =crates/ah-background/ui/*.slint= with bundled =.po= catalogs; the Rust side's text in =crates/ah-background/l10n/= (namespace =launcher=); translation selected from =ah-l10n='s locale; a direction property where Slint does not mirror (spec § Slint launcher; Slint's =.po= is platform-mandated, the Rust side Fluent under L10N-AREQ4).
-    - [ ] The checker extended to =.po= files; the seven first-wave locales (assumes D-L10N-3 A).
+    - [ ] The checker extended to Slint's =.po= files; the seven first-wave locales (assumes D-L10N-3 A).
 
 *** Verification
     - test_name: launcher_l10n_locale_selection

@@ -1,6 +1,6 @@
 # Localization
 
-<!-- cspell:words L10N AREQ Hans langneg langid Nextra xcstrings ftl placeables placeable Weblate Crowdin unprefixed alsa subtags CLDR msgctxt msgid msgstr msgmerge Crockford procuces dystinct plugable hashlib unicodedata messageformat abcdefghjkmnpqrstvwxyz -->
+<!-- cspell:words L10N AREQ Hans langneg langid Nextra xcstrings ftl placeables placeable Weblate Crowdin unprefixed alsa subtags CLDR msgctxt msgid msgstr msgmerge Crockford procuces dystinct plugable hashlib unicodedata messageformat abcdefghjkmnpqrstvwxyz zbbz npsetxwa dmxx -->
 
 **Status:** ☐ Planned. Nothing in this spec is implemented. The plan is
 [Localization milestones](../milestones/2026-12-10-Localization.milestones.org)
@@ -215,7 +215,9 @@ records the answer and its date.
 > (split format) until an MF2 crate exists", B being MessageFormat 2 messages in PO files
 > with XLIFF 2 export. The answer is L10N-AREQ4 ([Authoritative Requirements](#authoritative-requirements));
 > the options it chose among were A (Fluent everywhere), B (MessageFormat 2 in PO, XLIFF 2
-> export) and C. Design elements that assumed A now serve L10N-AREQ4:
+> export) and C, as the campaign manager's decision record of 2026-12-11 posed them, not
+> this block's earlier A and B (B was ICU MessageFormat). Design elements that assumed A
+> now serve L10N-AREQ4:
 > [Message format and message IDs](#message-format-and-message-ids),
 > [Catalog layout](#catalog-layout), [Pseudo-locales](#pseudo-locales), the
 > [runtimes](#runtimes-by-surface), the [Message API](#message-api-source-text-and-typed-ids),
@@ -305,15 +307,15 @@ per-language catalog tasks never touch the same file.
 
 Platforms that mandate a format also mandate how a locale is spelled:
 
-| Locale    | Fluent trees, Slint, Apple | VS Code | Android resource qualifier |
-| --------- | -------------------------- | ------- | -------------------------- |
-| `zh-Hans` | `zh-Hans`                  | `zh-cn` | `b+zh+Hans`                |
-| `ja`      | `ja`                       | `ja`    | `ja`                       |
-| `de`      | `de`                       | `de`    | `de`                       |
-| `es`      | `es`                       | `es`    | `es`                       |
-| `fr`      | `fr`                       | `fr`    | `fr`                       |
-| `pt-BR`   | `pt-BR`                    | `pt-br` | `b+pt+BR`                  |
-| `bg`      | `bg`                       | `bg`    | `bg`                       |
+| Locale    | PO and Fluent trees, Slint, Apple | VS Code | Android resource qualifier |
+| --------- | --------------------------------- | ------- | -------------------------- |
+| `zh-Hans` | `zh-Hans`                         | `zh-cn` | `b+zh+Hans`                |
+| `ja`      | `ja`                              | `ja`    | `ja`                       |
+| `de`      | `de`                              | `de`    | `de`                       |
+| `es`      | `es`                              | `es`    | `es`                       |
+| `fr`      | `fr`                              | `fr`    | `fr`                       |
+| `pt-BR`   | `pt-BR`                           | `pt-br` | `b+pt+BR`                  |
+| `bg`      | `bg`                              | `bg`    | `bg`                       |
 
 VS Code ships no Bulgarian display language of its own; the extension's `bg` files take
 effect when a language pack sets VS Code's display language to `bg`.
@@ -347,8 +349,8 @@ Each surface resolves one locale at start, and again when the user changes it:
 
 A message missing in the resolved locale falls back to its `en` text, never to its ID.
 Numbers, dates, relative times and lists are formatted for the resolved locale (Fluent's
-`NUMBER` and `DATETIME`, `Intl.*` in TypeScript), never for an ambient default the user
-did not choose.
+`NUMBER` and `DATETIME` in Rust, MessageFormat 2's `:number` and `:datetime` in
+TypeScript), never for an ambient default the user did not choose.
 
 ### Pseudo-locales
 
@@ -399,7 +401,8 @@ charset=UTF-8` and `X-L10N-Format: messageformat-2`, and has no `Plural-Forms`;
   translation carries the comment `# fuzzy: was <key>` above it. When Rust moves to
   MessageFormat 2, its catalogs convert to PO; plain literals keep their keys, since
   `{$name}` reads the same in both, and `tn!` keys do not depend on the syntax
-  (§ Message API, Keys).
+  (§ Message API, Keys). A literal with `vars` changes its key, since its MessageFormat 2
+  form hashes the declarations that the Rust form leaves out of its text.
 - **Platform formats** where the platform mandates one: VS Code NLS for the extension,
   `.po` for Slint's `@tr()` (Slint's own gettext use, not MessageFormat 2), `.xcstrings`
   for the macOS app, `strings.xml` for Android.
@@ -461,8 +464,10 @@ Nim, Rust and TypeScript in this workspace meets one design three times.
 - **Gender and other selection** in the source-text form. A translation can only select
   on an argument the source declares, so the source declares it:
   - in TypeScript the pattern is MessageFormat 2 and may declare it itself
-    (`.input {$gender :string}`), and `vars` is shorthand that prefixes those
-    declarations, sorted by name;
+    (`.input {$gender :string}`, the text then quoted as a `{{…}}` pattern, since a
+    MessageFormat 2 message with declarations needs a quoted body), and `vars` is
+    shorthand that prefixes those declarations, sorted by name, and quotes the text as a
+    `{{…}}` pattern;
   - in Rust, `vars(gender = g)` passes `gender` as a declared argument the English text
     does not render, and a Fluent translation selects on it (`{ $gender -> … }`), as
     IsoNim's declared variables do.
@@ -479,12 +484,21 @@ Nim, Rust and TypeScript in this workspace meets one design three times.
     so its key does not depend on the message syntax it generates;
   - `text` is NFC with each CR LF turned into LF, and nothing else is normalized;
     TypeScript writes each `${name}` of a template as `{$name}` before hashing, so
-    `` t`${user} replied` `` and `t!("{$user} replied", …)` share a key; `vars`
-    declarations are hashed as the text they prefix (TypeScript) and are not part of the
-    text in Rust, so a literal with `vars` has different keys in the two;
+    `` t`${user} replied` `` and `t!("{$user} replied", …)` share a key; in TypeScript a
+    literal with declarations, its own or from `vars`, is hashed in its complete form, the
+    declarations followed by the quoted `{{…}}` pattern, while in Rust `vars` is not part
+    of the text, so a literal with `vars` has different keys in the two;
   - spelled in catalogs as `t-` followed by the key as an unsigned integer in base 32,
     most significant digit first, left-padded with `0` to 13 digits, in the lower-case
     Crockford alphabet `0123456789abcdefghjkmnpqrstvwxyz`.
+
+  The shared reference vectors (D-L10N-TN-KEY) include:
+
+  | Message                                                                        | Key (hex)          | Catalog spelling  |
+  | ------------------------------------------------------------------------------ | ------------------ | ----------------- |
+  | literal: context `verb`, text `Open`                                           | `337d6bfa47f81665` | `t-36zbbz93zg5k5` |
+  | typed ID `topic-replies`                                                       | `200b22adb2ed778a` | `t-202s2npsetxwa` |
+  | `tn`: no context, count argument `count`, `{$count} reply`, `{$count} replies` | `46d3bd24bec03733` | `t-4dmxx4jzc0dsk` |
 
   The vectors are isonim's `tests/i18n/fixtures/key-vectors.toml`, computed by a reference
   script that uses only Python's `hashlib` and `unicodedata`. Agent Harbor copies them to
@@ -636,10 +650,10 @@ Serves: L10N-AREQ1, L10N-AREQ4. Assumes: D-L10N-3 A for the picker's label.
   the `messageformat` package (MessageFormat 2) and `@fluent/langneg`, which negotiates
   locales and does not depend on the Fluent format. A reactive locale signal drives the message
   API of [Message API](#message-api-source-text-and-typed-ids) (the `` t`…` `` tag, `tn`,
-  the generated `msg` typed IDs, `format` and the `<T>` component, with attributes through
-  `tAttr`); changing the locale re-renders without a reload. A Vite plugin, shared with
-  Vitest and the Electron renderer's build, rewrites tags into keys, generates `msg` and
-  selects the [providers](#catalog-providers-selected-at-build-time).
+  the generated `msg` typed IDs, `format` and the `<T>` component); changing the locale
+  re-renders without a reload. A Vite plugin, shared with Vitest and the Electron
+  renderer's build, rewrites tags into keys, generates `msg` and selects the
+  [providers](#catalog-providers-selected-at-build-time).
 - **Loading.** English messages are compiled in. Other locales are loaded per namespace
   on demand (the `assets` provider), discovered at build time from `webui/l10n/*/*.po`
   with Vite's `import.meta.glob`, so a new locale directory needs no code change. The
@@ -710,11 +724,11 @@ Consumers: the TUI and the Slint launcher. The CLI is not one under D-L10N-2 A.
 
 Serves: L10N-AREQ1, L10N-AREQ4.
 
-The TUI's text moves to `crates/ah-tui/l10n/<locale>/tui.ftl` (namespace `tui`) through
-`ah-l10n`. The unused stub `KeyboardLocalization` in `crates/ah-tui/src/settings.rs`
-(a `unic_langid::LanguageIdentifier` holder whose methods return English and whose
-comments name Fluent) is replaced by it, and keyboard-operation descriptions become
-`tui` messages. The spinner's `Alt` text ([TUI-Color-Theme.md](TUI-Color-Theme.md)) is a
+The TUI's text moves to `crates/ah-tui/l10n/<locale>/tui.ftl` and `tui.literals.ftl`
+(namespace `tui`) through `ah-l10n`. The unused stub `KeyboardLocalization` in
+`crates/ah-tui/src/settings.rs` (a `unic_langid::LanguageIdentifier` holder whose
+methods return English and whose comments name Fluent) is replaced by it, and
+keyboard-operation descriptions become `tui` messages. The spinner's `Alt` text ([TUI-Color-Theme.md](TUI-Color-Theme.md)) is a
 `tui` message. Widths are measured in terminal cells, so double-width CJK text lays out
 correctly. Under a right-to-left locale the TUI mirrors its panel order and alignment;
 shaping text inside a cell is left to the terminal.
