@@ -12,6 +12,8 @@
 //!   relabelled with a version above the floor does not open under that
 //!   version, and a fetch that serves an older version than it listed is
 //!   refused; nothing is installed and the floor stays.
+//! - A copy that does not open under the vault's keys (another vault's) is
+//!   refused in format 1 too, and never replaces the device's own copy.
 //! - A push binds the relay's version: after two local writes between passes
 //!   the copy is re-bound to the floor + 1 the relay stores it at.
 //! - A new device's first pass takes the vault's format from the relay's
@@ -201,6 +203,51 @@ async fn a_fetch_serving_an_older_version_than_listed_is_refused() {
     );
     assert!(report.pulled.is_empty(), "{report:?}");
     assert_eq!(device.local(&object()), ("first".to_string(), 1, Some(1)));
+    assert_eq!(device.floor(&object()), Some(1));
+}
+
+/// A copy that does not open under this vault's keys never replaces the
+/// device's own, in format 1 too. An unlocked device that has not migrated is
+/// served, above its floor, another vault's copy of the same object. The pull
+/// refuses it as an unauthenticated copy, and the local copy, its ledger entry
+/// and its floor stay; a pass in both directions after it completes, with the
+/// same alert. Before the wiring the pull installed it over the local copy
+/// (issues/2026-12-10-vault-pull-installs-a-personal-object-that-does-not-open-over-the-devices-own-copy-security.org).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_that_does_not_open_never_replaces_the_devices_own() {
+    let log = TestLog::new("a_copy_that_does_not_open_never_replaces_the_devices_own");
+    let (url, relay) = start_relay().await;
+    let mut device = Device::new(&url);
+    device.seal(&object(), "mine");
+    ok(device.sync(SyncDirection::Push).await);
+    assert_eq!(device.local(&object()), ("mine".to_string(), 1, Some(1)));
+    assert_eq!(
+        relay_copy(&relay.get(&object()).expect("stored").1).format(),
+        ObjectFormat::Format1,
+        "a vault that never migrated writes format 1"
+    );
+
+    let (stranger_url, stranger_relay) = start_relay().await;
+    let mut stranger = Device::new(&stranger_url);
+    stranger.seal(&object(), "theirs");
+    ok(stranger.sync(SyncDirection::Push).await);
+    let (_, foreign) = stranger_relay.get(&object()).expect("stored");
+    relay.set(&object(), 2, &foreign);
+
+    let outcome = device.sync(SyncDirection::Pull).await;
+    log.line(format!("another vault's copy: {outcome:?}"));
+    let report = alerted(outcome);
+    assert_eq!(report.relay_integrity, vec![unauthenticated(2)]);
+    assert!(report.pulled.is_empty(), "{report:?}");
+    assert_eq!(device.local(&object()), ("mine".to_string(), 1, Some(1)));
+    assert_eq!(device.floor(&object()), Some(1), "the floor stays");
+
+    let outcome = device.sync(SyncDirection::Both).await;
+    log.line(format!("a pass in both directions after it: {outcome:?}"));
+    let report = alerted(outcome);
+    assert_eq!(report.relay_integrity, vec![unauthenticated(2)]);
+    assert!(report.pulled.is_empty(), "{report:?}");
+    assert_eq!(device.local(&object()), ("mine".to_string(), 1, Some(1)));
     assert_eq!(device.floor(&object()), Some(1));
 }
 
