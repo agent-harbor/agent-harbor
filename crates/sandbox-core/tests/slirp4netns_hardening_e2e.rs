@@ -35,13 +35,18 @@
 //!   namespace and two stacked seccomp filters (the launch's and its own),
 //!   the sandbox has its `tap0` uplink, the workload's TCP connection to a
 //!   public address arrives through slirp4netns (the control of #464), and
-//!   its connection to another host of the LAN does not.
+//!   its connection to another host of the LAN does not; a root launch's
+//!   slirp4netns runs as nobody, never as root, with no supplementary group
+//!   and no ambient capability left, and dies with its launcher when that is
+//!   killed (audit #561).
 //!
-//! All but the last use a fake `slirp4netns`, a shell script that records how
+//! All but the last two use a fake `slirp4netns`, a shell script that records how
 //! it was run and reports ready on `--ready-fd` when given one. A launch runs
 //! only helpers it reaches through root-controlled entries, so these skip
-//! unless the fixtures are root's (run as root). The last needs the real
-//! slirp4netns (with both options) and `/dev/net/tun`, and skips without
+//! unless the fixtures are root's (run as root); a root launch runs the fake
+//! as nobody, like the real one (#561), so the files it writes are made
+//! writable to nobody, and its directories readable. The last two need the
+//! real slirp4netns (with both options) and `/dev/net/tun`, and skip without
 //! them. The two that reach other hosts run in a test network of their own
 //! ([`in_test_network`], `support/test_network.rs`: two network namespaces
 //! joined by a veth pair), which
@@ -120,9 +125,11 @@ fn version_text(libslirp: Option<&str>) -> String {
 /// (libslirp 4.9.8 unless [`Self::with_version`] changes it). Any other run
 /// appends `run <arguments>`, runs the `probe` script beside it if a test put
 /// one there, writes `1` to the descriptor `--ready-fd` names (when it names
-/// one; through `/proc/self/fd`, as `dash` redirects single-digit descriptors
-/// only), and sleeps until the launch stops it, like a slirp4netns serving
-/// the sandbox.
+/// one; through [`slirp4netns_fake_ready`], this test binary: `dash`
+/// redirects single-digit descriptors only, and reopening the pipe through
+/// `/proc/self/fd` is refused to nobody, which a root launch runs it as, as
+/// the pipe is root's), and sleeps until the launch stops it, like a
+/// slirp4netns serving the sandbox.
 struct FakeSlirp4netns {
     dir: PathBuf,
 }
@@ -139,6 +146,13 @@ impl FakeSlirp4netns {
         // from a fork on another thread while it is open for writing).
         let here = dir.to_str().expect("UTF-8 fixture path");
         assert!(!here.contains('\''), "{here}");
+        let exe = std::env::current_exe().expect("this test binary");
+        let exe = exe.to_str().expect("UTF-8 test binary path").to_string();
+        assert!(!exe.contains('\''), "{exe}");
+        // Nobody (a root launch's slirp4netns, #561) reads it and appends.
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
+            .expect("fake slirp4netns dir mode");
+        writable_by_nobody(&dir.join("invocations.log"));
         ah_test_process_tree::write_executable(
             dir.join("slirp4netns"),
             r#"#!/bin/sh
@@ -157,12 +171,17 @@ echo "run $*" >> "$here/invocations.log"
 if [ -x "$here/probe" ]; then "$here/probe"; fi
 prev=
 for arg in "$@"; do
-    if [ "$prev" = "--ready-fd" ]; then printf 1 > "/proc/self/fd/$arg"; fi
+    if [ "$prev" = "--ready-fd" ]; then
+        env @READY@="$arg" '@EXE@' --exact slirp4netns_fake_ready --nocapture \
+            --test-threads=1 >/dev/null 2>&1
+    fi
     prev=$arg
 done
 exec sleep 60
 "#
-            .replace("@HERE@", here),
+            .replace("@HERE@", here)
+            .replace("@READY@", FAKE_READY_FD)
+            .replace("@EXE@", &exe),
         )
         .expect("fake slirp4netns");
         Self {
@@ -195,6 +214,8 @@ exec sleep 60
     ) -> Self {
         let exe = std::env::current_exe().expect("this test binary");
         assert!(!inet_targets.contains('\''), "{inet_targets}");
+        // The probe runs as nobody on a root launch (#561).
+        writable_by_nobody(report);
         ah_test_process_tree::write_executable(
             self.dir.join("probe"),
             format!(
@@ -300,18 +321,37 @@ fn root_controlled(dir: &Path) -> bool {
 }
 
 /// A fresh fixture directory for one test, under the sandbox-core fixture
-/// base (not `/tmp`, which the sandbox replaces with its own).
+/// base (not `/tmp`, which the sandbox replaces with its own). Others may
+/// read it: a root launch runs slirp4netns, or the fake, as nobody (#561).
 fn fixture(label: &str) -> tempfile::TempDir {
-    tempfile::Builder::new()
+    let dir = tempfile::Builder::new()
         .prefix(&format!("slirp-{label}-"))
         .tempdir_in(scratch_user_env::fixture_base())
-        .expect("fixture dir")
+        .expect("fixture dir");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))
+        .expect("fixture dir mode");
+    dir
+}
+
+/// Create `path`, empty, writable by anyone: a root launch runs slirp4netns,
+/// or the fake, as nobody (#561), which writes the fixture's files without
+/// the fixture's directories being writable to it (a launch runs helpers
+/// only from directories root controls; see [`root_controlled`]).
+fn writable_by_nobody(path: &Path) {
+    std::fs::write(path, b"").expect("fixture file");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))
+        .expect("fixture file mode");
 }
 
 /// Launch `command` in a sandbox with its own user, mount, PID and network
 /// namespaces that asks for internet access, with the workload's `PATH` set
 /// to the launcher's.
 fn launch_with_internet(command: &[&str]) -> Result<(), String> {
+    internet_launch(command).exec_as_pid1().map_err(|e| e.to_string())
+}
+
+/// The launch of [`launch_with_internet`], to run.
+fn internet_launch(command: &[&str]) -> ProcessManager {
     let config = ProcessConfig {
         command: command.iter().map(|s| s.to_string()).collect(),
         working_dir: None,
@@ -343,10 +383,7 @@ fn launch_with_internet(command: &[&str]) -> Result<(), String> {
         uid_map: None,
         gid_map: None,
     };
-    ProcessManager::with_config(config)
-        .with_namespace_config(namespaces)
-        .exec_as_pid1()
-        .map_err(|e| e.to_string())
+    ProcessManager::with_config(config).with_namespace_config(namespaces)
 }
 
 /// A network namespace launch brings its loopback up with `ip`.
@@ -667,6 +704,30 @@ fn attempt<T>(result: std::io::Result<T>) -> String {
         Ok(_) => "reached".to_string(),
         Err(e) => format!("errno {}", e.raw_os_error().unwrap_or(-1)),
     }
+}
+
+/// The variable that names the descriptor [`slirp4netns_fake_ready`] writes
+/// `1` to: a fake slirp4netns's `--ready-fd`.
+const FAKE_READY_FD: &str = "AH_SLIRP_FAKE_READY_FD";
+
+/// Not a check of its own: how a fake slirp4netns (see [`FakeSlirp4netns`])
+/// reports ready, writing `1` to the descriptor [`FAKE_READY_FD`] names,
+/// which it inherited. Without the variable it does nothing.
+#[test]
+fn slirp4netns_fake_ready() {
+    let Ok(fd) = std::env::var(FAKE_READY_FD) else {
+        return;
+    };
+    let fd: i32 = fd.parse().expect(FAKE_READY_FD);
+    // SAFETY: writes one byte of a static buffer to a descriptor this
+    // process inherited.
+    let written = unsafe { nix::libc::write(fd, b"1".as_ptr().cast(), 1) };
+    assert_eq!(
+        written,
+        1,
+        "write to the --ready-fd {fd}: {}",
+        std::io::Error::last_os_error()
+    );
 }
 
 /// Not a check of its own: what a fake slirp4netns runs (this binary, with
@@ -1029,6 +1090,14 @@ struct Confinement {
     seccomp: Option<u32>,
     /// `Seccomp_filters:`, the number of stacked filters (Linux 5.10+).
     seccomp_filters: Option<u32>,
+    /// `Uid:`: its real, effective, saved and filesystem uids.
+    uids: Vec<u32>,
+    /// `Gid:`: its real, effective, saved and filesystem gids.
+    gids: Vec<u32>,
+    /// `Groups:`: its supplementary groups.
+    groups: String,
+    /// `CapAmb:`: its ambient capabilities.
+    cap_amb: String,
     /// `/proc/<pid>/mountinfo`, to compare with this process's own.
     mountinfo: String,
 }
@@ -1037,7 +1106,12 @@ struct Confinement {
 /// A zombie (stopped, not yet reaped) is left out: it has no namespaces left
 /// to read, so its `mountinfo` is empty while its `status` still reads.
 fn slirp4netns_children() -> Vec<(u32, Confinement)> {
-    let me = std::process::id();
+    slirp4netns_children_of(std::process::id())
+}
+
+/// The live `slirp4netns` children of the process `parent`, as
+/// [`slirp4netns_children`] reads them.
+fn slirp4netns_children_of(me: u32) -> Vec<(u32, Confinement)> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
@@ -1059,11 +1133,20 @@ fn slirp4netns_children() -> Vec<(u32, Confinement)> {
                 // It exited between the two reads.
                 return None;
             }
+            let ids = |name: &str| {
+                field(name)
+                    .map(|v| v.split_whitespace().filter_map(|id| id.parse().ok()).collect())
+                    .unwrap_or_default()
+            };
             Some((
                 pid,
                 Confinement {
                     seccomp: field("Seccomp:").and_then(|v| v.parse().ok()),
                     seccomp_filters: field("Seccomp_filters:").and_then(|v| v.parse().ok()),
+                    uids: ids("Uid:"),
+                    gids: ids("Gid:"),
+                    groups: field("Groups:").unwrap_or_default(),
+                    cap_amb: field("CapAmb:").unwrap_or_default(),
                     mountinfo,
                 },
             ))
@@ -1077,7 +1160,9 @@ fn slirp4netns_children() -> Vec<(u32, Confinement)> {
 /// own, holding `/etc`. The workload's TCP connection to a public address,
 /// which slirp4netns opens for it through the host-reach broker, arrives (the
 /// control of audit #464); its connection to another host of the LAN fails,
-/// and nothing arrives there.
+/// and nothing arrives there. A root launch's slirp4netns runs as nobody, is
+/// never seen with a root uid, and keeps no supplementary group and no
+/// ambient capability; a user's runs as the user (audit #561).
 #[test]
 fn slirp4netns_real_launch_runs_confined() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1103,7 +1188,7 @@ fn slirp4netns_real_launch_runs_confined() {
         skip_void!("this process cannot make the test network's namespaces (run as root)");
     }
     let exe = std::env::current_exe().expect("this test binary");
-    let (outcome, sighting, received, lan_arrivals) = in_test_network(|destinations| {
+    let (outcome, (sighting, as_root), received, lan_arrivals) = in_test_network(|destinations| {
         let find = |name: &str| {
             destinations
                 .iter()
@@ -1137,13 +1222,22 @@ fn slirp4netns_real_launch_runs_confined() {
             });
             let watcher = scope.spawn(|| {
                 let mut last = None;
+                // Every sighting with a root uid (#561).
+                let mut as_root = Vec::new();
                 while !done.load(Ordering::SeqCst) {
-                    if let Some(seen) = slirp4netns_children().into_iter().next() {
+                    let children = slirp4netns_children();
+                    as_root.extend(
+                        children
+                            .iter()
+                            .filter(|(_, seen)| seen.uids.contains(&0))
+                            .map(|(pid, seen)| (*pid, seen.uids.clone())),
+                    );
+                    if let Some(seen) = children.into_iter().next() {
                         last = Some(seen);
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 }
-                last
+                (last, as_root)
             });
             let client = |target: SocketAddr| {
                 format!(
@@ -1207,5 +1301,137 @@ fn slirp4netns_real_launch_runs_confined() {
                 .any(|l| l.split_whitespace().nth(4) == Some("/etc")),
         "slirp4netns (pid {pid}) must run in a mount namespace of its own holding /etc: \
          {confinement:?}"
+    );
+    // #561: never root. A root launch's runs as nobody (65534), a user's as
+    // the user (the control); both drop their ambient capabilities by the
+    // time they are confined.
+    let (uid, gid) = (
+        nix::unistd::geteuid().as_raw(),
+        nix::unistd::getegid().as_raw(),
+    );
+    let (want_uid, want_gid) = if uid == 0 { (65534, 65534) } else { (uid, gid) };
+    assert_eq!(
+        (confinement.uids.as_slice(), confinement.gids.as_slice()),
+        (&[want_uid; 4][..], &[want_gid; 4][..]),
+        "slirp4netns (pid {pid}) of a launch by uid {uid} must run as uid and gid \
+         {want_uid}:{want_gid}, never root: {confinement:?}"
+    );
+    assert!(
+        as_root.is_empty(),
+        "slirp4netns was seen with a root uid (pid, uids): {as_root:?}"
+    );
+    if uid == 0 {
+        assert_eq!(
+            confinement.groups, "",
+            "slirp4netns (pid {pid}) keeps none of root's groups: {confinement:?}"
+        );
+    }
+    assert_eq!(
+        confinement.cap_amb, "0000000000000000",
+        "slirp4netns (pid {pid}) keeps no ambient capability once confined: {confinement:?}"
+    );
+}
+
+/// The variable that makes this binary the launcher
+/// [`slirp4netns_dies_with_its_killed_launcher`] kills.
+const OWNER_DEATH_LAUNCHER: &str = "AH_SLIRP_OWNER_DEATH_LAUNCHER";
+
+/// Not a check of its own: the launcher that
+/// [`slirp4netns_dies_with_its_killed_launcher`] kills, a launch with
+/// internet access that dies with it, whose command sleeps. Without its
+/// variable it does nothing.
+#[test]
+fn slirp4netns_owner_death_launcher() {
+    if std::env::var_os(OWNER_DEATH_LAUNCHER).is_none() {
+        return;
+    }
+    let outcome = internet_launch(&["sleep", "60"]).dying_with_parent().exec_as_pid1();
+    panic!("the launch was to be killed, and ended: {outcome:?}");
+}
+
+/// The real slirp4netns of a launch dies with its launcher when the launcher
+/// is killed (`PR_SET_PDEATHSIG`). A root launch runs it as nobody and it
+/// enters a user namespace nobody owns, which keeps that signal: entering
+/// one another uid owns clears it (`commit_creds`), and would leave it
+/// running once its launcher is gone (audit #561).
+#[test]
+fn slirp4netns_dies_with_its_killed_launcher() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
+    if !ip_available() {
+        skip_void!("ip (iproute2) not on PATH: a network namespace launch needs it");
+    }
+    let Some(slirp4netns) = on_path("slirp4netns") else {
+        skip_void!("slirp4netns not on PATH: its life cannot be observed");
+    };
+    let help = std::process::Command::new(&slirp4netns)
+        .arg("--help")
+        .reliable_output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default();
+    if !(help.contains("--enable-sandbox") && help.contains("--enable-seccomp")) {
+        skip_void!("the installed slirp4netns predates --enable-sandbox/--enable-seccomp");
+    }
+    if std::fs::OpenOptions::new().read(true).write(true).open("/dev/net/tun").is_err() {
+        skip_void!("/dev/net/tun cannot be opened: slirp4netns cannot create tap0");
+    }
+    let exe = std::env::current_exe().expect("this test binary");
+    let mut launcher = std::process::Command::new(&exe)
+        .args([
+            "--exact",
+            "slirp4netns_owner_death_launcher",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(OWNER_DEATH_LAUNCHER, "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("the launcher");
+    // Its slirp4netns, once confined: past entering its anchor's user
+    // namespace, which comes before its own mount namespace.
+    let own = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let slirp = loop {
+        let confined = slirp4netns_children_of(launcher.id())
+            .into_iter()
+            .find(|(_, seen)| seen.mountinfo != own)
+            .map(|(pid, _)| pid);
+        if confined.is_some()
+            || std::time::Instant::now() > deadline
+            || launcher.try_wait().ok().flatten().is_some()
+        {
+            break confined;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let _ = launcher.kill();
+    let _ = launcher.wait();
+    let Some(slirp) = slirp else {
+        panic!("the launch never ran a confined slirp4netns");
+    };
+    // Gone, or a zombie its new parent has not reaped yet.
+    let alive = |pid: u32| {
+        std::fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|status| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix("State:"))
+                .is_some_and(|state| !state.trim_start().starts_with('Z'))
+        })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while alive(slirp) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let survived = alive(slirp);
+    if survived {
+        // SAFETY: a plain signal to the stray process found above.
+        unsafe { nix::libc::kill(slirp as nix::libc::pid_t, nix::libc::SIGKILL) };
+    }
+    assert!(
+        !survived,
+        "slirp4netns (pid {slirp}) outlived its killed launcher by 10 s: it lost its \
+         parent-death signal"
     );
 }

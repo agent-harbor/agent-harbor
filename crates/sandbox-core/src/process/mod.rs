@@ -765,6 +765,182 @@ fn read_with_deadline(
     }
 }
 
+/// nobody's uid and gid: what a root launch's slirp4netns runs as (#561).
+const SLIRP4NETNS_NOBODY_ID: u32 = 65534;
+
+/// Who a launch's slirp4netns runs as (see [`slirp4netns_identity`]), which
+/// also decides how its anchor is set up (see [`Slirp4netnsAnchor`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slirp4netnsIdentity {
+    /// The launcher's ids, a user's: the anchor nests a user namespace that
+    /// maps them to root, which slirp4netns enters; its kernel ids stay the
+    /// launcher's.
+    Launcher,
+    /// The launcher's ids, the root of a user namespace whose root is a user
+    /// of its parent's (as `unshare --map-root-user` run by a user makes):
+    /// slirp4netns runs as that root, which is that user outside, and skips
+    /// its user namespace step.
+    NamespaceRoot,
+    /// nobody's (#561): the launcher is root. slirp4netns becomes nobody
+    /// before it execs, keeping two capabilities until it enters its
+    /// anchor's user namespace (see [`become_slirp4netns_nobody`]), and the
+    /// launcher maps nobody to root in that namespace (see
+    /// [`map_anchor_user_ns`]).
+    Nobody { uid: u32, gid: u32 },
+}
+
+/// Who a launch's slirp4netns runs as (#561), from the launcher's effective
+/// uid and the `uid_map` and `gid_map` of its user namespace
+/// (<https://man7.org/linux/man-pages/man7/user_namespaces.7.html>).
+///
+/// A root slirp4netns stays root through its own sandbox step: that drops
+/// its capabilities but not its uid, so a compromised one (a libslirp
+/// exploit) acts as root on what its sandbox leaves it, the host's `/etc`
+/// and `/run` among them, and signals every root process. A root launch's
+/// therefore runs as nobody; when the launcher's namespace does not map
+/// nobody, the launch refuses internet access (`Err`) rather than run it as
+/// root. A launcher that is a user's (`Launcher`), or the root of a namespace
+/// whose root is a user's (`NamespaceRoot`), runs it as before. A map that
+/// cannot be read counts as mapping root to root, and nothing else.
+fn slirp4netns_identity(euid: u32, uid_map: &str, gid_map: &str) -> Result<Slirp4netnsIdentity> {
+    if euid != 0 {
+        return Ok(Slirp4netnsIdentity::Launcher);
+    }
+    if id_map_parent(uid_map, 0).is_some_and(|parent| parent != 0) {
+        return Ok(Slirp4netnsIdentity::NamespaceRoot);
+    }
+    let nobody = SLIRP4NETNS_NOBODY_ID;
+    // nobody must not be root, or root's group, outside either.
+    let maps_nobody = |map: &str| id_map_parent(map, nobody).is_some_and(|parent| parent != 0);
+    if maps_nobody(uid_map) && maps_nobody(gid_map) {
+        return Ok(Slirp4netnsIdentity::Nobody {
+            uid: nobody,
+            gid: nobody,
+        });
+    }
+    Err(Error::Execution(format!(
+        "slirp4netns would run as root: a root launch runs it as nobody (uid and gid {nobody}), \
+         which the launcher's user namespace does not map; refusing to run the command with \
+         internet access"
+    )))
+}
+
+/// The id of the parent user namespace that `id` maps to in `map`, the text
+/// of a `uid_map` or `gid_map` (lines of `<first id> <first id in the
+/// parent> <count>`); `None` when `map` does not map it.
+fn id_map_parent(map: &str, id: u32) -> Option<u32> {
+    map.lines().find_map(|line| {
+        let mut fields = line.split_whitespace().map(|field| field.parse::<u64>().ok());
+        let (first, parent, count) = (fields.next()??, fields.next()??, fields.next()??);
+        let offset = u64::from(id).checked_sub(first).filter(|offset| *offset < count)?;
+        u32::try_from(parent.checked_add(offset)?).ok()
+    })
+}
+
+/// Map `uid` and `gid` to root in the user namespace a root launch's anchor
+/// created (see [`set_up_slirp4netns_anchor`]): `setgroups` denied, then
+/// `0 <id> 1` in its `uid_map` and `gid_map`. Only a process with
+/// `CAP_SETUID` (`CAP_SETGID`) in the namespace's parent may map another id
+/// than its own effective one: the root launcher may, the anchor inside the
+/// namespace may not (user_namespaces(7)).
+fn map_anchor_user_ns(anchor: Pid, uid: u32, gid: u32) -> std::io::Result<()> {
+    let write = |file: &str, contents: &str| {
+        OpenOptions::new()
+            .write(true)
+            .open(format!("/proc/{anchor}/{file}"))?
+            .write_all(contents.as_bytes())
+    };
+    // The file is missing before Linux 3.19, which did not ask for it.
+    match write("setgroups", "deny") {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    write("uid_map", &format!("0 {uid} 1"))?;
+    write("gid_map", &format!("0 {gid} 1"))
+}
+
+/// The capabilities a root launch's slirp4netns keeps as nobody (#561), and
+/// only until it enters its anchor's user namespace, before it reads a
+/// packet: entering a user namespace leaves a process capabilities in that
+/// namespace only, and clears its ambient set (user_namespaces(7)).
+///
+/// - `CAP_SYS_ADMIN`: its tap helper enters the sandbox's user namespace,
+///   which root owns, and holds `CAP_NET_ADMIN` there to create `tap0`. (Its
+///   main process enters the anchor's, which nobody owns.)
+/// - `CAP_SYS_PTRACE`: both open the namespaces of the anchor through
+///   `/proc/<pid>/ns`, which asks for ptrace read access, and the anchor is
+///   not dumpable (a copy of the launcher, which nobody must not read).
+const SLIRP4NETNS_NOBODY_CAPABILITIES: [u32; 2] = [
+    19, // CAP_SYS_PTRACE
+    21, // CAP_SYS_ADMIN
+];
+
+/// Make the calling process, slirp4netns's before its exec, nobody (`uid`
+/// and `gid`, no supplementary group), keeping only
+/// [`SLIRP4NETNS_NOBODY_CAPABILITIES`], raised into the ambient set so that
+/// its exec keeps them (#561). See
+/// <https://man7.org/linux/man-pages/man7/capabilities.7.html>.
+///
+/// It runs between `fork` and `exec` of a possibly multithreaded launcher:
+/// system calls on this stack's data, no allocation. The ids change through
+/// the raw system calls, which change the calling thread's only: glibc's
+/// wrappers signal every thread they know of instead.
+fn become_slirp4netns_nobody(uid: u32, gid: u32) -> std::io::Result<()> {
+    use nix::libc;
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    let check = |rc: libc::c_long| {
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    };
+    let prctl = |option: libc::c_int, arg: libc::c_ulong, value: libc::c_ulong| {
+        // SAFETY: `prctl` with plain integer arguments.
+        let rc = unsafe { libc::prctl(option, arg, value, 0 as libc::c_ulong, 0 as libc::c_ulong) };
+        check(libc::c_long::from(rc))
+    };
+    let mut data = [CapData::default(); 2];
+    for capability in SLIRP4NETNS_NOBODY_CAPABILITIES {
+        let word = &mut data[(capability / 32) as usize];
+        let bit = 1 << (capability % 32);
+        word.effective |= bit;
+        word.permitted |= bit;
+        word.inheritable |= bit;
+    }
+    let mut header = CapHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    // Keep the permitted set through the change of uid (which clears the
+    // effective and ambient sets: they are set again below).
+    prctl(libc::PR_SET_KEEPCAPS, 1, 0)?;
+    // SAFETY (this block): system calls with plain values; `capset` reads
+    // the header and the two words of `data`, which are on this stack.
+    unsafe {
+        check(libc::syscall(
+            libc::SYS_setgroups,
+            0 as libc::c_ulong,
+            std::ptr::null::<libc::gid_t>(),
+        ))?;
+        check(libc::syscall(libc::SYS_setresgid, gid, gid, gid))?;
+        check(libc::syscall(libc::SYS_setresuid, uid, uid, uid))?;
+        check(libc::syscall(
+            libc::SYS_capset,
+            &mut header as *mut CapHeader,
+            data.as_ptr(),
+        ))?;
+    }
+    for capability in SLIRP4NETNS_NOBODY_CAPABILITIES {
+        prctl(
+            libc::PR_CAP_AMBIENT,
+            libc::PR_CAP_AMBIENT_RAISE as libc::c_ulong,
+            libc::c_ulong::from(capability),
+        )?;
+    }
+    prctl(libc::PR_SET_KEEPCAPS, 0, 0)
+}
+
 /// What a [`Slirp4netnsAnchor`] reports: that it is ready, or the step it
 /// failed at. It reports one byte for the step and the `errno` of the
 /// failure, native-endian.
@@ -779,13 +955,14 @@ enum AnchorStep {
     SetGroups = 5,
     UidMap = 6,
     GidMap = 7,
+    Nobody = 8,
 }
 
 impl AnchorStep {
     /// The size of a report: the step and an `errno`.
     const REPORT_LEN: usize = 1 + std::mem::size_of::<i32>();
 
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Ready,
         Self::ParentDeath,
         Self::EnterUserNs,
@@ -794,6 +971,7 @@ impl AnchorStep {
         Self::SetGroups,
         Self::UidMap,
         Self::GidMap,
+        Self::Nobody,
     ];
 
     fn from_byte(byte: u8) -> Option<Self> {
@@ -825,17 +1003,30 @@ impl AnchorStep {
             Self::SetGroups => "could not deny setgroups in its user namespace",
             Self::UidMap => "could not map its uid to root in its user namespace",
             Self::GidMap => "could not map its gid to root in its user namespace",
+            Self::Nobody => "could not make nobody the owner of its user namespace",
         }
     }
 }
 
 /// The process slirp4netns runs on (PID mode): it is in the sandbox's
-/// network namespace and, unless the launcher is root, in a user namespace
-/// of its own, nested in the sandbox's, that maps the launcher's uid and gid
-/// to root. slirp4netns's sandbox step enters that user namespace and sets
-/// its effective ids to 0 there (see
-/// [`ProcessManager::spawn_slirp4netns_with_fd`]); its kernel ids stay the
-/// launcher's, and it has no capability outside the namespace.
+/// network namespace and, unless slirp4netns runs as the root of the
+/// launcher's namespace ([`Slirp4netnsIdentity::NamespaceRoot`]), in a user
+/// namespace of its own that maps slirp4netns's ids to root.
+/// slirp4netns's sandbox step enters that user namespace and sets its
+/// effective ids to 0 there (see
+/// [`ProcessManager::spawn_slirp4netns_with_fd`]); its kernel ids stay what
+/// they were, and it has no capability outside the namespace.
+///
+/// - A user's launch ([`Slirp4netnsIdentity::Launcher`]): the anchor enters
+///   the sandbox's user namespace, then nests its own in it, mapping the
+///   launcher's ids.
+/// - A root launch ([`Slirp4netnsIdentity::Nobody`], #561): the anchor
+///   enters the sandbox's network namespace as root, makes itself not
+///   dumpable, takes nobody's uid as its effective one only and creates its
+///   own user namespace in the launcher's, which nobody therefore owns; the
+///   launcher maps nobody to root in it once the anchor reports ready (see
+///   [`map_anchor_user_ns`]): a process may map only its own ids in a
+///   namespace it is in.
 ///
 /// The anchor does nothing else: once it is set up it closes its
 /// descriptors and waits to be killed, which dropping it does.
@@ -844,31 +1035,25 @@ struct Slirp4netnsAnchor {
 }
 
 impl Slirp4netnsAnchor {
-    /// Fork the anchor and wait until it reports that it is set up.
+    /// Fork the anchor for a slirp4netns that runs as `identity` and wait
+    /// until it reports that it is set up.
     fn start(
         netns_fd: std::os::unix::io::RawFd,
         userns_fd: std::os::unix::io::RawFd,
+        identity: Slirp4netnsIdentity,
     ) -> Result<Self> {
         // Close-on-exec, so that no concurrent launch's workload inherits it.
         let (report_read, report_write) = pipe2(OFlag::O_CLOEXEC).map_err(|e| {
             Error::Execution(format!("Failed to create slirp4netns's anchor pipe: {e}"))
         })?;
         let launcher = nix::unistd::getpid();
-        // slirp4netns skips its user namespace step when it runs as root.
-        let nest_user_ns = !nix::unistd::geteuid().is_root();
         // SAFETY: the child makes async-signal-safe calls only (see
         // `run_slirp4netns_anchor`) and never returns.
         match unsafe { fork() } {
             Ok(ForkResult::Child) => {
                 // SAFETY: this is the child of the fork.
                 unsafe {
-                    run_slirp4netns_anchor(
-                        launcher,
-                        netns_fd,
-                        userns_fd,
-                        nest_user_ns,
-                        report_write,
-                    )
+                    run_slirp4netns_anchor(launcher, netns_fd, userns_fd, identity, report_write)
                 }
             }
             Ok(ForkResult::Parent { child }) => {
@@ -881,7 +1066,19 @@ impl Slirp4netnsAnchor {
                     read_with_deadline(report_read, &mut report, SLIRP4NETNS_READY_TIMEOUT);
                 let _ = close(report_read);
                 match reported.map(|n| (n, AnchorStep::parse(&report))) {
-                    Ok((AnchorStep::REPORT_LEN, Some((AnchorStep::Ready, _)))) => Ok(anchor),
+                    Ok((AnchorStep::REPORT_LEN, Some((AnchorStep::Ready, _)))) => {
+                        if let Slirp4netnsIdentity::Nobody { uid, gid } = identity {
+                            // On failure the anchor is dropped: killed.
+                            map_anchor_user_ns(anchor.pid, uid, gid).map_err(|e| {
+                                Error::Execution(format!(
+                                    "slirp4netns's anchor process could not have nobody \
+                                     ({uid}:{gid}) mapped to root in its user namespace: {e}; \
+                                     refusing to run the command with internet access"
+                                ))
+                            })?;
+                        }
+                        Ok(anchor)
+                    }
                     Ok((AnchorStep::REPORT_LEN, Some((step, errno)))) => {
                         Err(Error::Execution(format!(
                             "slirp4netns's anchor process {}: {}; refusing to run the command \
@@ -934,12 +1131,12 @@ unsafe fn run_slirp4netns_anchor(
     launcher: Pid,
     netns_fd: std::os::unix::io::RawFd,
     userns_fd: std::os::unix::io::RawFd,
-    nest_user_ns: bool,
+    identity: Slirp4netnsIdentity,
     report: std::os::unix::io::RawFd,
 ) -> ! {
     use nix::libc;
     // SAFETY: the caller is the child of a fork.
-    let outcome = unsafe { set_up_slirp4netns_anchor(launcher, netns_fd, userns_fd, nest_user_ns) };
+    let outcome = unsafe { set_up_slirp4netns_anchor(launcher, netns_fd, userns_fd, identity) };
     let (step, errno) = outcome.err().unwrap_or((AnchorStep::Ready, 0));
     let record = step.report(errno);
     // SAFETY: `record` is valid for its length; `report` is the pipe's
@@ -978,7 +1175,7 @@ unsafe fn set_up_slirp4netns_anchor(
     launcher: Pid,
     netns_fd: std::os::unix::io::RawFd,
     userns_fd: std::os::unix::io::RawFd,
-    nest_user_ns: bool,
+    identity: Slirp4netnsIdentity,
 ) -> std::result::Result<(), (AnchorStep, i32)> {
     use nix::libc;
     let failed = |step: AnchorStep| {
@@ -996,6 +1193,63 @@ unsafe fn set_up_slirp4netns_anchor(
         if libc::getppid() != launcher.as_raw() {
             return Err((AnchorStep::ParentDeath, libc::ESRCH));
         }
+        if let Slirp4netnsIdentity::Nobody { uid, .. } = identity {
+            // A root launch's (#561): root may enter the network namespace
+            // from where it is.
+            if libc::setns(netns_fd, libc::CLONE_NEWNET) != 0 {
+                return failed(AnchorStep::EnterNetNs);
+            }
+            // The user namespace slirp4netns enters is a child of the
+            // launcher's, for the launcher to map nobody to root in it (see
+            // `Slirp4netnsAnchor::start`), and nobody owns it: a process that
+            // enters a user namespace another uid owns loses its parent-death
+            // signal (`commit_creds`), which slirp4netns must keep. A user
+            // namespace's owner is its creator's effective uid, so the
+            // anchor takes nobody's as its effective uid only: its real and
+            // saved uids stay root's, which keeps its permitted capabilities,
+            // and `CAP_SYS_ADMIN`, raised again, makes the creation a
+            // privileged one (no unprivileged user namespaces needed). It is
+            // a copy of the launcher: not dumpable first, so that nobody may
+            // not read it (ptrace(2), "Ptrace access mode checking").
+            if libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong, 0, 0, 0) != 0 {
+                return failed(AnchorStep::Nobody);
+            }
+            if libc::syscall(libc::SYS_setresuid, libc::uid_t::MAX, uid, libc::uid_t::MAX) != 0 {
+                return failed(AnchorStep::Nobody);
+            }
+            let sys_admin = 1u32 << 21; // CAP_SYS_ADMIN, in the first word
+            let mut header = CapHeader {
+                version: 0x2008_0522, // _LINUX_CAPABILITY_VERSION_3
+                pid: 0,
+            };
+            let data = [
+                CapData {
+                    effective: sys_admin,
+                    permitted: sys_admin,
+                    inheritable: 0,
+                },
+                CapData::default(),
+            ];
+            if libc::syscall(
+                libc::SYS_capset,
+                &mut header as *mut CapHeader,
+                data.as_ptr(),
+            ) != 0
+            {
+                return failed(AnchorStep::Nobody);
+            }
+            if libc::unshare(libc::CLONE_NEWUSER) != 0 {
+                return failed(AnchorStep::NewUserNs);
+            }
+            // The change of effective uid cleared the parent-death signal.
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                return failed(AnchorStep::ParentDeath);
+            }
+            if libc::getppid() != launcher.as_raw() {
+                return Err((AnchorStep::ParentDeath, libc::ESRCH));
+            }
+            return Ok(());
+        }
         // The sandbox's user namespace first: it owns the network namespace,
         // and the launcher's ids own it. A process cannot enter the user
         // namespace it is in (`EINVAL`), which is the case of a launcher
@@ -1006,7 +1260,8 @@ unsafe fn set_up_slirp4netns_anchor(
         if libc::setns(netns_fd, libc::CLONE_NEWNET) != 0 {
             return failed(AnchorStep::EnterNetNs);
         }
-        if !nest_user_ns {
+        // slirp4netns skips its user namespace step when it runs as root.
+        if identity == Slirp4netnsIdentity::NamespaceRoot {
             return Ok(());
         }
         // The ids the kernel lets an unprivileged process map in a user
@@ -5098,11 +5353,18 @@ impl ProcessManager {
     ///
     /// slirp4netns therefore runs in PID mode on a [`Slirp4netnsAnchor`]: a
     /// process in the sandbox's network namespace and in a user namespace of
-    /// its own, nested in the sandbox's, that maps the caller's ids to root.
-    /// `--userns-path` names the sandbox's user namespace for the tap helper,
-    /// which needs it to enter the network namespace. A root caller's
-    /// slirp4netns does its sandbox step where it is (it needs no namespace
-    /// for it), dropping its capabilities.
+    /// its own that maps slirp4netns's ids to root. `--userns-path` names the
+    /// sandbox's user namespace for the tap helper, which needs it to enter
+    /// the network namespace.
+    ///
+    /// A root caller's slirp4netns runs as nobody (#561; see
+    /// [`slirp4netns_identity`]): it becomes nobody before its exec, keeping
+    /// `CAP_SYS_ADMIN` and `CAP_SYS_PTRACE` in its ambient set to reach the
+    /// root-owned namespaces, and loses both when it enters the anchor's user
+    /// namespace, before its sandbox step. A root caller whose namespace does
+    /// not map nobody gets no internet access. The root of a namespace whose
+    /// root is a user's runs it as that root, which skips its user namespace
+    /// step.
     ///
     /// slirp4netns reports ready on `--ready-fd` after its sandbox and
     /// seccomp steps, so it holds the anchor's namespaces itself by then, and
@@ -5139,7 +5401,13 @@ impl ProcessManager {
             netns_fd,
             userns_fd
         );
-        let anchor = Slirp4netnsAnchor::start(netns_fd, userns_fd)?;
+        // Who slirp4netns runs as (#561): never root.
+        let identity = slirp4netns_identity(
+            nix::unistd::geteuid().as_raw(),
+            &std::fs::read_to_string("/proc/self/uid_map").unwrap_or_default(),
+            &std::fs::read_to_string("/proc/self/gid_map").unwrap_or_default(),
+        )?;
+        let anchor = Slirp4netnsAnchor::start(netns_fd, userns_fd, identity)?;
         // `--ready-fd`: close-on-exec, so that no concurrent launch's child
         // holds it open; only slirp4netns inherits it (cleared below).
         let (ready_read, ready_write) = pipe2(OFlag::O_CLOEXEC).map_err(|e| {
@@ -5170,6 +5438,13 @@ impl ProcessManager {
         // SAFETY: `inherit_only` is async-signal-safe.
         unsafe {
             command.pre_exec(move || slirp4netns_confinement::inherit_only(&inherited, fd_limit));
+        }
+        if let Slirp4netnsIdentity::Nobody { uid, gid } = identity {
+            // Before the parent-death signal below: a change of ids clears it.
+            // SAFETY: `become_slirp4netns_nobody` is async-signal-safe.
+            unsafe {
+                command.pre_exec(move || become_slirp4netns_nobody(uid, gid));
+            }
         }
         if self.launch_options.die_with_parent {
             // slirp4netns is this launcher's child, not the namespace's, so the
@@ -6368,5 +6643,107 @@ mod host_reach_admission_tests {
             .with_egress_allowlist_networks(vec![range("10.9.8.0/24")])
             .host_reach_policy();
         assert_eq!(allowlisted.check(at("10.9.8.7:80"), Transport::Tcp), Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod slirp4netns_identity_tests {
+    //! Who a launch's slirp4netns runs as (audit #561; see
+    //! `slirp4netns_identity`). The real launches are in
+    //! `tests/slirp4netns_hardening_e2e.rs`.
+    use super::{Slirp4netnsIdentity, id_map_parent, slirp4netns_identity};
+
+    /// The initial user namespace's maps, as `/proc/self/uid_map` prints them.
+    const INITIAL: &str = "         0          0 4294967295\n";
+    const NOBODY: Slirp4netnsIdentity = Slirp4netnsIdentity::Nobody {
+        uid: 65534,
+        gid: 65534,
+    };
+
+    #[test]
+    fn slirp4netns_of_a_root_launch_runs_as_nobody() {
+        assert_eq!(slirp4netns_identity(0, INITIAL, INITIAL).ok(), Some(NOBODY));
+        // A namespace that maps root to root and nobody to a user outside.
+        let mapped = "0 0 1\n65534 165534 1\n";
+        assert_eq!(slirp4netns_identity(0, mapped, mapped).ok(), Some(NOBODY));
+    }
+
+    /// The control: a user's launch runs slirp4netns as the user, whatever
+    /// its namespace maps.
+    #[test]
+    fn slirp4netns_of_a_users_launch_runs_as_the_user() {
+        for euid in [1, 1000, 65534] {
+            for map in [INITIAL, "0 1000 1\n", "", "garbage"] {
+                assert_eq!(
+                    slirp4netns_identity(euid, map, map).ok(),
+                    Some(Slirp4netnsIdentity::Launcher),
+                    "euid {euid}, map {map:?}"
+                );
+            }
+        }
+    }
+
+    /// The root of a namespace whose root is a user outside it (what
+    /// `unshare --map-root-user` makes for a user) runs slirp4netns as that
+    /// root, which is the user.
+    #[test]
+    fn slirp4netns_of_a_namespace_root_that_is_a_user_runs_as_that_root() {
+        for map in ["0 1000 1\n", "0 100000 65536\n", "1 0 1\n0 1000 1\n"] {
+            assert_eq!(
+                slirp4netns_identity(0, map, map).ok(),
+                Some(Slirp4netnsIdentity::NamespaceRoot),
+                "map {map:?}"
+            );
+        }
+    }
+
+    /// Root, with no nobody to become: no internet access rather than a
+    /// root slirp4netns.
+    #[test]
+    fn slirp4netns_of_a_root_launch_without_nobody_is_refused() {
+        let cases = [
+            // `unshare --map-root-user` run by root.
+            ("0 0 1\n", "0 0 1\n"),
+            // Unreadable maps.
+            ("", ""),
+            // nobody mapped by one map only.
+            (INITIAL, "0 0 1\n"),
+            ("0 0 1\n", INITIAL),
+            // nobody is root outside (uid or gid).
+            ("0 0 1\n65534 0 1\n", INITIAL),
+            (INITIAL, "0 0 1\n65534 0 1\n"),
+        ];
+        for (uid_map, gid_map) in cases {
+            let refused = slirp4netns_identity(0, uid_map, gid_map)
+                .expect_err("a root slirp4netns must be refused")
+                .to_string();
+            assert!(
+                refused.contains("would run as root")
+                    && refused.contains("refusing to run the command with internet access"),
+                "uid_map {uid_map:?}, gid_map {gid_map:?}: {refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn id_map_parent_reads_the_lines_of_a_map() {
+        assert_eq!(id_map_parent(INITIAL, 0), Some(0));
+        assert_eq!(id_map_parent(INITIAL, 65534), Some(65534));
+        assert_eq!(id_map_parent(INITIAL, u32::MAX - 1), Some(u32::MAX - 1));
+        let map = "0 1000 1\n1 100000 65536\n";
+        assert_eq!(id_map_parent(map, 0), Some(1000));
+        assert_eq!(id_map_parent(map, 1), Some(100_000));
+        assert_eq!(id_map_parent(map, 65534), Some(165_533));
+        assert_eq!(id_map_parent(map, 65536), Some(165_535));
+        assert_eq!(id_map_parent(map, 65537), None, "past the last range");
+        assert_eq!(id_map_parent("", 0), None);
+        assert_eq!(id_map_parent("0 0\n", 0), None, "a short line");
+        assert_eq!(id_map_parent("x 0 1\n", 0), None, "not a number");
+        assert_eq!(id_map_parent("0 0 0\n", 0), None, "an empty range");
+        assert_eq!(
+            id_map_parent("0 4294967295 2\n", 1),
+            None,
+            "past the parent's last id"
+        );
     }
 }
