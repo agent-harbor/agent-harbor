@@ -1098,6 +1098,8 @@ struct Confinement {
     groups: String,
     /// `CapAmb:`: its ambient capabilities.
     cap_amb: String,
+    /// `/proc/<pid>/cmdline`: its arguments, `argv[0]` first.
+    args: Vec<String>,
     /// `/proc/<pid>/mountinfo`, to compare with this process's own.
     mountinfo: String,
 }
@@ -1147,6 +1149,14 @@ fn slirp4netns_children_of(me: u32) -> Vec<(u32, Confinement)> {
                     gids: ids("Gid:"),
                     groups: field("Groups:").unwrap_or_default(),
                     cap_amb: field("CapAmb:").unwrap_or_default(),
+                    args: std::fs::read(format!("/proc/{pid}/cmdline"))
+                        .map(|raw| {
+                            raw.split(|byte| *byte == 0)
+                                .filter(|arg| !arg.is_empty())
+                                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                     mountinfo,
                 },
             ))
@@ -1222,17 +1232,21 @@ fn slirp4netns_real_launch_runs_confined() {
             });
             let watcher = scope.spawn(|| {
                 let mut last = None;
-                // Every sighting with a root uid (#561).
+                // Every sighting of the slirp4netns that serves the sandbox
+                // (the one given `--ready-fd`) with a root uid (#561). The
+                // launch's `--help` and `--version` probes before it run as
+                // the launcher: they read their arguments only, no packet.
                 let mut as_root = Vec::new();
+                let serving = |seen: &Confinement| seen.args.iter().any(|a| a == "--ready-fd");
                 while !done.load(Ordering::SeqCst) {
                     let children = slirp4netns_children();
                     as_root.extend(
                         children
                             .iter()
-                            .filter(|(_, seen)| seen.uids.contains(&0))
+                            .filter(|(_, seen)| serving(seen) && seen.uids.contains(&0))
                             .map(|(pid, seen)| (*pid, seen.uids.clone())),
                     );
-                    if let Some(seen) = children.into_iter().next() {
+                    if let Some(seen) = children.into_iter().find(|(_, seen)| serving(seen)) {
                         last = Some(seen);
                     }
                     std::thread::sleep(Duration::from_millis(50));
