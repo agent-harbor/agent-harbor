@@ -24,7 +24,11 @@
 //! - on Linux and macOS, the daemon's own endpoints in each state root
 //!   ([`DAEMON_ENDPOINT_FILE_NAMES`]: `daemon.sock`, `acp.sock`, `server.pid`,
 //!   since 2026-11-25, SDS1's note of that date; the Background Process's
-//!   `ah-background.sock` and `ah-background.lock` since 2026-11-27).
+//!   `ah-background.sock` and `ah-background.lock` since 2026-11-27);
+//! - the desktop's voice capture folder (`voice-captures/` in Agent Harbor's
+//!   directory of the user's cache directory, at each location
+//!   [`crate::voice_captures::voice_capture_dirs`] names; #649), which holds
+//!   the recorded clips the desktop keeps.
 //!
 //! The set names **entries** inside Agent Harbor's directories rather than the
 //! directories themselves. The directories also hold things a sandboxed session
@@ -46,6 +50,7 @@
 //! | daemon data (`Database::default_daemon_path`, recordings) | `$XDG_DATA_HOME/agent-harbor` or `~/.local/share/agent-harbor` | `~/Library/Application Support/agent-harbor` | `%APPDATA%\agent-harbor` |
 //! | credentials (`CredentialsConfig::storage_dir`) | `$XDG_CONFIG_HOME/agent-harbor/credentials` or `~/.config/agent-harbor/credentials` | the same, and `~/Library/Application Support/agent-harbor/credentials` | the same, and `%APPDATA%\agent-harbor\credentials` |
 //! | user configuration (`config_core::paths::resolve_user_config_path`) | `$XDG_CONFIG_HOME/agent-harbor` or `~/.config/agent-harbor` | the same, and `~/Library/Application Support/agent-harbor` | the same, `%HOME%\.config\agent-harbor`, and `%APPDATA%\agent-harbor` |
+//! | voice captures (`ah_background::audio::audio_capture_dir`; only `voice-captures/` is hidden) | `$XDG_CACHE_HOME/agent-harbor` and `~/.cache/agent-harbor` | `~/Library/Caches/agent-harbor` | `%LOCALAPPDATA%\agent-harbor` and `%USERPROFILE%\AppData\Local\agent-harbor` |
 //!
 //! `AH_HOME` adds a root (and `AH_HOME/credentials`, and is a user
 //! configuration directory); `AH_USER_CONFIG_LOCATION` adds the directory of
@@ -641,6 +646,11 @@ pub fn agent_harbor_sensitive_paths(platform: StatePlatform, env: EnvLookup<'_>)
     for path in roots.explicit_paths {
         push_unique(&mut out, path);
     }
+    // #649: the desktop's voice capture folder, in the cache directory
+    // rather than in a state root, so no rule above names it.
+    for dir in crate::voice_captures::voice_capture_dirs(platform, env) {
+        push_unique(&mut out, dir);
+    }
     out
 }
 
@@ -1166,6 +1176,169 @@ mod tests {
                 set.contains(&expected),
                 "missing {}: {set:?}",
                 expected.display()
+            );
+        }
+    }
+
+    /// The voice capture folders (#649) that `set` names, in its order.
+    fn voice_capture_folders(set: &[PathBuf]) -> Vec<PathBuf> {
+        set.iter().filter(|path| path.ends_with("voice-captures")).cloned().collect()
+    }
+
+    /// The two hide sets a launch on `platform` builds from `pairs`: the
+    /// filesystem-free one, and the host set every backend hides.
+    fn hide_sets(platform: StatePlatform, pairs: &[(&str, &str)]) -> [Vec<PathBuf>; 2] {
+        let env = env_of(pairs);
+        let lookup = |key: &str| env.get(key).cloned();
+        [
+            agent_harbor_sensitive_paths(platform, &lookup),
+            agent_harbor_sensitive_paths_on_host(platform, &lookup),
+        ]
+    }
+
+    /// No path of `set` is any of `visible` or an ancestor of one: hiding
+    /// the voice capture folder hides neither the cache directory it is in
+    /// nor Agent Harbor's other entries there.
+    fn assert_stays_visible(set: &[PathBuf], visible: &[PathBuf]) {
+        for path in visible {
+            assert!(
+                !set.iter().any(|hidden| path.starts_with(hidden)),
+                "{} must stay visible: {set:?}",
+                path.display()
+            );
+        }
+    }
+
+    /// #649: every Linux sandbox hides the desktop's voice capture folder,
+    /// `dirs::cache_dir()/agent-harbor/voice-captures`, where a sandboxed
+    /// agent of the same user could otherwise read every kept clip. With
+    /// `XDG_CACHE_HOME` set it names that location and the default one,
+    /// since the desktop launcher may not see the variable a shell exports.
+    /// The cache directory and the LLM request capture root, whose CA copy
+    /// the agent reads, stay visible.
+    #[test]
+    fn linux_hides_the_voice_capture_folder() {
+        let default = PathBuf::from("/home/u/.cache/agent-harbor/voice-captures");
+        for set in hide_sets(StatePlatform::Linux, &[("HOME", "/home/u")]) {
+            assert_eq!(
+                voice_capture_folders(&set),
+                std::slice::from_ref(&default),
+                "{set:?}"
+            );
+            assert_stays_visible(
+                &set,
+                &[
+                    PathBuf::from("/home/u/.cache"),
+                    PathBuf::from("/home/u/.cache/agent-harbor"),
+                    PathBuf::from("/home/u/.cache/agent-harbor/request-capture"),
+                ],
+            );
+        }
+        for set in hide_sets(
+            StatePlatform::Linux,
+            &[("HOME", "/home/u"), ("XDG_CACHE_HOME", "/xc")],
+        ) {
+            assert_eq!(
+                voice_capture_folders(&set),
+                [
+                    PathBuf::from("/xc/agent-harbor/voice-captures"),
+                    default.clone()
+                ],
+                "{set:?}"
+            );
+            assert_stays_visible(
+                &set,
+                &[
+                    PathBuf::from("/xc"),
+                    PathBuf::from("/xc/agent-harbor/request-capture"),
+                ],
+            );
+        }
+        // A relative `XDG_CACHE_HOME` names no folder; `dirs` ignores it too.
+        for set in hide_sets(
+            StatePlatform::Linux,
+            &[("HOME", "/home/u"), ("XDG_CACHE_HOME", "xc")],
+        ) {
+            assert_eq!(
+                voice_capture_folders(&set),
+                std::slice::from_ref(&default),
+                "{set:?}"
+            );
+        }
+    }
+
+    /// #649: every macOS sandbox (the Seatbelt deny rules) hides the voice
+    /// capture folder in `~/Library/Caches`; `dirs` reads no
+    /// `XDG_CACHE_HOME` there. The caches, the LLM request capture root and
+    /// the snapshot daemon's sockets (`run/`) stay visible.
+    #[test]
+    fn macos_hides_the_voice_capture_folder() {
+        for set in hide_sets(
+            StatePlatform::MacOs,
+            &[("HOME", "/Users/u"), ("XDG_CACHE_HOME", "/xc")],
+        ) {
+            assert_eq!(
+                voice_capture_folders(&set),
+                [PathBuf::from(
+                    "/Users/u/Library/Caches/agent-harbor/voice-captures"
+                )],
+                "{set:?}"
+            );
+            assert_stays_visible(
+                &set,
+                &[
+                    PathBuf::from("/Users/u/Library/Caches"),
+                    PathBuf::from("/Users/u/Library/Caches/agent-harbor"),
+                    PathBuf::from("/Users/u/Library/Caches/agent-harbor/request-capture"),
+                    PathBuf::from("/Users/u/Library/Caches/agent-harbor/run"),
+                ],
+            );
+        }
+    }
+
+    /// #649: every Windows sandbox (the AgentHarborFS blacklist) hides the
+    /// voice capture folder in the `LocalAppData` known folder, through
+    /// `%LOCALAPPDATA%` and at the folder's default location under
+    /// `%USERPROFILE%` (one path on Windows; this host may spell them
+    /// apart). `%LOCALAPPDATA%`, the state root in it and the LLM request
+    /// capture root under `%TEMP%` stay visible.
+    #[test]
+    fn windows_hides_the_voice_capture_folder() {
+        let local = PathBuf::from(r"C:\Users\u\AppData\Local");
+        let in_local = local.join("agent-harbor").join("voice-captures");
+        let in_profile = PathBuf::from(r"C:\Users\u")
+            .join("AppData")
+            .join("Local")
+            .join("agent-harbor")
+            .join("voice-captures");
+        let mut both = vec![in_local.clone()];
+        if in_profile != in_local {
+            both.push(in_profile.clone());
+        }
+        for set in hide_sets(
+            StatePlatform::Windows,
+            &[
+                ("USERPROFILE", r"C:\Users\u"),
+                ("LOCALAPPDATA", r"C:\Users\u\AppData\Local"),
+                ("APPDATA", r"C:\Users\u\AppData\Roaming"),
+            ],
+        ) {
+            assert_eq!(voice_capture_folders(&set), both, "{set:?}");
+            assert_stays_visible(
+                &set,
+                &[
+                    local.clone(),
+                    local.join("agent-harbor"),
+                    local.join("Temp").join("agent-harbor").join("request-capture"),
+                ],
+            );
+        }
+        // Without `LOCALAPPDATA` the known folder is still where it defaults.
+        for set in hide_sets(StatePlatform::Windows, &[("USERPROFILE", r"C:\Users\u")]) {
+            assert_eq!(
+                voice_capture_folders(&set),
+                std::slice::from_ref(&in_profile),
+                "{set:?}"
             );
         }
     }

@@ -650,6 +650,25 @@ network, what the source's LLM governance narrows. ☐ Not built (SDS29 in the
   `agent_harbor_sensitive_paths_on_host`; the list is in
   [Local-Sandboxing-on-Linux.md § 5.2](Sandboxing/Local-Sandboxing-on-Linux.md).
   Wording agent-proposed, needs the SDS owner's acknowledgement.)_
+- The desktop's voice capture folder, `voice-captures/` in Agent Harbor's
+  directory of the user's cache directory, on every platform and at every
+  location the capturing process could resolve (on Linux
+  `$XDG_CACHE_HOME/agent-harbor/voice-captures` and
+  `~/.cache/agent-harbor/voice-captures`; on macOS
+  `~/Library/Caches/agent-harbor/voice-captures`; on Windows
+  `%LOCALAPPDATA%\agent-harbor\voice-captures` and
+  `%USERPROFILE%\AppData\Local\agent-harbor\voice-captures`), hidden whole.
+  It holds the clips the desktop's hold-to-talk and always-on listener keep
+  (a clip whose transcription failed, for a retry, and with `save_audio` the
+  transcribed and sent ones): recordings of the user's voice that a
+  sandboxed agent of the same user could otherwise read. The cache directory
+  and Agent Harbor's other entries in it (a session's LLM request capture
+  directory) stay visible. On Linux, as for the other entries outside the
+  state roots, only a folder that exists when the sandbox starts is covered:
+  one the desktop creates during the session stays visible to it. _(#649; in
+  the same set, `crates/ah-domain-types/src/voice_captures.rs`, joined in
+  `agent_harbor_sensitive_paths`. Wording agent-proposed, needs the SDS
+  owner's acknowledgement.)_
 
 The daemon's loopback port is reachable from a session only through the
 session's capability token. On Linux this is the existing per-port exception.
