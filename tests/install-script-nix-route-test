@@ -231,7 +231,7 @@ for mode in "" --native --auto; do
   check() {
     expect_rc "$1" 0
     expect_no_changes "$1"
-    expect_contains "$1" "$out" "sudo apt-get install -y agent-harbor tmux"
+    expect_contains "$1" "$out" "sudo apt-get install -y agent-harbor-archive-keyring agent-harbor tmux"
     expect_lacks "$1" "$calls" "nix"
     expect_lacks "$1" "$out" "Nix route"
     expect_lacks "$1" "$out" "Choose Installation Method"
@@ -248,7 +248,7 @@ for mode in "" --auto; do
   ISH_ENV=(USER=alice)
   check() {
     expect_rc "$1" 0
-    expect_contains "$1" "$calls" "MUT apt-get install -y agent-harbor tmux"
+    expect_contains "$1" "$calls" "MUT apt-get install -y agent-harbor-archive-keyring agent-harbor tmux"
     expect_contains "$1" "$calls" "RUN ah --version"
     expect_lacks "$1" "$calls" "nix"
     uninstall "$ubuntu_nix_bin"

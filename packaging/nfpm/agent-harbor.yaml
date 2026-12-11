@@ -92,6 +92,12 @@ priority: 'optional'
 # agent-harbor and its components always move together and no relation
 # between Agent Harbor's packages is unversioned.
 #
+# In the .deb and .rpm, agent-harbor also depends on agent-harbor-archive-keyring
+# at its own version: the package that owns the repositories' signing keys on
+# the host (specs/Packaging.md § "The release key and its keyring package"),
+# so a changed key set reaches every installed host by an ordinary upgrade.
+# The Arch and apk packages do not: those repositories are not signed with it.
+#
 # The default list is the Debian one; rpm, Arch and apk replace it whole.
 # Debian names carry the `t64` alternative, the 64-bit time_t renames of
 # Ubuntu 24.04 and Debian 13 (https://wiki.debian.org/ReleaseGoals/64bit-time).
@@ -99,6 +105,7 @@ depends:
   - tmux
   - agent-harbor-fs (= ${VERSION}-1)
   - agent-harbor-ai-tools (= ${VERSION}-1)
+  - agent-harbor-archive-keyring (= ${VERSION}-1)
   - libglib2.0-0t64 | libglib2.0-0
   - libnss3
   - libnspr4
@@ -184,6 +191,7 @@ overrides:
       - tmux
       - agent-harbor-fs = ${VERSION}-1
       - agent-harbor-ai-tools = ${VERSION}-1
+      - agent-harbor-archive-keyring = ${VERSION}-1
       # Soname capabilities, which every RPM distribution resolves without
       # name tables (https://rpm-software-management.github.io/rpm/manual/dependencies.html).
       - libglib-2.0.so.0()(64bit)
