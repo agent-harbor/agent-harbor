@@ -28,6 +28,8 @@ WorkingDirectory=%h/ah/land-queue/agent-harbor
 # "A registration binds a reviewed sha"). Registered tips land without a bound
 # review; the queue logs a WARNING at start and land-status shows REVIEW NOT
 # REQUIRED. Removing it stops every registration that has no review bound.
+# The transition flag expires 2027-01-08 (operator Q-118-LANDQ = B, 2026-12-11):
+# remove --no-require-review then.
 ExecStart=/usr/bin/env direnv exec . python3 scripts/land_queue.py run --checkout . --store ../.repro/records --state-dir %h/.local/state/agent-harbor-land-queue --metrics %h/.local/state/node-exporter-textfile/agent_harbor_landing_queue.prom --gate-lease-width 4:4 --gate-lease-memory 22GiB --remote-notify "%h/.local/bin/fleet-campaign send {host} {window} {message}" --no-require-review
 # The gate host (nixos-ci-bare-004, 32 cores, 31 GB, policy §8). At 32 jobs
 # a gate ran two 4.5 GB clippy-drivers beside cargo, the service reached
