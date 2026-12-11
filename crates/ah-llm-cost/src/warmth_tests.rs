@@ -1538,3 +1538,72 @@ fn test_warmth_agent_report_outranks_every_other_source() {
         "the anchor is the deadline less the lifetime"
     );
 }
+
+/// `expiring` starts only once LESS than the reach margin is left: with
+/// exactly the margin left the cache still reads `warm`, and from the next
+/// instant `expiring` (`deadline_state`: "`expiring` while less than the
+/// reach margin ... is left, `warm` before"; `specs/Inbox-Prioritization.md`
+/// § "Cache Warmth": "the deadline is ahead, but by less than the reach
+/// margin", and § "Order": "An item whose cache has less time left than the
+/// reach margin is `expiring`"). The inbox's cache boost lasts until
+/// `deadline - margin`, so the state it re-reads there is still `warm`. The
+/// same boundary holds for both automatic margins, a configured one, and
+/// through the estimate.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Inbox-Prioritization.md#cache-warmth
+/// @spec specs/Inbox-Prioritization.md#order
+#[test]
+fn expiring_starts_only_once_less_than_the_reach_margin_is_left() {
+    let instant = Duration::milliseconds(1);
+    // A 5-minute cache (60 s margin), a 1-hour cache (3 minutes) and a 1-hour
+    // cache under a configured 30 s margin, each written at t = 0.
+    for (lifetime, margin, deadline, margin_secs) in [
+        (300, ReachMargin::Auto, t(300), 60),
+        (3_600, ReachMargin::Auto, t(3_600), 180),
+        (3_600, ReachMargin::Fixed(30), t(3_600), 30),
+    ] {
+        let state = |now| deadline_state(deadline, lifetime, margin, now);
+        let edge = deadline - Duration::seconds(margin_secs);
+        let case = format!("a {lifetime} s cache under {margin:?}");
+        assert_eq!(state(edge - instant), WarmthState::Warm, "{case}");
+        assert_eq!(
+            state(edge),
+            WarmthState::Warm,
+            "{case}: exactly the margin left"
+        );
+        assert_eq!(state(edge + instant), WarmthState::Expiring, "{case}");
+        assert_eq!(state(deadline - instant), WarmthState::Expiring, "{case}");
+        assert_eq!(state(deadline), WarmthState::Cold, "{case}");
+    }
+
+    // Through the estimate: a 5-minute Claude API turn at t = 0 expires at
+    // t = 300, with 60 s of margin.
+    let mut encoder = ObservationEncoder::new("edge");
+    let body = anthropic_body("claude-sonnet-4-5", "main system prompt", None);
+    let session = SessionObservations {
+        context: context(
+            "api.anthropic.com",
+            None,
+            Some(AuthMode::ApiKey),
+            PlanState::Unknown,
+        ),
+        requests: vec![captured(
+            &mut encoder,
+            t(0),
+            true,
+            UsageDialect::AnthropicMessages,
+            &body,
+            written(UsageDialect::AnthropicMessages, 300, PREFIX),
+        )],
+        ..SessionObservations::default()
+    };
+    let (catalog, prices) = (catalog(), prices());
+    let at_edge = warmth(&session, &catalog, &prices, t(240));
+    assert_eq!(at_edge.deadline, Some(t(300)));
+    assert_eq!(at_edge.state, WarmthState::Warm, "exactly 60 s left");
+    assert_eq!(
+        warmth(&session, &catalog, &prices, t(240) + instant).state,
+        WarmthState::Expiring
+    );
+}

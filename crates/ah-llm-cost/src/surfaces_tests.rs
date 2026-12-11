@@ -436,3 +436,85 @@ fn test_surface_model_id_drops_what_names_no_other_model() {
         "two models at one effort are two models"
     );
 }
+
+/// A dimension one rule leaves unset matches anything, so it overlaps the same
+/// dimension of a rule that sets it, in either order: a row for one xAI model
+/// family beside a row for every model on the xAI host, or a Grok Build row
+/// for every host beside that row, would put one session on two surfaces, and
+/// the loader refuses the catalog, naming both rows
+/// (`specs/Inbox-Prioritization.md` § "Surface identification": "a session is
+/// on at most one surface"). Rows whose model globs share no model load, and
+/// each identifies its own sessions.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Inbox-Prioritization.md#surface-identification
+#[test]
+fn a_dimension_one_rule_leaves_unset_overlaps_the_rule_that_sets_it() {
+    let catalog = |first_rule: &str, second_rule: &str| {
+        format!(
+            r#"schema_version = 1
+version = "t"
+[[surface]]
+id = "first"
+surface = "First"
+mechanism = "implicit-prefix"
+default_lifetime_secs = 300
+expiry = "sliding"
+timer_class = "learned"
+cost = "tokens"
+fork_keep_warm = "unknown"
+evidence = ["x#y"]
+[[surface.match]]
+{first_rule}
+[[surface]]
+id = "second"
+surface = "Second"
+mechanism = "implicit-prefix"
+default_lifetime_secs = 300
+expiry = "sliding"
+timer_class = "learned"
+cost = "tokens"
+fork_keep_warm = "unknown"
+evidence = ["x#y"]
+[[surface.match]]
+{second_rule}
+"#
+        )
+    };
+    let every_xai_model = r#"hosts = ["api.x.ai"]"#;
+    let grok_code = "hosts = [\"api.x.ai\"]\nmodels = [\"grok-code-*\"]";
+    let grok_4 = "hosts = [\"api.x.ai\"]\nmodels = [\"grok-4*\"]";
+    let grok_build_on_every_host = r#"agents = ["grok"]"#;
+    for (first_rule, second_rule, unset) in [
+        (every_xai_model, grok_code, "models"),
+        (grok_code, every_xai_model, "models"),
+        (grok_build_on_every_host, every_xai_model, "hosts"),
+        (every_xai_model, grok_build_on_every_host, "hosts"),
+    ] {
+        let loaded = SurfaceCatalog::from_toml_str(&catalog(first_rule, second_rule));
+        assert!(
+            matches!(
+                &loaded,
+                Err(SurfaceCatalogError::Overlap { first, second, .. })
+                    if first.as_str() == "first" && second.as_str() == "second"
+            ),
+            "one rule leaves {unset} unset and the other sets them: {loaded:?}"
+        );
+    }
+
+    // Acceptance twin: two model families no model belongs to both of.
+    let loaded = SurfaceCatalog::from_toml_str(&catalog(grok_code, grok_4))
+        .expect("disjoint model families load");
+    let id = |model: &str| {
+        let key = SurfaceKey {
+            host: "api.x.ai".into(),
+            model: model.into(),
+            agent: Some(AgentSoftware::Grok),
+            ..SurfaceKey::default()
+        };
+        loaded.identify(&key).map(|found| found.row.id.0.clone())
+    };
+    assert_eq!(id("grok-code-fast-1").as_deref(), Some("first"));
+    assert_eq!(id("grok-4-fast").as_deref(), Some("second"));
+    assert_eq!(id("grok-3-mini"), None);
+}
