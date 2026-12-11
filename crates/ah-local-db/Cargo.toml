@@ -104,6 +104,12 @@ ah-connectivity = { workspace = true }
 # chosen by it. `ah-credentials` depends on this crate; a dev-dependency cycle
 # is permitted and no type of this crate crosses into it.
 ah-credentials = { workspace = true }
+# FBAL-M4: the remedy store's tests change records through the balance
+# model's lifecycle (`ah_fleet_balance::remedies::lifecycle::apply`), as the
+# server does. Production code takes the change as a closure
+# (`FleetRemedies::modify`), so this crate's normal dependencies do not
+# include the model.
+ah-fleet-balance = { workspace = true }
 # Spend Circuit-Breakers M2: the ledger test prices its turns with the real
 # usage normaliser and built-in price table. Dev-only: the library takes the
 # cost as an argument, so neither this crate's normal dependencies nor the

@@ -3280,6 +3280,7 @@ dependencies = [
  "ah-credentials",
  "ah-db-migrations",
  "ah-domain-types",
+ "ah-fleet-balance",
  "ah-foreign-sqlite",
  "ah-llm-cost",
  "ah-proc-contain",

@@ -448,7 +448,9 @@ pub enum IngestCaller {
 /// too: the snapshot's account rows and its `perishable` entries name the
 /// accounts the account limits store holds, with their verdicts. Without this
 /// a single-user daemon with no REST credential would serve them to any local
-/// process. The rest of `/api/v1/fleet/…` is not a data endpoint.
+/// process. The remedies (`/api/v1/fleet/remedies[/…]`, FBAL-M4) are a data
+/// endpoint of the same source for every method: the list, one record and
+/// its dismissal. The rest of `/api/v1/fleet/…` is not a data endpoint.
 ///
 /// The session search's reads (`GET`, `HEAD` of [`SESSION_SEARCH_PATH`] and of
 /// `/api/v1/sessions/{id}/excerpt`, [`is_session_search_route`]) serve the
@@ -461,13 +463,20 @@ pub enum IngestCaller {
 /// Future source endpoints register here.
 pub fn data_endpoint_sources(method: &Method, path: &str) -> Option<&'static [&'static str]> {
     /// Trees that are data endpoints for every method.
-    const TREES: [(&str, &[&str]); 3] = [
+    const TREES: [(&str, &[&str]); 4] = [
         ("/api/v1/chat-history", BOTH_HISTORY_SOURCES),
         (
             HISTORY_PATH,
             ah_domain_types::conversation::HISTORY_MODEL_SOURCES,
         ),
         ("/api/v1/account-limits", ACCOUNT_LIMITS_SOURCES),
+        // The fleet's remedies (FBAL-M4): the records name its pools, the
+        // accounts a remedy answers and their prices, beside the balance;
+        // the dismissal changes them, so every method is a data endpoint.
+        (
+            ah_rest_api_contract::fleet_remedies::FLEET_REMEDIES_PATH,
+            ACCOUNT_LIMITS_SOURCES,
+        ),
     ];
     /// Trees that are data endpoints for `GET` and `HEAD` only.
     const READ_ONLY_TREES: [(&str, &[&str]); 4] = [
@@ -3177,6 +3186,30 @@ mod tests {
             "/api/v1/fleet/eventsx",
             "/api/v2/fleet/balance",
         ] {
+            assert_eq!(data_endpoint_sources(&Method::GET, path), None, "{path}");
+        }
+    }
+
+    /// FBAL-M4: the fleet's remedies (the list, one record and its
+    /// dismissal) are data endpoints of the `account-limits` source for
+    /// every method, and the near misses are not.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_fleet_remedies_are_data_endpoints_of_the_account_limits_source() {
+        for path in [
+            "/api/v1/fleet/remedies",
+            "/api/v1/fleet/remedies/rem_01JD0000000000000000000004",
+            "/api/v1/fleet/remedies/rem_01JD0000000000000000000004/dismiss",
+        ] {
+            for method in [Method::GET, Method::HEAD, Method::POST] {
+                assert_eq!(
+                    data_endpoint_sources(&method, path),
+                    Some(ACCOUNT_LIMITS_SOURCES),
+                    "{method} {path}"
+                );
+            }
+        }
+        for path in ["/api/v1/fleet/remediesx", "/api/v2/fleet/remedies"] {
             assert_eq!(data_endpoint_sources(&Method::GET, path), None, "{path}");
         }
     }
