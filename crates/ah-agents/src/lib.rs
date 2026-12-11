@@ -164,6 +164,9 @@ pub mod credentials;
 pub mod extensions_fixture;
 pub mod extensions_translate;
 pub mod fake_agent_cli;
+/// The launch-environment allowlist: the only variables configuration may
+/// set in a launched agent's environment.
+pub mod launch_env;
 /// An agent `exec`ed by a launcher re-run inside a branch view dies with the
 /// launcher.
 pub mod launcher_lifecycle;

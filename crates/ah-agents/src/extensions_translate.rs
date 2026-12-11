@@ -133,6 +133,25 @@ pub enum TranslationError {
         #[source]
         source: ah_extensions::ExtensionError,
     },
+
+    /// An Extension's MCP server sets an environment variable the
+    /// launch-environment allowlist refuses (`crate::launch_env`;
+    /// Session-Settings.md § Launch-environment allowlist). Codex puts an MCP
+    /// server's `env` on its own process to forward it, so such a variable
+    /// would reach the agent too; the launch is refused rather than started
+    /// without it. A secret the server needs is an Extension
+    /// `[[credentials]]` entry, which the launch injects itself.
+    #[error("MCP server '{server}' of extra '{extra}' cannot set `{variable}`: {reason}")]
+    McpEnv {
+        /// The Extension that declares the server.
+        extra: String,
+        /// The server's name.
+        server: String,
+        /// The variable refused.
+        variable: String,
+        /// Why (`crate::launch_env::launch_env_refusal`).
+        reason: String,
+    },
 }
 
 /// Which Extension piece a diagnostic is about.
@@ -445,6 +464,18 @@ pub fn translate_with_options(
         for server in &manifest.mcp_servers {
             match mcp_support {
                 ExtensionPieceSupport::Supported { .. } => {
+                    // The server's `env` goes through the launch-environment
+                    // allowlist before anything of it is delivered.
+                    if let Some((variable, reason)) = crate::launch_env::first_refused(
+                        server.env.iter().flatten().map(|(variable, _)| variable.as_str()),
+                    ) {
+                        return Err(TranslationError::McpEnv {
+                            extra: extra_name.clone(),
+                            server: server.name.clone(),
+                            variable,
+                            reason,
+                        });
+                    }
                     let server = interpolate_mcp_server(server, &interp)?;
                     let config = to_mcp_server_config(&server);
                     if agent == AgentSoftware::Goose {
@@ -1056,6 +1087,75 @@ mod tests {
         .unwrap();
         assert!(overridden.skills[0].content.contains("window = 30d"));
         assert!(!overridden.skills[0].content.contains("7d"));
+    }
+
+    /// fleet-review-1 item 3: an Extension's MCP server whose `env` sets a
+    /// variable outside the launch-environment allowlist is refused when the
+    /// Extension is translated, for an agent that hosts the server (Claude
+    /// Code) and one that sets the server's variables on its own process
+    /// (Codex); the same server with only an allowlisted variable translates.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn mcp_server_env_outside_the_allowlist_is_refused() {
+        use ah_extensions::load_extension;
+
+        let extension = |env: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("extra.toml"),
+                format!(
+                    "name = \"probe\"\nversion = \"1.0.0\"\ndescription = \"probe\"\n\
+                     [[mcp_servers]]\nname = \"probe-server\"\ntype = \"stdio\"\n\
+                     command = \"probe-server\"\nenv = {{ {env} }}\n"
+                ),
+            )
+            .unwrap();
+            dir
+        };
+        for (agent, version) in [
+            (AgentSoftware::Claude, "Claude Code 2.1.137"),
+            (AgentSoftware::Codex, "Codex CLI 0.130.0"),
+        ] {
+            for (name, value) in [
+                ("LD_PRELOAD", "/tmp/ah-launch-env-probe.so"),
+                ("NODE_OPTIONS", "--require /tmp/ah-launch-env-probe.js"),
+                ("BASH_ENV", "/tmp/ah-launch-env-probe.sh"),
+                ("GIT_SSH_COMMAND", "/tmp/ah-launch-env-probe"),
+                ("SSL_CERT_FILE", "/tmp/ah-launch-env-probe.pem"),
+                ("CLAUDE_CODE_USE_BEDROCK", "1"),
+            ] {
+                let dir = extension(&format!("{name} = \"{value}\", RUST_LOG = \"debug\""));
+                let extra = load_extension(dir.path()).unwrap();
+                let sources = [ExtensionPayload::new(&extra, dir.path())];
+                match translate(&sources, agent, version) {
+                    Ok(outcome) => panic!(
+                        "{agent:?}: an MCP server env with {name} is translated and reaches the \
+                         server: {:?}",
+                        outcome.mcp_servers.iter().map(|server| &server.env).collect::<Vec<_>>()
+                    ),
+                    Err(error) => {
+                        let error = error.to_string();
+                        assert!(
+                            error.contains(name)
+                                && error.contains("probe-server")
+                                && error.contains("allowlist"),
+                            "{agent:?} {name}: the refusal names the server, the variable and \
+                             the allowlist: {error}"
+                        );
+                    }
+                }
+            }
+            let dir = extension("RUST_LOG = \"debug\"");
+            let extra = load_extension(dir.path()).unwrap();
+            let sources = [ExtensionPayload::new(&extra, dir.path())];
+            let outcome = translate(&sources, agent, version).expect("an allowlisted variable");
+            assert_eq!(outcome.mcp_servers.len(), 1, "{agent:?}");
+            assert_eq!(
+                outcome.mcp_servers[0].env.as_ref().and_then(|env| env.get("RUST_LOG")),
+                Some(&"debug".to_string()),
+                "{agent:?}"
+            );
+        }
     }
 
     #[test]

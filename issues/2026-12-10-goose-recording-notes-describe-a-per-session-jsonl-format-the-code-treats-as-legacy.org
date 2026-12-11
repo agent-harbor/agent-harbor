@@ -1,0 +1,44 @@
+#+TITLE: Goose-Recording-Notes.md describes a per-session JSONL file with name/input/toolRequestId blocks; the code and Goose.md use sessions.db with toolCall/toolResult envelopes
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit ah-3p-b, code reading)
+  :area: =crates/ah-agents/src/goose/session_writer.rs= (=GooseSessionWriter=); =crates/ah-agents/src/session_watchers/goose.rs= (=GooseSessionWatcher=)
+  :spec: =specs/3rd-Party-Agents/Goose-Recording-Notes.md= § Session File Format, § Session Conversion Notes
+  :severity: low -- stale format spec; a converter written from it would not read current sessions
+  :classification: CONTRADICTS
+  :END:
+
+* Observed
+  session_writer.rs:4-11@0abed1535a: "Current Goose (1.2x+) persists every session into a single SQLite
+  `sessions.db` (schema version 15); the reverse-engineered per-session JSONL format is a one-time legacy
+  importer and modern goose will not resume from it." Block shapes (session_writer.rs:42-53):
+  =toolRequest= = ={"type":"toolRequest","id":..,"toolCall":{"status":"success","value":{"name":..,"arguments":{..}}}}=;
+  =toolResponse= = ={"type":"toolResponse","id":..,"toolResult":{"status":"success","value":{"content":[..],"isError":false}}}=
+  -- response correlated by the same =id=, timestamps in the =messages.created_timestamp= column.
+  session_watchers/goose.rs:20 keeps legacy files named =YYYYMMDD_HHMMSS.jsonl=, not =<session-id>.jsonl=.
+
+* Expected
+  Goose-Recording-Notes.md:11-13@0abed1535a: "Format: JSONL", "Location:
+  `~/.local/share/goose/sessions/<session-id>.jsonl`", header line with =session_id=, =provider=, =model=, =created_at=.
+  :30-31: =toolRequest= ={ id, name, input }=, =toolResponse= ={ id, toolRequestId, output: [...] }=; :40 responses
+  "reference the request via `toolRequestId`".
+  Contradicted by Goose.md:56-59@0abed1535a: resume by id uses "the session's row id in `sessions.db`"
+  (and the recovery registry, crates/ah-recovery-capability/src/registry.rs:1817, "sessions.db").
+  Goose-Recording-Notes.md:107 also puts extensions in =~/.config/goose/profiles.yaml= while Goose.md:93 says
+  =~/.config/goose/config.yaml=.
+
+* Evidence
+  =sed -n 1,60p crates/ah-agents/src/goose/session_writer.rs=; =rg -n 'toolRequestId' crates/ah-agents/src= (no hits);
+  =sed -n 50,62p specs/3rd-Party-Agents/Goose.md=. Inferred from code reading, not executed.
+
+* Reproduction / test idea
+  Rewrite Goose-Recording-Notes § Session File Format from session_writer.rs's v15 schema and block shapes, keep
+  the JSONL description under a "legacy (Goose 1.0-1.9)" heading. Existing round-trip coverage:
+  =legacy_jsonl_session_converts_header_and_enveloped_tool_calls= in session_watchers/goose.rs.
+
+* Related
+  Goose.md § Session continuation, § Findings (2025-09-10); crates/ah-agents/src/goose/mod.rs module doc
+  (lines 26-55 still show the old =tool_name=/=arguments= JSONL example).

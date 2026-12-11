@@ -1,0 +1,40 @@
+#+TITLE: The Arena page handles no keys: no arrow keys in its tabs or thinking-level radiogroup, no Ctrl/⌘+Enter to start, no 1–4 to vote
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/pages/arena/ArenaPageView.tsx= (=ArenaPageView=), =webui/app/src/pages/leaderboard/LeaderboardPageView.tsx= (category tabs)
+  :spec: =specs/Design-System/WebUI/arena-leaderboard.md= ARENA-1, ARENA-3, ARENA-7, ARENA-81, § 2.1 and § 6
+  :severity: medium -- keyboard contract of numbered requirements unmet; role=radiogroup/tablist without their keys misleads assistive tech
+  :END:
+
+* Observed
+
+  =ArenaPageView= (webui/app/src/pages/arena/ArenaPageView.tsx@0abed1535a) declares =role="tablist"= with
+  =role="tab"= buttons (lines 143-156) and =role="radiogroup"= with =role="radio"= buttons (lines 178-192), but
+  every item is a plain tab stop with only =onClick=: no roving =tabindex=, no arrow-key handler, no
+  =aria-controls=. The prompt textarea (162-174) has no =onKeyDown= (no Ctrl/⌘+Enter), and the vote buttons
+  (254-268) have no shortcuts or key-cap tooltips. =LeaderboardPageView= tabs (LeaderboardPageView.tsx:72-85) are
+  the same.
+
+* Expected
+
+  arena-leaderboard.md@0abed1535a: ARENA-1 (line 61-62) tabs per SET-34; ARENA-3 (line 69-70) "SET-19:
+  `role="radiogroup"`, arrow keys"; ARENA-7 (98-99) "Keyboard shortcuts 1 / 2 / 3 / 4 shown as key caps in the
+  buttons' tooltips"; ARENA-81 (234-237) "Tab order prompt → thinking level (arrows inside) → arena mode → Battle!;
+  Ctrl/⌘+Enter in the prompt starts a battle; 1–4 vote when the vote row is active". settings.md:232-233 (SET-34):
+  "`role="tab"` items with `aria-selected` and `aria-controls`, roving tabindex with arrow keys".
+
+* Evidence
+
+  =grep -rn "onKeyDown\|keydown\|ctrlKey\|metaKey\|tabindex" webui/app/src/pages/arena webui/app/src/pages/leaderboard= finds nothing. Inferred from code reading.
+
+* Reproduction / test idea
+
+  vitest with =createArenaPageVM= over the stand-ins: focus the "Instant" radio, press ArrowRight → "Think" checked and focused; type a prompt, press Ctrl+Enter → battle phase =streaming=; in =voting=, press 2 → result =model_b=.
+
+* Related
+
+  spec-audit.md ARENA-7/ARENA-81 (ArenaMode.md silent on shortcuts: spec gap only).

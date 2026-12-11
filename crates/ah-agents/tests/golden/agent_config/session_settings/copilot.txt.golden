@@ -5,7 +5,7 @@ launch arguments:
   high
   --disable-client-telemetry
 environment:
-  SAC_M7_PROBE=on
+  RUST_LOG=info
 default model: (none)
 files:
 managed-home settings merged key by key:
@@ -13,7 +13,7 @@ managed-home settings merged key by key:
      {"beep":false,"includeCoAuthoredBy":false,"memory":false,"notifications":false,"respectGitignore":false,"statusLine":{"command":"ah agent status-line --format 'short line'","type":"command"}}
 report:
   effort | delivered | `--reasoning-effort high`; the model's levels are not recorded, so the level is passed as asked and the agent decides
-  env.SAC_M7_PROBE | delivered | SAC_M7_PROBE set in the agent's environment
+  env.RUST_LOG | delivered | RUST_LOG set in the agent's environment
   context.ignore /secrets/ | unsupported | unverified: the survey names deny rules, but no path-scoped read rule of Copilot CLI 1.0.105 was observed accepted
   context.ignore *.pem | unsupported | unverified: the survey names deny rules, but no path-scoped read rule of Copilot CLI 1.0.105 was observed accepted
   context.respect-gitignore | partial | `respectGitignore` affects only Copilot CLI's `@` file picker; `respectGitignore` = false in the managed home's ~/.copilot/config.json (merged into the Copilot launcher's rewrite; removed at teardown)

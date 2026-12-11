@@ -8,7 +8,7 @@ launch arguments:
   --deny
   Read(*.pem)
 environment:
-  SAC_M7_PROBE=on
+  RUST_LOG=info
   GROK_TELEMETRY_ENABLED=false
   GROK_MEMORY=0
   GROK_THEME=dark
@@ -19,7 +19,7 @@ managed-home settings merged key by key:
      {"tools":{"respect_gitignore":false},"ui":{"status_line":{"command":"ah agent status-line --format 'short line'","type":"command"}}}
 report:
   effort | delivered | `--reasoning-effort high`; the model's levels are not recorded, so the level is passed as asked and the agent decides
-  env.SAC_M7_PROBE | delivered | SAC_M7_PROBE set in the agent's environment
+  env.RUST_LOG | delivered | RUST_LOG set in the agent's environment
   context.ignore /secrets/ | delivered | `--deny Read(./secrets/**)`
   context.ignore *.pem | delivered | `--deny Read(*.pem)`
   context.respect-gitignore | delivered | `tools.respect_gitignore` = false in the managed home's $GROK_HOME/config.toml (merged into the Grok launcher's rewrite; removed at teardown)

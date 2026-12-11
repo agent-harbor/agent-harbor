@@ -39,7 +39,7 @@ use serde_json::Value;
 
 use super::agent_specific::toml_value_text;
 use super::report::ReportResult;
-use super::session_settings::{Effect, Facets, Outputs, doc_label};
+use super::session_settings::{Effect, Facets, Outputs, doc_label, env_name_refusal};
 
 /// Plan every native leaf the resolution holds.
 pub(super) fn plan(resolution: &AgentConfigResolution, facets: &Facets<'_>, out: &mut Outputs) {
@@ -58,6 +58,16 @@ pub(super) fn plan(resolution: &AgentConfigResolution, facets: &Facets<'_>, out:
                         ReportResult::Ignored,
                         format!("for {agent} only"),
                     );
+                    continue;
+                }
+                // A leaf that sets an environment variable (Claude Code's
+                // `env`, Codex's `shell_environment_policy.set`, an MCP
+                // server's `env`, or such a table inside its value) is the
+                // agent's environment, or a process's it starts, by a second
+                // route: it goes through the launch-environment allowlist and
+                // gets the line `agent-config.env` gets for the same name.
+                if let Some((result, reason)) = env_assignment_refusal(leaf) {
+                    out.refuse(dotted, name, &leaf.layer, result, reason);
                     continue;
                 }
                 let facet_key = format!("agents.{agent}.{target}");
@@ -123,6 +133,14 @@ pub(super) fn plan(resolution: &AgentConfigResolution, facets: &Facets<'_>, out:
             }
         }
     }
+}
+
+/// The refusal of the first variable `leaf` assigns that configuration may
+/// not set (`crate::launch_env::assigned_env_variables`), or `None`.
+fn env_assignment_refusal(leaf: &NativeLeaf) -> Option<(ReportResult, String)> {
+    crate::launch_env::assigned_env_variables(&leaf.path, &leaf.value)
+        .iter()
+        .find_map(|variable| env_name_refusal(variable))
 }
 
 /// The executable the report names in a Cursor known-paths refusal.

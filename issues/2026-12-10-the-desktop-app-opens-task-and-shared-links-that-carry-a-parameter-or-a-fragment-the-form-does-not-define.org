@@ -58,6 +58,8 @@
 
 * Confirmation
 
+  Not yet confirmed.
+
   Unit test on the app side: =parseAgentHarborUrl= on each fixture URL whose
   expectation is a =parseRefusal= for the =task=, =shared= and
   =account-limits= forms. Check: each is refused. Today =task/abcdef?origin=surface=,

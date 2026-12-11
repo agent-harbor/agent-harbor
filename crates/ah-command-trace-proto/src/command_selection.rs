@@ -287,6 +287,9 @@ pub fn agent_internal_shell(args: &[Vec<u8>], env: &[Vec<u8>]) -> Option<&'stati
     if any_string(&|arg| is_agent_harbor_hook_command(arg)) {
         return Some("it is a hook Agent Harbor installed in the agent");
     }
+    if any_string(&|arg| runs_agent_harbor_notifications(arg)) {
+        return Some("it runs Agent Harbor's `ah agent notifications`, which waits by design");
+    }
     if env_value(env, "AI_AGENT").is_some_and(|value| value.ends_with(b"_harness")) {
         return Some(
             "the agent's harness started it (AI_AGENT …_harness: a hook, the status line, the \
@@ -367,6 +370,111 @@ pub fn is_agent_harbor_hook_command(command: &[u8]) -> bool {
     })
 }
 
+/// Whether the command string `command` runs the session's notification
+/// channel, `<ah> agent notifications` or its alias `<ah> agent monitor`, and
+/// nothing else but the harmless setup an agent's tool wraps a command in
+/// ([`SETUP_COMMANDS`]: sourcing a shell snapshot, `setopt`, `unalias`, `cd`,
+/// `pwd -P` …). Commands are separated by `&&`, `||`, `;`, `|`, `&`, braces,
+/// parentheses and newlines; a command's word may follow environment
+/// assignments, redirections and `exec`, `command` or `nohup`. The argument of
+/// an `eval` is read the same way, since Claude Code's tools wrap every
+/// command in one (`… && eval '<command>' < /dev/null && pwd -P …`).
+///
+/// A shell that also runs anything else (`ah agent notifications & cargo
+/// test`), or that only mentions the channel (`grep 'ah agent monitor'
+/// log`), is not the channel's: what else it runs may be a command the agent
+/// waits on.
+pub fn runs_agent_harbor_notifications(command: &[u8]) -> bool {
+    shell_runs_only_notifications(&String::from_utf8_lossy(command), 0) == Some(true)
+}
+
+/// The commands a tool's wrapper runs around the command it was given, and
+/// that never wait on anything: none of them makes a shell a command.
+const SETUP_COMMANDS: &[&str] = &[
+    "source", ".", "setopt", "unsetopt", "builtin", "unalias", "unset", "shopt", "true", ":",
+    "pwd", "cd", "export",
+];
+
+/// For the command string `text` at `eval` nesting `depth`: `None` when it
+/// runs a command other than the channel and setup, else whether it runs the
+/// channel.
+fn shell_runs_only_notifications(text: &str, depth: u8) -> Option<bool> {
+    const MAX_EVAL_DEPTH: u8 = 2;
+    // Newlines separate commands; `shell_words` would take them for spaces.
+    let text = text.replace('\n', " ; ");
+    let words = shell_words::split(&text)
+        .unwrap_or_else(|_| text.split_whitespace().map(str::to_owned).collect());
+    let separator = |word: &str| {
+        matches!(
+            word,
+            "&&" | "||" | ";" | "|" | "&" | "{" | "}" | "(" | ")" | "!"
+        )
+    };
+    let mut runs_channel = false;
+    let mut at_command_start = true;
+    for (index, word) in words.iter().enumerate() {
+        if separator(word) {
+            at_command_start = true;
+            continue;
+        }
+        let ends_command = (word.ends_with(';') || word.ends_with('&')) && word.len() > 1;
+        if !at_command_start {
+            at_command_start = ends_command;
+            continue;
+        }
+        let command = word.trim_end_matches([';', '&']);
+        if is_assignment(command)
+            || is_redirection(command)
+            || matches!(command, "exec" | "command" | "nohup")
+        {
+            at_command_start = true;
+            continue;
+        }
+        at_command_start = ends_command;
+        if command == "eval" {
+            let argument: Vec<&str> = words[index + 1..]
+                .iter()
+                .map(String::as_str)
+                .take_while(|word| !separator(word))
+                .collect();
+            if depth >= MAX_EVAL_DEPTH {
+                return None;
+            }
+            runs_channel |= shell_runs_only_notifications(&argument.join(" "), depth + 1)?;
+            continue;
+        }
+        let rest = &words[index + 1..];
+        if is_agent_harbor_program(command)
+            && rest.first().is_some_and(|next| next == "agent")
+            && rest
+                .get(1)
+                .is_some_and(|next| matches!(next.as_str(), "notifications" | "monitor"))
+        {
+            runs_channel = true;
+            continue;
+        }
+        if !SETUP_COMMANDS.contains(&command) {
+            return None;
+        }
+    }
+    Some(runs_channel)
+}
+
+/// Whether `word` is a redirection (`<`, `>|`, `2>/dev/null`, `2>&1`).
+fn is_redirection(word: &str) -> bool {
+    word.trim_start_matches(|c: char| c.is_ascii_digit()).starts_with(['<', '>'])
+}
+
+/// Whether `word` is a shell variable assignment (`NAME=value`).
+fn is_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    chars.next().is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 /// Whether the program word `word` (a path or a bare name) is Agent Harbor's
 /// `ah`. That covers `ah` itself, `ah.exe`, and `.ah-wrapped`, the binary that
 /// Nix's `makeWrapper` script `bin/ah` executes. A Nix-installed `ah` reports
@@ -421,5 +529,82 @@ mod tests {
         assert!(!is_agent_harbor_hook_command(
             b"/nix/store/x/bin/.ah-wrapped agent monitor --session=s"
         ));
+    }
+
+    /// The command string of the `/bin/zsh -c` wrapper that Claude Code's
+    /// `Monitor` tool ran for the session's own `ah agent monitor` on macOS,
+    /// as evidence bundle 6141108e (m4, 2026-12-10) recorded it. `/bin/zsh`
+    /// runs untraced there, so this string is all the monitor ever sees of it.
+    const MACOS_MONITOR_WRAPPER: &str = r#"source /Users/zahary/.claude/shell-snapshots/snapshot-zsh-1796875673600-ozih1j.sh 2>/dev/null || true && setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_EQUALS 2>/dev/null || true && { \builtin unalias -- 'which'; \builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \builtin unalias -- 'unsetenv'; \builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'AH_SESSION_ID=5fc96621-f580-4e9c-a984-aa223ec5617f /nix/store/6jw9z5w8bi4nrky972b2h1smx6zgkbjj-agent-harbor-cli-0.6.23/bin/.ah-wrapped agent monitor '"'"'--session=5fc96621-f580-4e9c-a984-aa223ec5617f'"'"' '"'"'--database=/Users/zahary/Library/Application Support/agent-harbor/daemon.sqlite'"'"'' < /dev/null && pwd -P >| /tmp/claude-1dd1-cwd"#;
+
+    fn internal(argv: &[&str]) -> Option<&'static str> {
+        let args: Vec<Vec<u8>> = argv.iter().map(|word| word.as_bytes().to_vec()).collect();
+        agent_internal_shell(&args, &[])
+    }
+
+    /// A shell that runs the session's notification channel is one the agent
+    /// runs for itself, told from its command string alone: directly, after
+    /// environment assignments, or inside the `eval` Claude Code's tools wrap
+    /// every command in.
+    #[test]
+    fn a_shell_running_the_notification_channel_is_internal() {
+        for argv in [
+            &["/bin/zsh", "-c", MACOS_MONITOR_WRAPPER][..],
+            &[
+                "/bin/zsh",
+                "-c",
+                "AH_SESSION_ID=s ah agent monitor --session=s",
+            ],
+            &[
+                "/nix/store/x-bash/bin/bash",
+                "-c",
+                "source /h/.claude/shell-snapshots/snapshot-bash-1.sh 2>/dev/null || true \
+                 && eval 'AH_SESSION_ID=s /nix/store/x-ah/bin/.ah-wrapped agent notifications \
+                 '\"'\"'--session=s'\"'\"'' < /dev/null && pwd -P >| /tmp/cwd",
+            ],
+            &[
+                "/bin/sh",
+                "-c",
+                "exec /usr/local/bin/ah agent notifications --since 12",
+            ],
+            // Commands on separate lines.
+            &[
+                "/bin/bash",
+                "-lc",
+                "cd /w\nah agent notifications --since 3",
+            ],
+        ] {
+            assert!(internal(argv).is_some(), "{argv:?}");
+        }
+    }
+
+    /// Only a shell that runs the channel: one that merely mentions it, or
+    /// runs another `ah agent` subcommand, is a command like any other.
+    #[test]
+    fn a_shell_that_only_mentions_the_notification_channel_is_a_command() {
+        for argv in [
+            &["/bin/zsh", "-c", "grep 'ah agent monitor' notes.txt"][..],
+            &["/bin/bash", "-c", "echo ah agent notifications"],
+            &[
+                "/bin/bash",
+                "-c",
+                "eval 'grep \"ah agent monitor\" notes.txt'",
+            ],
+            &["/bin/bash", "-c", "ah agent pty-snapshot cmd-1"],
+            &["/bin/bash", "-c", "cargo build"],
+            // The channel beside other work: the work may be a command.
+            &["/bin/bash", "-c", "ah agent notifications & cargo test"],
+            &[
+                "/bin/bash",
+                "-c",
+                "nohup ah agent notifications >log 2>&1 & cargo test",
+            ],
+            &["/bin/bash", "-c", "ah agent monitor | tee monitor.log"],
+            &["/bin/zsh", "-c", "cd /w\ncargo test\nah agent monitor"],
+            // A separator inside quotes is an argument, not a separator.
+            &["/bin/bash", "-c", "echo 'x;' ah agent monitor"],
+        ] {
+            assert_eq!(internal(argv), None, "{argv:?}");
+        }
     }
 }

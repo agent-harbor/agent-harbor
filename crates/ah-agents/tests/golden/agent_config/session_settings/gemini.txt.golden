@@ -1,7 +1,7 @@
 launch arguments:
 environment:
   GEMINI_CLI_SYSTEM_SETTINGS_PATH=<root>/session/session-settings/gemini-system-settings.json
-  SAC_M7_PROBE=on
+  RUST_LOG=info
 default model: (none)
 files:
   -- <root>/workspace/.gemini/settings.json (Workspace)
@@ -45,7 +45,7 @@ managed-home settings merged key by key:
 report:
   instructions.agents-md | partial | context.fileName in the workspace's .gemini/settings.json lists AGENTS.md in <root>/workspace/.gemini/settings.json (workspace, excluded from git for the session); Gemini CLI reads workspace settings only in a folder it trusts (a non-interactive launch trusts it, an interactive one asks)
   effort | unsupported | Gemini CLI has no effort setting (only a raw `thinkingConfig` model override)
-  env.SAC_M7_PROBE | delivered | SAC_M7_PROBE set in the agent's environment
+  env.RUST_LOG | delivered | RUST_LOG set in the agent's environment
   context.ignore /secrets/ | delivered | in a session-private ignore file listed in the session's Gemini CLI system settings (GEMINI_CLI_SYSTEM_SETTINGS_PATH)
   context.ignore *.pem | delivered | in a session-private ignore file listed in the session's Gemini CLI system settings (GEMINI_CLI_SYSTEM_SETTINGS_PATH)
   context.respect-gitignore | delivered | `context.fileFiltering.respectGitIgnore` = false in the session's Gemini CLI system settings (GEMINI_CLI_SYSTEM_SETTINGS_PATH)

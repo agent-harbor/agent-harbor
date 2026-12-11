@@ -1,0 +1,115 @@
+#+TITLE: =auto_submit= and go-ahead-now phrases let an ambient desk wake commit without waiting for OK, which the desk's presence allowance relies on
+
+* Issue
+  :PROPERTIES:
+  :status: provisional (awaiting decision)
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 85225edc199b
+  :area: always-on desktop wake → read-back (not yet implemented as specified)
+  :spec: specs/Voice-Read-Back.md § Goals, § Closing phrases, § Configuration; specs/Voice-Activation.md § Always-On Listening; specs/Voice-Apps.md § The desktop's always-on Manager wake
+  :kind: contradiction
+  :severity: medium
+  :source: review-review-ah-p2, spec deep review of Voice-Read-Back, Voice-Activation and Voice-Apps, 2026-12-10
+  :class: security
+  :END:
+
+* Observed
+
+  Found by reading specs; nothing was run. The behaviour is planned: no code
+  implements the read-back, =auto_submit=, the closing phrases or the desk
+  presence allowance (see * Evidence).
+
+  - specs/Voice-Apps.md (340-346): the desktop always-on listener "is an ambient
+    source like any endpoint, with one allowance": when the operator is present,
+    "the request goes ahead after the read-back". Line 353: "A presence signal
+    never identifies who is speaking: it allows only the desk's own read-back
+    path." specs/Voice-Activation.md:94: "Either way it is read back before it is
+    sent". Voice-Activation.md:539-540: "Without it [enrollment], always-on mode
+    acts on any voice that says the name."
+  - specs/Voice-Read-Back.md § Goals (25-27): nothing is committed without OK
+    "unless =auto_submit= is set for that surface, or the user closed the
+    dictation with a go-ahead-now phrase". § Closing phrases (94): "go ahead right
+    away" … "the dictation ends and goes ahead without waiting for OK, whatever
+    =auto_submit= says". § Configuration (157-161): =auto_submit= "is set
+    globally and may be set per surface", and =override_phrases= defaults to
+    =true= (289).
+  - A wake on a focused waiting session is =feedback= (Voice-Dictation-Intents.md:41),
+    which counts as a dictation (Voice-Read-Back.md:81).
+
+  No text excludes ambient input (always-on or endpoint) from =auto_submit= or
+  the go-ahead-now phrases. So a voice the user didn't speak (a TV, a video
+  call on the speakers, a bystander) saying "<name>, <feedback>, go ahead right
+  away" while the user is "present" commits input to the waiting agent session
+  with no OK. With global =auto_submit = true= this needs no special phrase.
+
+* Expected
+
+  An operator decision; an agent proposes only (* Decision needed). Proposed: ambient input
+  (always-on and endpoints) ignores =auto_submit= and the go-ahead-now phrases,
+  and always waits for OK (user present) or a tap (user absent).
+  Voice-Read-Back's Goals and § Closing phrases say so.
+
+* Evidence
+
+  Inferred from reading at agents 85225edc199b; nothing was run. The cited
+  files are unchanged at e7c67102079b.
+  - specs/Voice-Read-Back.md:25-27, 81, 94, 150-161, 286-289;
+    specs/Voice-Activation.md:76-98, 539-540; specs/Voice-Apps.md:316-318, 340-356;
+    specs/Voice-Dictation-Intents.md:41.
+  - Code status at e7c67102079b: planned, not built.
+    =git grep -n -E 'auto_submit|override_phrases|immediate_phrases' -- crates webui/app/src=
+    finds nothing, and no dictation read-back route is served
+    (=git grep -n 'voice/readbacks' -- crates webui/app/src= finds nothing). The always-on path
+    that is built (=crates/ah-background/src/audio.rs=, off by default) skips
+    the read-back altogether; that is the launcher finding filed the same day,
+    not this one.
+  - An independent reader re-read every quote at the tip and upheld the finding, narrowed to the desk presence allowance; that
+    narrowing is applied here. Endpoint input stays bounded by V0/V1 and the tap
+    (Voice-Apps.md:322-334). VA-I2's planned "Ambient input never yields
+    task.create or task.steer" (milestones/2026-11-27-Voice-Apps.milestones.org:351-352)
+    would forbid the desk allowance itself, so it reconciles nothing. It also
+    waits on the unapproved VA-S4.
+  - Reported to audit-mgr as a security-relevant design finding
+    (unauthenticated voice could commit input to an agent session once built).
+
+* Related
+
+  - issues/2026-11-27-the-always-on-keyword-spotter-is-specified-without-a-language-so-non-english-names-are-unmeasured.org
+    (a different always-on defect).
+  - issues/2026-12-10-the-launcher-hands-an-always-on-wake-to-a-cli-path-that-creates-a-task-with-no-read-back.org
+    (the built always-on path, which has no read-back at all).
+
+* Confirmation
+
+  Not yet confirmed. Owning repository: agent-harbor. The contradiction was
+  upheld by the independent reader named under * Evidence. No program check
+  of the text is proposed: whether ambient input is excluded is a reading of
+  prose. Nothing implements either side, so no behaviour test can run today.
+
+  Once the always-on path reaches the read-back, an attack-shaped integration
+  test of the desk wake: with =auto_submit = true= (and, separately, with the
+  default =false= and a fixture WAV ending in "go ahead right away"), the user
+  present per the tracker fixture and a session waiting for input focused,
+  feed a wake WAV in a voice other than the user's. Assertions (the expected
+  behaviour under the proposed answer): nothing is queued to the session
+  before an OK; the read-back waits. Control: the same WAV through
+  hold-to-talk (=explicit= input) with =auto_submit = true= goes ahead, as
+  specified. Exact check on the session's input queue.
+
+* Decision needed
+
+  May =auto_submit= or a go-ahead-now phrase skip the OK for ambient input
+  (the desktop's always-on wake and voice endpoints)?
+
+  1. *No (proposed).* Ambient input always waits for OK (user present) or a
+     tap (user absent). Voice-Read-Back § Goals and § Closing phrases say so;
+     the desk allowance in Voice-Apps § The desktop's always-on Manager wake
+     keeps "after the read-back". Code: the read-back ignores both for an
+     =ambient= source.
+  2. *Yes, as written.* Then Voice-Apps states that the desk allowance lets an
+     unenrolled voice commit input with no OK when =auto_submit= is on or the
+     phrase is said, and the authority table records it.
+
+  The order of authority does not settle it: Voice-Read-Back's Goals and the
+  desk allowance (approved 2026-11-29, D4) each hold for their own scope, and
+  neither names the other.

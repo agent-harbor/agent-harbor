@@ -1,0 +1,70 @@
+#+TITLE: The fleet balance never counts specs, plans or initiatives waiting on the operator, so those three counts are always 0
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-rest-server/src/fleet_balance/gather.rs (=gather_inputs=), crates/ah-rest-server/src/fleet_balance/ready_work.rs (=into_ready_work=)
+  :spec: specs/Fleet-Balance/Balance-Model.md § Backlog supply B (waiting on the operator), § Snapshot additions (=waiting_on_operator=, =fleet.work=)
+  :kind: gap
+  :severity: medium
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =gather_inputs= fills two of the five =WaitingOnOperator= kinds: =inbox=
+  from the sessions in the organization's inbox, and =issues= from the hosted
+  checkout's =filed= and =provisional= issues (=ReadyWork::waiting_issues=,
+  added to the pool =any=). Its module docs say so: "the other kinds (specs,
+  plans, initiatives) are not counted by any code yet and are 0". No other
+  code writes =specs=, =plans= or =initiatives= (searched =crates/= for writes
+  to those fields; the inbox has no =spec_review= or =plan_review= item kind).
+
+  So every served snapshot reports ="specs": 0, "plans": 0, "initiatives": 0=
+  in every pool and the total; =fleet.work.waiting_on_operator= (the popup's
+  "on you") counts only inbox sessions and issues; and the operator latency
+  cap's demand (=balance.rs= lines 295-304) leaves the three kinds out. A
+  spec awaiting approval or a plan awaiting review, the first thing the
+  backlog remedy "Unblock" looks for, never appears in the balance.
+
+* Expected
+
+  Balance-Model.md lines 264-268: "Work that waits on the operator is not in
+  =B=. The model reports it separately as *waiting on the operator* ...: specs
+  awaiting approval, plans awaiting review, initiatives without a manager,
+  sessions blocked in the inbox, and provisional issues that await a
+  decision." Lines 661-664: =waiting_on_operator= "carries one count for each
+  kind". Lines 709-711: =fleet.work= counts "the work waiting on the
+  operator". The FBAL-M2 known limits (lines 252-262) and Fleet-Popup.md's
+  Work note do not record this gap. The spec does not name the source of the
+  three counts either (Operator-Capacity.md lines 78-89 list the item kinds
+  =spec_review=, =plan_review= and =initiative=); the fix needs that too.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =specs/Fleet-Balance/Balance-Model.md=: lines 264-268, 661-664, 709-711
+  - =crates/ah-rest-server/src/fleet_balance/gather.rs=: line 18 (module docs: the three kinds "are 0"), lines 123-135 (=inbox=), lines 169-172 (=issues=)
+  - =crates/ah-rest-server/src/fleet_balance/ready_work.rs=: lines 124-144 (=into_ready_work=: milestones, open issues, waiting issues only)
+  - =crates/ah-fleet-balance/src/balance.rs=: lines 295-304 (latency-cap demand from the waiting counts), lines 404-411 (=fleet.work=)
+
+* Related
+
+  None found (searched issues/ for waiting_on_operator, specs awaiting, plans awaiting, initiatives).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  In =crates/ah-rest-server/tests/fleet_balance_live.rs= (as
+  =test_fleet_work_counts_running_and_waiting_from_placements_and_the_inbox=
+  builds its fleet): a hosted checkout with one spec awaiting approval and one
+  plan awaiting review (from the source the fix defines) and one session in
+  the inbox: expect pool =any='s =waiting_on_operator= to have =specs: 1=,
+  =plans: 1=, =inbox: 1= and =fleet.work.waiting_on_operator == 3=; today
+  =specs: 0=, =plans: 0= and =1=. Negative control: with no spec or plan
+  awaiting the operator, the counts are =0=, =0=, =1= before and after.

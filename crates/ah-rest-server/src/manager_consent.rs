@@ -1046,6 +1046,8 @@ pub mod guarded {
         response::Response,
     };
     use serde_json::Value;
+    use std::future::Future;
+    use std::pin::Pin;
 
     use super::{ActKind, ManagerCaller, enforce_manager_consent, manager_feedback_session};
     use crate::ServerResult;
@@ -1077,12 +1079,19 @@ pub mod guarded {
     /// them and cancels their evaluations here, so nothing a Manager decides
     /// afterwards is delivered. It is never refused for a claim. A send that
     /// fails gives the items back (the cancelled evaluations are retried).
+    ///
+    /// `send` arrives boxed, and every guarded route boxes the handler it
+    /// wraps: inlined, that handler's state machine was held in the guarded
+    /// route's future and in this one, and their unoptimized poll frames,
+    /// stacked on the route's middleware, overflowed a 2 MiB worker stack in a
+    /// debug build (`issues/2026-12-08-the-inbox-answer-and-approve-consent-test-overflows-a-tokio-worker-stack.org`).
+    /// Boxed, each layer holds a pointer.
     async fn sent<T>(
         state: &AppState,
         headers: &HeaderMap,
         manager: Option<&ManagerCaller>,
         session_id: &str,
-        send: impl std::future::Future<Output = ServerResult<T>>,
+        send: Pin<Box<impl Future<Output = ServerResult<T>>>>,
     ) -> ServerResult<T> {
         let users = users(headers, manager);
         if users {
@@ -1111,14 +1120,14 @@ pub mod guarded {
     ) -> ServerResult<Response> {
         let caller = manager.as_ref().map(|Extension(caller)| caller);
         enforce_manager_consent(&state, &tenant_ctx, caller, &session_id, ActKind::Prompt).await?;
-        let send = sessions::prompt_session(
+        let send = Box::pin(sessions::prompt_session(
             Extension(tenant_ctx),
             Extension(principal),
             data_principal,
             State(state.clone()),
             Path(session_id.clone()),
             Json(payload),
-        );
+        ));
         sent(&state, &headers, caller, &session_id, send).await
     }
 
@@ -1134,13 +1143,13 @@ pub mod guarded {
     ) -> ServerResult<Json<running_agent::RunningAgentInputResponse>> {
         let caller = manager.as_ref().map(|Extension(caller)| caller);
         enforce_manager_consent(&state, &tenant_ctx, caller, &session_id, ActKind::Prompt).await?;
-        let send = running_agent::post_input(
+        let send = Box::pin(running_agent::post_input(
             Extension(tenant_ctx),
             Extension(principal),
             State(state.clone()),
             Path(session_id.clone()),
             Json(payload),
-        );
+        ));
         sent(&state, &headers, caller, &session_id, send).await
     }
 
@@ -1160,7 +1169,12 @@ pub mod guarded {
             ActKind::Prompt,
         )
         .await?;
-        running_agent::post_interrupt(Extension(tenant_ctx), State(state), Path(session_id)).await
+        Box::pin(running_agent::post_interrupt(
+            Extension(tenant_ctx),
+            State(state),
+            Path(session_id),
+        ))
+        .await
     }
 
     /// `POST /api/v1/sessions/{id}/permissions/{req_id}`:
@@ -1185,14 +1199,14 @@ pub mod guarded {
             ActKind::DecidePermission,
         )
         .await?;
-        let send = running_agent::post_respond_permission(
+        let send = Box::pin(running_agent::post_respond_permission(
             Extension(tenant_ctx),
             Extension(principal),
             Extension(authenticated),
             State(state.clone()),
             Path((session_id.clone(), req_id)),
             Json(payload),
-        );
+        ));
         sent(&state, &headers, caller, &session_id, send).await
     }
 
@@ -1216,12 +1230,12 @@ pub mod guarded {
             ActKind::DecidePermission,
         )
         .await?;
-        let send = crate::handlers::sudo_approvals::resolve_sudo_approval(
+        let send = Box::pin(crate::handlers::sudo_approvals::resolve_sudo_approval(
             Extension(tenant_ctx),
             State(state.clone()),
             Path((session_id.clone(), request_id)),
             Json(body),
-        );
+        ));
         sent(&state, &headers, caller, &session_id, send).await
     }
 
@@ -1244,12 +1258,12 @@ pub mod guarded {
             ActKind::DecidePermission,
         )
         .await?;
-        let send = crate::handlers::domain_approvals::resolve_domain_approval(
+        let send = Box::pin(crate::handlers::domain_approvals::resolve_domain_approval(
             Extension(tenant_ctx),
             State(state.clone()),
             Path((session_id.clone(), request_id)),
             Json(body),
-        );
+        ));
         sent(&state, &headers, caller, &session_id, send).await
     }
 
@@ -1280,14 +1294,14 @@ pub mod guarded {
             ActKind::AnswerQuestion
         };
         enforce_manager_consent(&state, &tenant_ctx, caller, &session_id, act).await?;
-        let send = session_question_answer::respond_to_session_question(
+        let send = Box::pin(session_question_answer::respond_to_session_question(
             Extension(tenant_ctx),
             Extension(principal),
             Extension(authenticated),
             State(state.clone()),
             Path((session_id.clone(), request_id)),
             Json(request),
-        );
+        ));
         sent(&state, &headers, caller, &session_id, send).await
     }
 
@@ -1341,14 +1355,14 @@ pub mod guarded {
                 }
             }
         }
-        let send = feedback::respond_to_feedback(
+        let send = Box::pin(feedback::respond_to_feedback(
             Extension(tenant_ctx),
             Extension(principal),
             Extension(authenticated),
             State(state.clone()),
             Path((task_id, feedback_id)),
             Json(request),
-        );
+        ));
         // A request that names a session is an answer to it: the user's
         // wins over a Manager composing one.
         match session_id {
@@ -1373,12 +1387,12 @@ pub mod guarded {
         {
             request.session_id = Some(session);
         }
-        feedback::create_feedback_for_task(
+        Box::pin(feedback::create_feedback_for_task(
             Extension(tenant_ctx),
             State(state),
             Path(task_id),
             Json(request),
-        )
+        ))
         .await
     }
 

@@ -746,6 +746,9 @@ impl AgentExecutor for AntigravityGuiAgent {
         cmd.env("ANTIGRAVITY_PROJECT_ID", &project_id);
         cmd.env("AH_ANTIGRAVITY_CONVERSATION_ID", &conversation_id);
 
+        // Last: the agent starts from a cleared environment plus the base
+        // allowlist and what the launch set above (`crate::launch_env`).
+        crate::launch_env::clear_inherited_env(&mut cmd, "antigravity-gui");
         Ok(cmd)
     }
 

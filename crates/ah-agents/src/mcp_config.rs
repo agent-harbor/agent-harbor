@@ -64,6 +64,33 @@ pub fn load_mcp_config_file(path: &Path) -> Result<Vec<McpServerConfig>, String>
     Ok(servers)
 }
 
+/// Load an operator's MCP config file (`--mcp-config`), refusing a server
+/// whose `env` sets a variable the launch-environment allowlist refuses
+/// (`crate::launch_env`; Session-Settings.md § Launch-environment
+/// allowlist), with an error naming the server and the variable. Codex puts
+/// an MCP server's `env` on its own process to forward it, so such a
+/// variable would reach the agent too.
+///
+/// [`load_mcp_config_file`] stays unchecked: it also reads the files Agent
+/// Harbor writes for its own processes (the desktop automation server's,
+/// whose `env` carries the display and session-bus variables the launcher
+/// sets), so the check belongs to the caller that reads an operator's file.
+pub fn load_operator_mcp_config_file(path: &Path) -> Result<Vec<McpServerConfig>, String> {
+    let servers = load_mcp_config_file(path)?;
+    for server in &servers {
+        if let Some((variable, reason)) = crate::launch_env::first_refused(
+            server.env.iter().flatten().map(|(variable, _)| variable.as_str()),
+        ) {
+            return Err(format!(
+                "MCP server '{}' in '{}' cannot set `{variable}`: {reason}",
+                server.name,
+                path.display()
+            ));
+        }
+    }
+    Ok(servers)
+}
+
 /// Write MCP servers to a config file
 ///
 /// Writes the servers in the standard JSON format compatible with all major agent CLIs.

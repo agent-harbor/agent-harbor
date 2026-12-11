@@ -1,0 +1,60 @@
+#+TITLE: Operator-Capacity rounds the two attention numbers the hub receives to the minute, which the approved snapshot example and the operator supply cannot use
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: specs only today (no daemon-to-hub transport of the attention numbers exists); crates/ah-fleet-balance/src/balance.rs (=operator_block=) reports both to two decimals
+  :spec: specs/Fleet-Balance/Operator-Capacity.md § Privacy and consent (rule 2); specs/Fleet-Balance/Balance-Model.md § Operator supply O, § Interfaces (snapshot example)
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Operator-Capacity.md lines 256-259 (privacy rule 2): "the daemon sends its
+  hub two derived values per sample: the operator's attention per
+  session-hour and attention available per hour, rounded to the minute."
+
+  Balance-Model.md's approved example (lines 602-605, 726-728) has
+  =basis: "measured"=, =attention_per_session_minutes: 1.2= and
+  =attention_available_minutes_per_hour: 30.8=, and derives =O = A_H / a =
+  30.8 / 1.2 = 25.67=. A hub that receives whole minutes has =31 / 1 = 31=
+  (+21 %). Worse, a fleet that needs less than half a minute of attention per
+  session-hour (the goal of the operator remedies, Balance-Model.md lines
+  296-301) has a rounded =a= of 0, so =O= is always capped at =max-sessions=
+  (lines 331-335) whatever =a= really is. The model itself reports =a= and
+  =A_H= to two decimals (=operator_block=, =round2=), as the example does.
+
+* Expected
+
+  One precision for the two numbers the hub receives, fine enough for
+  =O = A_H / a= (for example seconds, or minutes to two decimals), stated in
+  Operator-Capacity.md and matching the snapshot example. Rounding still
+  serves the privacy rule's purpose if it is coarse in time, not in the ratio.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =specs/Fleet-Balance/Operator-Capacity.md=: lines 256-261
+  - =specs/Fleet-Balance/Balance-Model.md=: lines 280-283 (=O_fit = A_H / a=), 296-301, 331-335, 601-611 (example operator block), 726-728
+  - =crates/ah-fleet-balance/src/balance.rs=: lines 657-658 (=round2= of =a= and =A_H=)
+  - =crates/ah-rest-server/src/fleet_balance/providers.rs=: lines 102-129 (no operator source; =UnmeasuredOperator=)
+
+* Related
+
+  None found (searched issues/ for rounded to the minute, attention, operator capacity).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A documentation check now. When the daemon-to-hub transport is built, a
+  test has the daemon measure =a = 1.2= and =A_H = 30.8= minutes and expects
+  the hub's snapshot to carry =attention_per_session_minutes == 1.2= and pool
+  supplies summing to =25.67=. Negative control: =a = 3= and =A_H = 40= (the
+  priors) give =13.33= with or without rounding.

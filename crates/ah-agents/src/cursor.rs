@@ -1003,6 +1003,9 @@ impl AgentExecutor for CursorAgent {
                 &mut cmd,
             )
             .await?;
+        // Last: the agent starts from a cleared environment plus the base
+        // allowlist and what the launch set above (`crate::launch_env`).
+        crate::launch_env::clear_inherited_env(&mut cmd, "cursor-cli");
         Ok(cmd)
     }
 
@@ -1782,6 +1785,9 @@ impl AgentExecutor for CursorGuiAgent {
         cmd.arg("-n").arg(&config.working_dir);
         cmd.current_dir(&config.working_dir);
 
+        // Last: the agent starts from a cleared environment plus the base
+        // allowlist and what the launch set above (`crate::launch_env`).
+        crate::launch_env::clear_inherited_env(&mut cmd, "cursor-gui");
         Ok(cmd)
     }
 

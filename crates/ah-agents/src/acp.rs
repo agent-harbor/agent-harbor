@@ -46,6 +46,215 @@ impl Default for AcpAgent {
 }
 
 impl AcpAgent {
+    /// The credential name (`crate::llm_credentials`) of the agent an ACP
+    /// launch runs: it decides which of the launching process's credentials
+    /// the cleared environment keeps (`crate::launch_env::clear_inherited_env`).
+    /// Read from the program's file name (`claude-code-acp`, `codex-acp`,
+    /// `gemini`, `copilot`, `cursor-agent`, `agy`, …) or, for a package
+    /// runner (`npx`, `bunx`, `pnpm dlx`, `uvx`, …), from the name of the
+    /// package it runs (`@zed-industries/claude-code-acp@latest`), never from
+    /// another argument or a directory: an agent whose model, flags or
+    /// install path merely mention another agent (`my-agent --model
+    /// claude-sonnet`, `/opt/claude-tools/my-agent`) is not that agent. An
+    /// agent it does not recognise keeps none.
+    fn credential_agent(program: &str, args: &[String]) -> &'static str {
+        const AGENTS: &[(&str, &str)] = &[
+            ("claude", "claude"),
+            ("codex", "codex"),
+            ("gemini", "gemini"),
+            ("grok", "grok"),
+            ("opencode", "opencode"),
+            ("goose", "goose"),
+            ("qwen", "qwen"),
+            ("copilot", "copilot"),
+            ("cursor", "cursor-cli"),
+            ("antigravity", "antigravity"),
+        ];
+        // The program's file name, without a directory or an extension
+        // (`agy.exe`), in either path spelling.
+        let file = program.rsplit(['/', '\\']).next().unwrap_or(program);
+        let stem = Path::new(file).file_stem().and_then(|stem| stem.to_str()).unwrap_or(file);
+        let stem = stem.to_ascii_lowercase();
+        let name = match Self::package_runner_package(&stem, args) {
+            Some(package) => package,
+            None => stem,
+        };
+        if name == "agy" {
+            return "antigravity";
+        }
+        AGENTS
+            .iter()
+            .find(|(needle, _)| name.contains(needle))
+            .map_or("acp", |(_, agent)| *agent)
+    }
+
+    /// The bare name of the package (or installed command) a package runner
+    /// runs (`npx -y @zed-industries/claude-code-acp@latest` →
+    /// `claude-code-acp`): its first argument that is not an option or an
+    /// option's value, after the runner's own subcommand (`npm exec`,
+    /// `pnpm dlx`, `yarn dlx`, `bun x`, `uv tool run`, `pipx run`), without
+    /// its scope and version ([`Self::package_name`]). `None` when `runner`
+    /// is not a package runner, or that argument names no package: a path,
+    /// a URL, or nothing at all (`npx -c "<shell command>"`).
+    ///
+    /// An option is skipped with its value when the runner reads one
+    /// (`npx --cache <dir>`, `uvx --from <package> <command>`: the command
+    /// is what runs), so a value that mentions an agent never names the
+    /// package. The options that take a value are the ones each runner
+    /// documents (`npm help exec` and `npm help config`, `pnpm dlx --help`,
+    /// `yarn dlx --help`, `bun x --help`, `uv tool run --help`,
+    /// `pipx run --help`); any other option is taken as a switch.
+    fn package_runner_package(runner: &str, args: &[String]) -> Option<String> {
+        const NPM_VALUE_OPTIONS: &[&str] = &[
+            "-p",
+            "--package",
+            "-c",
+            "--call",
+            "-w",
+            "--workspace",
+            "--registry",
+            "--cache",
+            "--userconfig",
+            "--globalconfig",
+            "--prefix",
+            "--loglevel",
+            "--node-options",
+            "--script-shell",
+            "--shell",
+            "--npm",
+            "-n",
+            "--node-arg",
+            "--tag",
+            "--before",
+        ];
+        const PNPM_VALUE_OPTIONS: &[&str] = &[
+            "--package",
+            "--allow-build",
+            "--reporter",
+            "-C",
+            "--dir",
+            "-F",
+            "--filter",
+            "--registry",
+            "--store-dir",
+            "--cache-dir",
+            "--workspace-dir",
+            "--loglevel",
+        ];
+        const YARN_VALUE_OPTIONS: &[&str] = &["-p", "--package", "--cwd"];
+        const BUN_VALUE_OPTIONS: &[&str] = &["-p", "--package", "--cwd", "-c", "--config"];
+        const UV_VALUE_OPTIONS: &[&str] = &[
+            "--from",
+            "--with",
+            "--with-editable",
+            "--with-requirements",
+            "-p",
+            "--python",
+            "--index",
+            "--default-index",
+            "-i",
+            "--index-url",
+            "--extra-index-url",
+            "-f",
+            "--find-links",
+            "-c",
+            "--constraints",
+            "--overrides",
+            "--build-constraints",
+            "--directory",
+            "--project",
+            "--config-file",
+            "--cache-dir",
+            "--python-preference",
+            "--resolution",
+            "--prerelease",
+            "--index-strategy",
+            "--keyring-provider",
+            "--exclude-newer",
+            "--refresh-package",
+            "--reinstall-package",
+            "-P",
+            "--upgrade-package",
+            "-C",
+            "--config-setting",
+            "--link-mode",
+            "--no-build-package",
+            "--no-binary-package",
+            "--allow-insecure-host",
+            "--env-file",
+            "--color",
+        ];
+        const PIPX_VALUE_OPTIONS: &[&str] = &[
+            "--spec",
+            "--python",
+            "-i",
+            "--index-url",
+            "--pip-args",
+            "--backend",
+        ];
+        let (subcommands, value_options): (&[&[&str]], &[&str]) = match runner {
+            "npx" => (&[], NPM_VALUE_OPTIONS),
+            "npm" => (&[&["exec"], &["x"]], NPM_VALUE_OPTIONS),
+            "pnpx" => (&[], PNPM_VALUE_OPTIONS),
+            "pnpm" => (&[&["dlx"], &["exec"]], PNPM_VALUE_OPTIONS),
+            "yarn" => (&[&["dlx"], &["exec"]], YARN_VALUE_OPTIONS),
+            "bunx" => (&[], BUN_VALUE_OPTIONS),
+            "bun" => (&[&["x"]], BUN_VALUE_OPTIONS),
+            "uvx" => (&[], UV_VALUE_OPTIONS),
+            "uv" => (&[&["tool", "run"]], UV_VALUE_OPTIONS),
+            "pipx" => (&[&["run"]], PIPX_VALUE_OPTIONS),
+            _ => return None,
+        };
+        let positionals = Self::positional_arguments(args, value_options);
+        let skipped = if subcommands.is_empty() {
+            0
+        } else {
+            subcommands.iter().find(|path| positionals.starts_with(path))?.len()
+        };
+        Self::package_name(positionals.get(skipped)?)
+    }
+
+    /// The arguments among `args` that are neither an option nor an option's
+    /// value, in order. An option in `value_options` takes the argument after
+    /// it; `--name=value` and `-xVALUE` are one argument; everything after
+    /// `--` is positional.
+    fn positional_arguments<'a>(args: &'a [String], value_options: &[&str]) -> Vec<&'a str> {
+        let mut positionals = Vec::new();
+        let mut index = 0;
+        while let Some(arg) = args.get(index) {
+            index += 1;
+            if arg == "--" {
+                positionals.extend(args[index..].iter().map(String::as_str));
+                break;
+            }
+            if arg.len() > 1 && arg.starts_with('-') {
+                if value_options.contains(&arg.as_str()) {
+                    index += 1;
+                }
+                continue;
+            }
+            positionals.push(arg.as_str());
+        }
+        positionals
+    }
+
+    /// The bare name in a package spec as a package runner takes one,
+    /// lowercased: `@scope/name@version` and `name@version` (npm, bun, uv),
+    /// `name==version`, `name>=version` and `name[extra]` (Python's
+    /// <https://packaging.python.org/en/latest/specifications/dependency-specifiers/>).
+    /// `None` for anything else, which names no registry package by itself:
+    /// a path, a URL, a `git+…` or `github:…` spec.
+    fn package_name(spec: &str) -> Option<String> {
+        let unscoped = match spec.strip_prefix('@') {
+            Some(scoped) => scoped.split_once('/')?.1,
+            None => spec,
+        };
+        let name = unscoped.split(['@', '=', '<', '>', '~', '!', '[', ';']).next()?;
+        let well_formed = !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+        well_formed.then(|| name.to_ascii_lowercase())
+    }
+
     /// Create a new ACP agent executor using the best-effort binary resolution
     pub fn new() -> Self {
         // First, honor unified command string if provided.
@@ -421,7 +630,9 @@ impl AgentExecutor for AcpAgent {
         #[cfg(feature = "grok-build")]
         Self::prepare_grok_acp_launch(&mut launch, &config, &mut cmd).await?;
 
-        cmd.arg("--acp-agent-cmd").arg(launch.to_command_string());
+        let acp_command_line = launch.to_command_string();
+        let credential_agent = Self::credential_agent(&binary_name, &launch.args);
+        cmd.arg("--acp-agent-cmd").arg(&acp_command_line);
 
         // codex-acp: Set up CODEX_HOME
         let bridged_codex_home = if binary_name.contains("codex-acp") {
@@ -590,6 +801,9 @@ impl AgentExecutor for AcpAgent {
         cmd.stdout(Stdio::inherit());
         cmd.stderr(Stdio::inherit());
 
+        // Last: the agent starts from a cleared environment plus the base
+        // allowlist and what the launch set above (`crate::launch_env`).
+        crate::launch_env::clear_inherited_env(&mut cmd, credential_agent);
         Ok(cmd)
     }
 
@@ -928,6 +1142,106 @@ mod tests {
         ));
         std::fs::write(&log_path, format!("starting {test_name}\n")).expect("create ACP test log");
         log_path
+    }
+
+    /// The agent an ACP launch runs keeps its own credentials through the
+    /// cleared environment, whether its program names it, the package a
+    /// package runner runs does (the Manager's `npx
+    /// @zed-industries/claude-code-acp`), or it is one of the agents whose
+    /// binaries do not say "acp" (Copilot, Cursor's agent, Antigravity's
+    /// `agy`, a Manager ACP kind). Only the program's file name and the
+    /// runner's package count: an argument or a directory that mentions
+    /// another agent hands it no credentials (fleet-review-1 finding 6).
+    #[test]
+    fn the_credential_agent_follows_the_acp_program() {
+        for (program, args, expected) in [
+            ("claude-code-acp", &[][..], "claude"),
+            (
+                "npx",
+                &["-y", "@zed-industries/claude-code-acp@latest"][..],
+                "claude",
+            ),
+            ("bunx", &["codex-acp@1.2.0"][..], "codex"),
+            (
+                "pnpm",
+                &["dlx", "@zed-industries/claude-code-acp"][..],
+                "claude",
+            ),
+            ("uvx", &["goose-acp==1.0"][..], "goose"),
+            ("codex-acp", &[][..], "codex"),
+            ("gemini", &["--experimental-acp"][..], "gemini"),
+            ("copilot", &["--acp"][..], "copilot"),
+            ("cursor-agent", &["acp"][..], "cursor-cli"),
+            ("agy", &["--acp"][..], "antigravity"),
+            ("agy.exe", &["--acp"][..], "antigravity"),
+            ("/opt/agents/bin/Claude-Code-ACP", &[][..], "claude"),
+            ("my-acp-agent", &["--stdio"][..], "acp"),
+            // What only an argument or a directory says is not the agent.
+            ("my-agent", &["--model", "claude-sonnet"][..], "acp"),
+            ("/opt/claude-tools/my-agent", &[][..], "acp"),
+            (
+                "npx",
+                &["-y", "my-agent", "--model", "claude-sonnet"][..],
+                "acp",
+            ),
+            ("pnpm", &["exec", "claude-code-acp"][..], "claude"),
+            ("npm", &["exec", "--", "@google/gemini-cli"][..], "gemini"),
+            ("pnpm", &["install", "claude-code-acp"][..], "acp"),
+            ("npx", &[][..], "acp"),
+            // An option's value is not the package, wherever it points.
+            (
+                "npx",
+                &["--cache", "/home/u/claude-cache", "my-agent"][..],
+                "acp",
+            ),
+            ("npx", &["-c", "my-agent --model claude-sonnet"][..], "acp"),
+            ("uvx", &["--from", "claude-tools", "my-agent"][..], "acp"),
+            (
+                "pnpm",
+                &["--dir", "/srv/claude", "dlx", "my-agent"][..],
+                "acp",
+            ),
+            (
+                "npx",
+                &[
+                    "--registry",
+                    "https://r.example",
+                    "@zed-industries/claude-code-acp",
+                ][..],
+                "claude",
+            ),
+            (
+                "npx",
+                &["--registry=https://r.example", "-y", "codex-acp"][..],
+                "codex",
+            ),
+            (
+                "npx",
+                &["-p", "@zed-industries/claude-code-acp", "claude-code-acp"][..],
+                "claude",
+            ),
+            ("bun", &["x", "opencode-ai", "acp"][..], "opencode"),
+            ("bun", &["run", "claude-code-acp"][..], "acp"),
+            ("uv", &["tool", "run", "goose-acp>=1.0"][..], "goose"),
+            (
+                "pipx",
+                &["run", "--spec", "claude-x", "my-agent"][..],
+                "acp",
+            ),
+            ("yarn", &["dlx", "-p", "claude-x", "my-agent"][..], "acp"),
+            ("npx", &["-y", "--", "@google/gemini-cli"][..], "gemini"),
+            // A path or a URL names no registry package.
+            ("npx", &["./tools/claude-code-acp"][..], "acp"),
+            ("npx", &["github:someone/claude-code-acp"][..], "acp"),
+            ("npx", &["@claude"][..], "acp"),
+        ] {
+            let args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+            assert_eq!(
+                AcpAgent::credential_agent(program, &args),
+                expected,
+                "{program} {args:?}"
+            );
+        }
     }
 
     /// Create a platform-appropriate mock executable that outputs a fixed string.

@@ -1,0 +1,81 @@
+#+TITLE: An unknown backlog keeps a pool unknown for a whole balance window after the ready-work source returns
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-fleet-balance/src/balance.rs (=BalanceModel::snapshot=, =compute=), crates/ah-fleet-balance/src/state.rs (=StateHysteresis::observe=)
+  :spec: specs/Fleet-Balance/Balance-Model.md § Backlog supply B (implementation choices of FBAL-M2, "Not delayed by fleet.balance.window")
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =BalanceModel::snapshot= feeds every pool's current state into the
+  =fleet.balance.window= hysteresis and only afterwards forces the reported
+  state to =unknown= while the pool's backlog is =null=. While the ready work
+  is unknown, =compute= already makes the current state =unknown=
+  (=too_many_unknown= includes =backlog_unknown == 1=), so the hysteresis
+  records =unknown= as its candidate. Once that candidate has held for the
+  window, or at once on a pool's first observation (=StateHysteresis::observe=
+  creates the entry with the first state as the reported one), =unknown=
+  becomes the *held* state.
+
+  When the source returns, the pool's current state (for example =backlog=)
+  is a new candidate that must hold for another window (30 minutes by
+  default). Until then =observe= returns the held =unknown=, and because the
+  backlog is no longer =null= the snapshot reports that held state. The pool
+  then shows a known =backlog= number, =unknown.backlog: 0=, =state: "unknown"=
+  and =deficit_sessions: null= for up to a whole window.
+
+  The common case is a server that starts before its checkout is hosted (no
+  =workspace_root=, no =.ah-workspace= identity, or a workspace not yet in the
+  organization's catalog, =HostedCheckoutReadyWork::ready_work=): the first
+  observation of =any= is =unknown=, so after the workspace is enrolled the
+  pool stays =unknown= for 30 more minutes. Any ready-work outage longer than
+  the window does the same. The existing test
+  =test_unknown_ready_work_is_reported_at_once= covers only a one-minute
+  outage that starts from a known state, where the held state is still the
+  old one.
+
+* Expected
+
+  Balance-Model.md lines 243-245: "Not delayed by =fleet.balance.window=: an
+  unknown backlog is reported as =unknown= at once and clears at once when the
+  source returns, because a held state such as =backlog= cannot stand beside a
+  =null= backlog."
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =specs/Fleet-Balance/Balance-Model.md=: lines 240-245 (the FBAL-M2 choice), lines 363-365 (the window)
+  - =crates/ah-fleet-balance/src/balance.rs=: lines 72-83 (=snapshot=: =observe= first, then =Unknown= only while =backlog.is_none()=)
+  - =crates/ah-fleet-balance/src/balance.rs=: lines 364-373 (=compute=: =backlog_unknown == 1= makes the current state =Unknown=)
+  - =crates/ah-fleet-balance/src/state.rs=: lines 214-240 (=StateHysteresis::observe=: first observation reported at once; a new state must hold for the window)
+  - =crates/ah-fleet-balance/tests/balance_model.rs=: lines 1163-1191 (=test_unknown_ready_work_is_reported_at_once=, a one-minute outage only)
+  - =crates/ah-rest-server/src/fleet_balance/ready_work.rs=: lines 59-82 (no root, no identity or no catalog entry: no source)
+
+* Related
+
+  None found (searched issues/ for hysteresis, unknown backlog, fleet.balance.window, ready_work_known).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A model test in =crates/ah-fleet-balance/tests/balance_model.rs= with the
+  default configuration and the fleet of =test_unknown_ready_work_is_reported_at_once=
+  (two running, one ready):
+  1. at =t0= with =ready_work_known = false= (pool =any= is =unknown=), then at
+     =t0 + 1 min= with =ready_work_known = true=: expect =state == Backlog= and a
+     numeric =deficit_sessions=; today =Unknown= and =None= until =t0 + 31 min=;
+  2. known at =t0=, unknown at =t0 + 1 min= and every 5 minutes up to
+     =t0 + 36 min=, known again at =t0 + 41 min=: expect =Backlog= at
+     =t0 + 41 min=; today =Unknown= until =t0 + 71 min=.
+  Negative control: =test_unknown_ready_work_is_reported_at_once= (an outage
+  shorter than the window) passes before and after the fix.

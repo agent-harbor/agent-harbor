@@ -621,6 +621,9 @@ impl AgentExecutor for GooseAgent {
                 &mut cmd,
             )
             .await?;
+        // Last: the agent starts from a cleared environment plus the base
+        // allowlist and what the launch set above (`crate::launch_env`).
+        crate::launch_env::clear_inherited_env(&mut cmd, "goose");
         Ok(cmd)
     }
 

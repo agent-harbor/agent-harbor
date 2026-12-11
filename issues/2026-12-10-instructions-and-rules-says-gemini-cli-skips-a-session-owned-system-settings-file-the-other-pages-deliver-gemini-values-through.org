@@ -1,0 +1,89 @@
+#+TITLE: Instructions-and-Rules says Gemini CLI skips a session-owned system settings file, the file the other pages deliver every Gemini value through, its sandbox included
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: specs/Shared-Agent-Configuration/Instructions-and-Rules.md (§ Delivery, =agents-md=), specs/Shared-Agent-Configuration/Session-Settings.md (§ Delivery of session settings), specs/Shared-Agent-Configuration/Agent-Sandbox.md (Gemini CLI row), crates/ah-agents/src/agent_config/session_settings.rs (=SettingsDoc::GeminiSystemSettings= location), crates/ah-agents/src/agent_config/agent_sandbox.rs (=gemini=)
+  :spec: specs/Shared-Agent-Configuration/Instructions-and-Rules.md § Delivery; specs/Shared-Agent-Configuration/Session-Settings.md § Delivery of session settings; specs/Shared-Agent-Configuration/Agent-Sandbox.md § Native forms; specs/Shared-Agent-Configuration/Agent-Specific.md § Gemini CLI
+  :kind: contradiction
+  :severity: high
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Two pages of the same suite say opposite things about one Gemini CLI 0.68.0 file, and the code
+  follows the one that depends on it working.
+
+  - Instructions-and-Rules.md § Delivery, =agents-md=, Gemini CLI: "Its system settings and system
+    defaults are not usable: Gemini CLI 0.68.0 reads them only from a file and directory root owns
+    (measured 2026-12-06: a session-owned =GEMINI_CLI_SYSTEM_DEFAULTS_PATH= file is skipped with
+    "is not owned by root")". The SAC-M3 record behind it: "Security Warning: Skipping system
+    defaults file …: Directory … is not owned by root (uid 0)"
+    (=packages/core/src/utils/security.ts=), and its spec-change note: "Gemini CLI 0.68.0 refuses
+    a user-owned system settings file (measured)". So =agents-md= is delivered through the
+    workspace's =.gemini/settings.json= instead.
+  - Session-Settings.md § Delivery of session settings: "Session-private files named by a variable
+    (rule 1), in the session directory ...: Gemini's system settings
+    (=GEMINI_CLI_SYSTEM_SETTINGS_PATH=, whose scope overrides the user and workspace settings)".
+    Agent-Specific.md uses the same document as Gemini's native target, and the agent-sandbox
+    emitter writes Gemini's =tools.sandbox=, =tools.sandboxAllowedPaths= and
+    =tools.sandboxNetworkAccess= into it (=SettingsDoc::GeminiSystemSettings=).
+
+  The code writes that document as
+  =<AH_HOME>/agent-config/sessions/<uuid>/gemini-system-settings.json=, a file and directory the
+  user owns, and points =GEMINI_CLI_SYSTEM_SETTINGS_PATH= at it. If the first page is right,
+  Gemini CLI skips the file, and every value in it is reported =delivered= but
+  not in effect: the session's telemetry, memory, theme and ignore-file settings, the native
+  pass-through, and =agent-config.agent-sandbox.enabled = true= (Gemini then runs without its own
+  sandbox while the report says it is on). If the second page is right, the first page's reason for
+  routing =agents-md= around the system settings is wrong. No test or measurement settles it: the
+  SAC-M7 launch test uses a fake =gemini= binary, and the SAC-M8 real-agent matrix does not check
+  any session setting or the sandbox for Gemini.
+
+* Expected
+
+  One statement, measured, of whether Gemini CLI 0.68.0 reads a system settings file
+  (=GEMINI_CLI_SYSTEM_SETTINGS_PATH=) that is not root-owned, and every page and emitter consistent
+  with it. If it does not, the Gemini values routed through it are =unsupported= with that reason
+  (=agent-sandbox.enabled= then a weakening), until another session-private form is found.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  At agents 3ea0520f, read only; nothing was run (no Gemini CLI available to this audit). No
+  independent reader checked this record (the audit brief forbids sub-agents).
+  - =specs/Shared-Agent-Configuration/Instructions-and-Rules.md=: lines 95-100.
+  - =specs/Shared-Agent-Configuration/Session-Settings.md=: lines 163 and 624-632.
+  - =specs/Shared-Agent-Configuration/Agent-Specific.md=: lines 310-313.
+  - =specs/Shared-Agent-Configuration/Agent-Sandbox.md=: line 86 (Gemini CLI row).
+  - =crates/ah-agents/src/agent_config/session_settings.rs=: lines 831-849
+    (=GeminiSystemSettings= → =SessionFile { env: "GEMINI_CLI_SYSTEM_SETTINGS_PATH", .. }=), 564-570
+    (the file is placed in the session directory and the variable set).
+  - =crates/ah-agents/src/agent_config/agent_sandbox.rs=: lines 537-568 (=gemini= writes
+    =tools.sandbox= into =SettingsDoc::GeminiSystemSettings=).
+  - =crates/ah-cli/tests/agent_config_sac_m7.rs=: lines 311-371
+    (=sac_m7_gemini_session_settings_file_lives_with_the_session=, run against a fake binary).
+  - =milestones/2026-12-04-Shared-Agent-Configuration.milestones.org= (object store, 3ea0520f):
+    lines 434 (the SAC-M3 measurement) and 453 (its spec-change note).
+
+* Related
+
+  - =issues/2026-12-04-headless-gemini-launches-trust-the-whole-workspace-so-the-repositorys-gemini-hooks-and-mcp-servers-run-without-consent-security.org=
+    (Gemini's settings trust; a different defect).
+
+* Confirmation
+
+  Not yet confirmed. Run Gemini CLI 0.68.0 headless in a session-private home with
+  =GEMINI_CLI_SYSTEM_SETTINGS_PATH= naming a user-owned file in a user-owned directory that sets an
+  observable value: =ui.theme= is not observable headless, so use =tools.exclude= containing
+  =run_shell_command= (the tool is then absent from the model request a local capture records) or
+  =tools.sandbox = true= (Gemini prints its sandbox banner and runs the command in the container).
+  Check whether the value takes effect and whether Gemini logs "Skipping system settings file".
+  Negative control: the same file as root-owned in a root-owned directory. Either outcome resolves
+  the contradiction; if the file is skipped,
+  =sac_m7_gemini_session_settings_file_lives_with_the_session= needs a real-agent counterpart that
+  fails today. Linux.

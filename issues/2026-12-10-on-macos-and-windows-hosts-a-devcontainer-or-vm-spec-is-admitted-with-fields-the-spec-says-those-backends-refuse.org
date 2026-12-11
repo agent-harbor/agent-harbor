@@ -1,0 +1,70 @@
+#+TITLE: On macOS and Windows hosts a devcontainer or vm spec is admitted with fields the spec says those backends refuse
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-cli/src/sandbox_selection.rs (=admit_sandbox=, the non-Linux =admit_on_this_host=)
+  :spec: specs/Sandboxing/Sandbox-Spec.md § Backend admission
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  On a Linux host =admit_on_this_host= goes through
+  =ah_sandbox::spec_admission::admit_on_linux_host=, whose guest backends
+  (=devcontainer=, =vm=) refuse every non-default field. The
+  =#[cfg(not(target_os = "linux"))]= version ignores the backend kind and
+  checks only four things: =network= is =none= or =host=, =host_view= is
+  =full=, no =confinement=, no =io_max=. It returns =Ok(None)= otherwise.
+
+  So on a macOS or Windows host a =devcontainer= or =vm= spec with
+  =rw-paths=, =overlay-paths=, =blacklist-paths=, =mode = "static"=,
+  =tmpfs-size=, =containers = false=, =vm = false=, =debug = false=,
+  an =mmap-exec= restriction, =allow-escape = false= or any =limits.*=
+  value is admitted. Nothing in those launch paths applies those fields,
+  so they are silently dropped. A profile written to tighten a container
+  (no debugger, limits) runs without them.
+
+* Expected
+
+  Sandbox-Spec.md § Backend admission: "A backend that cannot enforce a
+  field the spec sets refuses and names the field. It never ignores the
+  field." The =devcontainer= and =vm= columns are "refused" for every
+  row, and "A 'refused' or '☐ measure' cell admits only the field's
+  default". The table is per backend, not per host OS. SBP-M5 and SBP-M6
+  plan macOS and Windows =local= admission only; no milestone covers
+  guest backends on those hosts.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - specs/Sandboxing/Sandbox-Spec.md:183-224.
+  - crates/ah-cli/src/sandbox_selection.rs:953 (=admit_sandbox=), :993 (Linux =admit_on_this_host=), :1073-1126 (non-Linux =admit_on_this_host=).
+  - crates/ah-sandbox/src/spec_admission.rs (=admit_on_linux_host=, the guest refusals).
+  - milestones/2026-09-29-Sandbox-Profiles.milestones.org SBP-M5, SBP-M6 (=local= only).
+
+* Suggested direction
+
+  Move the guest-backend refusal out of the Linux-only path, so every
+  host refuses non-default fields of a =devcontainer= or =vm= spec the
+  same way, and keep the host-specific part for =local=.
+
+* Related
+
+  - issues/2026-12-10-sandbox-profiles-md-marks-backend-admission-not-started-although-linux-host-admission-shipped.org.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On macOS, define =[sandbox-profiles.c] kind = "devcontainer"=,
+  =debug = false= and run =ah agent start --sandbox-profile c
+  --print-sandbox-spec= then the launch. Expect exit 2 with
+  =sandbox_field_not_enforced= naming =process.debug=; today it
+  launches. Negative control: the same on Linux exits 2 (=a_guest_refuses_each_field_of_a_row=).

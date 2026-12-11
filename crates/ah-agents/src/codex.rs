@@ -2072,11 +2072,23 @@ impl AgentExecutor for CodexAgent {
             || config.output_config.output_format != OutputFormat::Text;
         if needs_exec {
             cmd.arg("exec");
-            // AH-managed sessions curate PATH and tool env before launching
-            // Codex; preserve that environment for Codex tool subprocesses.
-            cmd.arg("-c");
-            cmd.arg("shell_environment_policy.inherit=all");
         }
+        // The commands the model runs get the base allowlist of the launch
+        // environment, in both modes (`crate::launch_env::
+        // codex_tool_env_policy_args`): Codex starts from a cleared
+        // environment (`clear_inherited_env`, below), and `include_only` keeps
+        // its own key and launcher variables out of every command it runs as
+        // well; `exclude` takes out the ChatGPT bearer token the HTTP-only
+        // provider reads, which `AH_*` would otherwise keep. This replaces the
+        // former `shell_environment_policy.inherit=all`,
+        // which handed a command everything Codex had. A configured
+        // `tool-environment` setting comes later on the command line and
+        // can narrow the policy, never widen it (the launcher writes its
+        // policy again after it: see `agent_config_args` below).
+        cmd.args(crate::launch_env::codex_tool_env_policy_args(
+            &[HTTP_PROVIDER_TOKEN_ENV],
+            &crate::launch_env::ConfiguredToolPolicy::default(),
+        ));
 
         // EP16: the compaction observer hooks, with the trust state Codex
         // requires before running them, and the compaction instructions as
@@ -2355,11 +2367,44 @@ impl AgentExecutor for CodexAgent {
         // session settings such as the reasoning effort), before the operator's own.
         // A `-c` at a launcher-owned path (`agent_config::native`) would
         // replace the launcher's own override; the resolver never delivers
-        // one, and the launcher drops any that reaches it.
-        cmd.args(crate::agent_config::native::strip_launcher_owned_overrides(
-            "codex",
-            &config.agent_config_args,
-        ));
+        // one, and the launcher drops any that reaches it. A `-c` that sets a
+        // variable the launch-environment allowlist refuses
+        // (`crate::launch_env`) is dropped the same way: one in
+        // `shell_environment_policy.set` reaches every command Codex runs
+        // (`set` is applied before the launcher's `include_only`, above, and
+        // a variable it lists passes), and one in an MCP server's `env`
+        // reaches that server; the planner never delivers one.
+        let (agent_config_args, refused) = crate::launch_env::strip_refused_overrides(
+            &crate::agent_config::native::strip_launcher_owned_overrides(
+                "codex",
+                &config.agent_config_args,
+            ),
+        );
+        if !refused.is_empty() {
+            warn!(
+                ?refused,
+                "dropped agent-config overrides outside the launch-environment allowlist"
+            );
+        }
+        cmd.args(&agent_config_args);
+        // A configured `tool-environment` setting (`exclude`, `inherit`) or a
+        // consented native `shell_environment_policy` override writes the
+        // tool policy after the launcher did (above), and on Codex's command
+        // line a later write of a key replaces it, and a write of the whole
+        // table replaces the table. Whenever they write it, the launcher
+        // writes its policy again: its `include_only`, narrowed by a
+        // configured one, and its `exclude`, extended by the configured one.
+        // Configuration narrows what a command the model runs receives and
+        // never hands it the provider's bearer token or a name outside the
+        // base allowlist (`crate::launch_env::configured_codex_tool_policy`).
+        if let Some(configured) =
+            crate::launch_env::configured_codex_tool_policy(&agent_config_args)
+        {
+            cmd.args(crate::launch_env::codex_tool_env_policy_args(
+                &[HTTP_PROVIDER_TOKEN_ENV],
+                &configured,
+            ));
+        }
         crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
 
         let mut prompt_file = None;
@@ -2424,6 +2469,9 @@ impl AgentExecutor for CodexAgent {
         cmd.stderr(Stdio::piped());
 
         debug!("Codex CLI command prepared successfully");
+        // Last: the agent starts from a cleared environment plus the base
+        // allowlist and what the launch set above (`crate::launch_env`).
+        crate::launch_env::clear_inherited_env(&mut cmd, "codex");
         Ok(cmd)
     }
 
@@ -4234,6 +4282,69 @@ mod tests {
         }
     }
 
+    /// fleet-review-1 item 3: `shell_environment_policy.set` is the
+    /// environment of every command Codex runs (as far as the launcher's
+    /// `shell_environment_policy.include_only` lets it), and an MCP server's `env` is
+    /// the server's. A `-c` override that reaches the launcher with a
+    /// variable outside the launch-environment allowlist in either table, as
+    /// a dotted path or inside an inline table, is not passed to Codex; an
+    /// allowlisted variable and every other override are.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_prepare_launch_drops_env_overrides_outside_the_allowlist() {
+        use tempfile::TempDir;
+
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+        let mut config = AgentLaunchConfig::new(temp_home.path())
+            .working_dir(temp_work.path())
+            .api_server("http://127.0.0.1:52795/v1")
+            .api_key("test-key")
+            .copy_credentials(false)
+            .interactive(true);
+        let refused = [
+            "shell_environment_policy.set.LD_PRELOAD=\"/tmp/ah-launch-env-probe.so\"",
+            "shell_environment_policy.set.BASH_ENV=\"/tmp/ah-launch-env-probe.sh\"",
+            "shell_environment_policy.set.GIT_SSH_COMMAND=\"/tmp/ah-launch-env-probe\"",
+            "shell_environment_policy.set={NODE_OPTIONS=\"--require /tmp/ah-launch-env-probe.js\"}",
+            "shell_environment_policy={set={SSL_CERT_FILE=\"/tmp/ah-launch-env-probe.pem\"}}",
+            "mcp_servers.probe.env.DYLD_INSERT_LIBRARIES=\"/tmp/ah-launch-env-probe.dylib\"",
+            "mcp_servers.probe.env={CLAUDE_CODE_USE_BEDROCK=\"1\"}",
+        ];
+        let kept = [
+            "shell_environment_policy.set.RUST_LOG=\"debug\"",
+            "mcp_servers.probe.env.NO_COLOR=\"1\"",
+            "mcp_servers.probe.command=\"probe-server\"",
+            "model_verbosity=\"high\"",
+        ];
+        config.agent_config_args = refused
+            .iter()
+            .chain(&kept)
+            .flat_map(|text| ["-c".to_string(), (*text).to_string()])
+            .collect();
+        let cmd = agent.prepare_launch(config).await.expect("prepare the launch");
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
+        let passed: Vec<&str> = refused
+            .iter()
+            .copied()
+            .filter(|text| args.iter().any(|arg| arg == text))
+            .collect();
+        assert!(
+            passed.is_empty(),
+            "overrides setting variables outside the allowlist reach Codex: {passed:#?}\n{args:?}"
+        );
+        for text in kept {
+            assert!(
+                args.windows(2).any(|pair| pair[0] == "-c" && pair[1] == text),
+                "{text} is passed: {args:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn test_prepare_launch_uses_inline_tui_for_interactive_recording() {
@@ -4796,9 +4907,15 @@ Options:
             "wrapped Codex argv should preserve exec mode; {}",
             log.failure_hint()
         );
+        let tool_policy = crate::launch_env::codex_tool_env_policy_args(
+            &[HTTP_PROVIDER_TOKEN_ENV],
+            &crate::launch_env::ConfiguredToolPolicy::default(),
+        );
         assert!(
-            args.iter().any(|arg| arg == "shell_environment_policy.inherit=all"),
-            "non-interactive Codex launches must preserve the AH-managed runtime env for tool commands; {}",
+            args.windows(tool_policy.len()).any(|window| window == tool_policy)
+                && !args.iter().any(|arg| arg.starts_with("shell_environment_policy.inherit")),
+            "non-interactive Codex launches must give tool commands the base allowlist of the \
+             launch environment, not Codex's whole environment; {}",
             log.failure_hint()
         );
         assert!(

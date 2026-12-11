@@ -1,0 +1,110 @@
+#+TITLE: The Cursor CLI and MiniMax Code launchers drop the agent-config launch arguments the report calls delivered, so Cursor's agent sandbox stays off
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: crates/ah-agents/src/cursor.rs (=CursorAgent::prepare_launch=), crates/ah-agents/src/minimax_code.rs (=prepare_launch=, =prepare_launch_mode=), crates/ah-agents/src/agent_config/agent_sandbox.rs (=cursor=), crates/ah-cli/src/agent_config_launch.rs (=apply_to_launch=)
+  :spec: specs/Shared-Agent-Configuration/Agent-Sandbox.md § Native forms (Cursor CLI row), § Translation; specs/Shared-Agent-Configuration/README.md § Delivery (rule 1), § Capability facets and the launch report; specs/Shared-Agent-Configuration/Session-Settings.md § Delivery of session settings
+  :kind: divergence
+  :severity: high
+  :class: security
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Every emitter hands its launch arguments to the launch the same way: =apply_to_launch=
+  appends the plan's rule-1 arguments to =AgentLaunchConfig::agent_config_args=
+  (=config.agent_config_args.extend(plan.launch_args()...)=), and each adapter is expected to put
+  them on the agent's command line. Two adapters never read that field:
+
+  - =CursorAgent::prepare_launch= (=crates/ah-agents/src/cursor.rs=) builds the
+    =cursor-agent= command from =--print=/=--trust=, the credential and endpoint flags,
+    =--model=, =--output-format=, the operator's pass-through arguments and the prompt. It never
+    reads =config.agent_config_args=.
+  - =MinimaxCodeAgent::prepare_launch= and =prepare_launch_mode=
+    (=crates/ah-agents/src/minimax_code.rs=) do not read it either (no occurrence of
+    =agent_config_args= in the file).
+
+  The planner does not know this. For Cursor CLI the agent-sandbox emitter renders
+  =agent-config.agent-sandbox.enabled= as =Effect::Args(["--sandbox", "enabled"|"disabled"])=
+  (=agent_sandbox::cursor=), the facet records the field =Supported= (=CURSOR_SANDBOX= in
+  =config_facet/promoted.rs=), and the line is reported =delivered= ("=--sandbox enabled="). The
+  argument is then dropped, so =cursor-agent= runs with whatever sandbox mode its configuration
+  holds: the launcher itself seeds =sandbox.mode = "disabled"= and =networkAccess = "allow_all"=
+  into =cli-config.json= on its mock-config path (=configure_mock_cli_config=), and Agent-Sandbox.md
+  says the launcher's current choice turns the agent's sandbox off where Agent Harbor confines the
+  session. The user who asked for the agent's sandbox, and the launch report that says it was
+  delivered, both believe a confinement is in effect that is not.
+
+  The same drop affects other values rendered as flags for these two agents, for example
+  =additional-directories= as Cursor CLI's =--add-dir= and =max-turns= / =headless-timeout= as
+  MiniMax Code's =--max-steps= / =--timeout= (=config_facet/promoted.rs=), all reported delivered or
+  partial.
+
+* Expected
+
+  Agent-Sandbox.md § Native forms, Cursor CLI row: "=--sandbox enabled|disabled=". § Translation and
+  README § Capability facets and the launch report: a line is =delivered= only when the value reaches
+  the agent; a field that cannot be expressed is =unsupported=, and a narrowing one is a weakening
+  that fails the launch under =strict = true=. README § Delivery, rule 1: "A launch argument or a
+  session-owned file the launch names". Session-Settings.md § Delivery of session settings lists the
+  adapters that append =agent_config_args=; Cursor CLI and MiniMax Code are not among them, yet their
+  facet records deliver flags.
+
+  Either the two adapters append =agent_config_args= (after their own flags, before the prompt), or
+  every line whose effect is a launch argument for these agents is reported =unsupported= (and, for
+  =agent-sandbox.enabled = true=, a weakening).
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  At agents 3ea0520f, read only; nothing was run. No independent reader checked this record (the
+  audit brief forbids sub-agents).
+  - =crates/ah-cli/src/agent_config_launch.rs=: line 450 (=apply_to_launch= extends
+    =config.agent_config_args=); line 371 (=acp_stdio= is the only launch-shape check).
+  - =crates/ah-agents/src/cursor.rs=: lines 694-990 (=prepare_launch=: no =agent_config_args=;
+    line 965 appends only =config.passthrough_args=); lines 393-399 (=configure_mock_cli_config=
+    sets =sandbox.mode = "disabled"=, =networkAccess = "allow_all"=).
+  - =crates/ah-agents/src/minimax_code.rs=: lines 668 and 820 (no =agent_config_args= anywhere).
+  - =crates/ah-agents/src/agent_config/agent_sandbox.rs=: lines 659-675 (=cursor= "enabled" →
+    =Effect::Args(["--sandbox", mode])=).
+  - =crates/ah-agents/src/agent_config/session_settings.rs=: line 588 (=Effect::Args= →
+    =delivery.add_launch_args=, no per-adapter check).
+  - =crates/ah-scenario-format/src/agent_question/config_facet/promoted.rs=: line 942
+    (=CURSOR_SANDBOX=, ="enabled" Supported=), line 2432 (Cursor CLI =--add-dir=), lines 1467 and
+    1509 (MiniMax =--max-steps=, =--timeout=).
+  - Every other adapter with flag-form records appends the field: =claude.rs= 1584, =codex.rs= 2361,
+    =copilot.rs= 619, =gemini.rs= 1386, =grok.rs= 731/784/811, =muse.rs= 747, =amp.rs= 682,
+    =antigravity.rs= 1166, =goose/mod.rs= 600.
+  - Milestone SAC-M7 Implementation Details lists "The Codex, Copilot, Grok ..., Muse, Antigravity
+    CLI and Amp adapters now append =agent_config_args=" (=milestones/2026-12-04-Shared-Agent-Configuration.milestones.org=);
+    Cursor CLI and MiniMax Code were not added when later milestones gave them flag forms.
+
+* Suggested direction
+
+  Append =agent_config_args= in both adapters, at the place the others do (after the launcher's
+  own flags, before the operator's pass-through arguments). Add a guard test over every
+  =AgentSoftware= that has a flag-form facet record: plan a value with that form, build the
+  adapter's command, and assert the flag is on it. The alternative, refusing flag forms in the
+  planner for these two agents, keeps the report honest but leaves Cursor's sandbox without a form.
+
+* Related
+
+  - =issues/2026-12-10-an-agent-sandbox-table-that-leaves-network-unset-does-not-deliver-the-spec-default-off.org=
+    (another agent-sandbox value reported without being in effect).
+
+* Confirmation
+
+  Not yet confirmed. In =crates/ah-agents/tests/agent_config_sac_m11.rs=, plan
+  =[agent-config.agent-sandbox] enabled = true= for =AgentSoftware::CursorCli= with a managed home,
+  copy =plan.launch_args()= into an =AgentLaunchConfig=, call =CursorAgent::prepare_launch=, and
+  assert that the command's arguments contain =--sandbox enabled= while the report's
+  =agent-sandbox.enabled= line is =delivered=. Today the line is =delivered= and the argument is
+  absent. Same check for =AgentSoftware::MinimaxCode= with =max-turns = 5= (=mcode exec= mode):
+  =--max-steps 5= must be on the command. Negative control: the same plan for
+  =AgentSoftware::Codex= (=agent-sandbox.enabled=) puts =--sandbox workspace-write= on Codex's
+  command. Exact argument comparison; Linux and macOS.

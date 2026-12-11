@@ -20,7 +20,10 @@ import type {
   Surface,
 } from '~/lib/voice/calls/rings';
 import type { CallEvent, CallServices, CallVerdict } from '~/lib/voice/calls/call';
-import type { VoiceCallRecord } from '@agent-harbor/rest-client';
+import type { VoiceCallRecord, VoiceUrgentMark } from '@agent-harbor/rest-client';
+import type { CallsPageServices } from '~/pages/calls/calls-page-vm';
+import { createFixtureHomeApi } from './home';
+import { createStandInWorkspaceSidebarServices } from './sidebar';
 
 /** An urgent call, as the hub lists it. */
 export const STORY_URGENT_RING: Ring = {
@@ -272,7 +275,22 @@ export const STORY_CALL_RECORDS: VoiceCallRecord[] = [
     answeredOn: 'Firefox on Linux',
     endReason: 'user_requested',
     decisions: [{ option: 'stop' }],
-    verdicts: [{ n: 1, state: 'confirmed' }],
+    verdicts: [
+      {
+        n: 1,
+        state: 'confirmed',
+        text: '# Verdict\n\nHold the force-push until the session reruns its checks.\n',
+        confidence: { level: 'low', turns: [1, 3] },
+      },
+    ],
+    transcript: [
+      { role: 'assistant', turn: 0, text: 'This is Harbor. A session is about to force-push dev.' },
+      { role: 'user', turn: 1, text: 'Stop it for now.' },
+      { role: 'assistant', turn: 2, text: 'Stopped. Shall it rerun its checks first?' },
+      { role: 'user', turn: 3, text: 'Yes, then ask me again.' },
+    ],
+    brief:
+      '# Call brief: A force-push to dev\n\nThe session plans to force-push dev in ten minutes.\n',
     rangAt: '2026-12-10T09:40:00Z',
     answeredAt: '2026-12-10T09:40:12Z',
     endedAt: '2026-12-10T09:44:42Z',
@@ -291,6 +309,7 @@ export const STORY_CALL_RECORDS: VoiceCallRecord[] = [
     endReason: 'user_requested',
     decisions: [],
     verdicts: [{ n: 1, state: 'discarded' }],
+    transcript: [],
     rangAt: '2026-12-09T17:05:00Z',
     answeredAt: '2026-12-09T17:05:20Z',
     endedAt: '2026-12-09T17:07:00Z',
@@ -308,6 +327,7 @@ export const STORY_CALL_RECORDS: VoiceCallRecord[] = [
     answeredOn: 'Phone',
     decisions: [],
     verdicts: [],
+    transcript: [],
     rangAt: '2026-12-09T08:10:00Z',
     endedAt: '2026-12-09T08:10:09Z',
     situation: 'Spend is three times the daily budget.',
@@ -325,6 +345,7 @@ export const STORY_CALL_RECORDS: VoiceCallRecord[] = [
     endReason: 'user_requested',
     decisions: [{ option: 'promote agents' }, { option: 'hold stable' }],
     verdicts: [{ n: 1, state: 'to_confirm' }],
+    transcript: [],
     rangAt: '2026-12-10T07:30:00Z',
     answeredAt: '2026-12-10T07:31:00Z',
     endedAt: '2026-12-10T07:43:20Z',
@@ -337,8 +358,42 @@ export const STORY_CALL_RECORDS: VoiceCallRecord[] = [
     outcome: 'unanswered',
     decisions: [],
     verdicts: [],
+    transcript: [],
     rangAt: '2026-12-08T15:00:00Z',
     endedAt: '2026-12-08T15:00:45Z',
     situation: 'Five items wait for a decision.',
   },
 ];
+
+/** The `/calls` page's services over {@link STORY_CALL_RECORDS}, for stories and tests. */
+export function createStandInCallsPageServices(
+  options: {
+    records?: VoiceCallRecord[];
+    /** The list fails, as an unreachable hub. */
+    listFails?: boolean;
+    /** Each mark fails. */
+    markFails?: boolean;
+    navigate?: CallsPageServices['navigate'];
+    marks?: Array<[string, VoiceUrgentMark]>;
+  } = {},
+): CallsPageServices {
+  const navigate: CallsPageServices['navigate'] = options.navigate ?? (() => undefined);
+  return {
+    records: {
+      list: () =>
+        options.listFails
+          ? Promise.reject(new Error('the hub is unreachable'))
+          : Promise.resolve(options.records ?? STORY_CALL_RECORDS),
+      mark: (id, mark) => {
+        options.marks?.push([id, mark]);
+        return options.markFails ? Promise.reject(new Error('refused')) : Promise.resolve();
+      },
+    },
+    navigate,
+    sidebar: createStandInWorkspaceSidebarServices({
+      tree: createFixtureHomeApi(),
+      navigate: path => navigate(path),
+      pollMs: 0,
+    }),
+  };
+}

@@ -1,10 +1,13 @@
 #+TITLE: ah zcode --output-format json, stream-json or basic-text without --non-interactive opens the TUI instead of a headless run
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
+  :observed_in: agent-harbor agents @ 0abed1535a29 (spec-vs-implementation audit, code reading; not run)
   :area: =specs/3rd-Party-Agents/Zai-ZCode.md= (§ Agent Harbor Output Options Mapping); =ZcodeLaunchMode::for_config= in =crates/ah-agents/src/zcode.rs=
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-3p-c, spec-vs-implementation audit, 2026-12-10
   :END:
 
 * Observed
@@ -30,14 +33,21 @@
 
 * Evidence
 
+  Inferred from reading at 0abed1535a29 (re-checked at 70a2eb2caeb7); nothing was run.
+
   - =grep -n -A10 'impl ZcodeLaunchMode' crates/ah-agents/src/zcode.rs=
   - =grep -n 'output-format=json\|basic-text' specs/3rd-Party-Agents/Zai-ZCode.md=
-  - Test idea: =prepare_launch= with =interactive: true=,
-    =non_interactive: false=, =output_format: Json=; assert the argv holds
-    =--prompt= and =--output-format json=.
 
   Severity: low.
 
 * Related
 
-  - Audit ledger =Measurements/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+  - Audit ledger =docs/audits/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: =prepare_launch= with =interactive: true=,
+  =non_interactive: false=, =output_format: Json=; assert the argv holds
+  =--prompt= and =--output-format json=.

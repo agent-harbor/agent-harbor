@@ -156,6 +156,21 @@ own `--mcp-config` file under its home, never through a `.mcp.json` written into
 the workspace (`extensions_translate::launch_mcp_delivery`; [Extensions.md](../Extensions.md)
 "Per-Agent Translation").
 
+**A repository's own settings files are checked before the launch.** Claude
+Code loads the working directory's `.claude/settings.json` and
+`.claude/settings.local.json` by itself (and those of its git root). It applies
+their `env` over the process environment without workspace trust, ahead of the
+process's own values. It adds their array entries to the launch's own:
+`sandbox.network.allowedDomains` without trust, and `permissions.allow` once the
+workspace is trusted. `--settings` outranks a scalar but removes no array entry
+(measured with Claude Code 2.1.341). A launch that loads settings files (one
+without a tool allow-list) is therefore refused, naming each file and key, when
+such a file sets a variable outside the
+[launch-environment allowlist](../Shared-Agent-Configuration/Session-Settings.md#launch-environment-allowlist).
+It is also refused when, in a launch that delivers Claude Code's sandbox, such a
+file would widen it: a `sandbox` entry the launch does not deliver (other than a
+denied domain or path), or a `WebFetch`/`WebSearch` allow rule.
+
 ### Checkpointing (point-in-time restore of chat + filesystem)
 
 Claude Code does not provide an official checkpointing mechanism that restores both chat and filesystem state to a specific moment in time. There is no built‑in facility to create file‑system snapshots or to roll back workspace changes via a checkpoint identifier.

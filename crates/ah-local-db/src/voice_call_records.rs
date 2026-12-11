@@ -59,6 +59,9 @@ pub struct StoredCallRecord {
     /// Written only by [`CallRecordStore::set_urgent_mark`]: a whole-record
     /// write inserts it but never changes it, so a later write keeps the mark.
     pub urgent_mark: Option<String>,
+    /// The call's spoken turns, a JSON array of `role`, `turn` and `text`
+    /// (migration `20261210110000_voice_call_record_transcript`).
+    pub transcript_json: String,
     /// Unix milliseconds.
     pub rang_at_ms: i64,
     pub answered_at_ms: Option<i64>,
@@ -83,7 +86,7 @@ impl std::fmt::Debug for CallRecordStore<'_> {
 
 const COLUMNS: &str = "org_id, record_id, kind, call_id, title, outcome, answered_on, \
      end_reason, origin_json, decisions_json, verdicts_json, rang_at_ms, answered_at_ms, \
-     ended_at_ms, updated_at_ms, details_json, urgent_mark";
+     ended_at_ms, updated_at_ms, details_json, urgent_mark, transcript_json";
 
 impl<'a> CallRecordStore<'a> {
     /// A store over `pool`, unsigned: for the local SQLite database only (a
@@ -122,7 +125,7 @@ impl<'a> CallRecordStore<'a> {
             tx.as_mut(),
             &format!(
                 "INSERT INTO voice_call_records ({COLUMNS}) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (org_id, record_id) DO UPDATE SET \
                    kind = excluded.kind, call_id = excluded.call_id, title = excluded.title, \
                    outcome = excluded.outcome, answered_on = excluded.answered_on, \
@@ -130,6 +133,7 @@ impl<'a> CallRecordStore<'a> {
                    decisions_json = excluded.decisions_json, \
                    verdicts_json = excluded.verdicts_json, \
                    details_json = excluded.details_json, \
+                   transcript_json = excluded.transcript_json, \
                    answered_at_ms = excluded.answered_at_ms, \
                    ended_at_ms = excluded.ended_at_ms, updated_at_ms = excluded.updated_at_ms \
                  WHERE voice_call_records.updated_at_ms <= excluded.updated_at_ms"
@@ -153,6 +157,7 @@ impl<'a> CallRecordStore<'a> {
             .bind(record.updated_at_ms)
             .bind(&record.details_json)
             .bind(&record.urgent_mark)
+            .bind(&record.transcript_json)
             .execute(tx.as_mut())
             .await?;
         tx.commit().await?;
@@ -244,5 +249,6 @@ fn from_row(row: &sqlx::any::AnyRow) -> Result<StoredCallRecord> {
         updated_at_ms: row.try_get("updated_at_ms")?,
         details_json: row.try_get("details_json")?,
         urgent_mark: row.try_get("urgent_mark")?,
+        transcript_json: row.try_get("transcript_json")?,
     })
 }

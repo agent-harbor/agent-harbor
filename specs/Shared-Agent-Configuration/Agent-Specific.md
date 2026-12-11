@@ -182,6 +182,16 @@ today, applies the shared, per-agent and agent-specific keys, then merges the
   a path). A launcher-owned path that is launcher-owned only in some launches
   (Cursor's `network.useHttp1ForAgent` with a custom endpoint) is not in the
   table.
+- **A leaf that sets an environment variable** (a path through Claude Code's
+  `env`, Codex's `shell_environment_policy.set`, or an MCP server's `env`,
+  `environment` or `envs`, at any depth, or such a table inside the leaf's
+  value) is delivered only when the
+  [launch-environment allowlist](Session-Settings.md#launch-environment-allowlist)
+  lists the variable. Otherwise it is reported with the line
+  `agent-config.env` gets for the same name (`unsupported`), and the layer's
+  other leaves apply. The launchers apply the same list: Claude Code drops
+  such a variable from the session's settings document, and Codex drops such
+  a `-c`.
 - **Every other leaf** is delivered as written. Agent Harbor does not know every
   agent's schema, so a misspelled native key is delivered and the agent's own
   validation decides. The exception is the Cursor CLI, which discards its whole

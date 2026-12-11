@@ -1,0 +1,94 @@
+#+TITLE: ah desktop launch on the GuiAssert substrate drops the Chromium accessibility switch and environment that Agent Harbor is to add
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: crates/ah-cli/src/use_cmd/desktop/substrate.rs (=run_launch=), crates/ah-cli/src/use_cmd/desktop/convenience.rs (=desktop_launch_args=, =spawn_app_for_target=, =is_chromium_or_electron_executable=)
+  :spec: specs/Computer-Use/GuiAssert-Substrate.md § Verb mapping (the =launch= row), § Contract changes Agent Harbor depends on (C11)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  On the native Linux substrate, =ah desktop launch <command>= treats a Chromium or Electron
+  executable specially (=is_chromium_or_electron_executable=: =chromium=, =google-chrome*=,
+  =brave*=, =microsoft-edge*=, =vivaldi*=, =electron=, =electronNN=, =agent-harbor=). It prepends
+  =--force-renderer-accessibility= to the application's arguments (=desktop_launch_args=) and sets
+  =ACCESSIBILITY_ENABLED=1= in its environment (=spawn_app_for_target= and the sway launch path).
+  The code's own comment gives the reason: without the switch, Chromium connects to the private
+  D-Bus but never publishes its renderer nodes on the AT-SPI bus.
+
+  With the GuiAssert substrate selected (the Linux default since GA5a), =substrate::run_launch=
+  sends =app-launch= with =argv= set to the command and its arguments exactly as given, and with
+  =env: Vec::new()=. Neither the switch nor the variable is added. A Chromium or Electron
+  application launched with =ah desktop launch= therefore exposes only its window frame to the
+  accessibility tree, and =tree=, =find=, =element=, =text= and =action= cannot reach its web
+  content. The same command does reach it on the native substrate.
+
+  GuiAssert does not add them itself: its =app-launch= composes the session environment and
+  applies =--env=, nothing more (see Evidence).
+
+* Expected
+
+  GuiAssert-Substrate.md § Verb mapping, the =launch= row:
+  "=app-launch --session <id> [--wait-window-ms N] -- <argv…>=", with the note "Agent Harbor
+  still decides the argv and environment additions (for example the Chromium accessibility
+  switches)". § Contract changes, C11: "=app-launch= timeout keeps the pid; =--env=", used by
+  "=launch= / =desktop_launch=".
+  § What Agent Harbor delegates: GuiAssert does "Application launch into a session", and Agent
+  Harbor keeps the policy. The policy here is the native one: the switch in the argv and
+  =ACCESSIBILITY_ENABLED=1= through =--env= (=AppLaunchRequest::env=).
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  Inferred from reading the code and the specification at agents 3ea0520f; nothing was run.
+  - =specs/Computer-Use/GuiAssert-Substrate.md=: line 160 (the =launch= row), line 528 (C11).
+  - =crates/ah-cli/src/use_cmd/desktop/substrate.rs=: lines 1056-1069 (=run_launch=: =argv= is
+    =[command, args…]=, line 1067 =env: Vec::new()=).
+  - =crates/ah-cli/src/use_cmd/desktop/convenience.rs=: lines 16-19 (=CHROMIUM_ACCESSIBILITY_FLAG=,
+    =CHROMIUM_ACCESSIBILITY_ENV=), lines 365-399 (=spawn_app_for_target= sets the variable), lines
+    550-553 (the sway path sets it), lines 566-586 (=desktop_launch_args= adds the switch), lines
+    589-627 (=is_chromium_or_electron_executable=).
+  - =crates/ah-cli/tests/desktop_session.rs=: lines 1232-1238, 1535 and 1600 assert the switch on
+    the native path; =crates/ah-cli/tests/desktop_guiassert_routing.rs= has no launch assertion
+    for a Chromium or Electron command.
+  - =rg 'force-renderer|ACCESSIBILITY_ENABLED|is_chromium' crates/= finds them only in
+    =convenience.rs= and the native tests.
+  - The GuiAssert source in the local Nix store (=/nix/store/2rgs8asqm2vg3x46ljbzwggxvglwb57k-source=,
+    a =guiassert-0.1.0= build; its revision against =flake.lock='s =09ce0ce= was not established):
+    =backends/session/linux_private.nim= lines 62-70 ("=app-launch= does exactly that
+    [=composeSessionEnv=], then applies =--env="); no =force-renderer-accessibility= or
+    =ACCESSIBILITY_ENABLED= anywhere in its =src/= or in the built binary.
+
+* Suggested direction
+
+  Move the decision out of =convenience.rs= into one function both substrates call (the argv
+  rewrite and the environment additions), and have =run_launch= pass its result as =argv= and
+  =AppLaunchRequest::env=. The =desktop_launch= MCP tool is refused on this substrate today
+  (GA5a Outstanding Tasks); when it is routed it should use the same function.
+
+* Related
+
+  - =milestones/2026-10-20-GuiAssert-Desktop-Substrate.milestones.org= GA5a Outstanding Tasks:
+    "MCP tools refused on the GuiAssert default" (=desktop_launch= among them); a different gap.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: an e2e test in
+  =crates/ah-cli/tests/desktop_guiassert_routing.rs= that runs the built =ah= with
+  =--substrate guiassert= and =AH_GUIASSERT_BIN= set to an argv-recording =#!/bin/sh= shim in
+  front of =guiassert-fixture= (as the binding's contract tests use), in a session started with
+  =ah desktop session new=. It runs =ah desktop launch <dir>/chromium --flag= (a stub executable
+  named =chromium=) and checks:
+  1. the recorded =app-launch= argv after =--= is
+     =<dir>/chromium --force-renderer-accessibility --flag=;
+  2. the fixture's launch record (=<state-dir>/fixture/launches/<pid>.json=) has
+     =env.ACCESSIBILITY_ENABLED= equal to ="1"=.
+  Both fail today. Negative control: =ah desktop launch <dir>/gedit= gets neither, today and after
+  the fix. Linux only, where GuiAssert is the default.
