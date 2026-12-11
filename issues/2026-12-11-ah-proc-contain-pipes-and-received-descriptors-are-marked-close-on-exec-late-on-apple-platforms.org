@@ -1,0 +1,72 @@
+#+TITLE: On Apple platforms, ah-proc-contain still marks its other pipes and received descriptors close-on-exec after making them (#666 residual)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 9fc6940d41
+  :area: =crates/ah-proc-contain/src/cloexec.rs=, =crates/ah-proc-contain/src/deferral.rs=, =crates/ah-proc-contain/src/forward_signals.rs=, =crates/ah-proc-contain/src/fd_passing.rs=
+  :END:
+
+* Observed
+
+  #666 is closed on Linux and the BSDs for every pipe this crate makes and
+  every descriptor it receives (=pipe2(O_CLOEXEC)=, =MSG_CMSG_CLOEXEC=). It is
+  also closed on Apple platforms for the launch-secrets pipe, which
+  =cloexec::secret_pipe= makes there with =cloexec::fifo_pipe= (a FIFO whose
+  ends =open= creates with =O_CLOEXEC=).
+
+  Apple platforms have no =pipe2=, no =MSG_CMSG_CLOEXEC= and no
+  =SOCK_CLOEXEC=. There, three other descriptors are still made inheritable
+  and marked close-on-exec right after, by =cloexec::pipe= (=pipe()= then
+  =fcntl(FD_CLOEXEC)=) and =cloexec::after_receive=:
+
+  - the deferral wake-up pipe (=deferral::wake_pipe=);
+  - the parent-death pipe of =forward_signals::parent_death= (macOS only);
+  - the descriptors =fd_passing::recv_fds= receives: a recorded launch's
+    standard input, or a PTY slave.
+
+  A child that another thread spawns in that window keeps the descriptor
+  across its =exec=. None of these carries secrets. A received standard input
+  or PTY slave can still carry what is typed into it.
+
+* Expected
+
+  No descriptor this crate makes or receives is inheritable at any moment,
+  on any platform. The task for #666 says: "never a raw =pipe()= followed by
+  =fcntl=".
+
+* Evidence
+
+  - =crates/ah-proc-contain/src/cloexec.rs=: the module documentation and the
+    non-atomic =platform= module (=pipe=, =after_receive=).
+  - Review of =81d9a67291= (fleet-review-1), finding 1. It rated the secrets
+    pipe High, now fixed by =9fc6940d41=, and the received descriptors lower.
+  - No test ran on macOS. The Linux race tests
+    (=a_child_another_thread_spawns_never_holds_*=) read =/proc/<pid>/fd=,
+    which macOS does not have.
+
+* Suggested direction
+
+  - Pipes: use =cloexec::fifo_pipe= for the wake-up and parent-death pipes as
+    well. It needs a writable temporary directory, so check the processes that
+    make them (a sandboxed supervisor may not have one), and that =poll= and
+    =O_NONBLOCK= behave the same on a FIFO.
+  - Received descriptors: Apple has no atomic way to receive. Either receive
+    them only on a thread that holds a lock every spawn in the process also
+    takes, or hand them over some other way.
+  - A macOS concurrent-spawn test. The children can report their own
+    descriptors (=stat -L -f '%d %i' /dev/fd/*=), with a FIFO deliberately
+    attached to each child as the vacuity guard: its identity must appear in
+    every report.
+
+* Related
+
+  - #666; =issues/2026-12-11-ah-agent-start-reads-the-launch-prompt-token-around-the-server-secrets-snapshot.org=
+    (the same task's guard half).
+  - Outside this crate, the same class of defect (from the review's
+    workspace sweep, not filed here): =ah-fs-snapshots-daemon= receives
+    descriptors without =MSG_CMSG_CLOEXEC= and duplicates them with plain
+    =dup= (=src/server.rs=); =ah-command-relay= makes pipes and socket pairs
+    non-atomically (=src/stdio.rs=, =src/protocol.rs=); =ah-cli= duplicates
+    the PTY master with plain =dup= (=src/sandbox.rs=).
