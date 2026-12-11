@@ -1,0 +1,50 @@
+#+TITLE: The passthrough recorder reports a non-zero exit as =Some(N)= instead of =N=
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =crates/ah-tui/src/record.rs= (=execute_with_passthrough_api=)
+  :spec: =specs/CLI/server.md= § ah agent record, BEHAVIOR "Exit status", line 3717 @0abed1535a (same claim at line 3147, § ah agent start signals)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The native recorder's =validate_recorded_process_exit=
+  (=crates/ah-tui/src/record.rs:17263@0abed1535a=) bails with
+  ="Process exited with non-zero status: {code}"=. The passthrough path
+  (=ah agent record --passthrough=, used by launchers) ends
+  =execute_with_passthrough_api= with
+  =anyhow::bail!("Process exited with non-zero status: {:?}", result.exit_status.code)=
+  (=record.rs:10772-10775=), and =code= is an =Option=, so stderr reads
+  =Process exited with non-zero status: Some(1)= (or =None= when killed by a
+  signal). A REST-server test fixture carries that exact text as the reported
+  failure: =crates/ah-rest-server/src/handlers/sessions_tests.rs:5612= (=REPORTED=).
+
+* Expected
+
+  =specs/CLI/server.md:3717@0abed1535a=: exit "1, with
+  =Process exited with non-zero status: N= on stderr, when it exits non-zero".
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run. First seen at
+  0abed1535a; the cited paths are unchanged since.
+
+  Inferred from code reading of the two bail sites above.
+
+* Related
+
+  - =issues/2026-11-03-two-hot-upgrade-integration-tests-fail-deterministically-on-agents.org=
+    (quotes the =Some(1)= text incidentally).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah agent record --passthrough --headless -- sh -c 'exit 3'= prints
+  =Process exited with non-zero status: Some(3)=; the native path prints =3=.

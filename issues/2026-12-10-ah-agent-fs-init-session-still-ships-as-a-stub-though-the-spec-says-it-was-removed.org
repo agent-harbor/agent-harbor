@@ -1,0 +1,53 @@
+#+TITLE: =ah agent fs init-session= still ships as a stub though the spec says it was removed
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =crates/ah-cli/src/agent/fs.rs= (=AgentHarborFsCommands::InitSession=, =InitSessionOptions=, =init_session=)
+  :spec: =specs/CLI/server.md= § ah agent fs status (trailing note), lines 3580-3585 @0abed1535a
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =AgentHarborFsCommands= still has a visible =InitSession(InitSessionOptions)=
+  variant ("Create initial AgentHarborFS snapshot for a session",
+  =crates/ah-cli/src/agent/fs.rs:246@0abed1535a=). Its handler =init_session=
+  (=fs.rs:476=) is a placeholder: it logs "Initializing session snapshots …"
+  and "Note: AgentHarborFS and database persistence not yet implemented in this
+  milestone", creates nothing, and exits 0. A caller reading =--help= sees a
+  command that claims to create a snapshot and silently does nothing.
+
+* Expected
+
+  =specs/CLI/server.md:3584-3585@0abed1535a=: "The =init-session= command was
+  present in earlier versions of the CLI, but it was removed. All remaining
+  references to it in the code or elsewhere in this spec should be removed."
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run. Line references given
+  @0abed1535a are unchanged at 70a2eb2cae.
+
+  Inferred from code reading of =fs.rs:241-276= and =fs.rs:476-496=.
+  =milestones/AgentHarborFS/AgentHarborFS.status.md= M10.4 still lists
+  =ah agent fs init-session= as an unchecked deliverable, and
+  =milestones/First.Release.status.md:172= tells users to run it.
+
+* Related
+
+  - =milestones/AgentHarborFS/AgentHarborFS.status.md= M10.4 (plans the command
+    the spec removed).
+  - =milestones/AgentHarborFS/FUSE.status.md= T15.0 ("only init-session remains
+    a stub").
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah agent fs --help= lists =init-session=; =ah agent fs init-session; echo $?=
+  prints the not-implemented note and =0=.
