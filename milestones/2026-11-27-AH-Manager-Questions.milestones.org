@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :manager: @voice-mgr
-  :next_steps: MQ3's remaining deliverables, test-first: async feedback requests as inbox items (fm-mgr handed both halves back on 2026-12-10), the session-less item and its page (q6), and the Manager's feedback consent gate once the operator approves the q7 wording. The draft step, the reframe and pass-on actions, the disposition record and the Layer 4 cases are manager-act's. When manager-act's FM-AREQ55 rewrite lands, Agent-Feedback.md's server-stamped `reframes` passage is aligned to it.
+  :next_steps: MQ3's remaining deliverables, test-first: async feedback requests as inbox items (fm-mgr handed both halves back on 2026-12-10), the session-less item and its page (q6), and the Manager's feedback consent gate with the user's default set (q7, approved 2026-12-10). The draft step, the reframe and pass-on actions, the disposition record and the Layer 4 cases are manager-act's. When manager-act's FM-AREQ55 rewrite lands, Agent-Feedback.md's server-stamped `reframes` passage is aligned to it.
   :last_updated: 2026-12-10
   :current_milestone: MQ3
   :executive_summary: When a session the Manager manages asks the operator a question, the Manager answers it from the specs, reframes it to only the specs' gaps (with options, implications, linked specs and research citations), or passes it on as the agent's own, as the session's answering modes allow; the WebUI shows the question's form first, pairs the Manager with the asking agent in the top bar, and renders interconnected options as a tree or matrix.
@@ -122,12 +122,18 @@
           request; Inbox-Prioritization.md § How the server serves it; TDP-AREQ22).
     - [ ] The Manager may claim and answer an async feedback item its session
           consented to with =feedback= (REST-Service/API.md § A Manager session's
-          own claim; Manager-Agent.md § The evaluation scheduler), once q7 is approved.
+          own claim; Manager-Agent.md § The evaluation scheduler), and a request with
+          no session by the user's default auto-answer set (REST-Service/API.md § User
+          Preferences; Configuration.md § =[manager]=); approved 2026-12-10 (q7).
 
     The spec text landed in =fc2b7763d7=; the =sessionId= requirement in
     =62a197ba0b=; the approved q6 text in =1d9605aa21=. Collecting async
     requests into the inbox went to mgr-substrate (fm-mgr, 2026-12-01, Q11)
-    and came back with the session-less items (fm-mgr, 2026-12-10).
+    and came back with the session-less items (fm-mgr, 2026-12-10). Landing
+    the =sessionId= requirement exposed two defects on its path, fixed with it
+    in =1335f80e10=: the respond route overflowed a 2 MiB stack in debug
+    builds, and recording an exploration while an answer was delivered
+    answered "database is locked".
 
 *** Verification
     - A REST test that a pending feedback request is an =async_feedback= item
