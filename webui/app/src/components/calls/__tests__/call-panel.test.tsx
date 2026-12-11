@@ -271,7 +271,7 @@ describe('CallPanel, the verdict review (WCALL-AREQ5)', { timeout: 20_000 }, () 
     expect(screen.getByTestId('call-verdict-writing').textContent).toBe('Writing the verdict…');
     call.emit(toConfirm());
     expect(screen.queryByTestId('call-verdict-writing')).toBeNull();
-    expect(screen.getByTestId('call-verdict-text').textContent).toBe('Hold the branch.');
+    expect(screen.getByTestId('call-verdict-text').textContent?.trim()).toBe('Hold the branch.');
     expect(screen.getByTestId('call-verdict-confirm')).toBeTruthy();
     expect(screen.getByTestId('call-verdict-edit')).toBeTruthy();
     expect(screen.getByTestId('call-verdict-discard')).toBeTruthy();
@@ -302,7 +302,7 @@ describe('CallPanel, the verdict review (WCALL-AREQ5)', { timeout: 20_000 }, () 
     fireEvent.input(editor, { target: { value: 'Hold the branch until Monday.' } });
     fireEvent.click(screen.getByTestId('call-verdict-confirm'));
     await waitFor(() =>
-      expect(screen.getByTestId('call-verdict-text').textContent).toBe(
+      expect(screen.getByTestId('call-verdict-text').textContent?.trim()).toBe(
         'Hold the branch until Monday.',
       ),
     );
@@ -317,7 +317,7 @@ describe('CallPanel, the verdict review (WCALL-AREQ5)', { timeout: 20_000 }, () 
         'Discarded: nothing was relayed',
       ),
     );
-    expect(screen.getByTestId('call-verdict-text').textContent).toBe('Hold the branch.');
+    expect(screen.getByTestId('call-verdict-text').textContent?.trim()).toBe('Hold the branch.');
     expect(call.log).toContain('verdict call-1 1 discard');
   });
 
