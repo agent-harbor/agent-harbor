@@ -1,0 +1,126 @@
+#+TITLE: The executor process-group kill test counts an unreaped zombie as a running grandchild
+
+* Issue
+  :PROPERTIES:
+  :status: open -- recurring test flake; not fixed here
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ a9455bc81b
+  :area: crates/ah-core/src/task_executor.rs
+  :END:
+
+* Observed
+
+  =ah-core= =task_executor::tests::wait_for_executor_command_kills_process_group_when_cancelled=
+  failed in 28 of 30 runs in a Linux cloud container whose PID 1 is
+  =process_api=, each time with:
+
+  #+begin_example
+  thread 'task_executor::tests::wait_for_executor_command_kills_process_group_when_cancelled' (31257) panicked at crates/ah-core/src/task_executor.rs:1814:9:
+  cancelled executor left grandchild process 31259 running
+  #+end_example
+
+  The same binary, run as the child of a parent that reaps orphans at once
+  (a child subreaper, see Evidence), passed 30 of 30. Only the reaping
+  differs between the two, so the executor's kill worked in the failing runs
+  too: what they found was the grandchild's zombie, not a running process.
+
+  The test probes the grandchild with =kill(pid, 0)=, which succeeds for a
+  zombie exactly as for a live process, and allows 100 polls of 10 ms
+  (=task_executor.rs:1805-1814=). When =ExecutorTreeKillGuard= SIGKILLs the
+  group, the grandchild's parent (the script's =sh=) dies with it, so the
+  grandchild is reparented to the nearest child subreaper or to PID 1, and
+  only that process can remove its entry. PID 1 here removed such zombies
+  1,025 to 2,006 ms after the kill (median 1,595 ms; 40 of 40 runs over
+  1 s; Evidence), while the window, at least 1 s and 1.12 s in the one
+  passing run timed, usually closes on the zombie.
+
+  Frequency elsewhere: no record. The one earlier recorded failure of this
+  test (2026-11-09, aarch64-darwin, m3-agent-harbor-002) was another mode, a
+  parse of an empty pid file, fixed in =a37d51ef93=
+  (=issues/2026-11-09-four-rust-test-failures-block-the-promotion-gate.org=,
+  "aarch64-darwin, failure 1"). Inferred, not measured: on a host whose init
+  reaps on =SIGCHLD= (systemd, launchd) the 1 s window is normally met, and
+  it is lost under load or wherever init reaps on a timer, as here.
+
+* Expected
+
+  The test fails only when the cancelled executor leaves the grandchild
+  running. Whether the host's init has reaped the dead grandchild yet is
+  outside what the test is about, and must not decide its result:
+  =docs/contributors/Designing-Automated-Tests.md= § "Core Principles", 4,
+  "Deterministic by default". The precedent for this very test is
+  =a37d51ef93=, which made it wait for the condition it needs (a pid that
+  parses) instead of for a sign that merely precedes it (the file exists).
+
+* Evidence
+
+  Measured at =a9455bc81b=: =origin/agents= =28c1ddc24d= plus an
+  =ah-rest-client= change that this test does not reach; =crates/ah-core= is
+  identical to =28c1ddc24d=. Linux x86_64 container, 4 cores, load average
+  under 2 while the runs went, PID 1 =process_api=.
+
+  #+begin_src sh
+    cargo test -p ah-core --lib --no-run
+    bin=target/debug/deps/ah_core-<hash>   # the path the build prints
+    name=task_executor::tests::wait_for_executor_command_kills_process_group_when_cancelled
+    for i in $(seq 30); do timeout 60 "$bin" --exact "$name" --test-threads=1; done
+  #+end_src
+
+  Plain, 30 runs in 36 s: 28 failed with the panic quoted under Observed
+  and 2 passed, one of them in 1.12 s, at the edge of the window. As the
+  child of the subreaper below, 30 runs in 2 s: 30 passed. Every run's log
+  reads =running 1 test=. The test target links =libseccomp=, of which this
+  container has only the runtime library, so the build set
+  =LIBSECCOMP_LIB_PATH= to a directory holding a =libseccomp.so= symlink to
+  =/usr/lib/x86_64-linux-gnu/libseccomp.so.2=.
+
+  How long PID 1 here leaves an adopted zombie, without the test: a script
+  that does what the test does (=/bin/sh= in its own process group runs
+  =(sleep 600) &= and writes =$!=; once the pid is readable the group is
+  SIGKILLed and the =sh= is reaped by its parent), then polls =kill(pid, 0)=
+  every 10 ms until it fails. 40 runs, each started at a random point in a
+  2.5 s window: the grandchild stayed visible for 1,025 to 2,006 ms, median
+  1,595 ms, all 40 over 1 s, and its last state read from =/proc/<pid>/stat=
+  was =Z=. A first 20 runs started back to back measured 1,752 to 1,998 ms.
+
+  The subreaper used for the comparison runs is this, in full:
+
+  #+begin_src python
+    import ctypes, os, sys
+
+    PR_SET_CHILD_SUBREAPER = 36  # man 2 PR_SET_CHILD_SUBREAPER
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "prctl(PR_SET_CHILD_SUBREAPER)")
+    pid = os.fork()
+    if pid == 0:
+        os.execv(sys.argv[1], sys.argv[1:])
+    while True:  # reap every orphan the moment it exits
+        p, st = os.waitpid(-1, 0)
+        if p == pid:
+            break
+    sys.exit(os.waitstatus_to_exitcode(st))
+  #+end_src
+
+* Suggested direction
+
+  Observe the grandchild's exit rather than its process-table entry, by a
+  means that does not depend on who reaps it:
+
+  - Let the grandchild inherit the write end of a pipe the test holds the
+    read end of, and wait for end-of-file: the kernel closes a process's
+    descriptors when it exits, before anyone reaps it. That is an event, so
+    a backstop of several seconds costs nothing on the passing path.
+  - Or count a zombie as gone: on Linux the state field of
+    =/proc/<pid>/stat= is =Z=; elsewhere =ps -o stat= or =proc_pidinfo=.
+
+  Only lengthening the 1 s window would pass here (PID 1 removed every
+  zombie within about 2 s), but it leaves the test measuring the host's
+  reaper.
+
+* Related
+
+  - =issues/2026-11-09-four-rust-test-failures-block-the-promotion-gate.org=,
+    "aarch64-darwin, failure 1": this test's earlier failure mode, fixed in
+    =a37d51ef93=.
+  - =0bd49c0828= added the test together with =ExecutorTreeKillGuard=.
