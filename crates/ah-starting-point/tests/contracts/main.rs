@@ -11,11 +11,13 @@
 //! `cargo mutants --list` printed them when the test was written).
 //!
 //! The tests are grouped by the source module whose behaviour they pin. They
-//! need no ZFS, Btrfs, FUSE daemon, VM or network access.
+//! need no ZFS, Btrfs, FUSE daemon, VM or network access; a few spawn `git`
+//! against throwaway repositories.
 //!
 //! Run with: `cargo test -p ah-starting-point --test contracts`
 
 mod auto_select;
+mod branch_maintenance;
 mod cost;
 mod host_fs;
 mod support;
