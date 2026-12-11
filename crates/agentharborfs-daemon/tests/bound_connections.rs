@@ -479,10 +479,10 @@ fn a2_scope_comes_from_the_scoped_endpoint() {
 }
 
 /// Daemon-wide requests are refused on a bound channel with
-/// `daemon_scope_refused` and are not refused on an unbound one;
-/// `snapshot.export` is refused even of the caller's own snapshot. Red
-/// before: a bound `snapshot.export` of an in-scope snapshot was served,
-/// and so were the `daemon_state.*` queries.
+/// `daemon_scope_refused` and are not refused on an unbound one. Red
+/// before: the `daemon_state.*` queries were served on a bound channel.
+/// (`snapshot.export` is not daemon-wide: it is served only on a bound
+/// channel, `a2_snapshot_export_is_served_only_on_a_bound_connection`.)
 #[test]
 fn a2_daemon_wide_operations_are_refused_on_a_bound_channel() {
     let daemon = Daemon::start("daemon-wide");
@@ -506,12 +506,76 @@ fn a2_daemon_wide_operations_are_refused_on_a_bound_channel() {
             );
         }
     }
-    let export = launcher
-        .snapshot_export(snapshot, None)
-        .expect("an unbound connection exports a snapshot");
-    launcher
-        .snapshot_export_release(&export.cleanup_token)
-        .expect("and releases the export");
+}
+
+/// `snapshot.export` is served only on a connection bound to the snapshot's
+/// scope, and the export is handed to that connection's own uid, in its own
+/// 0700 directory beside the daemon's socket; on an unbound connection an
+/// export, and an export's release, are `unbound_export_refused`
+/// (audit-mgr #361: the root daemon exported into the shared `/tmp` for
+/// anyone who could open its socket). Red before: the launcher's unbound
+/// connection exported the session's snapshot, and the bound session's
+/// export of its own snapshot was refused as daemon-wide. The bound
+/// session's export is also the control: a normal export still works.
+#[test]
+fn a2_snapshot_export_is_served_only_on_a_bound_connection() {
+    let daemon = Daemon::start("export-bound");
+    let mut launcher = daemon.connect();
+    let own = launcher.branch_create_blank(Some("own".into())).unwrap();
+
+    let session = Session::spawn(&daemon, "export-own-snapshot", &[]);
+    launcher.branch_bind(&own.id, Some(session.pid())).unwrap();
+    let report = session.go();
+    let snapshot = report.get("snapshot").expect("the helper reports its snapshot");
+    let export = PathBuf::from(report.get("export").expect("the helper reports its export"));
+
+    // The control: the bound session's export was served, outside `/tmp`,
+    // in a 0700 directory of the session's own uid, and holds the workspace.
+    assert_eq!(
+        report.get("export_content").map(String::as_str),
+        Some("baseline\\n"),
+        "the bound export holds the snapshot's content"
+    );
+    assert!(
+        export.starts_with(daemon.socket.parent().unwrap()),
+        "the export {} is beside the daemon's socket, not in a shared directory",
+        export.display()
+    );
+    {
+        use std::os::unix::fs::MetadataExt;
+        let user_dir = fs::symlink_metadata(export.parent().unwrap()).unwrap();
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        assert_eq!(
+            user_dir.uid(),
+            me,
+            "the export directory is the requester's"
+        );
+        assert_eq!(
+            user_dir.mode() & 0o777,
+            0o700,
+            "the export directory is private"
+        );
+    }
+    assert_eq!(
+        report.get("released").map(String::as_str),
+        Some("yes"),
+        "the bound session releases its own export"
+    );
+    assert!(!export.exists(), "a released export is removed");
+
+    // An unbound connection — anyone who can open the socket — exports
+    // nothing, and releases nothing.
+    expect_refused(
+        "snapshot.export on an unbound connection",
+        launcher.snapshot_export(snapshot, None).map(|_| ()),
+        "unbound_export_refused",
+    );
+    expect_refused(
+        "snapshot.export release on an unbound connection",
+        launcher.snapshot_export_release("agentharborfs-export-1"),
+        "unbound_export_refused",
+    );
 }
 
 /// Bound in `B`, a process may delete its child `C`; `C`'s own child `D`
@@ -743,9 +807,8 @@ fn wa3b_lists_answer_at_the_version_asked() {
     );
 }
 
-/// The daemon-wide requests of the refusal table, with `snapshot` as the
-/// (in-scope) snapshot to export.
-fn daemon_wide_requests(snapshot: &str) -> Vec<(&'static str, Request)> {
+/// The daemon-wide requests of the refusal table.
+fn daemon_wide_requests(_snapshot: &str) -> Vec<(&'static str, Request)> {
     use agentharborfs_proto::messages::DaemonStateBackstoreRequest;
     vec![
         (
@@ -763,10 +826,6 @@ fn daemon_wide_requests(snapshot: &str) -> Vec<(&'static str, Request)> {
             Request::DaemonStateBackstore(DaemonStateBackstoreRequest {
                 data: b"1".to_vec(),
             }),
-        ),
-        (
-            "snapshot.export",
-            Request::snapshot_export(snapshot.to_string(), None),
         ),
     ]
 }
@@ -1095,15 +1154,32 @@ fn a2_helper_process() {
                 let response = client.send_request(request).unwrap();
                 expect_refused(what, response_result(response), "daemon_scope_refused");
             }
+            // A bound connection may release an export of its own; a token
+            // it was not handed gets the answer an unknown token gets.
             let release = client
                 .send_request(Request::snapshot_export_release("unknown-token".into()))
                 .unwrap();
             expect_refused(
-                "snapshot.export release",
+                "snapshot.export release of an unknown token",
                 response_result(release),
-                "daemon_scope_refused",
+                "unknown cleanup token",
             );
             report("snapshot", &snapshot.id);
+        }
+        "export-own-snapshot" => {
+            let mut client = connect(&socket, None);
+            let snapshot = client.snapshot_create(None, None).expect("snapshot own branch");
+            let export = client
+                .snapshot_export(&snapshot.id, None)
+                .expect("a bound connection exports a snapshot of its own branch");
+            let content = fs::read_to_string(export.path.join("base.txt")).unwrap_or_default();
+            report("snapshot", &snapshot.id);
+            report("export", &export.path.to_string_lossy());
+            report("export_content", &content.replace('\n', "\\n"));
+            client
+                .snapshot_export_release(&export.cleanup_token)
+                .expect("a bound connection releases its own export");
+            report("released", "yes");
         }
         "tree-delete" => {
             let mut client = connect(&socket, None);

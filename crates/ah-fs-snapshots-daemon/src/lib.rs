@@ -9,6 +9,8 @@
 #[cfg(unix)]
 pub mod client;
 #[cfg(unix)]
+pub mod containment;
+#[cfg(unix)]
 pub mod fuse_manager;
 #[cfg(unix)]
 mod helper_bin;

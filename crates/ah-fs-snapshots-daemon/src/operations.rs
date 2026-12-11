@@ -533,14 +533,17 @@ async fn mount_zfs_dataset_at_temporary_mountpoint(dataset: &str) -> Result<Stri
     }
 }
 
+/// Mount for `request` at `mount_point`, its mount point already contained
+/// under the caller's per-user root (`crate::containment`).
 pub async fn handle_mount_agentharborfs_fuse(
     manager: &AgentHarborFsFuseManager,
     request: AgentHarborFsFuseMountRequest,
+    mount_point: crate::containment::ContainedPath,
     session_id: &str,
 ) -> Response {
     debug!(operation = "handle_mount_agentharborfs_fuse", session_id = %session_id, mount_point = ?String::from_utf8_lossy(&request.mount_point), timeout_ms = %request.mount_timeout_ms, "Handling FUSE mount request");
 
-    match manager.mount(request).await {
+    match manager.mount(request, mount_point).await {
         Ok(status) => {
             debug!(operation = "handle_mount_agentharborfs_fuse_success", session_id = %session_id, mount_point = ?String::from_utf8_lossy(&status.mount_point), state = ?status.state, "FUSE mount request completed successfully");
             Response::agentharborfs_fuse_status(status)
@@ -560,11 +563,23 @@ pub async fn handle_mount_agentharborfs_interpose(
 ) -> Response {
     let manager = state.interpose_manager();
     debug!(operation = "handle_mount_agentharborfs_interpose", session_id = %session_id, repo_root_len = %request.repo_root.len(), timeout_ms = %request.mount_timeout_ms, has_hints = %hints.is_some(), "Handling interpose mount request");
+    // The same containment as the socket dispatch: the paths must lie under
+    // the requested uid's per-user root.
+    let user_root = match state.contain_interpose_paths(
+        "MountAgentHarborFsInterposeWithHints",
+        &request,
+        hints.as_ref(),
+        None,
+    ) {
+        Ok(user_root) => user_root,
+        Err(refusal) => return *refusal,
+    };
 
     match manager
         .mount(
             request,
             hints,
+            user_root,
             state.log_level(),
             state.log_to_file(),
             state.log_dir(),
@@ -2301,45 +2316,159 @@ pub async fn handle_btrfs_clone(
         return Response::error(format!("Btrfs subvolume {} does not exist", source));
     }
 
-    // Validate that the destination doesn't already exist
-    if std::path::Path::new(&destination).exists() {
-        return Response::error(format!("Destination {} already exists", destination));
+    let snapshot = |source: String, destination: String| async move {
+        run_privileged_command("btrfs", &["subvolume", "snapshot", &source, &destination])
+            .await
+            .map(drop)
+    };
+    match clone_btrfs_subvolume(
+        Path::new(&source),
+        Path::new(&destination),
+        peer_cred,
+        snapshot,
+    )
+    .await
+    {
+        Ok(()) => Response::success_with_path(destination),
+        Err(message) => {
+            error!(operation = "btrfs_clone", source = %source, destination = %destination, error = %message, "Btrfs clone refused or failed");
+            Response::error(message)
+        }
+    }
+}
+
+/// Whether the caller may clone or delete a subvolume (or make one in a
+/// directory) owned by `owner`: its owner may, and so may root, and so may a
+/// request with no peer (the daemon's own stdin mode, run by root).
+fn may_act_on_subvolume(peer: Option<PeerCred>, owner: u32) -> bool {
+    match peer {
+        None => true,
+        Some(cred) => cred.uid == 0 || cred.uid == owner,
+    }
+}
+
+/// A path naming exactly the inode behind `fd` for a helper command run as
+/// root: `/proc/<daemon pid>/fd/<fd>`. The helper then acts on the directory
+/// the daemon opened and checked, not on whatever its path names later.
+fn proc_fd_path(fd: std::os::fd::BorrowedFd<'_>) -> String {
+    format!("/proc/{}/fd/{}", std::process::id(), fd.as_raw_fd())
+}
+
+/// The uid and gid sudo ran the daemon for (stdin mode), when there is no
+/// peer to give a clone to.
+fn sudo_ids() -> Option<(u32, u32)> {
+    let uid = std::env::var("SUDO_UID").ok()?.parse().ok()?;
+    let gid = std::env::var("SUDO_GID").ok()?.parse().ok()?;
+    Some((uid, gid))
+}
+
+/// Clone the subvolume `source` to `destination` for `peer` (audit-mgr #351).
+///
+/// - `source` and the directory of `destination` are opened with no symlink
+///   anywhere in their paths (`containment::open_no_symlinks`); the paths are
+///   the canonical ones the dispatch validated against the allowlist.
+/// - The source must be the caller's (or the caller root): cloning another
+///   user's subvolume handed the caller that user's files.
+/// - `snapshot` (the `btrfs subvolume snapshot` step; tests pass a fake) is
+///   given `/proc/<pid>/fd` paths of those descriptors.
+/// - The clone is then reached again through the destination directory's
+///   descriptor without following a symlink, and given to the caller by
+///   descriptor (`containment::chown_tree_nofollow`), never by
+///   `chown -R <path>`, which resolved the path again as root after it was
+///   validated: a symlink swapped in between made root chown its target.
+pub(crate) async fn clone_btrfs_subvolume<F, Fut>(
+    source: &Path,
+    destination: &Path,
+    peer: Option<PeerCred>,
+    snapshot: F,
+) -> Result<(), String>
+where
+    F: FnOnce(String, String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    use crate::containment::{
+        chown_tree_nofollow, open_beneath, open_no_symlinks, open_parent_no_symlinks, owner_of,
+        stat_entry,
+    };
+    use std::os::fd::AsFd;
+
+    let source_dir = open_no_symlinks(source, libc::O_RDONLY | libc::O_DIRECTORY).map_err(|e| {
+        format!(
+            "Btrfs subvolume {} refused: it cannot be opened without following a symlink ({e})",
+            source.display()
+        )
+    })?;
+    let (source_owner, _) = owner_of(source_dir.as_fd()).map_err(|e| e.to_string())?;
+    if !may_act_on_subvolume(peer, source_owner) {
+        return Err(format!(
+            "Btrfs subvolume {} refused: it belongs to uid {source_owner}, not to the caller \
+             (uid {}); a clone would hand the caller another user's files",
+            source.display(),
+            peer.map(|c| c.uid).unwrap_or(0)
+        ));
+    }
+    let (parent, name) = open_parent_no_symlinks(destination).map_err(|e| {
+        format!(
+            "Btrfs destination {} refused: its directory cannot be opened without following \
+             a symlink ({e})",
+            destination.display()
+        )
+    })?;
+    let (parent_owner, _) = owner_of(parent.as_fd()).map_err(|e| e.to_string())?;
+    if parent_owner != 0 && !may_act_on_subvolume(peer, parent_owner) {
+        return Err(format!(
+            "Btrfs destination {} refused: its directory belongs to uid {parent_owner}, not to \
+             the caller",
+            destination.display()
+        ));
+    }
+    match stat_entry(parent.as_fd(), &name) {
+        Ok(_) => {
+            return Err(format!(
+                "Destination {} already exists",
+                destination.display()
+            ));
+        }
+        Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {}
+        Err(error) => return Err(format!("Destination {}: {error}", destination.display())),
     }
 
-    // Execute btrfs subvolume snapshot with elevated privileges
-    match run_privileged_command("btrfs", &["subvolume", "snapshot", &source, &destination]).await {
-        Ok(_) => {
-            // Set ownership to the requesting peer. `btrfs subvolume snapshot`
-            // run by root produces a clone with the top-level directory owned
-            // by root, which the sandbox's user namespace (where only the
-            // peer's uid is mapped) sees as `nobody` and rejects writes to.
-            // Prefer the peer's SO_PEERCRED uid; fall back to SUDO_USER for
-            // legacy stdin-mode invocations that don't have a peer socket.
-            if let Some(cred) = peer_cred {
-                let owner = format!("{}:{}", cred.uid, cred.gid);
-                if let Err(e) = run_privileged_command("chown", &["-R", &owner, &destination]).await
-                {
-                    warn!(
-                        operation = "btrfs_clone_chown",
-                        destination = %destination,
-                        owner = %owner,
-                        error = %e,
-                        "Failed to chown btrfs clone to peer; sandbox writes will likely fail"
-                    );
-                }
-            } else if let Some(user) = get_sudo_user() {
-                let _ = run_privileged_command("chown", &["-R", &user, &destination]).await;
-            }
-            Response::success_with_path(destination)
-        }
-        Err(e) => {
-            error!(operation = "btrfs_clone", source = %source, destination = %destination, error = %e, "Failed to create Btrfs snapshot");
-            Response::error(format!(
-                "Failed to create Btrfs snapshot {} from {}: {}",
-                destination, source, e
-            ))
-        }
-    }
+    let source_arg = proc_fd_path(source_dir.as_fd());
+    let destination_arg = format!(
+        "{}/{}",
+        proc_fd_path(parent.as_fd()),
+        name.to_string_lossy()
+    );
+    snapshot(source_arg, destination_arg).await.map_err(|e| {
+        format!(
+            "Failed to create Btrfs snapshot {} from {}: {e}",
+            destination.display(),
+            source.display()
+        )
+    })?;
+
+    // Give the clone to the requesting peer. `btrfs subvolume snapshot` run
+    // by root produces a clone with the top-level directory owned by root,
+    // which the sandbox's user namespace (where only the peer's uid is
+    // mapped) sees as `nobody` and rejects writes to. Prefer the peer's
+    // SO_PEERCRED identity; fall back to sudo's for stdin-mode invocations.
+    let Some((uid, gid)) = peer.map(|cred| (cred.uid, cred.gid)).or_else(sudo_ids) else {
+        return Ok(());
+    };
+    let clone =
+        open_beneath(parent.as_fd(), &name, libc::O_RDONLY | libc::O_DIRECTORY).map_err(|e| {
+            format!(
+                "Btrfs clone {} refused: it is not the directory the snapshot made ({e}); \
+                 nothing was chowned",
+                destination.display()
+            )
+        })?;
+    chown_tree_nofollow(clone.as_fd(), uid, gid).map_err(|e| {
+        format!(
+            "Btrfs clone {} could not be given to uid {uid}: {e}",
+            destination.display()
+        )
+    })
 }
 
 pub async fn handle_btrfs_snapshot(
@@ -2351,7 +2480,7 @@ pub async fn handle_btrfs_snapshot(
     handle_btrfs_clone(source, destination, peer_cred).await
 }
 
-pub async fn handle_btrfs_delete(target: String) -> Response {
+pub async fn handle_btrfs_delete(target: String, peer_cred: Option<PeerCred>) -> Response {
     debug!(operation = "btrfs_delete", target = %target, "Deleting Btrfs subvolume");
 
     // Validate that the target subvolume exists
@@ -2359,17 +2488,69 @@ pub async fn handle_btrfs_delete(target: String) -> Response {
         return Response::error(format!("Btrfs subvolume {} does not exist", target));
     }
 
-    // Execute btrfs subvolume delete with elevated privileges
-    match run_privileged_command("btrfs", &["subvolume", "delete", "-R", &target]).await {
-        Ok(_) => Response::success(),
+    let delete = |target: String| async move {
+        run_privileged_command("btrfs", &["subvolume", "delete", "-R", &target])
+            .await
+            .map(drop)
+    };
+    match delete_btrfs_subvolume(Path::new(&target), peer_cred, delete).await {
+        Ok(()) => Response::success(),
         Err(e) => {
-            error!(operation = "btrfs_delete", target = %target, error = %e, "Failed to delete Btrfs subvolume");
-            Response::error(format!(
-                "Failed to delete Btrfs subvolume {}: {}",
-                target, e
-            ))
+            error!(operation = "btrfs_delete", target = %target, error = %e, "Btrfs delete refused or failed");
+            Response::error(e)
         }
     }
+}
+
+/// Delete the subvolume `target` for `peer` (audit-mgr #351): only the
+/// subvolume's owner (or root) may, where any peer could delete any
+/// allowlisted subvolume before. The subvolume is opened with no symlink in
+/// its path, checked, and `delete` (the `btrfs subvolume delete` step) is
+/// given its name under a `/proc/<pid>/fd` path of its checked directory.
+pub(crate) async fn delete_btrfs_subvolume<F, Fut>(
+    target: &Path,
+    peer: Option<PeerCred>,
+    delete: F,
+) -> Result<(), String>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    use crate::containment::{open_beneath, open_parent_no_symlinks, owner_of};
+    use std::os::fd::AsFd;
+
+    let (parent, name) = open_parent_no_symlinks(target).map_err(|e| {
+        format!(
+            "Btrfs subvolume {} refused: its directory cannot be opened without following a \
+             symlink ({e})",
+            target.display()
+        )
+    })?;
+    let subvolume = open_beneath(parent.as_fd(), &name, libc::O_RDONLY | libc::O_DIRECTORY)
+        .map_err(|e| {
+            format!(
+                "Btrfs subvolume {} refused: it cannot be opened without following a symlink \
+                 ({e})",
+                target.display()
+            )
+        })?;
+    let (owner, _) = owner_of(subvolume.as_fd()).map_err(|e| e.to_string())?;
+    if !may_act_on_subvolume(peer, owner) {
+        return Err(format!(
+            "Btrfs subvolume {} refused: it belongs to uid {owner}, not to the caller (uid {})",
+            target.display(),
+            peer.map(|c| c.uid).unwrap_or(0)
+        ));
+    }
+    drop(subvolume);
+    let target_arg = format!(
+        "{}/{}",
+        proc_fd_path(parent.as_fd()),
+        name.to_string_lossy()
+    );
+    delete(target_arg)
+        .await
+        .map_err(|e| format!("Failed to delete Btrfs subvolume {}: {e}", target.display()))
 }
 
 /// Marker fragment in [`Response::Error`] returned by
@@ -6082,6 +6263,222 @@ mod command_cost_logging_tests {
         assert!(
             events.is_empty(),
             "per-command cost diagnostics must stay at debug: {events:#?}"
+        );
+    }
+}
+
+/// audit-mgr #351, on a temporary tree (this container has no btrfs): the
+/// `btrfs subvolume snapshot`/`delete` step is a fake the test passes in,
+/// and the swap an attacker races in between the snapshot and the ownership
+/// change is made by that fake.
+#[cfg(test)]
+mod btrfs_containment_tests {
+    use super::{PeerCred, clone_btrfs_subvolume, delete_btrfs_subvolume};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// The caller: another user's ids when the tests run as root (so a chown
+    /// to it shows), else the tests' own.
+    fn caller() -> (u32, u32) {
+        // SAFETY: geteuid and getegid have no preconditions.
+        let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        if euid == 0 {
+            (4242, 4242)
+        } else {
+            (euid, egid)
+        }
+    }
+
+    fn log(test: &str, body: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/ah-fs-snapshots-daemon");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{test}-{}.log", std::process::id()));
+        std::fs::write(&path, body).unwrap();
+        path
+    }
+
+    fn stat(path: &Path) -> (u32, u32, u32) {
+        let meta = std::fs::symlink_metadata(path).unwrap();
+        (meta.uid(), meta.gid(), meta.mode())
+    }
+
+    /// `<temp>/victim` (a root-only directory with a secret), `<temp>/pool`
+    /// (the allowlisted directory, the daemon's) and the caller's subvolume
+    /// `<temp>/pool/mine` with a file.
+    fn tree() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let victim = temp.path().join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o750)).unwrap();
+        std::fs::write(victim.join("secret"), b"secret").unwrap();
+        std::fs::set_permissions(
+            victim.join("secret"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let pool = temp.path().join("pool");
+        std::fs::create_dir(&pool).unwrap();
+        let mine = pool.join("mine");
+        std::fs::create_dir(&mine).unwrap();
+        std::fs::write(mine.join("file"), b"data").unwrap();
+        let (uid, gid) = caller();
+        std::os::unix::fs::chown(&mine, Some(uid), Some(gid)).unwrap();
+        (temp, victim, pool, mine)
+    }
+
+    /// A fake snapshot: copy the one file of `source` into a new directory
+    /// at `destination` (both `/proc/<pid>/fd` paths, as `btrfs` gets them).
+    fn fake_snapshot(source: &str, destination: &str) -> Result<(), String> {
+        std::fs::create_dir(destination).map_err(|e| e.to_string())?;
+        let data = std::fs::read(Path::new(source).join("file")).map_err(|e| e.to_string())?;
+        std::fs::write(Path::new(destination).join("file"), data).map_err(|e| e.to_string())
+    }
+
+    #[tokio::test]
+    async fn contain_btrfs_clone_swapped_between_snapshot_and_chown_is_refused() {
+        let (_temp, victim, pool, mine) = tree();
+        let (uid, gid) = caller();
+        let before = (stat(&victim), stat(&victim.join("secret")));
+        let clone = pool.join("clone");
+        let (swap_clone, swap_victim) = (clone.clone(), victim.clone());
+        let result = clone_btrfs_subvolume(
+            &mine,
+            &clone,
+            Some(PeerCred::new(uid, gid)),
+            |source, destination| async move {
+                fake_snapshot(&source, &destination)?;
+                // The race: the clone is moved away and a symlink to the
+                // victim takes its name before the daemon gives it away.
+                std::fs::rename(&swap_clone, swap_clone.with_extension("moved"))
+                    .map_err(|e| e.to_string())?;
+                symlink(&swap_victim, &swap_clone).map_err(|e| e.to_string())
+            },
+        )
+        .await;
+        let after = (stat(&victim), stat(&victim.join("secret")));
+        let path = log(
+            "contain_btrfs_clone_swapped_between_snapshot_and_chown_is_refused",
+            &format!("result: {result:?}\nbefore: {before:?}\nafter: {after:?}\n"),
+        );
+        assert_eq!(
+            after,
+            before,
+            "the victim must keep its owner and mode; log {}",
+            path.display()
+        );
+        let error = result.expect_err("a swapped clone must be refused");
+        assert!(
+            error.contains("nothing was chowned"),
+            "{error}; log {}",
+            path.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn contain_btrfs_clone_and_delete_of_another_uids_subvolume_are_refused() {
+        let (_temp, _victim, pool, mine) = tree();
+        let (uid, gid) = caller();
+        // Another user's subvolume: when the tests run as root it belongs to
+        // 4343; otherwise the caller is presented as a uid that does not own
+        // the test's files.
+        let theirs = pool.join("theirs");
+        std::fs::create_dir(&theirs).unwrap();
+        std::fs::write(theirs.join("file"), b"theirs").unwrap();
+        // SAFETY: geteuid has no preconditions.
+        let root = unsafe { libc::geteuid() } == 0;
+        let thief = if root {
+            std::os::unix::fs::chown(&theirs, Some(4343), Some(4343)).unwrap();
+            PeerCred::new(uid, gid)
+        } else {
+            PeerCred::new(uid + 1, gid)
+        };
+        let called = Arc::new(AtomicBool::new(false));
+
+        let seen = called.clone();
+        let cloned = clone_btrfs_subvolume(
+            &theirs,
+            &pool.join("stolen"),
+            Some(thief),
+            |s, d| async move {
+                seen.store(true, Ordering::SeqCst);
+                fake_snapshot(&s, &d)
+            },
+        )
+        .await;
+        let seen = called.clone();
+        let deleted = delete_btrfs_subvolume(&theirs, Some(thief), |_| async move {
+            seen.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .await;
+        let path = log(
+            "contain_btrfs_clone_and_delete_of_another_uids_subvolume_are_refused",
+            &format!("clone: {cloned:?}\ndelete: {deleted:?}\n"),
+        );
+        assert!(
+            cloned.as_ref().is_err_and(|e| e.contains("belongs to uid")),
+            "cloning another uid's subvolume must be refused: {cloned:?}; log {}",
+            path.display()
+        );
+        assert!(
+            deleted.as_ref().is_err_and(|e| e.contains("belongs to uid")),
+            "deleting another uid's subvolume must be refused: {deleted:?}; log {}",
+            path.display()
+        );
+        assert!(
+            !called.load(Ordering::SeqCst),
+            "no btrfs step may run for a refused request"
+        );
+        assert!(!pool.join("stolen").exists());
+
+        // The control: the caller's own subvolume is cloned, the clone is
+        // the caller's to the last entry, and a symlink in it to the victim
+        // is changed as the link, never followed. Deleting it is allowed.
+        let victim = pool.parent().unwrap().join("victim");
+        let before = (stat(&victim), stat(&victim.join("secret")));
+        let link_victim = victim.clone();
+        let own = clone_btrfs_subvolume(
+            &mine,
+            &pool.join("copy"),
+            Some(PeerCred::new(uid, gid)),
+            |s, d| async move {
+                fake_snapshot(&s, &d)?;
+                symlink(&link_victim, Path::new(&d).join("link")).map_err(|e| e.to_string())
+            },
+        )
+        .await;
+        assert!(own.is_ok(), "the caller's own subvolume is cloned: {own:?}");
+        for entry in ["copy", "copy/file", "copy/link"] {
+            let (owner, group, _) = stat(&pool.join(entry));
+            assert_eq!((owner, group), (uid, gid), "{entry} is the caller's");
+        }
+        assert_eq!(
+            (stat(&victim), stat(&victim.join("secret"))),
+            before,
+            "the link is not followed"
+        );
+        let target = Arc::new(std::sync::Mutex::new(String::new()));
+        let record = target.clone();
+        let own_delete = delete_btrfs_subvolume(
+            &pool.join("copy"),
+            Some(PeerCred::new(uid, gid)),
+            |t| async move {
+                *record.lock().unwrap() = t;
+                Ok(())
+            },
+        )
+        .await;
+        assert!(
+            own_delete.is_ok(),
+            "the caller deletes its own subvolume: {own_delete:?}"
+        );
+        let named = target.lock().unwrap().clone();
+        assert!(
+            named.starts_with("/proc/") && named.ends_with("/copy"),
+            "btrfs is given the checked directory's descriptor path: {named}"
         );
     }
 }

@@ -525,6 +525,26 @@ fn refuse_unauthorized_identity(
     Some(Response::error(msg))
 }
 
+/// Log and answer a request whose path lies outside the caller's per-user
+/// root, or is reached through a symlink (`containment`). The answer is boxed
+/// so the `Result`s carrying it stay small (`clippy::result_large_err`).
+fn refuse_uncontained_path(
+    request_name: &str,
+    requested_uid: u32,
+    peer_cred: Option<PeerCred>,
+    error: &dyn std::fmt::Display,
+) -> Box<Response> {
+    warn!(
+        operation = "request_path_refused",
+        request = request_name,
+        requested_uid,
+        peer_uid = ?peer_cred.map(|c| c.uid),
+        reason = %error,
+        "Rejected a request path outside the caller's per-user root"
+    );
+    Box::new(Response::error(format!("{request_name} refused: {error}")))
+}
+
 /// Confirm the daemon can actually assume `requested_uid` for a `RunElevated`
 /// child. A daemon running as root may run as any identity; otherwise it can
 /// only run as its own euid. This keeps the unprivileged test path working
@@ -1751,6 +1771,10 @@ pub struct DaemonState {
     /// renewal that validated a target cannot race deletion between validation
     /// and `zfs set`, and deletion cannot race an in-flight replay adoption.
     zfs_mutations: Mutex<()>,
+    /// The base of the per-user roots (`containment`): every mount point,
+    /// runtime directory and socket path a request names must lie under
+    /// `<base>/<uid>` of the uid it runs as.
+    user_root_base: std::path::PathBuf,
 }
 
 impl DaemonState {
@@ -1827,6 +1851,7 @@ impl DaemonState {
             unrestricted,
             decision_tokens: DecisionTokenTable::default(),
             zfs_mutations: Mutex::new(()),
+            user_root_base: crate::containment::user_root_base_from_env(),
         }
     }
 
@@ -2022,7 +2047,11 @@ impl DaemonState {
     ///
     /// A path is allowed if it equals an allowed prefix, or starts with an
     /// allowed prefix followed by `/`.
-    fn validate_btrfs_path(&self, path: &str) -> Result<(), String> {
+    /// Validate a Btrfs path against the allowlist and return the canonical
+    /// path that was checked: the handlers act on exactly that path, opened
+    /// with no symlink in it (audit-mgr #351), never on the request's
+    /// literal path resolved again later.
+    fn validate_btrfs_path(&self, path: &str) -> Result<PathBuf, String> {
         // SECURITY: the previous lexical `starts_with` check let
         // `/allowed/../../etc` slip through and then ran
         // `btrfs subvolume delete/snapshot` (as root) on the traversed
@@ -2047,7 +2076,7 @@ impl DaemonState {
             // No allowlist: fail closed in production unless explicitly
             // opted into unrestricted mode.
             if self.unrestricted {
-                return Ok(());
+                return Ok(canonicalize_best_effort(requested));
             }
             return Err(unrestricted_required_msg("Btrfs path", path));
         }
@@ -2064,7 +2093,7 @@ impl DaemonState {
             let allowed_path = std::path::Path::new(allowed);
             let canon_allowed = canonicalize_best_effort(allowed_path);
             if canon_requested == canon_allowed || canon_requested.starts_with(&canon_allowed) {
-                return Ok(());
+                return Ok(canon_requested);
             }
         }
 
@@ -2320,31 +2349,48 @@ impl DaemonState {
             Request::CloneBtrfs((source, destination)) => {
                 let source_str = String::from_utf8_lossy(&source).to_string();
                 let destination_str = String::from_utf8_lossy(&destination).to_string();
-                if let Err(msg) = self.validate_btrfs_path(&source_str) {
-                    return Response::error(msg);
-                }
-                if let Err(msg) = self.validate_btrfs_path(&destination_str) {
-                    return Response::error(msg);
-                }
-                handle_btrfs_clone(source_str, destination_str, peer_cred).await
+                let source_path = match self.validate_btrfs_path(&source_str) {
+                    Ok(path) => path,
+                    Err(msg) => return Response::error(msg),
+                };
+                let destination_path = match self.validate_btrfs_path(&destination_str) {
+                    Ok(path) => path,
+                    Err(msg) => return Response::error(msg),
+                };
+                handle_btrfs_clone(
+                    source_path.to_string_lossy().into_owned(),
+                    destination_path.to_string_lossy().into_owned(),
+                    peer_cred,
+                )
+                .await
             }
             Request::SnapshotBtrfs((source, destination)) => {
                 let source_str = String::from_utf8_lossy(&source).to_string();
                 let destination_str = String::from_utf8_lossy(&destination).to_string();
-                if let Err(msg) = self.validate_btrfs_path(&source_str) {
-                    return Response::error(msg);
-                }
-                if let Err(msg) = self.validate_btrfs_path(&destination_str) {
-                    return Response::error(msg);
-                }
-                handle_btrfs_snapshot(source_str, destination_str, peer_cred).await
+                let source_path = match self.validate_btrfs_path(&source_str) {
+                    Ok(path) => path,
+                    Err(msg) => return Response::error(msg),
+                };
+                let destination_path = match self.validate_btrfs_path(&destination_str) {
+                    Ok(path) => path,
+                    Err(msg) => return Response::error(msg),
+                };
+                handle_btrfs_snapshot(
+                    source_path.to_string_lossy().into_owned(),
+                    destination_path.to_string_lossy().into_owned(),
+                    peer_cred,
+                )
+                .await
             }
             Request::DeleteBtrfs(target) => {
                 let target_str = String::from_utf8_lossy(&target).to_string();
-                if let Err(msg) = self.validate_btrfs_path(&target_str) {
-                    return Response::error(msg);
-                }
-                handle_btrfs_delete(target_str).await
+                let target_path = match self.validate_btrfs_path(&target_str) {
+                    Ok(path) => path,
+                    Err(msg) => return Response::error(msg),
+                };
+                // SECURITY: only the subvolume's owner (or root) may delete
+                // it (audit-mgr #351).
+                handle_btrfs_delete(target_path.to_string_lossy().into_owned(), peer_cred).await
             }
             Request::QgroupShowBtrfs(path) => {
                 let path_str = String::from_utf8_lossy(&path).to_string();
@@ -2376,7 +2422,14 @@ impl DaemonState {
                 ) {
                     return refusal;
                 }
-                self.handle_mount_agentharborfs_fuse(req, &session_id).await
+                // SECURITY: the mount point must lie under the caller's
+                // per-user root; `mount_point: /etc` made the daemon chown
+                // /etc to the caller (`containment`).
+                let mount_point = match self.contain_fuse_mount_point(&req, peer_cred) {
+                    Ok(mount_point) => mount_point,
+                    Err(refusal) => return *refusal,
+                };
+                self.handle_mount_agentharborfs_fuse(req, mount_point, &session_id).await
             }
             Request::UnmountAgentHarborFsFuse(mount_point) => {
                 self.handle_unmount_agentharborfs_fuse(&mount_point).await
@@ -2395,9 +2448,19 @@ impl DaemonState {
                 ) {
                     return refusal;
                 }
+                let user_root = match self.contain_interpose_paths(
+                    "MountAgentHarborFsInterpose",
+                    &req,
+                    None,
+                    peer_cred,
+                ) {
+                    Ok(user_root) => user_root,
+                    Err(refusal) => return *refusal,
+                };
                 self.do_mount_agentharborfs_interpose(
                     req,
                     None,
+                    user_root,
                     self.log_level().to_string(),
                     self.log_to_file(),
                     self.log_dir(),
@@ -2414,9 +2477,22 @@ impl DaemonState {
                 ) {
                     return refusal;
                 }
+                // SECURITY: the runtime directory and socket must lie under
+                // the caller's per-user root; `socket_path: /etc/shadow`
+                // unlinked /etc/shadow and chowned /etc (`containment`).
+                let user_root = match self.contain_interpose_paths(
+                    "MountAgentHarborFsInterposeWithHints",
+                    &req,
+                    Some(&hints),
+                    peer_cred,
+                ) {
+                    Ok(user_root) => user_root,
+                    Err(refusal) => return *refusal,
+                };
                 self.do_mount_agentharborfs_interpose(
                     req,
                     Some(hints),
+                    user_root,
                     self.log_level().to_string(),
                     self.log_to_file(),
                     self.log_dir(),
@@ -2589,9 +2665,54 @@ impl DaemonState {
     async fn handle_mount_agentharborfs_fuse(
         &self,
         request: AgentHarborFsFuseMountRequest,
+        mount_point: crate::containment::ContainedPath,
         session_id: &str,
     ) -> Response {
-        handle_mount_agentharborfs_fuse(self.fuse_manager(), request, session_id).await
+        handle_mount_agentharborfs_fuse(self.fuse_manager(), request, mount_point, session_id).await
+    }
+
+    /// The per-user root of `uid` (`<base>/<uid>`, made when missing).
+    fn user_root(
+        &self,
+        uid: u32,
+        gid: u32,
+    ) -> Result<crate::containment::UserRoot, crate::containment::ContainError> {
+        crate::containment::UserRoot::open(&self.user_root_base, uid, gid)
+    }
+
+    /// Contain the FUSE mount point `req` names under the caller's per-user
+    /// root and check what exists of it, or answer the refusal. Nothing is
+    /// created, chowned or chmodded outside the root.
+    fn contain_fuse_mount_point(
+        &self,
+        req: &AgentHarborFsFuseMountRequest,
+        peer_cred: Option<PeerCred>,
+    ) -> Result<crate::containment::ContainedPath, Box<Response>> {
+        const REQUEST: &str = "MountAgentHarborFsFuse";
+        let contained = self.user_root(req.uid, req.gid).and_then(|root| {
+            let path = root.contain_bytes("FUSE mount point", &req.mount_point)?;
+            path.check()?;
+            Ok(path)
+        });
+        contained.map_err(|error| refuse_uncontained_path(REQUEST, req.uid, peer_cred, &error))
+    }
+
+    /// Contain the runtime directory and socket of an interpose mount (the
+    /// hints, or their defaults) under the caller's per-user root, or answer
+    /// the refusal. Nothing is created, chowned or unlinked outside the root.
+    pub(crate) fn contain_interpose_paths(
+        &self,
+        request_name: &str,
+        req: &AgentHarborFsInterposeMountRequest,
+        hints: Option<&AgentHarborFsInterposeMountHints>,
+        peer_cred: Option<PeerCred>,
+    ) -> Result<crate::containment::UserRoot, Box<Response>> {
+        let user_root = self
+            .user_root(req.uid, req.gid)
+            .map_err(|error| refuse_uncontained_path(request_name, req.uid, peer_cred, &error))?;
+        crate::interpose_manager::check_hint_containment(&user_root, hints)
+            .map_err(|error| refuse_uncontained_path(request_name, req.uid, peer_cred, &error))?;
+        Ok(user_root)
     }
 
     async fn handle_unmount_agentharborfs_fuse(&self, mount_point: &[u8]) -> Response {
@@ -2602,10 +2723,12 @@ impl DaemonState {
         handle_status_agentharborfs_fuse(self.fuse_manager(), mount_point).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn do_mount_agentharborfs_interpose(
         &self,
         request: AgentHarborFsInterposeMountRequest,
         hints: Option<AgentHarborFsInterposeMountHints>,
+        user_root: crate::containment::UserRoot,
         log_level: String,
         log_to_file: bool,
         log_dir: &std::path::Path,
@@ -2616,6 +2739,7 @@ impl DaemonState {
             .mount(
                 request,
                 hints,
+                user_root,
                 &log_level,
                 log_to_file,
                 log_dir,
