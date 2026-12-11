@@ -5281,3 +5281,91 @@ mod egress_port_restriction_tests {
         );
     }
 }
+
+/// EX8: the static per-host egress allowlist. Pinned as exact text, like the
+/// other rulesets: `nft -f` is what reads it, and its deny-by-default shape
+/// is the point.
+#[cfg(test)]
+mod egress_allowlist_ruleset_tests {
+    use super::{EgressNetwork, build_egress_nft_ruleset};
+
+    #[test]
+    fn everything_but_loopback_dns_and_the_listed_ranges_is_dropped() {
+        let ruleset = build_egress_nft_ruleset(&[
+            EgressNetwork::from(std::net::IpAddr::from([192, 0, 2, 10])),
+            EgressNetwork::new("2001:db8::".parse().expect("address"), 32).expect("a valid range"),
+        ]);
+        assert_eq!(
+            ruleset,
+            "table inet ah_egress {\n  chain output {\n    type filter hook output priority 0; policy drop;\n    oifname \"lo\" accept\n    ip daddr 10.0.2.3 udp dport 53 accept\n    ip daddr 10.0.2.3 tcp dport 53 accept\n    ip daddr 192.0.2.10 accept\n    ip6 daddr 2001:db8::/32 accept\n  }\n}\n"
+        );
+    }
+
+    /// A range prints as `address/prefix`, the CIDR spelling
+    /// [`EgressNetwork::new`] takes; a single address has its full-length
+    /// prefix.
+    #[test]
+    fn a_range_prints_in_cidr_notation() {
+        let range =
+            EgressNetwork::new("10.0.0.0".parse().expect("address"), 8).expect("a valid range");
+        assert_eq!(range.to_string(), "10.0.0.0/8");
+        let single =
+            EgressNetwork::from("2001:db8::1".parse::<std::net::IpAddr>().expect("address"));
+        assert_eq!(single.to_string(), "2001:db8::1/128");
+    }
+}
+
+/// The error a failed command produces names how it ended
+/// ([`describe_child_exit`]).
+#[cfg(test)]
+mod child_exit_description_tests {
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::process::ExitStatus;
+
+    use super::describe_child_exit;
+
+    #[test]
+    fn a_child_exit_is_described_by_its_code_or_signal() {
+        assert_eq!(
+            describe_child_exit(ExitStatus::from_raw(3 << 8)),
+            "Child process exited with code 3"
+        );
+        assert_eq!(
+            describe_child_exit(ExitStatus::from_raw(nix::libc::SIGKILL)),
+            "Child process terminated by signal 9"
+        );
+    }
+}
+
+/// The workload's `PWD` ([`sync_pwd_with_working_directory`]).
+#[cfg(test)]
+mod workload_pwd_tests {
+    use std::os::unix::fs::MetadataExt as _;
+    use std::path::Path;
+
+    use super::{ChildEnv, sync_pwd_with_working_directory};
+
+    /// An inherited `PWD` is kept only when it names the current directory
+    /// itself (same device *and* inode); another directory on the same file
+    /// system is replaced by the working directory.
+    #[test]
+    fn an_inherited_pwd_naming_another_directory_is_replaced() {
+        let here = std::env::current_dir().expect("current directory");
+        let elsewhere = here.parent().expect("the current directory is not /");
+        let (a, b) = (
+            std::fs::metadata(&here).expect("metadata"),
+            std::fs::metadata(elsewhere).expect("metadata"),
+        );
+        assert_eq!(a.dev(), b.dev(), "precondition: one file system");
+        assert_ne!(a.ino(), b.ino());
+
+        let mut env = ChildEnv::default();
+        env.set("PWD", elsewhere);
+        sync_pwd_with_working_directory(&mut env, &here);
+        assert_eq!(env.get("PWD"), Some(here.as_os_str()));
+
+        // The current directory, named by its absolute path, is kept.
+        sync_pwd_with_working_directory(&mut env, Path::new("/somewhere/else"));
+        assert_eq!(env.get("PWD"), Some(here.as_os_str()));
+    }
+}

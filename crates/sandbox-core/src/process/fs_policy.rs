@@ -1139,4 +1139,26 @@ mod tests {
             ]
         );
     }
+
+    /// A private `/tmp` is mounted unless its size is set to `""` or `"0"`;
+    /// any other size, or none at all, keeps it.
+    #[test]
+    fn private_tmp_is_disabled_only_by_an_empty_or_zero_size() {
+        use crate::process::ProcessConfig;
+
+        let manager = |size: Option<&str>| {
+            ProcessManager::with_config(ProcessConfig {
+                tmpfs_size: size.map(str::to_string),
+                ..ProcessConfig::default()
+            })
+        };
+        assert!(
+            Path::new("/tmp").exists(),
+            "precondition: the host has /tmp"
+        );
+        assert!(manager(None).private_tmp_enabled());
+        assert!(manager(Some("64m")).private_tmp_enabled());
+        assert!(!manager(Some("0")).private_tmp_enabled());
+        assert!(!manager(Some("")).private_tmp_enabled());
+    }
 }
