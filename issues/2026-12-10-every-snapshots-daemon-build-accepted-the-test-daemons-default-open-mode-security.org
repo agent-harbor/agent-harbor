@@ -1,7 +1,7 @@
 #+TITLE: Every snapshots-daemon build accepted the test daemon's default-open mode, which only the checkout's root test daemon needs
 * Issue
   :PROPERTIES:
-  :status: fixed on =claude/ah-fs-snapshots-root-daemon-cer4ca= (36aa9ea1c5, 472ba477cb, 0ae515b1db); landing held for the operator
+  :status: the default-open mode is fixed on =claude/ah-fs-snapshots-root-daemon-cer4ca= (36aa9ea1c5, 472ba477cb, 0ae515b1db), landing held for the operator; nothing under "Not fixed here" is fixed by this change
   :recorded: 2026-12-10
   :observed_in: agent-harbor agents @ 6b7148259a (=crates/ah-fs-snapshots-daemon/src/main.rs=: =--unrestricted= and =dev_mode_default_open_for=)
   :area: =crates/ah-fs-snapshots-daemon= (dev/test daemon mode); =scripts/start-ah-fs-snapshots-daemon.sh=; =scripts/build-fuse-test-binaries.sh=
@@ -36,7 +36,8 @@
   =daemon_build_gate_tests= module in =src/server.rs=, run with
   =cargo test -p ah-fs-snapshots-daemon dev_mode=, with and without
   =--features dev-test-daemon=. They fail at 6b7148259a (the constructor test
-  at 25ff04954a) and pass on the branch.
+  at 25ff04954a) and pass on the branch. They cover the default-open gate
+  only.
 
 * Not fixed here
   Root-daemon findings raised against this change that belong to other work.
@@ -49,7 +50,11 @@
     owned by the dev-autostart unit (ahfix-b, brief
     =briefs/ahsec-dev-autostart.md=). See
     [[file:2026-11-17-ah-autostarts-the-snapshots-daemon-with-the-checkouts-test-daemon-script.org]].
-  - Open, with no owner yet, and outside this change (other files and crates):
+  - =ah-sudo-broker= runs a =-u= user it cannot resolve as uid 0
+    (=target_identity= in =crates/ah-sudo-broker/src/pty_exec.rs=). Not fixed
+    on this branch, and no test here covers it. Reassigned on 2026-12-11 to
+    fleet driver ahfix-e.
+  - Open, with no owner yet, and outside this change (other files):
     - audit-mgr #328: the root test daemon runs a developer-writable build as
       root. =scripts/start-ah-fs-snapshots-daemon.sh= starts the
       =$TARGET_ROOT/$BUILD_MODE/= binaries through =sudo=.
@@ -57,8 +62,6 @@
       (=scripts/manage-agent-iteration-sudoers.sh=) grants passwordless root to
       the worktree's own scripts. The fix for #328 narrows it to a fixed,
       root-owned path.
-    - =ah-sudo-broker= runs a =-u= user it cannot resolve as uid 0
-      (=target_identity= in =crates/ah-sudo-broker/src/pty_exec.rs=).
   - Spec text that still differs from the code and is left to its owner:
     BP-6 in =specs/Privileged-Session-Prerequisites.md= (the daemon's public
     protocol must not expose =RunElevated=), and that spec's rule that no
