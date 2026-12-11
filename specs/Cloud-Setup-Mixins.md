@@ -9,8 +9,9 @@ A flexible system for installing additional development tools and components dur
 > the extension model, see [Extensions](Extensions.md) and [Plugin Framework](Plugin-Framework.md).
 
 Private artifacts a setup step needs (a dev-shell bundle from a private store, for example) are
-fetched as [Cloud-Private-Artifact-Fetch.md](Cloud-Private-Artifact-Fetch.md) specifies, never with
-a credential in `EXTRAS`, a component script or the setup text.
+fetched as [Cloud-Private-Artifact-Fetch.md](Cloud-Private-Artifact-Fetch.md) specifies: the
+credential lives only in each environment's setup configuration, never in `EXTRAS` or a component
+script.
 
 ## Quick Start
 

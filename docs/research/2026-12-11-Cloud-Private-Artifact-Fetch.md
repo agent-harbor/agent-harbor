@@ -1,6 +1,6 @@
 # Fetching private artifacts from LLM cloud environments
 
-<!-- cspell:words CPAF devshell devshells Devin Jules JWKS kid nbf jti presigned agenix zstd -->
+<!-- cspell:words CPAF devshell devshells Devin Jules JWKS Grok CODEOWNERS rulesets -->
 
 **Status:** research, 2026-12-11. Evidence for
 [Cloud-Private-Artifact-Fetch.md](../../specs/Cloud-Private-Artifact-Fetch.md);
@@ -27,8 +27,9 @@ default branch on 2026-12-11):
   including the private repos' source code in it." Rotation is a re-seal and a republish.
 - **The private GitHub repository through Claude Code's GitHub proxy.** `upload-github.sh` writes
   the parts to orphan branches of `metacraft-labs/devshell-bundles`; the environment lists that
-  repository under **Repositories**, and the setup script downloads parts through the contents API,
-  which the session's GitHub proxy authenticates for attached repositories. No token is in the VM.
+  repository under **Repositories**, and a script in the session downloads the parts through the
+  contents API, which the session's GitHub proxy authenticates for attached repositories (whether
+  this also works from the setup script: see below). No token is in the VM.
 
 The measured state of the second route (reprobuild-pm
 `Measurements/2026-12-10-Reprobuild-Bundle-Cloud-Probe.md`, one session on 2026-12-10): in a
@@ -156,15 +157,15 @@ copy already downloaded.
 
 ## 5. Threats
 
-| Threat                                                        | 4.1 GitHub token                                  | 4.2 Gateway                                                                 |
-| ------------------------------------------------------------- | ------------------------------------------------- | --------------------------------------------------------------------------- |
-| A prompt-injected agent reads the credential and sends it out | Possible on four services                         | Impossible on Cursor, Copilot, Codex, Claude Code; possible on Jules, Devin |
-| The credential is written into a snapshot or a log            | Possible if a script echoes it or writes `.netrc` | Same for the key; a pre-signed URL in a log expires in minutes              |
-| Another user of a shared environment uses the credential      | Yes                                               | Yes, through the same environment; audited per issue                        |
-| A leaked credential reads more than the artifacts             | Limited to one repository                         | Limited to the artifact families in the gateway's policy                    |
-| Revocation                                                    | Per token, per store                              | One row in the gateway                                                      |
-| A substituted or truncated artifact                           | Refused by the digest check (constraint 5)        | Same                                                                        |
-| The gateway itself is compromised                             | —                                                 | Mitigated by MS-1 hardening; it holds only a read-only key to one bucket    |
+| Threat                                                        | 4.1 GitHub token                                  | 4.2 Gateway                                                                                                                                                                                                   |
+| ------------------------------------------------------------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A prompt-injected agent reads the credential and sends it out | Possible on four services                         | Impossible on Codex and Claude Code; on Cursor nothing is stored but the agent can mint a token (bounded by policy); on Copilot it is unverified whether the agent can mint one; possible on Jules and Devin. |
+| The credential is written into a snapshot or a log            | Possible if a script echoes it or writes `.netrc` | Same for the key; a pre-signed URL in a log expires in minutes                                                                                                                                                |
+| Another user of a shared environment uses the credential      | Yes                                               | Yes, through the same environment; audited per issue                                                                                                                                                          |
+| A leaked credential reads more than the artifacts             | Limited to one repository                         | Limited to the artifact families in the gateway's policy                                                                                                                                                      |
+| Revocation                                                    | Per token, per store                              | One row in the gateway                                                                                                                                                                                        |
+| A substituted or truncated artifact                           | Refused by the digest check (constraint 5)        | Same                                                                                                                                                                                                          |
+| The gateway itself is compromised                             | —                                                 | Mitigated by MS-1 hardening; it holds only a read-only key to one bucket                                                                                                                                      |
 
 Two threats are outside both designs and belong to other decisions:
 

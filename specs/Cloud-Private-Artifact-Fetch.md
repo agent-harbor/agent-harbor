@@ -1,6 +1,6 @@
 # Private Artifacts in Cloud Setup
 
-<!-- cspell:words CPAF devshell devshells Devin Jules JWKS presigned octet privite artificats opreations -->
+<!-- cspell:words CPAF devshell Devin Jules octet privite artificats opreations -->
 
 **Status:** ☐ Planned. Specification only; nothing here is implemented. Two authoritative
 requirements (CPAF-AREQ1, CPAF-AREQ2); CPAF-D1 is decided, CPAF-D2 is open. The evidence is the
@@ -116,8 +116,8 @@ none does.
 > account, whose broader access a token mis-scoped at creation would expose; C needs a deployed
 > service.
 >
-> _Assumed by:_ [Token delivery per service](#token-delivery-per-service) and
-> [Threats](#threats).
+> _Assumed by:_ [Token delivery per service](#token-delivery-per-service),
+> [Provisioning per service](#provisioning-per-service) and [Threats](#threats).
 
 ## Design
 
@@ -211,9 +211,18 @@ The most appropriate place for the token on each service, from the research note
 - **Cursor, Copilot, Jules, Devin** leave the token readable by the agent, so each service and
   environment has its own token, revocable alone.
 
+On every service the token lives only in the cloud environment's own setup configuration: the
+service's settings for that environment (Claude Code's **Setup script** field, or the secret store
+the table names), written there by provision through the service's API or by browser automation.
+provision reads it from the operator's credential store and writes it nowhere else, so the token is
+never in a committed file (`.cursor/environment.json` and `copilot-setup-steps.yml` name the
+secret, never its value), a repository, a log or a chat. A setup script never echoes it: tracing is
+switched off (`set +x`) around every line that sets or uses the token, so a script run under
+`set -x` does not print it.
+
 ### Provisioning per service
 
-Serves: CPAF-AREQ2.
+Serves: CPAF-AREQ2. Assumes: CPAF-D2 A.
 
 provision uses a service's API where one covers the setup script and the secret, and browser
 automation where none does:
@@ -249,8 +258,9 @@ bounds it:
 | The setup script fetched from the store is replaced                                                                  | access fetches no code: the setup text carries the access fragment itself, and anything it runs from the artifact set is verified first                            |
 
 What embedding gives up against the gateway design: on Codex and Claude Code the agent would never
-have seen a gateway key, Cursor and Copilot would have needed no stored secret, and a leaked URL
-would have expired in minutes. The operator accepted that trade.
+have seen a gateway key, Cursor and Copilot would have needed no stored secret (though on Cursor
+the agent could have minted a token, which the gateway's policy would have bounded), and a leaked
+URL would have expired in minutes. The operator accepted that trade.
 
 ### Later implementations
 
