@@ -148,11 +148,20 @@ impl SessionBackstore {
     /// Create a new leased backstore directory under `parent`, named
     /// `<prefix><random-token>`.
     ///
-    /// `parent` is created if it does not exist. The lease is taken
-    /// before the directory exists (see the module docs for why that
-    /// ordering is what makes a concurrent sweep safe).
+    /// `parent` is made private to the current user first
+    /// ([`crate::private_dir::ensure_private_dir_all`]): on Windows it is
+    /// created with a protected owner-only DACL, or, if it exists with a
+    /// wider one, tightened when this user or Administrators own it and
+    /// refused otherwise — so no other local account can plant or replace
+    /// the lease and the backstore created in it (#639). It stays held open
+    /// until both exist. The lease is taken before the directory exists
+    /// (see the module docs for why that ordering is what makes a
+    /// concurrent sweep safe).
     pub fn create_in(parent: &Path, prefix: &str) -> io::Result<Self> {
-        std::fs::create_dir_all(parent)?;
+        // Held until this function returns: nobody can rename the checked
+        // parent away and swap in another between the check and the
+        // creation of the lease and the directory below.
+        let _parent = crate::private_dir::ensure_private_dir_all(parent)?;
         let mut last_collision: Option<io::Error> = None;
         for _ in 0..MAX_CREATE_ATTEMPTS {
             let name = format!("{prefix}{}", unique_token());

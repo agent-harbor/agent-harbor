@@ -30,6 +30,7 @@ pub mod overlay;
 pub mod path_classify;
 pub(crate) mod persist;
 pub(crate) mod persistence;
+pub mod private_dir;
 pub mod reflink;
 pub mod session_backstore;
 pub mod storage;

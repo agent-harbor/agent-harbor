@@ -54,9 +54,14 @@ ah-win-short-names = { workspace = true }
 # handle (`NtQueryInformationFile`), and directory listings with each entry's
 # index (`GetFileInformationByHandleEx(FileIdBothDirectoryInfo)`), for the
 # lower layer's object identities and the WinFsp adapter's passthrough.
+# `private_dir`: the backstore base's owner-only DACL — SDDL conversion and
+# `GetSecurityInfo` (`Win32_Security_Authorization`), and the process token's
+# user SID (`OpenProcessToken`, `Win32_System_Threading`).
 windows-sys = { version = "0.60", features = [
   "Win32_Foundation",
   "Win32_Security",
+  "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
   "Win32_System_LibraryLoader",
+  "Win32_System_Threading",
 ] }

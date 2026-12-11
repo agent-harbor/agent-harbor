@@ -313,9 +313,11 @@ pub enum BackstorePlacementReason {
     /// the user-profile volume is used instead.  Copy-up will byte-copy.
     WorkspaceVolumeCannotClone,
     /// The workspace's volume supports cloning but the per-volume
-    /// directory could not be created (permissions, read-only volume,
-    /// or it would have landed inside the workspace).  Falls back to the
-    /// per-user cache directory; copy-up will byte-copy.
+    /// directory could not be used: it could not be created (permissions,
+    /// read-only volume), it would have landed inside the workspace, or it
+    /// exists and cannot be made private to the current user — another
+    /// account owns it, or it is a link (`crate::private_dir`).  Falls
+    /// back to the per-user cache directory; copy-up will byte-copy.
     WorkspaceVolumeUnusable,
     /// The workspace path has no volume we can reason about (UNC share,
     /// or a platform where per-volume placement is not implemented).
@@ -389,9 +391,15 @@ static PLACEMENT_MEMO: std::sync::OnceLock<
 ///    escape hatch for small/full volumes). `clone_capable` still
 ///    reports the truth for that location so the choice is observable.
 /// 2. Otherwise, if the **workspace's volume** supports block cloning,
-///    use `<volume-root>/AgentHarbor/agentharborfs-backstores`.
-/// 3. Otherwise (or if that directory cannot be created) fall back to
-///    the per-user cache directory, and say so.
+///    use `<volume-root>/AgentHarbor/agentharborfs-backstores`, private
+///    to the current user: created with a protected owner-only DACL, or,
+///    if it exists, tightened when this user or Administrators own it and
+///    refused otherwise ([`crate::private_dir::ensure_private_dir_all`]).
+///    A volume root's ACL hands `Authenticated Users: Modify` to what is
+///    created below it, which would let any local account plant or
+///    replace the backstores and leases kept here.
+/// 3. Otherwise (or if that directory cannot be created or made private)
+///    fall back to the per-user cache directory, and say so.
 ///
 /// The per-volume directory sits at the volume root rather than beside
 /// the workspace so it satisfies the invariant documented on
@@ -480,14 +488,20 @@ fn compute_backstore_placement(workspace_root: &Path) -> BackstorePlacement {
         return fallback(BackstorePlacementReason::WorkspaceVolumeUnusable);
     }
 
-    if let Err(e) = std::fs::create_dir_all(&candidate) {
+    // Created private to the current user — or an existing one checked,
+    // and tightened or refused — never with `create_dir_all`: below the
+    // volume root it would inherit the root's ACL, which on a default NTFS
+    // or ReFS volume lets every authenticated user plant or replace the
+    // backstores and leases kept here (#639; `crate::private_dir`).
+    if let Err(e) = crate::private_dir::ensure_private_dir_all(&candidate) {
         tracing::warn!(
             target: "agentharborfs::backstore",
             candidate = %candidate.display(),
             error = %e,
             "Workspace volume supports block cloning but its backstore \
-             directory could not be created; falling back to the per-user \
-             cache directory (copy-up will byte-copy, not clone)"
+             directory could not be created or made private to this user; \
+             falling back to the per-user cache directory (copy-up will \
+             byte-copy, not clone)"
         );
         return fallback(BackstorePlacementReason::WorkspaceVolumeUnusable);
     }

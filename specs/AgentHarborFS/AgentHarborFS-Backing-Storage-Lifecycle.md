@@ -450,6 +450,31 @@ A branch lists the upper, and a workspace path can be any name, so nothing else 
 
 An explicit `--backstore-root` (or `AH_AGENTHARBORFS_BACKSTORE_ROOT`) belongs to whoever supplied it: it is used verbatim, unleased, and never removed.
 
+### Who may write `<base>` (Windows)
+
+The lease and the sweep act on whatever they find in `<base>`, and a backstore holds every file its session wrote, so no other account may write there. A directory created with `create_dir_all` inherits its parent's ACL; for `<volume>\AgentHarbor\agentharborfs-backstores` the parent chain ends at the volume root, whose default NTFS ACL grants **Authenticated Users: Modify**, so any local user could plant or replace backstores and leases (audit finding #639, follow-up).
+
+`<base>` and `<base>\interpose-sessions` (and every directory `SessionBackstore::create_in` creates as a parent, including a missing `<volume>\AgentHarbor`) are therefore **private** (`agentharborfs_core::private_dir::ensure_private_dir_all`):
+
+- **DACL.** Protected (no inherited entries), with exactly one `FullControl` entry, inherited by files and subdirectories (SDDL `OI` and `CI`), for each of: the current user, `SYSTEM` (`S-1-5-18`) and `BUILTIN\Administrators` (`S-1-5-32-544`). The same DACL as the Windows updater's private staging directory. Backstores, leases and blobs created below inherit it.
+- **Creation.** A missing directory is created with that descriptor (`CreateDirectoryW` with `SECURITY_ATTRIBUTES`, owner the current user), so it never exists with the inherited ACL, not even briefly.
+- **An existing directory** is opened without following reparse points and without `FILE_SHARE_DELETE` (so it cannot be renamed or replaced while it is being judged), and decided by its owner and DACL:
+
+  | Owner                                | DACL                                                        | Result                                                                                                            |
+  | ------------------------------------ | ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+  | current user or `Administrators`     | exactly the private DACL                                    | used as it is                                                                                                     |
+  | current user or `Administrators`     | anything else (inherited, extra entries, unprotected, null) | **tightened**: the private DACL is written to the directory itself, read back, and verified (a warning is logged) |
+  | any other account, `SYSTEM` included | any                                                         | **refused**, with an error naming the path, the owner and the current user; nothing is changed                    |
+
+  A symbolic link, junction or other reparse point in place of the directory, a file, and a volume root are refused.
+
+- **Tightening rewrites only the directory's own DACL** (`SetKernelObjectSecurity`), never its descendants, so it cannot be steered through planted hard links or junctions inside it. Entries created before the directory was made private keep the ACL they were created with until they are swept; everything created afterwards inherits the private DACL.
+- **A refusal is not fatal to a session.** `backstore_placement_for_workspace` treats a workspace-volume base it cannot make private as unusable (`WorkspaceVolumeUnusable`) and falls back to the per-user cache directory; `ah sandbox` falls back from `<base>\interpose-sessions` to its per-user temporary directory as it does for any other failure there.
+
+On other platforms `ensure_private_dir_all` is `create_dir_all` (outcome `NotEnforced`): the per-user defaults live under the user's home directory, and hardening the Unix fallback under `/tmp` is separate work.
+
+Implementation and regression coverage: `crates/agentharborfs-core/src/private_dir.rs`; the decision logic against an in-memory model of Windows security, on every platform (`private_dir/tests.rs`), and against real ACLs on Windows (`private_dir/windows_tests.rs`).
+
 ### The lease
 
 Every process using `<name>/` holds `<name>.lease` open with a **shared advisory lock** (`LockFileEx` on Windows, `flock(2)` on Unix, via `std::fs::File::try_lock_shared`). The operating system releases such a lock when the holding handle closes, and closes every handle of a process that dies for any reason. "The lease can be locked exclusively" therefore means exactly "no process that attached to this backstore is alive". No process identifier is stored or compared, so the test cannot be fooled by PID reuse.
