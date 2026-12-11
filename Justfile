@@ -5788,9 +5788,12 @@ test-git-hook-install:
 # attribution, timeouts and restarts with a recording gate; then the real
 # clippy gate in the gate tests' seven-crate fixture (docs-only skip, crate
 # change linted, a crate broken through a dependency it never touched, a lost
-# race that reuses the passed tree).
+# race that reuses the passed tree); then its trust boundary, item by item
+# (scripts/test_land_queue_security.py: reviewed shas, the pushed batch, the
+# managed hook, the record store, the lease, notices, protected branches,
+# the mode, submodule URLs).
 test-land-queue:
-    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_land_queue
+    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_land_queue scripts.test_land_queue_security
 
 # RunQuota is the only CPU and memory authority of a test run
 # (tests/runquota_bridge_test.py): the real scripts/run-test-suite.sh,

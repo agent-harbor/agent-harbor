@@ -11457,6 +11457,38 @@ M6b's: a client reads a server that predates them with `""`, `""`, `""`, `standa
     hold the daemon awake
     ([Auto-Daemonization.md](../Auto-Daemonization.md)).
 
+- **Fleet remedies** (☐ proposed with FBAL-M4 of
+  `milestones/2026-11-18-Fleet-Balance-Feed.milestones.org`;
+  [Remedies.md → REST](../Fleet-Balance/Remedies.md#rest); contract in
+  `ah_rest_api_contract::fleet_remedies`).
+  `GET /api/v1/fleet/remedies[?status=&kind=]` returns the caller's
+  organization's remedies in rank order as `{"items": [...]}`, filtered by
+  `status` and `kind`; an unknown, empty or repeated value is `400`
+  (`.../errors/fleet-remedies/invalid-request`). With `status=offered` each
+  item is the popup's projection, `{id, kind, action, pool, summary,
+runs_inline, href}`, with no options and so never a price
+  ([Remedies.md → Prices](../Fleet-Balance/Remedies.md#prices)); `href` is
+  `null` until the remedy page is specified. Otherwise the items are the
+  full records ([Remedies.md → The remedy record](../Fleet-Balance/Remedies.md#the-remedy-record)).
+  `GET /api/v1/fleet/remedies/{id}` returns one record with its options,
+  prices and evidence. `POST /api/v1/fleet/remedies/{id}/dismiss` with
+  `{"snooze": "24h"}`, `{"rule": true}` or an empty body dismisses an
+  offered remedy, or declines one in progress or waiting on a person, and
+  snoozes the action for the pool (`fleet.balance.remedies.snooze`, default
+  24 hours; a whole number of `s`, `m`, `h` or `d`, at most 365 days) or
+  records the standing rule; it returns the record. An unknown id is `404`
+  (`.../not-found`) and a step the lifecycle refuses is `409`
+  (`.../conflict`). Accepting a remedy (`POST …/accept`) is FBAL-M5's and
+  not served yet. Each stored change is a `remedy` event on the fleet event
+  stream, its data the record after the change.
+  - Visibility and authentication are the fleet balance's: a caller who may
+    not see the organization's fleet gets the balance's `403`
+    (`.../errors/fleet-balance/forbidden`), another organization's remedy
+    reads as `404`, and the tree is a **data endpoint** of the
+    `account-limits` source for every method.
+  - Only the popup's read, `GET /api/v1/fleet/remedies?status=offered`, is
+    tray traffic; one record (with prices) and the dismissal are not.
+
 - Tracing: provision → run → delivery spans with session id.
 
 ### Versioning and Compatibility
