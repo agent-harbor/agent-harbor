@@ -26,6 +26,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use ah_domain_types::manager_feed_launch::NO_MODEL_FALLBACK_ENV;
 use ah_domain_types::manager_feed_launch::{
     ManagerFeedLaunch, ManagerFeedLaunchKind, ManagerLaunchConfig,
 };
@@ -118,6 +119,13 @@ pub fn plan(
     let mut env: BTreeMap<String, String> = seed.env.clone();
     for (name, value) in SEED_AGENT_ENV {
         env.insert((*name).to_string(), (*value).to_string());
+    }
+    // `manager.model-fallback = false`: S and every fork fail a turn whose
+    // model is refused rather than continue on another (Manager-Agent.md §
+    // The seed script, "When the model is refused"). In the environment they
+    // share, so the launch configuration carries it to the event forks.
+    if !seed.model_fallback {
+        env.insert(NO_MODEL_FALLBACK_ENV.to_string(), "1".to_string());
     }
     let launch_config = ManagerLaunchConfig {
         workdir: Some(cwd.to_path_buf()),
@@ -321,9 +329,25 @@ pub fn workspace_manager_model(workspace: &Path) -> Result<Option<String>> {
     Ok(model)
 }
 
+/// The workspace's `manager.model-fallback`, as the standard precedence
+/// chain resolves it from `workspace` (`true` when no layer sets it): whether
+/// Claude Code may run S and its forks on another model when theirs is
+/// refused.
+///
+/// # Errors
+///
+/// The configuration cannot be loaded, or a layer holds a value that is not a
+/// boolean.
+pub fn workspace_model_fallback(workspace: &Path) -> Result<bool> {
+    let config = crate::config::load_config(Some(&workspace.to_string_lossy()), None, None)
+        .context("loading the workspace's configuration for manager.model-fallback")?;
+    crate::manager_session_agent::layered_model_fallback(&config.provenance)
+}
+
 /// What `ah manager tui --print-seed` prints: the script, system prompt,
 /// allowed tools, watches, the names of the inherited variables (their
-/// values may be private), the sandbox and the model.
+/// values may be private), the sandbox, the model and whether Claude Code may
+/// substitute another.
 pub fn printed_seed(seed: &SeedAssembly) -> serde_json::Value {
     serde_json::json!({
         "script": seed.script,
@@ -334,6 +358,7 @@ pub fn printed_seed(seed: &SeedAssembly) -> serde_json::Value {
         "operatorEnv": seed.operator_env.keys().collect::<Vec<_>>(),
         "sandbox": seed.sandbox.as_str(),
         "model": seed.model,
+        "modelFallback": seed.model_fallback,
     })
 }
 
