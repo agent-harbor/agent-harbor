@@ -47,12 +47,23 @@
 //! like the nearest repository root, and a walk from there would cross no
 //! link.
 //!
-//! A link below the root is refused even when it names a directory inside
-//! the repository, because the walk never resolves where a link leads.
+//! A link below the root is refused unless the kernel shows that it leads
+//! to a directory inside the repository. On Linux the walk opens the path
+//! through the link with `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)`
+//! from the repository root's descriptor, which fails (`EXDEV`) when the
+//! resolution leaves the root, an absolute link included. Without `openat2`
+//! (another platform, or Linux before 5.6) every link below the root is
+//! refused.
+//!
+//! A launch directory with no repository root above it is refused as well
+//! ([`TaskRootError::NoRepositoryRoot`]). An agent can delete a repository's
+//! `.git` or workspace marker, and a missing marker must not mean that
+//! nothing needs checking.
 //!
 //! POSIX: <https://pubs.opengroup.org/onlinepubs/9799919799/functions/openat.html>,
 //! <https://pubs.opengroup.org/onlinepubs/9799919799/functions/fstatat.html>,
 //! <https://pubs.opengroup.org/onlinepubs/9799919799/functions/readlinkat.html>,
+//! Linux `openat2`: <https://man7.org/linux/man-pages/man2/openat2.2.html>,
 //! <https://pubs.opengroup.org/onlinepubs/9799919799/utilities/pwd.html>
 //! (`-L` and `PWD`),
 //! <https://pubs.opengroup.org/onlinepubs/9799919799/utilities/cd.html>
@@ -69,7 +80,8 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 /// The trusted task root of a launch: a directory inside a repository,
-/// reached from the repository root without crossing a symbolic link.
+/// reached from the repository root without leaving it through a symbolic
+/// link.
 #[derive(Debug)]
 pub struct TaskRoot {
     /// The repository root joined with the launch directory's components
@@ -84,7 +96,10 @@ pub struct TaskRoot {
 
 impl TaskRoot {
     /// The task root's path: the repository root as the caller named it,
-    /// joined with the components the walk checked below it.
+    /// joined with the components the walk checked below it. After a link
+    /// the walk admitted (one that stays inside the repository), the path
+    /// names the link, not where it leads: [`Self::directory`] is the
+    /// directory reached.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
@@ -140,8 +155,8 @@ pub enum TaskRootError {
         repo_root: PathBuf,
     },
     /// A component between the repository root and the launch directory is
-    /// a symbolic link (or, on Windows, a junction). Following it would take
-    /// the task root out of the repository, wherever the link points.
+    /// a symbolic link (or, on Windows, a junction) that leaves the
+    /// repository, or one this platform cannot show stays inside it.
     #[error(
         "refusing the task root {}: {} is a symbolic link{}, and the task root must not leave \
          the repository {} through a link (it was not followed). Remove the link, or launch \
@@ -161,6 +176,19 @@ pub enum TaskRootError {
         /// Where the link points, as it reads (not resolved), when it could
         /// be read.
         target: Option<PathBuf>,
+    },
+    /// No ancestor of the launch directory is a repository or workspace
+    /// root, so the walk has nowhere to start. An agent can delete a
+    /// repository's markers, so this is refused rather than taken to mean
+    /// that nothing needs checking.
+    #[error(
+        "refusing the task root {}: no repository or workspace root contains it, so it cannot \
+         be checked for links",
+        .launch_dir.display()
+    )]
+    NoRepositoryRoot {
+        /// The launch directory.
+        launch_dir: PathBuf,
     },
     /// A component between the repository root and the launch directory, or
     /// the repository root itself, is not a directory.
@@ -210,14 +238,17 @@ fn pointing_to(target: Option<&Path>) -> String {
 ///
 /// `repo_root` is opened by its path (links at or above it are followed: they
 /// belong to the user). Each component of `launch_dir` below it is opened
-/// relative to the directory before it, without following a link.
+/// relative to the directory before it, without following a link. A link is
+/// followed only by Linux's `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)`
+/// from the repository root, which refuses one that leaves the root.
 ///
 /// # Errors
 ///
 /// [`TaskRootError::ThroughALink`] when a component below the repository
-/// root is a symbolic link, wherever it points. The other variants: a
-/// relative path or a `..` component, a launch directory outside the
-/// repository, a component that is not a directory, or a failed call.
+/// root is a symbolic link that leaves the repository, or any link where
+/// `openat2` is unavailable. The other variants: a relative path or a `..`
+/// component, a launch directory outside the repository, a component that
+/// is not a directory, or a failed call.
 pub fn resolve_task_root(repo_root: &Path, launch_dir: &Path) -> Result<TaskRoot, TaskRootError> {
     check_plain_absolute(repo_root)?;
     check_plain_absolute(launch_dir)?;
@@ -252,22 +283,24 @@ pub fn resolve_task_root(repo_root: &Path, launch_dir: &Path) -> Result<TaskRoot
 /// `is_repository_root` is asked about paths as named, and it may follow
 /// links to answer.
 ///
-/// `Ok(None)`: no ancestor is a repository root, so there is no root to walk
-/// from, and the caller resolves the launch directory as it did without one.
-///
 /// # Errors
 ///
-/// As [`resolve_task_root`], from the outermost root.
+/// [`TaskRootError::NoRepositoryRoot`] when no ancestor is a repository
+/// root: an agent can delete a repository's markers, so a launch directory
+/// with no root above it is refused, not taken as having nothing to check.
+/// Otherwise as [`resolve_task_root`], from the outermost root.
 pub fn resolve_launch_task_root(
     launch_dir: &Path,
     mut is_repository_root: impl FnMut(&Path) -> bool,
-) -> Result<Option<TaskRoot>, TaskRootError> {
+) -> Result<TaskRoot, TaskRootError> {
     check_plain_absolute(launch_dir)?;
     let Some(repo_root) = launch_dir.ancestors().filter(|dir| is_repository_root(dir)).last()
     else {
-        return Ok(None);
+        return Err(TaskRootError::NoRepositoryRoot {
+            launch_dir: launch_dir.to_path_buf(),
+        });
     };
-    resolve_task_root(repo_root, launch_dir).map(Some)
+    resolve_task_root(repo_root, launch_dir)
 }
 
 /// The current directory as the user named it: POSIX `pwd -L`.
@@ -428,13 +461,14 @@ mod no_follow {
         // user's own, and is followed.
         let root_name =
             c_name(repo_root.as_os_str()).map_err(|error| io_error(repo_root, error))?;
-        let mut directory = open_directory(None, &root_name, false).map_err(|error| {
+        let root = open_directory(None, &root_name, false).map_err(|error| {
             if error.raw_os_error() == Some(libc::ENOTDIR) {
                 not_a_directory(repo_root)
             } else {
                 io_error(repo_root, error)
             }
         })?;
+        let mut directory = root.try_clone().map_err(|error| io_error(repo_root, error))?;
         let mut at = repo_root.to_path_buf();
         let mut relative = PathBuf::new();
         for name in names {
@@ -443,7 +477,18 @@ mod no_follow {
             let entry = c_name(name).map_err(|error| io_error(&at, error))?;
             match kind_at(&directory, &entry).map_err(|error| io_error(&at, error))? {
                 Kind::Directory => {}
-                Kind::Link => return Err(through_a_link(&at, link_target(&directory, &entry))),
+                Kind::Link => {
+                    // Admitted only where the kernel resolves the path from
+                    // the repository root and shows it stays beneath it.
+                    directory = match within_root(&root, &relative) {
+                        Ok(next) => next,
+                        Err(error) if error.raw_os_error() == Some(libc::ENOTDIR) => {
+                            return Err(not_a_directory(&at));
+                        }
+                        Err(_) => return Err(through_a_link(&at, link_target(&directory, &entry))),
+                    };
+                    continue;
+                }
                 Kind::Other => return Err(not_a_directory(&at)),
             }
             // `O_NOFOLLOW` again: a link put at the name since `kind_at`
@@ -493,6 +538,47 @@ mod no_follow {
         }
         // SAFETY: `openat` returned a new descriptor that nothing else owns.
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// Open `relative` (a path below the repository root, through a link) as
+    /// a directory from `root` with `openat2(2)`, following links only while
+    /// the resolution stays beneath `root`. `RESOLVE_BENEATH` fails with
+    /// `EXDEV` on a link that leaves it, an absolute one included, and
+    /// `RESOLVE_NO_MAGICLINKS` refuses `/proc` magic links.
+    /// <https://man7.org/linux/man-pages/man2/openat2.2.html>
+    #[cfg(target_os = "linux")]
+    fn within_root(root: &OwnedFd, relative: &Path) -> io::Result<OwnedFd> {
+        let path = c_name(relative.as_os_str())?;
+        // SAFETY: `open_how` holds only integers, for which all-zero is
+        // valid; it is `non_exhaustive`, so it cannot be built field by field.
+        let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+        how.flags = (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64;
+        how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS;
+        // SAFETY: `path` is NUL-terminated, `root` is open, and `how` is an
+        // `open_how` of the size passed.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                root.as_raw_fd(),
+                path.as_ptr(),
+                std::ptr::addr_of!(how),
+                std::mem::size_of::<libc::open_how>(),
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = i32::try_from(fd)
+            .map_err(|_| io::Error::other("openat2 returned an out-of-range descriptor"))?;
+        // SAFETY: `openat2` returned a new descriptor that nothing else owns.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// Off Linux there is no `openat2`, so no link is shown to stay inside
+    /// the repository, and every link below the root is refused.
+    #[cfg(not(target_os = "linux"))]
+    fn within_root(_root: &OwnedFd, _relative: &Path) -> io::Result<OwnedFd> {
+        Err(io::Error::from_raw_os_error(libc::ENOSYS))
     }
 
     /// What `name` in `directory` is, without following a link.

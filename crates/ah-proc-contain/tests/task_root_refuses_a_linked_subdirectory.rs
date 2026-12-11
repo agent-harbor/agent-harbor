@@ -105,7 +105,7 @@ fn identity_of_root(root: &TaskRoot) -> Result<(u64, u64), String> {
 fn expect_link_refusal(
     log: &mut TestLog,
     what: &str,
-    result: Result<Option<TaskRoot>, TaskRootError>,
+    result: Result<TaskRoot, TaskRootError>,
     link: &Path,
     target: &Path,
 ) -> Result<(), String> {
@@ -142,14 +142,13 @@ fn expect_link_refusal(
             Ok(())
         }
         Err(other) => Err(format!("{what}: refused for another reason: {other:?}")),
-        Ok(Some(root)) => Err(format!(
+        Ok(root) => Err(format!(
             "{what}: resolved to {} (relative {}), through the link to {}: the link's \
              target became the trusted task root",
             root.path().display(),
             root.relative().display(),
             target.display()
         )),
-        Ok(None) => Err(format!("{what}: no task root, not a refusal")),
     }
 }
 
@@ -175,7 +174,7 @@ fn launch_from_inside_a_subdirectory_linked_out_of_the_repository_is_refused() {
                 expect_link_refusal(
                     log,
                     &what,
-                    resolve_task_root(&layout.repo, &launch).map(Some),
+                    resolve_task_root(&layout.repo, &launch),
                     &link,
                     &layout.outside,
                 )?;
@@ -228,11 +227,10 @@ fn launch_from_a_plain_subdirectory_resolves_inside_the_repository() {
                         launch.display()
                     ));
                 }
-                let found = resolve_launch_task_root(&launch, |dir| layout.is_root(dir))
-                    .map_err(|e| {
+                let found =
+                    resolve_launch_task_root(&launch, |dir| layout.is_root(dir)).map_err(|e| {
                         format!("{}: refused from the outermost root: {e}", launch.display())
-                    })?
-                    .ok_or_else(|| format!("{}: no repository found", launch.display()))?;
+                    })?;
                 if found.path() != launch || found.relative() != relative {
                     return Err(format!(
                         "{}: resolve_launch_task_root resolved to {}",
@@ -323,7 +321,7 @@ fn links_at_or_above_the_repository_root_are_followed() {
             let found =
                 resolve_launch_task_root(&named.join("repo/src"), |dir| layout.is_root(dir))
                     .map_err(|e| format!("refused through the user's link: {e}"))?;
-            if found.as_ref().map(TaskRoot::relative) != Some(Path::new("src")) {
+            if found.relative() != Path::new("src") {
                 return Err(format!("through the user's link: {found:?}"));
             }
             Ok(())
@@ -333,8 +331,9 @@ fn links_at_or_above_the_repository_root_are_followed() {
 
 /// A launch directory outside the repository, a relative path, a `..`
 /// component, a component that is not a directory, and a missing one are
-/// refused, each for its own reason. Without a repository there is no
-/// task root to resolve.
+/// refused, each for its own reason. So is a launch directory with no
+/// repository root above it: an agent can delete a repository's markers, and
+/// a missing marker must not mean that nothing needs checking.
 #[test]
 fn launch_outside_the_repository_or_named_ambiguously_is_refused() {
     logged(
@@ -384,9 +383,13 @@ fn launch_outside_the_repository_or_named_ambiguously_is_refused() {
                 }
             }
             match resolve_launch_task_root(&layout.outside, |dir| layout.is_root(dir)) {
-                Ok(None) => Ok(()),
+                Err(TaskRootError::NoRepositoryRoot { launch_dir })
+                    if launch_dir == layout.outside =>
+                {
+                    Ok(())
+                }
                 other => Err(format!(
-                    "no repository: expected no task root, got {other:?}"
+                    "no repository: expected NoRepositoryRoot, got {other:?}"
                 )),
             }
         },
@@ -493,6 +496,116 @@ fn a_named_launch_directory_is_made_absolute_by_its_text() {
                 Err(TaskRootError::ParentComponent { .. }) => Ok(()),
                 other => Err(format!("{} as given: {other:?}", named.display())),
             }
+        },
+    );
+}
+
+/// Whether this kernel runs `openat2` (Linux 5.6 and later, unless a
+/// seccomp filter refuses it), which the walk needs to admit a link that
+/// stays inside the repository.
+#[cfg(target_os = "linux")]
+fn openat2_runs() -> bool {
+    use std::os::fd::FromRawFd as _;
+    // SAFETY: `open_how` holds only integers, for which all-zero is valid.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64;
+    // SAFETY: the path is a NUL-terminated literal, and `how` is an
+    // `open_how` of the size passed.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            libc::AT_FDCWD,
+            c"/".as_ptr(),
+            std::ptr::addr_of!(how),
+            std::mem::size_of::<libc::open_how>(),
+        )
+    };
+    let Ok(fd) = i32::try_from(fd) else {
+        return false;
+    };
+    if fd < 0 {
+        return false;
+    }
+    // SAFETY: `openat2` returned a new descriptor that nothing else owns.
+    drop(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
+    true
+}
+
+/// Off Linux there is no `openat2`.
+#[cfg(not(target_os = "linux"))]
+fn openat2_runs() -> bool {
+    false
+}
+
+/// A link below the repository root that leads to a directory inside the
+/// repository is admitted where `openat2(RESOLVE_BENEATH)` shows it stays
+/// beneath the root (Linux): the task root's path names the link, and the
+/// held directory is the one it leads to. A link that leaves the repository
+/// is refused, even one that comes back into it (`../repo/src`), and so is
+/// an absolute link. Without `openat2`, every link is refused.
+#[test]
+fn a_link_inside_the_repository_is_admitted_only_where_the_kernel_shows_it_stays_inside() {
+    logged(
+        "a_link_inside_the_repository_is_admitted_only_where_the_kernel_shows_it_stays_inside",
+        |log| {
+            let layout = Layout::new()?;
+            let admits = openat2_runs();
+            log.record(format!("openat2 runs here: {admits}"));
+            let absolute = layout.repo.join("src");
+            // (link name, target as written, launch below the link, the
+            // directory reached when the link stays inside the repository)
+            let cases: [(&str, &Path, &str, Option<PathBuf>); 5] = [
+                (
+                    "alias",
+                    Path::new("src"),
+                    "deep",
+                    Some(layout.repo.join("src/deep")),
+                ),
+                (
+                    "nested",
+                    Path::new("src/deep"),
+                    "",
+                    Some(layout.repo.join("src/deep")),
+                ),
+                ("escape", Path::new("../outside"), "secret", None),
+                ("return", Path::new("../repo/src"), "deep", None),
+                ("absolute", &absolute, "deep", None),
+            ];
+            for (name, target, below, inside) in cases {
+                let link = layout.plant_link(name, target)?;
+                let launch = if below.is_empty() {
+                    link.clone()
+                } else {
+                    link.join(below)
+                };
+                let what = format!(
+                    "{} -> {} from {}",
+                    link.display(),
+                    target.display(),
+                    launch.display()
+                );
+                let result = resolve_task_root(&layout.repo, &launch);
+                match (&inside, admits) {
+                    (Some(reached), true) => {
+                        let root = result.map_err(|e| format!("{what}: refused: {e}"))?;
+                        log.record(format!("{what}: admitted, path {}", root.path().display()));
+                        if root.path() != launch {
+                            return Err(format!(
+                                "{what}: the task root names {}, not the launch directory",
+                                root.path().display()
+                            ));
+                        }
+                        if identity_of_root(&root)? != identity_of_path(reached)? {
+                            return Err(format!(
+                                "{what}: the held directory is not {}",
+                                reached.display()
+                            ));
+                        }
+                    }
+                    _ => expect_link_refusal(log, &what, result, &link, target)?,
+                }
+            }
+            Ok(())
         },
     );
 }
