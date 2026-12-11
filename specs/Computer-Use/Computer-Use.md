@@ -303,6 +303,8 @@ The [idle pacing helper](../Browser-Automation/README.md#human-like-interaction-
 
 All tools in Tiers 1–3 and Script Execution accept an optional `session?: string` parameter to target a specific desktop session. When omitted, the default session is used.
 
+**Remote view.** `desktop_remote_view_start`, `desktop_remote_view_stop` and `desktop_remote_view_status` take a required `session`, and act only on the desktop session the MCP server was started for (`ah desktop mcp-server --session <id>`, which `--with-desktop` configures): a name or id that resolves to any other session is refused, as is every call to a server started with no session. Their answers never carry the access token, and a `wayvnc` view an agent starts binds to loopback only (`127.0.0.1`, `::1`, `localhost`). The operator's `ah desktop session remote-view` verbs are not limited this way.
+
 #### Agent and Task Integration
 
 Desktop sessions are integrated with Agent Harbor's agent lifecycle and task system. When an agent or task needs desktop automation, a session is allocated automatically or by name.

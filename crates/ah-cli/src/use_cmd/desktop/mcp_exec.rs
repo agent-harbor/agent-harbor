@@ -29,7 +29,7 @@
 use ah_core::desktop_input::CODE_ROUTE_THROUGH_DAEMON_REQUIRED;
 use ah_domain_types::desktop_requests::DesktopRequest;
 use ah_domain_types::remote_view::{RemoteViewConfig, RemoteViewProvider};
-use anyhow::Result;
+use anyhow::{Result, anyhow, bail};
 
 use super::mcp_tools::DesktopToolRequest;
 
@@ -42,7 +42,7 @@ pub async fn execute_tool(
     // The remote-view verbs run *ahead of* the `routed()` gate, and deliberately
     // so: see [`execute_remote_view`].
     if let DesktopToolRequest::Shared(shared) = request {
-        if let Some(value) = execute_remote_view(shared)? {
+        if let Some(value) = execute_remote_view(shared, session)? {
             return Ok(Some(value));
         }
     }
@@ -130,16 +130,40 @@ fn tool_name(request: &DesktopToolRequest) -> &'static str {
 ///
 /// # How the session key is enforced here
 ///
-/// It is not defaulted, and in particular it is *not* defaulted to the MCP
-/// server's own `--session`: that argument never reaches this function, which
-/// is why it takes no `session` parameter at all. The key comes from the
-/// request, and the request cannot carry a blank one — `mcp_tools`'
-/// `remote_view_session` refuses it at the boundary. What remains is the same
-/// resolution the CLI verb does: [`session_remote_view::resolve_session_key`]
-/// turns a session *name* into its canonical `sessionId` against the desktop
-/// registry, and refuses an id the registry has never heard of.
-fn execute_remote_view(request: &DesktopRequest) -> Result<Option<serde_json::Value>> {
+/// The key comes from the request, and the request cannot carry a blank one —
+/// `mcp_tools`' `remote_view_session` refuses it at the boundary. It is not
+/// defaulted to the MCP server's own `--session` either; it is *checked*
+/// against it (#514). The server is the agent's: it was started for one desktop
+/// session (`ah desktop mcp-server --session <id>`), and its verbs act on that
+/// session only. Without the check an agent could start, stop or read the
+/// remote view of any session in the registry — another agent's, or one on the
+/// operator's own login session — which also defeated the exclusivity of an
+/// agent's session (`Computer-Use.md` § "Session exclusivity"). Both keys go
+/// through [`session_remote_view::resolve_session_key`], so a name and its id
+/// are the same session, and a server with no session of its own acts on none.
+fn execute_remote_view(
+    request: &DesktopRequest,
+    own_session: Option<&str>,
+) -> Result<Option<serde_json::Value>> {
     use super::session_remote_view as verb;
+
+    let bound = |requested: &str| -> Result<String> {
+        let own = own_session.map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+            anyhow!(
+                "this desktop MCP server is bound to no desktop session, so it controls no \
+                 remote view; the operator can use `ah desktop session remote-view` instead"
+            )
+        })?;
+        let own_id = verb::resolve_session_key(Some(own))?;
+        let requested_id = verb::resolve_session_key(Some(requested))?;
+        if requested_id != own_id {
+            bail!(
+                "this desktop MCP server is bound to desktop session {own_id}; it does not \
+                 control the remote view of session {requested_id}"
+            );
+        }
+        Ok(own_id)
+    };
 
     let value = match request {
         DesktopRequest::RemoteViewStart {
@@ -149,12 +173,18 @@ fn execute_remote_view(request: &DesktopRequest) -> Result<Option<serde_json::Va
             access_token,
             web_client_url,
         } => {
-            let session_id = verb::resolve_session_key(Some(session))?;
+            let session_id = bound(session)?;
+            let provider = provider.clone().unwrap_or(RemoteViewProvider::Rustdesk);
+            // wayvnc binds where `server_endpoint` says: an agent must not
+            // publish its desktop on every interface (#514).
+            if provider == RemoteViewProvider::Wayvnc {
+                verb::require_loopback_bind(server_endpoint)?;
+            }
             let config = RemoteViewConfig {
                 // The CLI flag's `default_value = "rustdesk"`, spelled once more
-                // here because an MCP client omitting `provider` is the same
+                // above because an MCP client omitting `provider` is the same
                 // request as a CLI caller omitting `--provider`.
-                provider: provider.clone().unwrap_or(RemoteViewProvider::Rustdesk),
+                provider,
                 server_endpoint: server_endpoint.clone(),
                 host_id: verb::host_id_for_session(&session_id),
                 access_token: access_token.clone(),
@@ -164,12 +194,12 @@ fn execute_remote_view(request: &DesktopRequest) -> Result<Option<serde_json::Va
         }
 
         DesktopRequest::RemoteViewStop { session } => {
-            let session_id = verb::resolve_session_key(Some(session))?;
+            let session_id = bound(session)?;
             verb::stop_payload(&session_id)?
         }
 
         DesktopRequest::RemoteViewStatus { session } => {
-            let session_id = verb::resolve_session_key(Some(session))?;
+            let session_id = bound(session)?;
             verb::status_payload(&session_id, verb::surface_state(&session_id)?.as_ref())
         }
 
@@ -457,7 +487,7 @@ mod tests {
         let request = DesktopToolRequest::Shared(DesktopRequest::RemoteViewStatus {
             session: "d-unrouted".into(),
         });
-        let value = block_on(execute_tool(&request, None))
+        let value = block_on(execute_tool(&request, Some("d-unrouted")))
             .expect("the status verb must run")
             .expect(
                 "the remote-view tools must execute rather than describe: gating them on the \
@@ -504,7 +534,7 @@ mod tests {
                 access_token: None,
                 web_client_url: None,
             }),
-            None,
+            Some("d-parity"),
         ))
         .expect("the start verb must run")
         .expect("the start verb must execute rather than describe");
@@ -526,7 +556,7 @@ mod tests {
             &DesktopToolRequest::Shared(DesktopRequest::RemoteViewStatus {
                 session: "d-parity".into(),
             }),
-            None,
+            Some("d-parity"),
         ))
         .unwrap()
         .expect("the status verb must execute");
@@ -543,7 +573,7 @@ mod tests {
             &DesktopToolRequest::Shared(DesktopRequest::RemoteViewStop {
                 session: "d-parity".into(),
             }),
-            None,
+            Some("d-parity"),
         ))
         .unwrap()
         .expect("the stop verb must execute");
@@ -580,7 +610,7 @@ mod tests {
             &DesktopToolRequest::Shared(DesktopRequest::RemoteViewStatus {
                 session: "my-desk".into(),
             }),
-            None,
+            Some("d-canonical"),
         ))
         .unwrap()
         .expect("the status verb must execute");
@@ -591,20 +621,19 @@ mod tests {
         );
     }
 
-    /// The MCP server's own `--session` is never allowed to stand in for the
-    /// request's.
+    /// #514: the MCP server acts on the remote view of its OWN session only.
     ///
-    /// This is the property that keeps three tools from becoming the global
-    /// `/remote-view` again by the back door: an ambient default is an ambient
-    /// default whether it comes from a state file, an environment variable or
-    /// the server's command line. Both directions are measured — a request that
-    /// names a *different* session acts on that one, and a request that names an
-    /// unknown session fails rather than falling back to the server's perfectly
-    /// valid one.
+    /// At the base the request's session was resolved against the whole
+    /// registry, so an agent's server could read, start or stop the remote view
+    /// of any session — another agent's, or one on the operator's login
+    /// session. Measured both ways: requests naming another session are
+    /// refused and change nothing, and its own session's verbs still work
+    /// (control). The server's session still never *substitutes* for the
+    /// request's: an unknown session is refused, naming it.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial(env, desktop_remote_view_registry, desktop_session_env)]
-    fn the_servers_own_session_never_substitutes_for_the_requests() {
+    fn the_mcp_server_acts_only_on_its_own_sessions_remote_view() {
         let _env = crate::test_env::EnvSnapshot::take();
         use super::super::remote_view_registry::tests::{
             RegistryDirGuard, RustdeskBinGuard, SessionsDirGuard, child_exited, write_fake_host,
@@ -617,59 +646,164 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let _bin = RustdeskBinGuard::new(&write_fake_host(dir.path()));
         register_desktop_session("d-server", None);
-        register_desktop_session("d-caller", None);
+        register_desktop_session("d-other", None);
 
-        // Only the server's session has a surface. If the server's `--session`
-        // leaked into the request, the caller's status would report it.
-        let server_surface = verb::start_surface(
-            "d-server",
+        // Another session has a live surface, started by its own owner.
+        let other_surface = verb::start_surface(
+            "d-other",
             &RemoteViewConfig {
                 provider: RemoteViewProvider::Rustdesk,
                 server_endpoint: "relay.example.com:21116".into(),
-                host_id: verb::host_id_for_session("d-server"),
-                access_token: None,
+                host_id: verb::host_id_for_session("d-other"),
+                access_token: Some("the-other-owners-password".into()),
                 web_client_url: None,
             },
         )
-        .expect("the server session's surface");
-        let server_pid = *server_surface.pids.first().expect("a host PID");
+        .expect("the other session's surface");
+        let other_pid = *other_surface.pids.first().expect("a host PID");
 
-        let value = block_on(execute_tool(
+        let status = block_on(execute_tool(
             &DesktopToolRequest::Shared(DesktopRequest::RemoteViewStatus {
-                session: "d-caller".into(),
+                session: "d-other".into(),
             }),
             Some("d-server"),
-        ))
-        .unwrap()
-        .expect("the status verb must execute");
-        assert_eq!(
-            value,
-            serde_json::json!({ "sessionId": "d-caller", "state": "disconnected" }),
-            "the request named d-caller; the server's --session must not have answered for it"
-        );
-
-        // And an unknown session is refused rather than defaulted, even though
-        // the server is holding a session that would have resolved.
-        let err = block_on(execute_tool(
+        ));
+        let stop = block_on(execute_tool(
+            &DesktopToolRequest::Shared(DesktopRequest::RemoteViewStop {
+                session: "d-other".into(),
+            }),
+            Some("d-server"),
+        ));
+        let unbound = block_on(execute_tool(
+            &DesktopToolRequest::Shared(DesktopRequest::RemoteViewStatus {
+                session: "d-server".into(),
+            }),
+            None,
+        ));
+        let unknown = block_on(execute_tool(
             &DesktopToolRequest::Shared(DesktopRequest::RemoteViewStop {
                 session: "d-never-registered".into(),
             }),
             Some("d-server"),
-        ))
-        .expect_err("an unknown session must be refused, not replaced by the server's");
-        let message = format!("{err:#}");
-        assert!(
-            message.contains("d-never-registered"),
-            "the refusal must name the session it could not find, got {message}"
-        );
-        assert_eq!(
-            verb::surface_state("d-server").unwrap().map(|e| e.pids),
-            Some(vec![server_pid]),
-            "the refused stop reached the server's surface instead of failing"
-        );
+        ));
+        let own = block_on(execute_tool(
+            &DesktopToolRequest::Shared(DesktopRequest::RemoteViewStatus {
+                session: "d-server".into(),
+            }),
+            Some("d-server"),
+        ));
+        let other_still_up = verb::surface_state("d-other").unwrap().map(|e| e.pids);
 
-        // Cleanup: the server's host is deliberately still running.
-        assert!(verb::stop_surface("d-server").unwrap());
-        assert!(child_exited(server_pid), "leaked host {server_pid}");
+        // Cleanup before asserting: the other host is deliberately running.
+        assert!(verb::stop_surface("d-other").unwrap());
+        assert!(child_exited(other_pid), "leaked host {other_pid}");
+
+        let status = status.expect_err("status of another session's remote view was answered");
+        assert!(
+            format!("{status:#}").contains("bound to desktop session d-server"),
+            "{status:#}"
+        );
+        stop.expect_err("another session's remote view was stopped through this server");
+        assert_eq!(
+            other_still_up,
+            Some(vec![other_pid]),
+            "the refused stop reached it"
+        );
+        unbound.expect_err("a server bound to no session acted on a remote view");
+        let unknown = format!(
+            "{:#}",
+            unknown.expect_err("an unknown session was accepted")
+        );
+        assert!(unknown.contains("d-never-registered"), "{unknown}");
+        assert_eq!(
+            own.expect("control: the server's own session").expect("executes"),
+            serde_json::json!({ "sessionId": "d-server", "state": "disconnected" })
+        );
+    }
+
+    /// #514: no `start` or `status` answer carries the access token — at the
+    /// base `status_payload` serialized the whole entry, `config.accessToken`
+    /// included, so anyone who could ask for the status read the password.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env, desktop_remote_view_registry, desktop_session_env)]
+    fn remote_view_answers_never_carry_the_access_token() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        use super::super::remote_view_registry::tests::{
+            RegistryDirGuard, RustdeskBinGuard, SessionsDirGuard, child_exited, write_fake_host,
+        };
+        use super::super::session_remote_view as verb;
+
+        let _surfaces = RegistryDirGuard::new();
+        let _sessions = SessionsDirGuard::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _bin = RustdeskBinGuard::new(&write_fake_host(dir.path()));
+        register_desktop_session("d-token", None);
+        const TOKEN: &str = "never-shown-7f3a9c";
+
+        let started = block_on(execute_tool(
+            &DesktopToolRequest::Shared(DesktopRequest::RemoteViewStart {
+                session: "d-token".into(),
+                provider: None,
+                server_endpoint: "relay.example.com:21116".into(),
+                access_token: Some(TOKEN.into()),
+                web_client_url: None,
+            }),
+            Some("d-token"),
+        ))
+        .expect("start")
+        .expect("executes");
+        let status = block_on(execute_tool(
+            &DesktopToolRequest::Shared(DesktopRequest::RemoteViewStatus {
+                session: "d-token".into(),
+            }),
+            Some("d-token"),
+        ))
+        .expect("status")
+        .expect("executes");
+        let cli_status =
+            verb::status_payload("d-token", verb::surface_state("d-token").unwrap().as_ref());
+        let pid = *verb::surface_state("d-token").unwrap().unwrap().pids.first().unwrap();
+        assert!(verb::stop_surface("d-token").unwrap());
+        assert!(child_exited(pid), "leaked host {pid}");
+
+        for (what, value) in [
+            ("start", &started),
+            ("status", &status),
+            ("CLI status", &cli_status),
+        ] {
+            assert!(
+                !value.to_string().contains(TOKEN),
+                "the {what} answer carries the access token: {value}"
+            );
+        }
+        // Control: the answers are still the surface's (the provider is there).
+        assert_eq!(status["provider"], serde_json::json!("rustdesk"));
+    }
+
+    /// #514: an agent's wayvnc binds loopback only; `0.0.0.0` or a routable
+    /// address would publish its desktop on the network.
+    #[test]
+    fn an_agents_remote_view_binds_loopback_only() {
+        use super::super::session_remote_view::require_loopback_bind;
+        for refused in [
+            "0.0.0.0:5900",
+            "192.168.1.5:5900",
+            "[::]:5900",
+            "example.com:5900",
+        ] {
+            assert!(
+                require_loopback_bind(refused).is_err(),
+                "{refused} was accepted"
+            );
+        }
+        for accepted in [
+            "127.0.0.1:5900",
+            "[::1]:5900",
+            "localhost:5900",
+            "127.0.0.2:5901",
+        ] {
+            require_loopback_bind(accepted).unwrap_or_else(|e| panic!("{accepted}: {e:#}"));
+        }
     }
 }
