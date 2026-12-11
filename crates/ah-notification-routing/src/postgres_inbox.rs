@@ -27,8 +27,9 @@ use crate::model::{
     NotificationPayload, NotificationRecipient, NotificationState, ResponsePayload,
 };
 use crate::store::{
-    DEFAULT_LIST_LIMIT, ListNotificationsFilters, RawDelivery, RawNotification, StoreError,
-    TERMINAL_NOTIFICATION_STATES, kind_matcher_matches, notification_kind_as_str, urgency_as_str,
+    DEFAULT_LIST_LIMIT, DeliveryStateChange, DeliveryTransition, ListNotificationsFilters,
+    RawDelivery, RawNotification, StoreError, TERMINAL_NOTIFICATION_STATES, kind_matcher_matches,
+    notification_kind_as_str, urgency_as_str,
 };
 use chrono::{DateTime, Utc};
 use sqlx::Row;
@@ -262,71 +263,50 @@ pub(crate) async fn insert_delivery(pool: &PgPool, delivery: &Delivery) -> Resul
 }
 
 /// The PostgreSQL half of `NotificationStore::update_delivery_state`: the same
-/// derivation of `attempts`, `delivered_at`, `responded_at` and the response
-/// blob, with the row locked for the read-modify-write.
+/// compare-and-set, one `UPDATE` whose `WHERE` admits only the states the move
+/// is allowed from, binding the same [`DeliveryStateChange`]. Under
+/// PostgreSQL's row locking a concurrent update of the row is waited for and
+/// the `WHERE` is evaluated again on the row it wrote, so the first writer to
+/// make the delivery terminal wins here as on SQLite.
 pub(crate) async fn update_delivery_state(
     pool: &PgPool,
     delivery_id: DeliveryId,
     new_state: DeliveryState,
     response: Option<&ResponsePayload>,
-) -> Result<(), StoreError> {
-    let now = Utc::now();
-    let mut tx = pool.begin().await?;
-    let row = sqlx::query("SELECT * FROM notification_deliveries WHERE id = $1 FOR UPDATE")
-        .bind(delivery_id.to_string())
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(StoreError::DeliveryNotFound(delivery_id))?;
-    let attempts: i64 = row.get("attempts");
-    let prev_state_str: String = row.get("state");
-    let prev_state =
-        DeliveryState::from_str_db(&prev_state_str).ok_or_else(|| StoreError::UnknownEnum {
-            column: "notification_deliveries.state",
-            value: prev_state_str.clone(),
-        })?;
-    let bump_attempts = matches!(new_state, DeliveryState::Delivering)
-        && !matches!(prev_state, DeliveryState::Delivering);
-    let new_attempts = if bump_attempts {
-        attempts + 1
-    } else {
-        attempts
-    };
-    let delivered_at: Option<String> = match new_state {
-        DeliveryState::Delivered | DeliveryState::Acknowledged | DeliveryState::Responded => {
-            let prev: Option<String> = row.get("delivered_at");
-            Some(prev.unwrap_or_else(|| now.to_rfc3339()))
-        }
-        _ => row.get("delivered_at"),
-    };
-    let responded_at: Option<String> = match new_state {
-        DeliveryState::Responded | DeliveryState::Acknowledged => Some(now.to_rfc3339()),
-        _ => row.get("responded_at"),
-    };
-    let response_blob: Option<Vec<u8>> = match (new_state, response) {
-        (DeliveryState::Responded, Some(payload)) => Some(
-            serde_json::to_vec(payload).map_err(|e| StoreError::Blob(format!("response: {e}")))?,
-        ),
-        _ => row.get("response_payload"),
-    };
-    sqlx::query(
+) -> Result<DeliveryTransition, StoreError> {
+    let change = DeliveryStateChange::new(new_state, response)?;
+    let written = sqlx::query(&format!(
         r#"
         UPDATE notification_deliveries
-        SET state = $1, attempts = $2, last_attempt_at = $3,
-            delivered_at = $4, responded_at = $5, response_payload = $6
-        WHERE id = $7
+        SET state = $1,
+            attempts = attempts + CASE WHEN state = 'delivering' THEN 0 ELSE $2 END,
+            last_attempt_at = $3,
+            delivered_at = COALESCE(delivered_at, $4),
+            responded_at = COALESCE($5, responded_at),
+            response_payload = COALESCE($6, response_payload)
+        WHERE id = $7 AND state IN ({allowed_from})
         "#,
-    )
+        allowed_from = change.allowed_from_sql,
+    ))
     .bind(new_state.as_str())
-    .bind(new_attempts)
-    .bind(now.to_rfc3339())
-    .bind(delivered_at)
-    .bind(responded_at)
-    .bind(response_blob)
+    .bind(change.attempts_bump)
+    .bind(&change.now)
+    .bind(&change.delivered_at)
+    .bind(&change.responded_at)
+    .bind(&change.response_blob)
     .bind(delivery_id.to_string())
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(())
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if written > 0 {
+        return Ok(DeliveryTransition::Applied);
+    }
+    let current: Option<String> =
+        sqlx::query_scalar("SELECT state FROM notification_deliveries WHERE id = $1")
+            .bind(delivery_id.to_string())
+            .fetch_optional(pool)
+            .await?;
+    DeliveryStateChange::refused(delivery_id, current)
 }
 
 pub(crate) async fn set_delivery_external_ref(

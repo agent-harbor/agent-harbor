@@ -248,8 +248,8 @@ pub use state_machine::{
     notification_transition_allowed,
 };
 pub use store::{
-    DEFAULT_LIST_LIMIT, EscalationRow, ListNotificationsFilters, ListRoutesFilter,
-    MIGRATION_0002_SQL, NewPushSubscription, NotificationStore, PushRegistration, PushSubscription,
-    StoreError,
+    DEFAULT_LIST_LIMIT, DeliveryTransition, EscalationRow, ListNotificationsFilters,
+    ListRoutesFilter, MIGRATION_0002_SQL, NewPushSubscription, NotificationStore, PushRegistration,
+    PushSubscription, StoreError,
 };
 pub use store::{NewSourceToken, SourceToken, SourceTokenCreation};

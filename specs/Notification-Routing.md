@@ -602,6 +602,18 @@ pub enum DeliveryState {
 }
 ```
 
+A terminal delivery state (`acknowledged`, `responded`, `failed`,
+`superseded`, `expired`) is final. The store moves a delivery only from a
+state the move is allowed from, checked in the statement that writes it, so
+the first writer to record a terminal state wins: an acknowledgement made
+while a sink is still delivering the notification stays when the sink
+answers, and neither the TTL reaper nor a retraction overwrites an answer
+recorded after it read the delivery. The one move out of a terminal state is
+`acknowledged` → `responded` (a notification that expects a response still
+awaits it once acknowledged). Recording again the state a delivery is
+already in moves it nowhere: it is applied, and a `responded` delivery keeps
+the later response.
+
 ### Retraction semantics
 
 On first `Responded` of a `Notification` with `expect_response=true`:

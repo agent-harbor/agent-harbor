@@ -36,7 +36,7 @@ use crate::resolver::{ResolverError, RouteResolver};
 use crate::sink::{Sink, SinkError, SinkRegistry};
 use crate::sinks::WEBUI_INBOX_SINK_ID;
 use crate::state_machine::is_terminal_delivery;
-use crate::store::{NotificationStore, StoreError};
+use crate::store::{DeliveryTransition, NotificationStore, StoreError};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
@@ -469,9 +469,7 @@ impl BasicNotificationRouter {
             let delivery = self.store.create_delivery(notif.id, sink.sink_id()).await?;
             // Transition to Delivering before calling the sink so the
             // attempts counter advances.
-            self.store
-                .update_delivery_state(delivery.id, DeliveryState::Delivering, None)
-                .await?;
+            advance_delivery(&self.store, &delivery, DeliveryState::Delivering).await?;
             // A person-answered request's secret goes to the inbox only.
             let for_sink = crate::person_answer::notification_for_sink(&notif, sink.sink_id());
             match sink.deliver(&for_sink, &delivery, &sink_config).await {
@@ -479,9 +477,7 @@ impl BasicNotificationRouter {
                     self.store
                         .set_delivery_external_ref(delivery.id, receipt.external_ref.as_deref())
                         .await?;
-                    self.store
-                        .update_delivery_state(delivery.id, DeliveryState::Delivered, None)
-                        .await?;
+                    advance_delivery(&self.store, &delivery, DeliveryState::Delivered).await?;
                     any_success = true;
                     // A.7: webhook sinks may return a synchronous
                     // `ResponsePayload` in the receipt's
@@ -506,14 +502,12 @@ impl BasicNotificationRouter {
                         "sink delivery failed",
                     );
                     let _ = self.store.set_delivery_last_error(delivery.id, Some(&msg)).await;
-                    let _ = self
-                        .store
-                        .update_delivery_state(
-                            delivery.id,
-                            classify_sink_error_to_state(&err),
-                            None,
-                        )
-                        .await;
+                    let _ = advance_delivery(
+                        &self.store,
+                        &delivery,
+                        classify_sink_error_to_state(&err),
+                    )
+                    .await;
                     errors.push(format!("{}: {}", sink.sink_id(), msg));
                 }
             }
@@ -748,9 +742,7 @@ impl BasicNotificationRouter {
         let mut errors: Vec<String> = Vec::new();
         for (sink, sink_config) in pairs {
             let delivery = self.store.create_delivery(notif.id, sink.sink_id()).await?;
-            self.store
-                .update_delivery_state(delivery.id, DeliveryState::Delivering, None)
-                .await?;
+            advance_delivery(&self.store, &delivery, DeliveryState::Delivering).await?;
             // A person-answered request's secret goes to the inbox only.
             let for_sink = crate::person_answer::notification_for_sink(notif, sink.sink_id());
             match sink.deliver(&for_sink, &delivery, &sink_config).await {
@@ -758,22 +750,18 @@ impl BasicNotificationRouter {
                     self.store
                         .set_delivery_external_ref(delivery.id, receipt.external_ref.as_deref())
                         .await?;
-                    self.store
-                        .update_delivery_state(delivery.id, DeliveryState::Delivered, None)
-                        .await?;
+                    advance_delivery(&self.store, &delivery, DeliveryState::Delivered).await?;
                     any_success = true;
                 }
                 Err(err) => {
                     let msg = err.to_string();
                     let _ = self.store.set_delivery_last_error(delivery.id, Some(&msg)).await;
-                    let _ = self
-                        .store
-                        .update_delivery_state(
-                            delivery.id,
-                            classify_sink_error_to_state(&err),
-                            None,
-                        )
-                        .await;
+                    let _ = advance_delivery(
+                        &self.store,
+                        &delivery,
+                        classify_sink_error_to_state(&err),
+                    )
+                    .await;
                     errors.push(format!("{}: {}", sink.sink_id(), msg));
                 }
             }
@@ -927,6 +915,38 @@ fn classify_sink_error_to_state(err: &SinkError) -> DeliveryState {
     }
 }
 
+/// The router's own move of a delivery around a sink call: `delivering`
+/// before it, then `delivered` or the classified failure after it.
+///
+/// The store's move is a compare-and-set
+/// ([`NotificationStore::update_delivery_state`]), and a refusal is not an
+/// error: the delivery was made terminal meanwhile by a writer the router does
+/// not wait for (its recipient acknowledged or answered it, which the inbox
+/// allows from the moment the notification is stored; a sibling's response
+/// superseded it; or it expired), and that state is the one to keep
+/// (`specs/Public/Notification-Routing.md` § "Inbox State Machine"). The sink
+/// is still called and its answer still counts for the parent notification,
+/// as before.
+async fn advance_delivery(
+    store: &NotificationStore,
+    delivery: &Delivery,
+    to: DeliveryState,
+) -> Result<(), StoreError> {
+    if let DeliveryTransition::Refused { current } =
+        store.update_delivery_state(delivery.id, to, None).await?
+    {
+        tracing::debug!(
+            delivery_id = %delivery.id,
+            notification_id = %delivery.notification_id,
+            sink_id = %delivery.sink_id,
+            refused = to.as_str(),
+            kept = current.as_str(),
+            "the delivery became terminal during its delivery; its state is kept",
+        );
+    }
+    Ok(())
+}
+
 /// Deliver one notification to one more sink after publish: the next
 /// target of a reach-order walk, or a failover hop (A.10b,
 /// `crate::escalation`). The same delivery bookkeeping the publish loop
@@ -940,16 +960,14 @@ pub(crate) async fn deliver_to_sink(
     sink_config: &serde_json::Value,
 ) -> Result<bool, StoreError> {
     let delivery = store.create_delivery(notif.id, sink.sink_id()).await?;
-    store
-        .update_delivery_state(delivery.id, DeliveryState::Delivering, None)
-        .await?;
+    advance_delivery(store, &delivery, DeliveryState::Delivering).await?;
     let for_sink = crate::person_answer::notification_for_sink(notif, sink.sink_id());
     match sink.deliver(&for_sink, &delivery, sink_config).await {
         Ok(receipt) => {
             store
                 .set_delivery_external_ref(delivery.id, receipt.external_ref.as_deref())
                 .await?;
-            store.update_delivery_state(delivery.id, DeliveryState::Delivered, None).await?;
+            advance_delivery(store, &delivery, DeliveryState::Delivered).await?;
             Ok(true)
         }
         Err(err) => {
@@ -961,9 +979,7 @@ pub(crate) async fn deliver_to_sink(
                 "escalated delivery failed",
             );
             let _ = store.set_delivery_last_error(delivery.id, Some(&msg)).await;
-            let _ = store
-                .update_delivery_state(delivery.id, classify_sink_error_to_state(&err), None)
-                .await;
+            let _ = advance_delivery(store, &delivery, classify_sink_error_to_state(&err)).await;
             Ok(false)
         }
     }
@@ -1121,26 +1137,19 @@ pub(crate) async fn record_response_unchecked(
         return Ok(None);
     }
 
-    let deliveries = store.list_deliveries(notification_id).await?;
-    let target: Option<Delivery> = match sink_id_hint {
-        Some(hint) => deliveries
-            .iter()
-            .find(|d| d.sink_id == hint && !is_terminal_delivery(d.state))
-            .or_else(|| deliveries.iter().find(|d| d.sink_id == hint))
-            .cloned(),
-        None => deliveries
-            .iter()
-            .find(|d| matches!(d.state, DeliveryState::Delivered))
-            .or_else(|| deliveries.iter().find(|d| !is_terminal_delivery(d.state)))
-            .cloned(),
-    };
-    let target = target
+    // Transition the responder delivery to Responded + record payload: the
+    // hinted sink's, else the first delivered (or still open) one, passing
+    // over one that became terminal since it was read
+    // (`NotificationStore::move_picked_delivery`).
+    let target = store
+        .move_picked_delivery(
+            notification_id,
+            DeliveryState::Responded,
+            Some(&response),
+            sink_id_hint,
+        )
+        .await?
         .ok_or_else(|| RouterError::Store(StoreError::NotificationNotFound(notification_id)))?;
-
-    // Transition the chosen delivery to Responded + record payload.
-    store
-        .update_delivery_state(target.id, DeliveryState::Responded, Some(&response))
-        .await?;
 
     // Retract siblings (best-effort).
     let _ = retract_siblings(store, registry, &notif, target.id).await;
@@ -1212,28 +1221,19 @@ pub async fn record_level_triggered_response(
         return Ok(None);
     }
 
-    let deliveries = store.list_deliveries(notification_id).await?;
-    let target: Option<Delivery> = match sink_id_hint {
-        Some(hint) => deliveries
-            .iter()
-            .find(|d| d.sink_id == hint && !is_terminal_delivery(d.state))
-            .or_else(|| deliveries.iter().find(|d| d.sink_id == hint))
-            .cloned(),
-        None => deliveries
-            .iter()
-            .find(|d| matches!(d.state, DeliveryState::Delivered))
-            .or_else(|| deliveries.iter().find(|d| !is_terminal_delivery(d.state)))
-            .cloned(),
-    };
-    let target = target
+    // Record the response on the responder delivery (the same choice as
+    // `record_response`). Crucially we do NOT transition the parent
+    // notification — it must persist as the live mirror of the remaining
+    // condition.
+    let target = store
+        .move_picked_delivery(
+            notification_id,
+            DeliveryState::Responded,
+            Some(&response),
+            sink_id_hint,
+        )
+        .await?
         .ok_or_else(|| RouterError::Store(StoreError::NotificationNotFound(notification_id)))?;
-
-    // Record the response on the responder delivery. Crucially we do NOT
-    // transition the parent notification — it must persist as the live
-    // mirror of the remaining condition.
-    store
-        .update_delivery_state(target.id, DeliveryState::Responded, Some(&response))
-        .await?;
 
     let fresh =
         store

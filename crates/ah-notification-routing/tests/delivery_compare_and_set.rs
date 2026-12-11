@@ -26,9 +26,10 @@
 //! without it.
 
 use ah_notification_routing::{
-    BasicNotificationRouter, Delivery, DeliveryReceipt, DeliveryState, NewNotification,
-    Notification, NotificationRouter, NotificationState, NotificationStore, ResponsePayload, Sink,
-    SinkCapabilities, SinkError, SinkKind, SinkRegistry, WEBUI_INBOX_SINK_ID, WebUiInboxSink,
+    BasicNotificationRouter, Delivery, DeliveryReceipt, DeliveryState, DeliveryTransition,
+    NewNotification, Notification, NotificationRouter, NotificationState, NotificationStore,
+    ResponsePayload, Sink, SinkCapabilities, SinkError, SinkKind, SinkRegistry, StoreError,
+    WEBUI_INBOX_SINK_ID, WebUiInboxSink,
 };
 use async_trait::async_trait;
 use std::sync::{Arc, Mutex};
@@ -292,10 +293,15 @@ async fn the_routers_transitions_leave_a_terminal_delivery_as_it_is(backend: Bac
             if later == terminal {
                 continue;
             }
-            let _ = store
+            let outcome = store
                 .update_delivery_state(delivery.id, later, None)
                 .await
                 .expect("a refused move is not an error");
+            assert_eq!(
+                outcome,
+                DeliveryTransition::Refused { current: terminal },
+                "{backend:?}: a move to {later:?} reports the {terminal:?} state that refused it"
+            );
             assert_eq!(
                 store.get_delivery(delivery.id).await.expect("get"),
                 recorded,
@@ -303,6 +309,160 @@ async fn the_routers_transitions_leave_a_terminal_delivery_as_it_is(backend: Bac
             );
         }
     }
+}
+
+/// A delivery stored and acknowledged before the router moved it to
+/// `delivering` (the inbox lists the notification from the moment it is
+/// stored): the router's `delivering` and `delivered` are refused, and no
+/// attempt is counted.
+async fn an_acknowledgement_before_the_router_starts_delivering_is_kept(backend: Backend) {
+    let fixture = store_on(backend).await;
+    let store = &fixture.store;
+    let notif = store.create_notification(ORG, &notification(false)).await.expect("create");
+    let delivery = store.create_delivery(notif.id, WEBUI_INBOX_SINK_ID).await.expect("delivery");
+    store
+        .acknowledge_notification(ORG, notif.id, Some("user-1"), None)
+        .await
+        .expect("acknowledge");
+    let acknowledged = store.get_delivery(delivery.id).await.expect("get");
+    assert_eq!(acknowledged.state, DeliveryState::Acknowledged);
+
+    for later in [DeliveryState::Delivering, DeliveryState::Delivered] {
+        assert_eq!(
+            store.update_delivery_state(delivery.id, later, None).await.expect("move"),
+            DeliveryTransition::Refused {
+                current: DeliveryState::Acknowledged
+            },
+            "{backend:?}: {later:?}"
+        );
+    }
+    let kept = store.get_delivery(delivery.id).await.expect("get");
+    assert_eq!(kept, acknowledged, "{backend:?}: the row is unchanged");
+    assert_eq!(
+        kept.attempts, 0,
+        "{backend:?}: a refused move counts no attempt"
+    );
+}
+
+/// What the compare-and-set reports, and the moves it still makes: the
+/// router's own path, a response after an acknowledgement (a notification that
+/// expects a response still awaits it once acknowledged), and a response
+/// recorded again on a responded delivery, which moves it nowhere and keeps
+/// the later response. An acknowledgement after a response is refused: it
+/// would downgrade the answer. A delivery that does not exist is still an
+/// error.
+async fn the_compare_and_set_reports_what_it_found(backend: Backend) {
+    let fixture = store_on(backend).await;
+    let store = &fixture.store;
+    let notif = store.create_notification(ORG, &notification(true)).await.expect("create");
+    let delivery = store.create_delivery(notif.id, WEBUI_INBOX_SINK_ID).await.expect("delivery");
+    let id = delivery.id;
+    let applied = |outcome: Result<DeliveryTransition, StoreError>, what: &str| {
+        assert_eq!(
+            outcome.expect(what),
+            DeliveryTransition::Applied,
+            "{backend:?}: {what}"
+        );
+    };
+
+    applied(
+        store.update_delivery_state(id, DeliveryState::Delivering, None).await,
+        "pending → delivering",
+    );
+    applied(
+        store.update_delivery_state(id, DeliveryState::Delivering, None).await,
+        "delivering again",
+    );
+    assert_eq!(
+        store.get_delivery(id).await.expect("get").attempts,
+        1,
+        "{backend:?}: only the entry into delivering counts an attempt"
+    );
+    applied(
+        store.update_delivery_state(id, DeliveryState::Delivered, None).await,
+        "delivering → delivered",
+    );
+    let delivered_at = store.get_delivery(id).await.expect("get").delivered_at;
+    assert!(
+        delivered_at.is_some(),
+        "{backend:?}: delivered_at is stamped"
+    );
+
+    store
+        .acknowledge_notification(ORG, notif.id, None, None)
+        .await
+        .expect("acknowledge");
+    let acknowledged = store.get_delivery(id).await.expect("get");
+    assert_eq!(acknowledged.state, DeliveryState::Acknowledged);
+    assert_eq!(
+        acknowledged.delivered_at, delivered_at,
+        "{backend:?}: the first delivered_at is kept"
+    );
+    assert!(acknowledged.responded_at.is_some());
+    for refused in [
+        DeliveryState::Delivered,
+        DeliveryState::Expired,
+        DeliveryState::Superseded,
+    ] {
+        assert_eq!(
+            store.update_delivery_state(id, refused, None).await.expect("move"),
+            DeliveryTransition::Refused {
+                current: DeliveryState::Acknowledged
+            },
+            "{backend:?}: acknowledged → {refused:?}"
+        );
+    }
+
+    let first = ResponsePayload::Selection {
+        choice_id: "pause".to_string(),
+    };
+    applied(
+        store.update_delivery_state(id, DeliveryState::Responded, Some(&first)).await,
+        "acknowledged → responded",
+    );
+    assert_eq!(
+        store.get_delivery(id).await.expect("get").response_payload,
+        Some(first),
+        "{backend:?}: the response is recorded"
+    );
+    let second = ResponsePayload::Selection {
+        choice_id: "stop".to_string(),
+    };
+    applied(
+        store.update_delivery_state(id, DeliveryState::Responded, Some(&second)).await,
+        "responded again",
+    );
+    let responded = store.get_delivery(id).await.expect("get");
+    assert_eq!(
+        responded.response_payload,
+        Some(second),
+        "{backend:?}: the later response replaces the earlier one"
+    );
+    assert_eq!(
+        store
+            .update_delivery_state(id, DeliveryState::Acknowledged, None)
+            .await
+            .expect("move"),
+        DeliveryTransition::Refused {
+            current: DeliveryState::Responded
+        },
+        "{backend:?}: an acknowledgement does not downgrade a response"
+    );
+    assert_eq!(
+        store.get_delivery(id).await.expect("get"),
+        responded,
+        "{backend:?}: the refused acknowledgement wrote nothing"
+    );
+
+    assert!(
+        matches!(
+            store
+                .update_delivery_state(uuid::Uuid::now_v7(), DeliveryState::Delivered, None)
+                .await,
+            Err(StoreError::DeliveryNotFound(_))
+        ),
+        "{backend:?}: a missing delivery is an error, not a refusal"
+    );
 }
 
 /// Each scenario as one test per backend: `sqlite::<scenario>` and
@@ -332,4 +492,6 @@ on_both_backends!(
     the_router_keeps_an_acknowledgement_made_during_delivery,
     the_router_keeps_an_acknowledgement_made_during_a_failed_delivery,
     the_routers_transitions_leave_a_terminal_delivery_as_it_is,
+    an_acknowledgement_before_the_router_starts_delivering_is_kept,
+    the_compare_and_set_reports_what_it_found,
 );

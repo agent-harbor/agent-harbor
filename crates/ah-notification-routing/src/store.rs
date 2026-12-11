@@ -41,6 +41,7 @@ use crate::model::{
     NotificationSource, NotificationState, OwnerScope, ResponsePayload, RouteId, SinkKind, Trust,
     Urgency,
 };
+use crate::state_machine::is_terminal_delivery;
 use chrono::{DateTime, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{ConnectOptions as _, Row, Sqlite, SqlitePool, Transaction};
@@ -93,6 +94,123 @@ pub enum StoreError {
     /// Bubbled up from sqlx.
     #[error(transparent)]
     Db(#[from] sqlx::Error),
+}
+
+/// What [`NotificationStore::update_delivery_state`], a compare-and-set,
+/// did to the delivery.
+///
+/// A refusal is not an error: it is how a writer that read the delivery before
+/// another writer made it terminal learns that it lost (the router finishing a
+/// delivery its recipient acknowledged meanwhile, or the reaper expiring a
+/// delivery that was just answered). The state that refused the move is the
+/// one to keep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryTransition {
+    /// The delivery was in a state the move is allowed from, and is now in
+    /// the new state.
+    Applied,
+    /// The delivery is in `current`, a terminal state the move is not allowed
+    /// from (`crate::state_machine::delivery_state_may_change`), and nothing
+    /// was written.
+    Refused {
+        /// The state the delivery is in.
+        current: DeliveryState,
+    },
+}
+
+/// The values one compare-and-set of a delivery's state writes, derived from
+/// the new state alone, so that each backend applies the move in a single
+/// `UPDATE` against the row as it is when the statement runs: no value is read
+/// first and written back, so a concurrent writer is never overwritten with a
+/// stale row. Both backends bind these into the same statement (SQLite in
+/// [`NotificationStore::update_delivery_state`], PostgreSQL in
+/// `postgres_inbox::update_delivery_state`):
+///
+/// ```sql
+/// SET state = <new state>,
+///     attempts = attempts + CASE WHEN state = 'delivering' THEN 0 ELSE <attempts_bump> END,
+///     last_attempt_at = <now>,
+///     delivered_at = COALESCE(delivered_at, <delivered_at>),
+///     responded_at = COALESCE(<responded_at>, responded_at),
+///     response_payload = COALESCE(<response_blob>, response_payload)
+/// WHERE id = <delivery> AND state IN (<allowed_from_sql>)
+/// ```
+///
+/// Every `SET` expression reads the row's values from before the update, in
+/// both SQLite and PostgreSQL, so `attempts` counts an entry into
+/// `delivering` from another state only, as before.
+pub(crate) struct DeliveryStateChange {
+    /// `1` when the move is into `delivering`, else `0`.
+    pub(crate) attempts_bump: i64,
+    /// The time of the move, RFC 3339: the new `last_attempt_at`.
+    pub(crate) now: String,
+    /// `now` for a move into `delivered`, `acknowledged` or `responded`: kept
+    /// only when the row has no `delivered_at` yet.
+    pub(crate) delivered_at: Option<String>,
+    /// `now` for a move into `acknowledged` or `responded`: it replaces the
+    /// row's `responded_at`.
+    pub(crate) responded_at: Option<String>,
+    /// The JSON bytes of the response, for a move into `responded` that
+    /// carries one: it replaces the row's `response_payload`.
+    pub(crate) response_blob: Option<Vec<u8>>,
+    /// The states the move is allowed from, as the SQL list the
+    /// `state IN (...)` predicate uses. The values are the enum's own
+    /// strings, never caller input.
+    pub(crate) allowed_from_sql: String,
+}
+
+impl DeliveryStateChange {
+    pub(crate) fn new(
+        new_state: DeliveryState,
+        response: Option<&ResponsePayload>,
+    ) -> Result<Self, StoreError> {
+        let now = Utc::now().to_rfc3339();
+        let delivered_at = matches!(
+            new_state,
+            DeliveryState::Delivered | DeliveryState::Acknowledged | DeliveryState::Responded
+        )
+        .then(|| now.clone());
+        let responded_at = matches!(
+            new_state,
+            DeliveryState::Acknowledged | DeliveryState::Responded
+        )
+        .then(|| now.clone());
+        let response_blob = match (new_state, response) {
+            (DeliveryState::Responded, Some(payload)) => Some(
+                serde_json::to_vec(payload)
+                    .map_err(|e| StoreError::Blob(format!("response: {e}")))?,
+            ),
+            _ => None,
+        };
+        let allowed_from_sql = crate::state_machine::delivery_states_that_may_change_to(new_state)
+            .iter()
+            .map(|state| format!("'{}'", state.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Ok(Self {
+            attempts_bump: i64::from(new_state == DeliveryState::Delivering),
+            now,
+            delivered_at,
+            responded_at,
+            response_blob,
+            allowed_from_sql,
+        })
+    }
+
+    /// The outcome of an `UPDATE` that wrote no row, from the delivery's state
+    /// read afterwards: missing, or in a state the move is not allowed from.
+    pub(crate) fn refused(
+        delivery_id: DeliveryId,
+        current: Option<String>,
+    ) -> Result<DeliveryTransition, StoreError> {
+        let current = current.ok_or(StoreError::DeliveryNotFound(delivery_id))?;
+        let current =
+            DeliveryState::from_str_db(&current).ok_or_else(|| StoreError::UnknownEnum {
+                column: "notification_deliveries.state",
+                value: current.clone(),
+            })?;
+        Ok(DeliveryTransition::Refused { current })
+    }
 }
 
 /// Filters for [`NotificationStore::list_routes`].
@@ -1910,21 +2028,30 @@ impl NotificationStore {
         Ok(delivery)
     }
 
-    /// Apply a state-machine transition to a delivery row.  The new
-    /// state is recorded together with a fresh `last_attempt_at` and
-    /// (when terminal-positive) `delivered_at` / `responded_at`.  The
-    /// `attempts` counter is incremented when the transition crosses
-    /// into Delivering or moves out of it.
+    /// Move a delivery to `new_state`, as a compare-and-set: the move applies
+    /// only when the delivery is in a state it is allowed from
+    /// ([`crate::state_machine::delivery_state_may_change`]), checked by the
+    /// `UPDATE` itself. A terminal state is never left (except
+    /// `acknowledged` → `responded`), so the first writer to record one wins:
+    /// the router's `delivered` after a sink answers does not overwrite an
+    /// acknowledgement the recipient made while the sink was delivering.
     ///
-    /// `response` is only honoured when the new state is
-    /// [`DeliveryState::Responded`] (in A.2 we never enter this state;
-    /// included for forward-compat with A.6's `respond` endpoint).
+    /// A move that applies records the new state with a fresh
+    /// `last_attempt_at`; into `delivered`, `acknowledged` or `responded` it
+    /// also stamps `delivered_at` when the row has none; into `acknowledged` or
+    /// `responded` it sets `responded_at`; into `delivering` from another state
+    /// it counts an attempt. `response` is recorded only by a move into
+    /// [`DeliveryState::Responded`].
+    ///
+    /// Returns [`DeliveryTransition::Refused`] with the delivery's state, and
+    /// writes nothing, when the move is not allowed from it;
+    /// [`StoreError::DeliveryNotFound`] when there is no such delivery.
     pub async fn update_delivery_state(
         &self,
         delivery_id: DeliveryId,
         new_state: DeliveryState,
         response: Option<&ResponsePayload>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<DeliveryTransition, StoreError> {
         if let InboxBackend::Postgres(pg) = &self.inbox {
             return crate::postgres_inbox::update_delivery_state(
                 pg,
@@ -1934,69 +2061,39 @@ impl NotificationStore {
             )
             .await;
         }
-        let now = Utc::now();
-        // First fetch the current row so we can derive `attempts`.
-        let row = sqlx::query("SELECT * FROM notification_deliveries WHERE id = ?")
-            .bind(delivery_id.to_string())
-            .fetch_optional(&self.pool)
-            .await?;
-        let row = row.ok_or(StoreError::DeliveryNotFound(delivery_id))?;
-        let attempts: i64 = row.get("attempts");
-        let prev_state_str: String = row.get("state");
-        let prev_state =
-            DeliveryState::from_str_db(&prev_state_str).ok_or_else(|| StoreError::UnknownEnum {
-                column: "notification_deliveries.state",
-                value: prev_state_str.clone(),
-            })?;
-        let bump_attempts = matches!(new_state, DeliveryState::Delivering)
-            && !matches!(prev_state, DeliveryState::Delivering);
-        let new_attempts = if bump_attempts {
-            attempts + 1
-        } else {
-            attempts
-        };
-
-        let delivered_at = match new_state {
-            DeliveryState::Delivered | DeliveryState::Acknowledged | DeliveryState::Responded => {
-                let prev: Option<String> = row.get("delivered_at");
-                Some(prev.unwrap_or_else(|| now.to_rfc3339()))
-            }
-            _ => row.get("delivered_at"),
-        };
-        let responded_at = match new_state {
-            DeliveryState::Responded | DeliveryState::Acknowledged => Some(now.to_rfc3339()),
-            _ => row.get("responded_at"),
-        };
-        let response_blob: Option<Vec<u8>> = match (new_state, response) {
-            (DeliveryState::Responded, Some(payload)) => Some(
-                serde_json::to_vec(payload)
-                    .map_err(|e| StoreError::Blob(format!("response: {e}")))?,
-            ),
-            _ => row.get("response_payload"),
-        };
-
-        sqlx::query(
+        let change = DeliveryStateChange::new(new_state, response)?;
+        let written = sqlx::query(&format!(
             r#"
             UPDATE notification_deliveries
             SET state = ?,
-                attempts = ?,
+                attempts = attempts + CASE WHEN state = 'delivering' THEN 0 ELSE ? END,
                 last_attempt_at = ?,
-                delivered_at = ?,
-                responded_at = ?,
-                response_payload = ?
-            WHERE id = ?
+                delivered_at = COALESCE(delivered_at, ?),
+                responded_at = COALESCE(?, responded_at),
+                response_payload = COALESCE(?, response_payload)
+            WHERE id = ? AND state IN ({allowed_from})
             "#,
-        )
+            allowed_from = change.allowed_from_sql,
+        ))
         .bind(new_state.as_str())
-        .bind(new_attempts)
-        .bind(now.to_rfc3339())
-        .bind(delivered_at)
-        .bind(responded_at)
-        .bind(response_blob)
+        .bind(change.attempts_bump)
+        .bind(&change.now)
+        .bind(&change.delivered_at)
+        .bind(&change.responded_at)
+        .bind(&change.response_blob)
         .bind(delivery_id.to_string())
         .execute(&self.pool)
-        .await?;
-        Ok(())
+        .await?
+        .rows_affected();
+        if written > 0 {
+            return Ok(DeliveryTransition::Applied);
+        }
+        let current: Option<String> =
+            sqlx::query_scalar("SELECT state FROM notification_deliveries WHERE id = ?")
+                .bind(delivery_id.to_string())
+                .fetch_optional(&self.pool)
+                .await?;
+        DeliveryStateChange::refused(delivery_id, current)
     }
 
     /// Record `external_ref` from a `DeliveryReceipt` so subsequent
@@ -2403,12 +2500,80 @@ impl NotificationStore {
         row_to_delivery(&row)
     }
 
+    /// Move one of notification `id`'s deliveries to `to`, recording
+    /// `response` on a move into [`DeliveryState::Responded`]: the delivery
+    /// [`pick_delivery`] chooses for `sink_id_hint` among the deliveries as
+    /// they are now. Returns the delivery moved, or `None` when there is none
+    /// to choose. Shared by the acknowledgement and the two response paths
+    /// (`crate::router::record_response`, `record_level_triggered_response`).
+    ///
+    /// The move is a compare-and-set ([`Self::update_delivery_state`]), and it
+    /// is refused when the chosen delivery is in a terminal state the move is
+    /// not allowed from: one another writer made terminal after the
+    /// deliveries were read (the router's `failed` when its sink fails, the
+    /// reaper's `expired`, a retraction's `superseded`), or one the sink hint
+    /// fell back to. The deliveries are then read again and the choice is made
+    /// among the others, so the acknowledgement or the response is recorded
+    /// on a delivery that can take it, if one is left, rather than on none.
+    pub(crate) async fn move_picked_delivery(
+        &self,
+        id: NotificationId,
+        to: DeliveryState,
+        response: Option<&ResponsePayload>,
+        sink_id_hint: Option<&str>,
+    ) -> Result<Option<Delivery>, StoreError> {
+        let deliveries = self.list_deliveries(id).await?;
+        self.move_picked_delivery_from(deliveries, id, to, response, sink_id_hint).await
+    }
+
+    /// [`Self::move_picked_delivery`], choosing first among `deliveries`, a
+    /// read of the notification's deliveries that may already be out of date
+    /// (the tests pass one taken before another writer moved a delivery).
+    async fn move_picked_delivery_from(
+        &self,
+        mut deliveries: Vec<Delivery>,
+        id: NotificationId,
+        to: DeliveryState,
+        response: Option<&ResponsePayload>,
+        sink_id_hint: Option<&str>,
+    ) -> Result<Option<Delivery>, StoreError> {
+        // A refused delivery is in a terminal state that does not lead to
+        // `to`, and terminal states are final, so it is never chosen again:
+        // every round moves one delivery or rules one out.
+        let mut refused: Vec<DeliveryId> = Vec::new();
+        loop {
+            deliveries.retain(|d| !refused.contains(&d.id));
+            let Some(target) = pick_delivery(&deliveries, sink_id_hint) else {
+                return Ok(None);
+            };
+            match self.update_delivery_state(target.id, to, response).await? {
+                DeliveryTransition::Applied => return Ok(Some(target)),
+                DeliveryTransition::Refused { current } => {
+                    tracing::debug!(
+                        delivery_id = %target.id,
+                        notification_id = %id,
+                        refused = to.as_str(),
+                        kept = current.as_str(),
+                        "the chosen delivery's terminal state refuses the move; choosing again",
+                    );
+                    refused.push(target.id);
+                    deliveries = self.list_deliveries(id).await?;
+                }
+            }
+        }
+    }
+
     /// Acknowledge a notification on behalf of the recipient.
     ///
     /// Per the spec § "Inbox State Machine":
-    ///   * The delivery matching `sink_id_hint` (or the first non-terminal
-    ///     delivery when no hint is supplied) transitions to
-    ///     [`DeliveryState::Acknowledged`].
+    ///   * The delivery matching `sink_id_hint` (or, with no hint, the first
+    ///     `delivered` delivery, else the first one still in flight)
+    ///     transitions to [`DeliveryState::Acknowledged`]
+    ///     ([`Self::move_picked_delivery`]). A terminal delivery is never
+    ///     moved: one that became terminal since it was read is passed over
+    ///     for the next, and with no delivery left to take it (none created
+    ///     yet, or every one terminal) no delivery records the
+    ///     acknowledgement.
     ///   * For a notification with `expect_response = false`, the parent
     ///     transitions to [`NotificationState::Completed`].
     ///   * For `expect_response = true`, the parent stays in
@@ -2435,25 +2600,8 @@ impl NotificationStore {
             .await?
             .ok_or(StoreError::NotificationNotFound(id))?;
 
-        // Pick the delivery to acknowledge: prefer the hinted sink; else
-        // pick the first non-terminal Delivered row.
-        let deliveries = self.list_deliveries(id).await?;
-        let target = match sink_id_hint {
-            Some(hint) => deliveries
-                .iter()
-                .find(|d| d.sink_id == hint && !is_terminal_delivery_state(d.state))
-                .or_else(|| deliveries.iter().find(|d| d.sink_id == hint))
-                .cloned(),
-            None => deliveries
-                .iter()
-                .find(|d| matches!(d.state, DeliveryState::Delivered))
-                .or_else(|| deliveries.iter().find(|d| !is_terminal_delivery_state(d.state)))
-                .cloned(),
-        };
-
-        if let Some(d) = target {
-            self.update_delivery_state(d.id, DeliveryState::Acknowledged, None).await?;
-        }
+        self.move_picked_delivery(id, DeliveryState::Acknowledged, None, sink_id_hint)
+            .await?;
 
         if !notif.expect_response {
             // Synchronous happy path: ack completes the notification.
@@ -2463,18 +2611,27 @@ impl NotificationStore {
     }
 }
 
-/// Whether `state` is a terminal delivery state — see the spec's
-/// "Per-Delivery states" table.  Pulled out so the acknowledge logic
-/// can pick a non-terminal target deterministically.
-fn is_terminal_delivery_state(state: DeliveryState) -> bool {
-    matches!(
-        state,
-        DeliveryState::Acknowledged
-            | DeliveryState::Responded
-            | DeliveryState::Failed
-            | DeliveryState::Superseded
-            | DeliveryState::Expired
-    )
+/// The delivery an acknowledgement or a response is recorded on, among
+/// `deliveries` (in the store's order, oldest first): with a sink hint, that
+/// sink's first delivery still open, else its first delivery in any state;
+/// without one, the first `delivered` delivery, else the first one still in
+/// flight. `None` when there is no such delivery.
+///
+/// A terminal delivery the hint falls back to is still chosen, and the
+/// compare-and-set then refuses the move unless the state machine allows it
+/// (`acknowledged` → `responded`, or the state it is already in).
+fn pick_delivery(deliveries: &[Delivery], sink_id_hint: Option<&str>) -> Option<Delivery> {
+    match sink_id_hint {
+        Some(hint) => deliveries
+            .iter()
+            .find(|d| d.sink_id == hint && !is_terminal_delivery(d.state))
+            .or_else(|| deliveries.iter().find(|d| d.sink_id == hint)),
+        None => deliveries
+            .iter()
+            .find(|d| d.state == DeliveryState::Delivered)
+            .or_else(|| deliveries.iter().find(|d| !is_terminal_delivery(d.state))),
+    }
+    .cloned()
 }
 
 // ============================================================================
@@ -3479,5 +3636,169 @@ mod tests {
             .set_payload_extra("t", notif.id, "k", serde_json::json!("v"))
             .await
             .expect("a later update commits");
+    }
+
+    // ---- Choosing the delivery an acknowledgement or a response lands on ----
+    //
+    // `move_picked_delivery_from` is given a read of the deliveries taken
+    // before another writer made the chosen one terminal: the read an
+    // acknowledgement or a response makes when the router fails that
+    // delivery, or the reaper expires it, before the move is written.
+
+    /// A notification with an open delivery on each of `sinks`, all in
+    /// `delivering`, and the deliveries as read then.
+    async fn notification_delivering_to(
+        store: &NotificationStore,
+        sinks: &[&str],
+    ) -> (NotificationId, Vec<Delivery>) {
+        let notif = store
+            .create_notification(
+                "t",
+                &notification_of_kind(NotificationKind::ErrorEscalation),
+            )
+            .await
+            .expect("create");
+        for sink in sinks {
+            let delivery = store.create_delivery(notif.id, sink).await.expect("delivery");
+            assert_eq!(
+                store
+                    .update_delivery_state(delivery.id, DeliveryState::Delivering, None)
+                    .await
+                    .expect("delivering"),
+                DeliveryTransition::Applied
+            );
+        }
+        let deliveries = store.list_deliveries(notif.id).await.expect("list");
+        assert_eq!(deliveries.len(), sinks.len());
+        (notif.id, deliveries)
+    }
+
+    /// A move given time to loop for ever (a terminal delivery chosen again and
+    /// again) fails the test instead of hanging it.
+    async fn move_picked_from(
+        store: &NotificationStore,
+        stale: Vec<Delivery>,
+        id: NotificationId,
+        to: DeliveryState,
+        response: Option<&ResponsePayload>,
+        sink_id_hint: Option<&str>,
+    ) -> Option<Delivery> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            store.move_picked_delivery_from(stale, id, to, response, sink_id_hint),
+        )
+        .await
+        .expect("the move ends: a refused delivery is not chosen again")
+        .expect("move")
+    }
+
+    /// The delivery chosen from the stale read went terminal: the move is
+    /// refused there and made on the other open delivery instead, and the
+    /// terminal one keeps its state.
+    #[tokio::test]
+    async fn a_chosen_delivery_that_went_terminal_is_passed_over_for_the_next() {
+        let (store, _tmp) = fresh_store().await;
+        let (id, stale) = notification_delivering_to(&store, &["push", "webui_inbox"]).await;
+        let chosen = pick_delivery(&stale, None).expect("an open delivery");
+        let other = stale.iter().find(|d| d.id != chosen.id).expect("a second delivery").clone();
+        assert_eq!(
+            store
+                .update_delivery_state(chosen.id, DeliveryState::Failed, None)
+                .await
+                .expect("fail"),
+            DeliveryTransition::Applied
+        );
+
+        let moved =
+            move_picked_from(&store, stale, id, DeliveryState::Acknowledged, None, None).await;
+
+        assert_eq!(
+            moved.map(|d| d.id),
+            Some(other.id),
+            "the other delivery takes the move"
+        );
+        assert_eq!(
+            store.get_delivery(chosen.id).await.expect("chosen").state,
+            DeliveryState::Failed,
+            "the delivery that went terminal keeps its state"
+        );
+        assert_eq!(
+            store.get_delivery(other.id).await.expect("other").state,
+            DeliveryState::Acknowledged
+        );
+    }
+
+    /// With no delivery left that can take the move there is nothing to
+    /// return and nothing is written, for an acknowledgement and for a
+    /// response alike.
+    #[tokio::test]
+    async fn a_move_with_no_delivery_left_to_take_it_writes_nothing() {
+        let (store, _tmp) = fresh_store().await;
+        let (id, stale) = notification_delivering_to(&store, &["push"]).await;
+        assert_eq!(
+            store
+                .update_delivery_state(stale[0].id, DeliveryState::Failed, None)
+                .await
+                .expect("fail"),
+            DeliveryTransition::Applied
+        );
+        let failed = store.get_delivery(stale[0].id).await.expect("failed");
+        let response = ResponsePayload::Selection {
+            choice_id: "stop".to_string(),
+        };
+
+        for (to, response) in [
+            (DeliveryState::Acknowledged, None),
+            (DeliveryState::Responded, Some(&response)),
+        ] {
+            for hint in [None, Some("push")] {
+                let moved = move_picked_from(&store, stale.clone(), id, to, response, hint).await;
+                assert_eq!(moved, None, "{to:?} with hint {hint:?}");
+            }
+        }
+        assert_eq!(
+            store.get_delivery(failed.id).await.expect("after"),
+            failed,
+            "the failed delivery is left as it is"
+        );
+    }
+
+    /// A hinted move stays on the hinted sink's deliveries, as the choice
+    /// always has: when the one it chose went terminal and that sink has no
+    /// other, nothing is written, not even on another sink's open delivery.
+    #[tokio::test]
+    async fn a_hinted_move_is_not_made_on_another_sinks_delivery() {
+        let (store, _tmp) = fresh_store().await;
+        let (id, stale) = notification_delivering_to(&store, &["push", "webui_inbox"]).await;
+        let push = stale.iter().find(|d| d.sink_id == "push").expect("push").clone();
+        let inbox = stale.iter().find(|d| d.sink_id == "webui_inbox").expect("inbox").clone();
+        assert_eq!(
+            store
+                .update_delivery_state(push.id, DeliveryState::Expired, None)
+                .await
+                .expect("expire"),
+            DeliveryTransition::Applied
+        );
+
+        let moved = move_picked_from(
+            &store,
+            stale,
+            id,
+            DeliveryState::Acknowledged,
+            None,
+            Some("push"),
+        )
+        .await;
+
+        assert_eq!(moved, None);
+        assert_eq!(
+            store.get_delivery(push.id).await.expect("push").state,
+            DeliveryState::Expired
+        );
+        assert_eq!(
+            store.get_delivery(inbox.id).await.expect("inbox").state,
+            DeliveryState::Delivering,
+            "the other sink's delivery is not moved"
+        );
     }
 }

@@ -1050,10 +1050,13 @@ gate of its own.
         that expects no response completes as soon as its sinks deliver it.
         An acknowledgement of any page of the trip, the first or an
         escalation page, stops the escalation. An acknowledgement made
-        before the page's delivery is stored is not recorded on any
-        delivery today, so it does not stop it (a Notification Routing
-        defect,
-        `issues/2026-11-29-an-acknowledgement-before-or-during-a-notifications-delivery-is-lost.org`).
+        while a page is being delivered is kept (a terminal delivery state
+        is final,
+        [Notification Routing § Per-Delivery states](Public/Notification-Routing.md#per-delivery-states)),
+        but one made before the page's delivery is stored is not recorded
+        on any delivery, so it does not stop the escalation: what an
+        acknowledgement of a notification with no delivery yet does is not
+        decided in Notification Routing.
       - _The timer._ The stored creation time of the trip's latest page
         (the notification's `created_at`) plus the setting. Nothing is held
         in memory: a restart neither resets nor loses it, as the
