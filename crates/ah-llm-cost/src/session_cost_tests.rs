@@ -819,3 +819,82 @@ fn cost_choice_parses_its_configuration_spellings() {
     assert_eq!(CostChoice::parse("cheapest"), None);
     assert_eq!(CostChoice::parse(""), None);
 }
+
+/// A provider's own dollars (OpenRouter's `usage.cost`) count in the
+/// session's API-equivalent total with no token split: the ledger keeps them
+/// apart (`SessionCost::provider_reported`), and its by-kind split holds only
+/// the price-table-priced requests' dollars (LRC-AREQ2, "API-equivalent
+/// cost": the provider's own dollars verbatim).
+#[test]
+fn provider_reported_dollars_are_kept_apart_from_the_token_split() {
+    // 1 MTok of Opus 5.5 input: $4 by the price table.
+    let priced = anthropic(
+        "req_01",
+        RequestRole::Main,
+        "claude-opus-5-5",
+        tokens_usage([1_000_000, 0, 0, 0, 0]),
+        (1_000, 2_000),
+    );
+    let reported = UsageRecord {
+        request_id: "gen-01".to_string(),
+        model: "some/unlisted-model".to_string(),
+        usage: Some(normalize_usage(
+            UsageDialect::OpenAiChatCompletions,
+            &json!({"prompt_tokens": 100, "completion_tokens": 10, "cost": 0.012_345}),
+            TokenUsageSource::ProxyResponse,
+        )),
+        provider_host: Some("openrouter.ai".to_string()),
+        ..priced.clone()
+    };
+    let cost = cost_of([priced, reported]);
+    assert!(
+        close(cost.provider_reported(), 0.012_345),
+        "{}",
+        cost.provider_reported()
+    );
+    assert!(close(cost.by_kind().total(), 4.0), "{:?}", cost.by_kind());
+    assert!(close(
+        cost.total(CostChoice::ApiEquivalent).usd,
+        4.0 + 0.012_345
+    ));
+}
+
+/// The figures are partial while some request is counted only from the
+/// agent's transcript, which omits requests, or once a gap marker says
+/// records were lost on their way (`SessionCost::partial`,
+/// `UsageLedger::figures_partial`; LRC-AREQ1: the transcript fallback marks
+/// its figures partial). A proxy's record of the transcript's request
+/// replaces it, and the figures are whole again.
+#[test]
+fn transcript_requests_and_lost_records_make_the_figures_partial() {
+    let proxy = anthropic(
+        "req_01",
+        RequestRole::Main,
+        "claude-opus-5-5",
+        tokens_usage([1_200, 0, 18_000, 0, 900]),
+        (1_000, 9_000),
+    );
+    let seen_by_proxy = anthropic(
+        "req_02",
+        RequestRole::Main,
+        "claude-opus-5-5",
+        tokens_usage([400, 18_000, 3_000, 0, 1_500]),
+        (10_000, 19_000),
+    );
+    let transcript = UsageRecord {
+        source: UsageSource::Transcript,
+        ..seen_by_proxy.clone()
+    };
+    let gap = UsageRecord {
+        request_id: String::new(),
+        role: RequestRole::Auxiliary,
+        usage: None,
+        source: UsageSource::Gap,
+        ..proxy.clone()
+    };
+    assert!(!cost_of([proxy.clone()]).partial());
+    assert!(cost_of([proxy.clone(), transcript.clone()]).partial());
+    // The proxy's record of the transcript's request supersedes it.
+    assert!(!cost_of([proxy.clone(), transcript, seen_by_proxy]).partial());
+    assert!(cost_of([proxy, gap]).partial());
+}

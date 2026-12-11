@@ -669,3 +669,20 @@ fn a_plan_has_one_series_per_class_at_the_row_in_force() {
     // Before the plan's first row took effect, it has no series.
     assert!(series_on("2026-10-29").is_empty());
 }
+
+/// A month is 30.45 days (`MONTH_DAYS`), 730.8 hours, so it holds 146.16
+/// five-hour windows, 33.6 for each week (7 x 24 / 5): the windows a plan
+/// priced by its 5-hour window divides its monthly price by
+/// (`specs/Credentials-Management.md` § Plan cost, "Plan cost of a request":
+/// the account's longest window with an estimate when it has no weekly one,
+/// as Claude Ultra's unverified accounts, whose only row is a 5-hour one).
+#[test]
+fn a_month_holds_146_point_16_five_hour_windows() {
+    let five_hours = windows_per_month("rolling_5h").expect("a fixed length");
+    assert!((five_hours - 146.16).abs() < 1e-9, "{five_hours}");
+    let weekly = windows_per_month("weekly").expect("a fixed length");
+    assert!(
+        (five_hours / weekly - 33.6).abs() < 1e-9,
+        "{five_hours} / {weekly}"
+    );
+}

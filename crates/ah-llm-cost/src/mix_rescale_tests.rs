@@ -161,3 +161,22 @@ fn no_factor_without_the_weights_the_mix_needs() {
     unpriced.model = "claude-not-in-any-table".to_string();
     assert_eq!(request_mix(&unpriced, &table()), None);
 }
+
+/// A mix with no meter units gives no factor, not a factor of 0 or of
+/// infinity (`mix_rescale`: "`None` when no factor can be computed (... a
+/// mix with no meter units)"; the spec's `(D/W)` has no value at `W = 0`).
+/// On a meter that does not count cache reads, a request with no output has
+/// meter units at its own mix but none at a row share of 1, where all its
+/// input is read from the cache; a request whose input was all read from the
+/// cache has none at its own mix.
+#[test]
+fn no_factor_when_a_mix_has_no_meter_units() {
+    let w = weights(5.0, 0.0, Some(1.25));
+    let no_output = request_mix(&record(1_000, 97_000, 2_000, 0), &table()).expect("priced");
+    // Vacuity guard: where the row leaves some input uncached, the same
+    // request is rescaled.
+    assert!(mix_rescale(&[no_output], &w, 0.92).is_some());
+    assert_eq!(mix_rescale(&[no_output], &w, 1.0), None);
+    let all_read = request_mix(&record(0, 100_000, 0, 0), &table()).expect("priced");
+    assert_eq!(mix_rescale(&[all_read], &w, 0.92), None);
+}
