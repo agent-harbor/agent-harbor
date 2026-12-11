@@ -589,10 +589,13 @@ Configuration keys (re-read on every scheduler tick):
   shared clones, one per repository per host
 - `cloud.launch.headroom-floor`, `cloud.launch.session-share` (numbers, defaults `0.05`, `0.003`) -
   The usage floor and the per-session share of the weekly window
+- `cloud.launch.drain-horizon` (duration, default `24h`), `cloud.launch.max-running-per-account`
+  (integer, default 4) - Banked resets expiring within the horizon drain first; the cap on one
+  account's running sessions
 - `cloud.launch.environment` (string, an environment id or name, default none) - The cloud
   environment launched sessions run in (Claude Code's `remote.defaultEnvironmentId`)
 - `cloud.accounts.<label>` (table `{claude-config-dir, limits-account, headroom-floor,
-session-share, environment}`) - One account the launcher may use, its config dir and its overrides
+session-share, max-running, environment, browser-profile}`) - One account the launcher may use, its config dir and its overrides
   - **Sources**: Configuration.md §"`[cloud]` Section", 3rd-Party-Agents/Claude-Code-Web.md
     §"Design: preflight, launcher and depletion policy (CLD-M3)"
 

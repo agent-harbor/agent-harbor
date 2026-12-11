@@ -1,0 +1,66 @@
+#+TITLE: The release signing key must move to the agenix-sealed key with a transition, because installed hosts trust only the previous key
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ daf6460d2bc (=origin/agents=); infra @ 86c73a8 (=origin/live=); the repository secrets of agent-harbor/agent-harbor, listed 2026-12-10
+  :area: =.github/workflows/release.yml= (=build-and-upload-repos=); =scripts/build-apt-repo.sh=, =scripts/build-yum-repo.sh=, =scripts/build-arch-repo.sh=; =install/install-native.sh= (step 4); infra =bootstrap/github/agent-harbor-governance-prod/secrets/consumers.nix= (=release-gpg-signing=)
+  :kind: gap
+  :severity: medium
+  :END:
+
+* Observed
+
+  - agent-harbor/agent-harbor's =GPG_SIGNING_KEY=, =GPG_PASSPHRASE= and
+    =GPG_KEY_ID= secrets (last updated 2026-02-18) hold the previous
+    release key, =49A05F0A96A838FA15CA27831E1251FF0C8CD19D=. infra's secret
+    inventory says no export of it exists, so it lives only in those
+    secrets and is not sealed anywhere.
+  - infra already holds the replacement: =just release-gpg-key-mint= mints
+    "Agent Harbor Signing Key", seals it with agenix into the governance
+    root's age files, and writes the public key to
+    =keys/agent-harbor-release-signing-key.asc=. oq signs with it. infra
+    says agent-harbor's secrets move to it "in a separate reviewed change".
+  - The same inventory says "The previous key had no apt or Homebrew
+    users, so the switch has no transition period with both keys trusted."
+    That stopped being true with v0.6.18 and v0.6.19. The install script
+    imports =gpg-key.asc= into =/etc/apt/keyrings/agent-harbor.gpg= (APT),
+    the RPM database (DNF/YUM) and pacman's keyring (Arch), once, at install
+    time. Every host installed since then trusts only 49A05F0A.
+  - Once [[file:../specs/Packaging.md][Packaging.md]] § RPM package
+    signatures (approved 2026-12-10) is implemented, the same key also signs
+    each =.rpm=, so DNF hosts will check every package against it too.
+
+* Expected
+
+  The operator decided on 2026-12-10 (Zahary Karadjov, relayed by
+  voice-mgr) that the rotation is its own task with a transition:
+
+  - For a period, both keys sign the repository metadata, and =gpg-key.asc=
+    carries both.
+  - The packages carry the new public key into the keyring the installer
+    set up, so an installed host trusts the new key through its ordinary
+    upgrade, before the old key stops signing.
+  - Only then do releases sign with the new key alone, and agent-harbor's
+    =GPG_*= secrets render from infra's age files.
+
+  This needs spec text in Packaging.md (☐ Proposed, to the operator) and an
+  infra change. The infra change also corrects the "no apt users" note in
+  =release-gpg-signing=.
+
+* Impact
+
+  Switching the secrets with no transition breaks =apt update=, =dnf= and
+  =pacman -Syu= on every installed host, all at once, with an
+  unknown-key error. Each host then has to re-run the install script.
+
+* Related
+
+  - =2026-11-30-the-apt-repository-build-publishes-and-signs-with-a-single-key-so-a-planned-rotation-cannot-overlap.org=
+    covers the build side: =build-apt-repo.sh= exports and signs with one
+    key. Its open question, how clients receive the new key, is answered
+    above: the packages ship it.
+  - =2026-11-30-the-installer-and-the-served-yum-repo-file-trust-whatever-signing-key-the-repository-host-serves.org=
+    covers pinning the fingerprint, which has to name both keys during the
+    overlap.

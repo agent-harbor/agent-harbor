@@ -1,0 +1,110 @@
+#+TITLE: The root snapshots daemon allocates a peer-declared frame length before it decodes or authorises the request (security)
+
+# cspell:ignore authorises authorisation
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ b52caa772a
+  :area: crates/ah-fs-snapshots-daemon/src/server.rs
+  :kind: divergence
+  :severity: low
+  :source: tm-ah-ipc, threat-model audit, 2026-12-10
+  :class: security
+  :spec: specs/Sandboxing/Privileged-Daemon.md § Security considerations (Input validation gaps, Recommendations)
+  :END:
+
+* Observed
+
+  =handle_client= reads a 4-byte big-endian length from the connection and
+  allocates a buffer of that size for the body (up to about 4 GiB) before
+  anything is decoded or authorised: decoding comes after the whole body has
+  arrived, and authorisation after that. There is no cap on the length, no
+  read deadline (only shutdown cancels the read) and no limit on connections:
+  the accept loop spawns one task per connection.
+
+  So any peer that can open the socket, before it is authorised for anything,
+  decides how much memory the root daemon reserves for it and for how long.
+  Depending on the host's memory and overcommit policy, a large reservation
+  either fails, and an allocation failure aborts the daemon, or it holds
+  memory in the root process for as long as the connection stays open. An
+  open connection also keeps the daemon from its idle exit. The daemon is
+  shared by every Agent Harbor user of the host, so one peer's effect reaches
+  the others.
+
+  The peers that can open the socket are the =agent-harbor= group on the
+  packaged install and, in the dynamic posture, a sandboxed agent, to which
+  the socket is carried (specs/Sandboxing/Local-Sandboxing-on-Linux.md
+  § 5.4.1).
+
+  The same pattern appears, with less at stake, in the user-run
+  =agentharborfs-daemon= (=daemon.rs= about 4798-4799 and 5000-5002, before
+  its handshake) and in the user daemon's =ControlRequest::read_from=
+  (=crates/ah-core/src/control_plane_wire.rs= about 1213-1224, reachable only
+  by unsandboxed same-uid callers). The task-manager wire already does the
+  right thing: =MAX_TASK_MANAGER_FRAME_BYTES= (16 MiB) with
+  =read_from_bounded=.
+
+  Severity: low. An availability effect only, live wherever the root
+  =ah-fs-snapshots-daemon= runs, reachable by any peer of its socket.
+
+* Expected
+
+  specs/Sandboxing/Privileged-Daemon.md § Security considerations, Input
+  validation gaps, lists "No length limits: Path strings have no explicit
+  bounds checking beyond what the OS enforces" as a known weakness, and its
+  Recommendations call for input rejection that will "Enforce path length
+  limits". The frame that carries those paths has no limit at all, before any
+  check. A frame cap is not specified. Proposed: a root service shared by every
+  Agent Harbor user of a host refuses an oversized frame before allocating it,
+  as the task-manager wire already does.
+
+* Evidence
+
+  Found by reading code at b52caa772a; nothing was run.
+
+  Confirmed by a second independent reader of the same code. The cited files
+  are unchanged at the current origin/agents.
+  - =crates/ah-fs-snapshots-daemon/src/server.rs=: the frame read 1636-1673
+    (the length at 1654, the body buffer at 1660, =extend_from_slice= at
+    1670); decoding at 1682; the accept loop 1297-1318 (no connection limit);
+    the idle-exit test showing an open connection holds the daemon, at about
+    6443.
+  - =crates/agentharborfs-daemon/src/daemon.rs= about 4798-4799 and 5000-5002.
+  - =crates/ah-core/src/control_plane_wire.rs= =ControlRequest::read_from=,
+    about 1213-1224; contrast =crates/ah-core/src/task_manager_wire.rs:47=
+    (=MAX_TASK_MANAGER_FRAME_BYTES=) and =read_from_bounded= at about 1058.
+
+* Suggested direction
+
+  - Refuse a frame longer than a fixed cap (the largest legitimate request is
+    small; 1-16 MiB is generous) before allocating, and grow the buffer as
+    bytes arrive rather than up front.
+  - Add a per-connection read deadline and a cap on concurrent connections
+    (per peer uid as well as overall).
+  - Apply the same cap to =agentharborfs-daemon= and to
+    =ControlRequest::read_from=.
+
+* Related
+
+  - =docs/audits/2026-12-10-threat-audit-tm-ah-ipc.md= (finding F5, and its
+    deferred item 4 on =ControlRequest::read_from=).
+  - =specs/Sandboxing/Privileged-Daemon.md= § Security considerations.
+  - a security record held until its fix lands.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A test in =crates/ah-fs-snapshots-daemon= against an in-process server
+  asserts the expected behaviour, so it fails today and passes once fixed: a
+  client whose frame header declares a length above the cap has its
+  connection closed before any body is read, the server allocates no buffer of
+  the declared size (assert through the frame-reading function's result, or
+  an allocation hook in the test build), and the server goes on answering
+  other clients. A second case: a client that opens a connection and sends
+  nothing is disconnected once the read deadline passes.
+
+  Control: a well-formed request whose length is within the cap is decoded
+  and answered as today.

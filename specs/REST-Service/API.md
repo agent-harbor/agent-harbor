@@ -3163,10 +3163,22 @@ and `project_id` query filters.
 ```
 
 - `kind` is `blocked_question`, `ended_turn`, `permission_gate`,
-  `login_request`, `approval_request`, `async_feedback`,
+  `login_request`, `login_expired`, `approval_request`, `async_feedback`,
   `budget_approval_required`, `security_approval`, `areq_approval`,
   `interactive_command`, `call_verdict` or `unreviewed_note`. A blocked question carries its text as
   `question`; an approval request its step's summary.
+- A `login_expired` item (the agent's own login expired and ended its turn,
+  [Session-Activity-States.md § An expired login](../Session-Activity-States.md#an-expired-login))
+  carries `rotation`: `outcome` (`rotating` while credential rotation runs;
+  `login_requested` once it could not switch the session and raised a login
+  request to renew the login, named by `loginRequestId`; `needs_operator`
+  when it could do neither), `reason` (the account switch's refusal code:
+  `holder_unreachable`, `no_alternate`, `pinned`, `target_not_permitted`,
+  `holder_timeout`, …) and `actions` (`send_login`). A rotation that
+  switched the account, or whose login request was completed, resumes the
+  session, whose item then leaves the inbox. `send_login` is the prompt
+  `/login`, sent with
+  [`POST /api/v1/sessions/{id}/prompt`](#send-prompt-to-existing-session).
 - ☐ Proposed (2026-12-03;
   [Inbox-Prioritization.md § Inbox Items](../Inbox-Prioritization.md#inbox-items)):
   three more kinds, each with its own block. The kinds and their blocks are
