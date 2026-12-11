@@ -2864,3 +2864,453 @@ async fn test_auto_background_block_and_containment_without_a_transport() {
         "only the monitor conclusion is on the queue: {events:#?} {log}"
     );
 }
+
+/// A scripted engine whose L1 sees `pid` executing with system calls, which a
+/// progress-aware diagnosis reports as progress, with no progress window to
+/// wait out. A diagnosis that is not progress-aware runs the whole (scripted,
+/// instant) ladder instead and concludes on what it found.
+fn progressing_engine(pid: u32) -> Arc<ah_hang_diag::HangDiagnosticEngine> {
+    use ah_hang_diag::engine::LevelFindings;
+    use ah_hang_diag::{DiagnosticLevel, EngineConfig, HangDiagnosticEngine, MockBackend};
+    let backend = MockBackend::new().with_process(pid, 1, "cargo").with_level(
+        pid,
+        DiagnosticLevel::L1,
+        LevelFindings {
+            active: true,
+            ..LevelFindings::default()
+        },
+        Duration::ZERO,
+    );
+    let config = EngineConfig {
+        progress_window: Duration::ZERO,
+        // The scripted process is not real: never probe it.
+        capture_runtime_dumps: false,
+        ..EngineConfig::default()
+    };
+    Arc::new(HangDiagnosticEngine::new(Arc::new(backend), config))
+}
+
+/// The evidence bundle a conclusion persisted, as stored.
+fn persisted_bundle(conclusion: &ah_hang_diag::StallConclusion) -> String {
+    let path = conclusion.bundle_path.as_ref().expect("the bundle was persisted");
+    std::fs::read_to_string(path).expect("read the persisted bundle")
+}
+
+/// The monitor answers with the configuration it was built with and the
+/// command it watches, as the command is started, renamed and stopped.
+#[test]
+fn test_monitor_reports_its_configuration_and_its_command() {
+    let mut monitor = AntiHaltingMonitor::new(
+        AntiHaltingConfig::default()
+            .with_initial_timeout(Duration::from_secs(42))
+            .with_max_timeout_extensions(7),
+    );
+    assert_eq!(monitor.config().initial_timeout, Duration::from_secs(42));
+    assert_eq!(monitor.config().max_timeout_extensions, 7);
+
+    assert_eq!(monitor.active_command(), None);
+    monitor.start_command(4_100_401, "npm install").expect("start");
+    assert_eq!(monitor.active_command(), Some("npm install"));
+    monitor.update_command("npm install --verbose").expect("update");
+    assert_eq!(monitor.active_command(), Some("npm install --verbose"));
+    monitor.stop_command(Some(0)).expect("stop");
+    assert_eq!(monitor.active_command(), None);
+}
+
+/// A command that shows progress past its deadline is given the configured
+/// extension from then on: the checks that follow find its deadline ahead
+/// and start no diagnosis.
+#[test]
+fn test_an_extended_deadline_holds_off_the_next_diagnosis() {
+    const PID: u32 = 4_100_402;
+    const EXTENSION: Duration = Duration::from_secs(600);
+    let mut log = TestLog::new("test_an_extended_deadline_holds_off_the_next_diagnosis");
+    let evidence = tempfile::tempdir().expect("evidence dir");
+    let mut monitor = AntiHaltingMonitor::with_engine(
+        AntiHaltingConfig::default()
+            .with_initial_timeout(Duration::from_millis(5))
+            .with_progress_aware(true)
+            .with_max_timeout_extensions(3)
+            .with_extension_increment(EXTENSION)
+            .with_evidence_dir(evidence.path()),
+        progressing_engine(PID),
+    );
+    monitor.start_command(PID, "cargo build").expect("start");
+    std::thread::sleep(Duration::from_millis(20));
+
+    let results = check_until_decided(&mut monitor, Duration::from_secs(10));
+    log.line(format!("{results:#?}"));
+    let decided = results.last().expect("the command passed its deadline");
+    assert_eq!(
+        decided.action,
+        HangAction::ExtendDeadline(EXTENSION),
+        "{log}"
+    );
+    assert!(decided.conclusion.is_none(), "{log}");
+
+    for _ in 0..3 {
+        let check = monitor.check_hang_conditions().expect("check");
+        log.line(format!("after the extension: {check:?}"));
+        assert!(check.is_none(), "the extended deadline is ahead {log}");
+        assert!(!monitor.diagnosis_in_flight(), "{log}");
+    }
+    assert!(monitor.concluded().is_none(), "{log}");
+}
+
+/// A monitor configured without progress awareness never trades a stall for
+/// an extension, however busy the command looks: its first diagnosis runs the
+/// whole ladder and concludes — and, having extended nothing, says nothing
+/// about extensions.
+#[test]
+fn test_progress_awareness_turned_off_concludes_at_the_first_deadline() {
+    const PID: u32 = 4_100_403;
+    let mut log =
+        TestLog::new("test_progress_awareness_turned_off_concludes_at_the_first_deadline");
+    let evidence = tempfile::tempdir().expect("evidence dir");
+    let mut monitor = AntiHaltingMonitor::with_engine(
+        AntiHaltingConfig::default()
+            .with_initial_timeout(Duration::from_millis(5))
+            .with_progress_aware(false)
+            .with_max_timeout_extensions(3)
+            .with_evidence_dir(evidence.path()),
+        progressing_engine(PID),
+    );
+    monitor.start_command(PID, "cargo build").expect("start");
+    std::thread::sleep(Duration::from_millis(20));
+
+    let results = check_until_decided(&mut monitor, Duration::from_secs(10));
+    log.line(format!("{results:#?}"));
+    let conclusion = results
+        .last()
+        .and_then(|result| result.conclusion.clone())
+        .unwrap_or_else(|| panic!("the first diagnosis concludes {log}"));
+    assert_eq!(monitor.concluded(), Some(&conclusion), "{log}");
+    let stored = persisted_bundle(&conclusion);
+    log.line(&stored);
+    assert!(
+        !stored.contains("deadline extended"),
+        "no extension was allowed, so none is reported {log}"
+    );
+}
+
+/// Once the configured extensions are used up, the next diagnosis runs the
+/// whole ladder and concludes, and the conclusion's evidence says the
+/// deadline was extended to the maximum without the command completing.
+#[test]
+fn test_a_stall_concluded_after_the_last_extension_says_so() {
+    const PID: u32 = 4_100_404;
+    let mut log = TestLog::new("test_a_stall_concluded_after_the_last_extension_says_so");
+    let evidence = tempfile::tempdir().expect("evidence dir");
+    let mut monitor = AntiHaltingMonitor::with_engine(
+        AntiHaltingConfig::default()
+            .with_initial_timeout(Duration::from_millis(5))
+            .with_progress_aware(true)
+            .with_max_timeout_extensions(1)
+            .with_extension_increment(Duration::from_millis(5))
+            .with_evidence_dir(evidence.path()),
+        progressing_engine(PID),
+    );
+    monitor.start_command(PID, "cargo build").expect("start");
+    std::thread::sleep(Duration::from_millis(20));
+
+    let extended = check_until_decided(&mut monitor, Duration::from_secs(10));
+    log.line(format!("{extended:#?}"));
+    assert!(
+        matches!(
+            extended.last().map(|result| &result.action),
+            Some(HangAction::ExtendDeadline(_))
+        ),
+        "the first diagnosis sees progress {log}"
+    );
+    let concluded = check_until_decided(&mut monitor, Duration::from_secs(10));
+    log.line(format!("{concluded:#?}"));
+    let conclusion = concluded
+        .last()
+        .and_then(|result| result.conclusion.clone())
+        .unwrap_or_else(|| panic!("the extensions are used up: the stall is concluded {log}"));
+    let stored = persisted_bundle(&conclusion);
+    log.line(&stored);
+    assert!(
+        stored.contains("deadline extended 1 time(s), the configured maximum"),
+        "{log}"
+    );
+}
+
+/// A stall concluded at a prompt quotes the prompt: the engine is given the
+/// command's own last output, and the monitor then answers with the
+/// conclusion it reached.
+#[test]
+fn test_a_stall_concluded_at_a_prompt_quotes_the_commands_output() {
+    const PID: u32 = 4_100_405;
+    let mut log = TestLog::new("test_a_stall_concluded_at_a_prompt_quotes_the_commands_output");
+    let evidence = tempfile::tempdir().expect("evidence dir");
+    let mut monitor = AntiHaltingMonitor::with_engine(
+        AntiHaltingConfig::default()
+            .with_initial_timeout(Duration::from_millis(5))
+            .with_max_timeout_extensions(0)
+            .with_evidence_dir(evidence.path()),
+        scripted_engine(PID, ah_hang_diag::BlockedCategory::Interactive),
+    );
+    monitor.start_command(PID, "npm init").expect("start");
+    monitor
+        .process_output(b"About to write package.json\nIs this OK? (y/N) ")
+        .expect("output");
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(monitor.concluded().is_none());
+
+    let results = check_until_decided(&mut monitor, Duration::from_secs(10));
+    log.line(format!("{results:#?}"));
+    let conclusion = results
+        .last()
+        .and_then(|result| result.conclusion.clone())
+        .unwrap_or_else(|| panic!("the stall is concluded {log}"));
+    assert_eq!(monitor.concluded(), Some(&conclusion), "{log}");
+    let stored = persisted_bundle(&conclusion);
+    log.line(&stored);
+    assert!(
+        stored.contains("the last output looks like a prompt")
+            && stored.contains("Is this OK? (y/N)"),
+        "{log}"
+    );
+}
+
+/// Stopping a command cancels the diagnosis running for it: the engine's
+/// thread lets go of the engine promptly instead of finishing a level that
+/// would otherwise keep it for two minutes.
+#[test]
+fn test_stopping_a_command_cancels_its_diagnosis() {
+    use ah_hang_diag::engine::LevelFindings;
+    use ah_hang_diag::{
+        BlockedCategory, Classification, DiagnosticLevel, EngineConfig, HangDiagnosticEngine,
+        MockBackend,
+    };
+    const PID: u32 = 4_100_406;
+    let backend = MockBackend::new().with_process(PID, 1, "npm").with_level(
+        PID,
+        DiagnosticLevel::L2,
+        LevelFindings::classified(Classification::new(BlockedCategory::Interactive, 0.95)),
+        Duration::from_secs(120),
+    );
+    let engine_config = EngineConfig {
+        total_budget: Duration::from_secs(600),
+        level_budgets: [Duration::from_secs(600); 4],
+        // The scripted process is not real: never probe it.
+        capture_runtime_dumps: false,
+        ..EngineConfig::default()
+    };
+    let engine = Arc::new(HangDiagnosticEngine::new(Arc::new(backend), engine_config));
+    let evidence = tempfile::tempdir().expect("evidence dir");
+    let mut monitor = AntiHaltingMonitor::with_engine(
+        AntiHaltingConfig::default()
+            .with_initial_timeout(Duration::from_millis(5))
+            .with_max_timeout_extensions(0)
+            .with_evidence_dir(evidence.path()),
+        Arc::clone(&engine),
+    );
+    monitor.start_command(PID, "npm init").expect("start");
+    std::thread::sleep(Duration::from_millis(20));
+    let started = monitor.check_hang_conditions().expect("check");
+    assert_eq!(
+        started.map(|result| result.action),
+        Some(HangAction::TriggerDiagnosis)
+    );
+    assert!(monitor.diagnosis_in_flight());
+    assert_eq!(
+        Arc::strong_count(&engine),
+        3,
+        "the diagnosis thread holds the engine"
+    );
+
+    monitor.stop_command(None).expect("stop");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Arc::strong_count(&engine) > 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        Arc::strong_count(&engine),
+        2,
+        "the cancelled diagnosis ended and let go of the engine"
+    );
+}
+
+/// One event logged inside [`capture_logs`]: its level and its fields, the
+/// message among them as `message`.
+#[derive(Debug, Clone)]
+pub(super) struct LoggedEvent {
+    pub(super) level: tracing::Level,
+    pub(super) fields: std::collections::BTreeMap<&'static str, String>,
+}
+
+impl LoggedEvent {
+    /// The value of the field `name`, if the event has one.
+    pub(super) fn field(&self, name: &str) -> Option<&str> {
+        self.fields.get(name).map(String::as_str)
+    }
+}
+
+/// A `tracing` subscriber that keeps every event it is given.
+struct LogCapture {
+    events: Arc<std::sync::Mutex<Vec<LoggedEvent>>>,
+}
+
+impl tracing::Subscriber for LogCapture {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Fields(std::collections::BTreeMap<&'static str, String>);
+        impl tracing::field::Visit for Fields {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.0.insert(field.name(), value.to_string());
+            }
+
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.insert(field.name(), format!("{value:?}"));
+            }
+        }
+        let mut fields = Fields(std::collections::BTreeMap::new());
+        event.record(&mut fields);
+        self.events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(LoggedEvent {
+                level: *event.metadata().level(),
+                fields: fields.0,
+            });
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Run `body` with a `tracing` subscriber of its own as this thread's
+/// default, and return every event it logged, in order.
+pub(super) fn capture_logs(body: impl FnOnce()) -> Vec<LoggedEvent> {
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let capture = LogCapture {
+        events: Arc::clone(&events),
+    };
+    tracing::subscriber::with_default(capture, body);
+    let logged = events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    logged
+}
+
+/// The behavioural checks need ticking only while something can still change
+/// with time alone: a stall standing, or an agent active within the warning
+/// timeout. With no activity yet, with the agent quiet for longer than that,
+/// or with stall detection off, they are decided.
+#[test]
+fn test_behavioural_checks_need_time_only_while_the_agent_was_recently_active() {
+    let mut config = AntiHaltingConfig::default().with_stall_detection(true);
+    config.behaviour.stall_warning_timeout = Duration::from_secs(3600);
+
+    let mut monitor = AntiHaltingMonitor::new(config.clone());
+    assert!(!monitor.checks_need_time(), "no activity yet");
+    monitor.record_file_read("README.md");
+    assert!(
+        monitor.checks_need_time(),
+        "the agent was active a moment ago"
+    );
+    monitor.reset_stall_baseline();
+    assert!(
+        !monitor.checks_need_time(),
+        "a fresh baseline has no activity"
+    );
+
+    let mut quiet = config.clone();
+    quiet.behaviour.stall_warning_timeout = Duration::from_millis(10);
+    let mut monitor = AntiHaltingMonitor::new(quiet);
+    monitor.record_file_read("README.md");
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(
+        !monitor.checks_need_time(),
+        "quiet for longer than the warning timeout"
+    );
+
+    let mut monitor = AntiHaltingMonitor::new(config.with_stall_detection(false));
+    monitor.record_file_read("README.md");
+    assert!(!monitor.checks_need_time(), "stall detection is off");
+}
+
+/// `[anti_halting.thinking_stall] warning_timeout`: an agent without a
+/// meaningful change for longer than it, but not yet for the stall timeout,
+/// gets one advisory in the monitor's log — not one per check, and none
+/// before the warning timeout.
+#[test]
+fn test_the_thinking_stall_warning_is_logged_once_past_its_timeout() {
+    fn warnings(logged: &[LoggedEvent]) -> usize {
+        logged
+            .iter()
+            .filter(|event| {
+                event.level == tracing::Level::WARN
+                    && event.field("operation") == Some("anti_halting_thinking_stall")
+            })
+            .count()
+    }
+    let mut config = AntiHaltingConfig::default()
+        .with_stall_detection(true)
+        .with_stall_timeout(Duration::from_secs(7200));
+
+    config.behaviour.stall_warning_timeout = Duration::from_secs(3600);
+    let mut early = AntiHaltingMonitor::new(config.clone());
+    config.behaviour.stall_warning_timeout = Duration::from_millis(10);
+    let mut late = AntiHaltingMonitor::new(config);
+    std::thread::sleep(Duration::from_millis(30));
+
+    let logged = capture_logs(|| {
+        assert!(early.check_stall_detection().is_none());
+        assert!(early.check_stall_detection().is_none());
+    });
+    assert_eq!(
+        warnings(&logged),
+        0,
+        "before the warning timeout: {logged:#?}"
+    );
+
+    let logged = capture_logs(|| {
+        assert!(late.check_stall_detection().is_none());
+        assert!(late.check_stall_detection().is_none());
+    });
+    assert_eq!(
+        warnings(&logged),
+        1,
+        "past the warning timeout: {logged:#?}"
+    );
+}
+
+/// Feedback a behavioural check gives the agent is also published, as a
+/// `feedback_generated` event carrying its message.
+#[test]
+fn test_loop_feedback_is_published_as_an_event() {
+    let (sender, mut events) = mpsc::channel(64);
+    let mut monitor = AntiHaltingMonitor::new(
+        AntiHaltingConfig::default().with_loop_detection(true).with_loop_threshold(3),
+    );
+    monitor.set_event_emitter(ChannelEventEmitter::new_arc(sender));
+    for _ in 0..3 {
+        monitor.record_command_action("git status");
+    }
+    let feedback = monitor.check_loop_detection().expect("the repeat is a loop");
+
+    let mut published = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        published.push(event);
+    }
+    assert!(
+        published.iter().any(|event| matches!(
+            event,
+            AntiHaltingEvent::FeedbackGenerated { summary, .. } if *summary == feedback.message
+        )),
+        "{published:#?}"
+    );
+}
