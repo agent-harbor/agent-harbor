@@ -17,7 +17,8 @@
 #![cfg(unix)]
 
 use ah_activation_store::{
-    ActivationStore, ActivationStoreError, CleanupOutcome, LiveReference, VersionId,
+    ActivationStore, ActivationStoreError, CleanupBlocker, CleanupOutcome, LiveReference,
+    LiveReferenceKind, VersionId,
 };
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -280,7 +281,219 @@ fn unix_seconds_now() -> u64 {
         .as_secs()
 }
 
+// --- Live references ---------------------------------------------------------
+
+/// `blockers_for_root` explains why a root cannot be removed: it reports
+/// every live reference whose runtime root is the queried root, inside it, or
+/// one of its ancestors, with the reference's identity, and nothing else.
+#[test]
+fn test_activation_blockers_for_root_report_exactly_the_overlapping_references() {
+    let mut log =
+        TestLog::new("test_activation_blockers_for_root_report_exactly_the_overlapping_references");
+    let temp = TempDir::new().expect("tempdir");
+    let store = ActivationStore::open(temp.path().join("store")).expect("open store");
+    let old = VersionId::new("old").expect("version id");
+    let new = VersionId::new("new").expect("version id");
+    let old_root = stage_payload(&store, &old, "old", &mut log);
+    let new_root = stage_payload(&store, &new, "new", &mut log);
+    let external = temp.path().join("external-immutable");
+    fs::create_dir(&external).expect("create external root");
+
+    let runner =
+        LiveReference::activation_runner("old-runner", 11, old.clone(), old_root.join("bin/ah"));
+    let mount = LiveReference::activation_mount("old-mount", 12, old.clone(), &old_root);
+    let daemon = LiveReference::activation_daemon("new-daemon", 13, new.clone(), &new_root);
+    let pinned = LiveReference::immutable_package_root_with_gc_root(
+        "external-runner",
+        LiveReferenceKind::Runner,
+        Some(14),
+        "portable",
+        &external,
+        None,
+    );
+    for reference in [&runner, &mount, &daemon, &pinned] {
+        store.write_live_reference(reference).expect("write reference");
+    }
+
+    for (root, expected) in [
+        (old_root.clone(), &["old-mount", "old-runner"][..]),
+        // A root inside a referenced root and a root holding one both count.
+        (old_root.join("bin"), &["old-mount", "old-runner"][..]),
+        (
+            store.versions_dir(),
+            &["new-daemon", "old-mount", "old-runner"][..],
+        ),
+        (external.clone(), &["external-runner"][..]),
+        (temp.path().join("unrelated"), &[][..]),
+    ] {
+        let mut blockers = store
+            .blockers_for_root(&root)
+            .unwrap_or_else(|error| panic!("blockers for {}: {error:?}", root.display()));
+        blockers.sort_by(|left, right| left.reference_id.cmp(&right.reference_id));
+        writeln!(log.file, "blockers for {}: {blockers:?}", root.display()).expect("write log");
+        let ids = blockers.iter().map(|blocker| blocker.reference_id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids, expected, "{}: {}", root.display(), log.failure_hint());
+    }
+
+    let blocker = store
+        .blockers_for_root(&external)
+        .expect("external blockers")
+        .pop()
+        .expect("one external blocker");
+    assert_eq!(
+        blocker,
+        CleanupBlocker {
+            reference_id: "external-runner".into(),
+            kind: LiveReferenceKind::Runner,
+            pid: Some(14),
+            root: external.clone(),
+            gc_root: None,
+        },
+        "{}",
+        log.failure_hint()
+    );
+}
+
+/// A store opened through an alias of its directory attributes references
+/// the same way as through its real path: a reference to a file that no
+/// longer exists (an unlinked mapped executable), recorded through the
+/// alias, still blocks cleanup of its version from either path.
+#[test]
+fn test_activation_unlinked_payload_reference_through_store_alias_blocks_cleanup() {
+    let mut log = TestLog::new(
+        "test_activation_unlinked_payload_reference_through_store_alias_blocks_cleanup",
+    );
+    let temp = TempDir::new().expect("tempdir");
+    let real = ActivationStore::open(temp.path().join("store")).expect("open store");
+    let alias_path = temp.path().join("store-alias");
+    std::os::unix::fs::symlink(real.root(), &alias_path).expect("create store alias");
+    let aliased = ActivationStore::open(&alias_path).expect("open store through alias");
+    let version = VersionId::new("runtime").expect("version id");
+    let root = stage_payload(&aliased, &version, "runtime", &mut log);
+    assert!(root.starts_with(&alias_path), "{}", log.failure_hint());
+    aliased
+        .write_live_reference(&LiveReference::activation_mount(
+            "mapped",
+            21,
+            version.clone(),
+            root.join("bin/ah"),
+        ))
+        .expect("write mapped reference");
+    fs::remove_file(root.join("bin/ah")).expect("unlink mapped executable");
+
+    for (label, store) in [("alias", &aliased), ("real path", &real)] {
+        let cleanup = store.cleanup_version(&version);
+        writeln!(log.file, "cleanup through {label}: {cleanup:?}").expect("write log");
+        assert!(
+            matches!(&cleanup, Err(ActivationStoreError::LiveReferences { blockers, .. }) if blockers.len() == 1 && blockers[0].reference_id == "mapped"),
+            "cleanup through {label}: {cleanup:?}; {}",
+            log.failure_hint()
+        );
+        assert!(
+            root.join("share/agent-harbor/ah-lib/version").is_file(),
+            "{}",
+            log.failure_hint()
+        );
+    }
+}
+
+/// A live reference may name a descendant of a version that no longer
+/// exists, such as an unlinked mapped executable. A path that cannot be
+/// resolved for another reason is not "missing": a reference root that runs
+/// through a symlink loop is refused instead of being attributed to the
+/// version.
+#[test]
+fn test_activation_reference_root_through_a_symlink_loop_is_refused() {
+    let mut log = TestLog::new("test_activation_reference_root_through_a_symlink_loop_is_refused");
+    let temp = TempDir::new().expect("tempdir");
+    let store = ActivationStore::open(temp.path().join("store")).expect("open store");
+    let version = VersionId::new("runtime").expect("version id");
+    let root = stage_payload(&store, &version, "runtime", &mut log);
+    std::os::unix::fs::symlink("loop", root.join("loop")).expect("create symlink loop");
+
+    let looped =
+        LiveReference::activation_mount("looped", 9, version.clone(), root.join("loop/child"));
+    let result = store.write_live_reference(&looped);
+    writeln!(log.file, "reference through a loop: {result:?}").expect("write log");
+    assert!(
+        matches!(result, Err(ActivationStoreError::Io { .. })),
+        "{result:?}; {}",
+        log.failure_hint()
+    );
+    assert!(
+        store.live_references().expect("list").is_empty(),
+        "{}",
+        log.failure_hint()
+    );
+
+    let unlinked = LiveReference::activation_mount(
+        "unlinked",
+        9,
+        version.clone(),
+        root.join("bin/unlinked-executable"),
+    );
+    store
+        .write_live_reference(&unlinked)
+        .unwrap_or_else(|error| panic!("missing descendant: {error:?}; {}", log.failure_hint()));
+}
+
+/// Removing a live reference is idempotent: a reference that was never
+/// written, or was already removed, is not an error. A manifest that exists
+/// but cannot be read is not "absent": removal fails and leaves it in place.
+#[test]
+fn test_activation_reference_removal_is_idempotent_but_fails_closed_on_unreadable_manifest() {
+    let mut log = TestLog::new(
+        "test_activation_reference_removal_is_idempotent_but_fails_closed_on_unreadable_manifest",
+    );
+    let temp = TempDir::new().expect("tempdir");
+    let store = ActivationStore::open(temp.path().join("store")).expect("open store");
+    let version = VersionId::new("runtime").expect("version id");
+    let root = stage_payload(&store, &version, "runtime", &mut log);
+
+    store
+        .remove_live_reference("never-written")
+        .unwrap_or_else(|error| panic!("missing reference: {error:?}; {}", log.failure_hint()));
+    let runner = LiveReference::activation_runner("runner", 4242, version.clone(), &root);
+    store.write_live_reference(&runner).expect("write runner");
+    store.remove_live_reference("runner").expect("first removal");
+    store
+        .remove_live_reference("runner")
+        .unwrap_or_else(|error| panic!("repeated removal: {error:?}; {}", log.failure_hint()));
+    assert!(
+        store.live_references().expect("list").is_empty(),
+        "{}",
+        log.failure_hint()
+    );
+
+    // A socket opens with ENXIO: the entry is present but unreadable.
+    let unreadable = store.live_references_dir().join("unreadable.json");
+    place_unix_socket(&unreadable, temp.path());
+    let result = store.remove_live_reference("unreadable");
+    writeln!(log.file, "unreadable removal: {result:?}").expect("write log");
+    assert!(
+        matches!(result, Err(ActivationStoreError::Io { .. })),
+        "{result:?}; {}",
+        log.failure_hint()
+    );
+    assert!(
+        fs::symlink_metadata(&unreadable).is_ok(),
+        "unreadable manifest was removed; {}",
+        log.failure_hint()
+    );
+}
+
 // --- Shared fixtures ---------------------------------------------------------
+
+/// Leaves a Unix socket at `path`. Opening a socket fails with ENXIO, so it
+/// stands for a manifest that exists but cannot be read, even for root. The
+/// socket is bound at a short path below `scratch` (socket paths are limited
+/// to about 100 bytes) and renamed into place.
+fn place_unix_socket(path: &Path, scratch: &Path) {
+    let short = scratch.join("s");
+    let listener = std::os::unix::net::UnixListener::bind(&short).expect("bind socket");
+    drop(listener);
+    fs::rename(&short, path).expect("move socket into place");
+}
 
 fn stage_payload(
     store: &ActivationStore,
