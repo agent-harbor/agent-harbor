@@ -378,4 +378,26 @@ mod tests {
             Err(NetworkSampleError::ProcessNotFound(_))
         ));
     }
+
+    /// `NetworkBytesSample::is_zero` "Returns true if no socket activity is
+    /// detected", which needs both no queued bytes and no socket: a process
+    /// holding one listening socket with empty queues is not a zero sample.
+    #[test]
+    fn an_open_socket_with_empty_queues_is_not_a_zero_sample() {
+        // The header and the listening socket (state 0A, nothing queued) of
+        // `EXAMPLE_TCP`.
+        let mut lines = EXAMPLE_TCP.lines();
+        let header = lines.next().expect("a header");
+        let listening = lines.next().expect("a listening socket");
+        let sample = parse_tcp_content(&format!("{header}\n{listening}\n"))
+            .expect("parse a table with one socket");
+        assert!(
+            sample.has_sockets() && sample.total_queue_bytes == 0,
+            "precondition: one socket with nothing queued: {sample:?}"
+        );
+        assert!(
+            !sample.is_zero(),
+            "an open socket is socket activity, even with empty queues: {sample:?}"
+        );
+    }
 }

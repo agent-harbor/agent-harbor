@@ -666,4 +666,46 @@ mod tests {
             assert_eq!(sample.syscall_count, None);
         }
     }
+
+    /// `LinuxSamplerConfig::without_cpu` "Disables CPU sampling", and only
+    /// that: chained after other builder calls it keeps the directory they
+    /// added and the source they turned off, and a sampler built with it
+    /// reports no CPU time for a process that has used some.
+    #[test]
+    fn without_cpu_disables_cpu_sampling_and_keeps_the_rest_of_the_configuration() {
+        let config = LinuxSamplerConfig::new().watch_path("/tmp").without_network().without_cpu();
+        assert!(
+            !config.sample_cpu,
+            "without_cpu disables CPU sampling: {config:?}"
+        );
+        assert_eq!(
+            config.watch_paths,
+            vec![PathBuf::from("/tmp")],
+            "the directory added before without_cpu is still watched"
+        );
+        assert!(
+            config.sample_io && config.sample_syscalls && !config.sample_network,
+            "without_cpu leaves the other sources as they were: {config:?}"
+        );
+
+        // Burn CPU until the kernel has charged this process for some, so a
+        // sampler that read CPU time could not report zero.
+        let pid = std::process::id();
+        let cpu = CpuSampler::new();
+        let mut spin = 0_u64;
+        while cpu.sample(pid).expect("read our own CPU time").total_us == 0 {
+            for i in 0..100_000_u64 {
+                spin = std::hint::black_box(spin.wrapping_add(i));
+            }
+        }
+        // `cpu_only` turned every other source off, so with CPU off as well the
+        // sampler reads nothing, whatever this host offers.
+        let sampler =
+            LinuxProgressSampler::with_config(LinuxSamplerConfig::cpu_only().without_cpu());
+        let sample = sampler.sample(pid).expect("a sampler with nothing to read still samples");
+        assert_eq!(
+            sample.cpu_time_us, 0,
+            "CPU time was not sampled: {sample:?}"
+        );
+    }
 }

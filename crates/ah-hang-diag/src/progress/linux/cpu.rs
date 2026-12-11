@@ -411,4 +411,29 @@ mod tests {
         let result = sampler.sample(u32::MAX - 1);
         assert!(matches!(result, Err(CpuSampleError::ProcessNotFound(_))));
     }
+
+    /// `CpuTimeSample::is_zero` "Returns true if this sample shows no CPU
+    /// activity": the delta over an interval in which the process used CPU
+    /// time is not zero, and the delta between two equal samples is.
+    #[test]
+    fn a_delta_with_cpu_time_is_not_zero() {
+        let before = CpuTimeSample {
+            total_us: 750_000,
+            user_us: 500_000,
+            system_us: 250_000,
+        };
+        let after = CpuTimeSample {
+            total_us: 760_000,
+            user_us: 510_000,
+            system_us: 250_000,
+        };
+        assert!(
+            !after.delta_from(&before).is_zero(),
+            "one tick of user time is CPU activity"
+        );
+        assert!(
+            after.delta_from(&after).is_zero(),
+            "no change is no CPU activity"
+        );
+    }
 }

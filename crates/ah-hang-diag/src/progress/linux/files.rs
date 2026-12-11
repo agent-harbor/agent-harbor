@@ -497,4 +497,36 @@ mod tests {
         let result = watcher.add_watch("/nonexistent/path/that/should/not/exist");
         assert!(result.is_err());
     }
+
+    /// `FileWatcher::poll` counts a file deleted from a watched directory, and
+    /// one moved out of it ("`IN_MOVED_FROM` / `IN_MOVED_TO` - File moved
+    /// (counts as delete + create)"), in `FileChangeStats::deletes` ("Number
+    /// of files deleted"). inotify queues each event before the system call
+    /// that caused it returns, so both are pending when `poll` reads them.
+    #[test]
+    fn a_file_deleted_or_moved_out_of_a_watched_directory_counts_as_a_delete() {
+        let watched = tempfile::tempdir().expect("create the watched directory");
+        let elsewhere = tempfile::tempdir().expect("create an unwatched directory");
+        let deleted = watched.path().join("deleted.txt");
+        let moved = watched.path().join("moved.txt");
+        fs::write(&deleted, "delete me").expect("create the file to delete");
+        fs::write(&moved, "move me").expect("create the file to move");
+
+        // Watched only from here, so creating the two files was no event.
+        let mut watcher = FileWatcher::new().expect("initialize inotify");
+        watcher.add_watch(watched.path()).expect("watch the directory");
+        fs::remove_file(&deleted).expect("delete the file");
+        fs::rename(&moved, elsewhere.path().join("moved.txt")).expect("move the file out");
+
+        assert_eq!(watcher.poll().expect("read the two pending events"), 2);
+        assert_eq!(
+            watcher.stats(),
+            FileChangeStats {
+                creates: 0,
+                modifies: 0,
+                deletes: 2,
+                total: 2
+            }
+        );
+    }
 }

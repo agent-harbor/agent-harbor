@@ -707,4 +707,47 @@ mod tests {
             "CPU with syscalls should contribute"
         );
     }
+
+    /// `detect_busyloop`: a busy loop is "High CPU time delta", "Low or zero
+    /// syscall delta" and "Stable stack hash (same code path)" together
+    /// (`specs/Agent-Anti-Halting.md` § "Progress-Aware Timeouts": "Busy loop
+    /// detection: high CPU + near-zero syscalls + stable stacks"). Without any
+    /// one of the three it is not: a sleep-poll loop parked on one stack uses
+    /// little CPU, a hot process making system calls is doing work, and a hot
+    /// process whose stack moves is not stuck in one code path.
+    #[test]
+    fn a_busy_loop_needs_high_cpu_few_syscalls_and_a_steady_stack_together() {
+        // Five samples of a process that uses `cpu_us` of CPU and makes
+        // `syscalls` system calls per sample, on one stack or on a new one in
+        // every sample.
+        let is_busyloop = |cpu_us: u64, syscalls: u64, steady_stack: bool| {
+            let mut window = ProgressWindow::new(ScoringConfig::default());
+            for i in 1..=5_u64 {
+                let sample = ProgressSample::builder()
+                    .cpu_time_us(cpu_us * i)
+                    .syscall_count(Some(syscalls * i))
+                    .stack_hash(Some(if steady_stack { 0xB0B0 } else { i }))
+                    .build();
+                window.push(sample);
+            }
+            window.compute_score().is_busyloop
+        };
+
+        assert!(
+            is_busyloop(1_000_000, 5, true),
+            "precondition: a second of CPU, 5 system calls and one stack per sample"
+        );
+        assert!(
+            !is_busyloop(1_000, 5, true),
+            "a sleep-poll loop parked on one stack is not a busy loop"
+        );
+        assert!(
+            !is_busyloop(1_000_000, 5_000, true),
+            "a hot process making system calls is not a busy loop"
+        );
+        assert!(
+            !is_busyloop(1_000_000, 5, false),
+            "a hot process whose stack moves is not a busy loop"
+        );
+    }
 }

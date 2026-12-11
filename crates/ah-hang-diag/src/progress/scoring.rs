@@ -600,4 +600,107 @@ mod tests {
         };
         assert!(!config.validate());
     }
+
+    /// `ScoringConfig::cpu_heavy` "adjusts thresholds" for work that burns CPU
+    /// by design: a "Higher threshold for CPU-heavy" on CPU time and a "Lower
+    /// syscall requirement" before a hot process on one stack is a busy loop.
+    /// 300 ms of CPU on 5 system calls per sample, and a full second of CPU on
+    /// 90, are busy loops by the default thresholds but not by `cpu_heavy`'s.
+    #[test]
+    fn cpu_heavy_needs_more_cpu_and_fewer_syscalls_to_call_a_busy_loop() {
+        use crate::progress::{ProgressSample, ProgressWindow};
+
+        // Six samples, on one stack, of a process that uses `cpu_us` of CPU
+        // and makes `syscalls` system calls per sample.
+        let is_busyloop = |config: ScoringConfig, cpu_us: u64, syscalls: u64| {
+            let mut window = ProgressWindow::new(config);
+            for i in 1..=6_u64 {
+                let sample = ProgressSample::builder()
+                    .cpu_time_us(cpu_us * i)
+                    .syscall_count(Some(syscalls * i))
+                    .stack_hash(Some(0xC0DE))
+                    .build();
+                window.push(sample);
+            }
+            window.compute_score().is_busyloop
+        };
+
+        for (cpu_us, syscalls) in [(300_000, 5), (1_000_000, 90)] {
+            assert!(
+                is_busyloop(ScoringConfig::default(), cpu_us, syscalls),
+                "precondition: {cpu_us} us of CPU on {syscalls} system calls per sample \
+                 is a busy loop by the default thresholds"
+            );
+            assert!(
+                !is_busyloop(ScoringConfig::cpu_heavy(), cpu_us, syscalls),
+                "{cpu_us} us of CPU on {syscalls} system calls per sample is not a busy \
+                 loop for a CPU-heavy workload"
+            );
+        }
+    }
+
+    /// `ScoringConfig::strict` has "stricter thresholds for faster detection"
+    /// and `ScoringConfig::lenient` "lenient thresholds for patient
+    /// monitoring" of processes "that may have variable activity". Against the
+    /// default, `strict` asks more of a sample to call it progress, and calls a
+    /// quiet process stalled, or a stack stable, after fewer samples; `lenient`
+    /// counts smaller progress and waits for more samples.
+    #[test]
+    fn strict_decides_sooner_and_lenient_later_than_the_default() {
+        use crate::progress::{ProgressSample, ProgressWindow};
+
+        let strict = ScoringConfig::strict();
+        let default = ScoringConfig::default();
+        let lenient = ScoringConfig::lenient();
+        // Whether one sample's growth by `output` bytes of output and `io`
+        // bytes of I/O is progress.
+        let progressing = |config: &ScoringConfig, output: u64, io: u64| {
+            let mut window = ProgressWindow::new(config.clone());
+            window.push(ProgressSample::builder().build());
+            window.push(ProgressSample::builder().output_bytes(output).io_bytes(io).build());
+            window.compute_score().is_progressing(window.config().progress_threshold)
+        };
+        // Whether `quiet` unchanged samples after a first one are a stall.
+        let stalled_after = |config: &ScoringConfig, quiet: usize| {
+            let mut window = ProgressWindow::new(config.clone());
+            for _ in 0..=quiet {
+                window.push(ProgressSample::builder().build());
+            }
+            window.compute_score().is_stalled
+        };
+        // Whether `samples` samples on one stack are a stable stack.
+        let steady_after = |config: &ScoringConfig, samples: usize| {
+            let mut window = ProgressWindow::new(config.clone());
+            for _ in 0..samples {
+                window.push(ProgressSample::builder().stack_hash(Some(0x5EED)).build());
+            }
+            window.compute_score().has_stable_stack
+        };
+
+        // 3,333 bytes of output score about 0.075; 13,000 bytes of I/O about 0.15.
+        assert!(
+            progressing(&lenient, 3_333, 0) && !progressing(&default, 3_333, 0),
+            "a score of 0.075 is progress for a patient monitor only"
+        );
+        assert!(
+            progressing(&default, 0, 13_000) && !progressing(&strict, 0, 13_000),
+            "a score of 0.15 is progress by default but not for a strict monitor"
+        );
+        assert!(
+            stalled_after(&strict, 2) && !stalled_after(&default, 2),
+            "two quiet samples are a stall for a strict monitor only"
+        );
+        assert!(
+            stalled_after(&default, 4) && !stalled_after(&lenient, 4),
+            "four quiet samples are a stall by default but not for a patient monitor"
+        );
+        assert!(
+            steady_after(&strict, 2) && !steady_after(&default, 2),
+            "two samples on one stack are a stable stack for a strict monitor only"
+        );
+        assert!(
+            steady_after(&default, 4) && !steady_after(&lenient, 4),
+            "four samples on one stack are stable by default but not for a patient monitor"
+        );
+    }
 }

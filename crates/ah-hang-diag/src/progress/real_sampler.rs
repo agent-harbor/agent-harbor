@@ -420,4 +420,30 @@ mod tests {
             s2.syscall_count
         );
     }
+
+    /// A sample's `syscall_count` is the cumulative count of observed changes
+    /// of the system call the process is in (`track_syscall_changes`, from
+    /// `/proc/[pid]/syscall`). It is `None` only in degraded mode, when that
+    /// file cannot be read, which is never the case for the sampler's own
+    /// process; and the first sample of a process has seen no change yet.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sampling_its_own_process_reports_a_syscall_change_count() {
+        let sampler = RealSampler::new();
+        let pid = std::process::id();
+
+        let first = sampler.sample(pid).expect("sample our own process");
+        let second = sampler.sample(pid).expect("sample our own process again");
+
+        assert_eq!(
+            first.syscall_count,
+            Some(0),
+            "the first sample is the baseline of the count"
+        );
+        assert!(
+            second.syscall_count.is_some(),
+            "our own /proc/[pid]/syscall is readable, so a count is reported: {:?}",
+            second.syscall_count
+        );
+    }
 }

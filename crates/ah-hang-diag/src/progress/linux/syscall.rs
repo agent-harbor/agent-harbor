@@ -410,4 +410,43 @@ mod tests {
             Err(SyscallSampleError::ProcessNotFound(_))
         ));
     }
+
+    /// A `SyscallSampleError` displays as what went wrong, with the detail it
+    /// carries, so a logged sampling failure explains itself: the parse error
+    /// for an empty `/proc/<pid>/syscall` names the pid and the cause.
+    #[test]
+    fn a_syscall_sampling_error_displays_its_cause() {
+        let empty = parse_syscall_content("", 7).expect_err("empty content is an error");
+        assert_eq!(
+            empty.to_string(),
+            "parse error: pid 7: empty syscall content"
+        );
+        assert_eq!(
+            SyscallSampleError::ProcessNotFound(7).to_string(),
+            "process 7 not found"
+        );
+        assert_eq!(
+            SyscallSampleError::PermissionDenied("no access".into()).to_string(),
+            "permission denied: no access"
+        );
+        assert_eq!(
+            SyscallSampleError::IoError("interrupted".into()).to_string(),
+            "I/O error: interrupted"
+        );
+    }
+
+    /// `SyscallSample::is_in_syscall` "Returns true if the process is
+    /// currently in a syscall": a process blocked in syscall 202 (`futex` on
+    /// x86_64) is in one, and is not running in user space.
+    #[test]
+    fn a_process_blocked_in_a_syscall_is_in_a_syscall() {
+        let state = parse_syscall_content("202 0x7f0000 0x80 0x0 0x0 0x0 0x0 0x0 0x0", 7)
+            .expect("parse a process blocked in futex");
+        let sample = SyscallSample::new(state);
+        assert!(sample.is_in_syscall(), "{sample:?} is in a syscall");
+        assert!(
+            !sample.is_running(),
+            "{sample:?} is not running in user space"
+        );
+    }
 }

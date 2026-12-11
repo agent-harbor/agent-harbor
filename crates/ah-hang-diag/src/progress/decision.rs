@@ -554,4 +554,85 @@ mod tests {
             decision
         );
     }
+
+    /// `ScoringConfig::stuck_threshold` left unset "is half of
+    /// `progress_threshold`" (`specs/Agent-Anti-Halting.md` § "Configuration":
+    /// "`stuck_threshold` = half of it"): with the default `progress_threshold`
+    /// of 0.1 a score of 0.075 is marginal progress and gets the minimum
+    /// extension, while the same score under a `progress_threshold` of 0.2,
+    /// whose half is 0.1, is diagnosed.
+    #[test]
+    fn the_default_stuck_threshold_is_half_the_progress_threshold() {
+        let decide = |progress_threshold: f64| {
+            let mut window = ProgressWindow::new(ScoringConfig {
+                progress_threshold,
+                ..ScoringConfig::default()
+            });
+            // Output only: 3,333 bytes in one sample score 0.075.
+            window.push(ProgressSample::builder().output_bytes(0).build());
+            window.push(ProgressSample::builder().output_bytes(3_333).build());
+            (window.compute_score().total, should_timeout(&window))
+        };
+
+        let (score, decision) = decide(0.1);
+        assert!(
+            score > 0.05 && score < 0.1,
+            "precondition: the score lies between half the threshold and the threshold: {score}"
+        );
+        assert_eq!(
+            decision,
+            TimeoutDecision::ExtendDeadline(Duration::from_secs(MIN_EXTENSION_SECS)),
+            "above half of a progress_threshold of 0.1: marginal progress (score {score})"
+        );
+
+        let (score, decision) = decide(0.2);
+        assert!(
+            score < 0.1,
+            "precondition: the score is below half of 0.2: {score}"
+        );
+        assert_eq!(
+            decision,
+            TimeoutDecision::TriggerDiagnosis,
+            "below half of a progress_threshold of 0.2: diagnosed (score {score})"
+        );
+    }
+
+    /// `should_timeout` step 5: a progressing command's extension is "scaled
+    /// between MIN and MAX" by its score, linearly (`calculate_extension`), so
+    /// a score `s` buys `MIN + s * (MAX - MIN)` seconds, to the whole second.
+    #[test]
+    fn a_progressing_command_is_extended_in_proportion_to_its_score() {
+        let line = |score: f64| {
+            MIN_EXTENSION_SECS as f64 + score * (MAX_EXTENSION_SECS - MIN_EXTENSION_SECS) as f64
+        };
+
+        // 100 changed files and 1 MB of I/O in one sample score about 0.53.
+        let mut window = ProgressWindow::new(ScoringConfig::default());
+        window.push(ProgressSample::builder().build());
+        window.push(ProgressSample::builder().file_changes_count(100).io_bytes(1_000_000).build());
+        let score = window.compute_score();
+        assert!(
+            score.is_progressing(window.config().progress_threshold) && score.total < 1.0,
+            "precondition: progressing, below the full score: {}",
+            score.total
+        );
+        let extension = should_timeout(&window)
+            .extension()
+            .expect("a progressing command's deadline is extended");
+        assert!(
+            (extension.as_secs_f64() - line(score.total)).abs() < 1.0,
+            "score {} extends by {extension:?}, expected about {:.2}s",
+            score.total,
+            line(score.total)
+        );
+
+        for fraction in [0.25, 0.5, 0.75] {
+            let extension = calculate_extension(fraction);
+            assert!(
+                (extension.as_secs_f64() - line(fraction)).abs() < 1.0,
+                "score {fraction} extends by {extension:?}, expected about {:.2}s",
+                line(fraction)
+            );
+        }
+    }
 }

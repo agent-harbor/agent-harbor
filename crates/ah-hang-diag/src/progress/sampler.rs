@@ -497,4 +497,27 @@ mod tests {
         let recording = RecordingSampler::new(MockSampler::new(vec![]));
         assert_eq!(recording.name(), "RecordingSampler");
     }
+
+    /// `ProgressSampler::name` "Returns the name of this sampler for logging
+    /// purposes", and a sampler that does not override it is named after the
+    /// trait, "ProgressSampler". That is also what
+    /// `ProgressMonitor::sampler_name` ("Returns the sampler name for
+    /// logging/debugging") reports for a monitor built on such a sampler.
+    #[test]
+    fn a_sampler_that_does_not_name_itself_is_called_progress_sampler() {
+        use crate::progress::{MonitorConfig, ProgressMonitor};
+
+        /// Implements only the required `sample` method.
+        struct Unnamed;
+
+        impl ProgressSampler for Unnamed {
+            fn sample(&self, _pid: u32) -> Result<ProgressSample, SamplerError> {
+                Ok(ProgressSample::new())
+            }
+        }
+
+        assert_eq!(Unnamed.name(), "ProgressSampler");
+        let monitor = ProgressMonitor::new(Unnamed, MonitorConfig::default());
+        assert_eq!(monitor.sampler_name(), "ProgressSampler");
+    }
 }

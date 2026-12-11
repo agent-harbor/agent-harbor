@@ -756,4 +756,77 @@ mod tests {
         let config = MonitorConfig::new().with_window_size(0);
         assert_eq!(config.window_size, 2);
     }
+
+    /// `sample_and_decide` § "Extension Limits": every `ExtendDeadline` it
+    /// returns is a granted extension, and once `max_extensions` have been
+    /// granted a command that is still progressing gets `TriggerDiagnosis`
+    /// instead, until `reset_extensions` makes room again; the diagnosis then
+    /// decides (`specs/Agent-Anti-Halting.md` § "Process Timeout Delivery and
+    /// Periodic Backoff": "once `max_timeout_extensions` are used, each later
+    /// deadline runs the full ladder").
+    #[test]
+    fn extensions_are_counted_and_capped_at_max_extensions() {
+        // A steady megabyte of I/O per sample: progressing at every decision
+        // from the second sample on.
+        let samples: Vec<ProgressSample> = (1..=5)
+            .map(|step| ProgressSample::builder().io_bytes(step * 1_000_000).build())
+            .collect();
+        let config = MonitorConfig::new().with_max_extensions(2);
+        let mut monitor = ProgressMonitor::new(MockSampler::new(samples), config);
+
+        assert_eq!(
+            monitor.sample_and_decide(1234),
+            Ok(TimeoutDecision::Continue),
+            "one sample decides nothing"
+        );
+        for granted in 1..=2 {
+            let decision = monitor.sample_and_decide(1234);
+            assert!(
+                matches!(decision, Ok(TimeoutDecision::ExtendDeadline(_))),
+                "extension {granted}: {decision:?}"
+            );
+            assert_eq!(monitor.extensions_granted(), granted);
+        }
+        assert_eq!(
+            monitor.sample_and_decide(1234),
+            Ok(TimeoutDecision::TriggerDiagnosis),
+            "past max_extensions a progressing command is diagnosed, not extended"
+        );
+        assert_eq!(
+            monitor.extensions_granted(),
+            2,
+            "a refused extension is not granted"
+        );
+
+        monitor.reset_extensions();
+        let decision = monitor.sample_and_decide(1234);
+        assert!(
+            matches!(decision, Ok(TimeoutDecision::ExtendDeadline(_))),
+            "after reset_extensions it is extended again: {decision:?}"
+        );
+        assert_eq!(monitor.extensions_granted(), 1);
+    }
+
+    /// `ProgressMonitor::config` returns the configuration the monitor was
+    /// built with; a caller reads its sampling interval there.
+    #[test]
+    fn the_monitor_reports_the_configuration_it_was_built_with() {
+        let config = MonitorConfig::new()
+            .with_sampling_interval(Duration::from_millis(125))
+            .with_window_size(4)
+            .with_scoring_config(ScoringConfig::strict())
+            .with_max_extensions(7)
+            .with_graceful_degradation(false);
+        let monitor = ProgressMonitor::new(MockSampler::new(vec![]), config);
+
+        let reported = monitor.config();
+        assert_eq!(reported.sampling_interval, Duration::from_millis(125));
+        assert_eq!(reported.window_size, 4);
+        assert_eq!(reported.max_extensions, 7);
+        assert!(!reported.graceful_degradation);
+        assert_eq!(
+            reported.scoring_config.stall_sample_threshold,
+            ScoringConfig::strict().stall_sample_threshold
+        );
+    }
 }
