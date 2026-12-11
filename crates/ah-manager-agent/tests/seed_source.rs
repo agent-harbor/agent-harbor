@@ -534,3 +534,41 @@ fn a_scoped_seed_from_history_grows_only_with_its_own_entries() {
     }
     assert_eq!(unchanged, 2, "both billing commits were checked");
 }
+
+/// `git` lists a commit's paths, and `git status` its changes, by name:
+/// `.ah/manager/a.md`, `.ah/workspace-index.md`, `AGENTS.md`. The seed does
+/// not take that order: a commit's edits reach it as the index's, then the
+/// Behavior Files' by `manager-behavior-paths` (`AGENTS.md` before
+/// `.ah/manager`) and path, and uncommitted edits in the same order.
+#[test]
+fn edits_follow_the_seed_order_not_the_file_names() {
+    let dir = repo();
+    let root = dir.path();
+    write(root, ".ah/manager/b.md", "guide b\n");
+    write(root, ".ah/manager/a.md", "guide a\n");
+    write(root, ".ah/workspace-index.md", "index v1\n");
+    write(root, "AGENTS.md", "rules v1\n");
+    commit(root, "base");
+    write(root, ".ah/manager/a.md", "guide a v2\n");
+    write(root, ".ah/workspace-index.md", "index v2\n");
+    write(root, "AGENTS.md", "rules v2\n");
+
+    let source = read(root);
+    assert_eq!(
+        shape(&source),
+        [
+            "WorkspaceIndex .ah/workspace-index.md",
+            "Behavior AGENTS.md",
+            "Behavior .ah/manager/a.md",
+            "Behavior .ah/manager/b.md",
+        ],
+    );
+    assert_eq!(
+        shape_of(&source.uncommitted),
+        [
+            "WorkspaceIndex .ah/workspace-index.md",
+            "Behavior AGENTS.md",
+            "Behavior .ah/manager/a.md",
+        ],
+    );
+}

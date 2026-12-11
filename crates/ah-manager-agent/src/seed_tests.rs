@@ -792,3 +792,16 @@ fn a_schema_that_cannot_be_evaluated_fails_a_focused_seed() {
     );
     assert!(build_scoped_seed(&source, JournalWindow::default(), &SeedScope::Fleet).is_ok());
 }
+
+/// A focused scope reports the campaign and the repositories it was built
+/// for: the repositories once each, by name.
+#[test]
+fn a_focused_scope_names_its_campaign_and_its_repos() {
+    let scope = FocusedScope::new("auth", ["web", "api", "web"], &AhLib::embedded())
+        .expect("the shipped entry schema resolves and compiles");
+    assert_eq!(scope.plan_slug(), "auth");
+    assert_eq!(
+        scope.governed_repos().iter().map(String::as_str).collect::<Vec<_>>(),
+        ["api", "web"]
+    );
+}
