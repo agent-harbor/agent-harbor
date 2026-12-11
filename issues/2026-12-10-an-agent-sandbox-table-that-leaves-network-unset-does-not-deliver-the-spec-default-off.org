@@ -1,0 +1,96 @@
+#+TITLE: An agent-sandbox table that leaves network unset does not deliver the spec's default off, so Claude Code's sandbox prompts for any host
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: crates/ah-agents/src/agent_config/agent_sandbox.rs (=plan=, =set_fields=, =claude=, =copilot=, =gemini=, =codex_mode=, =grok_base=, =muse=)
+  :spec: specs/Shared-Agent-Configuration/Agent-Sandbox.md § Keys, § Translation, § Native forms (Claude Code row)
+  :kind: divergence
+  :severity: high
+  :class: security
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =agent_sandbox::plan= renders one line per field a layer set (=set_fields= pushes a field only
+  when the resolution has a value for it). A field the table leaves out gets no line and no
+  effect, so the agent keeps its own default for it, not the spec's.
+
+  For Claude Code, =[agent-config.agent-sandbox] enabled = true= delivers =sandbox.enabled = true=
+  and =sandbox.allowUnsandboxedCommands = false= in the process =--settings= and nothing about the
+  network: neither =sandbox.network.allowedDomains= nor =sandbox.network.strictAllowlist= is set.
+  The spec's own Claude Code row says that without =strictAllowlist: true= "an unlisted host
+  prompts", and the SAC-M11 measurement quotes Claude Code 2.1.322's schema: =strictAllowlist= "When
+  true, the sandbox runtime deterministically denies hosts not in allowedDomains instead of
+  prompting". So the sandbox the user asked for asks about (or, under the launcher's
+  =--dangerously-skip-permissions=, possibly lets through: not measured) every host, where the
+  spec's default is that none is reachable. The launch report has no =agent-sandbox.network= line,
+  so nothing says the default was not applied.
+
+  The shapes disagree with each other on unset fields:
+  - Muse treats an unset =network= as =off= (=muse= "enabled" passes =--sandbox-network restricted=,
+    "`off` is the default").
+  - Grok's =grok_needs_profile= treats it as =off= too and selects a restricting profile (whose file
+    is then never written; separate issue).
+  - Claude Code, Copilot CLI (=sandbox.userPolicy.network.allowOutbound= unset), Gemini CLI
+    (=tools.sandboxNetworkAccess= unset), Qwen Code and MiniMax Code leave the agent's own default.
+  - An absent =enabled= is read as on by =codex_mode= and =grok_base= when another field is set, while
+    Claude Code, Copilot CLI and Gemini CLI then write no =enabled= at all, so =network = "off"= alone
+    is reported =delivered= for Claude Code with its sandbox not turned on.
+
+* Expected
+
+  Agent-Sandbox.md § Keys: "=filesystem= ... Where sandboxed commands may write. Default
+  =workspace-write=." and "=network= ... Egress of sandboxed commands. Default =off=." § Native forms,
+  Claude Code: "=off= and =allow-list= set =strictAllowlist: true= (else an unlisted host prompts)".
+  § Translation: a value the agent cannot express is delivered as the nearest value that is no
+  looser. With the table present, an unset =network= is =off= and is delivered as =off=
+  (=allowedDomains: []=, =strictAllowlist: true= for Claude Code), with its own report line.
+
+  What an absent =enabled= means in a table that sets other fields is not specified. Proposed: the
+  table's presence turns the sandbox on unless =enabled = false=, the same in every shape, and the
+  report says so.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  At agents 3ea0520f, read only; nothing was run. No independent reader checked this record (the
+  audit brief forbids sub-agents).
+  - =specs/Shared-Agent-Configuration/Agent-Sandbox.md=: lines 39 and 42 (defaults), 69-72
+    (Translation), 84 (Claude Code row).
+  - =crates/ah-agents/src/agent_config/agent_sandbox.rs=: lines 129-206 (=plan= iterates
+    =set_fields=), 219-250 (=set_fields=), 296-314 (Claude "enabled"), 350-375 (Claude "network",
+    reached only when =network= is set), 273-286 (=enabled=, =filesystem=, =network= helpers with
+    defaults, used only inside a set field's plan), 410-419 (=codex_mode=), 738-756 (=grok_base=,
+    =grok_needs_profile=), 915-934 (Muse "enabled").
+  - =crates/ah-agents/tests/agent_config_sac_m11.rs=: lines 292-299 (=SANDBOX=, the only table the
+    per-agent test plans, sets =network= explicitly; no test plans a table without it).
+  - =docs/research/Agent-Configuration-Survey-2026-12/Promoted-Keys-Measurements.md= § Agent
+    sandbox, Claude Code network row and note 1 (read from the object store at 3ea0520f).
+
+* Suggested direction
+
+  Plan every field of a present table: compute the effective value with the spec's defaults
+  (=filesystem = workspace-write=, =network = off=) and render it, with a report line that says it is
+  the default. Decide and specify the absent =enabled=.
+
+* Related
+
+  - =issues/2026-12-10-grok-gets-a-sandbox-profile-that-is-never-written-when-the-agent-sandbox-table-sets-no-network-or-paths.org=
+  - =issues/2026-12-10-the-cursor-cli-and-minimax-code-launchers-drop-the-agent-config-launch-arguments-the-report-calls-delivered.org=
+
+* Confirmation
+
+  Not yet confirmed. In =crates/ah-agents/tests/agent_config_sac_m11.rs=, resolve a user layer with
+  only =[agent-config.agent-sandbox] enabled = true= and plan it for =AgentSoftware::Claude=. Assert
+  that the =--settings= document has =sandbox.network.strictAllowlist = true= and
+  =sandbox.network.allowedDomains = []=, and that the report has an =agent-sandbox.network= line.
+  Today both are absent. Negative control: with =network = "off"= set explicitly the same assertions
+  pass. A second assertion, with only =network = "off"= set, checks that =sandbox.enabled= is
+  written. To show the effect, a real Claude Code 2.1.322 run in a session-private home with the
+  first table, whose model asks a sandboxed =curl= to an unlisted host, must be refused without a
+  prompt. Linux; exact JSON comparison.

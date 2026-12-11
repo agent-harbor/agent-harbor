@@ -1669,11 +1669,13 @@ pub struct GcZfsSnapshotsArgs {
     #[arg(long)]
     pub include_session_snapshots: bool,
 
-    /// Deprecated compatibility flag. Clone cleanup is authorized only by
-    /// `ah:lifecycle=ephemeral-workspace`, never by a dataset name.
-    ///
-    /// It remains accepted for CLI compatibility but does not override
-    /// lifecycle metadata.
+    /// Also select branch workspaces: `ah:lifecycle=ephemeral-workspace`
+    /// clones and their origin snapshots. Without it they are never selected,
+    /// whatever their lease or age: nothing on them tells a finished
+    /// session's workspace from a persistent branch with unsaved work
+    /// (`specs/Task-Resource-Management.md`, "Leases alone never destroy a
+    /// branch"). With it, a branch this host's branch catalog still records is
+    /// kept, and if the catalog cannot be read every branch workspace is kept.
     #[arg(long)]
     pub include_branch_clones: bool,
 
@@ -2049,7 +2051,12 @@ impl GcZfsSnapshotsArgs {
         } else {
             Box::new(DirectZfsGcDestroyer { runner: &runner })
         };
-        let report = run_zfs_snapshot_gc_with(self, &runner, destroyer.as_ref())?;
+        let recorded = if self.include_branch_clones {
+            recorded_branches().await
+        } else {
+            RecordedBranches::Unread
+        };
+        let report = run_zfs_snapshot_gc_with(self, &runner, destroyer.as_ref(), &recorded)?;
         if self.json {
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else {
@@ -2173,19 +2180,96 @@ fn default_zfs_gc_destroyer<'a>(
     Box::new(DirectZfsGcDestroyer { runner })
 }
 
-/// [`run_zfs_snapshot_gc_with`] destroying through `runner` directly.
+/// What the invoking user's branch catalog (the one `ah branch list` reads)
+/// says of its branches, for `--include-branch-clones`: a branch workspace is
+/// selected only when the catalog records its branch as deleted (`ah branch
+/// rm` ran) and not live, the owner's affirmative decision. A branch the
+/// catalog does not know (another user's, a session's) is kept, and so is
+/// every one when the catalog is [`RecordedBranches::Unread`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RecordedBranches {
+    Unread,
+    Read {
+        live: std::collections::HashSet<String>,
+        deleted: std::collections::HashSet<String>,
+    },
+    /// A catalog whose owner deleted every branch (tests): the tests of the
+    /// lease, ownership and closure rules run beneath the catalog's decision.
+    #[cfg(test)]
+    EveryBranchDeleted,
+}
+
+/// The invoking user's catalog, read with [`recorded_branches_at`]. A run as
+/// root reads none: root's own catalog is not the one that records the
+/// branches the snapshots daemon created for users.
+async fn recorded_branches() -> RecordedBranches {
+    if nix::unistd::geteuid().is_root() {
+        tracing::warn!(
+            "ah gc zfs-snapshots: running as root, which owns no user's branch catalog; \
+             keeping every branch workspace"
+        );
+        return RecordedBranches::Unread;
+    }
+    match ah_local_db::Database::default_daemon_path() {
+        Ok(path) => recorded_branches_at(&path).await,
+        Err(error) => {
+            tracing::warn!(%error, "ah gc zfs-snapshots: no branch catalog path; keeping every branch workspace");
+            RecordedBranches::Unread
+        }
+    }
+}
+
+/// The branch catalog in the daemon database at `path`, opened read-only and
+/// never created or migrated: a missing file, a missing table or a schema this
+/// build cannot read is [`RecordedBranches::Unread`]. Opening it the way the
+/// daemon does would create and migrate an empty database for a user (or
+/// root) that has none, whose empty catalog would then look like a catalog
+/// that records no branch.
+async fn recorded_branches_at(path: &std::path::Path) -> RecordedBranches {
+    let read = async {
+        let pool = ah_local_db::connection::open_sqlite_read_only(path).await?;
+        let catalog = ah_local_db::BranchWorkspaceStore::new(&pool);
+        let ids = |rows: Vec<ah_local_db::BranchWorkspace>| {
+            rows.into_iter().map(|workspace| workspace.branch_id).collect()
+        };
+        let live = ids(catalog.list_live().await?);
+        let deleted = ids(catalog.list_deleted().await?);
+        pool.close().await;
+        anyhow::Ok(RecordedBranches::Read { live, deleted })
+    };
+    match read.await {
+        Ok(recorded) => recorded,
+        Err(error) => {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "ah gc zfs-snapshots: could not read the branch catalog; keeping every branch workspace"
+            );
+            RecordedBranches::Unread
+        }
+    }
+}
+
+/// [`run_zfs_snapshot_gc_with`] destroying through `runner` directly, with a
+/// branch catalog whose owner deleted every branch.
 #[cfg(test)]
 fn run_zfs_snapshot_gc(
     args: &GcZfsSnapshotsArgs,
     runner: &dyn ZfsGcCommandRunner,
 ) -> Result<ZfsGcReport> {
-    run_zfs_snapshot_gc_with(args, runner, &DirectZfsGcDestroyer { runner })
+    run_zfs_snapshot_gc_with(
+        args,
+        runner,
+        &DirectZfsGcDestroyer { runner },
+        &RecordedBranches::EveryBranchDeleted,
+    )
 }
 
 fn run_zfs_snapshot_gc_with(
     args: &GcZfsSnapshotsArgs,
     runner: &dyn ZfsGcCommandRunner,
     destroyer: &dyn ZfsGcDestroyer,
+    recorded_branches: &RecordedBranches,
 ) -> Result<ZfsGcReport> {
     let resources = collect_zfs_gc_candidates(args, runner)?;
     let deployment_id =
@@ -2196,6 +2280,7 @@ fn run_zfs_snapshot_gc_with(
         chrono::Utc::now(),
         &deployment_id,
         args.include_session_snapshots,
+        args.include_branch_clones.then_some(recorded_branches),
     )?;
     let candidates = confirm_orphaned_origins_have_no_clones(candidates, &mut protected, runner);
 
@@ -2361,6 +2446,7 @@ fn partition_zfs_gc_resources(
     now: chrono::DateTime<chrono::Utc>,
     deployment_id: &str,
     include_retained_snapshots: bool,
+    branch_workspaces: Option<&RecordedBranches>,
 ) -> Result<(Vec<ZfsGcResource>, Vec<ZfsGcProtectedResource>)> {
     let cutoff = if min_age_hours == 0 {
         None
@@ -2395,7 +2481,50 @@ fn partition_zfs_gc_resources(
             continue;
         }
         match resource.lifecycle.clone() {
-            Some(lifecycle) if lifecycle == "ephemeral-workspace" => {}
+            // A branch workspace (`specs/Task-Resource-Management.md`, "Leases
+            // alone never destroy a branch"): a finished session's and a
+            // persistent branch's look the same here, and the latter may hold
+            // unsaved work, so an expired lease never selects one on its own.
+            // On 2026-12-09/10 the hourly reaper destroyed live branches'
+            // clones this way after a power event left their lanes without
+            // their branch (no one renewed the leases).
+            Some(lifecycle) if lifecycle == "ephemeral-workspace" => {
+                let kept = match branch_workspaces {
+                    None => Some(
+                        "branch workspace; a lease alone never selects one (pass \
+                         --include-branch-clones to consider it)"
+                            .to_string(),
+                    ),
+                    Some(RecordedBranches::Unread) => Some(
+                        "branch workspace; the invoking user's branch catalog could not be read"
+                            .to_string(),
+                    ),
+                    #[cfg(test)]
+                    Some(RecordedBranches::EveryBranchDeleted) => None,
+                    Some(RecordedBranches::Read { live, deleted }) => {
+                        match resource.branch.as_deref() {
+                            Some(branch) if live.contains(branch) => Some(
+                                "branch workspace of a branch the invoking user's catalog \
+                                 records live; `ah branch rm` removes it"
+                                    .to_string(),
+                            ),
+                            Some(branch) if deleted.contains(branch) => None,
+                            _ => Some(
+                                "branch workspace the invoking user's catalog does not record \
+                                 as deleted (another user's branch, or a session's)"
+                                    .to_string(),
+                            ),
+                        }
+                    }
+                };
+                if let Some(protection) = kept {
+                    protected.push(ZfsGcProtectedResource {
+                        resource: resource.clone(),
+                        protection,
+                    });
+                    continue;
+                }
+            }
             Some(lifecycle)
                 if lifecycle == "retained-snapshot"
                     && resource.kind == ZfsGcResourceKind::Snapshot
@@ -3096,9 +3225,10 @@ pub fn format_zfs_gc_text(report: &ZfsGcReport) -> String {
     }
     if !report.include_branch_clones {
         out.push_str(
-            "Note: -ah_branch_ clone datasets are excluded by default; pass \
-             --include-branch-clones only after confirming persistent branch \
-             workspaces are disposable.\n",
+            "Note: branch workspaces (ah:lifecycle=ephemeral-workspace clones and their \
+             origin snapshots) are kept whatever their lease; pass \
+             --include-branch-clones only after confirming they are disposable (a \
+             branch this host still records is kept even then).\n",
         );
     }
     if report.min_age_hours > 0 {
@@ -4789,15 +4919,242 @@ exit 1
         (chrono::Utc::now() - chrono::Duration::hours(1)).timestamp()
     }
 
+    /// The arguments most tests below run with. They exercise the lease,
+    /// ownership and closure rules of workspace resources, which an operator
+    /// opts into with `--include-branch-clones`; the tests of the default
+    /// (branch workspaces kept) set it to `false` themselves.
     fn default_zfs_gc_args(apply: bool) -> GcZfsSnapshotsArgs {
         GcZfsSnapshotsArgs {
             apply,
             include_session_snapshots: false,
-            include_branch_clones: false,
+            include_branch_clones: true,
             min_age_hours: DEFAULT_ZFS_GC_MIN_AGE_HOURS,
             dataset_prefixes: Vec::new(),
             json: false,
         }
+    }
+
+    /// The resources of a branch whose lease expired, as the 2026-12-10
+    /// reaper found them on nixos-ci-bare-003: its clone and its origin
+    /// snapshot, past any age.
+    fn expired_branch_workspace() -> FakeZfsRunner {
+        let old = old_zfs_creation_epoch();
+        let clone = "zfs_root/root/home-ah_branch_branch-c63067ea";
+        let snapshot = "zfs_root/root/home@ah_snapshot_branch-c63067ea";
+        FakeZfsRunner::default()
+            .with_list("filesystem", &format!("{clone}\t2G\t{old}\n"))
+            .with_list("snapshot", &format!("{snapshot}\t89M\t{old}\n"))
+            .with_origin(clone, snapshot)
+    }
+
+    /// The reaper's data loss (2026-12-10): `ah-reap-expired-zfs-resources`
+    /// runs `ah gc zfs-snapshots --apply --include-session-snapshots
+    /// --min-age-hours 0` below its disk floor, and destroyed the clones and
+    /// snapshots of live branches whose leases had expired. Since
+    /// a7de34b2f2 (2026-07-24) the lease alone selected them, and
+    /// `--include-branch-clones` was ignored. A branch workspace is kept
+    /// without that flag, whatever its lease and age.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_branch_workspace_whose_lease_expired_is_kept_under_min_age_zero() {
+        let _log = test_log("reaper-keeps-branch-workspace");
+        let runner = expired_branch_workspace();
+        let mut args = default_zfs_gc_args(true);
+        args.include_session_snapshots = true;
+        args.include_branch_clones = false;
+        args.min_age_hours = 0;
+
+        let report = run_zfs_snapshot_gc(&args, &runner).expect("gc report");
+        assert!(
+            report.candidates.is_empty(),
+            "selected: {:?}",
+            report.candidates
+        );
+        assert_eq!(report.protected.len(), 2, "{:?}", report.protected);
+        assert!(
+            report.protected.iter().all(|kept| kept.protection.contains("branch workspace")),
+            "{:?}",
+            report.protected
+        );
+        assert!(
+            runner.commands().is_empty(),
+            "destroyed: {:?}",
+            runner.commands()
+        );
+    }
+
+    /// With `--include-branch-clones`, a branch workspace is destroyed only
+    /// when the invoking user's catalog records its branch as deleted: a live
+    /// branch, a branch the catalog does not know (another user's) and an
+    /// unread catalog all keep it. The recorded-deleted case is the control.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn include_branch_clones_destroys_only_branches_their_owner_deleted() {
+        let _log = test_log("reaper-branch-catalog");
+        let mut args = default_zfs_gc_args(true);
+        args.min_age_hours = 0;
+        let set = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect();
+        for (recorded, kept) in [
+            (
+                RecordedBranches::Read {
+                    live: set(&["branch-test"]),
+                    deleted: set(&[]),
+                },
+                "records live",
+            ),
+            (
+                RecordedBranches::Read {
+                    live: set(&["branch-other"]),
+                    deleted: set(&["branch-gone"]),
+                },
+                "does not record",
+            ),
+            // An id both deleted and live (reused by a re-create) is live.
+            (
+                RecordedBranches::Read {
+                    live: set(&["branch-test"]),
+                    deleted: set(&["branch-test"]),
+                },
+                "records live",
+            ),
+            (RecordedBranches::Unread, "could not be read"),
+        ] {
+            let runner = expired_branch_workspace();
+            let report = run_zfs_snapshot_gc_with(
+                &args,
+                &runner,
+                &DirectZfsGcDestroyer { runner: &runner },
+                &recorded,
+            )
+            .expect("gc report");
+            assert!(
+                report.candidates.is_empty(),
+                "{recorded:?}: {:?}",
+                report.candidates
+            );
+            assert!(
+                report.protected.iter().all(|resource| resource.protection.contains(kept)),
+                "{recorded:?}: {:?}",
+                report.protected
+            );
+            assert!(
+                runner.commands().is_empty(),
+                "{recorded:?}: {:?}",
+                runner.commands()
+            );
+        }
+
+        let runner = expired_branch_workspace();
+        let report = run_zfs_snapshot_gc(&args, &runner).expect("gc report");
+        assert_eq!(
+            runner.commands(),
+            vec![
+                vec!["unmount", "zfs_root/root/home-ah_branch_branch-c63067ea"],
+                vec!["destroy", "zfs_root/root/home-ah_branch_branch-c63067ea"],
+                vec!["destroy", "zfs_root/root/home@ah_snapshot_branch-c63067ea"],
+            ],
+            "{:?}",
+            report.protected
+        );
+    }
+
+    /// Without the flag the clone-before-snapshot closure the other tests
+    /// destroy is kept whole, whatever the catalog says.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn without_the_flag_a_deleted_branchs_closure_is_kept_too() {
+        let _log = test_log("reaper-flag-off-closure");
+        let runner = expired_branch_workspace();
+        let mut args = default_zfs_gc_args(true);
+        args.include_branch_clones = false;
+        let report = run_zfs_snapshot_gc(&args, &runner).expect("gc report");
+        assert!(report.candidates.is_empty(), "{:?}", report.candidates);
+        assert!(runner.commands().is_empty(), "{:?}", runner.commands());
+    }
+
+    /// The catalog is read at the real SQLite file boundary, read-only. A
+    /// path with no database yields `Unread` and leaves no file behind (the
+    /// daemon's own open would create and migrate an empty database there,
+    /// whose empty catalog would let every branch workspace be selected); a
+    /// file without the catalog's table is `Unread` too; a real catalog gives
+    /// its live and deleted branches.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_branch_catalog_is_read_from_the_file_read_only_and_never_created() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let missing = dir.path().join("daemon.sqlite");
+        assert_eq!(
+            recorded_branches_at(&missing).await,
+            RecordedBranches::Unread
+        );
+        assert!(
+            !missing.exists(),
+            "reading the catalog created {}",
+            missing.display()
+        );
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert!(
+            left.is_empty(),
+            "reading a missing catalog left files behind: {left:?}"
+        );
+
+        let foreign = dir.path().join("foreign.sqlite");
+        {
+            let db = ah_local_db::Database::open_sqlite_path(
+                &foreign,
+                &ah_local_db::PoolConfig::default(),
+            )
+            .await
+            .unwrap();
+            sqlx::query("DROP TABLE branch_workspaces").execute(db.pool()).await.unwrap();
+            db.pool().close().await;
+        }
+        assert_eq!(
+            recorded_branches_at(&foreign).await,
+            RecordedBranches::Unread
+        );
+
+        let real = dir.path().join("real.sqlite");
+        {
+            let db =
+                ah_local_db::Database::open_sqlite_path(&real, &ah_local_db::PoolConfig::default())
+                    .await
+                    .unwrap();
+            let store = ah_local_db::BranchWorkspaceStore::new(db.pool());
+            for id in ["branch-live", "branch-gone"] {
+                store
+                    .record(&ah_local_db::NewBranchWorkspace {
+                        branch_id: id,
+                        name: None,
+                        exec_path: "/tmp/ah-zfs-clones/clone/repo",
+                        source_path: "/srv/repo",
+                        workspace_root: None,
+                        provider: "zfs",
+                        working_copy: "cow-overlay",
+                        cleanup_token: None,
+                        task_branch: None,
+                        parent_branch_id: None,
+                        created_by_session: None,
+                        interpose: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+            assert!(store.mark_deleted("branch-gone").await.unwrap());
+            db.pool().close().await;
+        }
+        assert_eq!(
+            recorded_branches_at(&real).await,
+            RecordedBranches::Read {
+                live: ["branch-live".to_string()].into_iter().collect(),
+                deleted: ["branch-gone".to_string()].into_iter().collect(),
+            }
+        );
     }
 
     #[test]
@@ -6254,8 +6611,13 @@ exit 1
         let log = write_test_log("apply-through-destroyer", "E1\n");
         let (runner, clone, snapshot) = expired_closure_runner();
         let destroyer = RecordingDestroyer::default();
-        let report = run_zfs_snapshot_gc_with(&default_zfs_gc_args(true), &runner, &destroyer)
-            .expect("gc report");
+        let report = run_zfs_snapshot_gc_with(
+            &default_zfs_gc_args(true),
+            &runner,
+            &destroyer,
+            &RecordedBranches::EveryBranchDeleted,
+        )
+        .expect("gc report");
         assert_eq!(
             *destroyer.destroyed.borrow(),
             vec![clone.to_string(), snapshot.to_string()],
@@ -6283,8 +6645,13 @@ exit 1
             failing: vec![clone.to_string()],
             ..Default::default()
         };
-        let report = run_zfs_snapshot_gc_with(&default_zfs_gc_args(true), &runner, &destroyer)
-            .expect("gc report");
+        let report = run_zfs_snapshot_gc_with(
+            &default_zfs_gc_args(true),
+            &runner,
+            &destroyer,
+            &RecordedBranches::EveryBranchDeleted,
+        )
+        .expect("gc report");
         assert_eq!(report.destroyed.len(), 0, "log={}", log.display());
         assert_eq!(
             report.errors.len(),
@@ -6313,8 +6680,13 @@ exit 1
     fn zfs_gc_dry_run_succeeds_and_names_no_destroy_path() {
         let (runner, _clone, _snapshot) = expired_closure_runner();
         let destroyer = RecordingDestroyer::default();
-        let report = run_zfs_snapshot_gc_with(&default_zfs_gc_args(false), &runner, &destroyer)
-            .expect("gc report");
+        let report = run_zfs_snapshot_gc_with(
+            &default_zfs_gc_args(false),
+            &runner,
+            &destroyer,
+            &RecordedBranches::EveryBranchDeleted,
+        )
+        .expect("gc report");
         assert!(destroyer.destroyed.borrow().is_empty());
         assert_eq!(report.destroy_path, None);
         zfs_gc_outcome(&report).expect("a dry run succeeds");

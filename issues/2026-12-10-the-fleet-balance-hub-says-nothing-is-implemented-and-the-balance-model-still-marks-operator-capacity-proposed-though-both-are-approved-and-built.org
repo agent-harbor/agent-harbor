@@ -1,0 +1,76 @@
+#+TITLE: The Fleet Balance hub says nothing is implemented, and the Balance Model still marks operator capacity proposed, though both are approved and built
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: specs only (status lines); the code they describe: crates/ah-fleet-balance, crates/ah-rest-server/src/fleet_balance, crates/ah-rest-server/src/handlers/fleet_balance.rs
+  :spec: specs/Fleet-Balance/Fleet-Balance.md (status); specs/Fleet-Balance/Balance-Model.md (status, § Operator supply O)
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - Fleet-Balance.md lines 10-13: "☐ Proposed, 2026-11-09. Nothing here is
+    implemented." FBAL-M1, FBAL-M2 and FBAL-M3 are completed: =ah-fleet-balance=
+    computes the balance, and =GET /api/v1/fleet/balance= and
+    =GET /api/v1/fleet/events= serve it (=server.rs= lines 3991-3992). FBAL-AREQ9's
+    prepared compute orders are served too (=handlers/compute_orders.rs=).
+  - Balance-Model.md lines 15-18 ("☐ Amended (proposed 2026-11-24 ...):
+    operator capacity is the fourth supply") and line 275 ("_Amended 2026-11-24
+    (proposed)._"), beside line 8-11 ("✓ Approved by the operator, 2026-11-26
+    ... 'Approve, with both fixes'. The fixes ... are the operator block's
+    =away_until= and the snapshot example's operator supply split by running
+    and ready work"). The snapshot schema's description says the operator
+    parts were "proposed 2026-11-24, approved 2026-11-26", and the contract
+    type says "approved 2026-11-26".
+
+  - Remedies.md lines 226-231: until the server computes the near-limit state,
+    the presentations compute it from G7 and G8 "(☐ condition 4 is not yet
+    computed there)". It is: =practicalLimit= (=webui/shared/src/lib/fleet-summary/operator-numbers.ts=
+    lines 168-195) and the tray's =derive::practical_limit=
+    (=crates/ah-background/src/fleet_popup/derive.rs= lines 377-405) both
+    withhold =near-practical-limit= while an offered remedy keeps the fleet
+    from the limit (=keepsFromLimit= / =keeps_from_limit=).
+
+  A reader cannot tell whether the operator supply is approved, and the hub
+  sends an implementer to look for code that does not exist when it does.
+
+* Expected
+
+  Status lines that agree with the approvals recorded in the same files and in
+  the plan: the hub names what is built (the model, the REST snapshot and the
+  event stream, the prepared orders), and Balance-Model.md's operator-supply
+  markers agree with its line 8.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =specs/Fleet-Balance/Fleet-Balance.md=: lines 10-13
+  - =specs/Fleet-Balance/Balance-Model.md=: lines 8-18, line 275
+  - =specs/Schemas/fleet-balance-snapshot.v1.schema.json=: line 5 (description)
+  - =crates/ah-rest-api-contract/src/fleet_balance.rs=: lines 89-90 (=operator= "approved 2026-11-26")
+  - =milestones/2026-11-18-Fleet-Balance-Feed.milestones.org=: lines 95-97, 158-160, 236-238 (FBAL-M1 to M3 =:status: completed=)
+  - =crates/ah-rest-server/src/server.rs=: lines 3991-3992 (the two routes)
+  - =specs/Fleet-Balance/Remedies.md=: lines 226-231 (condition 4 "not yet computed")
+  - =webui/shared/src/lib/fleet-summary/operator-numbers.ts=: lines 135-195 (=keepsFromLimit=, =practicalLimit=)
+
+* Related
+
+  - issues/2026-12-10-the-glossary-calls-built-code-planned-or-future.org (the
+    same drift in this suite's Glossary entries).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A documentation check: Fleet-Balance.md's status no longer says "Nothing
+  here is implemented" and names the built parts; Balance-Model.md has no
+  "proposed" marker on the operator supply that line 8's approval covers.
+  Negative control: Operator-Capacity.md's "Nothing here is implemented" stays
+  true (no operator signal, presence or verdict is computed) and is left as is.

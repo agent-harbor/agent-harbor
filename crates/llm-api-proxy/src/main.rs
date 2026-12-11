@@ -610,6 +610,28 @@ struct OverloadArgs {
     /// further retry (default 1000).
     #[arg(long = "overload-initial-backoff-ms", value_name = "MS")]
     overload_initial_backoff_ms: Option<u64>,
+
+    /// The agent's stream-idle timeout (ms): an overload hold during which
+    /// that timer runs (the Responses WebSocket after `response.create`)
+    /// ends `--overload-agent-deadline-margin-ms` before it, whatever the
+    /// budget allows. `0` disables that deadline (default 300000, Codex's
+    /// measured `stream_idle_timeout_ms`).
+    #[arg(long = "overload-agent-stream-idle-ms", value_name = "MS")]
+    overload_agent_stream_idle_ms: Option<u64>,
+
+    /// How long before the agent's stream-idle timeout such a hold ends and
+    /// the overload is handed to the agent (ms; default 30000).
+    #[arg(long = "overload-agent-deadline-margin-ms", value_name = "MS")]
+    overload_agent_deadline_margin_ms: Option<u64>,
+
+    /// The longest one agent turn may be held in total across the agent's
+    /// re-sends (ms; HD-AREQ7, `[anti_halting.overload_resume] max_hold`):
+    /// past it each overload of the turn is handed back at once, so the
+    /// recorder's resume schedule takes over. Without this flag the cap a
+    /// resuming recorder declared in `AH_OVERLOAD_MAX_TURN_HOLD_MS` applies,
+    /// and without either there is none. `0` means none.
+    #[arg(long = "overload-max-turn-hold-ms", value_name = "MS")]
+    overload_max_turn_hold_ms: Option<u64>,
 }
 
 impl OverloadArgs {
@@ -618,6 +640,16 @@ impl OverloadArgs {
             self.overload_retry_budget_ms,
             self.overload_initial_backoff_ms,
         )
+        .with_agent_timer_overrides(
+            self.overload_agent_stream_idle_ms,
+            self.overload_agent_deadline_margin_ms,
+        )
+        .with_max_turn_hold(self.overload_max_turn_hold_ms.or_else(|| {
+            llm_api_proxy::overload::declared_max_turn_hold_ms(
+                std::env::var_os(ah_domain_types::overload_timing::OVERLOAD_MAX_TURN_HOLD_ENV)
+                    .as_deref(),
+            )
+        }))
     }
 }
 
@@ -1227,6 +1259,18 @@ enum Commands {
         /// validate is logged and ignored: the session runs unbootstrapped.
         #[arg(long = "monitor-bootstrap", value_name = "JSON")]
         monitor_bootstrap: Option<String>,
+
+        /// The session's agent overload timing (HD-AREQ7), as the JSON of an
+        /// `AgentOverloadTimingSpec` the launcher resolved from the agent
+        /// capability record for the agent version it probed. On the
+        /// Responses WebSocket the overload hold then ends a margin before
+        /// the record's stream-idle timer, for a connection whose
+        /// `User-Agent` names a version the record measured. A spec that
+        /// does not parse or validate is logged and ignored, and so is the
+        /// record for any other version: the hold keeps the configured
+        /// deadline (`--overload-agent-stream-idle-ms`).
+        #[arg(long = "agent-overload-timing", value_name = "JSON")]
+        agent_overload_timing: Option<String>,
 
         /// The Manager proxy-fed baseline's feed stage (`FM-AREQ36`;
         /// specs/Active-Proxy.md § "Journal-feed turns"), as the JSON of a
@@ -1840,6 +1884,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             account_limits_ingest,
             collection_mode,
             monitor_bootstrap,
+            agent_overload_timing,
             manager_feed,
             prefix_normalization,
             proxy_note,
@@ -1961,6 +2006,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     account_limits_ingest,
                 },
                 monitor_bootstrap,
+                agent_overload_timing,
                 manager_feed,
                 prefix_normalization,
                 proxy_note,
@@ -3387,6 +3433,38 @@ fn build_shielding_components(
 /// validate, or its ledger cannot be opened: the session then runs
 /// unbootstrapped rather than failing to launch, since the monitor is a
 /// notification channel and not a precondition of the agent's work.
+/// The session's agent overload timing from `--agent-overload-timing`, or
+/// `None`, said in the log, when it does not parse or validate: the hold then
+/// keeps the configured deadline.
+fn parse_agent_overload_timing(
+    json: &str,
+) -> Option<std::sync::Arc<ah_domain_types::overload_timing::AgentOverloadTimingSpec>> {
+    let spec = match serde_json::from_str::<ah_domain_types::overload_timing::AgentOverloadTimingSpec>(
+        json,
+    ) {
+        Ok(spec) => spec,
+        Err(error) => {
+            tracing::warn!(
+                operation = "agent_overload_timing",
+                %error,
+                "ignoring an --agent-overload-timing that does not parse; the overload hold keeps \
+                 the configured deadline"
+            );
+            return None;
+        }
+    };
+    if let Err(reason) = spec.validate() {
+        tracing::warn!(
+            operation = "agent_overload_timing",
+            %reason,
+            "ignoring an unusable --agent-overload-timing; the overload hold keeps the configured \
+             deadline"
+        );
+        return None;
+    }
+    Some(std::sync::Arc::new(spec))
+}
+
 fn build_monitor_bootstrap(
     json: &str,
     out_dir: &FsPath,
@@ -3777,6 +3855,7 @@ async fn run_raw_tls_mitm_launch(
     capture_attribution: llm_api_proxy::mitm::CaptureAttribution,
     account_cache_args: AccountCacheCliArgs,
     monitor_bootstrap_json: Option<String>,
+    agent_overload_timing_json: Option<String>,
     manager_feed_json: Option<String>,
     prefix_normalization_json: Option<String>,
     proxy_note_json: Option<String>,
@@ -4242,8 +4321,14 @@ async fn run_raw_tls_mitm_launch(
         }
         (None, None) => None,
     };
+    // HD-AREQ6: the listener's held overload sequences, made before either so
+    // the notification socket's provider prober reads the listener's.
+    let overload_sequences = llm_api_proxy::overload_sequence::OverloadHoldSequences::default();
     let notification_event_tx = if let Some(mut server) = notification_server {
         server.set_recorder_turn(recorder_turn.clone());
+        server.set_overload_prober(llm_api_proxy::overload_probe::OverloadProber::new(
+            overload_sequences.clone(),
+        ));
         // LLM-Traffic-Sources: this wrapper runs the agent and captures its
         // requests, so it declares the launch's sources, and only it knows
         // whether bodies are recorded. Every connection gets the declaration
@@ -4488,7 +4573,12 @@ async fn run_raw_tls_mitm_launch(
         Some(ledger) => proxy.fold_notes_recorded_in(ledger),
         None => proxy,
     };
-    let proxy = proxy.with_overload_policy(overload_policy);
+    let proxy = proxy
+        .with_overload_policy(overload_policy)
+        .with_agent_overload_timing(
+            agent_overload_timing_json.as_deref().and_then(parse_agent_overload_timing),
+        )
+        .with_overload_sequences(overload_sequences);
     let proxy = match manager_feed {
         Some(stage) => proxy.with_manager_feed(stage),
         None => proxy,
@@ -5475,10 +5565,15 @@ async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std
 
     // See the raw-tls-mitm-launch entry point: the recorder's reported turn.
     let recorder_turn = llm_api_proxy::otel::RecorderTurn::default();
+    // HD-AREQ6: shared by the listener and the socket's provider prober.
+    let overload_sequences = llm_api_proxy::overload_sequence::OverloadHoldSequences::default();
     let notification_event_tx = if let Some(socket_path) = notification_socket {
         tracing::info!("Starting notification socket server at {:?}", socket_path);
         let mut server = NotificationSocketServer::bind(&socket_path).await?;
         server.set_recorder_turn(recorder_turn.clone());
+        server.set_overload_prober(llm_api_proxy::overload_probe::OverloadProber::new(
+            overload_sequences.clone(),
+        ));
         let event_tx = server.event_sender();
         tokio::spawn(async move {
             if let Err(e) = server.run().await {
@@ -5522,7 +5617,7 @@ async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std
         collection_mode: None,
     })
     .await?;
-    let proxy = proxy.with_overload_policy(overload);
+    let proxy = proxy.with_overload_policy(overload).with_overload_sequences(overload_sequences);
     let actual_addr = proxy.local_addr()?;
     tracing::info!("Raw TLS MITM listener on {}", actual_addr);
     // The MITM forwards the agent's own credentials; it holds no provider key.
@@ -5964,6 +6059,10 @@ async fn run_proxy_server(
         match NotificationSocketServer::bind(&socket_path).await {
             Ok(mut server) => {
                 server.set_recorder_turn(recorder_turn.clone());
+                // HD-AREQ6: probes of this proxy's held overload sequences.
+                server.set_overload_prober(llm_api_proxy::overload_probe::OverloadProber::new(
+                    proxy.read().await.overload_sequences().clone(),
+                ));
                 let event_tx = Arc::new(server.event_sender());
                 // Spawn server task in background
                 tokio::spawn(async move {
@@ -6735,6 +6834,7 @@ data: [DONE]\n\n"
             provider_original: None,
             spend_signals: Vec::new(),
             rate_limit_absorbed: None,
+            overload_delivery: None,
         };
     }
 
@@ -6765,6 +6865,7 @@ data: [DONE]\n\n"
         provider_original: None,
         spend_signals: Vec::new(),
         rate_limit_absorbed: None,
+        overload_delivery: None,
     }
 }
 
@@ -9272,6 +9373,7 @@ async fn handle_antigravity_stream_generate_content(
             provider_original: None,
             spend_signals: Vec::new(),
             rate_limit_absorbed: None,
+            overload_delivery: None,
         });
     }
 
@@ -9391,6 +9493,7 @@ async fn handle_gemini_generate_content_inner(
                     provider_original: None,
                     spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
+                    overload_delivery: None,
                 });
             }
             return proxy_response_to_axum_response(ProxyResponse {
@@ -9402,6 +9505,7 @@ async fn handle_gemini_generate_content_inner(
                 provider_original: None,
                 spend_signals: Vec::new(),
                 rate_limit_absorbed: None,
+                overload_delivery: None,
             });
         }
     }
@@ -9442,6 +9546,7 @@ async fn handle_gemini_generate_content_inner(
                     provider_original: None,
                     spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
+                    overload_delivery: None,
                 })
             } else {
                 proxy_response_to_axum_response(ProxyResponse {
@@ -9453,6 +9558,7 @@ async fn handle_gemini_generate_content_inner(
                     provider_original: None,
                     spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
+                    overload_delivery: None,
                 })
             }
         }
@@ -10212,11 +10318,18 @@ fn openai_responses_method_router(
     .get(
         move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
             let request_headers = extract_session_headers_for_proxy(&headers);
+            let role_headers = responses_websocket_role_headers(&headers);
             let event_tx = event_tx.clone();
             let proxy = proxy.clone();
             async move {
                 ws.on_upgrade(move |socket| {
-                    handle_openai_responses_websocket(proxy, socket, request_headers, event_tx)
+                    handle_openai_responses_websocket(
+                        proxy,
+                        socket,
+                        request_headers,
+                        role_headers,
+                        event_tx,
+                    )
                 })
             }
         },
@@ -10270,6 +10383,11 @@ async fn handle_openai_responses(
     }
     let request_id = format!("req-{}", uuid::Uuid::new_v4());
     let request_payload_for_events = body.clone();
+    // HD-AREQ6: whose turn this request is, for the held overload sequence.
+    let role_headers: Vec<(String, String)> = request_headers
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
     let proxy_request = llm_api_proxy::proxy::ProxyRequest {
         client_format: llm_api_proxy::converters::ApiFormat::OpenAIResponses,
         mode,
@@ -10280,7 +10398,12 @@ async fn handle_openai_responses(
     };
 
     // Process through the proxy and return the response (including SSE data)
-    match proxy_guard.proxy_request(proxy_request).await {
+    let result = proxy_guard.proxy_request(proxy_request).await;
+    // HD-AREQ6: what this answer delivers to the session's held overload
+    // sequence, reported once the handler has handed the answer over.
+    let delivered = rewriting_overload_delivery(&result);
+    let sequences = proxy_guard.overload_sequences().clone();
+    let response = match result {
         Ok(mut response) => {
             // HTTP Responses requests carry their tool catalog on every turn,
             // unlike the WebSocket transport where Codex sends it once in a
@@ -10369,7 +10492,57 @@ async fn handle_openai_responses(
                 )))
                 .unwrap()
         }
+    };
+    sequences.publish(
+        event_tx.as_deref(),
+        "",
+        &role_headers,
+        llm_api_proxy::notification_socket::overload_hold_transports::REWRITING_HTTP,
+        delivered,
+    );
+    response
+}
+
+/// What one Responses answer of the request-rewriting proxy delivers to the
+/// session's held overload sequence (`llm_api_proxy::overload_sequence`): the
+/// overload hand-off or a rewrite after output the proxy recorded, else an
+/// answer or a failure by its status. The proxy publishes no session id on
+/// this path: its notification socket belongs to the recorder that started
+/// it, as for its absorbed overloads.
+fn rewriting_overload_delivery(
+    result: &Result<llm_api_proxy::proxy::ProxyResponse, llm_api_proxy::error::Error>,
+) -> llm_api_proxy::overload_sequence::Delivered {
+    use llm_api_proxy::overload_sequence::Delivered;
+    match result {
+        Ok(response) => response.overload_delivery.unwrap_or(if response.status < 400 {
+            Delivered::Answered
+        } else {
+            Delivered::Failed
+        }),
+        Err(error) => llm_api_proxy::proxy::overload_handoff_of_error(error)
+            .map_or(Delivered::Failed, Delivered::HandOff),
     }
+}
+
+/// The handshake headers of a Responses WebSocket that say whose turns the
+/// socket carries (HD-AREQ6): the agent's own word on the role, which holds
+/// for every turn of the socket, for the held overload sequence
+/// (`llm_api_proxy::overload_sequence::takes_part`).
+///
+/// They are kept apart from the headers the handler acts on
+/// ([`extract_session_headers_for_proxy`]), which go upstream with each turn.
+fn responses_websocket_role_headers(headers: &HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(name, _)| {
+            ah_llm_cost::live_usage::ROLE_HEADERS
+                .iter()
+                .any(|kept| name.as_str().eq_ignore_ascii_case(kept))
+        })
+        .filter_map(|(name, value)| {
+            Some((name.as_str().to_string(), value.to_str().ok()?.to_string()))
+        })
+        .collect()
 }
 
 /// Handle WebSocket connections on `/v1/responses`.
@@ -10381,6 +10554,7 @@ async fn handle_openai_responses_websocket(
     proxy: std::sync::Arc<tokio::sync::RwLock<LlmApiProxy>>,
     socket: axum::extract::ws::WebSocket,
     upgrade_headers: std::collections::HashMap<String, String>,
+    role_headers: Vec<(String, String)>,
     event_tx: EventSender,
 ) {
     use axum::extract::ws::Message;
@@ -10565,10 +10739,23 @@ async fn handle_openai_responses_websocket(
                 request_id,
                 request_payload_for_events,
                 proxy_guard.proxy_request(proxy_request).await,
+                proxy_guard.overload_sequences().clone(),
             )
         };
 
-        let (request_id, request_payload_for_events, result) = result;
+        let (request_id, request_payload_for_events, result, sequences) = result;
+        // HD-AREQ6: reported to the session's held overload sequence once the
+        // answer has been sent on the socket.
+        let delivered = rewriting_overload_delivery(&result);
+        let publish_delivery = || {
+            sequences.publish(
+                event_tx.as_deref(),
+                "",
+                &role_headers,
+                llm_api_proxy::notification_socket::overload_hold_transports::REWRITING_WEBSOCKET,
+                delivered,
+            )
+        };
 
         match result {
             Ok(response) => {
@@ -10615,6 +10802,7 @@ async fn handle_openai_responses_websocket(
                         tracing::warn!("Failed to send WebSocket message: {}", e);
                         return;
                     }
+                    publish_delivery();
                     continue;
                 }
 
@@ -10694,6 +10882,7 @@ async fn handle_openai_responses_websocket(
             }
         }
 
+        publish_delivery();
         // After sending the response, continue listening for more requests.
         // Codex may send multiple turns on the same WebSocket connection.
     }
@@ -13077,10 +13266,17 @@ timeline:
             get(
                 move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
                     let request_headers = extract_session_headers_for_proxy(&headers);
+                    let role_headers = responses_websocket_role_headers(&headers);
                     let proxy = proxy_for_ws.clone();
                     async move {
                         ws.on_upgrade(move |socket| {
-                            handle_openai_responses_websocket(proxy, socket, request_headers, None)
+                            handle_openai_responses_websocket(
+                                proxy,
+                                socket,
+                                request_headers,
+                                role_headers,
+                                None,
+                            )
                         })
                     }
                 },
@@ -13168,10 +13364,17 @@ timeline:
             get(
                 move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
                     let request_headers = extract_session_headers_for_proxy(&headers);
+                    let role_headers = responses_websocket_role_headers(&headers);
                     let proxy = proxy_for_ws.clone();
                     async move {
                         ws.on_upgrade(move |socket| {
-                            handle_openai_responses_websocket(proxy, socket, request_headers, None)
+                            handle_openai_responses_websocket(
+                                proxy,
+                                socket,
+                                request_headers,
+                                role_headers,
+                                None,
+                            )
                         })
                     }
                 },
@@ -15110,6 +15313,57 @@ timeline:
         assert!(
             relay(Some(&spec)).is_err(),
             "--manager-feed conflicts with --remote-proxy"
+        );
+    }
+
+    /// HD-AREQ6: the request-rewriting proxy's Responses WebSocket keeps,
+    /// for the held overload sequence, the handshake headers that say whose
+    /// turns the socket carries: Codex's `x-openai-subagent` and its
+    /// `x-codex-turn-metadata` (whose `thread_source` is the only mark of
+    /// its TUI's title thread), and no credential. A title thread's socket
+    /// then does not take part in the main conversation's sequence.
+    #[test]
+    fn responses_websocket_keeps_the_role_headers_of_its_handshake() {
+        use axum::http::{HeaderName, HeaderValue};
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "user-agent",
+            HeaderValue::from_static("codex-tui/0.167.1 (NixOS 26.5.0; x86_64)"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-codex-turn-metadata"),
+            HeaderValue::from_static(r#"{"request_kind":"turn","thread_source":"thread_title"}"#),
+        );
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer sk-not-kept"),
+        );
+        let kept = responses_websocket_role_headers(&headers);
+        assert!(
+            kept.iter().all(|(name, _)| name != "authorization"),
+            "no credential: {kept:?}"
+        );
+        assert!(
+            !llm_api_proxy::overload_sequence::takes_part(&kept),
+            "the title thread's socket is not the main conversation's: {kept:?}"
+        );
+        headers.remove("x-codex-turn-metadata");
+        headers.insert(
+            HeaderName::from_static("x-openai-subagent"),
+            HeaderValue::from_static("review"),
+        );
+        assert!(
+            !llm_api_proxy::overload_sequence::takes_part(&responses_websocket_role_headers(
+                &headers
+            )),
+            "a review sub-agent's socket"
+        );
+        headers.remove("x-openai-subagent");
+        assert!(
+            llm_api_proxy::overload_sequence::takes_part(&responses_websocket_role_headers(
+                &headers
+            )),
+            "an unmarked socket is the main conversation's"
         );
     }
 

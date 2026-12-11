@@ -55,6 +55,14 @@
 //! * [`keeps_500_for_a_store_failure`]: a store that genuinely fails is
 //!   `500 store-error`, not `503`: a `history.sqlite` that is not a database
 //!   (SQLite), the content store's table gone (PostgreSQL).
+//! * [`records_the_uploader`]: the `200` body's `uploader` and the route's
+//!   log line name who uploaded the bundle, for each kind of credential: an
+//!   enrollment's `chat_history_import` token (its executor id), the owner's
+//!   API key (the deployment owner `single-user`), a per-user API key (its
+//!   user) and a login session exchanged for the owner's key
+//!   (`POST /api/v1/auth/api-key/session`, its subject), also with the
+//!   scheme word repeated, which the tenant middleware admits; a refused
+//!   bundle's log line names it too.
 //!
 //! The multi-tenant `501` is a case of its own
 //! ([`multi_tenant_answers_501_before_reading_the_body`]): it depends on the
@@ -109,6 +117,9 @@
 //! * The genuine store failure is a real one: a `history.sqlite` that is not
 //!   a database, and on PostgreSQL the content store's `conversations` table
 //!   renamed under the running hub.
+//! * The route's log line is read from a capturing `tracing` subscriber this
+//!   process installs once ([`captured_logs`]): the hub runs in the test's
+//!   process, and its log is what an operator traces a bad bundle by.
 
 #![allow(dead_code)]
 
@@ -140,6 +151,10 @@ use tokio::task::JoinHandle;
 
 pub const JWT_SECRET: &str = "chat-import-route-test-secret-do-not-use-in-production";
 pub const OWNER_KEY: &str = "chat-import-route-owner-api-key";
+/// A per-user API key (`[auth.api_keys]`), attributed to [`KEY_USER`].
+pub const USER_KEY: &str = "chat-import-route-per-user-api-key";
+/// The user [`USER_KEY`] attributes requests to.
+pub const KEY_USER: &str = "fixture-key-user";
 /// The test vaults' passphrase.
 pub const PASS: &str = "chat import route test vault passphrase";
 /// The device header of the requests (the sending device's id).
@@ -526,7 +541,7 @@ pub async fn start_hub(backend: Backend, options: HubOptions) -> Hub {
         recordings_dir: Some(tmp.path().join("recordings")),
         jwt_secret: rest_auth.then(|| JWT_SECRET.to_string()),
         api_key: rest_auth.then(|| OWNER_KEY.to_string()),
-        api_keys: rest_auth.then(HashMap::new),
+        api_keys: rest_auth.then(|| HashMap::from([(USER_KEY.to_string(), KEY_USER.to_string())])),
         session_import_rate_limit: options.limits,
         chat_history_vault: options.vault,
         ..ServerConfig::default()
@@ -1527,4 +1542,150 @@ pub async fn keeps_500_for_a_store_failure(backend: Backend) {
             );
         }
     }
+}
+
+// =============================================================================
+// The uploader
+// =============================================================================
+
+/// A buffer the capturing subscriber writes the process's log lines to.
+#[derive(Clone, Default)]
+pub struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLogs {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("log buffer").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+    type Writer = CapturedLogs;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+impl CapturedLogs {
+    /// The log lines written so far that contain every one of `needles`.
+    pub fn lines_with(&self, needles: &[&str]) -> Vec<String> {
+        String::from_utf8_lossy(&self.0.lock().expect("log buffer"))
+            .lines()
+            .filter(|line| needles.iter().all(|needle| line.contains(needle)))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+/// The process's log, captured by a global subscriber installed on first use
+/// (module documentation, "Mocks and stand-ins"). Global, not per thread:
+/// the hub logs from the runtime's worker threads.
+pub fn captured_logs() -> CapturedLogs {
+    static CAPTURED: std::sync::OnceLock<CapturedLogs> = std::sync::OnceLock::new();
+    CAPTURED
+        .get_or_init(|| {
+            let logs = CapturedLogs::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber)
+                .expect("the test process's only subscriber");
+            logs
+        })
+        .clone()
+}
+
+/// See the module documentation.
+pub async fn records_the_uploader(backend: Backend) {
+    let logs = captured_logs();
+    let vault = TestVault::create();
+    let hub = start_hub(
+        backend,
+        HubOptions::single_user(Some(vault.hub_vault(PASS))),
+    )
+    .await;
+    let (device, _) = device_store().await;
+    let bundle = device_bundle(&device, &vault, &vault).await;
+
+    // A login session, as `ah login` obtains one for the owner's key.
+    let exchanged = hub
+        .client
+        .post(hub.url("/api/v1/auth/api-key/session"))
+        .header("Authorization", format!("ApiKey {OWNER_KEY}"))
+        .send()
+        .await
+        .expect("exchange the owner's key for a session");
+    assert_eq!(exchanged.status(), StatusCode::OK, "the session exchange");
+    let session: Value = exchanged.json().await.expect("the session");
+    let access_token = session["access_token"].as_str().expect("an access token").to_string();
+
+    for (cred, expected, logged) in [
+        (
+            enrollment_token("chat_history_import"),
+            serde_json::json!({"kind": "enrollment", "executorId": "fixture-executor"}),
+            "uploader=enrollment executor fixture-executor",
+        ),
+        (
+            Cred::owner(),
+            serde_json::json!({"kind": "api-key", "principal": "single-user"}),
+            "uploader=api-key single-user",
+        ),
+        (
+            Cred::ApiKey(USER_KEY.to_string()),
+            serde_json::json!({"kind": "api-key", "principal": KEY_USER}),
+            "uploader=api-key fixture-key-user",
+        ),
+        (
+            Cred::Bearer(access_token.clone()),
+            serde_json::json!({"kind": "login-session", "principal": "single-user"}),
+            "uploader=login-session single-user",
+        ),
+        // The scheme word repeated: the tenant middleware strips every
+        // leading copy and admits the credential, so the route must
+        // attribute it as well, never answer it `401`.
+        (
+            Cred::ApiKey(format!("ApiKey {USER_KEY}")),
+            serde_json::json!({"kind": "api-key", "principal": KEY_USER}),
+            "uploader=api-key fixture-key-user",
+        ),
+        (
+            Cred::Bearer(format!("Bearer {access_token}")),
+            serde_json::json!({"kind": "login-session", "principal": "single-user"}),
+            "uploader=login-session single-user",
+        ),
+    ] {
+        let answer = hub.post(&bundle, &cred, true).await;
+        assert_eq!(answer.status, StatusCode::OK, "{logged}: {answer:?}");
+        assert_eq!(answer.body["uploader"], expected, "{logged}: {answer:?}");
+        assert!(
+            !logs.lines_with(&["chat_history_import", logged]).is_empty(),
+            "the import's log line names the uploader ({logged})"
+        );
+    }
+
+    // A refused bundle is traced to its uploader too: the hub's log names
+    // who sent it.
+    let mut forged = bundle.clone();
+    let last = forged.len() - 1;
+    forged[last] ^= 0x01;
+    let refused = hub.post(&forged, &enrollment_token("chat_history_import"), false).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{refused:?}");
+    assert!(
+        !logs
+            .lines_with(&[
+                "chat_history_import_refused",
+                "uploader=enrollment executor fixture-executor",
+                "bad-signature",
+            ])
+            .is_empty(),
+        "the refusal's log line names the uploader"
+    );
+    hub.assert_nothing_written("dry runs and a refused bundle").await;
 }

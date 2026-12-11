@@ -1,0 +1,37 @@
+#+TITLE: DASH-24/37 allow only a border and focus ring on a selected card where LSB-20/33 require a brand-tinted fill
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =specs/Design-System/WebUI/dashboard.md= (DASH-24, DASH-37); =specs/Design-System/WebUI/left-sidebar.md= (LSB-20, LSB-33)
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-24, DASH-37; left-sidebar.md LSB-20, LSB-33
+  :severity: medium -- the two briefs give opposite rules for the same card in the widened sidebar
+  :END:
+
+* Observed
+
+  The code follows LSB: =SESSION_CARD_SELECTED = 'border-brand bg-brand/[0.06]'= (webui/shared/src/components/task-feed/session/SessionCardView.tsx:80@0abed1535a), "the
+  selected sidebar row's (LSB-20): a brand tint with the brand edge (DASH-24)", and no ring (the ring is
+  keyboard focus only, =CARD_FOCUS=, line 83-84).
+
+* Expected
+
+  specs/Design-System/WebUI/dashboard.md:183-188@0abed1535a (DASH-24): "**Selected (keyboard):** border + the focus ring (3 px `--focus-ring-width` ...)
+  in `--border-active` and nothing else"; DASH-37 (specs/Design-System/WebUI/dashboard.md:235-237@0abed1535a) applies DASH-24 to the sidebar grid.
+  left-sidebar.md:232-236@0abed1535a (LSB-20): "a brand-tinted fill edged all round by a 1 px brand outline";
+  left-sidebar.md:301-303@0abed1535a (LSB-33): "the selected card ... carries the selected cue of LSB-20 in its card form".
+  Proposed: DASH-24 adopts LSB-20's cue for the selected card and keeps the ring for focus.
+
+* Evidence
+
+  Reads named above. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  Spec-only change.
+
+* Related
+
+  spec-audit.md DASH-24 (PRD proposal "2 px ring").

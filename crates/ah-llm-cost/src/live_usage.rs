@@ -145,6 +145,24 @@ pub const CLAUDE_AGENT_ID_HEADER: &str = "x-claude-code-agent-id";
 /// `thread_spawn`, `memory_consolidation` or another name (`guardian`,
 /// `collab_spawn`).
 pub const CODEX_SUBAGENT_HEADER: &str = "x-openai-subagent";
+/// Codex's turn-metadata header (`codex-rs/core/src/responses_metadata.rs`
+/// `X_CODEX_TURN_METADATA_HEADER`): a JSON object describing the request's
+/// thread and turn, sent on every Responses request and WebSocket handshake.
+/// Its `thread_source` names the thread the request belongs to
+/// (`ThreadSource` in `codex-rs/protocol/src/protocol.rs`).
+pub const CODEX_TURN_METADATA_HEADER: &str = "x-codex-turn-metadata";
+
+/// The request headers [`classify_request_role`] reads: the agents' own word
+/// on the role and the `User-Agent` the side-call catalogue matches by. A
+/// proxy path that keeps only some of a request's headers keeps these for
+/// the role decision; none is a credential.
+pub const ROLE_HEADERS: &[&str] = &[
+    CLAUDE_REQUEST_CLASS_HEADER,
+    CLAUDE_AGENT_ID_HEADER,
+    CODEX_SUBAGENT_HEADER,
+    CODEX_TURN_METADATA_HEADER,
+    "user-agent",
+];
 
 /// Claude Code's summarisation prompt, the last user message of its
 /// compaction request (Claude Code 2.1.272; read off its requests).
@@ -288,15 +306,18 @@ pub(crate) fn offers_tools(body: &Value) -> bool {
 ///    Codex's `x-openai-subagent` (`compact` is a compaction,
 ///    `memory_consolidation` and `guardian` side calls, any other value a
 ///    sub-agent);
-/// 2. a compaction body ([`is_compaction_body`]);
-/// 3. Claude Code's sub-agent id header: a sub-agent;
-/// 4. the side-call catalogue (LRC-AREQ1, "The side-call catalogue"): a request
+/// 2. Codex's thread, by the `thread_source` of its
+///    `x-codex-turn-metadata` ([`codex_thread_source_role`]): some of its
+///    side calls (its TUI's title call) are marked there and nowhere else;
+/// 3. a compaction body ([`is_compaction_body`]);
+/// 4. Claude Code's sub-agent id header: a sub-agent;
+/// 5. the side-call catalogue (LRC-AREQ1, "The side-call catalogue"): a request
 ///    that matches an entry of [`crate::side_calls`] for its agent and version
 ///    is an auxiliary call (a title, a suggestion, a routing probe). The
 ///    entries are signatures of the fixed text, the output limit and the tools
 ///    of each agent's own prompts, so the tools a request offers do not decide
 ///    the role on their own;
-/// 5. otherwise the main conversation. A request that matches no entry stays
+/// 6. otherwise the main conversation. A request that matches no entry stays
 ///    `main`, whatever its agent and whether or not it offers tools, so an
 ///    unrecognised side call is counted as a main turn until its signature is
 ///    catalogued, and an agent whose main turns offer no tools (aider) is not
@@ -325,6 +346,9 @@ pub fn classify_request_role(
             _ => RequestRole::Subagent,
         };
     }
+    if let Some(role) = codex_thread_source_role(request_headers) {
+        return role;
+    }
     if body.is_some_and(|body| is_compaction_body(path, body)) || is_compact_endpoint(path) {
         return RequestRole::Compaction;
     }
@@ -335,6 +359,40 @@ pub fn classify_request_role(
         return RequestRole::Auxiliary;
     }
     RequestRole::Main
+}
+
+/// The role the `thread_source` of Codex's [`CODEX_TURN_METADATA_HEADER`]
+/// gives a request, when it decides one.
+///
+/// Codex runs each conversation as a thread and names, in every request's
+/// turn metadata, the thread it belongs to (`ThreadSource` in
+/// `codex-rs/protocol/src/protocol.rs`: `user`, `subagent`,
+/// `guardian_review`, `memory_consolidation`, or a feature's own name). Some
+/// threads are marked nowhere else: the interactive TUI's title call
+/// (`codex-rs/tui/src/temporary_structured_request.rs`) sends no
+/// `x-openai-subagent`, only `thread_source` `system` (Codex 0.154.0) or
+/// `thread_title` (0.167.1, captured from both TUIs on 2026-12-06).
+///
+/// - `user`, and `automation` (a scheduled thread, which Codex's own
+///   analytics count as a user's: `codex-rs/analytics/src/reducer.rs`),
+///   decide nothing: the rules after this one do;
+/// - `subagent` is a sub-agent;
+/// - any other value is a side call: Codex's own side threads
+///   (`guardian_review`, `memory_consolidation`, the title's `thread_title`
+///   and `system`, `tui_side_chat`, `ambient_suggestions`, `thread_sample`)
+///   and a source a later Codex adds, which it marks as not the user's
+///   conversation.
+///
+/// `None` when the header is missing, is not a JSON object or has no string
+/// `thread_source`.
+fn codex_thread_source_role(request_headers: &[(String, String)]) -> Option<RequestRole> {
+    let metadata: Value =
+        serde_json::from_str(header(request_headers, CODEX_TURN_METADATA_HEADER)?).ok()?;
+    match metadata.get("thread_source")?.as_str()? {
+        "user" | "automation" => None,
+        "subagent" => Some(RequestRole::Subagent),
+        _ => Some(RequestRole::Auxiliary),
+    }
 }
 
 // ---------------------------------------------------------------------------

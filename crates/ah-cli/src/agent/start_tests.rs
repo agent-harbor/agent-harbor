@@ -4249,6 +4249,34 @@ fn sandbox_environment_keeps_the_developers_tool_cache_locations() {
     );
 }
 
+/// HD-AREQ7: the recorder's cap on one turn's total overload hold reaches
+/// the capture proxy inside the Linux sandbox, beside its declaration that
+/// it reads the overload notices.
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::parallel(env)]
+fn sandbox_environment_keeps_the_recorders_overload_declarations() {
+    let parent = [
+        (
+            ah_domain_types::overload_timing::OVERLOAD_MAX_TURN_HOLD_ENV,
+            "3600000",
+        ),
+        ("AH_NOTIFICATION_OVERLOAD_HOLD", "/run/notify/events.sock"),
+    ]
+    .map(|(key, value)| (key.to_string(), value.to_string()));
+    let environment: HashMap<String, String> =
+        build_sandbox_process_environment(parent, std::iter::empty())
+            .into_iter()
+            .collect();
+    assert_eq!(
+        environment
+            .get(ah_domain_types::overload_timing::OVERLOAD_MAX_TURN_HOLD_ENV)
+            .map(String::as_str),
+        Some("3600000")
+    );
+    assert!(environment.contains_key("AH_NOTIFICATION_OVERLOAD_HOLD"));
+}
+
 /// Exercise launch resolution, not just the native-policy helper.
 #[tokio::test]
 #[serial_test::serial(env, custom_llm_api_env)]
@@ -16131,6 +16159,7 @@ async fn the_tui_injection_decision_is_handed_to_the_recorder_over_its_ipc_socke
         agent_version: Some("2.1.272".into()),
         boundary: Some(InjectionBoundary::NextTurn),
         reason: None,
+        idle_backstop: None,
     };
     let recorder = tokio::spawn(async move {
         let mut seen = Vec::new();

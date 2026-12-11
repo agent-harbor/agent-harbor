@@ -1,0 +1,81 @@
+#+TITLE: The VS Code extensions note counts Windsurf, Crush and Groq among "12 CLI agents already integrated", which Agent Harbor cannot launch
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 0abed1535a29 (spec-vs-implementation audit, code reading; not run)
+  :area: =specs/3rd-Party-Agents/VS-Code-Extensions-Note.md= (§ "Recommendation for Agent Harbor", § "Summary"); =AgentSoftware::has_direct_launcher()= in =crates/ah-domain-types/src/agent.rs=
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-3p-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =VS-Code-Extensions-Note.md= § "High Priority (Standalone CLI)" says
+  "These have standalone CLI tools - immediate integration" and ticks
+  twelve agents ✅, among them *Windsurf*, *Crush* and *Groq Code CLI*.
+  § "Summary" repeats it: "**12** have standalone CLI interfaces (all in
+  Agent Harbor flake.nix)", "✅ **Immediate use**: 12 CLI agents in
+  flake.nix", and "Short term: Use the 12 CLI agents already integrated".
+
+  At 0abed1535a29:
+
+  - =AgentSoftware= has no Windsurf, Crush or Groq variant, and
+    =has_direct_launcher()= covers Codex, Claude, Copilot, Gemini, Goose,
+    Grok, Muse, Zcode, MinimaxCode, Amp, CursorCli, Cursor, Opencode, Qwen
+    and AntiGravity. There is no =ah windsurf=, =ah crush= or =ah groq=.
+  - =windsurf_session.rs= in =crates/ah-agents= only reads Windsurf
+    Cascade conversations; nothing launches Windsurf.
+  - Groq Code CLI is not in the dev shell at all: =aiCodingAgents= in
+    =nix/package-sets/tools.nix= has no groq entry, and the flake input is
+    =llm-agents.nix=, not "nix-ai-tools". =available_agents()= in
+    =crates/ah-agents/src/lib.rs= still names =groq= behind a feature with
+    no implementation.
+  - "Codex CLI (custom flake)": the dev shell ships the prebuilt upstream
+    =codex-default= package (=codex-default-package= in
+    =nix/package-sets/tools.nix=); the fork is only in the musl bundle.
+
+  The note also omits agents that /are/ supported (Grok, Muse, ZCode,
+  MiniMax Code, AntiGravity).
+
+* Expected
+
+  =specs/3rd-Party-Agents/3rd-Party-Agent-Description-Template.md= (the
+  supported-set note at its top) is the authority on what is supported:
+  the =AgentSoftware= variants whose =has_direct_launcher()= is true, and
+  "Editor-extension-only or unshipped tools (Cline, Continue, Aider,
+  Windsurf, Kilo/Roo, Crush, Groq) ... are NOT part of the supported set".
+  The note contradicts it. Its status table should either list the
+  supported set as the template defines it (or link to it) and stop
+  calling Windsurf, Crush and Groq integrated, or say plainly that it is a
+  2025 survey of what /could/ be integrated.
+
+* Evidence
+
+  Inferred from reading at 0abed1535a29 (re-checked at 70a2eb2caeb7); nothing was run.
+
+  - =grep -n 'Immediate use\|12\*\* have\|already integrated' specs/3rd-Party-Agents/VS-Code-Extensions-Note.md=
+  - =grep -n -A25 'fn has_direct_launcher' crates/ah-domain-types/src/agent.rs=
+  - =grep -rni groq flake.nix nix/= (only an npm lockfile hash matches)
+
+  Severity: medium. A contributor or agent reading the note as status
+  would add Crush/Groq/Windsurf work against the template's explicit rule.
+
+* Related
+
+  - Found by the 2026-12-10 spec-vs-implementation audit (area 3p-c,
+    ledger =docs/audits/2026-12-10-spec-impl-audit-ah-3p-c.md=).
+  - The 3p-a audit separately claimed the "nix-ai-tools" sourcing claims in
+    =Amp.md= and =Crush.md=; this issue is about the note's integration
+    status, not where the packages come from.
+  - =specs/3rd-Party-Agents/Groq-Code-CLI.md= makes the same "added to
+    flake.nix via nix-ai-tools" claim (outside this audit's P-Z range).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: a doc-consistency check that every agent the note ticks ✅
+  resolves through the =AgentSoftware= alias registry to a
+  =has_direct_launcher()= variant; =ah crush --help= fails today.

@@ -181,3 +181,13 @@ export const RingBanner: Story = {
     }
   },
 };
+
+/** The Change editor open: the verdict's text to edit, Confirm and Cancel below it. */
+export const ChangeEditorOpen: Story = {
+  render: () => verdictPage(),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(canvas.getByTestId('large-verdict-change'));
+    await expect(canvas.getByTestId('large-verdict-editor')).toBeVisible();
+  },
+};

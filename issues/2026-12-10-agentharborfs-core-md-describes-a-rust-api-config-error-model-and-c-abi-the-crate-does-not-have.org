@@ -1,0 +1,103 @@
+#+TITLE: AgentHarborFS-Core.md describes a Rust API, configuration, error model and C ABI that agentharborfs-core does not have
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/agentharborfs-core/src/{config,error,types,vfs,storage}.rs=, =crates/agentharborfs-ffi/src/c_api.rs=
+  :spec: =specs/AgentHarborFS/AgentHarborFS-Core.md= (§ Configuration, § Error Model, § Storage Backend, § Branching, § Core VFS API, § C ABI, § Usage Sketch); =AgentHarborFS-Core-Testing.md= (U3, U4, C1, representative tests); =AgentHarborFS.md= (§ Backstore)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - *Configuration* (=Core.md:241-393=):
+    - =FsConfig.lower: Option<LowerConfig>= does not exist. The lower root
+      is =overlay.lower_root=
+      (=crates/agentharborfs-core/src/config.rs:155-178=, =:963-994=).
+    - =FsConfig.backstore: BackstoreConfig { mode, root, prefer_native_snapshots }=
+      does not exist. =backstore= is a =BackstoreMode= enum with
+      =InMemory=, =HostFs { root, prefer_native_snapshots }=,
+      =Persistent { root }=, =RamDisk { size_mb }= and
+      =BumpAllocator { device_path, block_size }= (=config.rs:872-904=).
+      =AgentHarborFS.md:195= gives a third shape with =size_mb?= beside =mode=.
+    - =FsConfig.security= (=SecurityPolicy=) exists but is not in the spec's
+      =FsConfig=.
+    - =InterposeConfig.forwarding: ForwardingMode {Disabled, EagerUpperize}=
+      does not exist. The code has =enabled: bool= plus
+      =allow_windows_reparse= and =safety_net_subst= (=config.rs:1077-1106=).
+    - =OverlayConfig= also has =enabled=, =lower_root=, =copyup_mode=,
+      =visible_subdir= and =path_policy= (=config.rs:963-994=).
+      =Core.md:185= itself relies on "=OverlayConfig.lower_root=", which the
+      spec's own =OverlayConfig= (=:303-311=) lacks.
+      =PathPolicyConfig= also has =overlay_paths= (=config.rs:940=), and the
+      classifier gives it a priority the spec's four-step algorithm
+      (=Core.md:129-134=) does not list.
+  - *Error model* (=Core.md:397-412=, 12 variants): the crate's =FsError=
+    adds =OperationNotPermitted=, =DirectoryNotEmpty=, =BadFileDescriptor=,
+    =NotImplemented=, =PathOutsideWorkspace=, =ReadOnlyFilesystem=,
+    =TooManySymlinks=, =NameTooLong=, =CrossDeviceLink= and
+    =ForwardingUnavailable= (=crates/agentharborfs-core/src/error.rs:9-75=).
+    The spec names =FsError::ForwardingUnavailable= itself at =Core.md:73=.
+  - *Traits and types*: no =BranchManager= or =ProcessIdentity= trait
+    (=Core.md:474-491=). No =TempFileBackend= (=:430=). The disk backend is
+    =HostFsBackend=.
+  - *=FsCore= API* (=Core.md:511-587=):
+    - every path operation takes a =pid: &PID= the spec omits, e.g.
+      =mkdir(&self, pid: &PID, path, mode)= (=vfs.rs:12502=);
+    - =register_process(pid, user: User)= is
+      =register_process(pid, parent_pid, uid, gid) -> PID= (=:3190=);
+    - =user_for_process= and =branch_for_process= are =pub(crate)=, and the
+      latter returns =BranchId=, not =Option<BranchId>= (=:3366-3374=);
+    - =bind_process_to_branch_for_interpose(pid, branch)= is
+      =bind_process_to_branch_for_interpose(&self, branch_id)= plus a
+      =_with_pid= variant (=:8199-8203=);
+    - =unregister_process=, =readdir_in_branch= and =flush= do not exist;
+    - =Core-Testing.md= U3/U4 and its representative tests call
+      =bind_process_to_branch(b)=, which does not exist either.
+  - *C ABI* (=Core.md:625-666=): =AfFs= is a =u64= handle, not an opaque
+    pointer (=af_fs_create(config_json, AfFs *out_fs)=). Every file
+    operation takes a =pid= (=af_mkdir(fs, pid, path, mode)=, =c_api.rs:1244=).
+    =af_register_process= takes =parent_pid= and =out_pid= (=:90-97=).
+    =AfResult= has eleven more codes (=:44-62=), some of them macOS errno
+    values (=ELOOP 62=, =ENOTEMPTY 66=) beside Linux =ENOTSUP 95=.
+    =Core-Testing.md= C1 calls =af_bind_process_to_branch=, which does not
+    exist (the function is =af_bind_process_to_branch_for_interpose=,
+    =:1152=).
+  - The *Usage Sketch* (=Core.md:676-697=) does not compile against the
+    crate: =FsConfig= has no such fields list, =FsCore::new= returns an
+    owned core whose =mkdir_in_branch=/=create_in_branch= take a =&PID=,
+    and so on.
+
+  Severity: documentation drift. Nothing breaks at run time, but the spec reads
+  as the crate's API reference and code written from it does not compile.
+
+* Expected
+
+  The spec section is presented as "AgentHarborFS Core — Rust API
+  Specification" with no "illustrative" disclaimer, so it should match
+  the crate, or say which parts are aspirational.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  - Spec side. Regenerate the configuration, error and API blocks from the
+    crate, or mark them as a design sketch and point at the rustdoc.
+
+* Related
+
+  - Related drafts: =default_outside_policy= is never read; RamDisk mode;
+    =copyup_mode= is never read.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Compile the spec's Usage Sketch and representative unit tests
+  (=Core-Testing.md:257-298=) as a doctest against =agentharborfs-core=.
+  They fail to compile (missing fields, missing =pid= arguments, no
+  =bind_process_to_branch=).

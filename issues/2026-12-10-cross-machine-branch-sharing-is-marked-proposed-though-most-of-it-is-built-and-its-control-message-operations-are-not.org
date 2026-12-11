@@ -1,0 +1,82 @@
+#+TITLE: Cross-Machine-Branch-Sharing.md is marked =status: proposed= with every goal =[status:proposed]=, though most of it is built and shipped, while its =blob.fetch= / =branch.import= / =branch.list_imports= control operations do not exist
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md= (front matter, Goals, Non-Goals, Implementation Phases, §Daemon API); =crates/agentharborfs-proto/src/messages.rs= (=Request=)
+  :spec: =specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md= (front matter line 3; Goals lines 21-26; §Daemon API line 247)
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The spec says =status: proposed= (line 3, =last_updated: 2026-10-14=), and every
+  Goal and Non-Goal carries =[status:proposed]= (lines 21-33). The spec was edited
+  after that date, in 5e8ab49132 (2026-10-15), 0f2c759d2d and a9769c5aa8
+  (2026-10-20). At the tip, all of the following exist:
+
+  - CAS blob store with 1 MiB chunks, a 30-day import TTL, and the =ah1s:= / =ah1b:=
+    constructors: =crates/agentharborfs-cas/src/lib.rs@3ea0520f05=, milestone M28
+    completed.
+  - Every route in the §Daemon API table, plus =/imports/ahr=,
+    =/{branches|snapshots}/<id>/ahr= and =DELETE /share/<id>=
+    (=crates/ah-rest-server/src/server.rs:2340-2388@3ea0520f05=).
+  - Lazy import with per-blob verification and FUSE or static mounts, manifest
+    pagination and ETag (=crates/ah-rest-server/src/agentharborfs_snapshots.rs=; M29,
+    M30).
+  - AHR records =0x10= / =0x11= / =0x12= (=crates/ah-recorder/src/format.rs:33-41=) and
+    =ah agent record export --include-snapshot= / =import=
+    (=crates/ah-cli/src/record_snapshot_cmd.rs=; M32, M33).
+  - Rendezvous host-id resolution with proxy headers (=resolve_rendezvous_host=; M39).
+  - Capability tokens and =ah branch share= (=create_share=,
+    =crates/ah-cli/src/rest_branch_cmd.rs:3589=; M40).
+  - Editor =agent-harbor://fs= handlers (M31).
+  - Hosted executor release of a snapshot's blobs
+    (=crates/ah-cli/src/server/executor_workspace.rs:1159-1175,2022-2055=).
+
+  The control channel's =Request= enum
+  (=crates/agentharborfs-proto/src/messages.rs:21@3ea0520f05=) has no =blob.fetch=,
+  =branch.import= or =branch.list_imports=. A search for them, or for
+  =BlobFetch= / =BranchImport=, across =crates/agentharborfs-proto/src= finds nothing.
+
+  Severity: doc-status drift. Readers cannot tell built from planned: the front
+  matter says nothing is built, yet one promised piece (the control operations)
+  is not built while everything around it is.
+
+* Expected
+
+  - Status markers should say which parts are implemented, as other AgentHarborFS
+    specs do: front matter =status:= reflecting the shipped phases, and per-goal
+    =[status:implemented]= where built.
+  - =specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md:247@3ea0520f05=: "The daemon's
+    existing AgentHarborFS control message channel grows matching local-side
+    operations (=blob.fetch=, =branch.import=, =branch.list_imports=) so that other AH
+    binaries can drive imports without going through the REST loopback." This is
+    stated as part of the Daemon API, with no phase or "planned" marker. Line 39 (the
+    Control Messages link) repeats it.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  - Still legitimately planned: Hybrid =vcs-delta-plus-pointers= (marked Phase 2) and
+    E2E encryption (Phase 5). Those should stay marked planned.
+  - Phase 1's "local-only URL handling" is the one early-phase item not built; see
+    =2026-12-10-agent-harbor-fs-urls-require-host-and-refuse-the-path-and-task-forms-so-no-local-only-permalink-exists.org=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A spec-status lint could flag =status: proposed= on a spec whose milestones
+  (=milestones/Editor-Support/Editor-Support.milestones.org= M28-M33, M39, M40) are
+  =completed=. =grep -rn 'branch.import\|blob.fetch' crates/agentharborfs-proto/src=
+  returns nothing.

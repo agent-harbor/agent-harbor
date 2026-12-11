@@ -1180,6 +1180,8 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::LlmUsageTiming(_) => "llm_usage_timing",
         SessionEvent::PreventedHalts(_) => "prevented_halts",
         SessionEvent::RunnerReport(_) => "runner_report",
+        SessionEvent::ProxyOverloadHold(_) => "proxy_overload_hold",
+        SessionEvent::OverloadResume(_) => "overload_resume",
         SessionEvent::SessionAccountHandoff(_) => "session_account_handoff",
         SessionEvent::CommandHandedToPerson(_) => "command_handed_to_person",
         SessionEvent::CommandReturned(_) => "command_returned",
@@ -4950,6 +4952,12 @@ impl TaskExecutor {
             return Ok(());
         }
 
+        // FHA-M8 (G1): the replica that relaunches a session owns it, as the
+        // one that claims a queued session does. (A supervised session thawed
+        // above is this daemon's own already.) Taken before the status
+        // moves, so no replica starting meanwhile sees the session resuming
+        // without an owner and adopts it.
+        self.session_store.take_ownership(session_id).await?;
         self.transition_session_status(session_id, SessionStatus::Resuming, None)
             .await?;
 
@@ -10953,6 +10961,10 @@ impl TaskExecutor {
                             | Ok(ExpectedEventRequest::TrafficSourceRecords(_))
                             | Ok(ExpectedEventRequest::LlmUsageTiming(_))
                             | Ok(ExpectedEventRequest::SpendSignal(_))
+                            | Ok(ExpectedEventRequest::OverloadHold(_))
+                            // Never returned: `recv_request` hands a probe's
+                            // answer to the probe that asked.
+                            | Ok(ExpectedEventRequest::OverloadProbeResult(_))
                             // Folded into the episode it precedes by the
                             // client; never returned (Session-Analytics M7 D2).
                             | Ok(ExpectedEventRequest::RateLimitAbsorbedReason(_))

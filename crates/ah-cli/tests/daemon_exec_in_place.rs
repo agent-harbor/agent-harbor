@@ -1742,3 +1742,245 @@ fn an_ah_home_daemon_with_a_loose_run_directory_serves_the_transition_path_and_r
     drop(daemon);
     let _ = std::fs::remove_dir_all(&env.root);
 }
+
+/// A PostgreSQL database owned by a fresh ordinary role of the same name, on
+/// the cluster `DATABASE_URL` names (`scripts/with-ephemeral-postgres.sh`, as
+/// `common/hub_replicas.rs` creates one for a hub's replicas). Dropped on drop.
+struct ReplicaDatabase {
+    name: String,
+    admin_url: String,
+    url: String,
+}
+
+impl ReplicaDatabase {
+    fn create(runtime: &tokio::runtime::Runtime) -> Self {
+        let admin_url = std::env::var("DATABASE_URL").expect(
+            "DATABASE_URL must name a real PostgreSQL (scripts/with-ephemeral-postgres.sh); \
+             refusing a vacuous pass",
+        );
+        let name = format!("inplace_{}", uuid::Uuid::new_v4().simple());
+        runtime.block_on(async {
+            let admin = Self::connect(&admin_url).await;
+            for statement in [
+                format!("CREATE ROLE {name} LOGIN NOSUPERUSER NOBYPASSRLS"),
+                format!("CREATE DATABASE {name} OWNER {name}"),
+            ] {
+                sqlx::query(&statement).execute(&admin).await.expect("create the database");
+            }
+            admin.close().await;
+        });
+        // `postgres://postgres@127.0.0.1:<port>/<db>` -> as the owner role.
+        let authority = admin_url
+            .split_once("://")
+            .and_then(|(_, rest)| rest.split_once('@'))
+            .and_then(|(_, rest)| rest.split_once('/'))
+            .map(|(authority, _)| authority.to_string())
+            .expect("DATABASE_URL has the shape postgres://user@host:port/db");
+        Self {
+            url: format!("postgres://{name}@{authority}/{name}"),
+            name,
+            admin_url,
+        }
+    }
+
+    async fn connect(url: &str) -> sqlx::AnyPool {
+        sqlx::any::install_default_drivers();
+        sqlx::any::AnyPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(Duration::from_secs(20))
+            .connect(url)
+            .await
+            .unwrap_or_else(|e| panic!("connect to {url}: {e}"))
+    }
+
+    /// The migrations recorded in the database, in order (the tracking table
+    /// of `ah_db_migrations`, `DEFAULT_TRACKING_TABLE`).
+    fn migrations(&self, runtime: &tokio::runtime::Runtime) -> Vec<i64> {
+        runtime.block_on(async {
+            let pool = Self::connect(&self.url).await;
+            let versions = sqlx::query_scalar::<_, i64>(
+                "SELECT version FROM ah_schema_migrations ORDER BY version",
+            )
+            .fetch_all(&pool)
+            .await
+            .expect("read the migrations");
+            pool.close().await;
+            versions
+        })
+    }
+}
+
+impl Drop for ReplicaDatabase {
+    fn drop(&mut self) {
+        let (admin_url, name) = (self.admin_url.clone(), self.name.clone());
+        // Its own thread: a drop may run inside a test's runtime.
+        let _ = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+            if let Ok(runtime) = runtime {
+                runtime.block_on(async {
+                    let admin = Self::connect(&admin_url).await;
+                    let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
+                        .execute(&admin)
+                        .await;
+                    let _ =
+                        sqlx::query(&format!("DROP ROLE IF EXISTS {name}")).execute(&admin).await;
+                });
+            }
+        })
+        .join();
+    }
+}
+
+/// The daemon log's lines without the ANSI colours of its text format.
+fn plain_log_lines(daemon_log: &Path) -> Vec<String> {
+    let raw = std::fs::read_to_string(daemon_log).unwrap_or_default();
+    raw.lines()
+        .map(|line| {
+            let mut plain = String::with_capacity(line.len());
+            let mut chars = line.chars();
+            while let Some(c) = chars.next() {
+                if c == '\u{1b}' {
+                    for c in chars.by_ref() {
+                        if c == 'm' {
+                            break;
+                        }
+                    }
+                } else {
+                    plain.push(c);
+                }
+            }
+            plain
+        })
+        .collect()
+}
+
+/// FHA-M8: a hub replica that shares its PostgreSQL database with peers
+/// (`AH_COORDINATION_MODE=db-claimed`) is never handed over in place
+/// (`specs/Durable-Execution-State-and-HA.md` § FHA-AREQ4,
+/// `specs/Daemon-Hot-Upgrades.md` § "In-place hand-over (macOS)"). The new
+/// build refuses its start, naming the rolling restart, before any startup
+/// step: no database open, migration, node lease or ownership claim. The
+/// hand-over fails, and the previous build keeps serving under the same pid.
+///
+/// What the new build did is read from the daemon log, between the line in
+/// which the new build says how it started and the one in which the previous
+/// build, run again, says so. Every database step of a start is a logged
+/// startup step, and the replica's scope claim logs its own line; both are
+/// asserted to be in the log for the other starts, so their absence in the
+/// new build's part is not an artefact of the log. The recorded migrations
+/// are compared too, with the new build owing one more than it has
+/// (`AH_TEST_EXEC_HANDOVER_EXTRA_MIGRATION`).
+#[test]
+fn a_replica_sharing_its_database_is_not_handed_over_in_place_and_keeps_serving() {
+    let mut env =
+        Env::new("a_replica_sharing_its_database_is_not_handed_over_in_place_and_keeps_serving");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let database = ReplicaDatabase::create(&runtime);
+    let daemon = env.start_daemon(&[
+        ("AH_HUB_POSTGRES_URL", database.url.as_str()),
+        ("AH_COORDINATION_MODE", "db-claimed"),
+        ("AH_NODE_ID", "replica-a"),
+        ("AH_DEPLOYMENT_ID", "in-place-refusal"),
+        (ah_server::exec_handover::TEST_EXTRA_MIGRATION_ENV, "1"),
+    ]);
+    let pid = daemon.child.id();
+    let before = env.wait_for_pid_file(Duration::from_secs(5), |pf| pf.pid == pid);
+    let rest_port = before.rest.as_ref().expect("REST endpoint").port;
+    let migrations_before = database.migrations(&runtime);
+    env.log(format!("migrations before: {migrations_before:?}"));
+
+    env.update_bundle_in_place();
+    let outcome = hand_over(&mut env, pid);
+    env.log(format!("outcome: {outcome:?}"));
+    let error = outcome.expect_err("the hand-over of a db-claimed replica is refused");
+    assert!(
+        error.contains("previous build was run again in place"),
+        "{error}; {}",
+        env.hint()
+    );
+
+    // The previous build keeps serving, under the same pid.
+    let after = env.wait_for_pid_file(Duration::from_secs(60), |pf| pf.pid == pid);
+    let refusal =
+        "a hub replica sharing its database upgrades by rolling restart, not in-place hand-over";
+    let record = read_exec_record(&env.pid_file).expect("the hand-over record");
+    assert!(
+        matches!(&record.stage, ExecStage::FallbackServing { reason } if reason.contains(refusal)),
+        "the previous build serves again, for the refusal: {:?}; {}",
+        record.stage,
+        env.hint()
+    );
+    let mut daemon = daemon;
+    assert!(
+        matches!(daemon.child.try_wait(), Ok(None)),
+        "the daemon process still runs; {}",
+        env.hint()
+    );
+    let rest_port_after = after.rest.as_ref().expect("REST endpoint").port;
+    assert_eq!(
+        rest_port_after, rest_port,
+        "the REST listener was passed back"
+    );
+    // A REST route the previous build serves from the hub database.
+    let status = rest_status(rest_port_after, "/api/v1/sessions");
+    assert!(
+        status.starts_with("HTTP/1.1 200"),
+        "{status}; {}",
+        env.hint()
+    );
+    assert_eq!(
+        database.migrations(&runtime),
+        migrations_before,
+        "nothing was migrated; {}",
+        env.hint()
+    );
+
+    // What each image did, from the daemon log.
+    let lines = plain_log_lines(&env.daemon_log);
+    let started = |mode: &str| {
+        lines
+            .iter()
+            .position(|line| line.contains("how this daemon image started") && line.contains(mode))
+    };
+    let new_build = started("ExecTarget")
+        .unwrap_or_else(|| panic!("the new build logged how it started; {}", env.hint()));
+    let previous_again = started("Fallback").unwrap_or_else(|| {
+        panic!(
+            "the previous build, run again, logged how it started; {}",
+            env.hint()
+        )
+    });
+    assert!(new_build < previous_again, "{}", env.hint());
+    let scope_claim = "the startup reconciliation is limited to this replica's sessions";
+    let database_step = |line: &String| line.contains("startup step") || line.contains(scope_claim);
+    assert!(
+        lines[..new_build].iter().any(|line| line.contains(scope_claim))
+            && lines[previous_again..].iter().any(|line| line.contains(scope_claim)),
+        "the first start and the previous build run again each claimed this replica's scope, \
+         so the log shows such a claim; {}",
+        env.hint()
+    );
+    assert!(
+        lines[..new_build].iter().any(|line| line.contains("startup step")),
+        "the log shows startup steps; {}",
+        env.hint()
+    );
+    let new_builds_part = &lines[new_build..previous_again];
+    assert!(
+        new_builds_part.iter().any(|line| line.contains(refusal)),
+        "the new build named the rolling restart: {new_builds_part:#?}; {}",
+        env.hint()
+    );
+    let stepped: Vec<&String> = new_builds_part.iter().filter(|line| database_step(line)).collect();
+    assert!(
+        stepped.is_empty(),
+        "the new build refused before any startup step: {stepped:#?}; {}",
+        env.hint()
+    );
+    drop(daemon);
+    drop(database);
+    let _ = std::fs::remove_dir_all(&env.root);
+}

@@ -192,17 +192,12 @@ impl ManagerTuiArgs {
             seed.sandbox = ah_domain_types::manager_feed_launch::ManagerSandbox::Disabled;
         }
         seed.account = self.account.clone();
+        // One model for S and every fork: the workspace's `manager.model`
+        // (Manager-Agent.md § The seed script, "One model").
+        seed.model = crate::manager_seeded_launch::workspace_manager_model(&workspace)?;
         if self.print_seed {
             // Variable names only: their values may be private.
-            print_json_value(serde_json::json!({
-                "script": seed.script,
-                "systemPrompt": seed.system_prompt,
-                "allowedTools": seed.allowed_tools,
-                "watches": seed.watches,
-                "inheritedEnv": seed.env.keys().collect::<Vec<_>>(),
-                "operatorEnv": seed.operator_env.keys().collect::<Vec<_>>(),
-                "sandbox": seed.sandbox.as_str(),
-            }))?;
+            print_json_value(crate::manager_seeded_launch::printed_seed(&seed))?;
             return Ok(());
         }
         use anyhow::Context as _;

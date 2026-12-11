@@ -5239,7 +5239,9 @@ mod tests {
                 "AH_SESSION_ID=s ah agent monitor --session=s",
             ],
         );
-        assert_eq!(monitored(&live), [9_003, 9_004]);
+        // Its command string runs the notification channel, so the wrapper
+        // is never a command, not even before its child is reported.
+        assert_eq!(monitored(&live), [9_003]);
         start(
             &mut live,
             9_005,
@@ -5267,7 +5269,9 @@ mod tests {
                  '\"'\"'--session=s'\"'\"'' < /dev/null && pwd -P >| /tmp/cwd",
             ],
         );
-        assert_eq!(monitored(&live), [9_003, 9_006]);
+        // Its command string runs the notification channel, so the wrapper
+        // is never a command, not even before its child is reported.
+        assert_eq!(monitored(&live), [9_003]);
         start(
             &mut live,
             9_007,
@@ -5296,7 +5300,9 @@ mod tests {
                 "AH_SESSION_ID=s ah agent notifications --session=s",
             ],
         );
-        assert_eq!(monitored(&live), [9_003, 9_008]);
+        // Its command string runs the notification channel, so the wrapper
+        // is never a command, not even before its child is reported.
+        assert_eq!(monitored(&live), [9_003]);
         start(
             &mut live,
             9_009,
@@ -5307,6 +5313,46 @@ mod tests {
             monitored(&live),
             [9_003],
             "the notification channel waits by design under its new name"
+        );
+    }
+
+    /// On macOS `/bin/zsh` runs untraced (it has no drop-in replacement), so
+    /// the `ah agent monitor` that Claude Code's `Monitor` tool starts in a
+    /// `zsh -c` wrapper is never reported: only the wrapper's start is, from
+    /// the agent's spawn hook. Evidence bundle 6141108e (m4, 2026-12-10)
+    /// recorded that wrapper concluded stalled after five minutes. The
+    /// wrapper is told from its command string at its start, and never
+    /// monitored.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_an_untraced_shell_running_the_notification_monitor_is_never_monitored() {
+        let mut live = scripted(
+            Some(HOST),
+            8,
+            &[(AGENT, HOST), (9_101, AGENT), (9_102, AGENT)],
+        );
+        start(
+            &mut live,
+            AGENT,
+            HOST,
+            &["/usr/local/bin/node", "claude.js"],
+        );
+        start(
+            &mut live,
+            9_101,
+            AGENT,
+            &[
+                "/bin/zsh",
+                "-c",
+                r#"source /Users/zahary/.claude/shell-snapshots/snapshot-zsh-1796875673600-ozih1j.sh 2>/dev/null || true && setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_EQUALS 2>/dev/null || true && { \builtin unalias -- 'which'; \builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \builtin unalias -- 'unsetenv'; \builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'AH_SESSION_ID=5fc96621-f580-4e9c-a984-aa223ec5617f /nix/store/6jw9z5w8bi4nrky972b2h1smx6zgkbjj-agent-harbor-cli-0.6.23/bin/.ah-wrapped agent monitor '"'"'--session=5fc96621-f580-4e9c-a984-aa223ec5617f'"'"' '"'"'--database=/Users/zahary/Library/Application Support/agent-harbor/daemon.sqlite'"'"'' < /dev/null && pwd -P >| /tmp/claude-1dd1-cwd"#,
+            ],
+        );
+        // A command the same agent runs the same way is still monitored.
+        start(&mut live, 9_102, AGENT, &["/bin/zsh", "-c", "sleep 600"]);
+        assert_eq!(
+            monitored(&live),
+            [9_102],
+            "the notification monitor's wrapper waits by design; its child is never reported"
         );
     }
 

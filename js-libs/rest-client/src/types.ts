@@ -1532,6 +1532,13 @@ export interface InboxItem {
    */
   server?: string;
   /**
+   * The base URL of the connected server the item lives on, alongside
+   * `server` (any path prefix kept; no userinfo, query, fragment or trailing
+   * `/`). An item with no `session` opens under it: an `unreviewed_note` at
+   * `<serverOrigin>/notes?note=<id>`. Absent for the daemon's own items.
+   */
+  serverOrigin?: string;
+  /**
    * The request the agent parked under, when it named one: the feedback
    * request an answer to the item resolves (not an LLM request id).
    */
@@ -1558,7 +1565,7 @@ export interface InboxItem {
   command?: InboxInteractiveCommand;
   /** The call of a `call_verdict` item (not listed by the server yet). */
   call?: InboxCallVerdict;
-  /** The note of an `unreviewed_note` item; opened at `/notes?note=<id>` on its hub. */
+  /** The note of an `unreviewed_note` item; opened at `/notes?note=<id>` on its hub (under `serverOrigin` for a connected server's). */
   note?: InboxNote;
 }
 
@@ -4758,6 +4765,27 @@ export interface AcceptInvitationResponse {
   message: string;
   /** Organization the invitee joined, when reported by the server. */
   orgId?: string;
+}
+
+/**
+ * An invitation as `GET /api/v1/auth/invite/:token` describes it, before it is
+ * accepted (the platform's `InvitationDetailsResponse`).
+ */
+export interface InvitationDetailsResponse {
+  /** The inviting organization's display name. */
+  orgName: string;
+  /** The inviting organization's slug. */
+  orgSlug: string;
+  /** The address the invitation was sent to. */
+  email: string;
+  /** The role the invitation grants on acceptance. */
+  role: string;
+  /** When the invitation expires, ISO-8601 UTC. */
+  expiresAt: string;
+  /** `pending` (acceptable), `accepted` (already used) or `expired`. */
+  status: 'pending' | 'accepted' | 'expired';
+  /** The inviter's display name, when the server reports it. */
+  inviterName?: string;
 }
 
 /**
@@ -10172,6 +10200,12 @@ export interface AccountResetCredits {
   device_id: string;
   /** The provider's field mapping is confirmed (Codex); `false` while unconfirmed (U, Claude). */
   confirmed?: boolean;
+  /** Every banked reset, usable now or not (Claude's grants; CLD-M10, AL-AREQ17). */
+  banked_count?: number | null;
+  /** When the soonest banked reset expires (Unix ms). */
+  expires_at_ms?: number | null;
+  /** The windows the soonest-expiring grant clears. */
+  expiring_window?: string | null;
 }
 
 /** One credential minted in an account (Q90). Never a secret. */
