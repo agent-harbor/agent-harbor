@@ -1,0 +1,104 @@
+#+TITLE: A feedback request's timeout never expires it: the request stays pending forever and no feedback_expired event is sent
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/handlers/feedback.rs, crates/ah-rest-server/src/feedback_channels.rs, crates/ah-local-db/src/models.rs, specs/Agent-Feedback.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Feedback.md vs crates/ah-rest-server/src/handlers/feedback.rs
+  :END:
+
+* Observed
+  Spec, =specs/Agent-Feedback.md= § "Feedback lifecycle", "Error / timeout branches"
+  (lines 1022-1024@0abed1535a):
+
+  #+begin_quote
+  The agent supplies a `timeout` when creating the request. After it
+  elapses, the server transitions the request to `expired` and emits a
+  `feedback_expired` SSE event.
+  #+end_quote
+
+  § "3. Wait for a response" (line 1236): "Poll until `status != \"pending\"`."
+  The create call's body carries only =timeout= (line 1152:
+  ="timeout"?: "24h" | "30m" | ISO-8601 duration=) and its answer carries
+  =expiresAt= (line 1170). =specs/REST-Service/API.md= § Feedback says the
+  same and adds "(optional, default 24h)" (lines 5679-5681@0abed1535a).
+
+  Code:
+  - =crates/ah-rest-server/src/handlers/feedback.rs=, =create_task_feedback=
+    (lines 936-937@0abed1535a): =timeout: request.timeout.clone()= and
+    =expires_at: request.expires_at.clone()=. The =timeout= string is stored
+    as given and never parsed; =expires_at= is taken only from a client field
+    =expiresAt= (=CreateFeedbackRequest::expires_at=,
+    =crates/ah-rest-api-contract/src/types.rs= line 13996, documented there as
+    "Optional expiration timestamp"; the =timeout= field is documented as
+    "Human-friendly timeout metadata", line 13986). A request created as the
+    spec shows (=timeout: "24h"=, no =expiresAt=) gets no expiry at all, and
+    there is no 24 h default.
+  - Nothing moves a request to =expired=. =FeedbackStatus::Expired= is only
+    displayed or matched on (=rg -n 'FeedbackStatus::Expired' crates= finds
+    =Display=/=FromStr=, =handlers/operations.rs:2311= and analytics); no
+    store write or sweep sets it. =is_past_expiry=
+    (=crates/ah-rest-server/src/feedback_channels.rs= line 181) is used only by
+    =respond_to_feedback= (=handlers/feedback.rs= lines 1133, 1230) to refuse a
+    late answer with =409=.
+  - The local-db test
+    =test_feedback_request_records_answered_at_and_refuses_an_expired_answer=
+    (=crates/ah-local-db/src/models.rs= line 11125@0abed1535a) asserts that a
+    request past its =expires_at= is still =FeedbackStatus::Pending=.
+  - =rg -n feedback_expired crates= finds nothing; the only producer of the
+    string is the TypeScript loop driver (=packages/loop-driver/src/feedback/manager.ts=
+    line 209), not the server.
+
+  So a request whose deadline has passed stays =pending= indefinitely: it
+  cannot be answered (409), it stays in every pending list and inbox, and an
+  agent that follows "Poll until status != pending" polls forever.
+
+* Expected
+  § "Feedback lifecycle": "After it elapses, the server transitions the
+  request to `expired` and emits a `feedback_expired` SSE event." The
+  server derives =expiresAt= from =timeout= (default 24 h per API.md) and
+  returns it on creation (§ "1. Create the request").
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read:
+  =specs/Agent-Feedback.md=, =specs/REST-Service/API.md= § Feedback,
+  =crates/ah-rest-server/src/handlers/feedback.rs= (=create_task_feedback=,
+  =respond_to_feedback=, =get_feedback=, =record_to_response=),
+  =crates/ah-rest-server/src/feedback_channels.rs= (=is_past_expiry=),
+  =crates/ah-local-db/src/models.rs= (the test above). Searches:
+  =rg -n 'FeedbackStatus::Expired' crates=, =rg -n feedback_expired --glob '!specs/**' .=,
+  =rg -n is_past_expiry crates=. Unchanged at the GitHub tip f358c1fb7f
+  (=git diff 0abed1535a f358c1fb7f= touches none of these lines).
+  Related but different: =issues/2026-10-20-the-m17-custom-form-feedback-e2e-answers-a-request-that-expired-in-may.org=
+  (a test fixture with a past =expiresAt=; it records that answers past
+  expiry are refused, not that the status never changes).
+
+* Suggested direction
+  Parse =timeout= at creation into =expires_at= (default 24 h), and add a
+  sweep (or a check on read plus a periodic sweep) that moves a pending
+  request past =expires_at= to =expired= in one conditional update, emits
+  =feedback_expired=, and retracts the delivery as withdrawal does. If a
+  request without a deadline is wanted, the spec should say so instead of
+  the 24 h default.
+
+* Related
+  - [[file:../specs/Agent-Feedback.md][Agent-Feedback.md]] § "Feedback lifecycle", § "3. Wait for a response", § "Status enum".
+  - [[file:../specs/REST-Service/API.md][REST-Service/API.md]] § Feedback (=timeout= default 24h).
+  - =issues/2026-10-20-the-m17-custom-form-feedback-e2e-answers-a-request-that-expired-in-may.org=.
+
+* Confirmation
+  Not yet confirmed. A REST server test beside the feedback handler tests
+  (=crates/ah-rest-server/tests/=, real in-process server and sqlite):
+  1. =POST /api/v1/tasks/{tid}/feedback= with ={"type":"question","question":"q","timeout":"1s"}=
+     and no =expiresAt=. Assert the answer's (or a following =GET=) =expiresAt=
+     is set, about 1 s after =createdAt=. Today it is absent.
+  2. Wait 2-3 s (bounded polling). Assert =GET .../feedback/{fid}= reports
+     =status: "expired"=. Today it stays ="pending"=.
+  3. Subscribed to the session event stream, assert one =feedback_expired=
+     event carrying the =feedbackId=. Today none is emitted.
+  Control: a request answered within its timeout ends =answered=. Exact
+  comparisons on status and event kind; time bounds approximate. Platform
+  independent; one platform suffices.
