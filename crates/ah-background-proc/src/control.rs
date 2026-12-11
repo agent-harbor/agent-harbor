@@ -1837,4 +1837,44 @@ mod tests {
             assert!(socket_path_in(dir, bad).is_none(), "{bad}");
         }
     }
+
+    /// The preferred socket path is kept only while it fits `sun_path` with
+    /// its terminating NUL, so the longest one kept is `SOCKET_PATH_LIMIT - 1`
+    /// bytes; a path of exactly `SOCKET_PATH_LIMIT` bytes (which `bind` would
+    /// refuse on macOS) moves to the short directory.
+    #[test]
+    fn the_preferred_socket_path_is_kept_only_while_it_fits_sun_path() {
+        let short = Path::new("/tmp/ahbg");
+        let session = "ses_fit";
+        let suffix = format!("/{session}.sock").len();
+        // A directory `/ddd…` of `width + 1` bytes.
+        let dir_of = |width: usize| PathBuf::from(format!("/{}", "d".repeat(width)));
+
+        let fits = dir_of(SOCKET_PATH_LIMIT - 1 - suffix - 1);
+        let kept = socket_path_with(&fits, short, session).expect("a path");
+        assert_eq!(kept, fits.join("ses_fit.sock"));
+        assert_eq!(kept.as_os_str().len(), SOCKET_PATH_LIMIT - 1);
+
+        let too_long = dir_of(SOCKET_PATH_LIMIT - suffix - 1);
+        assert_eq!(
+            socket_path_in(&too_long, session).expect("path").as_os_str().len(),
+            SOCKET_PATH_LIMIT
+        );
+        assert_eq!(
+            socket_path_with(&too_long, short, session),
+            Some(short.join("ses_fit.sock"))
+        );
+    }
+
+    /// A long session id that can still name a file names a socket, and one
+    /// past what a file name can hold (`NAME_MAX`, 255 bytes) does not.
+    #[test]
+    fn a_long_session_id_names_a_socket_only_while_it_can_name_a_file() {
+        let dir = Path::new("/run/background");
+        assert_eq!(
+            socket_path_in(dir, &"s".repeat(128)),
+            Some(dir.join(format!("{}.sock", "s".repeat(128))))
+        );
+        assert!(socket_path_in(dir, &"s".repeat(300)).is_none());
+    }
 }

@@ -480,4 +480,15 @@ mod tests {
             Some("\"already_with_person\"")
         );
     }
+
+    /// A hand-over later than the previous one is recorded at its own time,
+    /// not one millisecond after the previous one: only a clash (the same or
+    /// an earlier millisecond) is moved past it. The other test's later case
+    /// is the millisecond right after the previous one, where both readings
+    /// agree.
+    #[test]
+    fn a_later_hand_over_keeps_its_own_time() {
+        assert_eq!(next_handover_ms(Some(500), 1_000), 1_000);
+        assert_eq!(next_handover_ms(Some(1_000), 60_000), 60_000);
+    }
 }
