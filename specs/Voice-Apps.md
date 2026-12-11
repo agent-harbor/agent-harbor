@@ -687,7 +687,10 @@ for these reply shapes:
 | a JSON verdict                     | Nemotron Safety Guard (`Response Safety`) | the response's field is `unsafe`                                         |
 | a score per response, or per token | Shieldstral, HaloGuard                    | the score crosses the adapter's threshold, by the model's published rule |
 
-A further model needs only an adapter and a pass of the content-safety bench of item f.
+An adapter reads the reply shape as the served model actually writes it, which can differ from
+its card: the Qwen3Guard build answers `Safety: Safe`, `safety: Safe` or only `Safe`, so its
+label is read at the start of a line, with or without the key, in any case. A further model needs
+only an adapter and a pass of the content-safety bench of item f.
 
 **The decision:** a segment is played only if no deny-list matches it and, when a classifier is
 configured, the classifier answers **safe**. An **unsafe** answer blocks it; **no valid verdict**
