@@ -211,6 +211,11 @@ pub fn backup_files_for(source: &Path) -> Vec<PathBuf> {
 /// ([`crate::daemon_db_conversion::convert_database`]). A failed or incomplete
 /// migration keeps it.
 ///
+/// Each file that holds records is emptied before it is unlinked
+/// ([`empty_before_removal`], best effort), so a process that still has it
+/// open, which an unlink alone leaves reading every record, reads nothing
+/// further (issue #71, fleet-review-1's Low).
+///
 /// # Errors
 ///
 /// [`HistoryError::Index`] naming the first file that exists and could not be
@@ -218,7 +223,13 @@ pub fn backup_files_for(source: &Path) -> Vec<PathBuf> {
 pub fn remove_pre_migration_backup(source: &Path) -> HistoryResult<Vec<PathBuf>> {
     let mut removed = Vec::new();
     let mut failure: Option<String> = None;
+    // SQLite's WAL index holds no record, and a process that has the backup
+    // open as a database maps it: it is only unlinked.
+    let wal_index = sidecar(&backup_path_for(source), "-shm");
     for file in backup_files_for(source) {
+        if file != wal_index {
+            empty_before_removal(&file);
+        }
         match std::fs::remove_file(&file) {
             Ok(()) => removed.push(file),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -232,6 +243,53 @@ pub fn remove_pre_migration_backup(source: &Path) -> HistoryResult<Vec<PathBuf>>
             "the pre-migration backup was not removed: {reason}"
         ))),
         None => Ok(removed),
+    }
+}
+
+/// Empty `file`, a file of the pre-migration backup about to be unlinked
+/// ([`remove_pre_migration_backup`]), so that a process which still has it
+/// open reads nothing further: an unlink removes the name, not the content
+/// such a process reads. Best effort: a file that cannot be emptied is still
+/// unlinked.
+///
+/// Only a regular file with no other link is emptied, and only if the file
+/// opened is the one looked at (device and inode): a symbolic link, a FIFO or
+/// another file put in its place is never emptied, and a hard link elsewhere,
+/// another name for the same content, keeps it. The file is opened for
+/// reading and writing: on Linux that does not wait for a reader, as a
+/// write-only open of a FIFO swapped in meanwhile would (fifo(7)). Off Unix
+/// the file is only unlinked.
+fn empty_before_removal(file: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let Ok(looked_at) = std::fs::symlink_metadata(file) else {
+            return;
+        };
+        if !looked_at.file_type().is_file() || looked_at.nlink() != 1 {
+            return;
+        }
+        let Ok(opened) = std::fs::OpenOptions::new().read(true).write(true).open(file) else {
+            return;
+        };
+        let same = opened.metadata().is_ok_and(|metadata| {
+            metadata.dev() == looked_at.dev() && metadata.ino() == looked_at.ino()
+        });
+        if !same {
+            return;
+        }
+        if let Err(error) = opened.set_len(0).and_then(|()| opened.sync_all()) {
+            tracing::debug!(
+                error = %error,
+                file = %file.display(),
+                "chat history: could not empty a file of the pre-migration backup before \
+                 removing it"
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
     }
 }
 
@@ -1199,6 +1257,7 @@ pub async fn copy_conversations_paced(
         pacing,
         false,
         &mut SkippedRecords::default(),
+        &mut None,
     )
     .await
 }
@@ -1207,13 +1266,16 @@ pub async fn copy_conversations_paced(
 /// and, with `skip_unreadable`, each record whose payload cannot be read
 /// ([`record_unreadable`]), which it adds to `skipped` instead of failing
 /// ([`SkippedRecords`], issue #71). What it passed over before a failure stays
-/// in `skipped`.
+/// in `skipped`. A record it could not copy is named in `failed_on`
+/// (`adapter conversation <id>` or `chat-session record <id>`), for the
+/// takeover's error (fleet-review-1's Low of 2026-12-11).
 pub(crate) async fn copy_conversations_skipping(
     legacy: &EncryptedHistoryStore,
     target: &Fts5HistoryStore,
     pacing: CopyPacing,
     skip_unreadable: bool,
     skipped: &mut SkippedRecords,
+    failed_on: &mut Option<String>,
 ) -> HistoryResult<MigrationReport> {
     target.adopt_adapter_id_key(legacy.inner().keys().blind_index_key()).await?;
     // The adapter sources (SDS9). Agent Harbor's own sources are chat-session
@@ -1241,10 +1303,16 @@ pub(crate) async fn copy_conversations_skipping(
                     skipped.conversations.insert(id.clone());
                     continue;
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    *failed_on = Some(format!("adapter conversation {id}"));
+                    return Err(error);
+                }
             };
             let started = std::time::Instant::now();
-            target.upsert_transcript(&transcript).await?;
+            if let Err(error) = target.upsert_transcript(&transcript).await {
+                *failed_on = Some(format!("adapter conversation {id}"));
+                return Err(error);
+            }
             report.copied += 1;
             pacing.pause_after(started.elapsed()).await;
         }
@@ -1252,8 +1320,15 @@ pub(crate) async fn copy_conversations_skipping(
     let (copied, dropped) = copy_sync_cursors(legacy, target).await?;
     report.cursors_copied = copied;
     report.cursors_dropped = dropped;
-    let (copied, passed) =
-        copy_session_records(legacy.inner(), target, pacing, skip_unreadable, skipped).await?;
+    let (copied, passed) = copy_session_records(
+        legacy.inner(),
+        target,
+        pacing,
+        skip_unreadable,
+        skipped,
+        failed_on,
+    )
+    .await?;
     report.sessions_copied = copied;
     report.sessions_skipped = passed;
     Ok(report)
@@ -1263,8 +1338,8 @@ pub(crate) async fn copy_conversations_skipping(
 /// `target`'s, skipping one already there, one removed from it on purpose
 /// ([`session_record_removed`], issue #71) and one the skip report lists, and
 /// with `skip_unreadable`, passing over one that cannot be read, which it adds
-/// to `skipped` ([`copy_conversations_skipping`]). Returns how many were
-/// copied and skipped.
+/// to `skipped` ([`copy_conversations_skipping`]); a record it could not
+/// copy is named in `failed_on`. Returns how many were copied and skipped.
 ///
 /// The record carries what the conversation model has no place for (the
 /// origin and surface, the profile, the account key and label, the source
@@ -1280,6 +1355,7 @@ async fn copy_session_records(
     pacing: CopyPacing,
     skip_unreadable: bool,
     skipped: &mut SkippedRecords,
+    failed_on: &mut Option<String>,
 ) -> HistoryResult<(u64, u64)> {
     let (mut copied, mut passed) = (0u64, 0u64);
     for id in legacy.all_session_ids().await? {
@@ -1306,10 +1382,20 @@ async fn copy_session_records(
                 skipped.sessions.insert(id);
                 continue;
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                *failed_on = Some(format!("chat-session record {id}"));
+                return Err(error);
+            }
         };
         let started = std::time::Instant::now();
-        if target.put_session_record(&record).await? {
+        let put = match target.put_session_record(&record).await {
+            Ok(put) => put,
+            Err(error) => {
+                *failed_on = Some(format!("chat-session record {id}"));
+                return Err(error.into());
+            }
+        };
+        if put {
             copied += 1;
             pacing.pause_after(started.elapsed()).await;
         } else {

@@ -2439,3 +2439,207 @@ async fn a_delete_that_removes_nothing_records_no_tombstone() {
         "nothing was removed"
     );
 }
+
+/// #71, fleet-review-1's Low (a plain unlink): removing the backup empties
+/// each of its files that holds records before unlinking it, so a process
+/// that still has the backup open reads nothing further. SQLite's WAL index
+/// (`-shm`), which holds no record, is only unlinked. Another name for the
+/// same content (a hard link) keeps it, and so does the target of a symbolic
+/// link put in a backup file's place.
+#[cfg(unix)]
+#[test]
+fn removing_the_backup_empties_it_for_a_reader_that_still_has_it_open() {
+    use std::io::{Read as _, Seek as _};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = dir.path().join("daemon.sqlite");
+    let files = backup_files_for(&daemon);
+    let wal_index = files
+        .iter()
+        .find(|file| file.to_string_lossy().ends_with("-shm"))
+        .expect("the WAL index")
+        .clone();
+    for file in &files {
+        std::fs::write(file, b"plaintext records").expect("a backup file");
+    }
+    let mut readers: Vec<std::fs::File> = files
+        .iter()
+        .map(|file| std::fs::File::open(file).expect("open a backup file"))
+        .collect();
+
+    assert_eq!(remove_pre_migration_backup(&daemon).expect("remove"), files);
+
+    for (file, reader) in files.iter().zip(&mut readers) {
+        let mut left = Vec::new();
+        reader.rewind().expect("rewind");
+        reader.read_to_end(&mut left).expect("read what is left");
+        let expected: &[u8] = if *file == wal_index {
+            b"plaintext records"
+        } else {
+            b""
+        };
+        assert_eq!(
+            left,
+            expected,
+            "{}: what a process that still has it open reads",
+            file.display()
+        );
+    }
+
+    // Another name for the backup's content, and a link in the -wal's place.
+    let backup = &files[0];
+    let elsewhere = dir.path().join("kept-by-the-operator.bak");
+    std::fs::write(backup, b"plaintext records").expect("the backup again");
+    std::fs::hard_link(backup, &elsewhere).expect("a second name");
+    let target = dir.path().join("not-a-backup.txt");
+    std::fs::write(&target, b"someone else's").expect("a file elsewhere");
+    std::os::unix::fs::symlink(&target, &files[1]).expect("a link in the -wal's place");
+
+    remove_pre_migration_backup(&daemon).expect("remove again");
+
+    assert_eq!(
+        std::fs::read(&elsewhere).expect("the second name"),
+        b"plaintext records",
+        "a hard link elsewhere keeps the content"
+    );
+    assert_eq!(
+        std::fs::read(&target).expect("the link's target"),
+        b"someone else's",
+        "the target of a link is not emptied"
+    );
+    assert!(
+        leftover_backup_files(&daemon).is_empty(),
+        "every backup file, the link included, is removed: {:?}",
+        leftover_backup_files(&daemon)
+    );
+}
+
+/// The warnings `ah_local_db` logs on this thread while installed, each as
+/// its fields, the message first (`#[tokio::test]` polls every future of the
+/// test on its own thread).
+#[derive(Clone, Default)]
+struct Warnings(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl Warnings {
+    fn logged(&self) -> Vec<String> {
+        self.0.lock().expect("the warnings").clone()
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _context: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let metadata = event.metadata();
+        if *metadata.level() != tracing::Level::WARN
+            || !metadata.target().starts_with("ah_local_db")
+        {
+            return;
+        }
+        struct Fields(String);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                use std::fmt::Write as _;
+                let _ = write!(self.0, " {}={value:?}", field.name());
+            }
+        }
+        let mut fields = Fields(String::new());
+        event.record(&mut fields);
+        self.0.lock().expect("the warnings").push(fields.0);
+    }
+}
+
+/// #71, fleet-review-1's Low of 2026-12-11: when the takeover of an older
+/// build's copy stops at a record it cannot read, the warning names that
+/// record and the way out (the takeover's skip option), so the operator can
+/// act on it rather than watch every start fail.
+#[tokio::test]
+async fn a_takeover_stopped_by_a_record_it_cannot_read_names_the_record_and_the_way_out() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = dir.path().join("daemon.sqlite");
+    left_by_an_older_build(&daemon, 1, true).await;
+    let damaged = damage_the_backup_only_conversation(&daemon).await;
+    let warnings = Warnings::default();
+    let capture =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(warnings.clone()));
+
+    start_the_new_build(&daemon).await;
+    drop(capture);
+
+    let logged = warnings.logged();
+    let failed = logged
+        .iter()
+        .find(|warning| {
+            warning.contains("could not take over and check the copy an older build recorded")
+        })
+        .unwrap_or_else(|| panic!("the failed takeover is logged: {logged:#?}"));
+    assert!(
+        failed.contains(&format!(
+            "adapter conversation {damaged} could not be copied"
+        )),
+        "the warning names the record the takeover stopped at: {failed}"
+    );
+    assert!(
+        failed.contains("skip_unreadable_records"),
+        "and the way out: {failed}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(marker_beside(&daemon)).expect("the marker"),
+        "sds3 copy complete\n",
+        "the older build's marker stays for the next start"
+    );
+}
+
+/// #71, fleet-review-1's Low D: once this build has recorded a copy, an
+/// unverified one included, nothing is copied again and no backup is taken,
+/// and only a copy an older build recorded is taken over. On a host whose
+/// copy this build recorded unverified, with the legacy tables in place, a
+/// chat-session record they list that `history.sqlite` lacks, with no record
+/// of its removal anywhere, stays out of `history.sqlite`, even through the
+/// server's open, which could take a copy over; no backup is taken, and the
+/// copy is recorded unverified again.
+#[tokio::test]
+async fn an_unverified_copy_is_neither_copied_again_nor_taken_over() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = dir.path().join("daemon.sqlite");
+    let (kept, missing) = older_build_deleted_a_session(&daemon, false, DeletionRecord::None).await;
+    // This build recorded the copy, unverified, and its backup is gone since.
+    std::fs::write(
+        marker_beside(&daemon),
+        b"sds3 copy unverified: 1 chat-session record missing\n",
+    )
+    .expect("an unverified marker");
+    remove_pre_migration_backup(&daemon).expect("remove the backup");
+
+    start_the_new_build(&daemon).await;
+
+    assert!(
+        !history_holds_session(&daemon, &missing).await,
+        "a copy this build recorded is not copied again, nor taken over"
+    );
+    assert!(
+        history_holds_session(&daemon, &kept).await,
+        "the other one is there"
+    );
+    assert_eq!(
+        history_tombstone(&daemon, &missing).await,
+        None,
+        "nothing records it as removed"
+    );
+    assert!(
+        leftover_backup_files(&daemon).is_empty(),
+        "no backup is taken: {:?}",
+        leftover_backup_files(&daemon)
+    );
+    let marker = std::fs::read_to_string(marker_beside(&daemon)).expect("the marker");
+    assert!(
+        marker.starts_with("sds3 copy unverified: "),
+        "the copy is still unverified: {marker:?}"
+    );
+    assert!(
+        legacy_table_holds_session(&daemon, &missing).await,
+        "the legacy table keeps the record for the operator"
+    );
+}

@@ -789,7 +789,11 @@ async fn copy_and_check(
             backup = %backup.display(),
             "chat history: could not take over and check the copy an older build recorded; its \
              marker and the pre-migration backup are kept, drop-legacy-history and \
-             encrypt-database refuse, and the next start tries again"
+             encrypt-database refuse, and the next start tries again. A record the reason names \
+             as one that could not be copied because it cannot be read fails every start: an \
+             open told to pass such records over (skip_unreadable_records) lists them in \
+             history.sqlite.sds3-skipped, and they are lost with the backup \
+             (Encrypted-Chat-History-Database.md, issue #71)"
         ),
         outcome => {
             let what = match outcome {
@@ -810,7 +814,12 @@ async fn copy_and_check(
                 backup = %backup.display(),
                 "chat history: the copy into history.sqlite is not verified; the pre-migration \
                  backup is kept, and drop-legacy-history and encrypt-database refuse until a \
-                 later start verifies the copy"
+                 later start verifies the copy. Sessions deleted or merged away on purpose do not \
+                 count as missing. What is missing does not arrive by itself: if daemon.sqlite's \
+                 legacy tables still hold it, delete the marker (history.sqlite.sds3-migrated) \
+                 and the next start copies it and checks again; if only the backup holds it, \
+                 delete the backup to accept its loss (Encrypted-Chat-History-Database.md, \
+                 issue #71)"
             );
         }
     }
@@ -974,12 +983,14 @@ async fn take_over_older_copy(
     }
     let mut skipped = SkippedRecords::read_beside(history)?;
     let listed = skipped.clone();
+    let mut failed_on = None;
     let copied = copy_conversations_skipping(
         &EncryptedHistoryStore::new(sync.clone()),
         target,
         CopyPacing::BACKGROUND,
         options.skip_unreadable_records,
         &mut skipped,
+        &mut failed_on,
     )
     .await;
     // What the copy passed over is reported even when it then failed.
@@ -993,7 +1004,14 @@ async fn take_over_older_copy(
              the pre-migration backup"
         );
     }
-    let report = copied?;
+    // The record the copy stopped at is named, so that the operator can act on
+    // it (fleet-review-1's Low of 2026-12-11).
+    let report = copied.map_err(|error| match failed_on {
+        Some(record) => {
+            super::HistoryError::Index(format!("{record} could not be copied: {error}"))
+        }
+        None => error,
+    })?;
     tracing::info!(
         deleted_sessions = tombstoned,
         restored_sessions = restored.sessions,
