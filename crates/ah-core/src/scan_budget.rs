@@ -1,4 +1,4 @@
-// Copyright 2025 Schelling Point Labs Inc
+// Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Byte and item caps for the scanners of untrusted terminal output.
@@ -48,7 +48,7 @@
 //! | Link scanner, spans of a terminal line (`ah-recorder`) | 4096 characters per line (#343) | 64 spans | 64 KiB | leftmost |
 //! | Link scanner, activity text (`ah-recorder`) | 1 MiB of text scanned | 1024 spans | 1 MiB | leftmost |
 //! | Copilot output detector (`ah-agents`) | 4096 per line | 4096 events | 1 MiB | latest events |
-//! | Copilot session watcher (`ah-agents`) | 16 MiB per record | the records of one 8 KiB read | — | — |
+//! | Copilot session watcher (`ah-agents`) | 16 MiB per record; a longer one is left out whole and counted | — (records stream out) | — | every record within the cap |
 //! | Predictive echo (`ah-cli`, fleet half) | 4096 per escape sequence | — | — | — |
 //!
 //! Each scanner defines its budget as a constant next to its code; this table

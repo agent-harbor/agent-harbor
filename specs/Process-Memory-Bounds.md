@@ -288,14 +288,15 @@ emission that left items out carries the marker `[...truncated] N <items>
 (M bytes) left out`, as one more text item where the emission is text, as its
 `truncation` field where it is structured.
 
-| Scanner | Item bytes | Items per emission | Emission bytes | Keeps |
-|---|---|---|---|---|
-| PTY line extractor (`ah-core`, `local_task_manager.rs`) | 4096 per line; a partial line keeps its first and last 4096 | 4096 lines per PTY chunk | 1 MiB | the latest lines |
-| Link scanner, targets of a span (`ah-recorder`) | 4096 per path | 32 targets | 16 KiB | the best ranked |
-| Link scanner, spans of a terminal line (`ah-recorder`) | 4096 characters per line | 64 spans | 64 KiB | the leftmost |
-| Link scanner, activity text (`ah-recorder`) | its first 1 MiB is scanned | 1024 spans | 1 MiB | the leftmost |
-| Copilot output detector (`ah-agents`, `copilot.rs`) | 4096 per line | 4096 events | 1 MiB | the latest events |
-| Predictive echo (`ah-cli`, ☐ not landed) | 4096 per escape sequence | — | — | its head; its end still ends it |
+| Scanner                                                              | Item bytes                                                  | Items per emission       | Emission bytes | Keeps                           |
+| -------------------------------------------------------------------- | ----------------------------------------------------------- | ------------------------ | -------------- | ------------------------------- |
+| PTY line extractor (`ah-core`, `local_task_manager.rs`)              | 4096 per line; a partial line keeps its first and last 4096 | 4096 lines per PTY chunk | 1 MiB          | the latest lines                |
+| Link scanner, targets of a span (`ah-recorder`)                      | 4096 per path                                               | 32 targets               | 16 KiB         | the best ranked                 |
+| Link scanner, spans of a terminal line (`ah-recorder`)               | 4096 characters per line                                    | 64 spans                 | 64 KiB         | the leftmost                    |
+| Link scanner, activity text (`ah-recorder`)                          | its first 1 MiB is scanned                                  | 1024 spans               | 1 MiB          | the leftmost                    |
+| Copilot output detector (`ah-agents`, `copilot.rs`)                  | 4096 per line                                               | 4096 events              | 1 MiB          | the latest events               |
+| Copilot session watcher (`ah-agents`, `session_watchers/copilot.rs`) | 16 MiB per record                                           | — (records stream out)   | —              | every record within the cap     |
+| Predictive echo (`ah-cli`, ☐ not landed)                             | 4096 per escape sequence                                    | —                        | —              | its head; its end still ends it |
 
 A stream keeps its latest items, where the newest output (a TUI's status
 line, a run's answer) is; a ranked list keeps its best, a line its leftmost
@@ -303,10 +304,16 @@ spans. The PTY line extractor's partial status line is a view of the screen's
 last 4096 bytes, not an emission, and carries no marker: the status
 classifier matches its start.
 
-The Copilot session watcher reads Copilot's `events.jsonl`, whose records can
-be large and are framed by `IncrementalJsonlParser` with the other session
-watchers; bounding a record there is not part of this rule yet, and is
-tracked with the per-command sets below.
+The Copilot session watcher reads Copilot's `events.jsonl`, where a tool's
+whole output is one record. It frames the log with `CappedJsonlFraming`, which
+holds at most 16 MiB of one record (`COPILOT_RECORD_BUDGET`). A longer record
+is dropped as it arrives, up to its newline, since a cut JSON value does not
+parse, and is counted as an entry parse failure at its offset, with a message
+that starts with the marker. A watcher started at the end of the log reads the
+history it skips through the same framing, a slice at a time and only up to the
+log's length when it started, instead of reading the file whole. The other
+session watchers frame their logs with `IncrementalJsonlParser` uncapped;
+bounding their records is tracked with the per-command sets below.
 
 ### The daemon's upload of a session's recording
 
@@ -690,7 +697,9 @@ there, so the daemon's limit never covers an agent's processes:
   (`ScanBudget`, `BoundedBytes`, `BoundedItems`, `Truncation`) and the table
   of their caps; `crates/ah-core/src/local_task_manager.rs`
   (`PTY_LINE_BUDGET`): the PTY line extractor; `crates/ah-agents/src/copilot.rs`
-  (`COPILOT_OUTPUT_BUDGET`): the Copilot output detector.
+  (`COPILOT_OUTPUT_BUDGET`): the Copilot output detector;
+  `crates/ah-agents/src/session_watchers/copilot.rs` (`COPILOT_RECORD_BUDGET`,
+  `CappedJsonlFraming`): the Copilot session watcher.
 - `crates/ah-server/src/recording_tail.rs`, over
   `ah_recorder::AhrReader::block_at` and `read_block_records`: the
   incremental reading of a recording for upload.
@@ -739,6 +748,13 @@ there, so the daemon's limit never covers an agent's processes:
   marked, a million lines yield the latest 4096 events after a marker, a
   million nested brackets and seeded random output stay within budget, and a
   normal output yields the events it did before.
+- `crates/ah-agents/tests/copilot_session_record_bounds.rs`: the Copilot
+  session watcher reads past a 100 MiB record, from the log's start and from
+  its end, within 48 MiB of heap; the record is left out and counted at its
+  offset, a record nested 100,000 arrays deep is a parse failure, and the
+  records after them still come. Seeded random logs fed in random slices are
+  framed as the parser frames them, less exactly the records over the cap, and
+  normal records come out unchanged.
 - `crates/ah-server/tests/direct_upstream_memory.rs`: uploading a 64 MiB
   recording, and each later pass that sends a few new records, adds at most
   16 MiB to the daemon's heap.
