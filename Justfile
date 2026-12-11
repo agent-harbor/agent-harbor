@@ -5170,9 +5170,27 @@ test-release-linux-repo-packages:
 
 # Validate that the YUM repository signs every .rpm with the release key and
 # refuses one that is unsigned or signed with another key (specs/Packaging.md,
-# "RPM package signatures"). Throwaway keys; real nFPM, rpmsign and createrepo_c.
+# "RPM package signatures"), and that the APT and YUM repositories sign only
+# with a key in the trusted keys directory, serve its keyring and verify
+# against it ("The release key and its keyring package"). Throwaway keys; real
+# nFPM, rpmsign, createrepo_c, reprepro and gpgv.
 test-yum-repo-rpm-signing:
     @"{{root-dir}}/tests/yum-repo-rpm-signing-test"
+
+# Validate scripts/archive_keyring.py: packaging/keys holds the sealed release
+# key alone, named by its fingerprint, and the keyrings and the pinned list
+# built from it agree with gpg and gpgv (specs/Packaging.md § "The release key
+# and its keyring package"). Throwaway keys.
+test-archive-keyring:
+    @python3 -I "{{root-dir}}/tests/archive_keyring_test.py"
+
+# The install script on debian:12, ubuntu:22.04, ubuntu:24.04, rockylinux:9
+# and fedora:41 installs from APT and YUM test repositories signed with a
+# throwaway key it pins, and verifies them through the keyring package's file;
+# it refuses a served keyring with a key outside its pinned list. Opt-in:
+# needs docker and network (stand-in payloads, real packages and scripts).
+test-install-script-signed-repos:
+    @"{{root-dir}}/tests/install-script-signed-repos-test"
 
 # Validate that the release bundles only agent-harbor-fs with the Nix bundler
 # and that its 2 GiB asset guard fails instead of moving a file (BPP-M2n).
@@ -8582,6 +8600,15 @@ bundle-rpm:
 # Build lightweight agent-harbor-fs .rpm package
 bundle-rpm-fs:
     ./scripts/build-lightweight-packages.sh rpm agent-harbor-fs
+
+# Build agent-harbor-archive-keyring, the .deb and .rpm of the keys in
+# packaging/keys/ that sign the APT and YUM repositories (specs/Packaging.md
+# § "The release key and its keyring package"). No Nix build.
+bundle-archive-keyring-deb:
+    ./scripts/build-lightweight-packages.sh deb agent-harbor-archive-keyring
+
+bundle-archive-keyring-rpm:
+    ./scripts/build-lightweight-packages.sh rpm agent-harbor-archive-keyring
 
 # Build all lightweight .rpm packages
 bundle-rpm-all:

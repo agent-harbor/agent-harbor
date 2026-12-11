@@ -264,8 +264,11 @@ jobs:
       - name: Verify repository packages are the release, never a Nix bundle
         run: just test-release-linux-repo-packages
 
-      - name: Verify the YUM repository signs every package with the release key
+      - name: Verify the APT and YUM repositories sign only with a trusted key and serve its keyring
         run: just test-yum-repo-rpm-signing
+
+      - name: Verify the archive keyring built from packaging/keys
+        run: just test-archive-keyring
 
       - name: Verify the release bundles only agent-harbor-fs with the Nix bundler
         run: just test-nix-bundler-release-outputs
@@ -3322,7 +3325,11 @@ jobs:
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
-      - name: Build unsigned test repositories
+      # APT and YUM signed with a throwaway key generated here, whose public
+      # half the bundle under test pins (dist/test-repos/keys); Arch and
+      # Alpine unsigned (specs/Packaging.md § "The release key and its
+      # keyring package").
+      - name: Build the test repositories
         run: ./scripts/build-test-repos.sh -i dist -o dist/test-repos
 
       - name: Start test repository server
@@ -3340,6 +3347,7 @@ jobs:
           # Use localhost since verify-install-script-e2e.sh uses --network=host on Linux
           ./scripts/verify-install-script-e2e.sh \
             --repo-url http://localhost:${{ matrix.port }} \
+            --keys-dir dist/test-repos/keys \
             --skip-webui \
             "${{ matrix.distro }}"
 

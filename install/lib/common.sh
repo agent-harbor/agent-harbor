@@ -31,6 +31,15 @@ DRY_RUN="${DRY_RUN:-false}"
 # specs/Packaging.md § Package Hierarchy). The former --variant is retired.
 PACKAGE="agent-harbor"
 
+# The package that owns the APT and YUM repositories' signing keys on a host,
+# and the file it installs in each format (specs/Packaging.md § "The release
+# key and its keyring package"). The install script bootstraps that file once
+# from the repository root, then installs the package by name, which takes it
+# over; the APT source and the .repo name the file, never a key.
+KEYRING_PACKAGE="agent-harbor-archive-keyring"
+APT_KEYRING_PATH="/usr/share/keyrings/agent-harbor-archive-keyring.pgp"
+RPM_KEYRING_PATH="/etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor"
+
 # The activated payload the packages' postinstall points at (specs/Packaging.md
 # § Installed Version Activation Model). Overridden only by the tests, as the
 # repository URLs are.
@@ -549,6 +558,90 @@ fetch_into_root() {
   fi
 }
 
+# keyring_fingerprints FILE: the primary-key fingerprints of the OpenPGP
+# keyring FILE (binary or armoured), one per line. GnuPG reads it without
+# importing it (`--show-keys`, GnuPG 2.2.8 and later) in a throwaway home, so
+# the user's own keyring is neither read nor changed. In `--with-colons`
+# output each `pub` record is followed by its `fpr` record
+# (https://github.com/gpg/gnupg/blob/master/doc/DETAILS); subkeys (`sub`) are
+# part of their primary key and are not listed. Fails when gpg cannot read
+# the file.
+keyring_fingerprints() {
+  local file="$1" home listing status=0
+  home="$(mktemp -d)"
+  listing="$(GNUPGHOME="$home" gpg --batch --no-tty --with-colons --show-keys "$file" 2>/dev/null)" || status=$?
+  rm -rf "${home:?}"
+  [[ "$status" -eq 0 ]] || return 1
+  printf '%s\n' "$listing" | awk -F: '$1 == "pub" { want = 1; next } want && $1 == "fpr" { print $10; want = 0 }'
+}
+
+# keyring_owner PM PATH: print the package that owns PATH, or nothing (and
+# fail) when no package does. dpkg-query -S prints "<package>: <path>"
+# (dpkg-query(1)); rpm -qf exits 1 for a file no package owns, and for one
+# that does not exist.
+keyring_owner() {
+  local pm="$1" path="$2" owner
+  case "$pm" in
+  apt)
+    owner="$(dpkg-query -S "$path" 2>/dev/null)" || return 1
+    owner="${owner%%:*}"
+    ;;
+  dnf | yum) owner="$(rpm -qf --queryformat '%{NAME}\n' "$path" 2>/dev/null)" || return 1 ;;
+  *) return 1 ;;
+  esac
+  [[ -n "$owner" ]] || return 1
+  printf '%s\n' "$owner"
+}
+
+# bootstrap_keyring PM URL PATH: a plan step that brings the repository's
+# keys onto the host the first time (metacraft-dev-guidelines
+# policies/package-repository-keys.md rule 7). It downloads the keyring the
+# repository serves at URL and refuses it, before anything is written, unless
+# every key in it is one this installer pins (ARCHIVE_KEYRING_FINGERPRINTS,
+# generated from packaging/keys/ when the installer is bundled). It then
+# writes the keyring to PATH, the file the keyring package installs, but only
+# while no package owns PATH: a re-run never writes through the package's
+# file. There is no fallback: a keyring that cannot be read or checked stops
+# the installation.
+bootstrap_keyring() {
+  local pm="$1" url="$2" path="$3" tmp owner fingerprints fingerprint untrusted="" count=0
+  if [[ "$PLAN_MODE" == "print" ]]; then
+    printf 'curl -fsSL %s -o <keyring>  # refused unless each key is one of: %s\n' "$url" \
+      "${ARCHIVE_KEYRING_FINGERPRINTS:-<none pinned>}"
+    printf '%s  # only while no package owns %s\n' \
+      "$(display_command ${SUDO:+"$SUDO"} install -D -m 0644 '<keyring>' "$path")" "$path"
+    return 0
+  fi
+  [[ -n "${ARCHIVE_KEYRING_FINGERPRINTS:-}" ]] || die "This installer pins no repository key, so it cannot check ${url}."
+  tmp="$(mktemp -d)"
+  if ! fetch_to "$url" "${tmp}/keyring"; then
+    rm -rf "${tmp:?}"
+    die "Could not download the repository keyring ${url}"
+  fi
+  if ! fingerprints="$(keyring_fingerprints "${tmp}/keyring")"; then
+    rm -rf "${tmp:?}"
+    die "Could not read the repository keyring ${url} with gpg"
+  fi
+  for fingerprint in $fingerprints; do
+    count=$((count + 1))
+    case " ${ARCHIVE_KEYRING_FINGERPRINTS} " in
+    *" ${fingerprint} "*) ;;
+    *) untrusted="${untrusted:+$untrusted }${fingerprint}" ;;
+    esac
+  done
+  if [[ "$count" -eq 0 || -n "$untrusted" ]]; then
+    rm -rf "${tmp:?}"
+    die "Refusing the repository keyring ${url}: it holds ${untrusted:-no key}, which this installer does not trust (trusted: ${ARCHIVE_KEYRING_FINGERPRINTS}). Nothing was installed."
+  fi
+  if owner="$(keyring_owner "$pm" "$path")"; then
+    info "${path} belongs to the package ${owner}; it is not rewritten"
+  elif ! ${SUDO:+"$SUDO"} install -D -m 0644 "${tmp}/keyring" "$path" </dev/null; then
+    rm -rf "${tmp:?}"
+    die "Could not write ${path}"
+  fi
+  rm -rf "${tmp:?}"
+}
+
 # run_install_plan NAME DESCRIPTION PLAN: preview PLAN, then run it once the
 # user confirms. Under --dry-run, print it and change nothing.
 run_install_plan() {
@@ -624,16 +717,20 @@ installed_package_version() {
 }
 
 # missing_prerequisites PM: the packages the installation needs that the host
-# lacks, space-separated: curl when neither curl nor wget is present, gnupg for
-# APT's key (unless SKIP_GPG_CHECK), and ca-certificates for HTTPS. Minimal
+# lacks, space-separated: curl when neither curl nor wget is present, gpg to
+# check the repository keyring's fingerprints on APT and DNF/YUM hosts (gnupg,
+# or gnupg2 on the RPM distributions), and ca-certificates for HTTPS. Minimal
 # container images (debian, ubuntu, rockylinux) lack some of them.
 missing_prerequisites() {
   local pm="$1" missing=""
   if ! has_cmd curl && ! has_cmd wget; then
     missing="curl"
   fi
-  if [[ "$pm" == "apt" && "${SKIP_GPG_CHECK:-false}" != "true" ]] && ! has_cmd gpg; then
-    missing="${missing:+$missing }gnupg"
+  if ! has_cmd gpg; then
+    case "$pm" in
+    apt) missing="${missing:+$missing }gnupg" ;;
+    dnf | yum) missing="${missing:+$missing }gnupg2" ;;
+    esac
   fi
   if ! package_installed "$pm" ca-certificates; then
     missing="${missing:+$missing }ca-certificates"
@@ -663,14 +760,33 @@ verify_commands() {
   fi
 }
 
-# verify_installation FAMILY: run verify_commands; a failure fails the
-# installation. --dry-run prints them. Verification is never skipped: the
-# former --skip-verify was dropped (operator decision 2026-11-20).
+# keyring_owner_query FAMILY: the package manager and the keyring file whose
+# owner step 6 checks, as "PM PATH", or nothing on a family without a keyring
+# package (Arch, Alpine, macOS).
+keyring_owner_query() {
+  case "$1" in
+  debian) echo "apt ${APT_KEYRING_PATH}" ;;
+  fedora | rhel) echo "$(detect_package_manager "$1") ${RPM_KEYRING_PATH}" ;;
+  esac
+}
+
+# verify_installation FAMILY: run verify_commands, then check that the keyring
+# package owns the keyring file the repository configuration names (APT and
+# DNF/YUM); a failure fails the installation. --dry-run prints them.
+# Verification is never skipped: the former --skip-verify was dropped
+# (operator decision 2026-11-20).
 verify_installation() {
-  local family="$1" cmd
+  local family="$1" cmd query owner
+  query="$(keyring_owner_query "$family")"
   if [[ "$DRY_RUN" == "true" ]]; then
     step "Dry run: verification would run"
     verify_commands "$family"
+    if [[ -n "$query" ]]; then
+      case "${query%% *}" in
+      apt) echo "dpkg-query -S ${query#* }  # must name ${KEYRING_PACKAGE}" ;;
+      *) echo "rpm -qf ${query#* }  # must name ${KEYRING_PACKAGE}" ;;
+      esac
+    fi
     return 0
   fi
   step "Verifying ${PACKAGE}"
@@ -684,6 +800,14 @@ verify_installation() {
     fi
     info "Verified: ${cmd}"
   done < <(verify_commands "$family")
+  if [[ -n "$query" ]]; then
+    owner="$(keyring_owner "${query%% *}" "${query#* }" || true)"
+    if [[ "$owner" != "$KEYRING_PACKAGE" ]]; then
+      error "Verification failed: ${query#* } belongs to ${owner:-no package}, not ${KEYRING_PACKAGE}."
+      return 1
+    fi
+    info "Verified: ${query#* } belongs to ${KEYRING_PACKAGE}"
+  fi
 }
 
 # ripgrep_fix_hint FAMILY: how to install ripgrep on a host of this family.
