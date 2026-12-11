@@ -3115,6 +3115,40 @@ fn mitm_probe_template(
     )
 }
 
+/// Publish the provider refusing the agent's login (NI-AREQ3,
+/// `specs/Session-Activity-States.md` § An expired login): `capture` is an
+/// answer the MITM passed on, and `body` as much of its body as it kept.
+/// Nothing is sent for any other answer
+/// ([`crate::notification_socket::passes_on_login_rejection`]: the
+/// provider's own `401`, not a local answer, not the organization refusal)
+/// or without a listener.
+fn emit_login_rejected(context: &MitmProxyContext, capture: &MitmCapture, body: &[u8]) {
+    let Some(tx) = context.event_tx.as_ref() else {
+        return;
+    };
+    if !crate::notification_socket::passes_on_login_rejection(
+        capture.status,
+        capture.local_answer,
+        body,
+    ) {
+        return;
+    }
+    let session_id = context.cost_capture.attribution.ah_session_id.clone().unwrap_or_default();
+    let event = crate::notification_socket::LoginRejectedData {
+        session_id: session_id.into_bytes(),
+        upstream_request_id: format!(
+            "{}{}@{}",
+            capture.origin_host, capture.path, capture.timing.request_started_at_ns
+        )
+        .into_bytes(),
+        provider_host: capture.origin_host.clone().into_bytes(),
+        received_at_ns: now_unix_nanos(),
+    };
+    if let Err(error) = crate::notification_socket::send_login_rejected_event(tx, event) {
+        tracing::warn!(%error, "Could not publish the login-rejected notification");
+    }
+}
+
 /// Publish one request's (or WebSocket turn's) absorbed-overload episode:
 /// `attempts` overloads absorbed, `waited` spent retrying. Nothing is sent
 /// for an episode without absorbed overloads or without a listener.
@@ -4041,6 +4075,7 @@ where
     );
     emit_overload_absorbed(&context, &capture, &overload);
     emit_overload_hold(&context, &capture, &overload);
+    emit_login_rejected(&context, &capture, &response_summary);
     // Account Limits Dashboard AL8: an agent's own usage call.
     record_account_usage_body(
         &context,
@@ -4527,6 +4562,7 @@ async fn handle_h2_request(
     );
     emit_overload_absorbed(&context, &capture, &overload);
     emit_overload_hold(&context, &capture, &overload);
+    emit_login_rejected(&context, &capture, &response_summary);
     // Account Limits Dashboard AL8: an agent's own usage call.
     record_account_usage_body(
         &context,

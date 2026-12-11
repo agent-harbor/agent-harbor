@@ -9476,7 +9476,12 @@ async fn handle_gemini_generate_content_inner(
         streaming: false,
     };
 
-    match proxy_guard.proxy_request(proxy_request).await {
+    let result = proxy_guard.proxy_request(proxy_request).await;
+    // NI-AREQ3: this handler answers an error with its own envelope, so
+    // the agent never reads the provider's `401`; the recorder learns of
+    // the refused login from the proxy instead.
+    broadcast_login_rejected(event_tx.as_deref(), &result, &request_id);
+    match result {
         Ok(response) => {
             let gemini_payload = openai_chat_response_to_gemini_payload(&response.payload);
             if let Some(tx) = &event_tx {
@@ -9602,7 +9607,12 @@ async fn handle_chat_completion(
     };
 
     // Process the request through the proxy
-    match proxy_guard.proxy_request(proxy_request).await {
+    let result = proxy_guard.proxy_request(proxy_request).await;
+    // NI-AREQ3: this handler answers an error with its own envelope, so
+    // the agent never reads the provider's `401`; the recorder learns of
+    // the refused login from the proxy instead.
+    broadcast_login_rejected(event_tx.as_deref(), &result, &request_id);
+    match result {
         Ok(response) => {
             // Extract and broadcast expected events from the response
             if let Some(tx) = &event_tx {
@@ -10350,6 +10360,7 @@ async fn handle_openai_responses(
 
     // Process through the proxy and return the response (including SSE data)
     let result = proxy_guard.proxy_request(proxy_request).await;
+    broadcast_login_rejected(event_tx.as_deref(), &result, &request_id);
     // HD-AREQ6: what this answer delivers to the session's held overload
     // sequence, reported once the handler has handed the answer over.
     let delivered = rewriting_overload_delivery(&result);
@@ -10460,6 +10471,54 @@ async fn handle_openai_responses(
 /// answer or a failure by its status. The proxy publishes no session id on
 /// this path: its notification socket belongs to the recorder that started
 /// it, as for its absorbed overloads.
+/// Publish the provider refusing the agent's login (NI-AREQ3,
+/// `specs/Session-Activity-States.md` § An expired login): `result` is a
+/// provider `401` (`Error::Provider`; the proxy's own refusals are other
+/// errors) that is not the organization refusal
+/// ([`llm_api_proxy::notification_socket::passes_on_login_rejection`]).
+/// The Responses handlers pass it on to the agent unchanged; the Anthropic
+/// messages, chat completions and Gemini handlers answer it with their own
+/// `200` error envelope (issues/2026-12-11-the-rewriting-proxy-answers-a-
+/// provider-401-with-a-200-envelope-on-three-routes.org), so there the
+/// notice is the only sign of the refused login.
+fn broadcast_login_rejected(
+    tx: Option<&broadcast::Sender<ExpectedEventRequest>>,
+    result: &Result<llm_api_proxy::proxy::ProxyResponse, llm_api_proxy::error::Error>,
+    request_id: &str,
+) {
+    let (
+        Some(tx),
+        Err(llm_api_proxy::error::Error::Provider {
+            status,
+            message,
+            provider,
+            ..
+        }),
+    ) = (tx, result)
+    else {
+        return;
+    };
+    if !llm_api_proxy::notification_socket::passes_on_login_rejection(
+        *status,
+        false,
+        message.as_bytes(),
+    ) {
+        return;
+    }
+    let event = llm_api_proxy::notification_socket::LoginRejectedData {
+        session_id: Vec::new(),
+        upstream_request_id: request_id.as_bytes().to_vec(),
+        provider_host: provider.as_bytes().to_vec(),
+        received_at_ns: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos() as u64)
+            .unwrap_or(0),
+    };
+    if let Err(error) = llm_api_proxy::notification_socket::send_login_rejected_event(tx, event) {
+        tracing::warn!(%error, "Could not publish the login-rejected notification");
+    }
+}
+
 fn rewriting_overload_delivery(
     result: &Result<llm_api_proxy::proxy::ProxyResponse, llm_api_proxy::error::Error>,
 ) -> llm_api_proxy::overload_sequence::Delivered {
@@ -10697,6 +10756,7 @@ async fn handle_openai_responses_websocket(
         let (request_id, request_payload_for_events, result, sequences) = result;
         // HD-AREQ6: reported to the session's held overload sequence once the
         // answer has been sent on the socket.
+        broadcast_login_rejected(event_tx.as_deref(), &result, "");
         let delivered = rewriting_overload_delivery(&result);
         let publish_delivery = || {
             sequences.publish(
@@ -11234,7 +11294,12 @@ async fn handle_anthropic_messages(
     };
 
     // Process the request through the proxy
-    match proxy_guard.proxy_request(proxy_request).await {
+    let result = proxy_guard.proxy_request(proxy_request).await;
+    // NI-AREQ3: this handler answers an error with its own envelope, so
+    // the agent never reads the provider's `401`; the recorder learns of
+    // the refused login from the proxy instead.
+    broadcast_login_rejected(event_tx.as_deref(), &result, &request_id);
+    match result {
         Ok(response) => {
             // A turn Agent Harbor synthesized (the M9 monitor bootstrap) is not
             // provider output: it is recorded in the bootstrap's audit ledger and
