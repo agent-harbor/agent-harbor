@@ -1149,7 +1149,7 @@ built, in a container of that distribution: `agent-harbor` from each of them. Th
 check does not start the GUI ([System Dependencies](#system-dependencies)). It then runs `ah --version` and `oq --version`, and
 checks that `/usr/bin/ah` and `/usr/bin/oq` belong to the installed package
 (`scripts/lib/verify-installed-cli.sh`). A failure stops the release before anything is
-published. Approved 2026-12-11, ☐ not implemented: these installs check signatures in every format, the Arch and
+published. Approved 2026-12-11, implemented 2026-12-11 (☐ not yet in a release): these installs check signatures in every format, the Arch and
 Alpine ones included ([Signed Arch and Alpine repositories](#signed-arch-and-alpine-repositories)).
 
 - **The release gate.** The last job of `release.yml`, `public-channels-gate`, calls
@@ -2457,9 +2457,9 @@ files that clients and probes read are listed in
 [Public Release Channels](#public-release-channels). Packages are GPG-signed: APT through
 its signed `Release` file, YUM through its signed metadata and a signature on each `.rpm`
 ([RPM package signatures](#rpm-package-signatures)). Alpine uses
-RSA keys (not GPG) per apk conventions. The release workflow currently builds the Arch and
-Alpine repositories unsigned (see [Observed state](#observed-state-2026-11-13)); approved 2026-12-11, ☐ not implemented:
-both are signed ([Signed Arch and Alpine repositories](#signed-arch-and-alpine-repositories)).
+RSA keys (not GPG) per apk conventions. Up to v0.6.19 the release built the Arch and
+Alpine repositories unsigned (see [Observed state](#observed-state-2026-11-13)); approved 2026-12-11 and implemented 2026-12-11,
+☐ not yet in a release: both are signed ([Signed Arch and Alpine repositories](#signed-arch-and-alpine-repositories)).
 
 The repositories are built from the nFPM packages only (`packaging/nfpm/*.yaml`),
 with at most one file per format, package name and architecture, so a name and a
@@ -2575,7 +2575,10 @@ writes a keyring, a `signed-by=` line or a `gpgkey=` line.
   - Each file is the key armoured, named by its fingerprint:
     `packaging/keys/<40 upper-case hex digits>.asc`. Its only key today is infra's sealed
     release key, `A5369D358049F91F16004FC3C50BA8F784E3AC24`, copied verbatim from infra
-    `keys/agent-harbor-release-signing-key.asc`. Nothing else may be in the directory.
+    `keys/agent-harbor-release-signing-key.asc`. Nothing else may be in the directory,
+    except the `apk/` subdirectory, which holds the Alpine repository's RSA keys
+    ([Signed Arch and Alpine repositories](#signed-arch-and-alpine-repositories); amended
+    2026-12-11 with that section's implementation).
   - `scripts/archive_keyring.py` reads the directory and refuses a file whose name is not
     the fingerprint of the one key it holds. From the directory it builds the binary
     keyring (the `.deb`'s file and the served `.pgp`) and the armoured keyring (the
@@ -2595,7 +2598,7 @@ writes a keyring, a `signed-by=` line or a `gpgkey=` line.
   (armoured), the names the guideline gives. They replace `gpg-key.asc`. Both roots
   serve both files.
 - **Arch and Alpine** have their own keyring packages
-  ([Signed Arch and Alpine repositories](#signed-arch-and-alpine-repositories), approved 2026-12-11, ☐ not implemented).
+  ([Signed Arch and Alpine repositories](#signed-arch-and-alpine-repositories), approved 2026-12-11, implemented 2026-12-11).
 
 ##### The install script
 
@@ -2638,8 +2641,8 @@ writes a keyring, a `signed-by=` line or a `gpgkey=` line.
 - **Verify** (step 6). `dpkg-query -S /usr/share/keyrings/agent-harbor-archive-keyring.pgp`
   or `rpm -qf /etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor` names
   `agent-harbor-archive-keyring`.
-- There is no unsigned path for APT and DNF/YUM. `SKIP_GPG_CHECK` applies to the Arch and
-  Alpine repositories only, which are not signed yet.
+- There is no unsigned path for any package manager. Since the Arch and Alpine
+  repositories are signed (implemented 2026-12-11), nothing reads `SKIP_GPG_CHECK`.
 
 ##### Checks
 
@@ -2679,7 +2682,10 @@ signing is unchanged. In N, both keys sign the metadata for at least 60 days; ea
 _Approved 2026-12-11 by ZK (signed Arch and Alpine repositories)._ The operator decided on 2026-12-11 to sign both
 repositories, with no `TrustAll` and no `--allow-untrusted` anywhere. It follows the
 guideline's pacman and apk section, [Package Repository Signing Keys][mdg-keys] §4
-(approved the same day). ☐ Not implemented.
+(approved the same day). Implemented 2026-12-11 in this repository; ☐ not yet in a
+release; ☐ infra has not minted the production RSA key, so `packaging/keys/apk/` holds no
+key yet and, on purpose, the release fails when it builds `agent-harbor-keys` and the
+install script's APK route stops before any change (below).
 
 | Repository | Signed with                                                                                                                                                                                         | Keyring package                                                                                                                                                                                                         |
 | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -2698,6 +2704,85 @@ guideline's pacman and apk section, [Package Repository Signing Keys][mdg-keys] 
   checking on, as it does for APT and YUM.
 - `scripts/verify-arch-repo.sh` and `scripts/verify-alpine-repo.sh` fail on a missing
   or invalid signature: of the database, of a package, or of `APKINDEX.tar.gz`.
+
+##### The Alpine key
+
+Amended 2026-12-11 with the implementation, where the text above is silent.
+
+- **The keys directory.** `packaging/keys/apk/` holds one file per key,
+  `<keyname>.rsa.pub`, the PEM `PUBLIC KEY` of an RSA key of at least 4096 bits, copied
+  verbatim from infra `keys/<keyname>.rsa.pub`; `README.md` is the only other file.
+  `scripts/apk_keys.py` refuses anything else. `<keyname>` is the name infra seals as
+  `APK_KEY_NAME`, and the private half is sealed as `APK_SIGNING_KEY` (the base64 of the
+  PEM). The release passes both to `scripts/build-alpine-repo.sh`, which refuses unless
+  `packaging/keys/apk/<keyname>.rsa.pub` is the private key's public half.
+- **No key yet.** Until the operator copies the minted public key in, the directory holds
+  only its README, and nothing is ever published unsigned: building `agent-harbor-keys`
+  fails (the release's `build-linux` stops), `build-alpine-repo.sh` and
+  `verify-alpine-repo.sh` refuse, the release's package check refuses any
+  `agent-harbor-keys`, and the install script, which pins no Alpine key, stops the APK
+  route before any change with a message naming the portable tarball. `apk all` in
+  `build-lightweight-packages.sh` (CI's package build) leaves the package out with a
+  warning.
+- **Signing.** nFPM's apk packager signs with SHA-1 (`.SIGN.RSA.<keyname>`, abuild's
+  `RSA` type), which the guideline rules out. So nFPM builds every `.apk` unsigned, and
+  `build-alpine-repo.sh` signs each package and each `APKINDEX.tar.gz` with
+  `scripts/apk_keys.py`, in abuild-sign's format: a first gzip member holding one tar
+  entry, `.SIGN.RSA256.<keyname>.rsa.pub`, whose content is the PKCS #1 v1.5 RSA
+  signature, with SHA-256 and made by openssl as abuild-sign makes it, of the member
+  that follows: the index, or the package's control segment. A signature already
+  present is replaced. The repository then checks every index and package against
+  `packaging/keys/apk/` before upload.
+- **Architecture-independent packages.** apk fetches `<repository>/<package arch>/<file>`,
+  so `apk index --rewrite-arch <arch>` indexes the `noarch` `agent-harbor-keys` as the
+  directory's architecture, as Alpine's own repositories do. `agent-harbor-keyring`
+  (`any`) and `agent-harbor-keys` go into the directory of each architecture the release
+  has packages for, so no directory holds a keyring package alone.
+- **What apk itself checks.** `apk update` skips an untrusted index with a warning and
+  may still exit 0, and apk accepts a package from a trusted index by the index's hash of
+  it, without its signature. So `verify-alpine-repo.sh` fails on `UNTRUSTED` in the
+  update's output, runs `apk verify` on every package, and checks every signature against
+  the keys directory on the host first.
+
+##### The install script on Arch and Alpine
+
+- **Pacman.** The script runs `pacman-key --init` every time: pacman-key creates the local
+  signing key only when the keyring has none (a fresh container image ships without one)
+  and leaves an initialised keyring as it is. It then adds the checked
+  `agent-harbor-archive-keyring.asc` and runs `pacman-key --lsign-key` for each key in that
+  file, every one of which is pinned.
+- **APK.** The bundle carries `APK_KEY_PINS`, `<keyname>.rsa.pub=<SHA-256>` for each key of
+  `packaging/keys/apk/` (`scripts/bundle-install-script.sh`, from `apk_keys.py pins`;
+  `--keys-dir` takes the keys from `<dir>/apk/`). It checks every pinned key before it
+  writes any.
+- **Verify** (step 6). `pacman -Qqo /usr/share/pacman/keyrings/agent-harbor.gpg` names
+  `agent-harbor-keyring`, and `apk info -q --who-owns /etc/apk/keys/<keyname>.rsa.pub`
+  names `agent-harbor-keys` for each pinned key.
+
+##### Checks of the Arch and Alpine signing
+
+- `tests/nfpm_package_relations_test.py` reads back each keyring package's files in its
+  one format, `agent-harbor`'s versioned dependency on the format's keyring package, and
+  the absence of every other format's keyring package and keys; the Arch package's
+  scriptlet is the guarded `pacman-key --populate agent-harbor` as `post_install` and
+  `post_upgrade`. With containers, the keyring package's scriptlet must have imported and
+  locally signed the keys into pacman's keyring.
+- `tests/apk_keys_test.py` checks the keys directory's rules and refusals, the pins, the
+  refusal to sign with a key outside the directory, and RSA256 signatures of indexes and
+  packages (nFPM's SHA-1 one replaced), each refusal included; with containers, the real
+  apk 2 (alpine:3.19) and apk 3 (alpine:latest) verify a signed package and index and
+  refuse the unsigned ones. `tests/archive_keyring_test.py` checks the pacman files.
+- `tests/install-script-signed-repos-test` (`just test-install-script-signed-repos`)
+  installs on archlinux:latest, alpine:3.19 and alpine:latest from repositories signed
+  with throwaway keys the bundle pins; `pacman -Syy` and `apk update` then verify through
+  the keyring package's keys and fail without them. It refuses a served keyring with an
+  unpinned key, an Alpine key with another SHA-256 and, in the production bundle, the APK
+  route, with nothing written; pacman and apk refuse an unsigned database, a package
+  without its signature and an unsigned index. The release gate's
+  `verify-arch-repo.sh` and `verify-alpine-repo.sh` accept the signed repositories and
+  refuse each unsigned variant, an `.apk` without its signature included.
+- The faked-host unit tests (`tests/install-script-native-routes-test`) check the exact
+  commands, their order and every refusal.
 
 ### Linux Hot-Upgrade Requirements
 
@@ -4098,9 +4183,8 @@ Every host that is not NixOS takes this flow ([Installation Method Selection](#i
 4. **Add the repository and its key.** _Approved 2026-12-11 by ZK (delete SKIP_GPG_CHECK)._ The
    script has no way to skip a key, in production or in a test. A test bundle is built by
    `scripts/bundle-install-script.sh` from a throwaway keys directory, so it pins the throwaway
-   keys that sign the test repositories and nothing else. Implemented for APT and DNF/YUM; ☐ not
-   yet for Pacman and APK, where `SKIP_GPG_CHECK=true` still marks the unsigned test repository
-   trusted until they are signed.
+   keys that sign the test repositories and nothing else. Implemented for every route; the
+   script no longer reads `SKIP_GPG_CHECK`.
    - APT: `${APT_REPO_URL}/agent-harbor-archive-keyring.pgp`, checked against the pinned
      fingerprints and written to `/usr/share/keyrings/agent-harbor-archive-keyring.pgp` while no
      package owns that path; `/etc/apt/sources.list.d/agent-harbor.list` holds
@@ -4112,18 +4196,19 @@ Every host that is not NixOS takes this flow ([Installation Method Selection](#i
      `gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor`, `repo_gpgcheck=1` and
      `gpgcheck=1`: the repository metadata is signed (`repodata/repomd.xml.asc`), and so is each
      package ([RPM package signatures](#rpm-package-signatures)). No `rpm --import`.
-   - Pacman (approved 2026-12-11, ☐ not implemented, [Signed Arch and Alpine repositories](#signed-arch-and-alpine-repositories)):
+   - Pacman (approved 2026-12-11, implemented 2026-12-11, [Signed Arch and Alpine repositories](#signed-arch-and-alpine-repositories)):
      the script downloads `${ARCH_REPO_URL}/agent-harbor-archive-keyring.asc` and refuses it
-     unless every key in it is pinned. It runs `pacman-key --init` if the keyring has no
-     local key, then `pacman-key --add` the file and `pacman-key --lsign-key` each pinned
-     fingerprint. `/etc/pacman.conf` gains an `[agent-harbor]` section with
+     unless every key in it is pinned. It runs `pacman-key --init`, which creates a local
+     key only if the keyring has none, then `pacman-key --add` the file and
+     `pacman-key --lsign-key` each of its keys, every one pinned. `/etc/pacman.conf` gains an `[agent-harbor]` section with
      `SigLevel = Required DatabaseRequired` and `Server = ${ARCH_REPO_URL}/$arch`.
-   - APK (approved 2026-12-11, ☐ not implemented): the script downloads `${APK_REPO_URL}/keys/<keyname>.rsa.pub` and
-     refuses it unless its SHA-256 is pinned. It writes the file to `/etc/apk/keys/`
+   - APK (approved 2026-12-11, implemented 2026-12-11): the script downloads `${APK_REPO_URL}/keys/<keyname>.rsa.pub` for each pinned key and
+     refuses it unless its SHA-256 is pinned. A bundle that pins no Alpine key (the
+     production bundle until the key is minted) stops the APK route before any change. It writes the file to `/etc/apk/keys/`
      under the same name, only while no package owns it (`apk info --who-owns`), and adds
      `${APK_REPO_URL}/v3.19/main` to `/etc/apk/repositories`.
    - The script never writes `SigLevel = Optional`, `TrustAll` or `Never`, never passes
-     `--allow-untrusted`, and has no option to skip a key (☐ Pacman and APK not yet).
+     `--allow-untrusted`, and has no option to skip a key.
    - `${APT_REPO_URL}`, `${YUM_REPO_URL}`, `${ARCH_REPO_URL}` and `${APK_REPO_URL}` default to the
      production URLs and are overridden only by the tests.
 
@@ -4134,7 +4219,7 @@ Every host that is not NixOS takes this flow ([Installation Method Selection](#i
    - Pacman: `pacman -Syu --needed --noconfirm agent-harbor-keyring agent-harbor tmux`. This
      is a full upgrade, because Arch does not support partial upgrades.
    - APK: `apk update`, then `apk add --upgrade agent-harbor-keys agent-harbor tmux`.
-   - (Approved 2026-12-11, ☐ not implemented: the keyring package names on the Pacman and APK
+   - (Approved 2026-12-11, implemented 2026-12-11: the keyring package names on the Pacman and APK
      lines.)
 
    The script names no other package and removes none. It names the keyring package so that the
@@ -4151,8 +4236,11 @@ Every host that is not NixOS takes this flow ([Installation Method Selection](#i
 
 6. **Verify.** The script runs `ah --version`, `oq --version` and `agentharborfs-fuse --help`,
    and checks that `/var/lib/agent-harbor/current/opt/agent-harbor/electron/agent-harbor-gui`
-   exists (not on Alpine). On APT and DNF/YUM hosts it checks that `dpkg-query -S` or `rpm -qf`
-   names `agent-harbor-archive-keyring` as the owner of the keyring file. It does not start the
+   exists (not on Alpine). It checks that the format's keyring package owns its keyring file:
+   `dpkg-query -S` or `rpm -qf` names `agent-harbor-archive-keyring`, `pacman -Qqo` names
+   `agent-harbor-keyring` for `/usr/share/pacman/keyrings/agent-harbor.gpg`, and
+   `apk info --who-owns` names `agent-harbor-keys` for each pinned `/etc/apk/keys/` file
+   (implemented 2026-12-11 for Pacman and APK). It does not start the
    GUI. A failure exits 1.
 
 7. **Print the completion message.** Step 1 follows the init system the family's package ships
@@ -4643,10 +4731,12 @@ This prevents redundant daemon installation and FSKit activation prompts for ins
   into `sh` as users run it, installs from test repositories built from the run's packages, in
   the production layout, on Ubuntu, Debian, Fedora, Rocky Linux, Arch and Alpine. `ah --version`,
   `oq --version` and `ah --help` then work. The APT and YUM test repositories are signed with a
-  throwaway key the bundle pins, and the run checks the keyring package
-  ([The release key and its keyring package](#the-release-key-and-its-keyring-package), Checks);
-  the Arch and Alpine ones are unsigned. `just test-install-script-signed-repos` runs the APT and
-  DNF/YUM part on packages with stand-in payloads.
+  throwaway key the bundle pins, the Arch one with the same key and the Alpine one with a
+  throwaway RSA key, and the run checks the keyring package
+  ([The release key and its keyring package](#the-release-key-and-its-keyring-package), Checks;
+  [Checks of the Arch and Alpine signing](#checks-of-the-arch-and-alpine-signing)).
+  `just test-install-script-signed-repos` runs the same on packages with stand-in payloads,
+  on alpine:3.19 as well.
 - `install-script-distro-test.yml` (`tests/install-script-distro-test/`): a branch's bundle against the
   production repositories, on each listed distribution, with the expected outcome per distribution.
   It installs the full `agent-harbor` with its desktop dependencies, so it runs nightly (on `dev`)

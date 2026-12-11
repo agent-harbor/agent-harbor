@@ -154,9 +154,9 @@ no_removal() {
 }
 no_removal "apt fs only" "$apt_bin" "$ubuntu" agent-harbor-fs "sudo apt-get install -y agent-harbor-archive-keyring agent-harbor tmux"
 no_removal "dnf fs only" "$sw_dnf" "$fedora" agent-harbor-fs "sudo dnf install -y agent-harbor-archive-keyring agent-harbor tmux"
-no_removal "pacman fs only" "$sw_pacman" "$arch" agent-harbor-fs "sudo pacman -Syu --needed --noconfirm agent-harbor tmux"
-no_removal "apk fs only" "$sw_apk" "$alpine" agent-harbor-fs "sudo apk add --upgrade agent-harbor tmux"
-no_removal "pacman nothing installed" "$sw_pacman" "$arch" "" "sudo pacman -Syu --needed --noconfirm agent-harbor tmux"
+no_removal "pacman fs only" "$sw_pacman" "$arch" agent-harbor-fs "sudo pacman -Syu --needed --noconfirm agent-harbor-keyring agent-harbor tmux"
+no_removal "apk fs only" "$sw_apk" "$alpine" agent-harbor-fs "sudo apk add --upgrade agent-harbor-keys agent-harbor tmux"
+no_removal "pacman nothing installed" "$sw_pacman" "$arch" "" "sudo pacman -Syu --needed --noconfirm agent-harbor-keyring agent-harbor tmux"
 
 # --- the retired agent-harbor-cli: not handled ------------------------------
 # IS-M9's variant swap (dnf swap, pacman -R, apk del) is deleted: it removed
@@ -165,8 +165,8 @@ no_removal "pacman nothing installed" "$sw_pacman" "$arch" "" "sudo pacman -Syu 
 # removes it on any family; the package manager's conflict applies.
 for spec in "dnf|${sw_dnf}|${fedora}|sudo dnf install -y agent-harbor-archive-keyring agent-harbor tmux" \
   "yum|${sw_yum}|$(osr centos ID=centos ID_LIKE="rhel fedora")|sudo yum install -y agent-harbor-archive-keyring agent-harbor tmux" \
-  "pacman|${sw_pacman}|${arch}|sudo pacman -Syu --needed --noconfirm agent-harbor tmux" \
-  "apk|${sw_apk}|${alpine}|sudo apk add --upgrade agent-harbor tmux" \
+  "pacman|${sw_pacman}|${arch}|sudo pacman -Syu --needed --noconfirm agent-harbor-keyring agent-harbor tmux" \
+  "apk|${sw_apk}|${alpine}|sudo apk add --upgrade agent-harbor-keys agent-harbor tmux" \
   "apt|${apt_bin}|${ubuntu}|sudo apt-get install -y agent-harbor-archive-keyring agent-harbor tmux"; do
   IFS='|' read -r pm bin f want <<<"$spec"
   no_removal "${pm} with agent-harbor-cli" "$bin" "$f" "agent-harbor-cli agent-harbor-fs" "$want"
@@ -202,14 +202,14 @@ rm -f "${yum_bin:?}/ah" "${yum_bin:?}/oq" "${yum_bin:?}/agentharborfs-fuse"
 pacman_bin="$(bin_for pacman pacman)"
 rerun_family pacman "$pacman_bin" "$(osr arch ID=arch)" "Q pacman -Q agent-harbor"
 # One full upgrade that also installs: Arch does not support partial upgrades.
-expect_contains "pacman --yes" "$(changes)" "sudo pacman -Syu --needed --noconfirm agent-harbor tmux"
+expect_contains "pacman --yes" "$(changes)" "sudo pacman -Syu --needed --noconfirm agent-harbor-keyring agent-harbor tmux"
 if [ "$(changes | grep -c '^sudo pacman ')" -eq 1 ]; then pass; else fail "[pacman --yes] want one pacman command, got: $(changes | grep '^sudo pacman ' | tr '\n' ';')"; fi
 rm -f "${pacman_bin:?}/ah" "${pacman_bin:?}/oq" "${pacman_bin:?}/agentharborfs-fuse"
 
 apk_bin="$(bin_for apk apk)"
 rerun_family apk "$apk_bin" "$(osr alpine ID=alpine)" "Q apk info -e"
 expect_contains "apk --yes" "$(changes)" "sudo apk update"
-expect_contains "apk --yes" "$(changes)" "sudo apk add --upgrade agent-harbor tmux"
+expect_contains "apk --yes" "$(changes)" "sudo apk add --upgrade agent-harbor-keys agent-harbor tmux"
 rm -f "${apk_bin:?}/ah" "${apk_bin:?}/oq" "${apk_bin:?}/agentharborfs-fuse"
 
 # --- macOS: the app's `ah` on PATH is the installation -----------------------

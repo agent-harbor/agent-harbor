@@ -88,3 +88,16 @@
   Arch or Alpine key answering 404, the run exits 1 before any change.
   The x86_64-only half is, on the installer's side,
   =2026-11-19-on-aarch64-linux-the-installer-adds-repositories-that-carry-no-aarch64-packages.org=.
+
+* Signing implemented, not yet released (2026-12-11)
+
+  Branch =bpp-sign-arch-alpine-impl= implements specs/Packaging.md § "Signed
+  Arch and Alpine repositories" (approved 2026-12-11 by ZK): the release signs
+  both repositories (no =-unsigned= recipe is left), the Arch root serves
+  =agent-harbor-archive-keyring.asc= and the Alpine root
+  =keys/<keyname>.rsa.pub=, and the install script and the setup guide use
+  them. The issue stays open until a release publishes the signed
+  repositories. The Alpine half also waits for infra to mint the production
+  RSA key and for its public half to be copied into =packaging/keys/apk/=:
+  until then the release fails when it builds =agent-harbor-keys=, on
+  purpose. The x86_64-only part is unchanged.

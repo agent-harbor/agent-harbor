@@ -39,6 +39,16 @@ PACKAGE="agent-harbor"
 KEYRING_PACKAGE="agent-harbor-archive-keyring"
 APT_KEYRING_PATH="/usr/share/keyrings/agent-harbor-archive-keyring.pgp"
 RPM_KEYRING_PATH="/etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor"
+# The Arch and Alpine keyring packages, and the files whose owner step 6
+# checks (§ "Signed Arch and Alpine repositories"). On Arch the install
+# script adds the checked keys to pacman's own keyring (pacman verifies
+# against nothing else); agent-harbor-keyring then keeps them current. On
+# Alpine it writes each pinned key file to APK_KEYS_DIR while no package owns
+# it, and agent-harbor-keys takes the identical file over.
+PACMAN_KEYRING_PACKAGE="agent-harbor-keyring"
+PACMAN_KEYRING_PATH="/usr/share/pacman/keyrings/agent-harbor.gpg"
+APK_KEYS_PACKAGE="agent-harbor-keys"
+APK_KEYS_DIR="/etc/apk/keys"
 
 # The activated payload the packages' postinstall points at (specs/Packaging.md
 # § Installed Version Activation Model). Overridden only by the tests, as the
@@ -486,7 +496,8 @@ ensure_privileges() {
 # ============================================================================
 #
 # A backend describes its installation as a plan: a function that calls the
-# step functions below (as_root, write_root_file, fetch_into_root) in order.
+# step functions below (as_root, write_root_file and the bootstrap_* key
+# steps) in order.
 # The same function runs twice. With PLAN_MODE=print each step prints its
 # command: that is the confirmation preview, and all that --dry-run does. With
 # PLAN_MODE=exec each step runs it. What the user is shown is therefore exactly
@@ -544,20 +555,6 @@ write_root_file() {
   fi
 }
 
-# fetch_into_root URL CMD ARGS...: a plan step that downloads URL and feeds it
-# to CMD run with $SUDO (a key dearmored or written into a root-owned path).
-fetch_into_root() {
-  local url="$1"
-  shift
-  if [[ "$PLAN_MODE" == "print" ]]; then
-    printf 'curl -fsSL %s | %s\n' "$url" "$(display_command ${SUDO:+"$SUDO"} "$@")"
-    return 0
-  fi
-  if ! fetch "$url" | ${SUDO:+"$SUDO"} "$@" >/dev/null; then
-    die "Could not fetch ${url} into: $(display_command "$@")"
-  fi
-}
-
 # keyring_fingerprints FILE: the primary-key fingerprints of the OpenPGP
 # keyring FILE (binary or armoured), one per line. GnuPG reads it without
 # importing it (`--show-keys`, GnuPG 2.2.8 and later) in a throwaway home, so
@@ -578,7 +575,9 @@ keyring_fingerprints() {
 # keyring_owner PM PATH: print the package that owns PATH, or nothing (and
 # fail) when no package does. dpkg-query -S prints "<package>: <path>"
 # (dpkg-query(1)); rpm -qf exits 1 for a file no package owns, and for one
-# that does not exist.
+# that does not exist; so do `pacman -Qqo` (pacman(8), which prints the name
+# alone with -q) and `apk info -q --who-owns` (apk-info(8), the name alone
+# with -q, in apk 2 and apk 3).
 keyring_owner() {
   local pm="$1" path="$2" owner
   case "$pm" in
@@ -587,10 +586,35 @@ keyring_owner() {
     owner="${owner%%:*}"
     ;;
   dnf | yum) owner="$(rpm -qf --queryformat '%{NAME}\n' "$path" 2>/dev/null)" || return 1 ;;
+  pacman) owner="$(pacman -Qqo "$path" 2>/dev/null)" || return 1 ;;
+  apk) owner="$(apk info -q --who-owns "$path" 2>/dev/null)" || return 1 ;;
   *) return 1 ;;
   esac
   [[ -n "$owner" ]] || return 1
   printf '%s\n' "$owner"
+}
+
+# fetch_checked_keyring URL FILE: download the OpenPGP keyring the repository
+# serves at URL to FILE, and refuse it unless it holds at least one key and
+# every key in it is one this installer pins (ARCHIVE_KEYRING_FINGERPRINTS,
+# generated from packaging/keys/ when the installer is bundled). Prints the
+# keyring's fingerprints. A refusal dies: nothing has been written by then.
+fetch_checked_keyring() {
+  local url="$1" file="$2" fingerprints fingerprint untrusted="" count=0
+  [[ -n "${ARCHIVE_KEYRING_FINGERPRINTS:-}" ]] || die "This installer pins no repository key, so it cannot check ${url}."
+  fetch_to "$url" "$file" || die "Could not download the repository keyring ${url}"
+  fingerprints="$(keyring_fingerprints "$file")" || die "Could not read the repository keyring ${url} with gpg"
+  for fingerprint in $fingerprints; do
+    count=$((count + 1))
+    case " ${ARCHIVE_KEYRING_FINGERPRINTS} " in
+    *" ${fingerprint} "*) ;;
+    *) untrusted="${untrusted:+$untrusted }${fingerprint}" ;;
+    esac
+  done
+  if [[ "$count" -eq 0 || -n "$untrusted" ]]; then
+    die "Refusing the repository keyring ${url}: it holds ${untrusted:-no key}, which this installer does not trust (trusted: ${ARCHIVE_KEYRING_FINGERPRINTS}). Nothing was installed."
+  fi
+  printf '%s\n' "$fingerprints"
 }
 
 # bootstrap_keyring PM URL PATH: a plan step that brings the repository's
@@ -604,7 +628,7 @@ keyring_owner() {
 # file. There is no fallback: a keyring that cannot be read or checked stops
 # the installation.
 bootstrap_keyring() {
-  local pm="$1" url="$2" path="$3" tmp owner fingerprints fingerprint untrusted="" count=0
+  local pm="$1" url="$2" path="$3" tmp owner
   if [[ "$PLAN_MODE" == "print" ]]; then
     printf 'curl -fsSL %s -o <keyring>  # refused unless each key is one of: %s\n' "$url" \
       "${ARCHIVE_KEYRING_FINGERPRINTS:-<none pinned>}"
@@ -612,26 +636,11 @@ bootstrap_keyring() {
       "$(display_command ${SUDO:+"$SUDO"} install -D -m 0644 '<keyring>' "$path")" "$path"
     return 0
   fi
-  [[ -n "${ARCHIVE_KEYRING_FINGERPRINTS:-}" ]] || die "This installer pins no repository key, so it cannot check ${url}."
   tmp="$(mktemp -d)"
-  if ! fetch_to "$url" "${tmp}/keyring"; then
+  # The check dies in a subshell, so the temporary directory is removed here.
+  if ! (fetch_checked_keyring "$url" "${tmp}/keyring" >/dev/null); then
     rm -rf "${tmp:?}"
-    die "Could not download the repository keyring ${url}"
-  fi
-  if ! fingerprints="$(keyring_fingerprints "${tmp}/keyring")"; then
-    rm -rf "${tmp:?}"
-    die "Could not read the repository keyring ${url} with gpg"
-  fi
-  for fingerprint in $fingerprints; do
-    count=$((count + 1))
-    case " ${ARCHIVE_KEYRING_FINGERPRINTS} " in
-    *" ${fingerprint} "*) ;;
-    *) untrusted="${untrusted:+$untrusted }${fingerprint}" ;;
-    esac
-  done
-  if [[ "$count" -eq 0 || -n "$untrusted" ]]; then
-    rm -rf "${tmp:?}"
-    die "Refusing the repository keyring ${url}: it holds ${untrusted:-no key}, which this installer does not trust (trusted: ${ARCHIVE_KEYRING_FINGERPRINTS}). Nothing was installed."
+    exit 1
   fi
   if owner="$(keyring_owner "$pm" "$path")"; then
     info "${path} belongs to the package ${owner}; it is not rewritten"
@@ -639,6 +648,112 @@ bootstrap_keyring() {
     rm -rf "${tmp:?}"
     die "Could not write ${path}"
   fi
+  rm -rf "${tmp:?}"
+}
+
+# bootstrap_pacman_keyring URL: a plan step that brings the Arch
+# repository's keys into pacman's keyring the first time (guideline § 4.1,
+# rule 5; the Arch wiki's procedure for an unofficial key, with the full
+# fingerprints pinned). It downloads the armoured keyring at URL and refuses
+# it, before anything is written, unless every key in it is pinned
+# (fetch_checked_keyring). Then:
+#   - `pacman-key --init`, which creates pacman's local signing key only when
+#     the keyring has none (pacman-key's initialize(); a fresh container
+#     image ships without one) and is otherwise a no-op;
+#   - `pacman-key --add` of the checked file;
+#   - `pacman-key --lsign-key` of each of its keys, every one of them pinned.
+# agent-harbor-keyring, installed by name in the same plan, keeps the keys
+# current from then on (its scriptlet runs `pacman-key --populate`).
+bootstrap_pacman_keyring() {
+  local url="$1" tmp fingerprints fingerprint
+  if [[ "$PLAN_MODE" == "print" ]]; then
+    printf 'curl -fsSL %s -o <keyring>  # refused unless each key is one of: %s\n' "$url" \
+      "${ARCHIVE_KEYRING_FINGERPRINTS:-<none pinned>}"
+    printf '%s  # creates pacman'"'"'s local signing key only if it has none\n' \
+      "$(display_command ${SUDO:+"$SUDO"} pacman-key --init)"
+    display_command ${SUDO:+"$SUDO"} pacman-key --add '<keyring>'
+    for fingerprint in ${ARCHIVE_KEYRING_FINGERPRINTS:-<pinned-fingerprint>}; do
+      printf '%s  # each key of <keyring>, every one pinned\n' \
+        "$(display_command ${SUDO:+"$SUDO"} pacman-key --lsign-key "$fingerprint")"
+    done
+    return 0
+  fi
+  tmp="$(mktemp -d)"
+  if ! fingerprints="$(fetch_checked_keyring "$url" "${tmp}/keyring")"; then
+    rm -rf "${tmp:?}"
+    exit 1
+  fi
+  as_root pacman-key --init
+  as_root pacman-key --add "${tmp}/keyring"
+  for fingerprint in $fingerprints; do
+    as_root pacman-key --lsign-key "$fingerprint"
+  done
+  rm -rf "${tmp:?}"
+}
+
+# file_sha256 FILE: the SHA-256 of FILE in lower-case hex (sha256sum is in
+# coreutils and in busybox, so on every Alpine host).
+file_sha256() {
+  local sum
+  sum="$(sha256sum "$1")" || return 1
+  printf '%s\n' "${sum%% *}"
+}
+
+# require_apk_key_pins: stop, before any change, when this installer pins no
+# Alpine repository key. The bundle pins the keys of packaging/keys/apk/, and
+# until the production key is minted that directory holds none: the APK route
+# then refuses instead of installing from a repository it cannot check
+# (specs/Packaging.md § "Signed Arch and Alpine repositories").
+require_apk_key_pins() {
+  [[ -n "${APK_KEY_PINS:-}" ]] ||
+    die "This installer pins no Alpine repository key, so it cannot check ${APK_REPO_URL}. No signed Alpine repository is published yet; nothing was changed. Use the portable tarball meanwhile: https://downloads.agent-harbor.com/linux/latest/agent-harbor-portable-latest-x86_64-linux.tar.gz"
+}
+
+# bootstrap_apk_keys: a plan step that brings the Alpine repository's keys
+# onto the host the first time (guideline § 4.2, rule 3). For each pinned
+# key (APK_KEY_PINS, `<keyname>.rsa.pub=<sha256>` words, generated from
+# packaging/keys/apk/ when the installer is bundled) it downloads
+# ${APK_REPO_URL}/keys/<keyname>.rsa.pub and refuses it unless its SHA-256 is
+# the pinned one; all are checked before any is written. It then writes each
+# to /etc/apk/keys/ under the same name, byte for byte, but only while no
+# package owns that path (`apk info --who-owns`), so a re-run never writes
+# through agent-harbor-keys' file.
+bootstrap_apk_keys() {
+  local pin name sum tmp actual owner
+  require_apk_key_pins
+  if [[ "$PLAN_MODE" == "print" ]]; then
+    for pin in $APK_KEY_PINS; do
+      name="${pin%%=*}"
+      sum="${pin#*=}"
+      printf 'curl -fsSL %s/keys/%s -o <key>  # refused unless its SHA-256 is %s\n' "$APK_REPO_URL" "$name" "$sum"
+      printf '%s  # only while no package owns %s/%s\n' \
+        "$(display_command ${SUDO:+"$SUDO"} install -D -m 0644 '<key>' "${APK_KEYS_DIR}/${name}")" "$APK_KEYS_DIR" "$name"
+    done
+    return 0
+  fi
+  tmp="$(mktemp -d)"
+  for pin in $APK_KEY_PINS; do
+    name="${pin%%=*}"
+    sum="${pin#*=}"
+    if ! fetch_to "${APK_REPO_URL}/keys/${name}" "${tmp}/${name}"; then
+      rm -rf "${tmp:?}"
+      die "Could not download the repository key ${APK_REPO_URL}/keys/${name}"
+    fi
+    actual="$(file_sha256 "${tmp}/${name}")" || actual=""
+    if [[ "$actual" != "$sum" ]]; then
+      rm -rf "${tmp:?}"
+      die "Refusing the repository key ${APK_REPO_URL}/keys/${name}: its SHA-256 is ${actual:-unreadable}, not the pinned ${sum}. Nothing was installed."
+    fi
+  done
+  for pin in $APK_KEY_PINS; do
+    name="${pin%%=*}"
+    if owner="$(keyring_owner apk "${APK_KEYS_DIR}/${name}")"; then
+      info "${APK_KEYS_DIR}/${name} belongs to the package ${owner}; it is not rewritten"
+    elif ! ${SUDO:+"$SUDO"} install -D -m 0644 "${tmp}/${name}" "${APK_KEYS_DIR}/${name}" </dev/null; then
+      rm -rf "${tmp:?}"
+      die "Could not write ${APK_KEYS_DIR}/${name}"
+    fi
+  done
   rm -rf "${tmp:?}"
 }
 
@@ -720,7 +835,9 @@ installed_package_version() {
 # lacks, space-separated: curl when neither curl nor wget is present, gpg to
 # check the repository keyring's fingerprints on APT and DNF/YUM hosts (gnupg,
 # or gnupg2 on the RPM distributions), and ca-certificates for HTTPS. Minimal
-# container images (debian, ubuntu, rockylinux) lack some of them.
+# container images (debian, ubuntu, rockylinux) lack some of them. pacman
+# itself depends on gnupg, and the APK route checks a SHA-256 with busybox's
+# sha256sum, so neither needs gpg installed.
 missing_prerequisites() {
   local pm="$1" missing=""
   if ! has_cmd curl && ! has_cmd wget; then
@@ -760,33 +877,48 @@ verify_commands() {
   fi
 }
 
-# keyring_owner_query FAMILY: the package manager and the keyring file whose
-# owner step 6 checks, as "PM PATH", or nothing on a family without a keyring
-# package (Arch, Alpine, macOS).
+# keyring_owner_query FAMILY: the keyring files whose owner step 6 checks,
+# one "PM PATH PACKAGE" line each: the package manager, the file and the
+# keyring package that must own it. Nothing on macOS.
 keyring_owner_query() {
+  local pin
   case "$1" in
-  debian) echo "apt ${APT_KEYRING_PATH}" ;;
-  fedora | rhel) echo "$(detect_package_manager "$1") ${RPM_KEYRING_PATH}" ;;
+  debian) echo "apt ${APT_KEYRING_PATH} ${KEYRING_PACKAGE}" ;;
+  fedora | rhel) echo "$(detect_package_manager "$1") ${RPM_KEYRING_PATH} ${KEYRING_PACKAGE}" ;;
+  arch) echo "pacman ${PACMAN_KEYRING_PATH} ${PACMAN_KEYRING_PACKAGE}" ;;
+  alpine)
+    for pin in ${APK_KEY_PINS:-}; do
+      echo "apk ${APK_KEYS_DIR}/${pin%%=*} ${APK_KEYS_PACKAGE}"
+    done
+    ;;
   esac
 }
 
-# verify_installation FAMILY: run verify_commands, then check that the keyring
-# package owns the keyring file the repository configuration names (APT and
-# DNF/YUM); a failure fails the installation. --dry-run prints them.
+# owner_query_command PM PATH: the owner query of PM, as it is displayed.
+owner_query_command() {
+  case "$1" in
+  apt) echo "dpkg-query -S $2" ;;
+  pacman) echo "pacman -Qqo $2" ;;
+  apk) echo "apk info -q --who-owns $2" ;;
+  *) echo "rpm -qf $2" ;;
+  esac
+}
+
+# verify_installation FAMILY: run verify_commands, then check that the
+# family's keyring package owns each keyring file (keyring_owner_query); a
+# failure fails the installation. --dry-run prints them.
 # Verification is never skipped: the former --skip-verify was dropped
 # (operator decision 2026-11-20).
 verify_installation() {
-  local family="$1" cmd query owner
+  local family="$1" cmd query owner pm path package
   query="$(keyring_owner_query "$family")"
   if [[ "$DRY_RUN" == "true" ]]; then
     step "Dry run: verification would run"
     verify_commands "$family"
-    if [[ -n "$query" ]]; then
-      case "${query%% *}" in
-      apt) echo "dpkg-query -S ${query#* }  # must name ${KEYRING_PACKAGE}" ;;
-      *) echo "rpm -qf ${query#* }  # must name ${KEYRING_PACKAGE}" ;;
-      esac
-    fi
+    while read -r pm path package; do
+      [[ -n "$pm" ]] || continue
+      echo "$(owner_query_command "$pm" "$path")  # must name ${package}"
+    done <<<"$query"
     return 0
   fi
   step "Verifying ${PACKAGE}"
@@ -800,14 +932,15 @@ verify_installation() {
     fi
     info "Verified: ${cmd}"
   done < <(verify_commands "$family")
-  if [[ -n "$query" ]]; then
-    owner="$(keyring_owner "${query%% *}" "${query#* }" || true)"
-    if [[ "$owner" != "$KEYRING_PACKAGE" ]]; then
-      error "Verification failed: ${query#* } belongs to ${owner:-no package}, not ${KEYRING_PACKAGE}."
+  while read -r pm path package; do
+    [[ -n "$pm" ]] || continue
+    owner="$(keyring_owner "$pm" "$path" || true)"
+    if [[ "$owner" != "$package" ]]; then
+      error "Verification failed: ${path} belongs to ${owner:-no package}, not ${package}."
       return 1
     fi
-    info "Verified: ${query#* } belongs to ${KEYRING_PACKAGE}"
-  fi
+    info "Verified: ${path} belongs to ${package}"
+  done <<<"$query"
 }
 
 # ripgrep_fix_hint FAMILY: how to install ripgrep on a host of this family.

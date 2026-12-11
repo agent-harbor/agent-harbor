@@ -8,24 +8,26 @@
 # .pkg.tar.zst) and creates a complete test repository structure suitable for
 # serving via HTTP for end-to-end testing of install.sh.
 #
-# The script calls the existing build-*-repo.sh scripts. The APT and YUM
-# repositories are signed, because the install script has no unsigned path
-# for them (specs/Packaging.md § "The release key and its keyring package"):
+# The script calls the existing build-*-repo.sh scripts. Every repository is
+# signed, because the install script has no unsigned path
+# (specs/Packaging.md § "The release key and its keyring package" and §
+# "Signed Arch and Alpine repositories"):
 #
-#   - a throwaway signing key is generated in a temporary GNUPGHOME, which is
-#     deleted at exit, so its private half never leaves this run;
-#   - its public half is written to <output-dir>/keys/<FINGERPRINT>.asc, laid
-#     out as packaging/keys/ is: the install script under test is bundled with
-#     `--keys-dir <output-dir>/keys`, so it pins that key;
-#   - the input's agent-harbor-archive-keyring packages (which carry the real
-#     release key) are replaced by ones built from that directory at the same
-#     version, so the keyring package the install script installs takes over
-#     a file that verifies these repositories;
-#   - build-apt-repo.sh and build-yum-repo.sh sign with the key and serve its
-#     keyring (--keys-dir), as the release does with the release key.
-#
-# The Alpine and Arch repositories stay unsigned (--unsigned), as the release
-# builds them, and the install script trusts them only with SKIP_GPG_CHECK=true.
+#   - a throwaway OpenPGP signing key is generated in a temporary GNUPGHOME,
+#     and a throwaway 4096-bit RSA key in a temporary directory; both are
+#     deleted at exit, so their private halves never leave this run;
+#   - their public halves are written to <output-dir>/keys/, laid out as
+#     packaging/keys/ is: <FINGERPRINT>.asc, and apk/<keyname>.rsa.pub. The
+#     install script under test is bundled with `--keys-dir <output-dir>/keys`,
+#     so it pins those keys;
+#   - the input's keyring packages (agent-harbor-archive-keyring,
+#     agent-harbor-keyring and agent-harbor-keys, which carry the real keys)
+#     are replaced by ones built from that directory at agent-harbor's
+#     version, so the keyring package the install script installs carries
+#     keys that verify these repositories;
+#   - build-apt-repo.sh, build-yum-repo.sh and build-arch-repo.sh sign with
+#     the OpenPGP key and build-alpine-repo.sh with the RSA key, each serving
+#     the keys (--keys-dir), as the release does with the release keys.
 #
 # Usage:
 #   ./scripts/build-test-repos.sh [OPTIONS]
@@ -37,11 +39,12 @@
 #
 # Output Structure:
 #   dist/test-repos/
-#     keys/                 the throwaway key's public half (<FINGERPRINT>.asc)
-#     apt/                  APT repository (signed with the throwaway key)
-#     yum/                  YUM repository (signed with the throwaway key)
-#     apk/                  Alpine APK repository (unsigned)
-#     arch/                 Arch Linux repository (unsigned)
+#     keys/                 the throwaway keys' public halves (<FINGERPRINT>.asc,
+#                           apk/<keyname>.rsa.pub)
+#     apt/                  APT repository (signed with the throwaway OpenPGP key)
+#     yum/                  YUM repository (signed with the throwaway OpenPGP key)
+#     apk/                  Alpine APK repository (signed with the throwaway RSA key)
+#     arch/                 Arch Linux repository (signed with the throwaway OpenPGP key)
 #
 # Each repository has production's layout (the Alpine one is
 # apk/v3.19/main/<arch>), so the install script under test uses the same
@@ -100,11 +103,11 @@ Options:
 
 Output Structure:
   <output-dir>/
-    keys/                 the throwaway signing key's public half, to pin
-    apt/                  APT repository (signed with the throwaway key)
-    yum/                  YUM repository (signed with the throwaway key)
-    apk/                  Alpine APK repository (unsigned)
-    arch/                 Arch Linux repository (unsigned)
+    keys/                 the throwaway signing keys' public halves, to pin
+    apt/                  APT repository (signed with the throwaway OpenPGP key)
+    yum/                  YUM repository (signed with the throwaway OpenPGP key)
+    apk/                  Alpine APK repository (signed with the throwaway RSA key)
+    arch/                 Arch Linux repository (signed with the throwaway OpenPGP key)
 
 Example:
   $0 -i dist/ -o dist/test-repos
@@ -155,26 +158,68 @@ REPOS_BUILT=0
 # shellcheck source=lib/gnupg-tools.sh
 source "${SCRIPT_DIR}/lib/gnupg-tools.sh"
 
-# The APT and YUM input: the input's .deb and .rpm files, with the keyring
-# packages rebuilt from the throwaway key (below).
+# The repositories' input: the input's packages, with the keyring packages
+# rebuilt from the throwaway keys (below).
 SIGNED_INPUT="$(mktemp -d)"
 SIGNING_HOME=""
+RSA_HOME=""
 cleanup() {
   if [[ -n "${SIGNING_HOME}" ]]; then
     "$(gnupg_tool gpgconf)" --homedir "${SIGNING_HOME}" --kill gpg-agent >/dev/null 2>&1 || true
     rm -rf "${SIGNING_HOME:?}"
   fi
+  if [[ -n "${RSA_HOME}" ]]; then
+    rm -rf "${RSA_HOME:?}"
+  fi
   rm -rf "${SIGNED_INPUT:?}"
 }
 trap cleanup EXIT
 
-if find "${INPUT_DIR}" -maxdepth 1 \( -name "*.deb" -o -name "*.rpm" \) -type f | grep -q .; then
-  log_step "Generating the throwaway signing key of the APT and YUM test repositories"
+have_input() { find "${INPUT_DIR}" -maxdepth 1 -type f "$@" | grep -q .; }
+
+# agent_harbor_version FORMAT: the upstream version of the input's
+# agent-harbor package in FORMAT, which its keyring package must carry (it
+# depends on it with `=`); nothing when there is none. nFPM writes the Arch
+# pkgver as `[<epoch>:]<version>-<release>` and the apk one as
+# `<version>-r<release>`.
+agent_harbor_version() {
+  local format="$1" file version
+  case "${format}" in
+  deb) file="$(find "${SIGNED_INPUT}" -maxdepth 1 -name "agent-harbor_[0-9]*.deb" -type f -print -quit)" ;;
+  rpm) file="$(find "${SIGNED_INPUT}" -maxdepth 1 -name "agent-harbor-[0-9]*.rpm" -type f -print -quit)" ;;
+  archlinux) file="$(find "${SIGNED_INPUT}" -maxdepth 1 -name "agent-harbor-[0-9]*.pkg.tar.zst" -type f -print -quit)" ;;
+  apk) file="$(find "${SIGNED_INPUT}" -maxdepth 1 -name "agent-harbor_[0-9]*.apk" -type f -print -quit)" ;;
+  esac
+  [[ -n "${file}" ]] || return 0
+  case "${format}" in
+  deb)
+    version="$(dpkg-deb -f "${file}" Version)"
+    version="${version%-*}"
+    ;;
+  rpm) version="$(rpm -qp --nosignature --qf '%{VERSION}' "${file}")" ;;
+  archlinux | apk)
+    version="$(bsdtar -xOf "${file}" .PKGINFO | sed -n 's/^pkgver = //p')"
+    version="${version#*:}"
+    version="${version%-*}"
+    ;;
+  esac
+  printf '%s\n' "${version}"
+}
+
+rm -rf "${OUTPUT_DIR:?}/keys"
+mkdir -p "${OUTPUT_DIR}/keys"
+# Everything but the keyring packages, which are rebuilt below.
+find "${INPUT_DIR}" -maxdepth 1 -type f \( -name "*.deb" -o -name "*.rpm" -o -name "*.pkg.tar.zst" -o -name "*.apk" \) \
+  ! -name "agent-harbor-archive-keyring[_-]*" ! -name "agent-harbor-keyring-[0-9]*" ! -name "agent-harbor-keys_[0-9]*" \
+  -exec cp {} "${SIGNED_INPUT}/" \;
+
+if have_input \( -name "*.deb" -o -name "*.rpm" -o -name "*.pkg.tar.zst" \); then
+  log_step "Generating the throwaway OpenPGP signing key of the APT, YUM and Arch test repositories"
   if ! GPG_BIN="$(gnupg_tool gpg)"; then
     log_error "gpg not found on PATH or beside rpm's GnuPG (enter the Nix dev shell)"
     exit 1
   fi
-  # build-apt-repo.sh and build-yum-repo.sh run `gpg`; give them this one.
+  # The repository scripts (and repo-add) run `gpg`; give them this one.
   mkdir -p "${SIGNED_INPUT}/.bin"
   ln -s "${GPG_BIN}" "${SIGNED_INPUT}/.bin/gpg"
   export PATH="${SIGNED_INPUT}/.bin:${PATH}"
@@ -184,96 +229,91 @@ if find "${INPUT_DIR}" -maxdepth 1 \( -name "*.deb" -o -name "*.rpm" \) -type f 
   gpg --batch --quiet --passphrase '' \
     --quick-gen-key "Agent Harbor test repositories <test-repos@test.invalid>" rsa3072 sign 1d
   SIGNING_KEY="$(gpg --batch --with-colons --list-secret-keys | awk -F: '/^fpr:/ { print $10; exit }')"
-  rm -rf "${OUTPUT_DIR:?}/keys"
-  mkdir -p "${OUTPUT_DIR}/keys"
   gpg --batch --armor --export "${SIGNING_KEY}" >"${OUTPUT_DIR}/keys/${SIGNING_KEY}.asc"
   log_info "Signing key: ${SIGNING_KEY} (public half in ${OUTPUT_DIR}/keys)"
 
-  find "${INPUT_DIR}" -maxdepth 1 \( -name "*.deb" -o -name "*.rpm" \) -type f \
-    ! -name "agent-harbor-archive-keyring[_-]*" -exec cp {} "${SIGNED_INPUT}/" \;
-  # The keyring packages at agent-harbor's own version (it depends on them
-  # with `=`), carrying the throwaway key.
-  for format in deb rpm; do
-    package_file="$(find "${SIGNED_INPUT}" -maxdepth 1 \( -name "agent-harbor_[0-9]*.deb" -o -name "agent-harbor-[0-9]*.rpm" \) \
-      -name "*.${format}" -type f -print -quit)"
-    [[ -n "${package_file}" ]] || continue
-    if [[ "${format}" == deb ]]; then
-      package_version="$(dpkg-deb -f "${package_file}" Version)"
-      package_version="${package_version%-*}"
-    else
-      package_version="$(rpm -qp --nosignature --qf '%{VERSION}' "${package_file}")"
-    fi
-    log_info "Building agent-harbor-archive-keyring ${package_version} (${format}) from ${OUTPUT_DIR}/keys"
+  # The keyring packages at agent-harbor's own version, carrying the throwaway key.
+  for format in deb rpm archlinux; do
+    package_version="$(agent_harbor_version "${format}")"
+    [[ -n "${package_version}" ]] || continue
+    case "${format}" in
+    archlinux) keyring=agent-harbor-keyring ;;
+    *) keyring=agent-harbor-archive-keyring ;;
+    esac
+    log_info "Building ${keyring} ${package_version} (${format}) from ${OUTPUT_DIR}/keys"
     VERSION="${package_version}" AH_ARCHIVE_KEYS_DIR="${OUTPUT_DIR}/keys" \
-      "${SCRIPT_DIR}/build-lightweight-packages.sh" "${format}" agent-harbor-archive-keyring "${SIGNED_INPUT}"
+      "${SCRIPT_DIR}/build-lightweight-packages.sh" "${format}" "${keyring}" "${SIGNED_INPUT}"
   done
 fi
 
-# Build the APT repository, signed with the throwaway key, if .deb files exist
-DEB_FILES=$(find "${SIGNED_INPUT}" -maxdepth 1 -name "*.deb" -type f 2>/dev/null | head -1 || true)
-if [[ -n "${DEB_FILES}" ]]; then
-  log_step "Building APT test repository..."
-  if [[ -x "${SCRIPT_DIR}/build-apt-repo.sh" ]]; then
-    GPG_KEY_ID="${SIGNING_KEY}" "${SCRIPT_DIR}/build-apt-repo.sh" \
-      --input-dir "${SIGNED_INPUT}" \
-      --output-dir "${OUTPUT_DIR}/apt" \
-      --keys-dir "${OUTPUT_DIR}/keys"
-    REPOS_BUILT=$((REPOS_BUILT + 1))
-  else
-    log_warn "build-apt-repo.sh not found or not executable, skipping APT repo"
+if have_input -name "*.apk"; then
+  log_step "Generating the throwaway RSA signing key of the Alpine test repository"
+  RSA_HOME="$(mktemp -d)"
+  chmod 700 "${RSA_HOME}"
+  # A name in abuild-keygen's form, <email>-<creation time in hex>.
+  APK_TEST_KEY_NAME="test-repos@test.invalid-$(printf '%x' "$(date +%s)")"
+  openssl genrsa -out "${RSA_HOME}/signing.rsa" 4096 2>/dev/null
+  mkdir -p "${OUTPUT_DIR}/keys/apk"
+  openssl rsa -in "${RSA_HOME}/signing.rsa" -pubout -out "${OUTPUT_DIR}/keys/apk/${APK_TEST_KEY_NAME}.rsa.pub" 2>/dev/null
+  log_info "Signing key: ${APK_TEST_KEY_NAME} (public half in ${OUTPUT_DIR}/keys/apk)"
+  package_version="$(agent_harbor_version apk)"
+  if [[ -n "${package_version}" ]]; then
+    log_info "Building agent-harbor-keys ${package_version} (apk) from ${OUTPUT_DIR}/keys/apk"
+    VERSION="${package_version}" AH_APK_KEYS_DIR="${OUTPUT_DIR}/keys/apk" \
+      "${SCRIPT_DIR}/build-lightweight-packages.sh" apk agent-harbor-keys "${SIGNED_INPUT}"
   fi
+fi
+
+# Build the APT repository, signed with the throwaway key, if .deb files exist
+if find "${SIGNED_INPUT}" -maxdepth 1 -name "*.deb" -type f | grep -q .; then
+  log_step "Building APT test repository..."
+  GPG_KEY_ID="${SIGNING_KEY}" "${SCRIPT_DIR}/build-apt-repo.sh" \
+    --input-dir "${SIGNED_INPUT}" \
+    --output-dir "${OUTPUT_DIR}/apt" \
+    --keys-dir "${OUTPUT_DIR}/keys"
+  REPOS_BUILT=$((REPOS_BUILT + 1))
 else
   log_info "No .deb files found, skipping APT repository"
 fi
 
 # Build the YUM repository, signed with the throwaway key, if .rpm files exist
-RPM_FILES=$(find "${SIGNED_INPUT}" -maxdepth 1 -name "*.rpm" -type f 2>/dev/null | head -1 || true)
-if [[ -n "${RPM_FILES}" ]]; then
+if find "${SIGNED_INPUT}" -maxdepth 1 -name "*.rpm" -type f | grep -q .; then
   log_step "Building YUM test repository..."
-  if [[ -x "${SCRIPT_DIR}/build-yum-repo.sh" ]]; then
-    GPG_KEY_ID="${SIGNING_KEY}" "${SCRIPT_DIR}/build-yum-repo.sh" \
-      --input-dir "${SIGNED_INPUT}" \
-      --output-dir "${OUTPUT_DIR}/yum" \
-      --keys-dir "${OUTPUT_DIR}/keys"
-    REPOS_BUILT=$((REPOS_BUILT + 1))
-  else
-    log_warn "build-yum-repo.sh not found or not executable, skipping YUM repo"
-  fi
+  GPG_KEY_ID="${SIGNING_KEY}" "${SCRIPT_DIR}/build-yum-repo.sh" \
+    --input-dir "${SIGNED_INPUT}" \
+    --output-dir "${OUTPUT_DIR}/yum" \
+    --keys-dir "${OUTPUT_DIR}/keys"
+  REPOS_BUILT=$((REPOS_BUILT + 1))
 else
   log_info "No .rpm files found, skipping YUM repository"
 fi
 
-# Build Alpine repository (unsigned) if .apk files exist
-APK_FILES=$(find "${INPUT_DIR}" -maxdepth 1 -name "*.apk" -type f 2>/dev/null | head -1 || true)
-if [[ -n "${APK_FILES}" ]]; then
+# Build the Alpine repository, signed with the throwaway RSA key, in
+# production's layout (v3.19/main), the one install/install-native.sh uses.
+if find "${SIGNED_INPUT}" -maxdepth 1 -name "*.apk" -type f | grep -q .; then
   log_step "Building Alpine test repository..."
-  if [[ -x "${SCRIPT_DIR}/build-alpine-repo.sh" ]]; then
-    # Production's layout (v3.19/main), the one install/install-native.sh uses.
-    "${SCRIPT_DIR}/build-alpine-repo.sh" \
-      --input-dir "${INPUT_DIR}" \
-      --output-dir "${OUTPUT_DIR}/apk" \
-      --unsigned
-    REPOS_BUILT=$((REPOS_BUILT + 1))
-  else
-    log_warn "build-alpine-repo.sh not found or not executable, skipping Alpine repo"
-  fi
+  mkdir -p "${SIGNED_INPUT}/apk-input"
+  find "${SIGNED_INPUT}" -maxdepth 1 -name "*.apk" -type f -exec cp {} "${SIGNED_INPUT}/apk-input/" \;
+  "${SCRIPT_DIR}/build-alpine-repo.sh" \
+    --input-dir "${SIGNED_INPUT}/apk-input" \
+    --output-dir "${OUTPUT_DIR}/apk" \
+    --rsa-key "${RSA_HOME}/signing.rsa" \
+    --key-name "${APK_TEST_KEY_NAME}" \
+    --keys-dir "${OUTPUT_DIR}/keys/apk"
+  REPOS_BUILT=$((REPOS_BUILT + 1))
 else
   log_info "No .apk files found, skipping Alpine repository"
 fi
 
-# Build Arch repository (unsigned) if .pkg.tar.zst files exist
-ARCH_FILES=$(find "${INPUT_DIR}" -maxdepth 1 -name "*.pkg.tar.zst" -type f 2>/dev/null | head -1 || true)
-if [[ -n "${ARCH_FILES}" ]]; then
+# Build the Arch repository, signed with the throwaway OpenPGP key, if
+# .pkg.tar.zst files exist
+if find "${SIGNED_INPUT}" -maxdepth 1 -name "*.pkg.tar.zst" -type f | grep -q .; then
   log_step "Building Arch Linux test repository..."
-  if [[ -x "${SCRIPT_DIR}/build-arch-repo.sh" ]]; then
-    "${SCRIPT_DIR}/build-arch-repo.sh" \
-      --input-dir "${INPUT_DIR}" \
-      --output-dir "${OUTPUT_DIR}/arch" \
-      --unsigned
-    REPOS_BUILT=$((REPOS_BUILT + 1))
-  else
-    log_warn "build-arch-repo.sh not found or not executable, skipping Arch repo"
-  fi
+  GPG_KEY_ID="${SIGNING_KEY}" "${SCRIPT_DIR}/build-arch-repo.sh" \
+    --input-dir "${SIGNED_INPUT}" \
+    --output-dir "${OUTPUT_DIR}/arch" \
+    --keys-dir "${OUTPUT_DIR}/keys"
+  REPOS_BUILT=$((REPOS_BUILT + 1))
 else
   log_info "No .pkg.tar.zst files found, skipping Arch repository"
 fi

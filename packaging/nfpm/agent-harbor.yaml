@@ -92,11 +92,13 @@ priority: 'optional'
 # agent-harbor and its components always move together and no relation
 # between Agent Harbor's packages is unversioned.
 #
-# In the .deb and .rpm, agent-harbor also depends on agent-harbor-archive-keyring
-# at its own version: the package that owns the repositories' signing keys on
-# the host (specs/Packaging.md § "The release key and its keyring package"),
+# agent-harbor also depends on its format's keyring package at its own
+# version: the package that owns the repository's signing keys on the host,
 # so a changed key set reaches every installed host by an ordinary upgrade.
-# The Arch and apk packages do not: those repositories are not signed with it.
+# That is agent-harbor-archive-keyring in the .deb and .rpm
+# (specs/Packaging.md § "The release key and its keyring package"),
+# agent-harbor-keyring in the Arch package and agent-harbor-keys in the .apk
+# (§ "Signed Arch and Alpine repositories").
 #
 # The default list is the Debian one; rpm, Arch and apk replace it whole.
 # Debian names carry the `t64` alternative, the 64-bit time_t renames of
@@ -225,6 +227,7 @@ overrides:
       - tmux
       - agent-harbor-fs=${VERSION}-1
       - agent-harbor-ai-tools=${VERSION}-1
+      - agent-harbor-keyring=${VERSION}-1
       - glib2
       - nss
       - nspr
@@ -275,6 +278,7 @@ overrides:
       - tmux
       - agent-harbor-fs=${VERSION}-r1
       - agent-harbor-ai-tools=${VERSION}-r1
+      - agent-harbor-keys=${VERSION}-r1
       - '!oq'
 
 # Package contents

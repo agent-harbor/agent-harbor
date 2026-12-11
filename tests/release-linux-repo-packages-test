@@ -566,8 +566,8 @@ upload = index("just upload-repos", "upload")
 builds = {
     "apt": index("just build-apt-repo dist/packages dist/apt-repo", "APT build"),
     "yum": index("just build-yum-repo dist/packages dist/yum-repo", "YUM build"),
-    "arch": index("just build-arch-repo-unsigned dist/packages dist/arch-repo", "Arch build"),
-    "apk": index("just build-alpine-repo-unsigned dist/packages dist/apk-repo", "Alpine build"),
+    "arch": index("just build-arch-repo dist/packages dist/arch-repo", "Arch build"),
+    "apk": index("just build-alpine-repo dist/packages dist/apk-repo", "Alpine build"),
 }
 installs = {
     "apt": index("./scripts/verify-apt-repo.sh --skip-gui dist/apt-repo", "APT install"),
@@ -579,11 +579,16 @@ for k, v in installs.items():
     assert builds[k] < v < upload, f"{k}: the install must run after its repository is built and before the upload ({names})"
     head = steps[v].split("run:")[0]
     assert "if:" not in head and "continue-on-error" not in head, f"{k}: the install step must not be skippable"
-# The unsigned installs name the signing issue that removes their opt-out.
+# The Arch and Alpine repositories are signed (specs/Packaging.md § "Signed
+# Arch and Alpine repositories"): each build gets its signing secrets, no
+# unsigned recipe is left, and no install opts out of signature checking.
+assert "secrets.GPG_KEY_ID" in steps[builds["arch"]], "the Arch build must sign with GPG_KEY_ID"
+for secret in ("secrets.APK_SIGNING_KEY", "secrets.APK_KEY_NAME"):
+    assert secret in steps[builds["apk"]], f"the Alpine build must sign with {secret}"
+assert "-unsigned" not in code(job), "release.yml still builds an unsigned repository"
 for k in ("arch", "apk"):
-    assert "2026-11-12-the-arch-and-alpine-repositories-are-unsigned" in steps[installs[k]], (
-        f"{k}: the install step must say it trusts an unsigned repository until the 2026-11-12 signing issue is fixed"
-    )
+    for weak in ("SigLevel = Never", "--allow-untrusted", "--unsigned"):
+        assert weak not in code(steps[installs[k]]), f"{k}: the install step passes {weak}"
 PY
 pass
 

@@ -1,0 +1,72 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# nfpm configuration for agent-harbor-keyring: the keys a host trusts for the
+# Agent Harbor Arch repository (specs/Packaging.md § "Signed Arch and Alpine
+# repositories"; metacraft-dev-guidelines policies/package-repository-keys.md
+# § 4.1). The name is `<owner>-keyring`, as archlinux-keyring's.
+#
+# Contents, built from packaging/keys/ by `scripts/archive_keyring.py
+# build-pacman` into ${KEYRING_DIR} (scripts/build-lightweight-packages.sh does
+# it), the files pacman-key(8) --populate reads from
+# /usr/share/pacman/keyrings/:
+#   agent-harbor.gpg      the public keys, a binary OpenPGP keyring (the same
+#                         bytes as the .deb's agent-harbor-archive-keyring.pgp)
+#   agent-harbor-trusted  one `<FINGERPRINT>:4:` line per signing key
+#   agent-harbor-revoked  the fingerprints of retired keys (empty: none yet)
+#
+# Its install scriptlet (packaging/nfpm/scripts/keyring-populate-arch.sh, as
+# post_install and post_upgrade) runs `pacman-key --populate agent-harbor`
+# once pacman's keyring is initialised: pacman checks signatures only against
+# its own keyring. agent-harbor depends on this package at its own version,
+# so a changed key set reaches every installed host by an ordinary upgrade.
+#
+# Architecture-independent (`all`, nFPM's `any` for Arch), and built as an
+# Arch package only: the .deb and .rpm keyring package is
+# agent-harbor-archive-keyring, the .apk one agent-harbor-keys.
+#
+# Build with:
+#   ./scripts/build-lightweight-packages.sh archlinux agent-harbor-keyring dist/
+#
+# See: https://nfpm.goreleaser.com/configuration/
+
+name: agent-harbor-keyring
+arch: all
+version: ${VERSION}
+release: 1
+epoch: 0
+maintainer: 'Schelling Point Labs <support@schellingpoint.ai>'
+description: |
+  Agent Harbor Arch repository keyring
+
+  The OpenPGP public keys that sign the Agent Harbor Arch repository, which
+  the package adds to pacman's keyring with pacman-key --populate.
+vendor: 'Schelling Point Labs Inc'
+homepage: 'https://github.com/agent-harbor/agent-harbor-public'
+license: 'AGPL-3.0-only'
+
+contents:
+  - src: ${KEYRING_DIR}/agent-harbor.gpg
+    dst: /usr/share/pacman/keyrings/agent-harbor.gpg
+    file_info:
+      mode: 0644
+
+  - src: ${KEYRING_DIR}/agent-harbor-trusted
+    dst: /usr/share/pacman/keyrings/agent-harbor-trusted
+    file_info:
+      mode: 0644
+
+  - src: ${KEYRING_DIR}/agent-harbor-revoked
+    dst: /usr/share/pacman/keyrings/agent-harbor-revoked
+    file_info:
+      mode: 0644
+
+# pacman runs post_upgrade(), not post_install(), on an upgrade, so both run
+# the populate step.
+scripts:
+  postinstall: ${SCRIPTS_DIR}/keyring-populate-arch.sh
+
+archlinux:
+  packager: 'Schelling Point Labs <support@schellingpoint.ai>'
+  scripts:
+    postupgrade: ${SCRIPTS_DIR}/keyring-populate-arch.sh

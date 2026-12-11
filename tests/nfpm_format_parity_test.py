@@ -60,6 +60,9 @@ USR_BIN = {
     "agent-harbor-ai-tools": {"codex", "codex-acp", "claude-code-acp"},
     # A .deb and an .rpm of keys only, each with its own file (`packager:`).
     "agent-harbor-archive-keyring": set(),
+    # The Arch and .apk keyring packages, one format each: keys only.
+    "agent-harbor-keyring": set(),
+    "agent-harbor-keys": set(),
 }
 # One `contents:` entry of a config (the negative control drops one).
 ENTRY = re.compile(r"^  - src: .*\n(?P<body>(?:    .*\n)+)", re.M)

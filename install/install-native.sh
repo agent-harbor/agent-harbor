@@ -32,7 +32,16 @@ for _key_file in "${AH_INSTALL_KEYS_DIR:-${SCRIPT_DIR}/../packaging/keys}"/*.asc
     ARCHIVE_KEYRING_FINGERPRINTS="${ARCHIVE_KEYRING_FINGERPRINTS:+$ARCHIVE_KEYRING_FINGERPRINTS }${_key_name}"
   fi
 done
-unset _key_file _key_name
+# The Alpine keys, `<keyname>.rsa.pub=<SHA-256>` words: the bundle's constant
+# is generated from packaging/keys/apk/ by scripts/apk_keys.py, which checks
+# each key; from the source tree they are the SHA-256 of the files there.
+APK_KEY_PINS=""
+for _key_file in "${AH_INSTALL_KEYS_DIR:-${SCRIPT_DIR}/../packaging/keys}"/apk/*.rsa.pub; do
+  [[ -f "$_key_file" ]] || continue
+  _key_sum="$(sha256sum "$_key_file")"
+  APK_KEY_PINS="${APK_KEY_PINS:+$APK_KEY_PINS }$(basename "$_key_file")=${_key_sum%% *}"
+done
+unset _key_file _key_name _key_sum
 # <<< install-dev-only
 
 # ============================================================================
@@ -50,14 +59,12 @@ MACOS_DMG_BASE_URL="${MACOS_DMG_BASE_URL:-https://downloads.agent-harbor.com/mac
 # (scripts/build-alpine-repo.sh: ${APK_REPO_URL}/<branch>/main/<arch>).
 APK_ALPINE_BRANCH="${APK_ALPINE_BRANCH:-v3.19}"
 
-# Testing option for the Arch and Alpine repositories only, which are not
-# signed yet: SKIP_GPG_CHECK=true trusts the unsigned test repositories that
-# CI's end-to-end run builds (scripts/build-test-repos.sh). The APT and
-# DNF/YUM routes have no such switch: they always check the repository's
-# signatures with the keyring package's keys (specs/Packaging.md § "The
-# release key and its keyring package"), and the tests sign their
-# repositories with a throwaway key they pin.
-SKIP_GPG_CHECK="${SKIP_GPG_CHECK:-false}"
+# There is no switch that skips a key or a signature, in production or in a
+# test: every route checks the repository's signatures with the keys this
+# installer pins (specs/Packaging.md § "The release key and its keyring
+# package", § "Signed Arch and Alpine repositories"). The tests sign their
+# repositories with throwaway keys and bundle the installer pinned to them
+# (scripts/bundle-install-script.sh --keys-dir).
 
 # ============================================================================
 # Install plans, one per package manager (see run_install_plan in common.sh)
@@ -119,46 +126,50 @@ type=rpm-md"
   as_root "$pm" upgrade -y "$PACKAGE"
 }
 
-# Pacman (the Arch family). The repository is laid out as
+# Pacman (the Arch family). The keys the repository serves are checked
+# against the pinned fingerprints and added to pacman's keyring
+# (bootstrap_pacman_keyring), the section requires signatures on the
+# database and every package, and agent-harbor-keyring is installed by name,
+# so it keeps the keys current (specs/Packaging.md § "Signed Arch and Alpine
+# repositories"). The repository is laid out as
 # ${ARCH_REPO_URL}/<arch>/agent-harbor.db (scripts/build-arch-repo.sh), so the
 # Server line ends in /$arch; pacman expands $arch itself
 # (https://man.archlinux.org/man/pacman.conf.5#REPOSITORY_SECTIONS).
 plan_pacman() {
-  local sig_level="Optional TrustAll"
-  [[ "$SKIP_GPG_CHECK" == "true" ]] && sig_level="Never"
   plan_prerequisites pacman
+  bootstrap_pacman_keyring "${ARCH_REPO_URL}/agent-harbor-archive-keyring.asc"
   if ! grep -q '^\[agent-harbor\]' /etc/pacman.conf 2>/dev/null; then
     # shellcheck disable=SC2016 # $arch is pacman's variable, written literally
     write_root_file --append /etc/pacman.conf "
 [agent-harbor]
-SigLevel = ${sig_level}
+SigLevel = Required DatabaseRequired
 Server = ${ARCH_REPO_URL}/"'$arch'
   fi
-  # One full upgrade that also installs the package: Arch does not support
+  # One full upgrade that also installs the packages: Arch does not support
   # partial upgrades
   # (https://wiki.archlinux.org/title/System_maintenance#Partial_upgrades_are_unsupported),
   # and this upgrades an installed agent-harbor with the rest of the system.
-  as_root pacman -Syu --needed --noconfirm "$PACKAGE" tmux
+  as_root pacman -Syu --needed --noconfirm "$PACMAN_KEYRING_PACKAGE" "$PACKAGE" tmux
 }
 
-# APK (Alpine). The repository is ${APK_REPO_URL}/<branch>/main and its index
-# is signed with the RSA key published at ${APK_REPO_URL}/keys/ (apk verifies
-# indexes with the keys in /etc/apk/keys, https://wiki.alpinelinux.org/wiki/Apk_spec).
+# APK (Alpine). Each pinned key is downloaded from ${APK_REPO_URL}/keys/,
+# checked against its pinned SHA-256 and written to /etc/apk/keys/ while no
+# package owns it (bootstrap_apk_keys); apk verifies the repository's signed
+# index with the keys there (https://wiki.alpinelinux.org/wiki/Apk_spec), and
+# agent-harbor-keys, installed by name, takes the files over. The repository
+# is ${APK_REPO_URL}/<branch>/main. Without a pinned key the route stops
+# before any change (require_apk_key_pins).
 plan_apk() {
-  local repo_line="${APK_REPO_URL}/${APK_ALPINE_BRANCH}/main" untrusted=""
+  local repo_line="${APK_REPO_URL}/${APK_ALPINE_BRANCH}/main"
+  require_apk_key_pins
   plan_prerequisites apk
-  if [[ "$SKIP_GPG_CHECK" == "true" ]]; then
-    untrusted="--allow-untrusted"
-  else
-    as_root mkdir -p /etc/apk/keys
-    fetch_into_root "${APK_REPO_URL}/keys/agent-harbor.rsa.pub" tee /etc/apk/keys/agent-harbor.rsa.pub
-  fi
+  bootstrap_apk_keys
   if ! grep -qxF "$repo_line" /etc/apk/repositories 2>/dev/null; then
     write_root_file --append /etc/apk/repositories "$repo_line"
   fi
-  as_root apk update ${untrusted:+"$untrusted"}
+  as_root apk update
   # --upgrade: an installed agent-harbor is upgraded, not left as it is.
-  as_root apk add --upgrade ${untrusted:+"$untrusted"} "$PACKAGE" tmux
+  as_root apk add --upgrade "$APK_KEYS_PACKAGE" "$PACKAGE" tmux
 }
 
 # Build the public macOS DMG URL for the selected architecture.

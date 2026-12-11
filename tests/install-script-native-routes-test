@@ -20,6 +20,17 @@
 #   - the Arch `Server = .../$arch` line and the Alpine RSA key, where install/
 #     wrote `$arch/$repo`, a `/@agent-harbor` repository line and a GPG key in
 #     /etc/apk/keys;
+#   - signed Arch and Alpine repositories (specs/Packaging.md § "Signed Arch
+#     and Alpine repositories", approved 2026-12-11 by ZK): the served keyring
+#     checked against the pinned fingerprints and added to pacman's keyring
+#     (pacman-key --init, --add, --lsign-key), `SigLevel = Required
+#     DatabaseRequired`, agent-harbor-keyring installed by name; on Alpine
+#     each pinned key's SHA-256 checked, the file written only while no
+#     package owns it, agent-harbor-keys installed by name; refusals with
+#     nothing written; a bundle that pins no Alpine key (packaging/keys/apk/
+#     holds none until the production key is minted) refusing the APK route
+#     before any change; and no Optional, TrustAll, Never or
+#     --allow-untrusted anywhere, SKIP_GPG_CHECK included;
 #   - openSUSE/SLES refused (the .rpm packages need Fedora package names),
 #     where install/ had an unreachable zypper branch;
 #   - unsupported hosts get the routes that exist, never an internal repository;
@@ -58,6 +69,16 @@ if ! ish_bundle "$bundle_dir"; then
 fi
 bundle="${bundle_dir}/install.sh"
 dev="${root}/install/install.sh"
+# The production bundle: packaging/keys/ as it is, whose apk/ holds no key yet.
+production_dir="${work}/bundle-production"
+if ! ish_bundle "$production_dir" "${root}/packaging/keys"; then
+  printf 'FAIL bundle-install-script.sh of packaging/keys failed (log: %s)\n' "$log" >&2
+  exit 1
+fi
+production="${production_dir}/install.sh"
+# The Alpine key the tests' bundle pins (ish_keys_dir), and its SHA-256.
+apk_key="$(basename "$(ls "${root}"/tests/fixtures/apk-keys/*.rsa.pub)")"
+apk_sum="$(sha256sum "${root}/tests/fixtures/apk-keys/${apk_key}" | cut -d' ' -f1)"
 
 # The faked hosts' package managers: an Ubuntu has apt-get and no dnf, etc.
 # (detection by PATH is a fallback, and a real host has only its own).
@@ -234,8 +255,9 @@ for fixture in "fedora ID=fedora" "rocky ID=rocky ID_LIKE=rhel centos fedora" \
   repo="$(printf '%s\n' "$out" | grep -n 'tee /etc/yum.repos.d/agent-harbor.repo' | head -n 1 | cut -d: -f1)"
   if [ -n "$key" ] && [ -n "$repo" ] && [ "$key" -lt "$repo" ]; then pass; else fail "[rpm ${name}] the keyring (line ${key:-none}) must be written before the repository file (line ${repo:-none})"; fi
 done
-# APT and DNF have no unsigned path: SKIP_GPG_CHECK, the Arch and Alpine test
-# hook, changes nothing for them.
+# No route has an unsigned path, and nothing reads SKIP_GPG_CHECK any more
+# (approved 2026-12-11 by ZK, delete SKIP_GPG_CHECK): setting it changes
+# nothing. The Arch and Alpine cases are below.
 ISH_ENV=(SKIP_GPG_CHECK=true)
 dry_both "apt SKIP_GPG_CHECK" "$apt_bin" "$(osr ubuntu-skip ID=ubuntu)"
 expect_contains "apt SKIP_GPG_CHECK" "$out" "deb [signed-by=/usr/share/keyrings/agent-harbor-archive-keyring.pgp] https://apt.agent-harbor.com stable main"
@@ -259,37 +281,152 @@ for fixture in "arch ID=arch" "manjaro ID=manjaro ID_LIKE=arch" "endeavouros ID=
   if [ -n "$like" ]; then f="$(osr "$name" "$id" "$like")"; else f="$(osr "$name" "$id")"; fi
   dry_both "pacman ${name}" "$pacman_bin" "$f"
   expect_rc "pacman ${name}" 0
+  # The served keyring, checked against the pinned fingerprints, then added
+  # to pacman's keyring and each key locally signed (§ "Signed Arch and
+  # Alpine repositories"; guideline § 4.1 rule 5).
+  expect_contains "pacman ${name}" "$out" "curl -fsSL https://arch.agent-harbor.com/agent-harbor-archive-keyring.asc -o <keyring>  # refused unless each key is one of: ${pinned}"
+  expect_contains "pacman ${name}" "$out" "sudo pacman-key --init  # creates pacman's local signing key only if it has none"
+  expect_contains "pacman ${name}" "$out" "sudo pacman-key --add '<keyring>'"
+  for fpr in $pinned; do
+    expect_contains "pacman ${name}" "$out" "sudo pacman-key --lsign-key ${fpr}"
+  done
   # shellcheck disable=SC2016 # literal $arch, as pacman.conf spells it
-  expect_contains "pacman ${name}" "$out" 'Server = https://arch.agent-harbor.com/$arch'
+  expect_contains "pacman ${name}" "$out" "$(printf '[agent-harbor]\nSigLevel = Required DatabaseRequired\nServer = https://arch.agent-harbor.com/$arch')"
   # shellcheck disable=SC2016
   expect_lacks "pacman ${name}" "$out" '$arch/$repo'
-  # One full upgrade that installs the packages too: Arch does not support
-  # partial upgrades (S4 step 5).
-  expect_contains "pacman ${name}" "$out" "sudo pacman -Syu --needed --noconfirm agent-harbor tmux"
+  for weak in "TrustAll" "Optional" "SigLevel = Never" "gpg-key.asc"; do
+    expect_lacks "pacman ${name}" "$out" "$weak"
+  done
+  # The keys are trusted before the section that requires them is written.
+  key="$(printf '%s\n' "$out" | grep -n 'pacman-key --lsign-key' | head -n 1 | cut -d: -f1)"
+  section="$(printf '%s\n' "$out" | grep -n 'tee -a /etc/pacman.conf' | head -n 1 | cut -d: -f1)"
+  if [ -n "$key" ] && [ -n "$section" ] && [ "$key" -lt "$section" ]; then pass; else fail "[pacman ${name}] the keys (line ${key:-none}) must be trusted before the section (line ${section:-none})"; fi
+  # One full upgrade that installs the packages too, the keyring package by
+  # name: Arch does not support partial upgrades (S4 step 5).
+  expect_contains "pacman ${name}" "$out" "sudo pacman -Syu --needed --noconfirm agent-harbor-keyring agent-harbor tmux"
   if [ "$(printf '%s\n' "$out" | grep -c '^sudo pacman ')" -eq 1 ]; then pass; else fail "[pacman ${name}] want one pacman command: $(printf '%s\n' "$out" | grep '^sudo pacman ' | tr '\n' ';')"; fi
+  # Step 6 checks the keyring package owns its keyring file.
+  expect_contains "pacman ${name}" "$out" "pacman -Qqo /usr/share/pacman/keyrings/agent-harbor.gpg  # must name agent-harbor-keyring"
 done
-# The unsigned test repositories (SKIP_GPG_CHECK=true, CI's end-to-end run).
+# SKIP_GPG_CHECK changes nothing.
 ISH_ENV=(SKIP_GPG_CHECK=true)
-dry_both "pacman unsigned" "$pacman_bin" "$(osr arch-unsigned ID=arch)"
+dry_both "pacman SKIP_GPG_CHECK" "$pacman_bin" "$(osr arch-skip ID=arch)"
 ISH_ENV=()
-expect_contains "pacman unsigned" "$out" "SigLevel = Never"
+expect_contains "pacman SKIP_GPG_CHECK" "$out" "SigLevel = Required DatabaseRequired"
+expect_lacks "pacman SKIP_GPG_CHECK" "$out" "SigLevel = Never"
+
+# A real (faked) Arch install: the plan runs in the order --dry-run printed
+# it, the keyring is checked with gpg before anything is written, and step 6
+# asks pacman which package owns the keyring file.
+pacman_run_bin="$(bin_for pacman-run pacman)"
+ish_run "$pacman_run_bin" "$(osr arch-keyring ID=arch)" "stdin:dash" "$bundle" --native --yes
+expect_rc "pacman keyring install" 0
+pacman_changes="$(printf '%s\n' "$calls" | grep -E '^MUT sudo ' | grep -v '^MUT sudo -v$' | sed 's/^MUT //' |
+  sed -E 's|^sudo pacman-key --add [^ ]+/keyring$|sudo pacman-key --add <keyring>|')"
+want="sudo pacman-key --init
+sudo pacman-key --add <keyring>"
+for fpr in $pinned; do want="${want}
+sudo pacman-key --lsign-key ${fpr}"; done
+want="${want}
+sudo tee -a /etc/pacman.conf
+sudo pacman -Syu --needed --noconfirm agent-harbor-keyring agent-harbor tmux"
+if [ "$pacman_changes" = "$want" ]; then pass; else fail "[pacman keyring install] the changes were: $(printf '%s' "$pacman_changes" | tr '\n' ';')"; fi
+expect_contains "pacman keyring install" "$calls" "NET curl -fsSL -o"
+expect_contains "pacman keyring install" "$calls" "Q gpg --batch --no-tty --with-colons --show-keys"
+expect_contains "pacman keyring install" "$calls" "Q pacman -Qqo /usr/share/pacman/keyrings/agent-harbor.gpg"
+expect_contains "pacman keyring install" "$out" "Verified: /usr/share/pacman/keyrings/agent-harbor.gpg belongs to agent-harbor-keyring"
+# A served keyring with a key outside the pinned list, beside the pinned key,
+# or no key: refused, and pacman's keyring, pacman.conf and the packages are
+# left alone.
+for served in "$outsider" "$pinned $outsider" ""; do
+  rm -f "${pacman_run_bin:?}/ah" "${pacman_run_bin:?}/oq" "${pacman_run_bin:?}/agentharborfs-fuse"
+  ISH_ENV=(FAKE_KEYRING_FPRS="$served")
+  ish_run "$pacman_run_bin" "$(osr arch-keyring ID=arch)" "stdin:dash" "$bundle" --native --yes
+  ISH_ENV=()
+  what="pacman keyring refused (served: ${served:-no key})"
+  expect_rc "$what" 1
+  expect_contains "$what" "$out" "Refusing the repository keyring"
+  expect_lacks "$what" "$calls" "pacman-key"
+  expect_lacks "$what" "$calls" "tee -a /etc/pacman.conf"
+  expect_lacks "$what" "$calls" "pacman -Syu"
+done
+# Step 6 fails when another package owns the keyring file.
+rm -f "${pacman_run_bin:?}/ah" "${pacman_run_bin:?}/oq" "${pacman_run_bin:?}/agentharborfs-fuse"
+ISH_ENV=(FAKE_KEYRING_OWNED=1 FAKE_KEYRING_OWNER=someone-else)
+ish_run "$pacman_run_bin" "$(osr arch-keyring ID=arch)" "stdin:dash" "$bundle" --native --yes
+ISH_ENV=()
+expect_rc "pacman keyring owned by another package" 1
+expect_contains "pacman keyring owned by another package" "$out" "belongs to someone-else, not agent-harbor-keyring"
 
 # --- Alpine --------------------------------------------------------------------
 f="$(osr alpine ID=alpine)"
 dry_both "apk" "$apk_bin" "$f"
 expect_rc "apk" 0
 expect_contains "apk" "$out" "https://apk.agent-harbor.com/v3.19/main"
-expect_contains "apk" "$out" "curl -fsSL https://apk.agent-harbor.com/keys/agent-harbor.rsa.pub | sudo tee /etc/apk/keys/agent-harbor.rsa.pub"
+# Each pinned key, checked against its SHA-256, and written to /etc/apk/keys
+# only while no package owns it (guideline § 4.2 rule 3).
+expect_contains "apk" "$out" "curl -fsSL https://apk.agent-harbor.com/keys/${apk_key} -o <key>  # refused unless its SHA-256 is ${apk_sum}"
+expect_contains "apk" "$out" "sudo install -D -m 0644 '<key>' /etc/apk/keys/${apk_key}  # only while no package owns /etc/apk/keys/${apk_key}"
+expect_lacks "apk" "$out" "agent-harbor.rsa.pub"
 expect_lacks "apk" "$out" "@agent-harbor"
 expect_lacks "apk" "$out" "gpg-key.asc"
+expect_lacks "apk" "$out" "--allow-untrusted"
 expect_contains "apk" "$out" "sudo apk update"
-expect_contains "apk" "$out" "sudo apk add --upgrade agent-harbor tmux"
-# The unsigned test repositories (SKIP_GPG_CHECK=true, CI's end-to-end run).
+expect_contains "apk" "$out" "sudo apk add --upgrade agent-harbor-keys agent-harbor tmux"
+expect_contains "apk" "$out" "apk info -q --who-owns /etc/apk/keys/${apk_key}  # must name agent-harbor-keys"
+# SKIP_GPG_CHECK changes nothing.
 ISH_ENV=(SKIP_GPG_CHECK=true)
-dry_both "apk unsigned" "$apk_bin" "$f"
+dry_both "apk SKIP_GPG_CHECK" "$apk_bin" "$f"
 ISH_ENV=()
-expect_contains "apk unsigned" "$out" "sudo apk add --upgrade --allow-untrusted agent-harbor tmux"
-expect_lacks "apk unsigned" "$out" "rsa.pub"
+expect_lacks "apk SKIP_GPG_CHECK" "$out" "--allow-untrusted"
+expect_contains "apk SKIP_GPG_CHECK" "$out" "sudo apk add --upgrade agent-harbor-keys agent-harbor tmux"
+# The production bundle pins no Alpine key (packaging/keys/apk/ holds none
+# yet): the APK route stops before any change, under --dry-run too, and
+# names why; the other routes are unaffected.
+for args in "--native --dry-run --yes" "--native --yes"; do
+  # shellcheck disable=SC2086 # the arguments are separate words
+  ish_run "$apk_bin" "$f" "stdin:dash" "$production" $args
+  expect_rc "apk production (${args})" 1
+  expect_contains "apk production (${args})" "$out" "pins no Alpine repository key"
+  expect_no_changes "apk production (${args})"
+done
+ish_run "$pacman_bin" "$(osr arch-production ID=arch)" "stdin:dash" "$production" --native --dry-run --yes
+expect_rc "pacman production" 0
+expect_contains "pacman production" "$out" "SigLevel = Required DatabaseRequired"
+# A served key whose SHA-256 is not the pinned one: refused, nothing written.
+apk_bad_bin="$(bin_for apk-bad apk)"
+printf 'another key\n' >"${apk_bad_bin}/.served/${apk_key}"
+ish_run "$apk_bad_bin" "$f" "stdin:dash" "$bundle" --native --yes
+expect_rc "apk wrong key" 1
+expect_contains "apk wrong key" "$out" "Refusing the repository key https://apk.agent-harbor.com/keys/${apk_key}"
+expect_contains "apk wrong key" "$out" "not the pinned ${apk_sum}"
+expect_lacks "apk wrong key" "$calls" "install -D"
+expect_lacks "apk wrong key" "$calls" "tee -a /etc/apk/repositories"
+expect_lacks "apk wrong key" "$calls" "apk update"
+expect_lacks "apk wrong key" "$calls" "apk add"
+# The key file is downloaded to a file and its bytes checked, and on a host
+# whose agent-harbor-keys owns the file it is not written through.
+apk_run_bin="$(bin_for apk-run apk)"
+ISH_ENV=(FAKE_INSTALLS="ah oq agentharborfs-fuse")
+ish_run "$apk_run_bin" "$f" "stdin:dash" "$bundle" --native --yes
+ISH_ENV=()
+expect_rc "apk keys install" 0
+apk_changes="$(printf '%s\n' "$calls" | grep -E '^MUT sudo ' | grep -v '^MUT sudo -v$' | sed 's/^MUT //' |
+  sed -E "s|^sudo install -D -m 0644 [^ ]+/${apk_key} |sudo install -D -m 0644 <key> |")"
+want="sudo install -D -m 0644 <key> /etc/apk/keys/${apk_key}
+sudo tee -a /etc/apk/repositories
+sudo apk update
+sudo apk add --upgrade agent-harbor-keys agent-harbor tmux"
+if [ "$apk_changes" = "$want" ]; then pass; else fail "[apk keys install] the changes were: $(printf '%s' "$apk_changes" | tr '\n' ';')"; fi
+expect_contains "apk keys install" "$calls" "Q apk info -q --who-owns /etc/apk/keys/${apk_key}"
+expect_contains "apk keys install" "$out" "Verified: /etc/apk/keys/${apk_key} belongs to agent-harbor-keys"
+rm -f "${apk_run_bin:?}/ah" "${apk_run_bin:?}/oq" "${apk_run_bin:?}/agentharborfs-fuse"
+ISH_ENV=(FAKE_INSTALLS="ah oq agentharborfs-fuse" FAKE_KEYRING_OWNED=1)
+ish_run "$apk_run_bin" "$f" "stdin:dash" "$bundle" --native --yes
+ISH_ENV=()
+expect_rc "apk keys owned" 0
+expect_lacks "apk keys owned" "$calls" "install -D"
+expect_contains "apk keys owned" "$out" "/etc/apk/keys/${apk_key} belongs to the package agent-harbor-keys; it is not rewritten"
 
 # A real (faked) Alpine install: Alpine runs OpenRC, and the .apk ships the
 # snapshot daemon as an OpenRC service (IS-M6, operator answer Q3/Q11 of

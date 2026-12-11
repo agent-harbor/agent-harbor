@@ -20,7 +20,11 @@
 # release key and its keyring package"). It is architecture-independent, so
 # its file name ends in `_all.deb` or `.noarch.rpm` instead of the package's
 # architecture: agent-harbor-archive-keyring_<v>-1_all.deb and
-# agent-harbor-archive-keyring-<v>-1.noarch.rpm.
+# agent-harbor-archive-keyring-<v>-1.noarch.rpm. In the Arch package and the
+# .apk it depends on that format's keyring package (§ "Signed Arch and Alpine
+# repositories"), architecture-independent as well:
+# agent-harbor-keyring-<v>-1-any.pkg.tar.zst and
+# agent-harbor-keys_<v>-r1_noarch.apk.
 #
 # The scripts/verify-*-install.sh checks install `/pkg/components/*` in the
 # same package-manager command as the package itself. A missing component is
@@ -55,6 +59,16 @@ agent_harbor_component_mounts() {
     # agent-harbor-<v>-1.<arch>.rpm -> agent-harbor-archive-keyring-<v>-1.noarch.rpm
     component_base="${base#agent-harbor-}"
     component_bases+=("agent-harbor-archive-keyring-${component_base%.*.rpm}.noarch.rpm")
+    ;;
+  *.pkg.tar.zst)
+    # agent-harbor-<v>-1-<arch>.pkg.tar.zst -> agent-harbor-keyring-<v>-1-any.pkg.tar.zst
+    component_base="${base#agent-harbor-}"
+    component_bases+=("agent-harbor-keyring-${component_base%-*.pkg.tar.zst}-any.pkg.tar.zst")
+    ;;
+  *.apk)
+    # agent-harbor_<v>-r1_<arch>.apk -> agent-harbor-keys_<v>-r1_noarch.apk
+    component_base="${base#agent-harbor_}"
+    component_bases+=("agent-harbor-keys_${component_base%_*.apk}_noarch.apk")
     ;;
   esac
   for component_base in "${component_bases[@]}"; do

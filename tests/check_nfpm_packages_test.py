@@ -11,7 +11,8 @@ channel in what it shipped
 (issues/2026-11-19-the-release-never-checks-oq-in-the-packages-it-ships-and-never-installs-from-the-arch-and-alpine-repositories.org).
 
 A dist/ of real nFPM packages, the configs in their formats (the three in
-the four formats, the keyring package as .deb and .rpm), named
+the four formats, agent-harbor-archive-keyring as .deb and .rpm,
+agent-harbor-keyring as an Arch package and agent-harbor-keys as an .apk), named
 as nFPM names them, must pass; each defect the check exists for, put into
 that directory, must fail it and be named:
 
@@ -31,7 +32,14 @@ that directory, must fail it and be named:
   to the payload's bin/, or a link to anything else (ElectronCliLinksCheckTest,
   BPP-M2p size follow-up);
 - under --stripped-ah, an `ah` payload that still has its symbol table
-  (StrippedAhCheckTest, BPP-M2p size follow-up).
+  (StrippedAhCheckTest, BPP-M2p size follow-up);
+- a keyring package in a format it is not built in, or carrying other keys
+  than packaging/keys/ (OpenPGP) or the Alpine keys directory: the release's
+  packaging/keys/apk/, which holds no key yet, so the release refuses any
+  agent-harbor-keys until the production key is there (specs/Packaging.md §
+  "Signed Arch and Alpine repositories"). The tests' agent-harbor-keys
+  carries the stand-in key of tests/fixtures/apk-keys/, which they pass as
+  --apk-keys-dir.
 
 The script is run as release.yml runs it, a subprocess with exit status.
 
@@ -52,8 +60,8 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
-from nfpm_packages import (CONFIGS, ELECTRON_CLI, FORMATS, PACKAGERS, ROOT, build, config_text, require_tools,  # noqa: E402
-                           stage)
+from nfpm_packages import (APK_FIXTURE_KEYS, CONFIGS, ELECTRON_CLI, FORMATS, PACKAGERS, ROOT, build,  # noqa: E402
+                           config_text, require_tools, stage)
 
 import check_nfpm_packages  # noqa: E402  (tests/lib/nfpm_packages.py puts scripts/ on the path)
 from gnupg_tools import tool  # noqa: E402
@@ -90,9 +98,9 @@ class ReleasePackageCheckTest(unittest.TestCase):
     def tearDownClass(cls) -> None:
         shutil.rmtree(cls.work, ignore_errors=True)
 
-    def check(self, dist: Path, *options: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run([sys.executable, "-I", str(SCRIPT), *options, str(dist)], capture_output=True,
-                              text=True, cwd=ROOT)
+    def check(self, dist: Path, *options: str, apk_keys: Path = APK_FIXTURE_KEYS) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([sys.executable, "-I", str(SCRIPT), "--apk-keys-dir", str(apk_keys), *options,
+                               str(dist)], capture_output=True, text=True, cwd=ROOT)
 
     def variant(self, label: str, name: str, packager: str, text: str) -> Path:
         """A copy of dist/ whose <name> <packager> package is built from `text`."""
@@ -108,7 +116,8 @@ class ReleasePackageCheckTest(unittest.TestCase):
         return dist
 
     def test_the_built_packages_pass(self) -> None:
-        self.assertEqual(len(list(self.dist.iterdir())), 14, "vacuity guard: 3 packages x 4 formats + the keyring x 2")
+        self.assertEqual(len(list(self.dist.iterdir())), 16,
+                         "vacuity guard: 3 packages x 4 formats + the keyring packages (2 + 1 + 1)")
         result = self.check(self.dist, "--ah-channel", "release")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("each in its formats", result.stdout)
@@ -149,6 +158,58 @@ class ReleasePackageCheckTest(unittest.TestCase):
         self.assertRegex(result.stderr, r"agent-harbor-archive-keyring_[^ ]*\.deb: usr/share/keyrings/"
                                         r"agent-harbor-archive-keyring\.pgp is not the keyring of")
         self.assertNotIn(".rpm:", result.stderr, "only the changed package is named")
+
+    def test_the_arch_and_apk_keyring_packages_in_another_format_are_refused(self) -> None:
+        for name, packager in (("agent-harbor-keyring", "deb"), ("agent-harbor-keys", "archlinux")):
+            with self.subTest(name=name):
+                dist = self.work / f"dist-{name}-{packager}"
+                shutil.copytree(self.dist, dist)
+                package = build(config_text(name, self.release), packager, self.work / "build" / f"{name}-{packager}")
+                shutil.copy2(package, dist / package.name)
+                result = self.check(dist)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(f"{package.name}: not a package of packaging/nfpm", result.stderr)
+
+    def test_the_arch_keyring_package_with_another_key_is_refused(self) -> None:
+        # The same keyring files built from a keys directory of another key.
+        other_keys = self.work / "pacman-other-keys"
+        other_keys.mkdir()
+        gnupg = self.work / "pacman-other-gnupg"
+        gnupg.mkdir(mode=0o700)
+        gpg = [tool("gpg"), "--homedir", str(gnupg), "--batch", "--quiet"]
+        subprocess.run([*gpg, "--passphrase", "", "--quick-gen-key", "other <other@test.invalid>", "ed25519", "sign",
+                        "1d"], check=True, capture_output=True)
+        listing = subprocess.run([*gpg, "--with-colons", "--list-keys"], check=True, capture_output=True,
+                                 text=True).stdout
+        fpr = next(line.split(":")[9] for line in listing.splitlines() if line.startswith("fpr:"))
+        (other_keys / f"{fpr}.asc").write_bytes(subprocess.run([*gpg, "--armor", "--export", fpr], check=True,
+                                                               capture_output=True).stdout)
+        subprocess.run([tool("gpgconf"), "--homedir", str(gnupg), "--kill", "gpg-agent"], capture_output=True)
+        variables = dict(self.release)
+        check_nfpm_packages.archive_keyring.build_pacman(other_keys, self.work / "pacman-other-keyring")
+        variables["KEYRING_DIR"] = str(self.work / "pacman-other-keyring")
+        dist = self.variant("pacman-keyring-other-key", "agent-harbor-keyring", "archlinux",
+                            config_text("agent-harbor-keyring", variables))
+        result = self.check(dist)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("usr/share/pacman/keyrings/agent-harbor.gpg is not the file built from", result.stderr)
+        self.assertIn("usr/share/pacman/keyrings/agent-harbor-trusted is not the file built from", result.stderr)
+
+    def test_the_apk_keys_package_must_carry_the_release_keys(self) -> None:
+        # The release's own directory holds no key yet: an agent-harbor-keys
+        # of any key is refused, and the reason names the directory.
+        result = self.check(self.dist, apk_keys=ROOT / "packaging/keys/apk")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("agent-harbor-keys: ", result.stderr)
+        self.assertIn("holds no key", result.stderr)
+        # Another key than the directory's.
+        other = self.work / "apk-other-keys"
+        other.mkdir()
+        fixture = next(APK_FIXTURE_KEYS.glob("*.rsa.pub"))
+        (other / "someone-else@test.invalid-1.rsa.pub").write_bytes(fixture.read_bytes())
+        result = self.check(self.dist, apk_keys=other)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("etc/apk/keys/someone-else@test.invalid-1.rsa.pub", result.stderr)
 
     def test_a_missing_or_doubled_format_is_refused(self) -> None:
         dist = self.work / "dist-missing"
@@ -341,8 +402,8 @@ class ElectronCliLinksCheckTest(unittest.TestCase):
             for packager in FORMATS[name]:
                 package = build(config_text(name, variables), packager, self.work / "build" / "dist" / name / packager)
                 shutil.copy2(package, dist / package.name)
-        result = subprocess.run([sys.executable, "-I", str(SCRIPT), str(dist)], capture_output=True, text=True,
-                                cwd=ROOT)
+        result = subprocess.run([sys.executable, "-I", str(SCRIPT), "--apk-keys-dir", str(APK_FIXTURE_KEYS), str(dist)],
+                                capture_output=True, text=True, cwd=ROOT)
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertEqual(result.stderr.count(f"{self.CLI}ah is a regular file"), 4, result.stderr)
 
@@ -393,9 +454,9 @@ class StrippedAhCheckTest(unittest.TestCase):
     def tearDownClass(cls) -> None:
         shutil.rmtree(cls.work, ignore_errors=True)
 
-    def check(self, dist: Path, *options: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run([sys.executable, "-I", str(SCRIPT), *options, str(dist)], capture_output=True,
-                              text=True, cwd=ROOT)
+    def check(self, dist: Path, *options: str, apk_keys: Path = APK_FIXTURE_KEYS) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([sys.executable, "-I", str(SCRIPT), "--apk-keys-dir", str(apk_keys), *options,
+                               str(dist)], capture_output=True, text=True, cwd=ROOT)
 
     def test_the_section_reader_sees_the_symbol_table(self) -> None:
         # Vacuity guard: the compiler's output has a symbol table, the stripped copy none.
@@ -519,12 +580,14 @@ class ElectronLibrariesCheckTest(unittest.TestCase):
             for packager in FORMATS[name]:
                 package = build(config_text(name, variables), packager, self.work / "build" / "stand-in" / name / packager)
                 shutil.copy2(package, dist / package.name)
-        result = subprocess.run([sys.executable, "-I", str(SCRIPT), "--electron-libraries", str(dist)],
+        result = subprocess.run([sys.executable, "-I", str(SCRIPT), "--apk-keys-dir", str(APK_FIXTURE_KEYS), "--electron-libraries",
+                                 str(dist)],
                                 capture_output=True, text=True, cwd=ROOT)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("agent-harbor-gui: not an ELF file", result.stderr)
         # Without the option the stand-in set passes (the other tests' packages).
-        result = subprocess.run([sys.executable, "-I", str(SCRIPT), str(dist)], capture_output=True, text=True, cwd=ROOT)
+        result = subprocess.run([sys.executable, "-I", str(SCRIPT), "--apk-keys-dir", str(APK_FIXTURE_KEYS), str(dist)],
+                                capture_output=True, text=True, cwd=ROOT)
         self.assertEqual(result.returncode, 0, result.stderr)
 
 

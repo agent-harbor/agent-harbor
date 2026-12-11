@@ -18,11 +18,19 @@
 #
 # M20: AI coding agents are in the separate agent-harbor-ai-tools package
 #
-# agent-harbor-archive-keyring: the keys the APT and YUM repositories are
-# signed with, as .deb and .rpm only (specs/Packaging.md § "The release key and
-# its keyring package"). Its files are built from the trusted keys in
-# packaging/keys/ (or AH_ARCHIVE_KEYS_DIR) by scripts/archive_keyring.py; it
-# needs no payload, so building it alone builds nothing with Nix.
+# The keyring packages, one per format, each the keys its repository is
+# signed with; none needs a payload, so building one alone builds nothing
+# with Nix:
+#   - agent-harbor-archive-keyring, .deb and .rpm only (specs/Packaging.md §
+#     "The release key and its keyring package"), and agent-harbor-keyring,
+#     Arch only (§ "Signed Arch and Alpine repositories"): their files are
+#     built from the trusted OpenPGP keys in packaging/keys/ (or
+#     AH_ARCHIVE_KEYS_DIR) by scripts/archive_keyring.py;
+#   - agent-harbor-keys, .apk only (same §): the RSA keys of
+#     packaging/keys/apk/ (or AH_APK_KEYS_DIR), checked by scripts/apk_keys.py.
+#     It is refused while that directory holds no key, so the release cannot
+#     build an Alpine repository nobody can verify (packaging/keys/apk/README.md);
+#     `apk all` then leaves it out with a warning.
 #
 # Usage:
 #   ./scripts/build-lightweight-packages.sh <format> [package] [output-dir]
@@ -30,8 +38,9 @@
 # Arguments:
 #   format      Package format: deb, rpm, archlinux, or apk
 #   package     Package to build: agent-harbor, agent-harbor-fs, agent-harbor-ai-tools,
-#               agent-harbor-archive-keyring (deb and rpm only), or all (the
-#               keyring package with the others in deb and rpm)
+#               agent-harbor-archive-keyring (deb and rpm only),
+#               agent-harbor-keyring (archlinux only), agent-harbor-keys (apk
+#               only), or all (the format's keyring package with the others)
 #   output-dir  Output directory (default: dist/)
 #
 # Examples:
@@ -51,10 +60,13 @@
 #               channel-bearing payloads (ah, ah-fs-snapshots-daemon,
 #               llm-api-proxy) come from. release.yml's build-linux sets
 #               release, so the published packages carry release builds.
-#   AH_ARCHIVE_KEYS_DIR - the trusted keys the keyring package carries
-#               (default: packaging/keys). Only scripts/build-test-repos.sh
-#               sets it, to the throwaway key its test repositories are
-#               signed with.
+#   AH_ARCHIVE_KEYS_DIR - the trusted OpenPGP keys the .deb, .rpm and Arch
+#               keyring packages carry (default: packaging/keys). Only
+#               scripts/build-test-repos.sh sets it, to the throwaway key its
+#               test repositories are signed with.
+#   AH_APK_KEYS_DIR - the trusted RSA keys agent-harbor-keys carries
+#               (default: packaging/keys/apk). Only scripts/build-test-repos.sh
+#               sets it, to its throwaway RSA key.
 #   AH_CLI_PAYLOAD_DIR - a directory holding the CLI binaries the Electron app
 #               carries (ah, ah-fs-snapshots-daemon, llm-api-proxy, oq,
 #               ah-mcp-connector); they are taken from it instead of built.
@@ -105,14 +117,16 @@ Usage: $0 <format> [package] [output-dir]
 Arguments:
   format      Package format: deb, rpm, archlinux, or apk
   package     Package to build: agent-harbor, agent-harbor-fs, agent-harbor-ai-tools,
-              agent-harbor-archive-keyring (deb and rpm only), or all
-              (default: agent-harbor)
+              agent-harbor-archive-keyring (deb and rpm only),
+              agent-harbor-keyring (archlinux only), agent-harbor-keys (apk
+              only), or all (default: agent-harbor)
   output-dir  Output directory (default: dist/)
 
 Environment Variables:
   VERSION   - Package version (default: derived from git describe)
   ARCH      - Package architecture (default: amd64)
-  AH_ARCHIVE_KEYS_DIR - the keys of agent-harbor-archive-keyring (default: packaging/keys)
+  AH_ARCHIVE_KEYS_DIR - the keys of agent-harbor-archive-keyring and agent-harbor-keyring (default: packaging/keys)
+  AH_APK_KEYS_DIR - the keys of agent-harbor-keys (default: packaging/keys/apk)
 
 Examples:
   $0 deb                           # Build agent-harbor .deb
@@ -351,19 +365,67 @@ EOF
   done
 }
 
-# The architecture-independent package of the repositories' signing keys.
+# The architecture-independent packages of the repositories' signing keys,
+# and the one format each is built in.
 KEYRING_PACKAGE="agent-harbor-archive-keyring"
+PACMAN_KEYRING_PACKAGE="agent-harbor-keyring"
+APK_KEYS_PACKAGE="agent-harbor-keys"
+KEYRING_PACKAGES="${KEYRING_PACKAGE} ${PACMAN_KEYRING_PACKAGE} ${APK_KEYS_PACKAGE}"
 
-# Build the keyring package's two files into <staging>/keyring/ from the
-# trusted keys (AH_ARCHIVE_KEYS_DIR, default packaging/keys/). archive_keyring.py
-# refuses a keys directory that breaks its rules (one <FINGERPRINT>.asc file
-# per key), so a misnamed or foreign file stops the build.
+# keyring_package_for FORMAT: the keyring package built in FORMAT.
+keyring_package_for() {
+  case "$1" in
+  deb | rpm) echo "${KEYRING_PACKAGE}" ;;
+  archlinux) echo "${PACMAN_KEYRING_PACKAGE}" ;;
+  apk) echo "${APK_KEYS_PACKAGE}" ;;
+  esac
+}
+
+# Build the OpenPGP keyring packages' files into <staging>/keyring/ from the
+# trusted keys (AH_ARCHIVE_KEYS_DIR, default packaging/keys/): the .deb and
+# .rpm keyrings, and the Arch package's agent-harbor.gpg, -trusted and
+# -revoked. archive_keyring.py refuses a keys directory that breaks its rules
+# (one <FINGERPRINT>.asc file per key), so a misnamed or foreign file stops
+# the build.
 collect_keyring() {
   local staging_dir="$1"
   local keys_dir="${AH_ARCHIVE_KEYS_DIR:-${PROJECT_ROOT}/packaging/keys}"
   info "Building the archive keyring from ${keys_dir}..."
-  python3 "${SCRIPT_DIR}/archive_keyring.py" build "${keys_dir}" "${staging_dir}/keyring" >/dev/null
-  info "  trusted keys: $(python3 "${SCRIPT_DIR}/archive_keyring.py" fingerprints "${keys_dir}" | tr '\n' ' ')"
+  python3 -I "${SCRIPT_DIR}/archive_keyring.py" build "${keys_dir}" "${staging_dir}/keyring" >/dev/null
+  python3 -I "${SCRIPT_DIR}/archive_keyring.py" build-pacman "${keys_dir}" "${staging_dir}/keyring" >/dev/null
+  info "  trusted keys: $(python3 -I "${SCRIPT_DIR}/archive_keyring.py" fingerprints "${keys_dir}" | tr '\n' ' ')"
+}
+
+# apk_keys_dir: the trusted RSA keys of the Alpine repository.
+apk_keys_dir() {
+  printf '%s\n' "${AH_APK_KEYS_DIR:-${PROJECT_ROOT}/packaging/keys/apk}"
+}
+
+# apk_key_names: the key files of apk_keys_dir, one per line, or nothing.
+# apk_keys.py refuses a directory that breaks its rules (a file that is not
+# README.md or a <keyname>.rsa.pub 4096-bit RSA public key), and that stops
+# the build.
+apk_key_names() {
+  python3 -I "${SCRIPT_DIR}/apk_keys.py" names "$(apk_keys_dir)"
+}
+
+# Copy the Alpine repository's key files, and nothing else, into
+# <staging>/apk-keys/, the directory the agent-harbor-keys config globs.
+# Refuses a keys directory without a key: the package would install nothing,
+# and the repository could not be verified.
+collect_apk_keys() {
+  local staging_dir="$1" keys_dir names name
+  keys_dir="$(apk_keys_dir)"
+  names="$(apk_key_names)" || exit 1
+  if [[ -z "${names}" ]]; then
+    error "${keys_dir} holds no <keyname>.rsa.pub key, so ${APK_KEYS_PACKAGE} cannot be built: copy infra's minted public key into it (packaging/keys/apk/README.md)"
+    exit 1
+  fi
+  mkdir -p "${staging_dir}/apk-keys"
+  while IFS= read -r name; do
+    cp "${keys_dir}/${name}" "${staging_dir}/apk-keys/${name}"
+  done <<<"${names}"
+  info "  Alpine repository keys: $(tr '\n' ' ' <<<"${names}")"
 }
 
 # Build a single package
@@ -450,8 +512,10 @@ build_package() {
     fi
   fi
   local DESKTOP_DIR="${PROJECT_ROOT}/packaging/nfpm/desktop"
-  # The keyring package's files, built by collect_keyring into the staging dir.
+  # The keyring packages' files, built by collect_keyring and
+  # collect_apk_keys into the staging dir.
   local KEYRING_DIR="${staging_dir}/keyring"
+  local APK_KEYS_DIR="${staging_dir}/apk-keys"
 
   # nfpm only expands env vars at top level, not in contents[].src paths.
   # Use sed to expand the specific variables we use in the config.
@@ -470,6 +534,7 @@ build_package() {
     -e "s|\${ELECTRON_DIR}|${ELECTRON_DIR}|g" \
     -e "s|\${DESKTOP_DIR}|${DESKTOP_DIR}|g" \
     -e "s|\${KEYRING_DIR}|${KEYRING_DIR}|g" \
+    -e "s|\${APK_KEYS_DIR}|${APK_KEYS_DIR}|g" \
     "${config_file}" >"${expanded_config}"
 
   # Build the package
@@ -480,10 +545,11 @@ build_package() {
 
   rm -f "${expanded_config}"
 
-  # Find the generated package. The keyring package is architecture-independent:
-  # nFPM names it `all` in the .deb and `noarch` in the .rpm.
+  # Find the generated package. The keyring packages are architecture-independent:
+  # nFPM names them `all` in the .deb, `noarch` in the .rpm and .apk, and `any`
+  # in the Arch package.
   local pkg_file deb_arch="${arch}" rpm_arch="${arch}"
-  if [[ "${package}" == "${KEYRING_PACKAGE}" ]]; then
+  if [[ " ${KEYRING_PACKAGES} " == *" ${package} "* ]]; then
     deb_arch="all"
     rpm_arch="noarch"
   fi
@@ -560,16 +626,28 @@ main() {
     ;;
   esac
 
-  local valid_packages="agent-harbor agent-harbor-fs agent-harbor-ai-tools ${KEYRING_PACKAGE} all"
+  local valid_packages="agent-harbor agent-harbor-fs agent-harbor-ai-tools ${KEYRING_PACKAGES} all"
   if [[ ! " ${valid_packages} " =~ " ${package} " ]]; then
     error "Unknown package: ${package}"
     echo "Valid packages: ${valid_packages}" >&2
     exit 1
   fi
-  # The Arch and Alpine repositories are not signed with these keys.
-  if [[ "${package}" == "${KEYRING_PACKAGE}" && "${format}" != deb && "${format}" != rpm ]]; then
-    error "${KEYRING_PACKAGE} is built as deb and rpm only, not ${format}"
+  # Each keyring package is built in its own format only.
+  local format_keyring
+  format_keyring="$(keyring_package_for "${format}")"
+  if [[ " ${KEYRING_PACKAGES} " == *" ${package} "* && "${package}" != "${format_keyring}" ]]; then
+    error "${package} is not built as ${format}: the ${format} keyring package is ${format_keyring}"
     exit 1
+  fi
+  # `apk all` builds agent-harbor-keys only when there is a key to put in it
+  # (the release builds it on its own, and fails without one).
+  local with_keyring=true apk_names=""
+  if [[ "${package}" == all && "${format}" == apk ]]; then
+    apk_names="$(apk_key_names)" || exit 1
+  fi
+  if [[ "${package}" == all && "${format}" == apk && -z "${apk_names}" ]]; then
+    warn "$(apk_keys_dir) holds no key: ${APK_KEYS_PACKAGE} is not built (packaging/keys/apk/README.md)"
+    with_keyring=false
   fi
 
   # Check prerequisites
@@ -590,22 +668,26 @@ main() {
   # Files copied from Nix store are read-only; ensure write permissions before cleanup
   trap "chmod -R u+w '${staging_dir}' 2>/dev/null; rm -rf '${staging_dir}'" EXIT
 
-  # Collect binaries (the keyring package alone needs none) and the keyring.
-  if [[ "${package}" != "${KEYRING_PACKAGE}" ]]; then
+  # Collect binaries (a keyring package alone needs none) and the keys.
+  if [[ " ${KEYRING_PACKAGES} " != *" ${package} "* ]]; then
     collect_binaries "${staging_dir}"
   fi
-  if [[ "${package}" == "${KEYRING_PACKAGE}" || ("${package}" == all && ("${format}" == deb || "${format}" == rpm)) ]]; then
-    collect_keyring "${staging_dir}"
+  if [[ "${package}" == "${format_keyring}" || ("${package}" == all && "${with_keyring}" == true) ]]; then
+    if [[ "${format}" == apk ]]; then
+      collect_apk_keys "${staging_dir}"
+    else
+      collect_keyring "${staging_dir}"
+    fi
   fi
 
   # Build packages
   if [[ "${package}" == "all" ]]; then
     # Build in dependency order: the components, then agent-harbor, which
-    # depends on them at its own version (on the keyring package in deb and
-    # rpm only). The CLI-only agent-harbor-cli is retired (BPP-M2p,
+    # depends on them at its own version (on the format's keyring package
+    # too). The CLI-only agent-harbor-cli is retired (BPP-M2p,
     # specs/Packaging.md PKG-AREQ10).
-    if [[ "${format}" == deb || "${format}" == rpm ]]; then
-      build_package "${format}" "${KEYRING_PACKAGE}" "${output_dir}" "${staging_dir}" "${version}"
+    if [[ "${with_keyring}" == true ]]; then
+      build_package "${format}" "${format_keyring}" "${output_dir}" "${staging_dir}" "${version}"
     fi
     build_package "${format}" "agent-harbor-fs" "${output_dir}" "${staging_dir}" "${version}"
     build_package "${format}" "agent-harbor-ai-tools" "${output_dir}" "${staging_dir}" "${version}"

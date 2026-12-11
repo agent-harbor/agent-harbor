@@ -18,7 +18,13 @@ policies/package-repository-keys.md rules 2, 5 and 7:
   (agent-harbor-archive-keyring.asc), and the fingerprint list;
 - the build is deterministic, so a release and a test build the same bytes
   from the same keys;
-- the release refuses to sign with a key that is not among them.
+- the release refuses to sign with a key that is not among them;
+- the Arch keyring package's files (§ "Signed Arch and Alpine repositories",
+  approved 2026-12-11 by ZK; guideline § 4.1) are built from the same keys:
+  agent-harbor.gpg (the binary keyring), agent-harbor-trusted (one
+  `<FINGERPRINT>:4:` line per key) and agent-harbor-revoked (empty);
+- the `apk/` subdirectory (the Alpine RSA keys, scripts/apk_keys.py) is the
+  one entry of the directory that is not an OpenPGP key file.
 
 What is checked against what: the script's own OpenPGP reading (fingerprints
 computed from the key packets, RFC 9580 § 5.5.4) against the real GnuPG
@@ -122,7 +128,8 @@ class ArchiveKeyringTest(unittest.TestCase):
 
     def test_the_committed_keys_are_the_sealed_release_key_alone(self) -> None:
         keys = ROOT / "packaging/keys"
-        self.assertEqual(sorted(path.name for path in keys.iterdir()), [f"{RELEASE_KEY}.asc"])
+        self.assertEqual(sorted(path.name for path in keys.iterdir()), [f"{RELEASE_KEY}.asc", "apk"])
+        self.assertTrue((keys / "apk").is_dir())
         self.assertEqual(archive_keyring.fingerprints(keys), [RELEASE_KEY])
         # GnuPG reads the same key from the file.
         self.assertEqual(show_keys(keys / f"{RELEASE_KEY}.asc", self.work / "gnupg"), [RELEASE_KEY])
@@ -169,6 +176,47 @@ class ArchiveKeyringTest(unittest.TestCase):
         bad = subprocess.run([tool("gpgv"), "--keyring", str(keyring), str(self.gpg.sign(self.outsider, data)), str(data)],
                              capture_output=True, text=True)
         self.assertNotEqual(bad.returncode, 0, "a signature by a key outside packaging/keys must not verify")
+
+    def test_the_pacman_files_hold_exactly_the_keys(self) -> None:
+        out = self.work / "out-pacman"
+        result = self.cli("build-pacman", str(self.keys), str(out))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(path.name for path in out.iterdir()),
+                         ["agent-harbor-revoked", "agent-harbor-trusted", "agent-harbor.gpg"])
+        keyring = out / "agent-harbor.gpg"
+        # The keys pacman-key --populate imports: the binary keyring, which
+        # the real GnuPG reads as exactly the two keys.
+        self.assertEqual(keyring.read_bytes(), archive_keyring.binary_keyring(self.keys))
+        self.assertEqual(sorted(show_keys(keyring, self.work / "gnupg")), sorted([self.first, self.second]))
+        # The ownertrust lines pacman-key lsigns (`<FINGERPRINT>:4:`, as in
+        # archlinux-keyring's archlinux-trusted), sorted.
+        self.assertEqual((out / "agent-harbor-trusted").read_text(),
+                         "".join(f"{fpr}:4:\n" for fpr in sorted([self.first, self.second])))
+        # No key is retired yet.
+        self.assertEqual((out / "agent-harbor-revoked").read_bytes(), b"")
+        # Deterministic, like the other keyrings.
+        again = self.work / "out-pacman-again"
+        self.assertEqual(self.cli("build-pacman", str(self.keys), str(again)).returncode, 0)
+        for path in out.iterdir():
+            self.assertEqual(path.read_bytes(), (again / path.name).read_bytes(), path.name)
+        # A refused directory writes nothing.
+        refused = self.cli("build-pacman", str(self.keys_dir("pacman-empty", {})), str(self.work / "out-pacman-no"))
+        self.assertEqual(refused.returncode, 1)
+        self.assertFalse((self.work / "out-pacman-no").exists())
+
+    def test_the_apk_subdirectory_is_not_read_as_a_key(self) -> None:
+        directory = self.keys_dir("with-apk", {f"{self.first}.asc": self.gpg.export(self.first)})
+        (directory / "apk").mkdir()
+        (directory / "apk" / "README.md").write_text("the Alpine keys\n")
+        self.assertEqual(archive_keyring.fingerprints(directory), [self.first])
+        # Only that name, and only as a directory.
+        for label, make in (("other-dir", lambda d: (d / "rsa").mkdir()),
+                            ("apk-file", lambda d: (d / "apk").write_text("not a directory\n"))):
+            with self.subTest(label=label):
+                other = self.keys_dir(label, {f"{self.first}.asc": self.gpg.export(self.first)})
+                make(other)
+                with self.assertRaises(archive_keyring.KeyringError):
+                    archive_keyring.fingerprints(other)
 
     def test_require_signing_key(self) -> None:
         self.assertEqual(self.cli("require-signing-key", str(self.keys), self.first).returncode, 0)

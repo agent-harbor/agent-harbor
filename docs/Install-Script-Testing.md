@@ -9,7 +9,7 @@ script works correctly with package repositories before deploying to production.
 The install script testing infrastructure consists of:
 
 1. **`install/`**, bundled by **`scripts/bundle-install-script.sh`** - the installation script users run via `curl | sh`; the e2e test bundles it itself
-2. **`scripts/build-test-repos.sh`** - Builds unsigned test repositories from packages
+2. **`scripts/build-test-repos.sh`** - Builds test repositories from packages, signed with throwaway keys
 3. **`scripts/serve-test-repos.sh`** - Serves test repositories via HTTP
 4. **`scripts/verify-install-script-e2e.sh`** - Pipes the bundled script into `sh` in containers and verifies the install
 
@@ -41,7 +41,7 @@ just test-install-script-e2e ubuntu:24.04
 ### Run E2E Tests Manually
 
 ```bash
-# 1. Build unsigned test repositories
+# 1. Build the test repositories, signed with throwaway keys
 just build-test-repos
 
 # 2. Start the HTTP server in background
@@ -66,13 +66,19 @@ The install script supports several environment variables that allow
 overriding the default repository URLs. This is used by the E2E tests to
 point to the local test repositories:
 
-| Variable         | Description                     | Default                         |
-| ---------------- | ------------------------------- | ------------------------------- |
-| `APT_REPO_URL`   | APT repository URL              | `https://apt.agent-harbor.com`  |
-| `YUM_REPO_URL`   | YUM/DNF repository URL          | `https://yum.agent-harbor.com`  |
-| `APK_REPO_URL`   | Alpine APK repository URL       | `https://apk.agent-harbor.com`  |
-| `ARCH_REPO_URL`  | Arch Linux repository URL       | `https://arch.agent-harbor.com` |
-| `SKIP_GPG_CHECK` | Skip GPG/signature verification | `false`                         |
+| Variable              | Description                                          | Default                         |
+| --------------------- | ---------------------------------------------------- | ------------------------------- |
+| `APT_REPO_URL`        | APT repository URL                                   | `https://apt.agent-harbor.com`  |
+| `YUM_REPO_URL`        | YUM/DNF repository URL                               | `https://yum.agent-harbor.com`  |
+| `APK_REPO_URL`        | Alpine APK repository URL                            | `https://apk.agent-harbor.com`  |
+| `ARCH_REPO_URL`       | Arch Linux repository URL                            | `https://arch.agent-harbor.com` |
+| `AH_INSTALL_KEYS_DIR` | The keys a run from the source tree pins (no bundle) | `packaging/keys`                |
+
+No variable skips a signature check. The test repositories are signed with
+throwaway keys (`build-test-repos.sh` writes their public halves to
+`dist/test-repos/keys/`), and the installer under test pins them: a bundle
+built with `scripts/bundle-install-script.sh --keys-dir dist/test-repos/keys`,
+or a source-tree run with `AH_INSTALL_KEYS_DIR=dist/test-repos/keys`.
 
 ### Example: Testing with Local Repositories
 
@@ -80,9 +86,9 @@ point to the local test repositories:
 # Start the test server
 ./scripts/serve-test-repos.sh -d dist/test-repos -p 8080 --background
 
-# Run the installer with overridden URLs
+# Run the installer with overridden URLs, pinned to the test repositories' keys
 APT_REPO_URL=http://localhost:8080/apt \
-SKIP_GPG_CHECK=true \
+AH_INSTALL_KEYS_DIR=dist/test-repos/keys \
 bash install/install.sh --yes
 ```
 
@@ -92,7 +98,8 @@ After running `build-test-repos`, the output directory has this structure:
 
 ```
 dist/test-repos/
-  apt/              # APT repository (unsigned)
+  keys/             # the throwaway keys' public halves (<FINGERPRINT>.asc, apk/<keyname>.rsa.pub)
+  apt/              # APT repository (signed)
     dists/
       stable/
         main/
@@ -100,16 +107,16 @@ dist/test-repos/
         Release
     pool/
       main/
-  yum/              # YUM repository (unsigned)
+  yum/              # YUM repository (signed)
     packages/
     repodata/
     agent-harbor.repo
-  apk/              # Alpine APK repository (unsigned)
+  apk/              # Alpine APK repository (signed)
     v3.19/
       main/
         x86_64/
           APKINDEX.tar.gz
-  arch/             # Arch Linux repository (unsigned)
+  arch/             # Arch Linux repository (signed)
     x86_64/
       agent-harbor.db.tar.gz
 ```
@@ -145,7 +152,7 @@ The CI workflow (`.github/workflows/ci.yml`) includes a `verify-install-script`
 job that:
 
 1. Downloads built packages from the `build-linux-packages` job
-2. Builds unsigned test repositories
+2. Builds test repositories signed with throwaway keys
 3. Starts an HTTP server to serve the repos
 4. Pipes the bundled install script into `sh` on each listed distro
 5. Reports success/failure
@@ -183,13 +190,13 @@ Make sure packages exist in the input directory:
 ls -la dist/*.deb dist/*.rpm dist/*.apk dist/*.pkg.tar.zst
 ```
 
-### GPG Verification Failures
+### Signature Verification Failures
 
-The test repositories are unsigned. Make sure `SKIP_GPG_CHECK=true` is set:
-
-```bash
-SKIP_GPG_CHECK=true bash install/install.sh --yes
-```
+The test repositories are signed with the throwaway keys of the
+`build-test-repos.sh` run that built them. The installer must pin those keys:
+bundle it with `--keys-dir dist/test-repos/keys`, or run it from the source
+tree with `AH_INSTALL_KEYS_DIR=dist/test-repos/keys`. Rebuilding the
+repositories generates new keys, so bundle the script again after each rebuild.
 
 ## Scripts Reference
 
@@ -236,7 +243,7 @@ Options:
 
 | Target                             | Description                            |
 | ---------------------------------- | -------------------------------------- |
-| `build-test-repos`                 | Build unsigned test repositories       |
+| `build-test-repos`                 | Build signed test repositories         |
 | `serve-test-repos`                 | Start HTTP server (foreground)         |
 | `serve-test-repos-background`      | Start HTTP server (background)         |
 | `stop-test-repos-server`           | Stop background server                 |

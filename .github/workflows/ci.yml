@@ -270,6 +270,9 @@ jobs:
       - name: Verify the archive keyring built from packaging/keys
         run: just test-archive-keyring
 
+      - name: Verify the Alpine repository keys and their RSA256 signatures
+        run: just test-apk-keys
+
       - name: Verify the release bundles only agent-harbor-fs with the Nix bundler
         run: just test-nix-bundler-release-outputs
 
@@ -3325,10 +3328,11 @@ jobs:
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
-      # APT and YUM signed with a throwaway key generated here, whose public
-      # half the bundle under test pins (dist/test-repos/keys); Arch and
-      # Alpine unsigned (specs/Packaging.md § "The release key and its
-      # keyring package").
+      # Every repository signed with throwaway keys generated here (OpenPGP
+      # for APT, YUM and Arch, RSA for Alpine), whose public halves the bundle
+      # under test pins (dist/test-repos/keys) (specs/Packaging.md § "The
+      # release key and its keyring package", § "Signed Arch and Alpine
+      # repositories").
       - name: Build the test repositories
         run: ./scripts/build-test-repos.sh -i dist -o dist/test-repos
 

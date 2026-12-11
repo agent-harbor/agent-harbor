@@ -1,0 +1,48 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# nfpm configuration for agent-harbor-keys: the RSA keys a host trusts for the
+# Agent Harbor Alpine repository (specs/Packaging.md § "Signed Arch and Alpine
+# repositories"; metacraft-dev-guidelines policies/package-repository-keys.md
+# § 4.2). The name is `<owner>-keys`, as alpine-keys'.
+#
+# Contents: each key of packaging/keys/apk/, `<keyname>.rsa.pub`, installed
+# as /etc/apk/keys/<keyname>.rsa.pub, the file apk 2 opens by the name the
+# signature names (`.SIGN.RSA256.<keyname>.rsa.pub`). scripts/apk_keys.py
+# checks the directory and scripts/build-lightweight-packages.sh copies the
+# key files alone into ${APK_KEYS_DIR}; the build refuses a directory without
+# a key, so this package is never built empty.
+#
+# No scriptlet: apk replaces an unmodified key file on upgrade, and takes over
+# the identical unowned file the install script bootstrapped. agent-harbor
+# depends on this package at its own version.
+#
+# Architecture-independent (`all`, nFPM's `noarch` for the .apk; the
+# repository indexes it as each architecture, scripts/build-alpine-repo.sh),
+# and built as an .apk only. nFPM builds it unsigned:
+# scripts/build-alpine-repo.sh signs every .apk with RSA256.
+#
+# Build with:
+#   ./scripts/build-lightweight-packages.sh apk agent-harbor-keys dist/
+#
+# See: https://nfpm.goreleaser.com/configuration/
+
+name: agent-harbor-keys
+arch: all
+version: ${VERSION}
+release: 1
+epoch: 0
+maintainer: 'Schelling Point Labs <support@schellingpoint.ai>'
+description: |
+  Agent Harbor Alpine repository keys
+
+  The RSA public keys that sign the Agent Harbor Alpine repository.
+vendor: 'Schelling Point Labs Inc'
+homepage: 'https://github.com/agent-harbor/agent-harbor-public'
+license: 'AGPL-3.0-only'
+
+contents:
+  - src: ${APK_KEYS_DIR}/*.rsa.pub
+    dst: /etc/apk/keys/
+    file_info:
+      mode: 0644
