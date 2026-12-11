@@ -4588,3 +4588,48 @@ fn test_readonly_bind_mounts_fail_closed() {
         );
     }
 }
+
+/// The read-only accessors of [`crate::Sandbox`] answer from the configuration
+/// alone, before any sandbox starts: what a launcher's own tests inspect.
+mod sandbox_configuration_tests {
+    use crate::Sandbox;
+
+    /// `filesystem_config` hands back the configuration given to
+    /// `with_filesystem`, and nothing when none was given.
+    #[test]
+    fn the_filesystem_configuration_given_is_the_one_reported() {
+        assert!(Sandbox::new().filesystem_config().is_none());
+
+        let config = sandbox_fs::FilesystemConfig {
+            readonly_paths: vec!["/srv/read-only".to_string()],
+            hidden_paths: vec!["/srv/secret".to_string()],
+            ..sandbox_fs::FilesystemConfig::default()
+        };
+        let sandbox = Sandbox::new().with_filesystem(config);
+        let reported = sandbox.filesystem_config().expect("the configuration given");
+        assert_eq!(reported.readonly_paths, ["/srv/read-only"]);
+        assert_eq!(reported.hidden_paths, ["/srv/secret"]);
+    }
+
+    /// Without a device policy every device is denied ("deny access by
+    /// default for security"); with one, the policy decides both ways.
+    #[cfg(feature = "devices")]
+    #[test]
+    fn device_access_is_denied_unless_a_device_policy_allows_it() {
+        let unconfigured = Sandbox::new();
+        for device in ["/dev/null", "/dev/fuse", "/dev/kvm"] {
+            assert!(
+                !unconfigured.is_device_access_allowed(device),
+                "{device} allowed without a device policy"
+            );
+        }
+
+        let containers = Sandbox::new().with_container_devices();
+        assert!(containers.is_device_access_allowed("/dev/fuse"));
+        assert!(!containers.is_device_access_allowed("/dev/kvm"));
+
+        let vms = Sandbox::new().with_vm_devices();
+        assert!(vms.is_device_access_allowed("/dev/kvm"));
+        assert!(!vms.is_device_access_allowed("/dev/fuse"));
+    }
+}
