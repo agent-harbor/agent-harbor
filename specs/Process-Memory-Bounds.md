@@ -8,7 +8,9 @@
 > § [Escalation of the recorder](#escalation-of-the-recorder-pmb-areq6) ☐
 > not implemented yet.
 > Design: § [Bounded structures](#bounded-structures) ✓ terminal parser OSC
-> limit, ☐ per-command sets; § [The memory guard](#the-memory-guard) ✓
+> limit, ✓ the screen model's focus-reporting scan, ✓ the terminal link
+> scanner's line and re-scans, ☐ the size of its emissions, ☐ per-command
+> sets; § [The memory guard](#the-memory-guard) ✓
 > implemented for the agent wrappers, `ah agent record` and the daemon;
 > § [The allocator's arenas](#the-allocators-arenas) ✓ implemented.
 
@@ -49,8 +51,9 @@ _Observed by:_ an allocation- or RSS-budget test per bounded structure that
 fails when the bound is removed (§ [Bounded structures](#bounded-structures)).
 _Partial:_ the terminal parser's OSC buffer and the daemon's reading of a
 session's recording for upload, the structures that grew in the incidents, are
-bounded; the per-command sets of § [Other structures](#other-structures) are
-not yet.
+bounded, as are the screen model's focus-reporting scan and the terminal link
+scanner's line and re-scans; the size of the link scanner's emissions and the
+per-command sets of § [Other structures](#other-structures) are not yet.
 
 ### PMB-AREQ2: No wrapper or daemon takes a host down `[status:implemented]`
 
@@ -183,6 +186,71 @@ inputs. `ah` consumes no OSC payload through
 `vt100` (its `vt100::Callbacks` implementations, in `ah-recorder` and
 `ah-mux-ah`, handle CSI queries only), so the limit changes nothing `ah`
 shows.
+
+### The screen model's focus-reporting scan
+
+`ah_recorder::screen_snapshot::ScreenModel` pairs its `vt100::Parser` with a
+scan of its own for focus reporting (`DECSET` / `DECRST 1004`), the one input
+mode its screen snapshots restore that `vt100` does not model. Every
+`ScreenModel` runs it: the recorder's session backlog, and in the daemon the
+model of each session's terminal and the screen snapshots. The scan kept every
+parameter of a `CSI ?` sequence until the sequence's final byte, two bytes per
+`;`, so an agent writing `ESC [ ?` and then `;` for as long as it ran grew the
+recorder and the daemon without limit, outside the sandbox's memory limit
+(the daemon models every session's terminal, so one agent could take down the
+hub that serves the others).
+
+**Bound and policy.** The scan keeps no parameters: for the sequence it is in,
+a count of the parameters read and whether one of them was 1004, a state of a
+few fixed fields (a `Copy` type, so it cannot own an allocation). It reads at
+most 32 parameters of one sequence, the limit of `vte`, `vt100`'s parser: past
+it, the separators and digits of further parameters are read past, the final
+byte still ends the sequence, and a 1004 among the first 32 still sets or
+resets the mode, as `vte` keeps the first 32 parameters and `vt100` applies
+them. So on a sequence of parameter digits and `;`, however long, the scan
+and the modelled terminal agree; the sequences after an overlong one are read
+as before. A sequence with any other byte before its final byte (a C0 control,
+which `vte` executes without leaving the sequence; DEL or a byte from 0x80,
+which it ignores; a `:`, which starts a sub-parameter) the scan gives up on, so
+a 1004 written that way can be missed where `vt100` applies it
+(`ESC [ ? 1 0 0 4 LF h`): a limit of the snapshot's fidelity, not of its memory.
+
+### The terminal link scanner's line
+
+`ah_recorder::link_resolver::TerminalLinkScanner` finds the file paths in a
+session's terminal output for click-to-open: the recorder (`ah agent record`,
+with click-to-open on, the default) and the daemon's executor run every PTY
+byte of a session through one, and the daemon stores each of its emissions as
+a session event. It kept the line being written, four bytes per character,
+until its newline, so an agent that wrote one line without end grew the
+recorder and the daemon without limit, outside the sandbox's memory limit; and
+it re-scanned the whole line at every `\r`, so a long line followed by a flood
+of `\r` cost work quadratic in the output (a 1 MiB line and 10 000 `\r`, ten
+billion characters scanned) and one stored event per `\r`.
+
+**Bound and policy.** The scanner keeps at most 4096 characters of a line
+(`MAX_LINE_CHARS`, 16 KiB), escape-sequence bytes included: it does not strip
+them, so a heavily styled line, or a full-screen frame drawn with cursor
+movements and no newline, reaches the cap with fewer visible columns. A line
+that outgrows it is dropped: none of it is kept, scanned or emitted until its
+newline, and the byte offsets and line
+indices keep counting through it, so the lines after it are anchored where
+they are. A line is scanned only when it changed since its last scan: at its
+newline, and at a `\r` once at least as many characters were written since its
+last scan as it holds, so a re-scan is paid for by the output that redrew the
+line. Each character of output pays for at most two scanned
+(`TerminalLinkScanner::chars_scanned`), and each emission is the result of
+such a scan: a bare `\r`, or a redraw that leaves the line as it was, emits
+nothing. A redraw that rewrites only part of a line is emitted at the next `\r`
+that completes a full redraw's worth of output, or at its newline. The daemon
+gets this with a rebuild: its executor calls the same `push`.
+
+**Not yet bounded: the size of an emission.** The above bounds the number of
+scans and emissions, not what one emission holds. A path token resolves to a
+target for every indexed file with its basename, and nothing yet caps the
+targets of a span, the spans of a line or the bytes of an emission, so an
+emission's size grows with the workspace index; `chars_scanned` counts the
+characters handed to the resolver, not the resolver's work per token.
 
 ### The daemon's upload of a session's recording
 
@@ -555,6 +623,11 @@ there, so the daemon's limit never covers an agent's processes:
   which commands run a guard, under which component.
 - `blocksense-network/vt100-rust` (branch `agent-harbor`), `src/parser.rs`:
   the OSC payload limit; pinned through `Cargo.lock`.
+- `crates/ah-recorder/src/screen_snapshot.rs` (`FocusReporting`,
+  `MAX_PARAMS`): the screen model's focus-reporting scan.
+- `crates/ah-recorder/src/link_resolver.rs` (`TerminalLinkScanner`,
+  `MAX_LINE_CHARS`): the terminal link scanner's line, its re-scans and the
+  number of its emissions.
 - `crates/ah-server/src/recording_tail.rs`, over
   `ah_recorder::AhrReader::block_at` and `read_block_records`: the
   incremental reading of a recording for upload.
@@ -568,6 +641,21 @@ there, so the daemon's limit never covers an agent's processes:
 - `crates/ah-recorder/tests/terminal_state_memory_budget.rs`: the recorder's
   live terminal model stays within its allocation budget under an
   unterminated OSC.
+- `crates/ah-recorder/tests/screen_model_focus_scan_memory_budget.rs`: a
+  screen model fed `ESC [ ?` and 16 MiB of `;` keeps its heap within 1 MiB,
+  then tracks the focus-reporting sequence after it and snapshots it.
+- `crates/ah-recorder/src/screen_snapshot.rs` tests: the focus scan takes in
+  at most 32 parameters of a 4 MiB parameter list and reads the sequences
+  after it; it reads the parameters of a `CSI ?` sequence that `vt100`'s
+  parser applies, and no others, read whole or a byte at a time.
+- `crates/ah-recorder/tests/link_scanner_memory_budget.rs`: a terminal link
+  scanner fed `ESC [ ?` and 16 MiB of `;` on one line keeps its heap within
+  1 MiB, then finds the link on the next line at its line index and byte
+  offset.
+- `crates/ah-recorder/tests/link_resolver.rs`: after a 1 MiB or a 4000-character
+  line, 10 000 `\r` or one-character rewrites keep the resolver's work within
+  twice the characters fed; redraws that change nothing emit nothing; redraws
+  that change a line re-emit its links.
 - `crates/ah-server/tests/direct_upstream_memory.rs`: uploading a 64 MiB
   recording, and each later pass that sends a few new records, adds at most
   16 MiB to the daemon's heap.
