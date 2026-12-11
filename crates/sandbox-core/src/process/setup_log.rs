@@ -380,4 +380,44 @@ mod tests {
             "could not seal read-only path=/a error=EPERM"
         );
     }
+
+    /// An event whose line fits exactly is written whole, without the
+    /// ellipsis: only text that does not fit is cut.
+    #[test]
+    fn an_event_that_fits_exactly_is_not_cut() {
+        let fixed = "INFO\tt\t".len();
+        let text = "x".repeat(MAX_LINE - 1 - "...".len() - fixed);
+        let line = encode_line(Level::INFO, "t", &text);
+        let line = std::str::from_utf8(&line).expect("UTF-8");
+        assert_eq!(
+            decode_line(line.trim_end_matches('\n')),
+            Some((Level::INFO, "t", text.as_str()))
+        );
+        let over = encode_line(Level::INFO, "t", &format!("{text}y"));
+        assert!(over.ends_with(b"x...\n"));
+    }
+
+    /// A successful write is final: the line is written once, whatever
+    /// `errno` still holds from an earlier, unrelated failure (it is only
+    /// meaningful after a failed call). A repeated write would duplicate the
+    /// event, and on a full blocking pipe hang the setup.
+    #[test]
+    fn a_line_is_written_once_whatever_errno_held_before() {
+        use std::io::Read as _;
+        use std::os::fd::AsRawFd as _;
+        let (read, write) = log_pipe().expect("pipe");
+        // A full pipe answers EAGAIN instead of blocking the test.
+        nix::fcntl::fcntl(
+            write.as_raw_fd(),
+            nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK),
+        )
+        .expect("O_NONBLOCK");
+        // SAFETY: `__errno_location` points at this thread's errno.
+        unsafe { *libc::__errno_location() = libc::EINTR };
+        write_line(write.as_raw_fd(), b"INFO\tt\tonce\n");
+        drop(write);
+        let mut written = String::new();
+        std::fs::File::from(read).read_to_string(&mut written).expect("read the pipe");
+        assert_eq!(written, "INFO\tt\tonce\n");
+    }
 }
