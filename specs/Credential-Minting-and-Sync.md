@@ -739,8 +739,9 @@ device (or the same one) would write the account back. So `ah credentials remove
   with `tombstone: true`, `credential: null`, no `holder`, the account metadata
   (name, agent, aliases, kind; no secret) and `deleted_at` (RFC 3339, the
   removal time on the removing device); `last_refresh` is `deleted_at`. It is
-  sealed under the UMK like any object, so the relay sees ciphertext and cannot
-  tell a tombstone from a credential. A holder tombstone
+  sealed under the UMK like any object, so the relay sees ciphertext with no
+  tombstone flag, and only its length (payloads are not padded) can set a
+  tombstone apart from a credential. A holder tombstone
   ([Remote-LLM-Proxy.md](Remote-LLM-Proxy.md)) is a different tombstone (it has a
   `holder`, no `deleted_at`), and a removal never overwrites one: custody
   outranks a removal.

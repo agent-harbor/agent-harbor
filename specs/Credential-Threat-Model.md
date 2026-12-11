@@ -115,6 +115,14 @@ rotating it everywhere.
 8. **Relay integrity:** clients detect version rollback or deletion of vault
    objects (T6), object by object, against the versions the relay acknowledged
    (`ah_vault_sync_client::integrity` and `::floors`).
+   In format 2 the version, object id and tombstone flag a client
+   checks are bound into each object by its AEAD
+   ([object binding](Platform-Login-and-Credential-Sync.md#object-binding)), so
+   the relay cannot relabel an old ciphertext above the floor. Format 2 is not
+   yet used by `ah-vault`
+   ([issue](../issues/2026-12-10-vault-objects-are-sealed-and-synced-without-the-format-2-object-binding.org)):
+   until it is, vault objects are written in format 1, which binds none of
+   them.
    - **The floor.** A relay's versions only grow: a write must present the
      stored version plus one, and the relay has no route that deletes an
      object. So the version a relay acknowledged for an object (a put it stored
@@ -186,11 +194,11 @@ rotating it everywhere.
        pass trusts what the relay holds then. No device compares its floors
        with another device's; consistency across devices is an open design
        decision for the operator.
-     - _Versions are not authenticated._ The AEAD of a sealed object binds
-       neither its object id nor its version, so a relay can present an old
-       ciphertext under a version at or above the floor, or under another
-       object id, and no floor detects it (task
-       `1-ahsec-vault-aead-bind-id-version`).
+     - _Versions are not authenticated in format 1._ Until format 2 is wired
+       into `ah-vault`, the AEAD of a sealed object binds neither its object id
+       nor its version, so a relay can present an old ciphertext under a
+       version at or above the floor, or under another object id, and no floor
+       detects it.
      - _Pulling back._ A pull installs a copy listed above the local ledger
        version without comparing freshness, and the ledger version follows the
        relay the vault last synced with. Back on a relay after syncing with

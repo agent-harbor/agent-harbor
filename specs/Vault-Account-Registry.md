@@ -421,8 +421,10 @@ locked-vault push does not withhold because it never holds a login):
   `holder.since`, so the status of a former holder is ignored after a
   handover, and a status a former holder writes late cannot override the new
   holder's. `sequence` grows with each write of one custody; a reader never
-  installs a lower one (the relay's versions are not authenticated, the
-  sealed `sequence` is). One writer is a rule the enrolled devices follow,
+  installs a lower one (a relay version is authenticated only by the
+  [object binding](Platform-Login-and-Credential-Sync.md#object-binding) of
+  format 2, and even then is not fresh; the sealed `sequence` is always
+  authenticated). One writer is a rule the enrolled devices follow,
   not a cryptographic guarantee: every device holds the UMK and could seal
   the object, as it could any other. The vault's trust model is unchanged
   (an enrolled device is trusted); what the rule removes is conflicts.
@@ -488,7 +490,10 @@ result:
 The merged entry gets `revision = max + 1`. A device never installs an entry
 whose `revision` is lower than the highest it has recorded for that id (the
 sync ledger keeps it), so a relay that serves an old version (relay versions
-are not authenticated) cannot roll an entry back: a retire cannot be undone and
+are not authenticated in format 1, and the
+[object binding](Platform-Login-and-Credential-Sync.md#object-binding) of
+format 2 makes them authentic but not fresh) cannot roll an entry back: a
+retire cannot be undone and
 a handover cannot be reverted by replay. A re-add reads the removed entry's
 revision and continues from it.
 
