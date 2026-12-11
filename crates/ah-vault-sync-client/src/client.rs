@@ -335,6 +335,18 @@ impl VaultSyncClient {
         Ok(vault.read_sync_state()?.get(object_id).map(|s| s.version).unwrap_or(0))
     }
 
+    /// The version this device's ledger records as acknowledged by a relay
+    /// for an object (0 when none ever was). A relay can still hold a genuine
+    /// copy at any version up to it, so the device neither installs nor
+    /// stores a copy below it ([`Self::walk_counter`]).
+    fn acknowledged_version(vault: &Vault, object_id: &str) -> Result<u64> {
+        Ok(vault
+            .read_sync_state()?
+            .get(object_id)
+            .and_then(|s| s.synced_version)
+            .unwrap_or(0))
+    }
+
     /// Map a local object into a wire object (the tagged-envelope variant).
     fn to_wire(object: LocalObject) -> WireObject {
         match object {
@@ -872,17 +884,41 @@ impl VaultSyncClient {
                 continue;
             };
             let local_version = Self::local_version(vault, &id)?;
+            let local = Self::to_wire(local);
+
+            // A relay vault whose counter for the object is behind the version
+            // the ledger acknowledged (a relay vault new to this device, or one
+            // whose loss its user accepted) is walked up to that version first,
+            // so that the ledger never goes back and the older copies a relay
+            // can still hold stay below the floor (`walk_counter`).
+            let mut floor = self.floor(vault, &id)?;
+            let acknowledged = Self::acknowledged_version(vault, &id)?;
+            if floor.unwrap_or(0) < acknowledged {
+                let from = floor.unwrap_or(0) + 1;
+                match self.walk_counter(vault, &id, &local, from, acknowledged, report).await? {
+                    Walk::Reached if local_version <= acknowledged => {
+                        // Nothing written since: the walk stored it at the
+                        // acknowledged version, as the relay held it before.
+                        note(&mut report.pushed, &id);
+                        continue;
+                    }
+                    Walk::Reached => floor = self.floor(vault, &id)?,
+                    Walk::Conflict => {
+                        let floor = self.floor(vault, &id)?;
+                        self.resolve_conflict(vault, &id, floor, local, report).await?;
+                        continue;
+                    }
+                    Walk::Stopped => continue,
+                }
+            }
 
             // First attempt: the version after the one this relay last
             // acknowledged, over that one as the base (`put_slot`), so a copy
             // the relay holds that this device never saw is a conflict to
             // resolve, never overwritten. A format-2 copy is bound to that
             // version first (`copy_for_push`).
-            let floor = self.floor(vault, &id)?;
             let (target_version, base) = Self::put_slot(&id, local_version, floor)?;
-            let Some(wire) =
-                Self::copy_for_push(vault, &id, Self::to_wire(local), target_version, report)?
-            else {
+            let Some(wire) = Self::copy_for_push(vault, &id, local, target_version, report)? else {
                 continue;
             };
             Self::ensure_wire_object_matches("local object", &id, &wire)?;
@@ -914,6 +950,139 @@ impl VaultSyncClient {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Walk this relay vault's counter for `id` from `from` up to `to`: store
+    /// the device's current copy `local` at each version over the one below
+    /// it, re-bound to that version ([`Self::copy_for_push`]), and raise this
+    /// relay vault's floor of `id` to it, and nothing else: the ledger is
+    /// recorded by the push that follows. `to` is the version the ledger
+    /// acknowledged (`specs/Platform-Login-and-Credential-Sync.md` § "Object
+    /// binding", "What the binding does not stop"): a relay vault new to this
+    /// device, or one whose loss its user accepted, starts the object again
+    /// at version 1, and a push recorded there would lower the ledger and
+    /// leave the older genuine copies, bound at the versions above it,
+    /// installable. Every copy the walk stores carries the device's current
+    /// content.
+    ///
+    /// [`Walk::Conflict`] when the relay refused a step (it holds another
+    /// copy); [`Walk::Stopped`] when the relay acknowledged another version
+    /// (recorded), another pass of this vault acknowledged a newer one
+    /// meanwhile, or the copy is not pushed ([`Self::copy_for_push`] reported
+    /// why).
+    async fn walk_counter(
+        &self,
+        vault: &mut Vault,
+        id: &str,
+        local: &WireObject,
+        from: u64,
+        to: u64,
+        report: &mut SyncReport,
+    ) -> Result<Walk> {
+        if from > to {
+            return Ok(Walk::Reached);
+        }
+        tracing::info!(
+            target: integrity::ALERT_TARGET,
+            object = id,
+            from,
+            to,
+            relay = %self.relay,
+            "vault sync: storing the object at each version up to the one the ledger acknowledged, \
+             so the relay's counter does not start again below it"
+        );
+        for version in from..=to {
+            let requested = i64::try_from(version).map_err(|_| {
+                SyncError::Malformed(format!(
+                    "{id}: version {version} is beyond the relay's version range"
+                ))
+            })?;
+            let Some(copy) = Self::copy_for_push(vault, id, local.clone(), requested, report)?
+            else {
+                return Ok(Walk::Stopped);
+            };
+            let ciphertext = objectkind::encode(&copy)?;
+            match self
+                .transport
+                .put_object(id, ciphertext, requested, Some(requested - 1))
+                .await?
+            {
+                PutOutcome::Stored(resp) => {
+                    Self::ensure_stored_response_matches("put response", id, &resp.object_id)?;
+                    if integrity::record(
+                        report,
+                        integrity::misacknowledged_check(id, requested, resp.version),
+                    ) || !self.acknowledge(vault, id, version, |_| Ok(()))?
+                    {
+                        return Ok(Walk::Stopped);
+                    }
+                }
+                PutOutcome::Conflict(_) => return Ok(Walk::Conflict),
+            }
+        }
+        Ok(Walk::Reached)
+    }
+
+    /// Store the local copy of `id` at `from` or above the version the ledger
+    /// acknowledged, whichever is higher, while resolving a conflict: the
+    /// relay's counter is walked up to the acknowledged version first
+    /// ([`Self::walk_counter`]), and the copy is put above it, unless nothing
+    /// was written since (the walk stored it at the acknowledged version). A
+    /// step the relay refused, or a copy that is not pushed, leaves the object
+    /// to the next pass.
+    async fn store_above(
+        &self,
+        vault: &mut Vault,
+        id: &str,
+        local: &WireObject,
+        from: u64,
+        report: &mut SyncReport,
+    ) -> Result<()> {
+        let acknowledged = Self::acknowledged_version(vault, id)?;
+        if from <= acknowledged {
+            if self.walk_counter(vault, id, local, from, acknowledged, report).await?
+                != Walk::Reached
+            {
+                return Ok(());
+            }
+            if Self::local_version(vault, id)? <= acknowledged {
+                note(&mut report.pushed, id);
+                return Ok(());
+            }
+        }
+        let at = from.max(acknowledged + 1);
+        let (Ok(version), Ok(base)) = (i64::try_from(at), i64::try_from(at - 1)) else {
+            return Err(SyncError::Malformed(format!(
+                "{id}: version {at} is beyond the relay's version range"
+            )));
+        };
+        let floor = self.floor(vault, id)?;
+        self.put_resolved(vault, id, floor, local, version, base, report).await?;
+        Ok(())
+    }
+
+    /// Take `plaintext`, the content of a personal remote copy that won a
+    /// conflict below the version the ledger acknowledged, as a local write
+    /// of `id` (sealed afresh, bound at the ledger's next version), and store
+    /// it above the acknowledged version ([`Self::store_above`]): the content
+    /// wins, and the remote copy's version never becomes the device's.
+    async fn take_content_above(
+        &self,
+        vault: &mut Vault,
+        id: &str,
+        plaintext: &[u8],
+        from: u64,
+        report: &mut SyncReport,
+    ) -> Result<()> {
+        vault.seal_personal_with_id(id, plaintext)?;
+        let Some(sealed) = vault.read_object(id)? else {
+            return Err(SyncError::Malformed(format!(
+                "{id}: the content taken from the relay was not stored"
+            )));
+        };
+        self.store_above(vault, id, &Self::to_wire(sealed), from, report).await?;
+        note(&mut report.pulled, id);
         Ok(())
     }
 
@@ -985,7 +1154,8 @@ impl VaultSyncClient {
             if integrity::record(report, integrity::presented_violation(id, floor, None)) {
                 return Ok(());
             }
-            self.put_resolved(vault, id, floor, &local_object, 1, 0, report).await?;
+            // Never below the version the ledger acknowledged.
+            self.store_above(vault, id, &local_object, 1, report).await?;
             return Ok(());
         };
 
@@ -998,6 +1168,18 @@ impl VaultSyncClient {
         ) {
             return Ok(());
         }
+        // A remote copy below the version the ledger acknowledged for the
+        // object, on a relay vault without that floor: a relay vault new to
+        // this device, one whose loss its user accepted, or one whose counter
+        // the ledger left behind while the vault synced with another relay.
+        // Its version never becomes the device's, since the ledger never goes
+        // back (a relay can still hold genuine copies up to it): the conflict
+        // is resolved on the content, a remote copy that wins it is taken as a
+        // local write, and the result is stored above the acknowledged
+        // version ([`Self::store_above`]).
+        let acknowledged = Self::acknowledged_version(vault, id)?;
+        let below = u64::try_from(remote.version).map_or(true, |version| version < acknowledged);
+        let above_remote = u64::try_from(remote.version).map_or(1, |version| version + 1);
         let remote_object = objectkind::decode(&remote.ciphertext)?;
         Self::ensure_wire_object_matches("remote object body", id, &remote_object)?;
         // The relay's tag never changes the kind of the object this device
@@ -1035,6 +1217,10 @@ impl VaultSyncClient {
                     // A tampered/unauthorized remote shared version cannot win a
                     // conflict: keep the local copy authoritative by re-pushing it.
                     report.rejected.push(id.to_string());
+                    if below {
+                        self.store_above(vault, id, &local_object, above_remote, report).await?;
+                        return Ok(());
+                    }
                     let next = remote.version + 1;
                     self.put_resolved(
                         vault,
@@ -1057,6 +1243,10 @@ impl VaultSyncClient {
         // push nothing. Re-pushing it at the next version would only make
         // every other host pull it and bump it again.
         if local_plain == remote_plain {
+            if below {
+                self.store_above(vault, id, &local_object, above_remote, report).await?;
+                return Ok(());
+            }
             // Dropped when another pass recorded a newer acknowledgement
             // meanwhile: unchanged either way.
             self.install_served(vault, &served, floor, remote.version)?;
@@ -1068,6 +1258,11 @@ impl VaultSyncClient {
             match merger.on_conflict(id, &local_plain, &remote_plain) {
                 ConflictDecision::Default => {}
                 ConflictDecision::TakeRemote => {
+                    if below {
+                        return self
+                            .take_content_above(vault, id, &remote_plain, above_remote, report)
+                            .await;
+                    }
                     if self.install_served(vault, &served, floor, remote.version)? {
                         report.pulled.push(id.to_string());
                     }
@@ -1080,8 +1275,13 @@ impl VaultSyncClient {
                             "{id}: the merged object was not stored"
                         )));
                     };
-                    let next = remote.version + 1;
                     let merged_object = Self::to_wire(sealed);
+                    if below {
+                        self.store_above(vault, id, &merged_object, above_remote, report).await?;
+                        report.merged.push(id.to_string());
+                        return Ok(());
+                    }
+                    let next = remote.version + 1;
                     if let Some(detail) = self
                         .put_resolved(
                             vault,
@@ -1110,6 +1310,13 @@ impl VaultSyncClient {
         let remote_cand = Candidate::new(remote_plain, None);
 
         match resolve(&local_cand, &remote_cand) {
+            Winner::Local if below => {
+                self.store_above(vault, id, &local_object, above_remote, report).await?;
+            }
+            Winner::Remote if below && matches!(served, Served::Opened(_)) => {
+                let remote_plain = remote_cand.plaintext.clone();
+                self.take_content_above(vault, id, &remote_plain, above_remote, report).await?;
+            }
             Winner::Local => {
                 // Re-push local at remote_version + 1 (the platform's next slot).
                 let next = remote.version + 1;
@@ -1654,6 +1861,17 @@ enum Served {
     Opened(PulledObject),
     /// An object installed as it came ([`VaultSyncClient::install`]).
     AsItCame(WireObject),
+}
+
+/// How far [`VaultSyncClient::walk_counter`] took a relay vault's counter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Walk {
+    /// The relay stored the copy at every version of the walk.
+    Reached,
+    /// The relay refused a step: it holds another copy of the object.
+    Conflict,
+    /// The walk stopped, with the reason recorded or left to the next pass.
+    Stopped,
 }
 
 /// A copy a pull fetched and checked against the floors and the listing

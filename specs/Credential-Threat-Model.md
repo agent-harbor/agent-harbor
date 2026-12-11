@@ -161,6 +161,12 @@ rotating it everywhere.
      floors at that relay vault are dropped under the store's lock, and the
      next pass reconciles them: the local copy is uploaded again, or the
      relay's copy wins the conflict resolution. No sync pass drops a floor.
+     The ledger never goes back: the upload walks the relay's counter back up
+     to the version the ledger acknowledged, storing the current copy at each
+     version, before it records anything, and a relay copy below that version
+     wins only on its content, taken as a local write and stored above it. So
+     the older genuine copies a relay kept or restored end below the new
+     floor ([which version is bound](Platform-Login-and-Credential-Sync.md#object-binding)).
    - **The key is the configuration.** Floors are kept per **configured relay
      vault**: the server origin and the vault the client's local configuration
      names (by default the tenant the transport is configured to send). Token
@@ -187,7 +193,9 @@ rotating it everywhere.
      vault synced with another relay, a push back on the first one whose base
      is older than what that relay holds now is refused as stale (`409`) and
      goes through conflict resolution, so it never overwrites another device's
-     newer copy. In format 2 the copy a put sends is bound to the version it
+     newer copy; a relay vault whose floor is below the version the ledger
+     acknowledged is walked up to it first, as after an accepted loss. In
+     format 2 the copy a put sends is bound to the version it
      asks for: a copy whose file records another version is re-bound to it
      first, without its plaintext
      ([which version is bound](Platform-Login-and-Credential-Sync.md#object-binding)).

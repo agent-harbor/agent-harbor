@@ -494,10 +494,11 @@ async fn test_an_unchanged_object_is_not_pushed_again() {
     // it at version 2 is a relay deletion (Credential-Threat-Model control
     // 8): the pass refuses it with an alert and uploads nothing, until the
     // user accepts the loss. Then it is pushed again, although it has not
-    // changed here, in one request: a put presents the version after the one
-    // this relay last acknowledged, and after the accepted loss it
-    // acknowledged none, so the put is version 1 on base 0, which the empty
-    // relay stores.
+    // changed here, once: after the accepted loss this relay acknowledged no
+    // version, so the push walks the relay's counter back up to the version
+    // the ledger acknowledged (2), one put per version (1 on base 0, then 2
+    // on base 1), and records nothing below it: the ledger never goes back
+    // (Platform-Login-and-Credential-Sync.md, "The ledger never goes back").
     mock.state.objects.lock().expect("lock").clear();
     let refused = client
         .sync_once(&mut vault, SyncDirection::Both)
@@ -525,12 +526,16 @@ async fn test_an_unchanged_object_is_not_pushed_again() {
         .expect("pass after the accepted reset");
     assert_eq!(
         mock.puts(),
-        3,
-        "the platform's missing object is pushed once"
+        4,
+        "the platform's missing object is pushed once, at each version up to 2"
     );
-    assert_eq!(platform_version(&mock, &id), 1, "and stored again");
+    assert_eq!(
+        platform_version(&mock, &id),
+        2,
+        "and stored again at the acknowledged version"
+    );
     client.sync_once(&mut vault, SyncDirection::Both).await.expect("quiet pass");
-    assert_eq!(mock.puts(), 3, "and then left alone");
+    assert_eq!(mock.puts(), 4, "and then left alone");
     mock.stop().await;
 }
 

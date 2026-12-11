@@ -560,11 +560,20 @@ async fn an_accepted_relay_loss_is_uploaded_again() {
     let report = report.expect("the accepted loss is synced");
     assert!(report.pushed.contains(&object()), "{report:?}");
     assert!(report.relay_integrity.is_empty(), "{report:?}");
-    assert_eq!(relay.get(&object()).map(|(version, _)| version), Some(1));
+    // The relay's counter is walked back up to the version the ledger
+    // acknowledged (stored at 1, then 2), never restarted below it: a push
+    // recorded at 1 would lower the ledger and leave the older copies the
+    // relay may still hold at 2 installable.
+    assert_eq!(relay.get(&object()).map(|(version, _)| version), Some(2));
     assert_eq!(
         device.local(&object()),
-        ("second".to_string(), 1, Some(1)),
-        "the relay's new version is the floor"
+        ("second".to_string(), 2, Some(2)),
+        "the ledger never goes back"
+    );
+    assert_eq!(
+        device.floor(&object()),
+        Some(2),
+        "the floor is the walked version"
     );
     let puts = relay.puts();
     let quiet = device.sync(SyncDirection::Both).await.expect("a quiet pass");
@@ -730,7 +739,9 @@ async fn a_push_after_switching_back_never_overwrites_a_newer_copy() {
         );
         device.sync(SyncDirection::Both).await.expect("a pass on relay B");
     }
-    assert_eq!(device.local(&object()), ("on-b-03".to_string(), 4, Some(4)));
+    // Relay B's counter was first walked up to the version the ledger
+    // acknowledged on relay A (2), then each change was stored above it.
+    assert_eq!(device.local(&object()), ("on-b-03".to_string(), 5, Some(5)));
 
     // Meanwhile the other device puts a fresher copy on relay A, version 3:
     // the version after the device's ledger version 4 is not free there.
@@ -746,18 +757,25 @@ async fn a_push_after_switching_back_never_overwrites_a_newer_copy() {
     let back = device.sync(SyncDirection::Both).await;
     log.line(format!("pass back on relay A: {back:?}"));
     let back = back.expect("a pass back on relay A");
-    assert_eq!(
-        relay_a.get(&object()),
-        Some(newer),
-        "the newer copy on relay A is not overwritten"
-    );
     assert!(
         back.conflicts.contains(&object()),
         "the stale put goes through conflict resolution: {back:?}"
     );
+    // The fresher copy wins on its content. Its version (3) is below the one
+    // the ledger acknowledged (5, on relay B), so it never becomes the
+    // device's: the content is taken as a local write and stored above it.
     assert_eq!(
         device.local(&object()),
-        ("newer-on-a".to_string(), 3, Some(3)),
-        "the fresher copy won the conflict"
+        ("newer-on-a".to_string(), 6, Some(6)),
+        "the fresher copy won the conflict, above the acknowledged version"
+    );
+    let (version, _) = relay_a.get(&object()).expect("stored");
+    assert_eq!(version, 6);
+    assert_ne!(relay_a.get(&object()), Some(newer));
+    other_device.sync(SyncDirection::Pull).await.expect("the other device pulls");
+    assert_eq!(
+        other_device.local(&object()).0,
+        "newer-on-a",
+        "the newer content on relay A is not overwritten by the stale one"
     );
 }

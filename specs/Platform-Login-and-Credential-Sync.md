@@ -511,6 +511,24 @@ relay stores is bound to the version that relay stores it at:
   then records the version in the ledger and as the floor. The file's version
   can thus drop to the presented one (the device wrote the object twice since
   the last acknowledgement), never below the acknowledged one.
+- **The ledger never goes back.** A relay vault whose floor of the object is
+  below the version the ledger acknowledged (one new to this device, one whose
+  loss its user accepted, or one whose counter the ledger left behind while the
+  vault synced with another relay) would store the push at a version the
+  ledger already acknowledged, and genuine copies bound at the versions up to
+  it can still exist: the relay kept them, restored them from a backup, or
+  copied them from another relay. So the push first walks that relay's counter
+  up: it stores the current copy at each version from the floor + 1 to the
+  acknowledged one, each re-bound to its version, and raises only the floor.
+  Then it pushes as above, above the acknowledged version, or stops there when
+  nothing was written since. Every copy the walk stores carries the current
+  content, the ledger never records a version below the acknowledged one, and
+  the older copies end below the floor. A push conflict whose remote copy is
+  below the acknowledged version is resolved on the content alone: a remote
+  copy that wins is taken as a local write (sealed afresh), and the result is
+  stored above the acknowledged version in the same way, so a remote copy's
+  version never becomes the device's. Shared objects keep the relay's version
+  (they are in format 1).
 - A pull installs a copy at the version it opened under: the version the
   listing names (below).
 
@@ -554,9 +572,9 @@ never from the object it is served:
   that fetches an object without a listing, to compare a copy and not to
   install it, takes the version of the fetch's answer, and refuses 0 and a
   version below the object's floor at that relay. A relay's versions count its
-  own writes, so a relay's version is compared only with what that relay
-  acknowledged (its floor), never with the ledger's version, which can follow
-  another relay's counter (control 8). For an object in
+  own writes, so a reader compares a relay's version only with what that relay
+  acknowledged (its floor), not with the ledger's version, which can be ahead of
+  that relay's counter until a push walks it up (control 8). For an object in
   `vault/objects/`, the version its file records; a file that records a
   version below the one the ledger acknowledged for the object is an older
   copy, and is refused;
@@ -597,10 +615,13 @@ fresh:
   `409`. Both open at that version, so the relay can serve the refused one (a
   live write refused over a deletion brings the account back), and a device
   that installed one never pulls the other, since it skips a version it holds.
-- The store takes a write at version 1 for an object it does not hold. A
-  client writes an object at version 1 only if its ledger has never held it,
-  or after its user has accepted that the relay lost it: a write at version 1
-  of an object the ledger holds would lower its version.
+- The store takes a write at version 1 for an object it does not hold, and a
+  relay that lost an object, or a relay new to the vault, starts its counter
+  again there. A client stores an object below the version its ledger
+  acknowledged only to walk the counter back up with the current content (the
+  ledger never goes back, above), and installs nothing below it. The cost is a
+  put per version walked, once, and a write another device stored there in
+  between is kept only by its content, when it wins the conflict.
 - The payload length is not hidden, so the relay can tell a deletion from a
   credential and withhold just the deletions.
 - A device that has not migrated a vault opens format-1 objects, which bind

@@ -768,3 +768,81 @@ async fn a_lagging_device_certifies_nothing_a_relay_fed_it() {
     );
     assert_eq!(relay.puts(), puts, "B still pushed nothing");
 }
+
+/// **A relay loss never lowers the ledger.** A migrated device pushes its
+/// object at 1, 2 and 3; the relay loses it, and the device's user accepts
+/// the loss. The next push walks the relay's counter back up to 3 (each copy
+/// re-bound to its version, each with the current content), so the ledger
+/// stays at 3 and the floor returns to 3: the old genuine copy of version 2,
+/// bound at 2, which the relay kept, is then below the floor and refused.
+/// Before, the push restored the copy at version 1 and lowered the ledger to
+/// 1, and that old copy installed. A relay restored from a backup that holds
+/// the old copy of 2 meets the next push in a conflict: the old copy is not
+/// installed, and the device's newer copy is stored above the acknowledged
+/// version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relay_loss_never_lowers_the_ledger() {
+    let log = TestLog::new("a_relay_loss_never_lowers_the_ledger");
+    let (url, relay) = start_relay().await;
+    let mut device = Device::new(&url);
+    device.seal_refreshed(&object(), "first", "2026-01-01T00:00:00Z");
+    device.vault.migrate_to_format_2().expect("the migration step");
+    ok(device.sync(SyncDirection::Push).await);
+    device.seal_refreshed(&object(), "second", "2026-02-01T00:00:00Z");
+    ok(device.sync(SyncDirection::Push).await);
+    let (two, old_two) = relay.get(&object()).expect("stored");
+    assert_eq!(two, 2);
+    device.seal_refreshed(&object(), "third", "2026-03-01T00:00:00Z");
+    ok(device.sync(SyncDirection::Push).await);
+    assert_eq!(device.local(&object()), ("third".to_string(), 3, Some(3)));
+
+    relay.remove(&object());
+    let report = alerted(device.sync(SyncDirection::Both).await);
+    assert_eq!(report.relay_integrity, vec![missing(3)]);
+    device
+        .client
+        .accept_relay_loss(&device.vault, &[object()])
+        .expect("accept the loss");
+
+    let report = ok(device.sync(SyncDirection::Both).await);
+    log.line(format!("pass after the accepted loss: {report:?}"));
+    assert_eq!(report.pushed, vec![object()]);
+    assert!(report.relay_integrity.is_empty(), "{report:?}");
+    assert_eq!(
+        device.local(&object()),
+        ("third".to_string(), 3, Some(3)),
+        "the ledger never goes back"
+    );
+    assert_eq!(device.floor(&object()), Some(3));
+    let (version, hex) = relay.get(&object()).expect("stored");
+    assert_eq!((version, relay_copy(&hex).bound_version), (3, Some(3)));
+
+    relay.set(&object(), 2, &old_two);
+    let report = alerted(device.sync(SyncDirection::Pull).await);
+    log.line(format!("the old copy of 2 served after it: {report:?}"));
+    assert_eq!(report.relay_integrity, vec![rollback(3, 2)]);
+    assert!(report.pulled.is_empty(), "{report:?}");
+    assert_eq!(device.local(&object()), ("third".to_string(), 3, Some(3)));
+
+    device
+        .client
+        .accept_relay_loss(&device.vault, &[object()])
+        .expect("accept the relay as restored");
+    device.seal_refreshed(&object(), "fourth", "2026-04-01T00:00:00Z");
+    let report = ok(device.sync(SyncDirection::Both).await);
+    log.line(format!("pass over the restored backup: {report:?}"));
+    assert!(
+        report.pulled.is_empty(),
+        "the old copy is not installed: {report:?}"
+    );
+    assert_eq!(report.pushed, vec![object()]);
+    assert_eq!(device.local(&object()), ("fourth".to_string(), 4, Some(4)));
+    assert_eq!(device.floor(&object()), Some(4));
+    let (version, hex) = relay.get(&object()).expect("stored");
+    assert_eq!((version, relay_copy(&hex).bound_version), (4, Some(4)));
+
+    relay.set(&object(), 3, &old_two);
+    let report = alerted(device.sync(SyncDirection::Pull).await);
+    assert_eq!(report.relay_integrity, vec![rollback(4, 3)]);
+    assert_eq!(device.local(&object()), ("fourth".to_string(), 4, Some(4)));
+}
