@@ -2,11 +2,11 @@
 
 * Issue
   :PROPERTIES:
-  :status: resolved
+  :status: open (awaiting a macOS run)
   :recorded: 2026-12-10
-  :resolved: 2026-12-10
+  :updated: 2026-12-11
   :observed_in: agent-harbor agents ae97cc910 (tm-ah-sandbox unconfirmed lead "FUSE teardown and readiness timeouts"); reproduced as root in tests
-  :area: crates/ah-fs-snapshots-daemon/src/fuse_manager.rs (wait_for_control ~1617/1634, try_unmount ~1726-1745, lazy_unmount_and_remove)
+  :area: crates/ah-fs-snapshots-daemon/src/fuse_manager.rs (wait_for_control ~1617/1634, try_unmount ~1726-1745, lazy_unmount_and_remove); server.rs and operations.rs (UnmountAgentHarborFsFuse, UnmountAgentHarborFsInterpose)
   :severity: high (a caller of the root daemon can have it unmount mounts it does not own)
   :END:
 
@@ -61,7 +61,72 @@
   and pass with the fix; making the AgentHarborFS predicate accept any
   mount fails three of the four again.
 
-  Not changed: macOS (~umount~/~diskutil~ on a ~statfs~ probe); the
-  ~UnmountAgentHarborFsFuse~ request itself is still not authorised against
-  the peer (any client may ask to unmount any mount point the daemon
-  manages).
+  This first fix (7cd4706940) covered Linux only. Review found two more
+  ways in, below; an earlier report called the lead resolved while they
+  were open, which was wrong.
+
+* Observed later (review of 9a3f9fc68a)
+
+  - *Unauthorised teardown requests.* ~UnmountAgentHarborFsFuse~ and
+    ~UnmountAgentHarborFsInterpose~ reached the managers with no identity
+    check. Any peer of the socket could stop another user's FUSE host or
+    interpose session by naming its mount point or socket, or stop every
+    user's at once with the unaddressed request an older client sends.
+  - *macOS teardown.* A root daemon probed the mount point with ~statfs~ and
+    ~canonicalize~ (both follow symbolic links) and then ran ~umount <path>~
+    and ~diskutil unmount <path>~ as root, which resolve the caller's path
+    again. A caller who swaps a component of the path for a symbolic link
+    gets root to unmount the mount the link names.
+
+* Fix and test (2026-12-11)
+
+  - *Teardown authority.* Each FUSE host and interpose session already
+    records the uid it was started for (its request's ~uid~, which the
+    dispatcher matched against the peer before starting it). The new
+    ~TeardownAuthority~ (~teardown_authority.rs~) lets only that uid, root,
+    or the daemon itself stop it. The dispatcher derives the authority from
+    the peer's credentials (~server::teardown_authority~; a peer whose
+    credentials are unknown acts only for the daemon's own euid, never with
+    root's reach). ~AgentHarborFsFuseManager::unmount_as~ refuses a mount
+    point it started no host at and a host of another uid, and an
+    unaddressed request stops only the requester's hosts;
+    ~AgentHarborFsInterposeManager::unmount_as~ / ~unmount_session~ do the
+    same for sessions. A session that is no longer running still unmounts
+    without error, as before.
+  - *macOS teardown* (~fuse_manager/macos_teardown.rs~). A root daemon
+    opens the mount point's parent once and works through that descriptor:
+    ~fstatat(…, AT_SYMLINK_NOFOLLOW)~ refuses a symbolic link and finds the
+    mounted file system's device; ~getfsstat(2)~ with ~MNT_NOWAIT~ names that
+    file system, and anything but an AgentHarborFS FUSE mount is refused;
+    the unmount runs in a short-lived child that ~fchdir~-s to the
+    descriptor, re-checks the component, and calls ~unmount(2)~ on the single
+    component. An unprivileged daemon keeps ~umount~/~diskutil~, which can do
+    no more than its own user. The remaining window is between the child's
+    last check and ~unmount(2)~, and needs the host's mount to disappear in
+    that instant, which on macOS only root can cause.
+
+  Tests:
+  - ~server::security_regression_tests::teardown_requests_stop_only_the_requesters_own_sessions~
+    (records owned by uid 4243; uid 4242 is refused for the named host, for
+    an arbitrary path and for the named session, and its unaddressed
+    requests stop nothing of 4243's; the owner and root may stop them).
+    Against the old dispatcher (base code plus only the test scaffolding) it
+    fails: "FUSE unmount of another uid's host: was not refused (answered
+    Success([]))". Three mutations each fail it once: the FUSE manager
+    ignoring the host's owner, the FUSE manager answering success for an
+    unknown mount point, and the interpose manager stopping every session
+    for an unaddressed request.
+  - ~teardown_authority::tests::only_the_owner_or_root_may_stop_a_host~.
+  - macOS only: ~macos_teardown::tests~ (a symbolic link is refused, an
+    ordinary directory has nothing mounted, a missing one is nothing to
+    unmount). The module type-checks and passes clippy with warnings denied
+    for ~aarch64-apple-darwin~; no test of it has run on macOS.
+
+* What remains
+
+  - Run ~cargo test -p ah-fs-snapshots-daemon --lib macos_teardown~ and a
+    FUSE mount/unmount on a Mac (macFUSE, and FUSE-T, whose mount source
+    this check has not seen), then close this record.
+  - Not changed: the status requests (~StatusAgentHarborFsFuse~,
+    ~StatusAgentHarborFsInterpose~) still answer for any user's host or
+    session, which discloses its paths and pid but stops nothing.

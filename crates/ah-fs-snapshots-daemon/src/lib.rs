@@ -22,6 +22,8 @@ pub mod replacement;
 pub mod server;
 #[cfg(unix)]
 mod supervisor_process;
+#[cfg(unix)]
+pub mod teardown_authority;
 pub mod types;
 
 #[cfg(all(test, unix))]

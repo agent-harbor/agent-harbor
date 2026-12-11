@@ -611,19 +611,30 @@ pub async fn handle_mount_agentharborfs_interpose(
 }
 
 /// `socket` names the session by its socket path (the request's payload);
-/// empty unmounts every session, as an older client's request meant.
+/// empty unmounts every session `authority` may stop, as an older client's
+/// request meant. A session started for another uid is refused unless the
+/// peer is root ([`crate::teardown_authority::TeardownAuthority`]).
 pub async fn handle_unmount_agentharborfs_interpose(
     manager: &AgentHarborFsInterposeManager,
     socket: &[u8],
+    authority: crate::teardown_authority::TeardownAuthority,
 ) -> Response {
     let result = if socket.is_empty() {
-        manager.unmount().await
+        manager.unmount_as(authority).await
     } else {
-        manager.unmount_session(&interpose_socket_path(socket)).await
+        manager.unmount_session(&interpose_socket_path(socket), authority).await
     };
     match result {
         Ok(()) => Response::success(),
-        Err(err) => Response::error(err.to_string()),
+        Err(err) => {
+            if matches!(
+                err,
+                crate::interpose_manager::InterposeError::UnmountRefused(_)
+            ) {
+                warn!(operation = "handle_unmount_agentharborfs_interpose_refused", authority = ?authority, error = %err, "Refused an interpose unmount the requester may not make");
+            }
+            Response::error(err.to_string())
+        }
     }
 }
 
@@ -645,17 +656,22 @@ fn interpose_socket_path(bytes: &[u8]) -> std::path::PathBuf {
     std::path::PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
 }
 
+/// Stop the FUSE host at `mount_point` (every host `authority` may stop when
+/// empty) for a peer holding `authority`; see
+/// [`AgentHarborFsFuseManager::unmount_as`].
 pub async fn handle_unmount_agentharborfs_fuse(
     manager: &AgentHarborFsFuseManager,
     mount_point: &[u8],
+    authority: crate::teardown_authority::TeardownAuthority,
 ) -> Response {
     debug!(
         operation = "handle_unmount_agentharborfs_fuse",
         mount_point = ?String::from_utf8_lossy(mount_point),
+        authority = ?authority,
         "Handling FUSE unmount request"
     );
 
-    match manager.unmount(mount_point).await {
+    match manager.unmount_as(mount_point, authority).await {
         Ok(()) => {
             debug!(
                 operation = "handle_unmount_agentharborfs_fuse_success",
@@ -664,7 +680,11 @@ pub async fn handle_unmount_agentharborfs_fuse(
             Response::success()
         }
         Err(err) => {
-            debug!(operation = "handle_unmount_agentharborfs_fuse_error", error = %err, "FUSE unmount request failed");
+            if matches!(err, crate::fuse_manager::FuseError::UnmountRefused(_)) {
+                warn!(operation = "handle_unmount_agentharborfs_fuse_refused", authority = ?authority, error = %err, "Refused a FUSE unmount the requester may not make");
+            } else {
+                debug!(operation = "handle_unmount_agentharborfs_fuse_error", error = %err, "FUSE unmount request failed");
+            }
             Response::error(err.to_string())
         }
     }

@@ -13,6 +13,7 @@ use crate::operations::{
     handle_zfs_list_snapshots, handle_zfs_renew_lease, handle_zfs_snapshot_owned,
     handle_zfs_unmount_exact, handle_zfs_unmount_owned,
 };
+use crate::teardown_authority::TeardownAuthority;
 use crate::types::{
     AgentHarborFsFuseMountRequest, AgentHarborFsInterposeMountHints,
     AgentHarborFsInterposeMountRequest, Request, Response,
@@ -523,6 +524,22 @@ fn refuse_unauthorized_identity(
         "Rejected request naming an identity the peer does not hold"
     );
     Some(Response::error(msg))
+}
+
+/// The authority a teardown request from `peer_cred` carries over the FUSE
+/// hosts and interpose sessions the daemon started ([`TeardownAuthority`]).
+///
+/// A root peer may stop any of them; any other peer only those started for
+/// its own uid. A peer whose credentials the socket did not report acts, as in
+/// [`authorize_requested_identity`], only for the daemon's own euid, and never
+/// with root's reach even when the daemon runs as root.
+pub(crate) fn teardown_authority(peer_cred: Option<PeerCred>) -> TeardownAuthority {
+    match peer_cred {
+        Some(peer) if peer.uid == 0 => TeardownAuthority::Any,
+        Some(peer) => TeardownAuthority::Owner(peer.uid),
+        // SAFETY: geteuid() has no preconditions and cannot fail.
+        None => TeardownAuthority::Owner(unsafe { libc::geteuid() }),
+    }
 }
 
 /// Confirm the daemon can actually assume `requested_uid` for a `RunElevated`
@@ -2379,7 +2396,11 @@ impl DaemonState {
                 self.handle_mount_agentharborfs_fuse(req, &session_id).await
             }
             Request::UnmountAgentHarborFsFuse(mount_point) => {
-                self.handle_unmount_agentharborfs_fuse(&mount_point).await
+                // SECURITY: only the uid a host was mounted for, or root, may
+                // stop it, by the manager's own records rather than by the
+                // path the request names (`TeardownAuthority`).
+                self.handle_unmount_agentharborfs_fuse(&mount_point, teardown_authority(peer_cred))
+                    .await
             }
             Request::StatusAgentHarborFsFuse(mount_point) => {
                 self.handle_status_agentharborfs_fuse(&mount_point).await
@@ -2425,7 +2446,10 @@ impl DaemonState {
                 .await
             }
             Request::UnmountAgentHarborFsInterpose(socket) => {
-                self.handle_unmount_agentharborfs_interpose(&socket).await
+                // SECURITY: as for FUSE hosts, only the uid a session was
+                // started for, or root, may stop it (`TeardownAuthority`).
+                self.handle_unmount_agentharborfs_interpose(&socket, teardown_authority(peer_cred))
+                    .await
             }
             Request::StatusAgentHarborFsInterpose(socket) => {
                 self.handle_status_agentharborfs_interpose(&socket).await
@@ -2594,8 +2618,12 @@ impl DaemonState {
         handle_mount_agentharborfs_fuse(self.fuse_manager(), request, session_id).await
     }
 
-    async fn handle_unmount_agentharborfs_fuse(&self, mount_point: &[u8]) -> Response {
-        handle_unmount_agentharborfs_fuse(self.fuse_manager(), mount_point).await
+    async fn handle_unmount_agentharborfs_fuse(
+        &self,
+        mount_point: &[u8],
+        authority: TeardownAuthority,
+    ) -> Response {
+        handle_unmount_agentharborfs_fuse(self.fuse_manager(), mount_point, authority).await
     }
 
     async fn handle_status_agentharborfs_fuse(&self, mount_point: &[u8]) -> Response {
@@ -2634,8 +2662,12 @@ impl DaemonState {
         }
     }
 
-    async fn handle_unmount_agentharborfs_interpose(&self, socket: &[u8]) -> Response {
-        handle_unmount_agentharborfs_interpose(self.interpose_manager(), socket).await
+    async fn handle_unmount_agentharborfs_interpose(
+        &self,
+        socket: &[u8],
+        authority: TeardownAuthority,
+    ) -> Response {
+        handle_unmount_agentharborfs_interpose(self.interpose_manager(), socket, authority).await
     }
 
     async fn handle_status_agentharborfs_interpose(&self, socket: &[u8]) -> Response {
@@ -6241,6 +6273,195 @@ exit 99
                 log_path.display()
             );
         }
+    }
+
+    /// The uid the teardown tests start their host and session records for.
+    const OWNER_UID: u32 = 4243;
+
+    fn fuse_record_spec(mount_point: &Path, uid: u32) -> AgentHarborFsFuseMountRequest {
+        AgentHarborFsFuseMountRequest {
+            mount_point: mount_point.to_string_lossy().into_owned().into_bytes(),
+            uid,
+            gid: uid,
+            allow_other: false,
+            allow_root: false,
+            auto_unmount: true,
+            writeback_cache: false,
+            mount_timeout_ms: 500,
+            backstore: crate::types::AgentHarborFsFuseBackstore::InMemory(Vec::new()),
+            materialization_mode: Default::default(),
+        }
+    }
+
+    fn expect_teardown_refusal(response: Response, what: &str, log_path: &Path) {
+        let Response::Error(message) = response else {
+            panic!(
+                "{what}: was not refused (answered {response:?}); log={}",
+                log_path.display()
+            );
+        };
+        let message = String::from_utf8_lossy(&message);
+        assert!(
+            message.contains("unmount refused"),
+            "{what}: failed, but not because the teardown was refused: {message}; log={}",
+            log_path.display()
+        );
+    }
+
+    fn expect_teardown_success(response: Response, what: &str, log_path: &Path) {
+        assert!(
+            matches!(response, Response::Success(_)),
+            "{what}: answered {response:?}; log={}",
+            log_path.display()
+        );
+    }
+
+    /// SECURITY: a teardown request stops only the FUSE hosts and interpose
+    /// sessions that the daemon's own records say were started for the
+    /// requesting peer's uid; root may stop any. Another peer's request,
+    /// whether it names the mount point or socket or names none (an older
+    /// client's "every session"), stops nothing of the owner's, and a FUSE
+    /// mount point the daemon started no host at is refused.
+    #[tokio::test]
+    async fn teardown_requests_stop_only_the_requesters_own_sessions() {
+        let log_path = write_zfs_security_test_log(
+            "teardown-requests-stop-only-the-requesters-own-sessions",
+            "UnmountAgentHarborFsFuse and UnmountAgentHarborFsInterpose from an unprivileged \
+             peer must stop only what was started for its uid, refuse a named host or session \
+             started for another uid, and refuse a FUSE mount point no host was started at.\n",
+        );
+        let _failure_log = FailureLog(log_path.clone());
+        let temp = tempdir().expect("tempdir for host records");
+        let state = state_with_allowlist(vec![], vec![], true);
+        let owner = Some(PeerCred::new(OWNER_UID, OWNER_UID));
+        let root = Some(PeerCred::new(0, 0));
+        let send = |request: Request, peer: Option<PeerCred>| {
+            state.process_request(
+                request,
+                "teardown-authority".to_string(),
+                Vec::new(),
+                ActiveSessions::new(),
+                peer,
+            )
+        };
+
+        // FUSE hosts started for OWNER_UID.
+        let owner_mount = temp.path().join("owner-mnt");
+        let owner_mount_bytes = owner_mount.to_string_lossy().into_owned().into_bytes();
+        let second_mount = temp.path().join("second-mnt");
+        let second_mount_bytes = second_mount.to_string_lossy().into_owned().into_bytes();
+        for (mount, runtime) in [(&owner_mount, "fuse-a"), (&second_mount, "fuse-b")] {
+            state
+                .fuse_manager()
+                .register_idle_host_for_tests(
+                    fuse_record_spec(mount, OWNER_UID),
+                    &temp.path().join(runtime),
+                )
+                .await;
+        }
+
+        let response = send(
+            Request::UnmountAgentHarborFsFuse(owner_mount_bytes.clone()),
+            attacker_peer(),
+        )
+        .await;
+        expect_teardown_refusal(response, "FUSE unmount of another uid's host", &log_path);
+        let response = send(
+            Request::UnmountAgentHarborFsFuse(b"/etc".to_vec()),
+            attacker_peer(),
+        )
+        .await;
+        expect_teardown_refusal(response, "FUSE unmount of an arbitrary path", &log_path);
+        let response = send(
+            Request::UnmountAgentHarborFsFuse(Vec::new()),
+            attacker_peer(),
+        )
+        .await;
+        expect_teardown_success(response, "FUSE unmount naming no host", &log_path);
+        for mount in [&owner_mount_bytes, &second_mount_bytes] {
+            assert!(
+                state.fuse_manager().has_host_at_for_tests(mount).await,
+                "another uid's requests stopped the FUSE host at {}; log={}",
+                String::from_utf8_lossy(mount),
+                log_path.display()
+            );
+        }
+
+        let response = send(
+            Request::UnmountAgentHarborFsFuse(owner_mount_bytes.clone()),
+            owner,
+        )
+        .await;
+        expect_teardown_success(response, "FUSE unmount by the host's owner", &log_path);
+        assert!(!state.fuse_manager().has_host_at_for_tests(&owner_mount_bytes).await);
+        let response = send(
+            Request::UnmountAgentHarborFsFuse(second_mount_bytes.clone()),
+            root,
+        )
+        .await;
+        expect_teardown_success(response, "FUSE unmount by root", &log_path);
+        assert!(!state.fuse_manager().has_host_at_for_tests(&second_mount_bytes).await);
+
+        // Interpose sessions started for OWNER_UID.
+        let interpose_spec = AgentHarborFsInterposeMountRequest {
+            repo_root: temp.path().to_string_lossy().into_owned().into_bytes(),
+            uid: OWNER_UID,
+            gid: OWNER_UID,
+            mount_timeout_ms: 500,
+        };
+        let owner_socket = state
+            .interpose_manager()
+            .register_idle_session_for_tests(interpose_spec.clone(), &temp.path().join("ip-a"))
+            .await;
+        let second_socket = state
+            .interpose_manager()
+            .register_idle_session_for_tests(interpose_spec, &temp.path().join("ip-b"))
+            .await;
+        let socket_bytes = |socket: &Path| socket.to_string_lossy().into_owned().into_bytes();
+
+        let response = send(
+            Request::UnmountAgentHarborFsInterpose(socket_bytes(&owner_socket)),
+            attacker_peer(),
+        )
+        .await;
+        expect_teardown_refusal(
+            response,
+            "interpose unmount of another uid's session",
+            &log_path,
+        );
+        let response = send(
+            Request::UnmountAgentHarborFsInterpose(Vec::new()),
+            attacker_peer(),
+        )
+        .await;
+        expect_teardown_success(response, "interpose unmount naming no session", &log_path);
+        for socket in [&owner_socket, &second_socket] {
+            assert!(
+                state.interpose_manager().has_session_at_for_tests(socket).await,
+                "another uid's requests stopped the interpose session at {}; log={}",
+                socket.display(),
+                log_path.display()
+            );
+        }
+
+        let response = send(
+            Request::UnmountAgentHarborFsInterpose(socket_bytes(&owner_socket)),
+            owner,
+        )
+        .await;
+        expect_teardown_success(
+            response,
+            "interpose unmount by the session's owner",
+            &log_path,
+        );
+        assert!(!state.interpose_manager().has_session_at_for_tests(&owner_socket).await);
+        let response = send(Request::UnmountAgentHarborFsInterpose(Vec::new()), root).await;
+        expect_teardown_success(
+            response,
+            "interpose unmount of every session by root",
+            &log_path,
+        );
+        assert!(!state.interpose_manager().has_session_at_for_tests(&second_socket).await);
     }
 
     #[tokio::test]

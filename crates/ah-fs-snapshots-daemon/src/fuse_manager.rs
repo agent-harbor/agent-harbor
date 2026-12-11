@@ -25,6 +25,10 @@ use crate::supervisor_process::{
     OwnedSupervisor, ProcessGroupGuard, TRANSPORT_TERMINATION_POLICY, configure_owned_process,
     terminate_and_reap,
 };
+use crate::teardown_authority::TeardownAuthority;
+
+#[cfg(target_os = "macos")]
+mod macos_teardown;
 #[cfg(test)]
 use crate::types::AgentHarborFsMaterializationMode;
 use crate::types::{
@@ -174,6 +178,11 @@ impl Drop for TmpfsMount {
 pub enum FuseError {
     #[error("AgentHarborFS FUSE host already mounted elsewhere ({0})")]
     AlreadyMounted(String),
+    /// A teardown request named a mount point this daemon started no host at,
+    /// or a host started for a uid the requester may not stop
+    /// ([`TeardownAuthority`]). The message says which.
+    #[error("{0}")]
+    UnmountRefused(String),
     #[error("failed to prepare runtime: {0}")]
     Runtime(String),
     #[error("failed to spawn agentharborfs-fuse-host: {0}")]
@@ -396,26 +405,60 @@ impl AgentHarborFsFuseManager {
     }
 
     /// Tear down the host at `mount_point`, or every host when `mount_point` is
-    /// empty (daemon shutdown and legacy callers that name no mount).
+    /// empty, as the daemon itself (its shutdown). Requests from peers go
+    /// through [`Self::unmount_as`] with the peer's authority instead.
     pub async fn unmount(&self, mount_point: &[u8]) -> Result<(), FuseError> {
+        self.unmount_as(mount_point, TeardownAuthority::Any).await
+    }
+
+    /// Tear down the host at `mount_point` for a requester holding
+    /// `authority`, or, when `mount_point` is empty (an older client's request
+    /// that names no mount point), every host `authority` may stop.
+    ///
+    /// SECURITY: the manager's own records decide, never the path the request
+    /// names. A named mount point must be one this daemon started a host at,
+    /// and that host must have been started for a uid `authority` may stop
+    /// (see [`TeardownAuthority`]); otherwise the request is refused and no
+    /// host is touched. An unaddressed request stops only the hosts the
+    /// requester may stop.
+    pub async fn unmount_as(
+        &self,
+        mount_point: &[u8],
+        authority: TeardownAuthority,
+    ) -> Result<(), FuseError> {
         // Keep the state lock until teardown is confirmed. On error the same
         // managed mount remains registered, preventing a second child from
         // starting and making subsequent unmount attempts return the cached
         // failure instead of silently succeeding.
         let mut guard = self.state.lock().await;
         if mount_point.is_empty() {
-            let keyed: Vec<(Vec<u8>, Arc<ManagedFuseMount>)> =
-                guard.mounts.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            let keyed: Vec<(Vec<u8>, Arc<ManagedFuseMount>)> = guard
+                .mounts
+                .iter()
+                .filter(|(_, handle)| authority.may_stop(handle.spec.uid))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
             for (key, handle) in keyed {
                 handle.shutdown().await?;
                 guard.mounts.remove(&key);
             }
             return Ok(());
         }
-        if let Some(handle) = guard.mounts.get(mount_point).cloned() {
-            handle.shutdown().await?;
-            guard.mounts.remove(mount_point);
+        let Some(handle) = guard.mounts.get(mount_point).cloned() else {
+            return Err(FuseError::UnmountRefused(format!(
+                "unmount refused: no AgentHarborFS FUSE host this daemon started is mounted at {}",
+                String::from_utf8_lossy(mount_point)
+            )));
+        };
+        if !authority.may_stop(handle.spec.uid) {
+            return Err(FuseError::UnmountRefused(authority.refusal(
+                "AgentHarborFS FUSE host",
+                &handle.mount_point_string(),
+                handle.spec.uid,
+            )));
         }
+        handle.shutdown().await?;
+        guard.mounts.remove(mount_point);
         Ok(())
     }
 
@@ -470,6 +513,49 @@ impl AgentHarborFsFuseManager {
 impl Default for AgentHarborFsFuseManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+impl AgentHarborFsFuseManager {
+    /// Register a host record for `spec`, as [`Self::mount`] does, but under a
+    /// supervisor that only waits for its shutdown instead of running a host.
+    ///
+    /// The tests of who may stop which host use it: they need records owned by
+    /// several uids, which a test process cannot start real hosts for. What a
+    /// stop does to a real host is covered by the stub-host tests.
+    pub(crate) async fn register_idle_host_for_tests(
+        &self,
+        spec: AgentHarborFsFuseMountRequest,
+        runtime_root: &Path,
+    ) {
+        let mount_point = path_from_bytes(&spec.mount_point).expect("test mount point is UTF-8");
+        let runtime = Arc::new(FuseRuntimePaths {
+            root: runtime_root.to_path_buf(),
+            config_path: runtime_root.join("fs-config.json"),
+            pid_path: runtime_root.join("agentharborfs-fuse-host.pid"),
+            status_path: runtime_root.join("status.json"),
+            mountpoint_path: runtime_root.join("mountpoint"),
+            log_path: runtime_root.join("agentharborfs-fuse-host.log"),
+        });
+        let shutdown = CancellationToken::new();
+        let stopped = shutdown.clone();
+        let mount = Arc::new(ManagedFuseMount {
+            spec: spec.clone(),
+            runtime,
+            mount_point,
+            status: Arc::new(Mutex::new(FuseSupervisorSnapshot::new())),
+            shutdown,
+            supervisor: OwnedSupervisor::new(tokio::spawn(async move {
+                stopped.cancelled().await;
+            })),
+        });
+        self.state.lock().await.mounts.insert(spec.mount_point, mount);
+    }
+
+    /// Whether a host is registered at `mount_point`.
+    pub(crate) async fn has_host_at_for_tests(&self, mount_point: &[u8]) -> bool {
+        self.state.lock().await.mounts.contains_key(mount_point)
     }
 }
 
@@ -1908,7 +1994,11 @@ async fn try_unmount(path: &Path) -> Result<(), FuseError> {
     //   never through a symlink (`unmount_agentharborfs_nofollow`)
     // - Linux, unprivileged daemon: fusermount -u, then umount as fallback,
     //   which can do no more than the daemon's own user could
-    // - macOS: Use umount directly (fusermount doesn't exist on macOS)
+    // - macOS, root daemon: unmount the host's own AgentHarborFS mount through
+    //   the parent directory's descriptor, never through a symlink
+    //   (`macos_teardown`)
+    // - macOS, unprivileged daemon: umount, then diskutil unmount (fusermount
+    //   doesn't exist on macOS), which can do no more than the daemon's user
     #[cfg(target_os = "linux")]
     {
         // SECURITY: `path` is the caller's mount point. Only the host's own
@@ -1956,6 +2046,18 @@ async fn try_unmount(path: &Path) -> Result<(), FuseError> {
 
     #[cfg(target_os = "macos")]
     {
+        // SECURITY: as on Linux, `path` is the caller's mount point. A root
+        // `umount`/`diskutil unmount` would resolve any symbolic link the
+        // caller planted along it and unmount the mount it names, so a root
+        // daemon unmounts only the AgentHarborFS mount on the last component
+        // of the directory it opened once, never through a symlink.
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return macos_teardown::unmount_agentharborfs_anchored(path)
+                .await
+                .map_err(FuseError::runtime);
+        }
+
         // Same shape as the Linux branch: a successful kernel probe is
         // authoritative, so an ordinary directory that was never mounted (or a
         // host that already unmounted itself) is reported clean without

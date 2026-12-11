@@ -43,6 +43,8 @@ mod server;
 #[cfg(unix)]
 mod supervisor_process;
 #[cfg(unix)]
+mod teardown_authority;
+#[cfg(unix)]
 mod types;
 
 // Re-use the library's client module for socket path computation

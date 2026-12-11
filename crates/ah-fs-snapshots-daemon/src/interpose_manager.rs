@@ -21,6 +21,7 @@ mod platform {
         OwnedSupervisor, ProcessGroupGuard, TRANSPORT_TERMINATION_POLICY, configure_owned_process,
         terminate_and_reap,
     };
+    use crate::teardown_authority::TeardownAuthority;
     use crate::types::{
         AgentHarborFsFuseState, AgentHarborFsInterposeMountHints,
         AgentHarborFsInterposeMountRequest, AgentHarborFsInterposeStatusData,
@@ -46,6 +47,10 @@ mod platform {
         HelperUnavailable(String),
         #[error("daemon did not become ready within {0:?}")]
         ReadyTimeout(Duration),
+        /// A teardown request named a session started for a uid the
+        /// requester may not stop ([`TeardownAuthority`]).
+        #[error("{0}")]
+        UnmountRefused(String),
         #[error("operation cancelled")]
         Cancelled,
         #[error("I/O error: {0}")]
@@ -281,18 +286,43 @@ mod platform {
         }
 
         /// Unmount every session, running or pending: the daemon's own
-        /// shutdown, and an unaddressed unmount request from an older client.
+        /// shutdown.
         pub async fn unmount(&self) -> Result<(), InterposeError> {
+            self.unmount_as(TeardownAuthority::Any).await
+        }
+
+        /// Unmount every session, running or pending, that `authority` may
+        /// stop: an unaddressed unmount request from an older client. Every
+        /// other session keeps running.
+        ///
+        /// SECURITY: each session's own record decides whom it belongs to
+        /// ([`TeardownAuthority`]), so a peer's unaddressed request stops only
+        /// its own sessions, never every user's.
+        pub async fn unmount_as(&self, authority: TeardownAuthority) -> Result<(), InterposeError> {
             let _lifecycle = self.lifecycle.lock().await;
-            let owned: Vec<Arc<ManagedInterposeSession>> =
-                self.state.lock().await.all().cloned().collect();
+            let owned: Vec<Arc<ManagedInterposeSession>> = self
+                .state
+                .lock()
+                .await
+                .all()
+                .filter(|session| authority.may_stop(session.spec.uid))
+                .cloned()
+                .collect();
             self.shut_down(owned).await
         }
 
-        /// Unmount the session whose socket is `socket`, leaving every other
-        /// one running. Unmounting a session that is not running is no
-        /// error: it is already gone.
-        pub async fn unmount_session(&self, socket: &Path) -> Result<(), InterposeError> {
+        /// Unmount the session whose socket is `socket` for a requester holding
+        /// `authority`, leaving every other one running. Unmounting a session
+        /// that is not running is no error: it is already gone.
+        ///
+        /// SECURITY: a session started for a uid `authority` may not stop is
+        /// refused, by the session's own record rather than by the socket path
+        /// the request names, and then no session is touched.
+        pub async fn unmount_session(
+            &self,
+            socket: &Path,
+            authority: TeardownAuthority,
+        ) -> Result<(), InterposeError> {
             let _lifecycle = self.lifecycle.lock().await;
             let owned: Vec<Arc<ManagedInterposeSession>> = self
                 .state
@@ -302,6 +332,15 @@ mod platform {
                 .filter(|session| paths_alias(&session.runtime.socket_path, socket))
                 .cloned()
                 .collect();
+            if let Some(foreign) =
+                owned.iter().find(|session| !authority.may_stop(session.spec.uid))
+            {
+                return Err(InterposeError::UnmountRefused(authority.refusal(
+                    "AgentHarborFS interpose session",
+                    &socket.display().to_string(),
+                    foreign.spec.uid,
+                )));
+            }
             self.shut_down(owned).await
         }
 
@@ -425,6 +464,59 @@ mod platform {
     impl Default for AgentHarborFsInterposeManager {
         fn default() -> Self {
             Self::new()
+        }
+    }
+
+    #[cfg(test)]
+    impl AgentHarborFsInterposeManager {
+        /// Register a running-session record for `spec` whose socket is
+        /// `runtime_root/agentharborfs.sock`, as [`Self::mount`] does, but
+        /// under a supervisor that only waits for its shutdown instead of
+        /// running an interpose daemon. Returns the socket path.
+        ///
+        /// The tests of who may stop which session use it: they need records
+        /// owned by several uids, which a test process cannot start real
+        /// sessions for. What a stop does to a real session is covered by the
+        /// stub-daemon tests.
+        pub(crate) async fn register_idle_session_for_tests(
+            &self,
+            spec: AgentHarborFsInterposeMountRequest,
+            runtime_root: &Path,
+        ) -> PathBuf {
+            let socket_path = runtime_root.join("agentharborfs.sock");
+            let runtime = Arc::new(InterposeRuntimePaths {
+                root: runtime_root.to_path_buf(),
+                socket_path: socket_path.clone(),
+                backstore_root: runtime_root.join("backstore"),
+                pid_path: runtime_root.join("agentharborfs-daemon.pid"),
+                status_path: runtime_root.join("status.json"),
+                log_path: runtime_root.join("agentharborfs-daemon.log"),
+                owner_uid: spec.uid,
+                owner_gid: spec.gid,
+            });
+            let shutdown = CancellationToken::new();
+            let stopped = shutdown.clone();
+            let session = Arc::new(ManagedInterposeSession {
+                status: Arc::new(Mutex::new(InterposeSupervisorSnapshot::new(&spec))),
+                spec,
+                hint_signature: MountHintSignature::default(),
+                runtime,
+                shutdown,
+                supervisor: OwnedSupervisor::new(tokio::spawn(async move {
+                    stopped.cancelled().await;
+                })),
+            });
+            self.state.lock().await.sessions.push(session);
+            socket_path
+        }
+
+        /// Whether a session is registered whose socket is `socket`.
+        pub(crate) async fn has_session_at_for_tests(&self, socket: &Path) -> bool {
+            self.state
+                .lock()
+                .await
+                .all()
+                .any(|session| paths_alias(&session.runtime.socket_path, socket))
         }
     }
 
@@ -2043,7 +2135,10 @@ while true; do sleep 1; done
                 started[1].1.pid,
                 "status names session b"
             );
-            manager.unmount_session(&socket_of("a")).await.expect("unmount session a");
+            manager
+                .unmount_session(&socket_of("a"), TeardownAuthority::Any)
+                .await
+                .expect("unmount session a");
             assert!(!process_exists(started[0].1.pid as u32), "session a ended");
             for (tag, status) in &started[1..] {
                 assert!(
@@ -2056,7 +2151,7 @@ while true; do sleep 1; done
                 AgentHarborFsFuseState::Unmounted
             );
             manager
-                .unmount_session(&socket_of("a"))
+                .unmount_session(&socket_of("a"), TeardownAuthority::Any)
                 .await
                 .expect("unmounting a session that is gone is no error");
             assert_eq!(manager.live_session_count().await, 2);
@@ -2105,7 +2200,7 @@ while true; do sleep 1; done
                     .unwrap_or_else(|err| panic!("mount {tag}: {err}"));
             }
             manager
-                .unmount_session(&own.join("agentharborfs.sock"))
+                .unmount_session(&own.join("agentharborfs.sock"), TeardownAuthority::Any)
                 .await
                 .expect("unmount the own session");
             assert!(

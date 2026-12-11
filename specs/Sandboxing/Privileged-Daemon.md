@@ -95,6 +95,16 @@ This is the rule the daemon has always stated for sandbox launches. Before 2026-
 
 Clients therefore name an identity they hold. A non-root AgentHarborFS client names its effective uid, and the workspace directory's group when it holds that group (as its effective gid, or on Linux as a supplementary group), otherwise its effective gid. A root client names the workspace directory's owner, as before. The macOS sandbox launch and the FUSE helpers name the caller's effective uid and gid.
 
+### Teardown requests are authorised by the daemon's records
+
+`UnmountAgentHarborFsFuse` and `UnmountAgentHarborFsInterpose` name what to stop by a mount point or socket path, not by an identity. The daemon decides from its own records, never from the path: each FUSE host and interpose session it started remembers the uid it was started for (the mount request's `uid`, authorised above), and only that uid, a root peer, or the daemon itself (its shutdown) may stop it (`TeardownAuthority` in `crates/ah-fs-snapshots-daemon/src/teardown_authority.rs`). A peer whose credentials could not be read acts only for the daemon's own effective uid.
+
+- A request naming a host or session started for another uid is refused, and nothing is stopped.
+- A FUSE request naming a mount point the daemon started no host at is refused. An interpose request naming a socket with no running session succeeds without doing anything, since the session is already gone.
+- A request naming nothing (an older client's "every session") stops only the hosts or sessions the requester may stop.
+
+The refusal is an `Error` response that begins `unmount refused:`. Before 2026-12-11 any peer could stop any user's FUSE host or interpose session, or all of them at once (`issues/2026-12-10-the-root-daemon-unmounts-whatever-is-mounted-at-a-fuse-callers-mount-point.org`).
+
 Per-principal scoping of the ZFS dataset allowlist by socket credentials is
 planned in [Per-principal ZFS dataset scoping](#per-principal-zfs-dataset-scoping).
 
