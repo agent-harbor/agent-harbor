@@ -1551,3 +1551,48 @@ fn test_session_supervision_recorded_revisions_migrate_to_current() {
     }
     log.finish(&failures);
 }
+
+/// What five native CLI entries cited until 2026-12-11 (Copilot, Cursor
+/// Agent CLI, Amp, Muse Code and AntiGravity CLI), and Qwen Code until M2 P5.
+const REMOVED_RESUME_OPTION: &str = "resume_launch.rs RESUME_OPTION";
+
+/// §6 takes each capability field from a cited source, and the registry's
+/// module documentation says each entry's `sources` names the code and spec
+/// it was read from. `crates/ah-cli/src/resume_launch.rs` has had no
+/// `RESUME_OPTION` and no generic `--resume <id>` spelling since M2 P2, when
+/// its `agent_resume_args` began rendering the registry's own recipe
+/// (`Registry::native_resume`); for Amp (`amp threads continue <id>`), Muse
+/// Code (`muse resume <id>`) and AntiGravity CLI (`agy --conversation=<id>`)
+/// that spelling was never the recipe at all. So no current entry may cite
+/// it. A recorded revision this file rebuilds (`QWEN_R2_SOURCES`) is not a
+/// current entry, and keeps the sources it was recorded with.
+#[test]
+fn test_session_supervision_registry_sources_cite_no_removed_resume_option() {
+    let log =
+        TestLog::new("test_session_supervision_registry_sources_cite_no_removed_resume_option");
+    let registry = registry();
+    let mut failures = Vec::new();
+    let mut checked = 0_usize;
+    for entry in registry.entries() {
+        for source in &entry.sources {
+            checked += 1;
+            if source.contains(REMOVED_RESUME_OPTION) {
+                failures.push(format!(
+                    "{}: a source cites {source:?}, which resume_launch.rs no longer defines \
+                     (it renders Registry::native_resume since M2 P2); name what the entry was \
+                     read from instead",
+                    entry.key
+                ));
+            }
+        }
+    }
+    log.line(format!(
+        "entries={} sources={checked}",
+        registry.entries().len()
+    ));
+    // Vacuity guard: the check above read the registry's sources.
+    if checked == 0 {
+        failures.push("no registry source was checked".to_string());
+    }
+    log.finish(&failures);
+}
