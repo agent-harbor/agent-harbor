@@ -1,0 +1,116 @@
+#+TITLE: right-sidebar.md is stale or inconsistent in eight places
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =specs/Design-System/WebUI/right-sidebar.md=; code it describes: =webui/app/src/components/changes-sidebar/{AreqCard,ChangesSidebar,changes-api}.tsx/ts=, =webui/shared/src/components/task-details/{FileDiff,HistorySearch}.tsx=
+  :spec: =specs/Design-System/WebUI/right-sidebar.md= RSB-9, RSB-14, RSB-16, RSB-18, RSB-21, RSB-25, RSB-31, RSB-37, RSB-52, RSB-61, RSB-70
+  :kind: stale
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  Each item is a spec edit. Tick them off one by one.
+
+  - [ ] *RSB-14 / RSB-61: AREQ card type and footer.* The brief says title
+    "13 px medium", body "12 px / 1.6", "`more ▾` right-aligned" in the
+    footer and Comment "tertiary" (=right-sidebar.md:167-172@70a2eb2cae=,
+    table at =:444-454@70a2eb2cae=). The code has the title at
+    =text-[15px] font-semibold leading-snug= (=AreqCard.tsx:336@70a2eb2cae=),
+    the excerpt at =--content-prose-size= (14 px / 1.55), more/less as a ghost
+    button under the text (=AreqCard.tsx:429-457@70a2eb2cae=), and Comment as
+    the bordered secondary (=AreqCard.tsx:582-595@70a2eb2cae=). Commit
+    d99564eb4 (2026-11-24) made this on purpose. The card budget of RSB-57
+    (≤ 168 px) was set for the old 12/13 px type and needs a fresh look too.
+
+  - [ ] *RSB-31 / RSB-37: file header.* The brief asks for a path "breaking
+    at `/`", a header that "wraps its buttons under the path", and text
+    buttons Previous and Next (=right-sidebar.md:288-292, 319-322@70a2eb2cae=).
+    The code keeps "one row at every width … The path never wraps … only the
+    directory truncates, at its start" (=FileDiff.tsx:101-109@70a2eb2cae=),
+    and Previous and Next are icon buttons with =aria-label= and =title=
+    (=FileDiff.tsx:186-230@70a2eb2cae=).
+
+  - [ ] *RSB-9: filter chips.* The brief says "brand-tinted chips,
+    monospace" (=right-sidebar.md:136-137@70a2eb2cae=). The code uses a
+    neutral =--text-secondary= 20 % tint in the input's own font, "not a brand
+    fill (which reads as a text selection)"
+    (=webui/shared/src/components/task-details/HistorySearch.tsx:259-268@70a2eb2cae=;
+    commit 1c612782e, 2026-11-24).
+
+  - [ ] *RSB-25: implementation details.* The brief says "the milestone's
+    text as written (pre-wrapped …)" (=right-sidebar.md:249-251@70a2eb2cae=).
+    The code reflows it, "a plan file is hard-wrapped"
+    (=ChangesSidebar.tsx:810-816@70a2eb2cae=), as RSB-15 does for AREQ text.
+
+  - [ ] *RSB-16 vs RS-AREQ11: the inline-edit save key, and a dangling
+    reference.* RSB-16 gives the hint "Enter saves · Shift+Enter new line ·
+    Esc cancels" and adds "(Spec says saved on blur or Ctrl/⌘+Enter; the code
+    saves on Enter — see section 9's audit note.)"
+    (=right-sidebar.md:193-196@70a2eb2cae=). RS-AREQ11 says "saved on blur or
+    Ctrl/⌘+Enter, and Escape reverts"
+    (=specs/Task-Details-Review-Sidebar.md:254-256@70a2eb2cae=). §9 has no
+    audit note: "audit note" occurs only on line 196. The code follows RSB-16
+    (=AreqCard.tsx:426@70a2eb2cae= shows the Enter hint). One spec must change.
+    The same edit should land the Q-966 wording (Approve during an edit saves
+    first), which is recorded separately (see Related).
+
+  - [ ] *RSB-52: its own example breaks its rule.* "each tab's empty message
+    names the scope and the category ("No spec changes on `ux-home`", "No
+    changes in this category.")" (=right-sidebar.md:390-392@70a2eb2cae=). The
+    second example names no scope. The code uses exactly that example
+    (=ChangesSidebar.tsx:1098@70a2eb2cae=) and "No AREQ changes in this
+    scope." (=:986@70a2eb2cae=), and never names the scope.
+
+  - [ ] *RSB-18 / RSB-21: "initiative" was renamed "active branch".* The
+    ledger replaced =initiative= with =activeBranch=
+    (=changes-api.ts:89-92@70a2eb2cae=), and the card shows
+    =areqActiveBranch= (=AreqCard.tsx:507@70a2eb2cae=). RSB-18 still says
+    the metadata shows "initiative" and RSB-21 the "By initiative" select
+    (=right-sidebar.md:202, 216-217@70a2eb2cae=). The code's own select
+    still reads "By initiative" (=ChangesSidebar.tsx:1043@70a2eb2cae=), so
+    the UI label also needs the new word.
+
+  - [ ] *RSB-70: a stale "today" note.* "Today the card buttons are ~22 px
+    (`py-0.5 text-xs`) and fail." (=right-sidebar.md:506-507@70a2eb2cae=).
+    The footer buttons now use the shared =.btn= classes (=BTN_PRIMARY=,
+    =BTN=, =BTN_SECONDARY=, =AreqCard.tsx:563-594@70a2eb2cae=) and are 28 px.
+
+  Severity: low. The code made deliberate, coherent changes; the brief, which
+  is the yardstick of the review campaign, was not updated, so reviews mark
+  correct code as failing.
+
+* Expected
+
+  The brief describes the code as shipped or states which side must change:
+  each item above is either amended in =right-sidebar.md= or, where the
+  operator prefers the brief, the code is changed back.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Reads of the cited lines at =70a2eb2cae=.
+  - =grep -n 'audit note' specs/Design-System/WebUI/right-sidebar.md=: only line 196.
+  - Commits named in the items: d99564eb4 (card type), 1c612782e (filter chips).
+  - Inferred from source, not measured.
+
+* Related
+
+  - Q-966 and its ledger entry
+    =milestones/2026-11-25-Spec-Review-Campaign.data/ledgers/finding-states/r3-02.org:1583@70a2eb2cae=
+    ("Owed: land the Q-966 wording in right-sidebar.md RSB-16"), and
+    =milestones/2026-11-25-Spec-Review-Campaign.data/questions/Q-966.md@70a2eb2cae=.
+  - =issues/2026-12-10-the-right-sidebar-differs-from-right-sidebar-md-in-six-small-details.org=
+    (the code side of the same brief).
+
+* Confirmation
+
+  Not yet confirmed. No program run can demonstrate this: it is documentation
+  text the code has moved past. It is confirmed by an independent reader
+  re-checking the quotes in * Observed against the cited code at the current
+  tip, and closed by the edit to the document.

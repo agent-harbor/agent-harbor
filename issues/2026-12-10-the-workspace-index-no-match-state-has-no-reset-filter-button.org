@@ -1,0 +1,65 @@
+#+TITLE: The workspace index's no-match state has no Reset filter button
+# cspell:ignore zqxjvw
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx= (listing =Switch=, =Match when={shown() === 0}=)
+  :spec: =specs/Design-System/WebUI/workspace-index.md= WSI-43 (§ 2.9 Page-level states)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  =WorkspaceIndexPageView.tsx:455-457@70a2eb2cae=:
+
+  #+begin_src tsx
+  <Match when={shown() === 0}>
+    <p class="py-6 text-center text-xs text-secondary">No {noun()} matches the filter.</p>
+  </Match>
+  #+end_src
+
+  There is no button. =git grep -n 'Reset filter' origin/agents -- webui/= finds
+  nothing. The page VM already exposes =setFilter= (=workspace-index-page-vm.ts:92,198@70a2eb2cae=)
+  and the defaults exist as =DEFAULT_ISSUE_FILTER= / =DEFAULT_AREQ_FILTER=
+  (=webui/app/src/viewmodel/workspace-index-vm.ts:234-235@70a2eb2cae=), so only
+  the control is missing.
+
+  The story =NoMatch= (=WorkspaceIndex.stories.tsx:236-243@70a2eb2cae=) is
+  documented as "A filter matching nothing, with Reset (WSI-43)", but renders
+  no Reset.
+
+  Severity: medium. After a filter that matches nothing the user must retype
+  the long default query =!filed,provisional,open,in_progress= by hand.
+
+* Expected
+
+  =specs/Design-System/WebUI/workspace-index.md:368-370@70a2eb2cae= (WSI-43):
+  "No match: =No issue matches the filter.= / =No AREQ matches the filter.= at
+  12–13 px, ≥ 4.5:1, with a *Reset filter* button that restores the default
+  query."
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Read of the view and VM at =70a2eb2cae=; the grep above.
+  - Inferred from source, not measured.
+  - Repro: story =pages-workspace-index--no-match=: the text shows and no button.
+
+* Related
+
+  - =issues/2026-12-10-an-empty-workspace-index-says-no-issue-matches-the-filter-instead-of-saying-there-are-no-issue-files.org=
+    (the same =Match= also covers the nothing-listed state).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea: type =zqxjvw= in the filter, click the "Reset filter" button, and
+    expect the filter input to read =DEFAULT_ISSUE_FILTER= and the count to be
+    back to the live issues; repeat on the AREQs tab with =DEFAULT_AREQ_FILTER=.

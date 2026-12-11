@@ -1,0 +1,88 @@
+#+TITLE: campaign-results.md reports states-workspace-index and states-arena-leaderboard as exited while their hard gates and stop criteria fail
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =specs/Design-System/WebUI/campaign-results.md= (Ratings, Open items); =webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx=; =webui/app/src/stories/pages/WorkspaceIndex.stories.tsx=
+  :spec: =specs/Design-System/WebUI/campaign-results.md= § Method (exit rule) vs =workspace-index.md= § 9 Target and stop criteria and =arena-leaderboard.md= § 9 Target and stop criteria
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  =campaign-results.md:23@70a2eb2cae= sets the exit rule: "the surface brief's
+  own exit criteria (its §9: the hard gates, then >= 8/10 with only minor notes
+  in both themes)". Two rows report an exit that the briefs' own gates do not allow.
+
+  - [ ] *1. =states-workspace-index=, R4 / final 8.5 (=:55=).*
+    =workspace-index.md:617-619@70a2eb2cae= lists the hard gates, among them
+    WSI-13 and WSI-28. At =70a2eb2cae=:
+    - WSI-13 (the truncated count and notice) is not built: the count is always
+      ={shown()} of {total()}= (=WorkspaceIndexPageView.tsx:350-359=) and no
+      view reads the listing's =truncated=. It is the open milestone WBG-M11
+      (=milestones/2026-11-30-WebUI-Brief-Gaps.milestones.org:245-260=).
+    - WSI-28 asks for a 1.5–2 px brand border on the selected card; the card
+      has a 1 px =border= (=webui/app/src/components/browse-page/CardList.tsx:36-41=).
+    The page's stories also describe states the view does not draw:
+    =NoMatch= "with Reset (WSI-43)", =Nonconforming= "cards with their
+    =:status:= text (WSI-17)", =Truncated= "the truncated notice (WSI-13)"
+    (=WorkspaceIndex.stories.tsx:236-277@70a2eb2cae=). A rating from those
+    captures cannot have seen those states.
+
+  - [ ] *2. =states-arena-leaderboard=, "exited R2" at 8 (=:49=).*
+    =arena-leaderboard.md:310-314@70a2eb2cae= (stop criteria) require "the
+    picker meets ARENA-40–ARENA-43" and "the family matches the other secondary
+    pages (title size, tabs, tables)". The same brief says "ARENA-40 to
+    ARENA-43 are not met yet" (=:161-163=), the page titles are 12 px uppercase
+    labels (=ArenaPageView.tsx:140-142=, =LeaderboardPageView.tsx:69-71=), and
+    WBG-M9 (sort, task-type filter, loading and error states; milestone file
+    =:202-220=) is open. campaign-results.md's "Open items" mention none of it.
+
+  Severity: medium. The campaign record says two surfaces are done, so their
+  unbuilt hard-gate requirements are not picked up as open work.
+
+* Expected
+
+  =campaign-results.md:23= (the exit rule quoted above). A row whose brief's
+  hard gates or stop criteria fail is either not "exited" or carries an open
+  item naming the failing requirements.
+
+  Proposed: under "Open items", list WSI-13 (WBG-M11), WSI-28 and the
+  story captions for states-workspace-index, and ARENA-40..43, the page
+  title and WBG-M9 for states-arena-leaderboard; or mark both rows "rated,
+  gates open" until the gates pass.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Reads of the cited lines at =70a2eb2cae=.
+  - Inferred from source and spec text; the design campaign's ratings and
+    review notes are kept outside the repository and were not read.
+
+* Related
+
+  - =issues/2026-12-10-workspace-index-issue-cards-never-show-a-nonconforming-files-status-text.org=,
+    =issues/2026-12-10-the-workspace-index-no-match-state-has-no-reset-filter-button.org=,
+    =issues/2026-12-10-the-workspace-index-page-differs-from-workspace-index-md-in-10-small-visual-details.org= (item 9, WSI-28).
+  - =issues/2026-12-10-the-models-dropdown-has-no-arena-modes-section-and-the-draft-card-has-no-arena-badge.org=.
+  - Another audit session (ah-ds-a) filed
+    =2026-12-10-campaign-results-open-items-still-list-fb-8-pop-29-and-deliverable-counts-as-unbuilt.org=,
+    the opposite drift in the same file (finished items still listed as open),
+    and =2026-12-10-the-arena-and-leaderboard-titles-are-12px-uppercase-labels-not-the-set-2-page-title.org=.
+  - =campaign-results.md:6-7= names the git tag =design-campaign-start=; it is
+    not in this clone's tags. Check that it is pushed.
+
+* Confirmation
+
+  Not yet confirmed. No program run can demonstrate the record's own error:
+  campaign-results.md reports an exit that its briefs' gates do not allow. It
+  is confirmed by an independent reader re-checking the quotes in * Observed
+  against the cited briefs and code at the current tip, and closed by the edit
+  to campaign-results.md. The failing gates have tests of their own in the
+  records under * Related (WSI-28's 1 px border, the missing Reset, the
+  missing =:status:= text).

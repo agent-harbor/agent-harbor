@@ -1,0 +1,83 @@
+#+TITLE: The feed differs from activity-feed-gui.md in four small details
+# cspell:ignore activitysubagentrow
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/shared/src/components/activity-feed/tokens.css= (=--author-operator-5=, =--author-operator-6=), =webui/shared/src/components/activity-feed/ActivityFeedView.tsx= (=VIRTUAL_FROM=, =virtualized=), =webui/app/src/pages/task-details/composer-attachments.ts= (=formatAttachmentSize=), =webui/shared/src/viewmodel/snapshot-vm.ts= (=formatSnapshotSize=), =webui/app/src/__tests__/one-pipeline-renderer.test.ts=, =webui/shared/src/components/activity-feed/FeedTime.tsx=
+  :spec: =specs/Design-System/WebUI/activity-feed-gui.md= FST-3, FST-B-55, FST-B-32, FST-21 vs FST-B-28
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  Each item can be fixed and ticked off on its own.
+
+  - [ ] *operator-5 and operator-6 are not "the same hues" as operator-1 and operator-2 (FST-3).*
+    =tokens.css:91-98@70a2eb2cae=: =--author-operator-5= uses hue *313* (operator-1 is 317) and
+    =--author-operator-6= hue *292* (operator-2 is 296). operator-4 (350) and operator-7 (235) do match
+    their first-tier hues. The ΔE figures in the header comment were computed for the current values.
+    Either the spec gives the second-tier hues, or the tokens use 317 and 296.
+  - [ ] *The list virtualizes from 151 rows, not 150 (FST-B-55).* =ActivityFeedView.tsx:1934-1935@70a2eb2cae=
+    says "From this many top-level rows the list renders only the rows near the viewport" with
+    =VIRTUAL_FROM = 150=, but =:2131= tests =visibleTop().length > VIRTUAL_FROM=. A 150-row feed is not
+    virtualized. Fix: =>==.
+  - [ ] *Two more byte formatters exist, and the guard test cannot see them (FST-B-32).*
+    =formatAttachmentSize= (=composer-attachments.ts:45-50@70a2eb2cae=; =(bytes / 1024).toFixed(1) KB=, so
+    "1.0 KB" where =formatBytes= gives "1 KB") formats the composer's attachment chips
+    (=TaskDetailsPageView.tsx:1126=). =formatSnapshotSize= (=snapshot-vm.ts:106-117@70a2eb2cae=) formats sizes
+    in =SnapshotBrowser.tsx= (=:234=, =:413=, =:419=, =:431=, =:464=) and =AnalyticsScreen.tsx:180-181=. The
+    guard =one-pipeline-renderer.test.ts:62-65@70a2eb2cae= matches only =format\w*Bytes= and
+    =formatPipeCount=, so both names pass it.
+  - [ ] *FST-21 still says the newest entry's time is =HH:MM:SS=; the feed shows =HH:MM= (FST-21 vs
+    FST-B-28).* =FeedTime.tsx:39-41@70a2eb2cae= cuts the seconds when =short= is set, and the feed always sets
+    it (=ActivityFeedView.tsx:315=, =:1650=); the sticky message does the same (=StickyMessage.tsx:204-205=).
+    The seconds are in the tooltip.
+
+  Severity: low. Each is a small token, threshold, guard-test or wording gap.
+
+* Expected
+
+  - =specs/Design-System/WebUI/activity-feed-gui.md:67-70@70a2eb2cae= (FST-3): "=operator-0..3=: rose 350,
+    orchid 317, lilac 296 …, steel blue 235; =operator-4..7= the same hues at another lightness".
+  - =activity-feed-gui.md:980-981= (FST-B-55): "From 150 top-level rows only the rows near the viewport are in
+    the DOM".
+  - =activity-feed-gui.md:533-541= (FST-B-32): "formats bytes through one function
+    (=webui/shared/src/lib/pipe-bytes.ts=). No second implementation exists; a test fails if a story or
+    component … formats byte counts on its own." =activity-feed-gui.md:1528-1533= (A.6) says this formatter
+    replaced about ten others, "attachments" among them.
+  - =activity-feed-gui.md:1183-1190= (FST-21): "the production feed's 24-hour =HH:MM:SS= (=formatTimestamp= in
+    =ActivityTimeline.tsx= …)". This contradicts =activity-feed-gui.md:434-440= (FST-B-28, the TUI Control
+    Box's =HH:MM=), and A.6 admits it at =:1485-1489=: "Chat shows =HH:MM= … this deviates from FST-21's
+    =HH:MM:SS=". FST-21 was never amended. Proposed: amend FST-21 to =HH:MM= with the seconds in the
+    tooltip.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  Read from the source at =70a2eb2cae=; not exercised.
+
+* Related
+
+  - =issues/2026-12-10-the-feed-spec-still-names-fd-identifiers-and-a-deleted-activitysubagentrow-that-the-af-rename-replaced.org=
+    (audit ah-ds-a). It covers FST-21's stale =fd-time= test id, not its =HH:MM:SS= format.
+  - =issues/2026-12-10-operator-3-and-operator-7-author-colours-sit-on-the-running-blue-that-feed-3-excludes.org=
+    (FST-3's status hues).
+  - The composer's attachment chip issue of audit ah-ds-a (CARD-26: 10 px, emoji glyphs) covers the chip's
+    look, not its size format.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test ideas:
+  - A token test that parses =tokens.css= and asserts operator-(n+4) has operator-n's hue.
+  - A feed test with exactly 150 visible top-level rows and a scroller that expects =virtualized()= to be
+    true.
+  - Widen the guard in =one-pipeline-renderer.test.ts= to any unit table (='B', 'KB', 'MB'=) or a =/ 1024=
+    division outside =pipe-bytes.ts=, or replace both functions with =formatBytes=.
