@@ -332,4 +332,55 @@ mod tests {
         let chunk = vec![b'a'; MAX_SSE_EVENT_BYTES + 1];
         assert!(decoder.push(&chunk).is_err());
     }
+
+    /// A decoder accepts lines and events of up to its limit
+    /// ([`SseDecoder::with_max_bytes`]): an event of exactly the limit,
+    /// however its data lines split it, and a line of exactly the limit
+    /// pass; one byte more of either is refused.
+    #[test]
+    fn an_event_or_a_line_of_the_limit_passes_and_one_byte_more_fails() {
+        // Two data lines joined with `\n`: 8 + 1 + 7 = 16 bytes of data.
+        let mut decoder = SseDecoder::with_max_bytes(16);
+        let items = decoder.push(b"data: aaaaaaaa\ndata: bbbbbbb\n\n").unwrap();
+        assert_eq!(
+            events(items),
+            vec![SseEvent {
+                event: None,
+                data: "aaaaaaaa\nbbbbbbb".to_string(),
+                id: None,
+            }]
+        );
+        // 8 + 1 + 8 = 17 bytes.
+        let mut decoder = SseDecoder::with_max_bytes(16);
+        assert!(decoder.push(b"data: aaaaaaaa\ndata: bbbbbbbb\n\n").is_err());
+
+        // A line of 16 bytes, then one of 17.
+        let mut decoder = SseDecoder::with_max_bytes(16);
+        let items = decoder.push(b"data: 0123456789\n\n").unwrap();
+        assert_eq!(events(items)[0].data, "0123456789");
+        let mut decoder = SseDecoder::with_max_bytes(16);
+        assert!(decoder.push(b"data: 0123456789A\n").is_err());
+    }
+
+    /// A stream reports the HTTP version the server answered with, and names
+    /// it for status reports.
+    #[test]
+    fn a_stream_reports_and_names_the_http_version_of_its_answer() {
+        for (version, label) in [
+            (Version::HTTP_2, "HTTP/2"),
+            (Version::HTTP_11, "HTTP/1.1"),
+            (Version::HTTP_10, "HTTP/1.0"),
+            (Version::HTTP_09, "HTTP/0.9"),
+            (Version::HTTP_3, "HTTP/3"),
+        ] {
+            let answer = axum::http::Response::builder()
+                .version(version)
+                .header("content-type", "text/event-stream")
+                .body(Vec::<u8>::new())
+                .expect("a response");
+            let stream = EventStream::from_response(Response::from(answer));
+            assert_eq!(stream.version(), version);
+            assert_eq!(stream.protocol_label(), label);
+        }
+    }
 }
