@@ -69,6 +69,11 @@
 - **Overlayfs** available for optional writable overlays.
 
 - **slirp4netns** (or equivalent) present for unprivileged egress when enabled.
+  `ip` (iproute2) is needed for any private network namespace, and `nft` for a
+  filtered one. All three must be reachable through root-controlled directory
+  entries: an absolute `PATH` entry or a system directory, as
+  [Egress-Broker](Egress-Broker.md) (EG4) describes. Sandbox-core never runs
+  them by bare name.
 
 ---
 

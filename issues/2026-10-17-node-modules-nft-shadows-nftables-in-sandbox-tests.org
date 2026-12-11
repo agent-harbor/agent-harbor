@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: in_progress -- fixed by the sandbox DNS resolver hardening on claude/sandbox-dns-hardening-0p1d4e (nft and ip resolved through root-controlled entries, never by name); the egress_allowlist_e2e run in a checkout with node_modules/.bin on PATH remains
   :recorded: 2026-10-17
   :observed_in: agent-harbor @ 3843d502c (and the uncommitted WA5 slice 2 on top of it)
   :area: crates/sandbox-core/src/process/mod.rs, crates/sandbox-core/src/process/dns_filter.rs, the repro dev environment's PATH
