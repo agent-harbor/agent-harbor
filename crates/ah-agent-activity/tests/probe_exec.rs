@@ -37,6 +37,32 @@ fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
     path
 }
 
+/// Writes an executable shell script from a child shell, so that no handle
+/// open for writing on it ever exists in this test process, and returns its
+/// path.
+///
+/// The tests here run on threads of one process. A child that another thread
+/// forks inherits every handle open at that moment, and keeps it until the
+/// child execs. If one of those handles is a script's write handle, running
+/// that script in the meantime fails with `ETXTBSY` ("Text file busy"). That
+/// failure has nothing to do with what the test checks. A script written by
+/// a child shell gives this process's forks no such handle to inherit.
+fn script_written_apart(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let path = dir.join(name);
+    let status = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "printf '#!/bin/sh\\n%s\\n' \"$2\" > \"$1\" && chmod 755 \"$1\"",
+            "sh",
+        ])
+        .arg(&path)
+        .arg(body)
+        .status()
+        .unwrap();
+    assert!(status.success(), "{} is written", path.display());
+    path
+}
+
 fn scratch() -> tempfile::TempDir {
     tempfile::tempdir().unwrap()
 }
@@ -532,18 +558,30 @@ fn a_planted_temporary_file_is_not_followed() {
 #[test]
 fn a_version_is_not_the_tail_of_a_longer_one() {
     let dir = scratch();
-    let probe = |text: &str| {
-        let agent = script(dir.path(), "agent", &format!("echo '{text}'"));
+    // Each output gets a script of its own, so no run rewrites a file an
+    // earlier run of it still has open.
+    let probe = |name: &str, text: &str| {
+        let agent = script_written_apart(dir.path(), name, &format!("echo '{text}'"));
         run_version(&agent, "2.1.4", Duration::from_secs(10))
     };
-    for longer in ["agent 12.1.4", "agent x2.1.4", "agent 1.2.1.4"] {
+    for (name, longer) in [
+        ("longer-major", "agent 12.1.4"),
+        ("letter-before", "agent x2.1.4"),
+        ("extra-part", "agent 1.2.1.4"),
+    ] {
+        let result = probe(name, longer);
         assert!(
-            matches!(probe(longer), Err(VersionError::WrongVersion { .. })),
-            "{longer} does not name 2.1.4"
+            matches!(result, Err(VersionError::WrongVersion { .. })),
+            "{longer} does not name 2.1.4: {result:?}"
         );
     }
-    for whole in ["(2.1.4)", "agent:2.1.4", "agent/2.1.4"] {
-        assert!(probe(whole).is_ok(), "{whole} names 2.1.4");
+    for (name, whole) in [
+        ("in-parentheses", "(2.1.4)"),
+        ("after-colon", "agent:2.1.4"),
+        ("after-slash", "agent/2.1.4"),
+    ] {
+        let result = probe(name, whole);
+        assert!(result.is_ok(), "{whole} names 2.1.4: {result:?}");
     }
 }
 
@@ -553,7 +591,7 @@ fn a_version_is_not_the_tail_of_a_longer_one() {
 #[test]
 fn the_scratch_home_is_removed_once_the_probe_returns() {
     let dir = scratch();
-    let agent = script(
+    let agent = script_written_apart(
         dir.path(),
         "agent",
         "echo \"home=$HOME\"; touch \"$HOME/written\"; echo 'agent 1.0.0'",
