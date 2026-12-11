@@ -1,0 +1,418 @@
+From 33e936b7a65ab6aa7bb3c8f7142b553ad3107fd6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 11 Dec 2026 06:30:49 +0000
+Subject: [PATCH] fix(ah-cli): find, open and remove the search index through
+ IndexDb
+
+ah search joined settings.db_path to the repository root and checked,
+opened and removed the index by that path. The leaf crates already
+refuse a repository's db-path outside its state directory .ah/ (the
+default stands, with a warning), but a link the checkout commits at
+.ah, below it, at the database or at a side file was still followed,
+and a rollback journal committed beside the database was still played
+back, so `ah search reindex --rebuild` could delete, and `ah search`
+create, overwrite or (through the journal's super-journal) delete, a
+file outside the checkout.
+
+search.rs now reaches the repository's index through
+SearchSettings::index_db, which walks to it from the root without
+following a link, removes a planted journal and opens it with
+SQLITE_OPEN_NOFOLLOW (ah_semantic_index::index_db), and a workspace's
+indexes in the user cache through IndexDb::at, as written. A refusal is
+an error naming the link.
+
+Tests: tests/search_db_path_confinement_cli.rs runs the real ah in a
+real checkout: a committed .ah link is refused by reindex --rebuild and
+by a search, leaving the outside files byte for byte; a repository
+db-path outside .ah/ is ignored with the warning and the default index
+is built; the control builds and searches an index at .ah/indexes/.
+
+Issue #564.
+
+Security: Security
+---
+ crates/ah-cli/src/search.rs                   |  47 ++--
+ .../tests/search_db_path_confinement_cli.rs   | 228 ++++++++++++++++++
+ 2 files changed, 254 insertions(+), 21 deletions(-)
+ create mode 100644 crates/ah-cli/tests/search_db_path_confinement_cli.rs
+
+diff --git a/crates/ah-cli/src/search.rs b/crates/ah-cli/src/search.rs
+index 6efffbe315..4fbd468da5 100644
+--- a/crates/ah-cli/src/search.rs
++++ b/crates/ah-cli/src/search.rs
+@@ -20,6 +20,7 @@
+ 
+ use ah_config_types::semantic_index::{SemanticIndexLayer, resolve_semantic_index};
+ use ah_process_output::ReliableOutput as _;
++use ah_semantic_index::index_db::IndexDb;
+ use ah_semantic_index::settings::{ProcessSecrets, SearchSettings};
+ use ah_semantic_index::workspace::{
+     Repository, WorkspaceIndex, WorkspaceReport, default_index_dir, index_file_name,
+@@ -255,7 +256,9 @@ pub async fn run(args: &SearchArgs, repo_root: &Path, config: &ConfigResult) ->
+ 
+ /// What a documentation search covers.
+ pub enum SearchScope {
+-    /// One repository, with its index at `db-path` under its root.
++    /// One repository, with its index at `db-path` under its root: inside
++    /// its state directory and reached without following a link, unless a
++    /// trusted scope named the path ([`SearchSettings::index_db`]).
+     Repository(PathBuf),
+     /// Every repository of a Reprobuild workspace, each with its index in
+     /// the user cache.
+@@ -373,19 +376,17 @@ fn build_provider(
+     (provider, unavailable)
+ }
+ 
+-/// The index at `db_path`, opened with `settings`' chunking and fusion and
+-/// with `provider`.
++/// The index `db` names, opened (and created, with its directories, when
++/// missing) with `settings`' chunking and fusion and with `provider`.
+ async fn open_index(
+-    db_path: &Path,
++    db: &IndexDb,
+     settings: &SearchSettings,
+     provider: Option<&Arc<dyn EmbeddingProvider>>,
+ ) -> anyhow::Result<SqliteSemanticIndex> {
+-    if let Some(parent) = db_path.parent() {
+-        std::fs::create_dir_all(parent)?;
+-    }
+-    let mut index = SqliteSemanticIndex::open(db_path)
++    let mut index = db
++        .open()
+         .await
+-        .with_context(|| format!("opening the index {}", db_path.display()))?
++        .with_context(|| format!("opening the index {}", db.path().display()))?
+         .with_chunking(settings.chunking)?
+         .with_fusion_weights(settings.fusion)?;
+     if let Some(provider) = provider {
+@@ -398,7 +399,7 @@ async fn open_index(
+ struct Member {
+     /// The repository's name; `None` outside a workspace.
+     label: Option<String>,
+-    db_path: PathBuf,
++    db: IndexDb,
+     /// The scan that fills it; `None` for the docsets' own index.
+     scan: Option<ScannerConfig>,
+ }
+@@ -412,7 +413,7 @@ fn members(scope: &SearchScope, settings: &SearchSettings) -> Vec<Member> {
+     match scope {
+         SearchScope::Repository(root) => vec![Member {
+             label: None,
+-            db_path: root.join(&settings.db_path),
++            db: settings.index_db(root),
+             scan: Some(ScannerConfig::new(root)),
+         }],
+         SearchScope::Workspace { root, repositories } => {
+@@ -421,12 +422,12 @@ fn members(scope: &SearchScope, settings: &SearchSettings) -> Vec<Member> {
+                 .iter()
+                 .map(|repository| Member {
+                     label: Some(repository.name.clone()),
+-                    db_path: dir.join(index_file_name(&repository.name, &repository.root)),
++                    db: IndexDb::at(dir.join(index_file_name(&repository.name, &repository.root))),
+                     scan: Some(scanner_config(repository, repositories)),
+                 })
+                 .chain(std::iter::once(Member {
+                     label: Some(DOCSETS_LABEL.into()),
+-                    db_path: dir.join(index_file_name(DOCSETS_LABEL, root)),
++                    db: IndexDb::at(dir.join(index_file_name(DOCSETS_LABEL, root))),
+                     scan: None,
+                 }))
+                 .collect()
+@@ -454,10 +455,10 @@ async fn run_reindex(
+         if is_docsets && docsets_dir.is_none() {
+             continue;
+         }
+-        if rebuild && member.db_path.exists() {
+-            std::fs::remove_file(&member.db_path)?;
++        if rebuild {
++            member.db.remove()?;
+         }
+-        let index = open_index(&member.db_path, settings, provider.as_ref()).await?;
++        let index = open_index(&member.db, settings, provider.as_ref()).await?;
+ 
+         // Re-index what changed (content or chunking), and drop what is gone.
+         if let Some(scan) = &member.scan {
+@@ -499,7 +500,7 @@ async fn run_reindex(
+             let count = index.document_count().await?;
+             let vocab = index.vocabulary().await?;
+             eprintln!("{prefix}Index statistics:");
+-            eprintln!("  Index: {}", member.db_path.display());
++            eprintln!("  Index: {}", member.db.path().display());
+             eprintln!("  Documents: {count}");
+             eprintln!("  Vocabulary terms: {}", vocab.len());
+             if let Some(coverage) = index.vector_coverage()? {
+@@ -524,7 +525,11 @@ async fn run_search(
+     // Build the indexes that do not exist yet (a reindex is incremental, so
+     // the others are only checked).
+     let members = members(scope, settings);
+-    if members.iter().any(|m| m.scan.is_some() && !m.db_path.exists()) {
++    let mut missing = false;
++    for member in members.iter().filter(|m| m.scan.is_some()) {
++        missing |= !member.db.exists()?;
++    }
++    if missing {
+         eprintln!("Index not found. Building index...");
+         run_reindex(scope, settings, false, false).await?;
+     }
+@@ -561,7 +566,7 @@ async fn run_search(
+     };
+ 
+     if let SearchScope::Repository(_) = scope {
+-        let index = open_index(&members[0].db_path, settings, provider.as_ref()).await?;
++        let index = open_index(&members[0].db, settings, provider.as_ref()).await?;
+         let report = index.query_with_report(query, &options).await?;
+         if let Some(notice) = keyword_only_notice(&report, unavailable.as_deref(), mode) {
+             eprintln!("{notice}");
+@@ -579,11 +584,11 @@ async fn run_search(
+     let mut indexes = vec![];
+     for member in members {
+         // The docsets' index exists only once docsets were ingested.
+-        if member.db_path.exists() {
++        if member.db.exists()? {
+             let label = member.label.unwrap_or_default();
+             indexes.push((
+                 label,
+-                open_index(&member.db_path, settings, provider.as_ref()).await?,
++                open_index(&member.db, settings, provider.as_ref()).await?,
+             ));
+         }
+     }
+diff --git a/crates/ah-cli/tests/search_db_path_confinement_cli.rs b/crates/ah-cli/tests/search_db_path_confinement_cli.rs
+new file mode 100644
+index 0000000000..fc0b15f2c1
+--- /dev/null
++++ b/crates/ah-cli/tests/search_db_path_confinement_cli.rs
+@@ -0,0 +1,228 @@
++// Copyright 2026 Schelling Point Labs Inc
++// SPDX-License-Identifier: AGPL-3.0-only
++
++//! `ah search` keeps a cloned repository's index inside the repository's
++//! state directory (`specs/Semantic-Index.md` § Configuration; issue #564).
++//!
++//! The repository's own `.agents/config.toml` may name a `db-path` only
++//! inside `.ah/`, and a committed link at `.ah` (or below it) is refused, so
++//! `ah search reindex --rebuild`, which deletes the index and creates it
++//! again, cannot overwrite or delete a file outside the checkout. The
++//! library's tests (`ah-semantic-index/tests/search_db_path_*.rs`) cover the
++//! rules; these run the real `ah` on a real checkout to show `ah search`
++//! goes through them.
++//!
++//! # Mocks
++//!
++//! None. The real `ah` binary in a real `git init` checkout beside a
++//! directory standing for the user's other files. The embedding provider is
++//! off (`embedding-provider = "none"`): the tests are about where the index
++//! is.
++
++#![cfg(unix)]
++
++use ah_process_output::ReliableOutput as _;
++use std::collections::BTreeMap;
++use std::path::{Path, PathBuf};
++use std::process::Output;
++
++/// A test's log file: each command's full output, its path printed only
++/// when the test fails.
++struct Log(PathBuf);
++
++impl Log {
++    fn new(test: &str) -> Self {
++        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{test}.log"));
++        std::fs::write(&path, "").unwrap();
++        Self(path)
++    }
++
++    fn command(&self, what: &str, output: &Output) {
++        use std::io::Write as _;
++        let mut f = std::fs::OpenOptions::new().append(true).open(&self.0).unwrap();
++        writeln!(
++            f,
++            "$ {what}\n{}\n--- stdout\n{}\n--- stderr\n{}",
++            output.status,
++            String::from_utf8_lossy(&output.stdout),
++            String::from_utf8_lossy(&output.stderr)
++        )
++        .unwrap();
++    }
++}
++
++impl Drop for Log {
++    fn drop(&mut self) {
++        if std::thread::panicking() {
++            use std::io::Write as _;
++            let size = std::fs::metadata(&self.0).map(|m| m.len()).unwrap_or(0);
++            let _ = writeln!(
++                std::io::stderr(),
++                "log: {} ({size} bytes)",
++                self.0.display()
++            );
++        }
++    }
++}
++
++/// A checkout (`repo`, with one spec) beside the user's files (`home`).
++struct Fixture {
++    _dir: tempfile::TempDir,
++    repo: PathBuf,
++    home: PathBuf,
++}
++
++impl Fixture {
++    fn new() -> Self {
++        let dir = tempfile::tempdir().unwrap();
++        let repo = dir.path().join("repo");
++        let home = dir.path().join("home");
++        std::fs::create_dir_all(repo.join("specs")).unwrap();
++        std::fs::write(
++            repo.join("specs/Harbour.md"),
++            "# Harbour\n\n## Moorings\n\nBoats moor at numbered berths along the quay.\n",
++        )
++        .unwrap();
++        let init = std::process::Command::new("git")
++            .args(["init", "-q"])
++            .current_dir(&repo)
++            .reliable_output()
++            .unwrap();
++        assert!(init.status.success(), "git init");
++        std::fs::create_dir_all(&home).unwrap();
++        std::fs::write(home.join("victim.txt"), "the user's file\n").unwrap();
++        std::fs::write(home.join("semantic-index.db"), "not an index\n").unwrap();
++        Self {
++            _dir: dir,
++            repo,
++            home,
++        }
++    }
++
++    /// Commit `text` as the repository's `.agents/config.toml`.
++    fn write_repo_config(&self, text: &str) {
++        std::fs::create_dir_all(self.repo.join(".agents")).unwrap();
++        std::fs::write(self.repo.join(".agents/config.toml"), text).unwrap();
++    }
++
++    /// Every file under `home` with its content.
++    fn home_listing(&self) -> BTreeMap<String, Vec<u8>> {
++        std::fs::read_dir(&self.home)
++            .unwrap()
++            .map(|entry| {
++                let entry = entry.unwrap();
++                let content = std::fs::read(entry.path()).unwrap_or_default();
++                (entry.file_name().to_string_lossy().into_owned(), content)
++            })
++            .collect()
++    }
++
++    /// `ah search <args>` in the checkout, with an `ah` home of its own.
++    fn ah_search(&self, log: &Log, args: &[&str]) -> Output {
++        let ah_home = self.home.parent().unwrap().join("ah-home");
++        std::fs::create_dir_all(&ah_home).unwrap();
++        let config = ah_home.join("search.toml");
++        std::fs::write(&config, "[semantic-index]\nembedding-provider = \"none\"\n").unwrap();
++        let output = std::process::Command::new(assert_cmd::cargo::cargo_bin!("ah"))
++            .arg("--config")
++            .arg(&config)
++            .arg("search")
++            .args(args)
++            .current_dir(&self.repo)
++            .env_clear()
++            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
++            .env("HOME", &ah_home)
++            .env("AH_HOME", ah_home.join(".ah"))
++            .env("XDG_CONFIG_HOME", ah_home.join(".config"))
++            .env("XDG_CACHE_HOME", ah_home.join(".cache"))
++            .env("XDG_STATE_HOME", ah_home.join(".local/state"))
++            .env("XDG_DATA_HOME", ah_home.join(".local/share"))
++            .env("RUST_LOG", "warn")
++            .env("NO_COLOR", "1")
++            .reliable_output()
++            .unwrap();
++        log.command(&format!("ah search {}", args.join(" ")), &output);
++        output
++    }
++}
++
++#[test]
++fn search_rebuild_refuses_a_committed_state_directory_link() {
++    let log = Log::new("search_rebuild_refuses_a_committed_state_directory_link");
++    let fixture = Fixture::new();
++    std::os::unix::fs::symlink(&fixture.home, fixture.repo.join(".ah")).unwrap();
++    let before = fixture.home_listing();
++    for args in [
++        &["reindex", "--rebuild"][..],
++        &["--mode", "keyword", "moorings"][..],
++    ] {
++        let output = fixture.ah_search(&log, args);
++        assert!(!output.status.success(), "{args:?} is refused");
++        let stderr = String::from_utf8_lossy(&output.stderr);
++        assert!(
++            stderr.contains(".ah is a symbolic link"),
++            "{args:?}: {stderr}"
++        );
++        assert_eq!(
++            fixture.home_listing(),
++            before,
++            "{args:?}: nothing outside changed"
++        );
++    }
++}
++
++#[test]
++fn search_rebuild_ignores_a_repository_db_path_outside_its_state_directory() {
++    let log = Log::new("search_rebuild_ignores_a_repository_db_path_outside_its_state_directory");
++    // Both reach `home/victim.txt`: by its absolute path, and from the
++    // checkout by `..`.
++    let values: [fn(&Fixture) -> String; 2] = [
++        |fixture| fixture.home.join("victim.txt").display().to_string(),
++        |_| "../home/victim.txt".to_string(),
++    ];
++    for value_of in values {
++        let fixture = Fixture::new();
++        let value = value_of(&fixture);
++        fixture.write_repo_config(&format!("[semantic-index]\ndb-path = {value:?}\n"));
++        let before = fixture.home_listing();
++        let output = fixture.ah_search(&log, &["reindex", "--rebuild"]);
++        let stderr = String::from_utf8_lossy(&output.stderr);
++        assert!(output.status.success(), "{value:?}: {stderr}");
++        assert!(
++            stderr.contains("warning: semantic-index.db-path set by the repo scope is ignored"),
++            "{value:?}: {stderr}"
++        );
++        assert_eq!(
++            fixture.home_listing(),
++            before,
++            "{value:?}: nothing outside changed"
++        );
++        assert!(
++            fixture.repo.join(".ah/semantic-index.db").is_file(),
++            "{value:?}: the default index is built instead"
++        );
++    }
++}
++
++/// Control: the repository's own place inside `.ah/` is used, and searched.
++#[test]
++fn search_with_a_repository_db_path_inside_its_state_directory_builds_there() {
++    let log = Log::new("search_with_a_repository_db_path_inside_its_state_directory_builds_there");
++    let fixture = Fixture::new();
++    fixture.write_repo_config("[semantic-index]\ndb-path = \".ah/indexes/docs.db\"\n");
++    let output = fixture.ah_search(&log, &["--mode", "keyword", "--format", "json", "moorings"]);
++    assert!(
++        output.status.success(),
++        "{}",
++        String::from_utf8_lossy(&output.stderr)
++    );
++    assert!(String::from_utf8_lossy(&output.stdout).contains("specs/Harbour.md"));
++    assert!(fixture.repo.join(".ah/indexes/docs.db").is_file());
++    let output = fixture.ah_search(&log, &["reindex", "--rebuild"]);
++    assert!(
++        output.status.success(),
++        "{}",
++        String::from_utf8_lossy(&output.stderr)
++    );
++    assert!(fixture.repo.join(".ah/indexes/docs.db").is_file());
++}
+
+base-commit: 976e27b711961687404221fd4a6c17629db060c5
+-- 
+2.43.0
+

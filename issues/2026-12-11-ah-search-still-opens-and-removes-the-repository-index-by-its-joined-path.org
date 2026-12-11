@@ -1,0 +1,82 @@
+#+TITLE: ah search still opens and removes a repository's index by its joined path, so a committed link or journal reaches outside the checkout
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor claude/search-config-path-validation-9a6yen 976e27b711 (code reading; the patch below is unbuilt)
+  :area: =crates/ah-cli/src/search.rs= (=members=, =open_index=, =run_reindex=, =run_search=)
+  :spec: =specs/Semantic-Index.md= § Configuration; =specs/Configuration.md= § =[semantic-index]=
+  :kind: gap
+  :severity: high -- a cloned repository can still make =ah search= overwrite or delete a file outside the checkout through a committed link or rollback journal (fleet-review-1 of 976e27b711)
+  :source: issue #564, the =ah-cli= half the cloud session could not build
+  :END:
+
+* Observed
+
+  #564's fix (e199402e78, 54ac33927c) confines a repository's index in the
+  leaf crates. =ah_config_types::semantic_index::resolve_semantic_index=
+  ignores a repository's =db-path= outside its state directory =.ah/=, with
+  a warning, and =ah_semantic_index::index_db::IndexDb= finds, opens and
+  removes the index from the repository root one directory at a time
+  without following a link, removing a planted =-journal= first. =ah search=
+  does not call it yet: =crates/ah-cli/src/search.rs= still joins
+  =settings.db_path= to the root (=members=), checks the file with
+  =Path::exists=, removes it by that path in =run_reindex=
+  (=std::fs::remove_file=) and opens it with =create_dir_all= and
+  =SqliteSemanticIndex::open= (=open_index=). So with 976e27b711 alone an
+  absolute or =..= =db-path= is refused, but:
+
+  - a committed =.ah= link (or one below it, or at the database) is
+    followed: =ah search reindex --rebuild= deletes what it names, and the
+    search creates or writes an SQLite database there;
+  - a committed database with a hot =-journal= beside it that names any
+    file as its super-journal makes SQLite delete that file on its first
+    read (=pager_delsuper= in =sqlite3.c=).
+
+  The paragraphs #564 added to the specs describe the confined behaviour,
+  which holds for =ah search= only once this is fixed.
+
+* Expected
+
+  =ah search= finds, checks, opens and removes a repository's index
+  through =SearchSettings::index_db= (=IndexDb::exists=, =open=, =remove=),
+  and a workspace's indexes in the user cache through =IndexDb::at=, as
+  written. A refusal is an error naming the link.
+
+* Evidence
+
+  - =crates/ah-cli/src/search.rs= at 976e27b711: =open_index= (around line
+    386), =members= (around 415), =run_reindex= (around 458).
+  - The library's tests at 54ac33927c: =ah-semantic-index=
+    =tests/search_db_path_confinement.rs=, 11 passing; at 5dc6f730b2 its
+    planted-journal test lost the user's =.bashrc=.
+
+* Suggested direction
+
+  The fix and its test are in
+  =issues/2026-12-11-ah-search-still-opens-and-removes-the-repository-index-by-its-joined-path.agent-harbor.patch=
+  (=git format-patch --base=976e27b711=; apply with =git am=). It changes
+  =search.rs= and adds =crates/ah-cli/tests/search_db_path_confinement_cli.rs=.
+  It was written in a session that may not build =ah-cli=: it applies
+  cleanly at 976e27b711 and its files are rustfmt-clean, but it has not been
+  compiled or run.
+
+* Confirmation
+
+  With the patch, =cargo test -p ah-cli --test search_db_path_confinement_cli=
+  passes and =cargo clippy -p ah-cli -- -D warnings= is clean. Without its
+  =search.rs= change, =search_rebuild_refuses_a_committed_state_directory_link=
+  fails (the link is followed and the file outside is replaced); the
+  =db-path= test fails only before e199402e78, whose resolver already
+  refuses the value. Closing this issue deletes this file and the patch.
+
+* Related
+
+  - =ah voice correct= and =ah voice rebuild-dictionary=
+    (=crates/ah-cli/src/voice.rs=, =run_correct= and
+    =run_rebuild_dictionary=) and =query_index_in_process=
+    (=crates/ah-semantic-index/src/lib.rs=), which the daemon's Manager
+    query and ah-rest-server's semantic search (=semantic_search.rs=) use,
+    open =<root>/.ah/semantic-index.db= by path as well, read-write: links
+    followed, a planted journal played back. Tracked as #580.
