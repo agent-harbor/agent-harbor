@@ -272,6 +272,35 @@ requests, makes the same `Log` event from each with the conversion `ah serve` us
 to the session's event stream. `ah serve` keeps making the events and recognizes nothing; the batches
 name their event as every event-text batch does.
 
+**When tracing fails.** A tracing outage never blocks or fails the agent's command. The recorder's
+bridge takes each request from the shim, answers it, and only queues the notifications (command start,
+output chunk, end, file write) for the upstream bridge; nothing the shim waits on depends on the
+upstream bridge.
+
+- **The upstream bridge is unreachable** (no listener at its socket, or a refused connection): the
+  relay connects when it has a notification to send. A notification whose connection fails is
+  dropped; the first failure is logged, and the next notification tries to connect again. The
+  recorder's own events and marks are unaffected.
+- **The upstream bridge is slow or stalled**: the relay writes over one connection, one
+  notification after another, so what reaches `ah serve` is in the order the shim sent it, with
+  nothing reordered or coalesced. While a write waits, later notifications queue, at most 1024 of
+  them. A notification that finds the queue full is dropped, and the first such drop is logged as a
+  warning, once for the recorder's lifetime. A write has no deadline: a bridge that stops reading
+  holds the relay, every later notification is dropped, and the shim and the agent's command run
+  on at full speed. A write that fails drops its notification and its connection; the next
+  notification reconnects.
+- **The recorder exits while a command runs**: the notifications still queued for the upstream
+  bridge are lost, so `ah serve` may see a command start with no end. The shim's sends to the
+  recorder's closed socket fail without raising `SIGPIPE` in the command (Linux sends with
+  `MSG_NOSIGNAL`; macOS sets `SO_NOSIGPIPE` on the connection), so tracing alone never ends the
+  command; the shim reports each failed send on the command's standard error and the command's
+  later output is not traced. Whether the command itself outlives the recorder is the PTY's
+  business: the recorder's exit hangs up the agent's terminal.
+- **The recorder's own annotation of relayed output** reads the same notifications from a bounded
+  in-process channel (1024 events). An annotation that falls further behind skips the oldest
+  output, which is then unmarked, and logs how much it skipped; the relay and the shim never wait
+  for it.
+
 ### The registry
 
 _Serves: CLK-AREQ2, CLK-AREQ5._
@@ -613,6 +642,27 @@ WebAssembly is an alternative, to be adopted only if measured cheaper than the c
   removed) and places each span's characters on that line's cells; it recognizes nothing. A
   `LinkSpans` batch whose `timestamp` an `IdentifierSpans` batch shares is dropped, so a line is
   never marked twice or on a row its anchor guessed wrong.
+
+#### Identifiers a view leaves unmarked
+
+_Serves: CLK-AREQ6._
+
+Two cases leave a recognized identifier unmarked on purpose, because a mark there could sit on the
+wrong text, and a wrong target is worse than none (CLK-AREQ6):
+
+- **A batch naming a timestamp that two events with different texts share is not placed** by the
+  TUI Agent Activity view. The batch counts characters of one text, and the view cannot tell which,
+  unless the batch carries that text in `line_text` (the batches of relayed command output do); a
+  batch naming a timestamp that the same text shares is placed. Test:
+  `a_batch_naming_a_timestamp_two_texts_share_places_nothing`
+  (`crates/ah-tui/src/view_model/event_text_marks.rs`).
+- **A mark that reaches into a card line's changed start or its cut-off end is not drawn** by the
+  Agent Activity view. A card may draw a line's start differently (a bullet, a dropped heading
+  marker, an added indent or level prefix) and may cut the line at the card's width; a mark is
+  placed only through the part of the line the card draws unchanged. Tests:
+  `a_mark_reaching_into_a_changed_start_is_not_drawn` and
+  `a_mark_reaching_past_the_cut_off_end_is_not_drawn`
+  (`crates/ah-tui/src/view_model/event_text_marks.rs`).
 
 #### The WebUI terminal panel
 
