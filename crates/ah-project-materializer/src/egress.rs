@@ -127,6 +127,9 @@ const BLOCKED_V4: &[(Ipv4Addr, u32, &str)] = &[
 ///   address (<https://techdocs.akamai.com/cloud-computing/docs/metadata-service-api>).
 /// - `fd00:42::42` is the Scaleway instance-metadata service's IPv6 address
 ///   (<https://docs.cloud-init.io/en/26.1/reference/datasources/scaleway.html>).
+/// - `fd00::fe` is refused because the security requirements for materializer
+///   fetches name it with the instance-metadata addresses; no provider's
+///   documentation for it was found, so only that one address is refused.
 const BLOCKED_V6: &[(Ipv6Addr, u32, &str)] = &[
     (
         Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0),
@@ -157,6 +160,11 @@ const BLOCKED_V6: &[(Ipv6Addr, u32, &str)] = &[
         Ipv6Addr::new(0xfd00, 0x0042, 0, 0, 0, 0, 0, 0x0042),
         128,
         "the Scaleway instance-metadata address",
+    ),
+    (
+        Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0x00fe),
+        128,
+        "an IPv6 instance-metadata address (fd00::fe)",
     ),
 ];
 
@@ -1107,6 +1115,7 @@ mod metadata_tests {
             "fd00:c1::a9fe:a9fe",
             "fd00:a9fe:a9fe::1",
             "fd00:42::42",
+            "fd00::fe",
             "fe80::1",
             "febf:ffff::1",
             "::ffff:169.254.169.254",
@@ -1137,6 +1146,8 @@ mod metadata_tests {
             "fd00:c1::a9fe:a9ff",
             "fd00:a9fe:a9fe::2",
             "fd00:42::43",
+            "fd00::fd",
+            "fd00::ff",
             "2606:50c0:8000::153",
             "::ffff:140.82.112.3",
         ];

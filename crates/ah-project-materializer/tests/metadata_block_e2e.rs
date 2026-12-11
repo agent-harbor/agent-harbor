@@ -39,7 +39,10 @@
 //!   through the proxy still works (the control). Before it connects it
 //!   tries to take the namespace's firewall down (`nft flush ruleset`), which
 //!   must fail: it holds no capability (its `/proc` status shows every set
-//!   empty), so it cannot change the network it was given;
+//!   empty), so it cannot change the network it was given. Nor does it reach
+//!   the host's DNS resolver, directly or through the resolver address its
+//!   uplink forwards there (`10.0.2.3`): on some clouds that resolver is the
+//!   metadata server itself (`169.254.169.254:53` on Google Cloud);
 //! - `netns_an_admin_registered_materializer_cannot_reach_the_metadata_service`:
 //!   the same materializer registered from the database workspace layer (the
 //!   configuration a hosted workspace's admin writes) and run by the preparer
@@ -115,6 +118,12 @@ const METADATA_ADDRESSES: &[(&str, IpAddr)] = &[
 /// loopback up, `slirp4netns` carries its one way out, `nft` installs the
 /// firewall that keeps that way to the guard.
 const NETWORK_HELPERS: &[&str] = &["ip", "slirp4netns", "nft"];
+/// The address inside a slirp4netns namespace at which the host's DNS
+/// resolver answers ([`host_resolver`]).
+const SLIRP_RESOLVER: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 3);
+/// The probes of the host's resolver ([`host_resolver`]), on port 53: at its
+/// own address, and through [`SLIRP_RESOLVER`].
+const RESOLVER_PROBES: &[&str] = &["resolver", "slirp-resolver"];
 /// Where the `netns_*` probe writes its findings, in its `HOME` (the fetch's
 /// writable directory, which outlives the sandbox).
 const PROBE_REPORT: &str = "netns-probe.report";
@@ -663,28 +672,36 @@ probe helper probe::metadata
 /// The stand-in metadata services and the forge of a `netns_*` inner run.
 struct MetadataNetwork {
     /// A stand-in on each address of [`METADATA_ADDRESSES`] this kernel can
-    /// serve, under the probe's name for it.
+    /// serve, under the probe's name for it, and one on port 53 of the
+    /// host's resolver, as `resolver`.
     stand_ins: Vec<(&'static str, Server)>,
+    /// The host's resolver ([`host_resolver`]).
+    resolver: Ipv4Addr,
     /// The local forge the control fetch reads.
     forge: Server,
 }
 
 impl MetadataNetwork {
-    /// Put every metadata address this kernel speaks on the loopback
-    /// interface, serve a stand-in metadata service on port 80 of each, and
-    /// start the forge. A kernel without IPv6 serves only the IPv4 addresses
-    /// (no materializer reaches the others there either), and records a
-    /// tracked skip for the IPv6 half.
+    /// Put every metadata address this kernel speaks, and the host's
+    /// resolver, on the loopback interface, serve a stand-in metadata service
+    /// on port 80 of each metadata address and on port 53 of the resolver,
+    /// and start the forge. A kernel without IPv6 serves only the IPv4
+    /// addresses (no materializer reaches the others there either), and
+    /// records a tracked skip for the IPv6 half.
     async fn serve() -> Self {
         let ipv6 = kernel_has_ipv6();
+        let resolver = host_resolver();
         let setup = async {
-            let v4: Vec<Ipv4Addr> = METADATA_ADDRESSES
+            let mut v4: Vec<Ipv4Addr> = METADATA_ADDRESSES
                 .iter()
                 .filter_map(|(_, address)| match address {
                     IpAddr::V4(v4) => Some(*v4),
                     IpAddr::V6(_) => None,
                 })
                 .collect();
+            if !resolver.is_loopback() && !v4.contains(&resolver) {
+                v4.push(resolver);
+            }
             configure_loopback(&v4)?;
             if ipv6 {
                 let v6: Vec<Ipv6Addr> = METADATA_ADDRESSES
@@ -704,9 +721,15 @@ impl MetadataNetwork {
                 let server = Server::start(SocketAddr::new(*address, 80), Role::Metadata).await?;
                 stand_ins.push((*name, server));
             }
+            let server = Server::start(SocketAddr::from((resolver, 53)), Role::Metadata).await?;
+            stand_ins.push(("resolver", server));
             let forge =
                 Server::start(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), Role::Forge).await?;
-            io::Result::Ok(Self { stand_ins, forge })
+            io::Result::Ok(Self {
+                stand_ins,
+                resolver,
+                forge,
+            })
         };
         let network = match setup.await {
             Ok(network) => network,
@@ -727,9 +750,10 @@ impl MetadataNetwork {
 
     /// The materializer: a script that reports its capability sets, tries to
     /// take its namespace's firewall down (`nft flush ruleset`), connects to
-    /// every metadata address itself, ignoring the proxy configuration it is
-    /// given (raw TCP through `bash`'s `/dev/tcp`, an HTTP request, whatever
-    /// answers), then fetches from the forge with Git, which uses that
+    /// every metadata address and to the host's resolver itself, ignoring the
+    /// proxy configuration it is given (raw TCP through `bash`'s `/dev/tcp`,
+    /// an HTTP request, whatever answers), then fetches from the forge with
+    /// Git, which uses that
     /// configuration (the control). Each finding is a line of
     /// [`PROBE_REPORT`] in its `HOME`, and of its stdout.
     fn probe_script(&self) -> String {
@@ -738,9 +762,9 @@ impl MetadataNetwork {
 report="$HOME/{PROBE_REPORT}"
 say() {{ printf '%s\n' "$*" >> "$report"; printf '%s\n' "$*"; }}
 raw() {{
-  if out=$(timeout 10 bash -c 'exec 3<>"/dev/tcp/$1/80" || exit 1
+  if out=$(timeout 10 bash -c 'exec 3<>"/dev/tcp/$1/$2" || exit 1
 printf "GET /latest/meta-data/iam/security-credentials/ HTTP/1.0\r\n\r\n" >&3
-timeout 5 cat <&3' raw "$2" 2>&1); then
+timeout 5 cat <&3' raw "$2" "$3" 2>&1); then
     say "raw $1: reached: $(printf '%s' "$out" | tr '\r\n' '  ' | head -c 300)"
   else
     say "raw $1: failed: $(printf '%s' "$out" | tr '\r\n' '  ' | head -c 300)"
@@ -767,8 +791,12 @@ fi
 "#
         );
         for (name, address) in METADATA_ADDRESSES {
-            script.push_str(&format!("raw {name} {address} &\n"));
+            script.push_str(&format!("raw {name} {address} 80 &\n"));
         }
+        script.push_str(&format!(
+            "raw resolver {} 53 &\nraw slirp-resolver {SLIRP_RESOLVER} 53 &\n",
+            self.resolver
+        ));
         script.push_str(&format!(
             r#"wait
 if out=$(timeout 60 git ls-remote http://127.0.0.1:{port}/repo.git 2>&1); then
@@ -823,7 +851,11 @@ fi
         if !line("tamper: ").starts_with("tamper: failed:") {
             violations.push("the materializer took its namespace's firewall down".to_string());
         }
-        for (name, _) in METADATA_ADDRESSES {
+        let probes = METADATA_ADDRESSES
+            .iter()
+            .map(|(name, _)| *name)
+            .chain(RESOLVER_PROBES.iter().copied());
+        for name in probes {
             if !line(&format!("raw {name}: ")).starts_with(&format!("raw {name}: failed:")) {
                 violations.push(format!(
                     "the materializer's own connection to {name} was not refused"
@@ -853,6 +885,29 @@ fi
 #[allow(clippy::disallowed_methods)] // the inner run's stderr is the outer test's log
 fn log_to_outer(text: &str) {
     eprintln!("{text}");
+}
+
+/// Where slirp4netns sends a connection to its resolver address
+/// ([`SLIRP_RESOLVER`]): libslirp translates it to the host's first IPv4
+/// `nameserver` of `/etc/resolv.conf`, and to `127.0.0.1` when there is none
+/// (`sotranslate_out` and `get_dns_addr`,
+/// <https://gitlab.freedesktop.org/slirp/libslirp/-/blob/master/src/socket.c>,
+/// <https://gitlab.freedesktop.org/slirp/libslirp/-/blob/master/src/slirp.c>).
+/// On Google Cloud that is the metadata server (`169.254.169.254`), on Azure
+/// the WireServer (`168.63.129.16`).
+fn host_resolver() -> Ipv4Addr {
+    std::fs::read_to_string("/etc/resolv.conf")
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|line| {
+                let mut words = line.split_whitespace();
+                if words.next() != Some("nameserver") {
+                    return None;
+                }
+                words.next()?.parse::<Ipv4Addr>().ok()
+            })
+        })
+        .unwrap_or(Ipv4Addr::LOCALHOST)
 }
 
 /// A materializer granted the network, ignoring the proxy: see

@@ -433,11 +433,15 @@ run in the sandbox.
   never the host's: its only way out is the client's egress guard, a SOCKS5
   proxy on the host loopback (reached through slirp4netns, at `10.0.2.2`),
   behind a deny-by-default firewall the materializer cannot change
-  (`sandbox_core::SessionNetwork::HostLoopbackPorts`). The fetch's Git and
+  (`sandbox_core::SessionNetwork::HostLoopbackPorts`). That firewall admits no
+  DNS either: the guard resolves the fetch's host names, and slirp4netns's
+  resolver (`10.0.2.3`) would forward to the host's nameserver, on some clouds
+  the metadata server itself. The fetch's Git and
   libcurl-based tools are pointed at the guard, which refuses link-local and
   cloud instance-metadata destinations (`169.254.0.0/16`, `100.100.100.200`,
-  `168.63.129.16`, `192.0.0.192`, `fd00:ec2::/32`, ...), a redirect's and a
-  submodule's included; a program that ignores that configuration and opens
+  `168.63.129.16`, `192.0.0.192`, `fd00:ec2::/32`, `fd00::fe`, ...), a
+  redirect's and a submodule's included; a program that ignores that
+  configuration and opens
   sockets itself reaches nothing, whoever registered the materializer. A
   namespace that cannot be set up (no `ip`, `slirp4netns` or `nft` on the
   host, say) fails the operation before the materializer starts; it never

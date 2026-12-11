@@ -181,6 +181,9 @@ struct LaunchOptions {
     /// [`SLIRP_HOST_ADDR`]; empty (the default) keeps the host's loopback
     /// out of reach (see [`ProcessManager::with_host_loopback_ports`]).
     host_loopback_ports: Vec<u16>,
+    /// The deny-by-default egress chain admits no DNS to slirp4netns's
+    /// resolver (see [`ProcessManager::without_resolver_egress`]).
+    deny_resolver_egress: bool,
     /// Destinations the workload may reach at these TCP ports only (see
     /// [`ProcessManager::with_egress_port_restrictions`]); empty (the
     /// default) narrows nothing.
@@ -698,20 +701,23 @@ fn build_egress_port_restriction_nft_ruleset(allowed: &[std::net::SocketAddr]) -
 /// denied (deny-by-default, never open).
 ///
 /// Pure/string-only so it can be unit-tested without a namespace.
-fn build_egress_nft_ruleset(allow: &[EgressNetwork]) -> String {
+fn build_egress_nft_ruleset(allow: &[EgressNetwork], admit_resolver: bool) -> String {
     let mut rules = String::new();
     rules.push_str("table inet ah_egress {\n");
     rules.push_str("  chain output {\n");
     rules.push_str("    type filter hook output priority 0; policy drop;\n");
     // Loopback traffic never leaves the host and is required for local IPC.
     rules.push_str("    oifname \"lo\" accept\n");
-    // DNS to the slirp resolver so declared hostnames still resolve.
-    rules.push_str(&format!(
-        "    ip daddr {SLIRP_DNS_ADDR} udp dport 53 accept\n"
-    ));
-    rules.push_str(&format!(
-        "    ip daddr {SLIRP_DNS_ADDR} tcp dport 53 accept\n"
-    ));
+    // DNS to the slirp resolver so declared hostnames still resolve, unless
+    // the launch left it out (`ProcessManager::without_resolver_egress`).
+    if admit_resolver {
+        rules.push_str(&format!(
+            "    ip daddr {SLIRP_DNS_ADDR} udp dport 53 accept\n"
+        ));
+        rules.push_str(&format!(
+            "    ip daddr {SLIRP_DNS_ADDR} tcp dport 53 accept\n"
+        ));
+    }
     for network in allow {
         rules.push_str(&format!("    {} accept\n", network.nft_match()));
     }
@@ -1429,6 +1435,20 @@ impl ProcessManager {
     /// narrowing firewall fails the launch closed.
     pub fn with_host_loopback_ports(mut self, ports: Vec<u16>) -> Self {
         self.launch_options.host_loopback_ports = ports;
+        self
+    }
+
+    /// Admit no DNS to slirp4netns's resolver (`10.0.2.3:53`) in the
+    /// deny-by-default egress chain ([`ProcessConfig::egress_allowlist_ips`]),
+    /// which otherwise always admits it: for a workload that hands every host
+    /// name to a proxy at an admitted address, so that nothing else leaves
+    /// its namespace. slirp4netns forwards that resolver to the host's own
+    /// nameserver (the first of `/etc/resolv.conf`), which on some clouds is
+    /// the instance-metadata server (`169.254.169.254:53` on Google Cloud,
+    /// the WireServer `168.63.129.16:53` on Azure): a way out that no proxy
+    /// judges. Only meaningful with the egress allowlist.
+    pub fn without_resolver_egress(mut self) -> Self {
+        self.launch_options.deny_resolver_egress = true;
         self
     }
 
@@ -4037,7 +4057,8 @@ impl ProcessManager {
     /// means the deny-by-default ruleset is active.
     fn setup_egress_firewall(&self) -> Result<()> {
         let admitted = self.egress_admitted();
-        let ruleset = build_egress_nft_ruleset(&admitted);
+        let ruleset =
+            build_egress_nft_ruleset(&admitted, !self.launch_options.deny_resolver_egress);
         info!(
             "Installing per-host egress allowlist firewall ({} allowed address range(s))",
             admitted.len()
@@ -4739,6 +4760,12 @@ impl ProcessManager {
     pub fn host_loopback_ports(&self) -> &[u16] {
         &self.launch_options.host_loopback_ports
     }
+
+    /// Whether the deny-by-default egress chain admits DNS to slirp4netns's
+    /// resolver ([`Self::without_resolver_egress`]).
+    pub fn admits_resolver_egress(&self) -> bool {
+        !self.launch_options.deny_resolver_egress
+    }
 }
 
 #[cfg(test)]
@@ -4925,6 +4952,35 @@ mod tests {
     fn test_process_manager_creation() {
         let manager = ProcessManager::new();
         assert!(!manager.config().command.is_empty());
+    }
+
+    /// The deny-by-default egress chain admits DNS to slirp4netns's resolver
+    /// unless the launch leaves it out
+    /// ([`ProcessManager::without_resolver_egress`]); the admitted ranges
+    /// and the drop policy stay either way.
+    #[test]
+    fn egress_ruleset_admits_the_slirp_resolver_unless_left_out() {
+        let admitted = [EgressNetwork::from(std::net::IpAddr::V4(SLIRP_HOST_ADDR))];
+        let with = build_egress_nft_ruleset(&admitted, true);
+        let without = build_egress_nft_ruleset(&admitted, false);
+        for ruleset in [&with, &without] {
+            assert!(ruleset.contains("policy drop;"), "{ruleset}");
+            assert!(ruleset.contains("oifname \"lo\" accept"), "{ruleset}");
+            assert!(ruleset.contains("10.0.2.2"), "{ruleset}");
+        }
+        assert!(
+            with.contains("ip daddr 10.0.2.3 udp dport 53 accept"),
+            "{with}"
+        );
+        assert!(
+            with.contains("ip daddr 10.0.2.3 tcp dport 53 accept"),
+            "{with}"
+        );
+        assert!(!without.contains("10.0.2.3"), "{without}");
+
+        let manager = ProcessManager::new();
+        assert!(manager.admits_resolver_egress());
+        assert!(!manager.without_resolver_egress().admits_resolver_egress());
     }
 
     /// Verifies that ProcessManager correctly stores and exposes all ProcessConfig

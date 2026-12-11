@@ -1035,6 +1035,8 @@ mod tests {
             vec![IpAddr::V4(sandbox_core::SLIRP_HOST_ADDR)]
         );
         assert_eq!(manager.host_loopback_ports(), &[port]);
+        // No DNS leaves either: the guard resolves the fetch's host names.
+        assert!(!manager.admits_resolver_egress());
     }
 
     /// Whether this host can create the sandbox's namespaces; records a

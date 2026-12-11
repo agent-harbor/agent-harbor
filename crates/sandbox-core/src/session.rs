@@ -125,14 +125,16 @@ pub enum SessionNetwork {
     /// ([`ProcessConfig::allow_internet`]) keeps the host loopback for these
     /// ports only ([`ProcessManager::with_host_loopback_ports`]), and the
     /// namespace's deny-by-default egress firewall
-    /// ([`ProcessConfig::egress_allowlist_ips`]) admits only loopback, DNS to
-    /// slirp4netns's resolver, and [`crate::SLIRP_HOST_ADDR`], which a second
-    /// firewall narrows to `ports`. Everything else the host could reach —
-    /// the internet, the host's other local services, link-local and cloud
-    /// instance-metadata addresses — is dropped. The workload holds no
-    /// capability that could change either firewall. Name resolution is the
-    /// host's configuration, whose servers the firewall does not admit, so
-    /// the workload hands host names to the proxy rather than resolving them.
+    /// ([`ProcessConfig::egress_allowlist_ips`]) admits only loopback and
+    /// [`crate::SLIRP_HOST_ADDR`], which a second firewall narrows to
+    /// `ports`. It admits no DNS, not even to slirp4netns's resolver, which
+    /// forwards to the host's nameserver
+    /// ([`ProcessManager::without_resolver_egress`]): the workload hands host
+    /// names to the proxy rather than resolving them. Everything else the
+    /// host could reach — the internet, its resolver, the host's other local
+    /// services, link-local and cloud instance-metadata addresses — is
+    /// dropped. The workload holds no capability that could change either
+    /// firewall.
     ///
     /// The launch needs `ip`, `slirp4netns` and `nft`, and fails closed: a
     /// namespace, uplink or firewall that cannot be set up stops it before
@@ -579,7 +581,7 @@ impl SessionSandbox {
                 manager = manager.with_hosts_only_resolution(resolvable_hosts.clone());
             }
             SessionNetwork::HostLoopbackPorts { ports } => {
-                manager = manager.with_host_loopback_ports(ports.clone());
+                manager = manager.with_host_loopback_ports(ports.clone()).without_resolver_egress();
             }
             SessionNetwork::Host => {}
         }
@@ -847,9 +849,10 @@ mod tests {
 
     /// A host loopback network is a private namespace whose one way out
     /// (slirp4netns) the deny-by-default allowlist opens to the host's
-    /// address alone, narrowed to the named ports; it needs a port, and port
-    /// 0 is none. The other networks keep their shape: `Isolated` has no
-    /// uplink and `Host` no namespace.
+    /// address alone, narrowed to the named ports, with no DNS to
+    /// slirp4netns's resolver; it needs a port, and port 0 is none. The other
+    /// networks keep their shape: `Isolated` has no uplink and `Host` no
+    /// namespace.
     #[test]
     fn host_loopback_ports_network_leaves_only_through_those_ports() {
         let ws = workspace();
@@ -871,6 +874,7 @@ mod tests {
         );
         assert!(manager.config().egress_allowlist_hosts.is_empty());
         assert_eq!(manager.host_loopback_ports(), &[4321, 4322]);
+        assert!(!manager.admits_resolver_egress());
         assert!(manager.namespace_config().is_some_and(|ns| ns.net_ns && ns.user_ns));
 
         for ports in [vec![], vec![0], vec![80, 0]] {
