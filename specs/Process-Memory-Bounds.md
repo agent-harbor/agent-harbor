@@ -242,11 +242,10 @@ every call's whole input for the recorder's life, the content of every file
 a `Write` or `Edit` wrote among them
 (`issues/2026-12-10-the-claude-task-ledger-keeps-every-tool-calls-whole-input-for-the-recorders-life.org`).
 
-No structure of the recorder registers with its memory guard's shed step
-yet (`MemoryGuard::with_shedder`): at the soft limit and at the cap the
-guard only returns freed memory to the system (`malloc_trim`).
-§ [Escalation of the recorder](#escalation-of-the-recorder-pmb-areq6), step 2,
-names what the recorder is to shed.
+The recorder's structures are shed through the guard's process-wide
+shedders (`ah_memory_guard::add_shedder`, registered by the recorder once
+it runs, since the guard starts before it): what it sheds so far is in
+§ [Escalation of the recorder](#escalation-of-the-recorder-pmb-areq6), step 2.
 
 The daemon growth reported from bare-002 was not reproduced on bare-004,
 where daemons of two builds kept replacing each other every few minutes
@@ -440,7 +439,8 @@ transcript, which grows for as long as the session does.
 
 ### Escalation of the recorder (PMB-AREQ6)
 
-Serves: PMB-AREQ6. ☐ Not implemented yet; until it is, the recorder follows
+Serves: PMB-AREQ6. ◐ Step 2 partly implemented; step 1's notification
+and steps 3–4 are not yet; until they are, the recorder follows
 § [Escalation](#escalation). For the recorder the steps above become:
 
 1. _Soft limit (80 %): warn._ The guard trims at every check above it, and
@@ -454,6 +454,18 @@ Serves: PMB-AREQ6. ☐ Not implemented yet; until it is, the recorder follows
    command-trace consumers' per-command state (snapshots of the commands in
    flight are skipped and logged). It trims and measures again; back under
    the cap, it continues fully and logs what it shed.
+   _Implemented so far (2026-12-10):_ the guard's shed, on crossing the soft
+   limit and at the cap, asks the recorder's loop to shed
+   (`crates/ah-tui/src/record/memory_shed.rs`), which drops the frame
+   scrollback but the last captured frame (`TerminalState::shed_frame_scrollback`;
+   the lines keep their absolute numbers) and skips the queued command
+   snapshots, and logs a WARN `recorder_memory_shed` with both counts. The
+   parser's own scrollback is not shed yet: the `vt100` fork has no way to
+   drop held lines in place, and rebuilding the parser would renumber them.
+   The per-command sets are not shed yet either. The Claude task ledger,
+   which held every tool call's input, is bounded instead
+   (§ [Other structures](#other-structures)); whether it was what grew in the
+   reported recorders was not measured.
 3. _Still over the cap: restart in place._ The recorder `execve`s the same
    `ah` (same pid) as a runner that adopts the live session, through the
    hand-off of [Live-Upgrades.md](Live-Upgrades.md) § Stop and resume

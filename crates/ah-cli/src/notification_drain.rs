@@ -756,6 +756,7 @@ impl NotificationDrainScope {
                     expected: from,
                     start: shown.start,
                     to,
+                    backstop: false,
                 },
                 &competing,
                 chrono::Utc::now(),

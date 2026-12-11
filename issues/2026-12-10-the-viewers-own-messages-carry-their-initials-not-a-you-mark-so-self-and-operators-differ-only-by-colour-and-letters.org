@@ -1,0 +1,72 @@
+#+TITLE: The viewer's own messages carry their initials, not a "You" mark, so self and another operator differ only by colour and letters
+# cspell:ignore achromatopsia greyscale recognising
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/shared/src/lib/activity-feed/feed-items.ts= (=humanAuthor=), =webui/shared/src/components/activity-feed/marks.tsx= (=PersonMark=), =webui/shared/src/components/activity-feed/ActivityFeedView.tsx= (bubble rows)
+  :spec: =specs/Design-System/WebUI/activity-feed.md= FEED-5; =specs/Design-System/WebUI/activity-feed-gui.md= FST-5, FST-B-15 vs FST-B-40
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  - =humanAuthor= gives =self= the viewer's own initials: =feed-items.ts:1039@70a2eb2cae=
+    : return { role: 'self', name: 'You', initials: initialsOf(ctx.self.name ?? 'You') };
+  - =PersonMark= draws =props.author.initials= (=marks.tsx:255@70a2eb2cae=); "You" is only its =aria-label=
+    and =title= (=:235-236=). The "You" label beside the mark appears only with =label=, and the feed's rows
+    pass none (=ActivityFeedView.tsx:256=, =:1657=: =<PersonMark author={…} />=).
+  - Self and operator bubbles share one style: =activity-feed.css= has no =[data-author]= rule, and both are
+    right-aligned (FST-B-13).
+
+  So, without colour, a self bubble and another operator's bubble differ only in which letters are in the
+  mark.
+
+  Severity: low. In a multi-person session a greyscale or colour-blind reader
+  can tell their own messages only by recognising their own initials; the spec
+  contradicts itself on the fix.
+
+* Expected
+
+  - =specs/Design-System/WebUI/activity-feed.md:126-129@70a2eb2cae= (FEED-5): "=self= is distinguishable from
+    every other operator at a glance by more than hue (for example 'You' as the label, or a different
+    alignment or rail side), so a screenshot of a three-person session shows which rows the viewer wrote."
+  - =specs/Design-System/WebUI/activity-feed-gui.md:84-89= (FST-5): the mark is "initials for humans, 'You'
+    for =self=".
+  - =activity-feed-gui.md:269-276= (FST-B-15): "=self= a bubble with its tint and the 'You' mark; another
+    operator a bubble with their tint, initials mark and name on the first line … _Check:_ in the
+    achromatopsia capture of the multi-author story each of the three is identified from shape and label
+    alone."
+
+  These contradict =activity-feed-gui.md:684-694= (FST-B-40): "No name (nor 'You') leads a human bubble …
+  (the avatar's tooltip and the bubble's accessible name keep the name)". FST-B-40 says it supersedes
+  FST-B-1's inline operator name, but it does not amend FST-5 or FST-B-15, whose check can no longer pass.
+
+  Proposed: decide one cue and write it into FST-5 and FST-B-15. For example, a "You" (or "Me") mark in
+  place of the viewer's initials, or a distinct mark shape for =self=; then update =humanAuthor= or
+  =PersonMark= to match.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  Read from the source at =70a2eb2cae=; not exercised.
+
+* Related
+
+  - =milestones/2026-11-30-WebUI-Brief-Gaps.milestones.org= WBG-M6 (attribution of an unattributed message,
+    FST-1): a different self/operator defect.
+  - =issues/2026-12-10-the-feeds-avatars-draw-a-1-5px-full-strength-ring-and-filled-disc-where-fst-6-fixes-a-1px-ring-at-40-percent.org=
+    (audit ah-ds-a, the person mark's ring and fill).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: render the multi-author story (=AuthorsAndModels*=) and assert the =self= row's
+  =activity-person-mark= differs from an operator's by text or shape, not only by =color=. Or run the
+  FST-B-15 achromatopsia capture check.

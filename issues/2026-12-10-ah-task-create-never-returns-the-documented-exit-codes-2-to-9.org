@@ -1,0 +1,55 @@
+#+TITLE: =ah task create= never returns the documented exit codes 2-9, and exits 1 instead of 10 outside a repository in non-interactive mode
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/task.rs= (=TaskCreateArgs::run=), =crates/ah-cli/src/main.rs= (=main= returns =anyhow::Result=)
+  :spec: =specs/CLI/task.md= § "Exit Codes" lines 937-953, flowchart lines 664-671, Non-Interactive Mode line 933 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The only explicit exit statuses in =crates/ah-cli/src/task.rs= are the
+  three =std::process::exit(10)= calls (=:1856=, =:3577=, =:3596@0abed1535a=).
+  Every other failure is an =anyhow= error returned to =main=
+  (=crates/ah-cli/src/main.rs:184=, =fn main() -> Result<()>=), which exits
+  =1=: an invalid branch name (=validate_branch_name=, =:2591-2605=), a
+  failed =git checkout -b=, a missing agent binary, an unreachable
+  =--remote-server=, a bad configuration. Outside a repository,
+  =VcsRepo::new= fails (=:1746-1751=) with exit 1 whether or not
+  =--non-interactive= is set; there is no repository/workspace selection
+  prompt.
+
+* Expected
+
+  =specs/CLI/task.md:941-953@0abed1535a=: 2 repository error, 3 agent launch
+  error, 4 authentication, 5 network ("Remote server unreachable"),
+  6 resource, 7 validation ("Invalid branch name"), 8 configuration,
+  9 browser automation, 10 interactive required. Line 933 and the
+  flowchart (lines 667-672): outside a repository without =--repo=/=--workspace=,
+  =--non-interactive= exits 10, otherwise the user is asked to select a
+  target.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading (=grep -n 'exit(' crates/ah-cli/src/task.rs=
+  shows only the three exit-10 sites).
+
+* Related
+
+  =2026-12-10-ah-task-create-leaves-the-new-branch-behind-on-exit-10-and-devshell-errors.org=.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah task create 'bad/name' --prompt x; echo $?= prints 1 (spec: 7).
+  =cd /tmp && ah task create t --prompt x --non-interactive; echo $?=
+  prints 1 (spec: 10).

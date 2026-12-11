@@ -1,0 +1,47 @@
+#+TITLE: The Long-Horizon "Executing a Plan.org Plan" example runs ah long-horizon run, a command that does not exist; the supported entry point is ah implement
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/Long-Horizon-Task-Execution.md= §Example: Executing a Plan.org Plan, =crates/ah-cli/src/lib.rs= (top-level command enum)
+  :severity: low
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =ah= has no =long-horizon= subcommand: =rg -n -i 'long-horizon|LongHorizon'
+  crates/ah-cli/src/lib.rs crates/ah-cli/src/main.rs= has no hit. Plans are executed
+  with =ah implement= (crates/ah-cli/src/implement.rs). Its flags are =--loop=,
+  =--milestone-strategy=, =--agent= (:138), =--working-copy= (:186),
+  =--max-retries= (:196-197), =--timeout= and others; there is no =--impl-agent=,
+  =--review-working-copy= or =--review-jobs=.
+  The v1 POC binary is =loop-driver-poc= (crates/loop-driver-poc).
+
+* Expected
+
+  specs/Long-Horizon-Task-Execution.md:2860-2880@0abed1535a (§Example: Executing a
+  Plan.org Plan): "=ah long-horizon run specs/MVP.milestones.org=", optionally with
+  "=--impl-agent claude-code --review-working-copy isolated --review-jobs auto
+  --max-retries 3=", and "The =ah long-horizon run= command: 1. Parses the milestone
+  file ... 4. Continues until all milestones complete". The example must use the
+  shipped command (=ah implement=) and its flags.
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged when re-checked at 455b516656 (code read, not run;
+  the crates/ah-cli/src/main.rs diff to the tip adds no such command).
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. Reproduction that would show the expected behaviour: the spec's example
+  command, =ah long-horizon run specs/MVP.milestones.org=, starts executing the plan. Today it
+  fails with clap's unrecognized-subcommand error. Control: =ah implement --help= succeeds and
+  lists =--max-retries=. If the spec is corrected instead, the check is by reading: the example
+  names =ah implement= and only flags it accepts.

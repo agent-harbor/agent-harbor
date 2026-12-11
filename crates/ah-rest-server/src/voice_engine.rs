@@ -240,6 +240,19 @@ impl EngineCall {
         self.done.load(Ordering::SeqCst)
     }
 
+    /// Whether the call has ended: its `ended` frame was sent. The engine may
+    /// keep the call's socket open after that (the call is not yet done) for
+    /// the verdict's answer, but the conversation is over.
+    pub fn has_ended(&self) -> bool {
+        self.is_done()
+            || self
+                .log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|frame| frame.event == "ended")
+    }
+
     /// The frames so far and a receiver of the later ones, taken together.
     pub fn subscribe(&self) -> (Vec<CallFrame>, broadcast::Receiver<CallFrame>) {
         let log = self.log.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

@@ -1,0 +1,76 @@
+#+TITLE: Account-Selection-Test-Strategy.md's status header and Serves line omit MAS-AREQ8, MAS-AREQ9, MAS-INV30..32 and OD-36..41, which its body verifies
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Account-Selection-Test-Strategy.md, specs/Credentials-Management.md
+  :kind: stale
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Account-Selection-Test-Strategy.md vs ah-credentials selection tests
+  :END:
+
+* Observed
+
+  =specs/Account-Selection-Test-Strategy.md=, status header (lines 5-6
+  @0abed1535a):
+
+  #+begin_quote
+  the decisions `OD-1`..`OD-35` it depends on were decided by the operator on
+  2026-11-14 [...] the requirements it derives from, `MAS-AREQ1`..`MAS-AREQ6`,
+  were approved by the operator on 2026-11-14, and `MAS-AREQ7`, added that
+  day, is proposed
+  #+end_quote
+
+  and the =_Serves:_= paragraph (lines 11-19): MAS-AREQ1..MAS-AREQ5,
+  MAS-AREQ6, MAS-AREQ7, MAS-CON1..MAS-CON5; "It verifies the design
+  invariants (`MAS-INV1`..`MAS-INV21`, `MAS-INV28` and `MAS-INV29`)".
+
+  The body verifies more than that:
+  - =MAS-AREQ9= (approved 2026-11-17, =specs/Credentials-Management.md= line
+    2212) in =SEL-P-L18= (line 121), =SEL-P-L24= (line 1229) and =SEL-T-127=,
+    =SEL-T-131=, =SEL-T-134= to =SEL-T-139= (lines 1569-1581);
+  - =MAS-AREQ8= and =MAS-INV30= (tests 917-921, mapping at line 1263);
+  - =MAS-INV31= and =MAS-INV32= (=SEL-P-S32=, line 1186);
+  - decisions =OD-36=, =OD-37=, =OD-40=, =OD-41= (lines 1572-1577), all
+    decided 2026-11-17, after the header's 2026-11-14.
+
+  Several of these are already implemented and cite the ids, e.g.
+  =crates/ah-credentials/tests/weekly_admission.rs=, =test_weekly_reserve_tapers=
+  (SEL-T-134, OD-37, line 759) and =crates/ah-credentials/tests/admission_selection.rs=
+  (SEL-T-135, OD-40, line 243).
+
+* Expected
+
+  The header and =_Serves:_= line name every requirement, invariant and
+  decision the strategy's tests are derived from, so a reader of
+  =specs/Credentials-Management.md= can find the tests of MAS-AREQ8/9 here
+  and a reviewer can tell which decisions the thresholds rest on.
+
+* Evidence
+
+  Inferred from reading at 0abed1535a; nothing was run. Read the header,
+  the property/test/mutation tables cited above and the requirement headings
+  in =specs/Credentials-Management.md= (lines 2095, 2181, 2212). Unchanged at
+  =origin/agents= =e7c6710207=.
+
+* Suggested direction
+
+  Update the header and the =_Serves:_= paragraph: add MAS-AREQ8 (proposed)
+  and MAS-AREQ9 (approved 2026-11-17), MAS-INV30..32, and the decision range
+  through OD-41 with its dates.
+
+* Related
+
+  =milestones/2026-11-15-Model-Access-And-Reserve-Planning.milestones.org=
+  (MRP16 covers MAS-AREQ8). No open issue found (searched =issues/= for
+  =Account-Selection-Test-Strategy=).
+
+* Confirmation
+
+  Not yet confirmed. A check, not a test: a spec lint over this file that
+  collects every =MAS-AREQ<n>=, =MAS-INV<n>= and =OD-<n>= id cited in its
+  tables and asserts each falls inside the ranges its header names. Today
+  it reports MAS-AREQ8, MAS-AREQ9, MAS-INV30..32 and OD-36..41. Exact
+  comparison; belongs with =just lint-specs= if such id checks are wanted.

@@ -379,10 +379,20 @@ fn page_runner() -> Result<crate::daemon::browser_page_collector::AhBrowserRunne
 async fn web_usage_body(s: &Settings, account: &str, read: UsageRead) -> Result<String, String> {
     use ah_account_limits::browser_pages::BrowserService;
     let profile = browser_profile(s, account)?;
-    let payload = page_runner()?
-        .run_script(&profile, BrowserService::Claude, &web_read_script(read))
-        .await
-        .map_err(|e| format!("the page script did not run: {e:?}"))?;
+    let (ran, form) = page_runner()?
+        .run_script_with_fallback(&profile, BrowserService::Claude, &web_read_script(read))
+        .await;
+    tracing::info!(
+        account,
+        form = form.as_str(),
+        "cloud resets: the read's page script ran"
+    );
+    let payload = ran.map_err(|e| {
+        format!(
+            "the page script did not run ({} form): {e:?}",
+            form.as_str()
+        )
+    })?;
     match web_read_of(&payload) {
         WebRead::Usage { body, .. } => Ok(body),
         WebRead::SignedOut => Err(format!("profile {profile} is not signed in to claude.ai")),
@@ -601,7 +611,14 @@ impl ResetClaimTransport for WebTransport {
             Ok(runner) => runner,
             Err(message) => return ClaimSendOutcome::Refused { status: 0, message },
         };
-        let ran = runner.run_script(&self.profile, BrowserService::Claude, &script).await;
+        let (ran, form) = runner
+            .run_script_with_fallback(&self.profile, BrowserService::Claude, &script)
+            .await;
+        tracing::info!(
+            profile = %self.profile,
+            form = form.as_str(),
+            "cloud resets: the claim's page script ran"
+        );
         let send = match &ran {
             Ok(payload) => web_claim_of(Ok(payload)),
             // Before the page's script reached the POST: the profile was
@@ -610,7 +627,12 @@ impl ResetClaimTransport for WebTransport {
             Err(
                 BrowserRunError::ProfileLocked
                 | BrowserRunError::Unsupported
-                | BrowserRunError::Failed("spawn" | "instance" | "navigation"),
+                | BrowserRunError::Failed(
+                    "spawn"
+                    | "instance"
+                    | "navigation"
+                    | crate::daemon::browser_page_collector::INSTANCE_NOT_FOUND,
+                ),
             ) => web_claim_of(Err(WebRunFailure::BeforeScript)),
             Err(_) => web_claim_of(Err(WebRunFailure::DuringScript)),
         };
