@@ -2479,7 +2479,7 @@ package's own header, not its file name: `dpkg-deb -f`, `rpm -qp`, and the
 - a file whose name does not begin with its header name.
 
 _Approved 2026-12-11 by ZK (remove old package relations)._ It replaces the table of
-relations to earlier packages. ☐ Not implemented. No
+relations to earlier packages. ✓ Implemented (`packaging/nfpm/`, `tests/nfpm_package_relations_test.py`). No
 package declares a relation to a package Agent Harbor no longer builds: no `Replaces:`,
 `Breaks:`, `Conflicts:` or `Obsoletes:` naming `agent-harbor-cli` or `agent-harbor-gui`,
 and no `agent-harbor-fs` `Replaces:`/`Breaks: agent-harbor (<< …)` for the files
@@ -4142,7 +4142,7 @@ Every host that is not NixOS takes this flow ([Installation Method Selection](#i
    gets `agent-harbor` beside it, which depends on it. The retired `agent-harbor-cli` is not
    handled: a development machine that has it removes it by hand first
    ([Linux Package Repositories](#linux-package-repositories); approved 2026-12-11, replacing
-   "the package manager's conflict applies"; ☐ not implemented).
+   "the package manager's conflict applies").
 
    `agent-harbor` installs `ah`, `oq`, `ah-fs-snapshots-daemon`, the daemon's service (the
    socket-activated systemd units in the `.deb`, `.rpm` and Arch packages; the OpenRC service
