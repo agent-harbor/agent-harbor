@@ -1184,7 +1184,11 @@ impl VaultSyncClient {
                 continue;
             }
             let local_version = Self::local_version(vault, &id)?;
-            if (summary.version as u64) <= local_version && local_version != 0 {
+            // An object the migration step left in format 1 for the relay's
+            // format-2 copy is fetched at the version the ledger holds too.
+            let awaited =
+                summary.version as u64 == local_version && vault.awaits_relay_format_2(&id)?;
+            if (summary.version as u64) <= local_version && local_version != 0 && !awaited {
                 if !report.pushed.contains(&id) && !report.pulled.contains(&id) {
                     report.unchanged.push(id.clone());
                 }

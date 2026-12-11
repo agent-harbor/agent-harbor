@@ -15,7 +15,7 @@
 //! the format of from the relay's objects that open
 //! ([`Vault::take_relay_format_2`], "A new device's first pass").
 
-use super::{Vault, write_private};
+use super::{LocalObject, Vault, write_private};
 use crate::error::{Result, VaultError};
 use crate::object::{
     HANDOVER_PREFIX, ObjectFormat, SEALED_OBJECT_FORMAT_2, SealedObject, SyncState,
@@ -139,6 +139,14 @@ pub struct FormatMigration {
     /// The objects it refused and left in format 1, with the reason (a payload
     /// that names another object, or one that does not open).
     pub refused: Vec<(String, String)>,
+    /// The format-1 objects it left for the relay's format-2 copies, on a
+    /// device that had seen the vault migrated by another device
+    /// ([`Vault::format_2_seen`]). Each was in sync with a relay, so its
+    /// content may be what a relay served this device (format 1 binds
+    /// nothing), and the step certifies none of it. A pull replaces each with
+    /// the relay's format-2 copy once one opens
+    /// ([`Vault::awaits_relay_format_2`]); until then the device refuses it.
+    pub left_for_relay: Vec<String>,
 }
 
 impl Vault {
@@ -532,6 +540,27 @@ impl Vault {
         write_private(&path, &serde_json::to_vec_pretty(&record)?)
     }
 
+    /// Whether this device awaits the relay's format-2 copy of `object_id`: it
+    /// holds the object as a personal object in format 1 at rest, on a vault
+    /// it migrated, with the vault unlocked (the step left it for the relay,
+    /// [`FormatMigration::left_for_relay`]). A pull fetches such an object
+    /// even at the version the ledger holds, so that a format-2 copy that
+    /// opens under the relay's labels replaces it. A handover object, which
+    /// stays in format 1, never does; neither does an object of a locked
+    /// vault, whose marker cannot be opened.
+    pub fn awaits_relay_format_2(&mut self, object_id: &str) -> Result<bool> {
+        if !self.is_unlocked() || object_id.starts_with(HANDOVER_PREFIX) {
+            return Ok(false);
+        }
+        let Some(LocalObject::Personal(object)) = self.read_object(object_id)? else {
+            return Ok(false);
+        };
+        if object.format() != ObjectFormat::Format1 {
+            return Ok(false);
+        }
+        Ok(self.object_format_verdict()? == MarkerVerdict::Migrated)
+    }
+
     /// The object a relay presented in format 2 on this vault, which this
     /// device has not migrated, if one was recorded
     /// ([`Self::record_format_2_seen`]): the vault's sync is paused until its
@@ -570,7 +599,14 @@ impl Vault {
     /// - a handover object is left as it is (its outer layer is sealed to one
     ///   device's key; the device that sent it writes it again);
     /// - an `ah-registry-credential/v1` payload must name this object (its
-    ///   account and agent), or the object is refused and left in format 1.
+    ///   account and agent), or the object is refused and left in format 1;
+    /// - on a device that has seen the vault migrated by another device (a
+    ///   relay presented a format-2 copy that opened, [`Self::format_2_seen`]),
+    ///   a format-1 object in sync with a relay (no local write since its last
+    ///   pass) is left for the relay's format-2 copy
+    ///   ([`FormatMigration::left_for_relay`]): only this device's own writes
+    ///   that no relay has acknowledged, and the objects that never sync, are
+    ///   certified there.
     ///
     /// It starts only on a vault not migrated ([`MarkerVerdict::NotMigrated`])
     /// and resumes only on its own running marker ([`MarkerVerdict::Migrating`]);
@@ -590,12 +626,24 @@ impl Vault {
                  resumes its own interrupted run",
             )));
         }
+        // A relay presented a format-2 copy of this vault that opened: another
+        // device migrated it. This device's format-1 objects in sync with a
+        // relay can be what a relay fed it (format 1 binds nothing: an older
+        // copy relabelled as the current one), so they are not certified here.
+        let migrated_elsewhere = self.format_2_seen()?.is_some();
         self.write_format_marker(&umk, &vault_id, MigrationStep::Running, verdict)?;
         let mut state = self.read_sync_state()?;
         let mut report = FormatMigration::default();
         for (id, object) in self.personal_objects_at_rest()? {
             if id.starts_with(HANDOVER_PREFIX) && object.format() == ObjectFormat::Format1 {
                 report.left.push(id);
+                continue;
+            }
+            if migrated_elsewhere
+                && object.format() == ObjectFormat::Format1
+                && state.get(&id).is_some_and(|entry| !entry.changed_since_sync())
+            {
+                report.left_for_relay.push(id);
                 continue;
             }
             let in_ledger = state.get(&id).is_some();

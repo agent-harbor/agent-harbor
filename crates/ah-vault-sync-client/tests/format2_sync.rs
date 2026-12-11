@@ -688,3 +688,83 @@ async fn a_shared_tag_never_replaces_a_personal_object() {
     );
     assert_eq!(device.floor(&other_object()), None);
 }
+
+/// **A lagging device certifies nothing a relay fed it.** Device A migrates
+/// the vault and pushes `object()` at 3 in format 2. The relay serves the
+/// lagging device B, which never migrated, A's old format-1 copy of version
+/// 1 relabelled as 3 (format 1 binds nothing, so B installs it), and then a
+/// format-2 copy of another object, which pauses B's sync. B's user runs the
+/// step: it leaves the relay-fed object in format 1 for the relay's format-2
+/// copy instead of certifying it, and B pushes none of it. B's next pass
+/// fetches the object again at the version it holds, refuses the old copy
+/// as a downgrade while the relay still serves it, and installs A's format-2
+/// copy once the relay serves that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lagging_device_certifies_nothing_a_relay_fed_it() {
+    let log = TestLog::new("a_lagging_device_certifies_nothing_a_relay_fed_it");
+    let (url, relay) = start_relay().await;
+    let mut a = Device::new(&url);
+    a.seal(&object(), "first");
+    ok(a.sync(SyncDirection::Push).await);
+    let (_, old) = relay.get(&object()).expect("stored");
+    let mut b = a.copy(&url);
+    a.seal(&object(), "second");
+    a.seal(&other_object(), "other");
+    ok(a.sync(SyncDirection::Push).await);
+    let migration = a.vault.migrate_to_format_2().expect("A's step");
+    log.line(format!("A's step: {migration:?}"));
+    ok(a.sync(SyncDirection::Push).await);
+    let (version, genuine) = relay.get(&object()).expect("stored");
+    assert_eq!(version, 3);
+    assert_eq!(relay_copy(&genuine).format(), ObjectFormat::Format2);
+    let (other_version, other_copy) = relay.get(&other_object()).expect("stored");
+
+    relay.set(&object(), 3, &old);
+    relay.remove(&other_object());
+    let report = ok(b.sync(SyncDirection::Pull).await);
+    log.line(format!("B is fed the old copy as 3: {report:?}"));
+    assert_eq!(report.pulled, vec![object()]);
+    assert_eq!(b.local(&object()), ("first".to_string(), 3, Some(3)));
+    relay.set(&other_object(), other_version, &other_copy);
+    let report = ok(b.sync(SyncDirection::Pull).await);
+    log.line(format!("B meets a format-2 copy: {report:?}"));
+    assert_eq!(report.migration_required, Some(other_object()));
+
+    let migration = b.vault.migrate_to_format_2().expect("B's step");
+    log.line(format!("B's step: {migration:?}"));
+    assert_eq!(migration.left_for_relay, vec![object()]);
+    assert!(migration.resealed.is_empty(), "{migration:?}");
+    let at_rest = b.vault.read_sealed_object(&object()).expect("read").expect("held");
+    assert_eq!(at_rest.format(), ObjectFormat::Format1, "not certified");
+
+    let puts = relay.puts();
+    let report = ok(b.sync(SyncDirection::Both).await);
+    log.line(format!(
+        "B's pass while the relay serves the old copy: {report:?}"
+    ));
+    assert_eq!(report.format_downgrades, vec![object()]);
+    assert!(report.pushed.is_empty(), "{report:?}");
+    assert_eq!(relay.puts(), puts, "B pushes nothing");
+    assert_eq!(relay.get(&object()).expect("stored"), (3, old.clone()));
+    let at_rest = b.vault.read_sealed_object(&object()).expect("read").expect("held");
+    assert_eq!(
+        at_rest.format(),
+        ObjectFormat::Format1,
+        "still not certified"
+    );
+
+    relay.set(&object(), 3, &genuine);
+    let report = ok(b.sync(SyncDirection::Both).await);
+    log.line(format!(
+        "B's pass once the relay serves A's copy: {report:?}"
+    ));
+    assert_eq!(report.pulled, vec![object()]);
+    assert!(report.pushed.is_empty(), "{report:?}");
+    assert_eq!(b.local(&object()), ("second".to_string(), 3, Some(3)));
+    let at_rest = b.vault.read_sealed_object(&object()).expect("read").expect("held");
+    assert_eq!(
+        (at_rest.format(), at_rest.bound_version),
+        (ObjectFormat::Format2, Some(3))
+    );
+    assert_eq!(relay.puts(), puts, "B still pushed nothing");
+}

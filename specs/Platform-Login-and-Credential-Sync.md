@@ -778,13 +778,24 @@ therefore fixed:
   pass as a device that has not migrated the vault (format 1 opens). A device
   that holds objects of the vault at rest keeps the rule above: on a format-2
   object it pauses and asks its user to run the step.
+- **A device that saw the vault migrated elsewhere certifies only its own
+  writes.** A format-1 object that such a device holds in sync with a relay
+  (no local write since a relay acknowledged it) may be what a relay fed it,
+  since format 1 binds nothing: an older copy relabelled as the current one.
+  Its step leaves each such object in format 1, for the relay's format-2 copy,
+  and certifies only the device's writes that no relay has acknowledged and the
+  objects that never sync. Each pull fetches a left object again at the version
+  the ledger holds, and installs the relay's format-2 copy once one opens under
+  its labels; until then the device refuses the object, and its user can adopt
+  it.
 - **Open.** A relay that withholds every format-2 object of a migrated vault
   from a new device's first pass keeps the device in format 1, which binds
   nothing, until it serves one; the device's step would then certify what it
-  installed meanwhile. Closing that needs the approving device to seal its
-  marker into the enrollment grant, bound to the joining device, and is an open
-  decision for the operator. No device compares its floors with another
-  device's.
+  installed meanwhile. The same holds for a device that holds objects and is
+  never served a format-2 copy that opens: its user's step certifies what it
+  holds. Closing that needs the approving device to seal its marker into the
+  enrollment grant, bound to the joining device, and is an open decision for
+  the operator. No device compares its floors with another device's.
 
 > **Implementation status:** the format-2 primitives are implemented in
 > `ah-vault-crypto`: `binding::ObjectBinding` and `binding::payload_digest` (the
@@ -807,9 +818,16 @@ therefore fixed:
 > (`Vault::open_pulled_object`, `Vault::install_pulled_object`), refuses a
 > format-1 copy on a migrated vault as a downgrade, pauses a device that has
 > not migrated, and takes a new device's format from its first pass
-> (`Vault::take_relay_format_2`); and `VaultSyncClient::read_object` and
+> (`Vault::take_relay_format_2`); a step on a device that saw the vault
+> migrated elsewhere leaves the objects in sync with a relay for the relay's
+> format-2 copies (`FormatMigration::left_for_relay`,
+> `Vault::awaits_relay_format_2`), and a resumed step records the writes an
+> interrupted run left; a copy whose `kind` tag is not the kind the device
+> holds the object as is refused; and `VaultSyncClient::read_object` and
 > `read_listed_objects` read relay copies for a reader that does not install
-> them. ☐ Not implemented:
+> them. ☐ Not implemented: no `ah` command runs the migration step, so no vault
+> is in format 2 yet and the relay can still relabel, move and replay every
+> object (format 1);
 > [the rest of the format-2 wiring](../issues/2026-12-10-vault-objects-are-sealed-and-synced-without-the-format-2-object-binding.org):
 > `SharedObject` (team vaults), handover objects and their inner layer,
 > adoption (`adopt_object`), and the readers of relay objects in `ah-cli`
