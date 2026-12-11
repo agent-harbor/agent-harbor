@@ -1,0 +1,97 @@
+#+TITLE: Any session can land unreviewed code through the landing queue: a registration is self-service, bound to no reviewed sha, and never expires
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= @ b7b7b366bb17; record store agent-harbor-manifests =latest= @ 2e128955b5cb
+  :area: scripts/land_queue.py (register, collect, eligibility, pre_push_check)
+  :kind: divergence
+  :severity: medium
+  :source: tm-land-queue, threat audit of the landing queue, 2026-12-10
+  :class: security
+  :security: true
+  :END:
+
+* Summary
+  Severity: medium (live). Actor: any session holding the operator's shared
+  GitHub credential, which is every fleet session.
+
+  The only thing the queue checks before it lands a tip is that a
+  registration exists. Registering, re-registering or re-activating any branch
+  is self-service. A registration names a branch, not a commit or a reviewer,
+  and nothing expires it. So a commit pushed onto any active registered branch
+  lands without review, as a fast-forward of another session's branch or of a
+  lander's branch after its review. The merge commit and the notices attribute
+  it to the registered session.
+
+  In today's =direct= mode a credential holder could also push =agents=
+  directly; the operator's N8 answer makes the queue an optimisation, not
+  enforcement. What this path adds is an unreviewed landing that looks like a
+  reviewed one, with no full gate on the pusher's host. It also defeats the
+  lander review the fleet relies on. That is how =audit/ah-3p-c-1210= landed
+  unreviewed on 2026-12-10 at 12:11Z: its own session registered it.
+
+* Observed
+  - =register()= (=scripts/land_queue.py:649-658@b7b7b366bb=) loads any existing
+    entry for the branch and overwrites =session=, =manager= and =state= (back to
+    =active=). It accepts any branch name. The only authentication is write
+    access to the store's git remote, which every session has.
+    =registered_by= is =$USER@hostname= from the registering process (=:3477=).
+    All 798 entries in the store read =zahary@<host>=, so the field names no
+    session or reviewer.
+  - =collect()= (=:1636-1685=) lists every =active= registration and lands
+    whatever tip =git ls-remote= reports for the branch. Its checks are R1
+    (descends from the last handled snapshot), R2 (contains the last landing merge)
+    and R3 (merge base under 24 h, first landing only), in =eligibility=
+    (=:1747-1775=), plus migration order (=:1663=). Nothing compares the tip with a
+    reviewed sha, a signature or the pusher.
+  - Moving a branch from a reviewed X to X+Y is a fast-forward, so R1 accepts it,
+    and so does the client-side =pre_push_check= (=:1073-1111=), which also lets
+    every push through when no store is found (=:1088=).
+  - Nothing closes registrations in practice. At store =latest@2e128955=,
+    =landing/agent-harbor/branches/= holds 798 entries; 640 are =active=, the oldest
+    registered 2026-11-15T11:59Z. Each of those branch names lands its next pushed
+    tip.
+  - =close= reads the record outside the store's compare-and-swap, and so does
+    =register= (issue 2026-12-02, still open). A re-registration can also revert
+    =last_landed_*=, which weakens R1/R2 further.
+
+* Expected
+  - metacraft-dev-guidelines =policies/agents-landing-queue.md:86-110@e6c65b4= (§1).
+    The launcher or manager that starts the session marks the branch, and "each
+    field has one writer". §6 (=:654=): "Launchers register the branch at session
+    start and close it at session end."
+  - The fleet's landing procedure (audit standing orders §(j), 2026-12-10): landers
+    review a branch and then land it; "a registered branch can land unreviewed".
+    The queue offers no way to tie a landing to the commit that was reviewed.
+
+* Evidence
+  - The code paths above, read at b7b7b366bb. Store contents were read with
+    =git show= at =2e128955=: 640 of 798 entries have =state = "active"=. The
+    =audit/ah-3p-c-1210= entry was registered 2026-12-10T09:11:12Z by
+    =zahary@high-mem-server= (its own session) and landed at 12:11:24Z.
+  - Confirmed by a second, independent reader at Medium. Hostile credential
+    holders gain no new capability, but the reviewed-sha binding the fleet assumes
+    is absent and stale registrations stay live.
+
+* Suggested direction
+  - Bind a landing request to a commit. For example, a lander's registration (or a
+    per-snapshot approval record in the store) names the reviewed sha, and the queue
+    lands only that sha or an ancestor of it. A later push needs a new approval.
+  - Expire registrations: close on session end, as §6 says, and add an idle timeout
+    the queue enforces. Refuse =register= over an =active= entry owned by another
+    session unless forced, and log the change.
+  - Once the App identity exists, add the policy's optional ruleset that blocks
+    force pushes to registered branches (§2 R1).
+
+* Related
+  - issues/2026-12-02-land-queue-register-and-close-read-the-branch-record-outside-the-stores-compare-and-swap-so-they-silently-revert-a-landing.org
+  - tracked as #491
+  - docs/audits/2026-12-10-threat-audit-tm-land-queue.md
+
+* Confirmation
+  Not yet confirmed by a run. What would demonstrate it: a test in
+  =scripts/test_land_queue.py= asserting that =collect= (=scripts/land_queue.py:1636-1685=)
+  lands only a tip that a recorded approval names. It fails today because
+  =eligibility= checks only R1-R3.
