@@ -220,7 +220,7 @@ import type { SaveStatusType } from '~/viewmodel/types';
 import { msg, type Msg } from '@agent-harbor/webui-shared/l10n'; // Localization.md § Message API
 
 export interface SaveStatusDisplay {
-  text: Msg; // Message value; the component renders it with format() or <T>
+  text: Msg; // A message, rendered by format() or <T>
   icon: string; // Icon character or component
   colorClass: string; // Tailwind CSS class
   bgClass: string; // Tailwind CSS class
