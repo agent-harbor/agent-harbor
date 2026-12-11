@@ -82,8 +82,10 @@ pub fn daemon_database_key_loader(
         .with_key_file(Some(key_file))
 }
 
-/// The suffix of the pre-migration backup file.
-pub const BACKUP_SUFFIX: &str = ".pre-sds3.bak";
+/// The suffix of the pre-migration backup file. Every sandbox hides the
+/// backup of the daemon database and its sidecars by their exact names
+/// (`ah_domain_types::agent_harbor_state`, which owns the suffix; issue #71).
+pub const BACKUP_SUFFIX: &str = ah_domain_types::agent_harbor_state::PRE_SDS3_BACKUP_SUFFIX;
 
 /// What a migration did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -123,6 +125,12 @@ pub const COPY_PAGE: usize = super::MAX_SCAN;
 /// backup already exists (so a resumed migration does not overwrite the
 /// pristine first snapshot with a half-migrated one). Returns the backup path.
 ///
+/// Each file is created readable by its owner only (`0600` on Unix, set as the
+/// file is created): the backup is a complete copy of the database, plaintext
+/// while the database is (issue #71). A sidecar left without its backup (a
+/// removal or a copy that stopped partway) is removed first, so a new backup
+/// never pairs with another snapshot's `-wal`.
+///
 /// The daemon makes this backup while its own connections have `source` open,
 /// so no copy may close a plain descriptor of a file those connections lock:
 /// on Unix that drops every POSIX lock the process holds on the file
@@ -138,6 +146,18 @@ pub const COPY_PAGE: usize = super::MAX_SCAN;
 pub fn backup_before_migration(source: &Path) -> HistoryResult<PathBuf> {
     let backup = backup_path_for(source);
     if !backup.exists() {
+        for suffix in BACKUP_SIDECAR_SUFFIXES {
+            match std::fs::remove_file(sidecar(&backup, suffix)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(HistoryError::Index(format!(
+                        "backup copy failed: a stale sidecar of {}: {error}",
+                        backup.display()
+                    )));
+                }
+            }
+        }
         crate::connection::copy_sqlite_main_file(source, &backup)
             .map_err(|error| HistoryError::Index(format!("backup copy failed: {error}")))?;
         // The WAL holds uncheckpointed pages of the live database; copy it so
@@ -162,7 +182,8 @@ pub fn backup_path_for(source: &Path) -> PathBuf {
 /// `-journal` rollback journal that a connection opening the backup creates
 /// (<https://www.sqlite.org/tempfiles.html>). Each can hold pages of the
 /// database.
-pub const BACKUP_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
+pub const BACKUP_SIDECAR_SUFFIXES: [&str; 3] =
+    ah_domain_types::agent_harbor_state::SQLITE_COMPANION_SUFFIXES;
 
 /// The `*.pre-sds3.bak` backup of `source` followed by its sidecars
 /// ([`BACKUP_SIDECAR_SUFFIXES`]): every file [`remove_pre_migration_backup`]
@@ -212,6 +233,214 @@ pub fn remove_pre_migration_backup(source: &Path) -> HistoryResult<Vec<PathBuf>>
     }
 }
 
+/// Make each existing file of the pre-migration backup of `source` readable by
+/// its owner only (`0600`), returning the files whose mode this changed.
+///
+/// An older build wrote the backup with the default mode, readable by every
+/// user under the usual umask. The daemon calls this when it opens
+/// `daemon.sqlite` at start ([`crate::Database::open_daemon_database`]) and
+/// the first history open calls it again before it checks the copy and
+/// removes the backup (issue #71). A symbolic link is never followed or
+/// changed. Off Unix it changes nothing: the file has its directory's access
+/// control list, and every sandbox hides it by name.
+///
+/// # Errors
+///
+/// [`HistoryError::Index`] naming the first file that exists and could not be
+/// tightened; every other file is still tightened.
+pub fn tighten_pre_migration_backup(source: &Path) -> HistoryResult<Vec<PathBuf>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut tightened = Vec::new();
+        let mut failure: Option<String> = None;
+        for file in backup_files_for(source) {
+            let metadata = match std::fs::symlink_metadata(&file) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    failure.get_or_insert_with(|| format!("{}: {error}", file.display()));
+                    continue;
+                }
+            };
+            if !metadata.file_type().is_file() || metadata.permissions().mode() & 0o777 == 0o600 {
+                continue;
+            }
+            match std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)) {
+                Ok(()) => tightened.push(file),
+                Err(error) => {
+                    failure.get_or_insert_with(|| format!("{}: {error}", file.display()));
+                }
+            }
+        }
+        match failure {
+            Some(reason) => Err(HistoryError::Index(format!(
+                "the pre-migration backup was not made owner-only: {reason}"
+            ))),
+            None => Ok(tightened),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = source;
+        Ok(Vec::new())
+    }
+}
+
+/// [`tighten_pre_migration_backup`], logging what it changed or why it could
+/// not; it never fails its caller, an open that has its own work to do.
+pub(crate) fn tighten_pre_migration_backup_logged(source: &Path) {
+    match tighten_pre_migration_backup(source) {
+        Ok(tightened) if tightened.is_empty() => {}
+        Ok(tightened) => tracing::info!(
+            files = ?tightened,
+            "made the SDS3 pre-migration backup of the daemon database readable by its owner only"
+        ),
+        Err(error) => tracing::warn!(
+            error = %error,
+            "could not make the SDS3 pre-migration backup of the daemon database readable by its \
+             owner only"
+        ),
+    }
+}
+
+/// The schema name a pre-migration backup is attached under while
+/// [`verify_backup_copied`] reads it.
+const BACKUP_SCHEMA: &str = "ah_pre_sds3_backup";
+
+/// Check that `target` holds every record the pre-migration `backup` holds:
+/// each adapter conversation and each chat-session record, by id, as
+/// [`verify_copy`] checks those of the legacy tables.
+///
+/// The backup is the file a verified check removes, so this checks the file
+/// itself, not the legacy tables it was taken from: on a host where
+/// `drop-legacy-history` has run, the tables are empty and the backup is the
+/// only other copy of what the copy took over (issue #71).
+///
+/// The backup is attached on one connection of `daemon` (the pool over the
+/// `daemon.sqlite` it is a copy of), under that database's key first (a backup
+/// of an encrypted database is encrypted under the same key: SQLCipher's
+/// `ATTACH` without `KEY` uses the main database's), then as plaintext (a
+/// plaintext backup beside a database converted since, `KEY ''`;
+/// <https://www.zetetic.net/sqlcipher/sqlcipher-api/#attach>). Only the
+/// plaintext id columns are read (`history_conversations.conversation_id`
+/// and `source`, `chat_sessions.session_id`): nothing is decrypted and
+/// nothing is written. The connection detaches the backup before it returns to
+/// the pool, and is closed instead if it cannot.
+///
+/// # Errors
+///
+/// [`HistoryError::Index`] when the backup can be read neither way, and a
+/// database error of either store.
+pub async fn verify_backup_copied(
+    daemon: &sqlx::AnyPool,
+    backup: &Path,
+    target: &Fts5HistoryStore,
+) -> HistoryResult<CopyVerification> {
+    let (conversations, sessions) = backup_record_ids(daemon, backup).await?;
+    let mut verification = CopyVerification::default();
+    for (id, source) in conversations {
+        if ADAPTER_SOURCES.contains(&source.as_str()) && !target.has_conversation(&id).await? {
+            verification.conversations_missing += 1;
+        }
+    }
+    for id in sessions {
+        if !target.has_session_record(&id).await? {
+            verification.sessions_missing += 1;
+        }
+    }
+    Ok(verification)
+}
+
+/// The adapter conversation ids (with their sources) and the chat-session ids
+/// the backup at `backup` holds, read on a connection of `daemon` (see
+/// [`verify_backup_copied`]).
+async fn backup_record_ids(
+    daemon: &sqlx::AnyPool,
+    backup: &Path,
+) -> HistoryResult<(Vec<(String, String)>, Vec<String>)> {
+    use sqlx::Connection as _;
+    let name = backup
+        .to_str()
+        .ok_or_else(|| HistoryError::Index(format!("{} is not a UTF-8 path", backup.display())))?;
+    // Spliced, not bound: ATTACH ... KEY takes no parameters.
+    let quoted = name.replace('\'', "''");
+    let detach = format!("DETACH DATABASE {BACKUP_SCHEMA}");
+    let mut connection = daemon.acquire().await?;
+    let mut refusal = String::new();
+    let mut attached = false;
+    for key in ["", " KEY ''"] {
+        let attach = format!("ATTACH DATABASE '{quoted}' AS {BACKUP_SCHEMA}{key}");
+        if let Err(error) = connection.execute(attach.as_str()).await {
+            refusal = error.to_string();
+            continue;
+        }
+        let readable = sqlx::query(&format!(
+            "SELECT count(*) FROM {BACKUP_SCHEMA}.sqlite_master"
+        ))
+        .fetch_one(&mut *connection)
+        .await;
+        match readable {
+            Ok(_) => {
+                attached = true;
+                break;
+            }
+            Err(error) => {
+                refusal = error.to_string();
+                if connection.execute(detach.as_str()).await.is_err() {
+                    let _ = connection.detach().close().await;
+                    return Err(HistoryError::Index(format!(
+                        "the pre-migration backup {} cannot be read: {refusal}",
+                        backup.display()
+                    )));
+                }
+            }
+        }
+    }
+    if !attached {
+        return Err(HistoryError::Index(format!(
+            "the pre-migration backup {} cannot be read: {refusal}",
+            backup.display()
+        )));
+    }
+    let read = async {
+        let tables: Vec<String> = sqlx::query_scalar(&format!(
+            "SELECT name FROM {BACKUP_SCHEMA}.sqlite_master WHERE type = 'table' \
+             AND name IN ('history_conversations', 'chat_sessions')"
+        ))
+        .fetch_all(&mut *connection)
+        .await?;
+        let mut conversations = Vec::new();
+        if tables.iter().any(|table| table == "history_conversations") {
+            for row in sqlx::query(&format!(
+                "SELECT conversation_id, source FROM {BACKUP_SCHEMA}.history_conversations"
+            ))
+            .fetch_all(&mut *connection)
+            .await?
+            {
+                conversations.push((row.try_get("conversation_id")?, row.try_get("source")?));
+            }
+        }
+        let sessions: Vec<String> = if tables.iter().any(|table| table == "chat_sessions") {
+            sqlx::query_scalar(&format!(
+                "SELECT session_id FROM {BACKUP_SCHEMA}.chat_sessions"
+            ))
+            .fetch_all(&mut *connection)
+            .await?
+        } else {
+            Vec::new()
+        };
+        Ok::<_, sqlx::Error>((conversations, sessions))
+    }
+    .await;
+    // Never hand a connection that still has the backup attached back to the
+    // pool.
+    if connection.execute(detach.as_str()).await.is_err() {
+        let _ = connection.detach().close().await;
+    }
+    Ok(read?)
+}
+
 /// What [`verify_copy`] found: the records of the legacy store that the target
 /// does not hold.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -220,6 +449,16 @@ pub struct CopyVerification {
     pub conversations_missing: u64,
     /// Chat-session records of the legacy store missing from the target.
     pub sessions_missing: u64,
+}
+
+impl std::fmt::Display for CopyVerification {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} conversations and {} chat sessions",
+            self.conversations_missing, self.sessions_missing
+        )
+    }
 }
 
 impl CopyVerification {
@@ -273,10 +512,22 @@ fn sidecar_of(path: &Path, suffix: &str) -> PathBuf {
     sidecar(path, suffix)
 }
 
+/// Copy `from` to the new file `to`, created readable by its owner only
+/// ([`crate::connection::create_owner_only`]); a copy that fails partway is
+/// removed.
 fn copy_file(from: &Path, to: &Path) -> HistoryResult<()> {
-    std::fs::copy(from, to)
-        .map(|_| ())
-        .map_err(|error| HistoryError::Index(format!("backup copy failed: {error}")))
+    let failed =
+        |error: std::io::Error| HistoryError::Index(format!("backup copy failed: {error}"));
+    let mut output = crate::connection::create_owner_only(to).map_err(failed)?;
+    let copied = std::fs::File::open(from)
+        .and_then(|mut input| std::io::copy(&mut input, &mut output))
+        .and_then(|_| output.sync_all());
+    if let Err(error) = copied {
+        drop(output);
+        let _ = std::fs::remove_file(to);
+        return Err(failed(error));
+    }
+    Ok(())
 }
 
 /// How the copy shares `history.sqlite` with the processes that write it

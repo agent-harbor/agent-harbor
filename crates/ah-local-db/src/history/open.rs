@@ -32,8 +32,9 @@ use sqlx::Row as _;
 
 use super::fts_store::{Fts5HistoryStore, history_database_key, history_database_path_beside};
 use super::migration::{
-    CopyPacing, backup_before_migration, backup_path_for, copy_conversations_paced,
-    remove_pre_migration_backup, verify_copy,
+    CopyPacing, CopyVerification, backup_before_migration, backup_files_for, backup_path_for,
+    copy_conversations_paced, remove_pre_migration_backup, tighten_pre_migration_backup_logged,
+    verify_backup_copied, verify_copy,
 };
 use super::pg_session_index::PgSessionIndex;
 use super::pg_store::PgContentStore;
@@ -151,7 +152,7 @@ fn migration_lock_path(history: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// The marker that records a completed copy: `<history.sqlite>.sds3-migrated`.
+/// The marker that records the copy: `<history.sqlite>.sds3-migrated`.
 ///
 /// The online open never drops or `VACUUM`s `daemon.sqlite`: on a 44 GB
 /// database one `DROP TABLE` held the write lock for over an hour (every
@@ -159,25 +160,179 @@ fn migration_lock_path(history: &Path) -> PathBuf {
 /// the whole file. The legacy tables stay in place, and this marker is what
 /// tells the next open the copy is done, since `has_legacy_history` would
 /// otherwise stay true for ever and re-run the copy on every open.
+///
+/// It also records what the check of the copy found ([`MigrationRecord`],
+/// issue #71): [`MARKER_VERIFIED`], or [`MARKER_UNVERIFIED`] and what is
+/// missing. An older build wrote `sds3 copy complete` and checked nothing.
 fn migrated_marker_path(history: &Path) -> PathBuf {
     let mut name = history.as_os_str().to_os_string();
     name.push(".sds3-migrated");
     PathBuf::from(name)
 }
 
-/// Whether a completed copy is recorded for `history`. A marker without its
-/// `history.sqlite` (the file was deleted) does not count: the legacy tables
-/// are still there and are copied again.
-fn migration_recorded(history: &Path) -> bool {
-    history.exists() && migrated_marker_path(history).exists()
+/// The marker's content once the check found the copy complete.
+pub const MARKER_VERIFIED: &str = "sds3 copy verified\n";
+
+/// The start of the marker's content when the check found records missing,
+/// or could not run; what follows says which.
+pub const MARKER_UNVERIFIED: &str = "sds3 copy unverified";
+
+/// What the SDS3 migration recorded of its copy of the chat history beside a
+/// `daemon.sqlite` (issue #71).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MigrationRecord {
+    /// No copy is recorded: no marker, or a marker without its
+    /// `history.sqlite` (deleted to migrate again), which does not count.
+    None,
+    /// The copy was checked: `history.sqlite` holds every adapter
+    /// conversation and chat-session record that `daemon.sqlite`'s legacy
+    /// tables list and that the pre-migration backup holds.
+    Verified,
+    /// The copy was checked, and records are missing from `history.sqlite`
+    /// (or the check could not run); the text says which.
+    Unverified(String),
+    /// A copy nothing checked: the marker an older build wrote (`sds3 copy
+    /// complete`), or a marker that cannot be read.
+    Unchecked,
 }
 
-/// Whether the SDS3 migration recorded a completed copy for the
-/// `daemon.sqlite` at `daemon`: its marker, and the `history.sqlite` beside
-/// it. The offline `drop-legacy-history` step requires it.
+impl MigrationRecord {
+    /// Whether the copy is verified: the one record that the steps which
+    /// remove what the copy took over (`drop-legacy-history`, which drops
+    /// the legacy tables, and `encrypt-database`, which removes the backup)
+    /// accept.
+    #[must_use]
+    pub const fn is_verified(&self) -> bool {
+        matches!(self, Self::Verified)
+    }
+}
+
+impl std::fmt::Display for MigrationRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => f.write_str("no copy is recorded"),
+            Self::Verified => f.write_str("the copy is verified"),
+            Self::Unverified(what) => write!(f, "the copy is unverified: {what}"),
+            Self::Unchecked => f.write_str("an older build recorded a copy it did not check"),
+        }
+    }
+}
+
+/// What the marker beside `history` records ([`MigrationRecord`]). A marker
+/// without its `history.sqlite` (the file was deleted) does not count: the
+/// legacy tables are still there and are copied again.
+fn migration_record(history: &Path) -> MigrationRecord {
+    if !history.exists() {
+        return MigrationRecord::None;
+    }
+    match std::fs::read(migrated_marker_path(history)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => MigrationRecord::None,
+        Err(_) => MigrationRecord::Unchecked,
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes);
+            if text.trim_end() == MARKER_VERIFIED.trim_end() {
+                MigrationRecord::Verified
+            } else if let Some(what) = text.strip_prefix(MARKER_UNVERIFIED) {
+                MigrationRecord::Unverified(what.trim_start_matches(':').trim().to_string())
+            } else {
+                MigrationRecord::Unchecked
+            }
+        }
+    }
+}
+
+/// What the SDS3 migration recorded of its copy for the `daemon.sqlite` at
+/// `daemon`: its marker, and the `history.sqlite` beside it
+/// ([`MigrationRecord`]).
+#[must_use]
+pub fn migration_record_beside(daemon: &Path) -> MigrationRecord {
+    migration_record(&history_database_path_beside(daemon))
+}
+
+/// Whether the SDS3 migration recorded a VERIFIED copy for the
+/// `daemon.sqlite` at `daemon` ([`MigrationRecord::Verified`]). The offline
+/// `drop-legacy-history` step requires it: a copy recorded unverified, or
+/// one an older build recorded without checking it, may lack a record that
+/// the legacy tables hold (issue #71).
 #[must_use]
 pub fn migration_recorded_beside(daemon: &Path) -> bool {
-    migration_recorded(&history_database_path_beside(daemon))
+    migration_record_beside(daemon).is_verified()
+}
+
+/// The `history.sqlite` files this process has checked
+/// ([`migrate_on_first_open`]): the check runs once per process start, so a
+/// copy recorded unverified, or a backup that could not be removed, is not
+/// checked again on every open (a server opens the history on every
+/// request). A `history.sqlite` that is deleted leaves the set
+/// ([`open_history_backend`]), so its replacement is migrated and checked.
+fn checked_this_process() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    static CHECKED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    CHECKED.get_or_init(Default::default)
+}
+
+fn checked_here(history: &Path) -> bool {
+    checked_this_process()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(history)
+}
+
+fn mark_checked_here(history: &Path, checked: bool) {
+    let mut set = checked_this_process().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if checked {
+        set.insert(history.to_path_buf());
+    } else {
+        set.remove(history);
+    }
+}
+
+/// Forget that this process checked the copy beside the `daemon.sqlite` at
+/// `daemon` ([`checked_this_process`]), as the next process start does: the
+/// next history open checks the copy again. For tests that stand for two
+/// starts of the server within one process.
+#[doc(hidden)]
+pub fn forget_this_process_check_for_tests(daemon: &Path) {
+    mark_checked_here(&history_database_path_beside(daemon), false);
+    // The open keys the set by the path SQLite reports, which may have its
+    // symbolic links resolved.
+    if let Ok(resolved) = std::fs::canonicalize(daemon) {
+        mark_checked_here(&history_database_path_beside(&resolved), false);
+    }
+}
+
+/// Whether any file of the pre-migration backup of `daemon` is there.
+fn pre_migration_backup_present(daemon: &Path) -> bool {
+    backup_files_for(daemon)
+        .iter()
+        .any(|file| std::fs::symlink_metadata(file).is_ok())
+}
+
+/// Whether this open has work for [`migrate_on_first_open`].
+///
+/// - Legacy history that no copy has taken over (no marker): on every open,
+///   as before issue #71, so rows an older binary writes are taken over at
+///   the next open.
+/// - A copy recorded unverified, or by an older build that checked nothing,
+///   and a pre-migration backup still beside `daemon`: once per process start
+///   ([`checked_this_process`]), since a server opens the history on every
+///   request.
+async fn migration_pending(
+    pool: &sqlx::AnyPool,
+    daemon: &Path,
+    history: &Path,
+) -> ChatHistoryResult<bool> {
+    let record = migration_record(history);
+    if record == MigrationRecord::None && has_legacy_history(pool).await? {
+        return Ok(true);
+    }
+    if checked_here(history) {
+        return Ok(false);
+    }
+    Ok(match record {
+        MigrationRecord::Verified | MigrationRecord::None => pre_migration_backup_present(daemon),
+        MigrationRecord::Unverified(_) | MigrationRecord::Unchecked => true,
+    })
 }
 
 /// Turn the SDS8 store `sync` into the store that serves the history (see
@@ -186,12 +341,20 @@ pub fn migration_recorded_beside(daemon: &Path) -> bool {
 ///
 /// The migration takes `<history.sqlite>.migrate.lock`, so two processes
 /// opening at once migrate once; it backs `daemon.sqlite` up first
-/// ([`backup_before_migration`]), copies idempotently and resumably, records
-/// the completed copy in a marker ([`migrated_marker_path`]), and removes the
-/// backup once the copy verifies ([`remove_backup_once_verified`]). It does
-/// not drop the legacy tables or `VACUUM` `daemon.sqlite` (that is an
-/// explicit offline step, `drop_legacy_history_tables`): nothing reads the
-/// tables any more.
+/// ([`backup_before_migration`], owner-only), copies idempotently and
+/// resumably, checks the copy against both the legacy tables and the backup
+/// ([`check_copy`]), and records the result in a marker
+/// ([`migrated_marker_path`], [`MigrationRecord`]). Only a verified copy
+/// removes the backup; an unverified one keeps it. It does not drop the
+/// legacy tables or `VACUUM` `daemon.sqlite` (that is an explicit offline
+/// step, `drop_legacy_history_tables`): nothing reads the tables any more.
+///
+/// Issue #71: a host an older build migrated has that build's marker, which
+/// vouches for a copy nothing checked, and its plaintext backup. The first
+/// open of each process start checks such a copy, and any backup still
+/// there, the same way (legacy tables present or dropped), and removes the
+/// backup once the copy verifies. A copy recorded unverified is copied
+/// again (what is missing) and checked at the next start.
 ///
 /// # Errors
 ///
@@ -247,12 +410,18 @@ async fn open_history_backend_unconfigured(
     // for.
     if !history_path.exists() {
         let _ = std::fs::remove_file(migrated_marker_path(&history_path));
+        mark_checked_here(&history_path, false);
     }
+    // Issue #71: the pre-migration backup is its owner's alone before
+    // anything reads it (the daemon's start does the same).
+    tighten_pre_migration_backup_logged(&daemon);
     let cache_key = CacheKey::of(&history_path, &key);
-    // The legacy check runs on every open until the completed copy is
-    // recorded in the marker, so rows an older binary wrote before then are
-    // taken over even when the store comes from the cache.
-    let legacy = !migration_recorded(&history_path) && has_legacy_history(sync.pool()).await?;
+    // The legacy check runs on every open until a verified copy is recorded
+    // in the marker, so rows an older binary wrote before then are taken
+    // over even when the store comes from the cache; a copy recorded
+    // unverified or unchecked, and a backup still there, are checked once per
+    // process start.
+    let legacy = migration_pending(sync.pool(), &daemon, &history_path).await?;
     if let Some(cached) = cache_key.as_ref().and_then(cached_store) {
         if legacy {
             migrate_on_first_open(&sync, &cached, &daemon, &history_path).await?;
@@ -363,13 +532,46 @@ async fn migrate_on_first_open(
     .await
     .map_err(|error| ChatHistoryError::DatabaseOpen(format!("the migration lock: {error}")))?
     .map_err(|error| ChatHistoryError::DatabaseOpen(format!("the migration lock: {error}")))?;
-    // Another process may have migrated while this one waited.
-    let result = async {
-        if migration_recorded(history) || !has_legacy_history(sync.pool()).await? {
-            return Ok(());
-        }
+    let result = Box::pin(copy_and_check(sync, target, daemon, history)).await;
+    drop(lock);
+    // A failed copy is tried again at the next open; a finished check is not
+    // repeated before the next process start.
+    if result.is_ok() {
+        mark_checked_here(history, true);
+    }
+    result
+}
+
+/// The migration's work, under its lock: copy what `daemon.sqlite` still
+/// holds unless a verified copy is recorded, check the copy ([`check_copy`]),
+/// record the result in the marker, and remove the pre-migration backup once
+/// the copy is verified.
+///
+/// A marker is written only for a copy: this open's, or one an earlier open
+/// (or an older build) recorded. A backup found with nothing migrated (no
+/// legacy history and no marker) is checked and removed the same way, and no
+/// marker then vouches for a copy that never ran. A failure to record, check
+/// or remove never fails the open, which has served its purpose; it keeps
+/// the backup, and is logged with the backup's path.
+async fn copy_and_check(
+    sync: &EncryptedChatHistoryStore,
+    target: &Fts5HistoryStore,
+    daemon: &Path,
+    history: &Path,
+) -> ChatHistoryResult<()> {
+    // Another process may have migrated or checked while this one waited.
+    let record = migration_record(history);
+    let copy = !record.is_verified() && has_legacy_history(sync.pool()).await?;
+    let backup = backup_path_for(daemon);
+    if !copy
+        && matches!(record, MigrationRecord::Verified | MigrationRecord::None)
+        && !pre_migration_backup_present(daemon)
+    {
+        return Ok(());
+    }
+    if copy {
         let daemon_path = daemon.to_path_buf();
-        let backup = tokio::task::spawn_blocking(move || backup_before_migration(&daemon_path))
+        tokio::task::spawn_blocking(move || backup_before_migration(&daemon_path))
             .await
             .map_err(|error| ChatHistoryError::DatabaseOpen(error.to_string()))?
             .map_err(into_store_error)?;
@@ -388,81 +590,134 @@ async fn migrate_on_first_open(
             backup = %backup.display(),
             "chat history: migrated daemon.sqlite's history into history.sqlite"
         );
-        // No DROP and no VACUUM here: record that the copy is complete.
-        match tokio::fs::write(migrated_marker_path(history), b"sds3 copy complete\n").await {
-            // Only a recorded copy removes the backup: without the marker the
-            // next open migrates again, and with the backup gone it would copy
-            // the whole of `daemon.sqlite` into a new one, on every open until
-            // the marker lands.
-            Ok(()) => remove_backup_once_verified(sync, target, daemon).await,
-            Err(error) => tracing::warn!(
-                error = %error,
-                backup = %backup.display(),
-                "chat history: could not record the completed migration; the next open copies \
-                 again, and the pre-migration backup is kept until then"
-            ),
-        }
-        Ok(())
     }
-    .await;
-    drop(lock);
-    result
+    let recorded = copy || record != MigrationRecord::None;
+    match check_copy(sync, target, daemon).await {
+        Ok(check) if check.is_complete() => {
+            if recorded {
+                // Only a recorded copy removes the backup: without the marker
+                // the next start migrates again, and with the backup gone it
+                // would copy the whole of `daemon.sqlite` into a new one.
+                if let Err(error) =
+                    tokio::fs::write(migrated_marker_path(history), MARKER_VERIFIED).await
+                {
+                    tracing::warn!(
+                        error = %error,
+                        backup = %backup.display(),
+                        "chat history: could not record the verified migration; a later open \
+                         copies and checks again, and the pre-migration backup is kept until then"
+                    );
+                    return Ok(());
+                }
+            }
+            remove_backup_logged(daemon).await;
+        }
+        outcome => {
+            let what = match outcome {
+                Ok(check) => check.to_string(),
+                Err(reason) => format!("the check could not run: {reason}"),
+            };
+            if recorded {
+                let marker = format!("{MARKER_UNVERIFIED}: {what}\n");
+                if let Err(error) = tokio::fs::write(migrated_marker_path(history), marker).await {
+                    tracing::warn!(
+                        error = %error,
+                        "chat history: could not record the unverified migration"
+                    );
+                }
+            }
+            tracing::warn!(
+                missing = %what,
+                backup = %backup.display(),
+                "chat history: the copy into history.sqlite is not verified; the pre-migration \
+                 backup is kept, and drop-legacy-history and encrypt-database refuse until a \
+                 later start verifies the copy"
+            );
+        }
+    }
+    Ok(())
 }
 
-/// Remove the pre-migration backup of `daemon` once `target` verifiably holds
-/// every record the copy took over ([`verify_copy`]).
+/// What [`check_copy`] found missing from `history.sqlite`.
+#[derive(Debug, Default)]
+struct CopyCheck {
+    /// The records `daemon.sqlite`'s legacy tables list ([`verify_copy`]).
+    legacy: CopyVerification,
+    /// The records the pre-migration backup holds ([`verify_backup_copied`]).
+    backup: CopyVerification,
+}
+
+impl CopyCheck {
+    fn is_complete(&self) -> bool {
+        self.legacy.is_complete() && self.backup.is_complete()
+    }
+}
+
+impl std::fmt::Display for CopyCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "history.sqlite lacks {} of daemon.sqlite and {} of its pre-migration backup",
+            self.legacy, self.backup
+        )
+    }
+}
+
+/// Check the copy into `target`: every record `daemon.sqlite`'s legacy tables
+/// list ([`verify_copy`]) and every record its pre-migration backup holds
+/// ([`verify_backup_copied`]), if the backup is there.
 ///
-/// The backup is a complete copy of `daemon.sqlite`, plaintext while the
-/// database is, and nothing else removes it: it outlived the migration and the
-/// database's conversion to encryption at rest. Here it guards nothing the
-/// live file does not hold: the online copy only reads `daemon.sqlite` and
-/// drops nothing, so its legacy tables still hold every record. A copy that
-/// is incomplete, or that cannot be checked, keeps the backup, the recovery
-/// copy of what it did not take over. A failure here never fails the open,
-/// which has already served its purpose; it is logged with the backup's path.
-async fn remove_backup_once_verified(
+/// The backup is checked as well as the tables because it is what a verified
+/// check removes, and the tables may no longer hold what it holds: on a host
+/// where `drop-legacy-history` has run, they are empty, and the backup is the
+/// only other copy of what the copy took over (issue #71).
+async fn check_copy(
     sync: &EncryptedChatHistoryStore,
     target: &Fts5HistoryStore,
     daemon: &Path,
-) {
+) -> Result<CopyCheck, String> {
+    let legacy = verify_copy(&EncryptedHistoryStore::new(sync.clone()), target)
+        .await
+        .map_err(|error| error.to_string())?;
+    let backup_path = backup_path_for(daemon);
+    let backup = if backup_path.exists() {
+        verify_backup_copied(sync.pool(), &backup_path, target)
+            .await
+            .map_err(|error| error.to_string())?
+    } else {
+        CopyVerification::default()
+    };
+    Ok(CopyCheck { legacy, backup })
+}
+
+/// Remove the pre-migration backup of `daemon` and its sidecars once the copy
+/// is verified, logging what was removed, or why it was not.
+///
+/// The backup is a complete copy of `daemon.sqlite`, plaintext while the
+/// database is, and it outlived the migration and the database's conversion
+/// to encryption at rest. Once `history.sqlite` holds every record of both
+/// `daemon.sqlite` and the backup, it guards nothing.
+async fn remove_backup_logged(daemon: &Path) {
     let backup = backup_path_for(daemon);
-    match verify_copy(&EncryptedHistoryStore::new(sync.clone()), target).await {
-        Ok(verification) if verification.is_complete() => {
-            let daemon_path = daemon.to_path_buf();
-            match tokio::task::spawn_blocking(move || remove_pre_migration_backup(&daemon_path))
-                .await
-            {
-                Ok(Ok(removed)) => tracing::info!(
-                    removed = ?removed,
-                    "chat history: the copy into history.sqlite verified; removed daemon.sqlite's \
-                     pre-migration backup"
-                ),
-                Ok(Err(error)) => tracing::warn!(
-                    error = %error,
-                    backup = %backup.display(),
-                    "chat history: could not remove daemon.sqlite's pre-migration backup, a copy \
-                     of the database; delete it"
-                ),
-                Err(error) => tracing::warn!(
-                    error = %error,
-                    backup = %backup.display(),
-                    "chat history: the removal of daemon.sqlite's pre-migration backup stopped; \
-                     delete it"
-                ),
-            }
-        }
-        Ok(verification) => tracing::warn!(
-            conversations_missing = verification.conversations_missing,
-            sessions_missing = verification.sessions_missing,
+    let daemon_path = daemon.to_path_buf();
+    match tokio::task::spawn_blocking(move || remove_pre_migration_backup(&daemon_path)).await {
+        Ok(Ok(removed)) if removed.is_empty() => {}
+        Ok(Ok(removed)) => tracing::info!(
+            removed = ?removed,
+            "chat history: history.sqlite holds every record of daemon.sqlite and of its \
+             pre-migration backup; removed the backup"
+        ),
+        Ok(Err(error)) => tracing::warn!(
+            error = %error,
             backup = %backup.display(),
-            "chat history: history.sqlite lacks records daemon.sqlite holds; the pre-migration \
-             backup is kept"
+            "chat history: could not remove daemon.sqlite's pre-migration backup, a copy of the \
+             database; the next start tries again"
         ),
         Err(error) => tracing::warn!(
             error = %error,
             backup = %backup.display(),
-            "chat history: could not verify the copy into history.sqlite; the pre-migration \
-             backup is kept"
+            "chat history: the removal of daemon.sqlite's pre-migration backup stopped; the next \
+             start tries again"
         ),
     }
 }

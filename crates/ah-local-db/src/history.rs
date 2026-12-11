@@ -69,7 +69,9 @@ pub use fts_store::{
     history_database_path_beside,
 };
 pub use open::{
-    HistoryBackend, migration_recorded_beside, open_history_backend, open_history_backend_with,
+    HistoryBackend, MARKER_UNVERIFIED, MARKER_VERIFIED, MigrationRecord,
+    forget_this_process_check_for_tests, migration_record_beside, migration_recorded_beside,
+    open_history_backend, open_history_backend_with,
 };
 pub use pg_session_index::PgSessionIndex;
 pub use pg_store::{CodingSessionGate, NoCodingSessions, PgContentStore};

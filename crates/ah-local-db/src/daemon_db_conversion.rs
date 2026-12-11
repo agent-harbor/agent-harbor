@@ -16,10 +16,14 @@
 //!
 //! 1. checks the key escrow before anything else (SDS-AREQ15): a file outside
 //!    the database's directory holding the same key ([`check_key_escrow`]);
+//!    and refuses a backup path inside a directory sandboxed agents read, and
+//!    a database whose SDS3 copy of the chat history is not verified, since
+//!    step 5 removes that migration's backup (issue #71);
 //! 2. takes SQLite's exclusive lock, so a running daemon, recorder or viewer
 //!    makes it refuse with the file unchanged (decision 3b);
 //! 3. holding the lock, writes the backup with `VACUUM INTO`
-//!    (<https://www.sqlite.org/lang_vacuum.html#vacuuminto>), syncs it, and
+//!    (<https://www.sqlite.org/lang_vacuum.html#vacuuminto>) into a new file
+//!    readable by its owner only, syncs it, and
 //!    verifies it: `PRAGMA integrity_check`
 //!    (<https://www.sqlite.org/pragma.html#pragma_integrity_check>) answers
 //!    `ok` and every table has the source's row count;
@@ -281,6 +285,40 @@ pub enum ConversionError {
     /// The backup path exists; a backup is always written to a new path.
     #[error("{} exists; the backup is written to a new path", .0.display())]
     BackupExists(PathBuf),
+    /// The backup path lies inside a directory sandboxed agents read: the
+    /// database's own directory, or an Agent Harbor state, configuration or
+    /// credentials directory, where a sandbox reads every file the hide list
+    /// does not name (issue #71). The backup is a plaintext copy of the
+    /// database.
+    #[error(
+        "{} is inside {}, which sandboxed agents can read; write the plaintext backup outside \
+         the database's directory and every Agent Harbor state, configuration and credentials \
+         directory",
+        backup.display(),
+        directory.display()
+    )]
+    BackupInSandboxReadableDirectory {
+        /// The backup path, as given.
+        backup: PathBuf,
+        /// The directory it lies in, resolved.
+        directory: PathBuf,
+    },
+    /// The SDS3 migration's copy of the chat history beside the database is
+    /// not verified ([`crate::history::MigrationRecord`]), so its
+    /// pre-migration backup, which the conversion removes, may hold the only
+    /// copy of a record (issue #71).
+    #[error(
+        "the SDS3 migration's copy of the chat history beside {} is not verified ({record}); \
+         start the server so it checks the copy, and convert once the copy is verified; nothing \
+         was converted",
+        database.display()
+    )]
+    HistoryCopyUnverified {
+        /// The database.
+        database: PathBuf,
+        /// What the migration recorded.
+        record: String,
+    },
     /// The backup path names one of the files the conversion removes once the
     /// database is converted (the SDS3 migration's `*.pre-sds3.bak` of the
     /// database, or a sidecar of it), so the verified backup would be removed
@@ -379,6 +417,54 @@ fn names_a_removed_backup(database: &Path, backup: &Path) -> bool {
             .iter()
             .filter_map(|file| file.file_name())
             .any(|removed| removed.eq_ignore_ascii_case(name))
+}
+
+/// The directory a backup at `backup` would lie in, when sandboxed agents read
+/// it: the database's own directory, or an Agent Harbor state, configuration
+/// or credentials directory of this platform, resolved through `env`
+/// ([`ah_domain_types::agent_harbor_state::agent_harbor_state_roots`]), where
+/// a sandbox reads every file the hide list does not name (issue #71).
+///
+/// The backup does not exist yet, so its directory is compared, resolved (so
+/// `.`, `..` and symbolic links name the same one), with each directory,
+/// resolved when it exists.
+fn sandbox_readable_directory_holding(
+    database: &Path,
+    backup: &Path,
+    env: ah_domain_types::agent_harbor_state::EnvLookup<'_>,
+) -> Option<PathBuf> {
+    use ah_domain_types::agent_harbor_state::{StatePlatform, agent_harbor_state_roots};
+    let resolved = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let parent = backup.parent().filter(|parent| !parent.as_os_str().is_empty());
+    let directory = resolved(&parent.map_or_else(|| PathBuf::from("."), Path::to_path_buf));
+    let roots = agent_harbor_state_roots(StatePlatform::current(), env);
+    resolved(database)
+        .parent()
+        .map(Path::to_path_buf)
+        .into_iter()
+        .chain(roots.state_roots)
+        .chain(roots.config_dirs)
+        .chain(roots.credential_dirs)
+        .map(|root| resolved(&root))
+        .find(|root| directory.starts_with(root))
+}
+
+/// What keeps the conversion of `database` from removing its SDS3
+/// pre-migration backup, if anything: a copy the migration recorded as
+/// unverified, one an older build recorded without checking it, or a backup
+/// there with no copy recorded at all (issue #71).
+fn unverified_history_copy(database: &Path) -> Option<String> {
+    use crate::history::MigrationRecord;
+    match crate::history::migration_record_beside(database) {
+        MigrationRecord::Verified => None,
+        MigrationRecord::None => crate::history::migration::backup_files_for(database)
+            .iter()
+            .any(|file| std::fs::symlink_metadata(file).is_ok())
+            .then(|| "no copy is recorded, and its pre-migration backup is there".to_string()),
+        record @ (MigrationRecord::Unverified(_) | MigrationRecord::Unchecked) => {
+            Some(record.to_string())
+        }
+    }
 }
 
 /// The first line of an age file (<https://age-encryption.org/v1>).
@@ -739,6 +825,12 @@ async fn write_verified_backup(
         },
     );
     let started = Instant::now();
+    // The backup is a plaintext copy of the database: its file is created
+    // empty and readable by its owner only, and `VACUUM INTO` writes into it
+    // (it accepts an empty file; issue #71).
+    if let Err(error) = crate::connection::create_owner_only(backup) {
+        return Err(failed("create the backup", error));
+    }
     let written = while_writing(request, ConversionPhase::Backup, backup, async {
         sqlx::query("VACUUM INTO ?").bind(&backup_text).execute(&mut *conn).await
     })
@@ -949,6 +1041,20 @@ pub async fn convert_database(
         return Err(ConversionError::BackupWouldBeRemoved(
             request.backup.to_path_buf(),
         ));
+    }
+    if let Some(directory) =
+        sandbox_readable_directory_holding(path, request.backup, &|key| std::env::var_os(key))
+    {
+        return Err(ConversionError::BackupInSandboxReadableDirectory {
+            backup: request.backup.to_path_buf(),
+            directory,
+        });
+    }
+    if let Some(record) = unverified_history_copy(path) {
+        return Err(ConversionError::HistoryCopyUnverified {
+            database: path.to_path_buf(),
+            record,
+        });
     }
     if !sqlite_file_is_in_wal_mode(path)
         .map_err(|error| failed("read the database header", error))?

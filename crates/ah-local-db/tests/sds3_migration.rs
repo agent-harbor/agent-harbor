@@ -1038,3 +1038,428 @@ async fn verify_copy_counts_what_the_target_lacks() {
     assert_eq!(complete, Default::default(), "{complete:?}");
     assert!(complete.is_complete());
 }
+
+// ---------------------------------------------------------------------------
+// #71: the plaintext pre-SDS3 backup on hosts that are already migrated, the
+// marker of a copy that does not verify, and the steps it stops.
+// ---------------------------------------------------------------------------
+
+/// The marker the SDS3 migration writes beside `history.sqlite`.
+fn marker_beside(daemon: &std::path::Path) -> std::path::PathBuf {
+    let mut name = ah_local_db::history::history_database_path_beside(daemon).into_os_string();
+    name.push(".sds3-migrated");
+    std::path::PathBuf::from(name)
+}
+
+/// The permission bits of `path`.
+#[cfg(unix)]
+fn mode_of(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path).expect("metadata").permissions().mode() & 0o777
+}
+
+/// Make `files` readable by every user, as an older build (and a default
+/// umask) left them.
+fn make_world_readable(files: &[std::path::PathBuf]) {
+    #[cfg(unix)]
+    for file in files {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644))
+            .expect("make the file world-readable");
+    }
+    #[cfg(not(unix))]
+    let _ = files;
+}
+
+/// One start of the new build: the daemon opens `daemon.sqlite` and the first
+/// history open goes through [`open_history_backend`]; then every connection
+/// closes.
+async fn start_the_new_build(daemon: &std::path::Path) {
+    let db = Database::open_sqlite_path(daemon, &PoolConfig::default())
+        .await
+        .expect("open daemon.sqlite");
+    let sync = EncryptedChatHistoryStore::open_with_master_key(
+        db.pool().clone(),
+        SymmetricKey::from_bytes(MASTER_KEY),
+    )
+    .await
+    .expect("open chat store");
+    let backend = ah_local_db::history::open_history_backend(sync)
+        .await
+        .expect("open the history");
+    drop(backend);
+    db.close().await;
+}
+
+/// Delete `count` adapter conversations from the legacy table of `daemon`,
+/// the first by id, so a copy made afterwards does not take them over.
+async fn remove_legacy_conversations(daemon: &std::path::Path, count: usize) {
+    let db = Database::open_sqlite_path(daemon, &PoolConfig::default())
+        .await
+        .expect("open daemon.sqlite");
+    sqlx::query(
+        "DELETE FROM history_conversations WHERE conversation_id IN \
+         (SELECT conversation_id FROM history_conversations ORDER BY conversation_id LIMIT ?)",
+    )
+    .bind(i64::try_from(count).expect("a small count"))
+    .execute(db.pool())
+    .await
+    .expect("remove legacy conversations");
+    db.close().await;
+}
+
+/// What an older build left on a host it migrated: its pre-migration backup
+/// of `daemon` (world-readable, as a default umask leaves it), its copy of
+/// the history in `history.sqlite`, and the marker it wrote without checking
+/// that copy. `lost` legacy conversations leave `daemon.sqlite` after the
+/// backup and before the copy, so the backup holds them and `history.sqlite`
+/// does not. With `dropped`, the legacy tables are dropped afterwards, as
+/// `ah server maintenance drop-legacy-history` allowed on that marker: the
+/// backup is then the only other copy of what the older build copied.
+async fn left_by_an_older_build(
+    daemon: &std::path::Path,
+    lost: usize,
+    dropped: bool,
+) -> Vec<ConversationTranscript> {
+    let (legacy, originals) = populate(daemon).await;
+    ah_local_db::history::migration::backup_before_migration(daemon)
+        .expect("the older build's backup");
+    make_world_readable(&leftover_backup_files(daemon));
+    if lost > 0 {
+        remove_legacy_conversations(daemon, lost).await;
+    }
+    let target = Fts5HistoryStore::open(
+        &ah_local_db::history::history_database_path_beside(daemon),
+        ah_local_db::history::history_database_key(&SymmetricKey::from_bytes(MASTER_KEY)),
+    )
+    .await
+    .expect("open target");
+    copy_conversations(&legacy, &target).await.expect("the older build's copy");
+    drop(target);
+    std::fs::write(marker_beside(daemon), b"sds3 copy complete\n")
+        .expect("the older build's marker");
+    drop(legacy);
+    if dropped {
+        let db = Database::open_sqlite_path(daemon, &PoolConfig::default())
+            .await
+            .expect("open daemon.sqlite");
+        ah_local_db::history::migration::drop_legacy_history_tables_only(db.pool())
+            .await
+            .expect("drop the legacy tables");
+        db.close().await;
+    }
+    originals
+}
+
+/// Run `ah server encrypt-database`'s conversion of `daemon` with a valid key
+/// escrow and a new backup path, both in `outside` (a directory outside the
+/// database's). Returns the refusal's message, if any.
+async fn encrypt_database(
+    daemon: &std::path::Path,
+    outside: &std::path::Path,
+) -> Result<(), String> {
+    use ah_local_db::daemon_db_conversion::{
+        ConversionProgress, ConversionRequest, KeyEscrow, convert_database,
+    };
+    let key_bytes = [0x6b; 32];
+    let escrow = outside.join("daemon-db.key.escrow");
+    std::fs::write(&escrow, key_bytes).expect("write the escrow");
+    let backup = outside.join("daemon.sqlite.pre-encrypt");
+    let key = SymmetricKey::from_bytes(key_bytes);
+    let sink = |_: &ConversionProgress| {};
+    convert_database(&ConversionRequest {
+        database: daemon,
+        backup: &backup,
+        key_escrow: KeyEscrow::File(&escrow),
+        key: &key,
+        progress: &sink,
+        progress_interval: std::time::Duration::from_millis(5),
+    })
+    .await
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+/// #71: every file of the pre-migration backup of the daemon database is on
+/// the hide list every sandbox applies, by its exact name, so the names the
+/// migration writes and the names the sandboxes hide cannot drift apart.
+#[test]
+fn every_pre_migration_backup_file_is_on_the_sandbox_hide_list() {
+    use ah_domain_types::agent_harbor_state::{
+        DAEMON_DATABASE_FILE_NAME, SENSITIVE_STATE_FILE_NAMES,
+    };
+    let daemon = std::path::Path::new("/state/agent-harbor").join(DAEMON_DATABASE_FILE_NAME);
+    let files = backup_files_for(&daemon);
+    assert_eq!(
+        files.len(),
+        4,
+        "the backup and its three sidecars: {files:?}"
+    );
+    for file in files {
+        let name = file.file_name().and_then(|name| name.to_str()).expect("a file name");
+        assert!(
+            SENSITIVE_STATE_FILE_NAMES.contains(&name),
+            "{name} is not on the sandbox hide list: {SENSITIVE_STATE_FILE_NAMES:?}"
+        );
+    }
+}
+
+/// #71: the pre-migration backup is written readable by its owner only, the
+/// copied `-wal` included, even when `daemon.sqlite` itself is readable by
+/// every user.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_pre_migration_backup_is_written_owner_only() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = dir.path().join("daemon.sqlite");
+    // The store stays open, so `daemon.sqlite-wal` exists and is copied.
+    let (legacy, _) = populate(&daemon).await;
+    let mut wal = daemon.clone().into_os_string();
+    wal.push("-wal");
+    let wal = std::path::PathBuf::from(wal);
+    assert!(wal.exists(), "the open store keeps a -wal");
+    make_world_readable(&[daemon.clone(), wal]);
+
+    ah_local_db::history::migration::backup_before_migration(&daemon).expect("backup");
+    let written = leftover_backup_files(&daemon);
+    assert_eq!(written.len(), 2, "the backup and its -wal: {written:?}");
+    for file in &written {
+        assert_eq!(
+            mode_of(file),
+            0o600,
+            "{} is a copy of the database and must be its owner's alone",
+            file.display()
+        );
+    }
+    drop(legacy);
+}
+
+/// #71, existing installs: a host an older build migrated keeps that build's
+/// plaintext backup, and its marker vouches for a copy nothing checked. The
+/// new build's next start checks the copy against both `daemon.sqlite` and
+/// the backup itself and, once `history.sqlite` holds every record of both,
+/// removes the backup and records the copy as verified. It does so whether
+/// the legacy tables are still there or were dropped (the hub's case, where
+/// the backup is the only other copy).
+#[tokio::test]
+async fn a_host_an_older_build_migrated_loses_its_plaintext_backup_at_the_next_start() {
+    for dropped in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let daemon = dir.path().join("daemon.sqlite");
+        let originals = left_by_an_older_build(&daemon, 0, dropped).await;
+        assert_eq!(
+            leftover_backup_files(&daemon).len(),
+            2,
+            "dropped={dropped}: the older build left its backup and its -wal"
+        );
+        assert!(
+            !ah_local_db::history::migration_recorded_beside(&daemon),
+            "dropped={dropped}: an older build's marker vouches for a copy nothing checked"
+        );
+
+        start_the_new_build(&daemon).await;
+
+        assert_eq!(
+            leftover_backup_files(&daemon),
+            Vec::<std::path::PathBuf>::new(),
+            "dropped={dropped}: the plaintext backup outlived the new build's start"
+        );
+        let marker = std::fs::read_to_string(marker_beside(&daemon)).expect("the marker");
+        assert!(
+            marker.starts_with("sds3 copy verified"),
+            "dropped={dropped}: the checked copy is recorded as verified: {marker:?}"
+        );
+        assert!(ah_local_db::history::migration_recorded_beside(&daemon));
+        let target = Fts5HistoryStore::open(
+            &ah_local_db::history::history_database_path_beside(&daemon),
+            ah_local_db::history::history_database_key(&SymmetricKey::from_bytes(MASTER_KEY)),
+        )
+        .await
+        .expect("open target");
+        assert_eq!(
+            target.conversation_count().await.expect("count"),
+            originals.len() as u64,
+            "dropped={dropped}: the history is in history.sqlite"
+        );
+    }
+}
+
+/// The control of the test above: when the backup holds a record that
+/// `history.sqlite` lacks (here the older build's copy missed one, and its
+/// legacy tables were dropped since, so the backup is the record's only copy),
+/// the new build's start tightens the backup to its owner and keeps it,
+/// records the copy as unverified, and the steps that would lose the record
+/// refuse: `drop-legacy-history` (which requires a verified copy) and
+/// `encrypt-database` (which would remove the backup).
+#[tokio::test]
+async fn a_backup_holding_records_history_lacks_is_kept_owner_only_and_stops_the_later_steps() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outside = tempfile::tempdir().expect("a directory outside the database's");
+    let daemon = dir.path().join("daemon.sqlite");
+    left_by_an_older_build(&daemon, 1, true).await;
+
+    start_the_new_build(&daemon).await;
+
+    let marker = std::fs::read_to_string(marker_beside(&daemon)).expect("the marker");
+    assert!(
+        marker.starts_with("sds3 copy unverified"),
+        "a copy that lacks a record of the backup is not verified: {marker:?}"
+    );
+    let kept = leftover_backup_files(&daemon);
+    assert!(
+        kept.contains(&backup_path_for(&daemon)),
+        "the backup holds a record nothing else does: it is kept ({kept:?})"
+    );
+    #[cfg(unix)]
+    for file in &kept {
+        assert_eq!(mode_of(file), 0o600, "{} is tightened", file.display());
+    }
+    assert!(
+        !ah_local_db::history::migration_recorded_beside(&daemon),
+        "drop-legacy-history refuses an unverified copy"
+    );
+    let refused = encrypt_database(&daemon, outside.path()).await;
+    assert!(
+        refused.as_ref().is_err_and(|message| message.contains("not verified")),
+        "encrypt-database refuses while the copy is unverified: {refused:?}"
+    );
+    assert!(
+        ah_local_db::sqlite_file_is_plaintext(&daemon).expect("header"),
+        "the refused conversion changed nothing"
+    );
+    assert!(backup_path_for(&daemon).exists(), "and removed nothing");
+}
+
+/// #71, the end-to-end path of a copy that finishes but checks incomplete,
+/// on the new build's own first open. The backup is an earlier attempt's (a
+/// resumed migration keeps its first, pristine snapshot), taken before one
+/// record left `daemon.sqlite`; the copy takes over every record the legacy
+/// store still lists and finishes, and the check finds the record the backup
+/// holds missing from `history.sqlite`. The marker records the copy as
+/// unverified, the backup stays, and `drop-legacy-history` and
+/// `encrypt-database` refuse.
+///
+/// The record was removed on purpose, so the operator deletes the backup,
+/// accepting its loss. The check runs once per process start: another open in the same
+/// process changes nothing, and the next start checks again, finds the copy
+/// complete and records it verified.
+#[tokio::test]
+async fn a_copy_that_finishes_but_checks_incomplete_is_recorded_unverified_and_stops_the_later_steps()
+ {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outside = tempfile::tempdir().expect("a directory outside the database's");
+    let daemon = dir.path().join("daemon.sqlite");
+    let (legacy, originals) = populate(&daemon).await;
+    ah_local_db::history::migration::backup_before_migration(&daemon)
+        .expect("an earlier attempt's backup");
+    drop(legacy);
+    remove_legacy_conversations(&daemon, 1).await;
+
+    start_the_new_build(&daemon).await;
+
+    let target = Fts5HistoryStore::open(
+        &ah_local_db::history::history_database_path_beside(&daemon),
+        ah_local_db::history::history_database_key(&SymmetricKey::from_bytes(MASTER_KEY)),
+    )
+    .await
+    .expect("open target");
+    assert_eq!(
+        target.conversation_count().await.expect("count"),
+        originals.len() as u64 - 1,
+        "the copy finished: it took over every record the legacy store lists"
+    );
+    drop(target);
+    let marker = std::fs::read_to_string(marker_beside(&daemon)).expect("a marker");
+    assert!(
+        marker.starts_with("sds3 copy unverified"),
+        "a copy that checks incomplete is recorded as unverified: {marker:?}"
+    );
+    assert!(backup_path_for(&daemon).exists(), "its backup is kept");
+    assert!(
+        !ah_local_db::history::migration_recorded_beside(&daemon),
+        "drop-legacy-history refuses an unverified copy"
+    );
+    let refused = encrypt_database(&daemon, outside.path()).await;
+    assert!(
+        refused.as_ref().is_err_and(|message| message.contains("not verified")),
+        "encrypt-database refuses while the copy is unverified: {refused:?}"
+    );
+    assert!(
+        ah_local_db::sqlite_file_is_plaintext(&daemon).expect("header"),
+        "the refused conversion changed nothing"
+    );
+
+    // The record was removed on purpose: the operator deletes the backup.
+    // Another open in this process does not check again.
+    remove_pre_migration_backup(&daemon).expect("the operator deletes the backup");
+    start_the_new_build(&daemon).await;
+    let marker = std::fs::read_to_string(marker_beside(&daemon)).expect("a marker");
+    assert!(
+        marker.starts_with("sds3 copy unverified"),
+        "another open in the same process does not check the copy again: {marker:?}"
+    );
+    assert!(
+        !ah_local_db::history::migration_recorded_beside(&daemon),
+        "nothing in this process vouches for the copy"
+    );
+    assert!(
+        leftover_backup_files(&daemon).is_empty(),
+        "nothing in this process takes a new backup: {:?}",
+        leftover_backup_files(&daemon)
+    );
+
+    // The next start checks again: history.sqlite holds every record
+    // daemon.sqlite lists and the backup that check takes holds, so the copy
+    // is verified, and that backup is removed.
+    ah_local_db::history::forget_this_process_check_for_tests(&daemon);
+    start_the_new_build(&daemon).await;
+    assert_eq!(
+        std::fs::read_to_string(marker_beside(&daemon)).expect("a marker"),
+        "sds3 copy verified\n",
+        "the next start checks the copy again and records it verified"
+    );
+    assert!(
+        ah_local_db::history::migration_recorded_beside(&daemon),
+        "drop-legacy-history accepts the verified copy"
+    );
+    assert!(
+        leftover_backup_files(&daemon).is_empty(),
+        "no plaintext backup is left: {:?}",
+        leftover_backup_files(&daemon)
+    );
+}
+
+/// #71, at the daemon's start: the daemon's own open of `daemon.sqlite`
+/// makes a pre-migration backup an older build left world-readable its
+/// owner's alone, before any history open (the first history open, which
+/// checks the copy and removes the backup, may come much later).
+#[cfg(unix)]
+#[tokio::test]
+async fn the_daemon_start_makes_a_leftover_backup_owner_only() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = dir.path().join("daemon.sqlite");
+    let (legacy, _) = populate(&daemon).await;
+    ah_local_db::history::migration::backup_before_migration(&daemon)
+        .expect("an older build's backup");
+    let files = leftover_backup_files(&daemon);
+    assert_eq!(files.len(), 2, "the backup and its -wal: {files:?}");
+    make_world_readable(&files);
+    drop(legacy);
+
+    let (db, _) = Database::open_daemon_database(
+        &daemon,
+        &PoolConfig::default(),
+        SymmetricKey::from_bytes([0x6b; 32]),
+    )
+    .await
+    .expect("the daemon's start");
+    for file in &files {
+        assert_eq!(
+            mode_of(file),
+            0o600,
+            "{} is tightened at the daemon's start",
+            file.display()
+        );
+    }
+    db.close().await;
+}

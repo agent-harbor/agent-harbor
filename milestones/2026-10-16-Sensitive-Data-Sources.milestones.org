@@ -388,10 +388,38 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
   file: crates/ah-local-db/tests/sds3_migration.rs
   description: A migration interrupted partway (modelled by pre-copying two conversations) re-runs to completion, skips the two, copies the rest, keeps exactly one copy of each, and leaves the source intact (copy_conversations never drops). A third copy is a no-op.
   status: passing 2026-10-29 (Linux)
-- test_name: migration_keeps_a_valid_pre_migration_backup
+- test_name: a_failed_migration_keeps_a_valid_pre_migration_backup
   file: crates/ah-local-db/tests/sds3_migration.rs
-  description: After the migration drops the live history tables, the =*.pre-sds3.bak= backup still holds every conversation, readable with the original key hierarchy; the live store's conversations are gone.
-  status: passing 2026-10-29 (Linux)
+  description: The =*.pre-sds3.bak= backup is the recovery copy until the copy verifies. A migration that fails (the target already mints adapter ids with another key) keeps it, and it still holds every conversation, readable with the original key hierarchy. Renamed from migration_keeps_a_valid_pre_migration_backup (issue #71), which asserted that the backup outlived a successful migration; a verified migration now removes it.
+  status: passing 2026-12-11 (Linux)
+- test_name: a_verified_migration_leaves_no_plaintext_backup, open_removes_the_plaintext_backup_once_its_copy_verifies
+  file: crates/ah-local-db/tests/sds3_migration.rs
+  description: Issue #71. The backup is a complete copy of daemon.sqlite, plaintext while the database is. Once history.sqlite holds every record of the legacy tables and of the backup, no backup file remains (=migrate_history=, and the server's first open, whose -wal is backed up too); daemon.sqlite's rows are untouched.
+  status: passing 2026-12-11 (Linux)
+- test_name: a_host_an_older_build_migrated_loses_its_plaintext_backup_at_the_next_start
+  file: crates/ah-local-db/tests/sds3_migration.rs
+  description: Issue #71, existing installs. An older build left its world-readable backup and a marker it wrote without checking anything. The new build's next start checks the copy against daemon.sqlite and against the backup itself, removes the backup and records the copy as verified. This holds with the legacy tables in place and with them dropped (the hub's case, where the backup is the only other copy).
+  status: passing 2026-12-11 (Linux)
+- test_name: a_backup_holding_records_history_lacks_is_kept_owner_only_and_stops_the_later_steps
+  file: crates/ah-local-db/tests/sds3_migration.rs
+  description: The control. The backup holds a record that history.sqlite lacks: the older build's copy missed it, and the legacy tables were dropped since. The start tightens the backup to 0600 and keeps it, and records the copy as unverified; drop-legacy-history and encrypt-database refuse, and the database is unchanged.
+  status: passing 2026-12-11 (Linux)
+- test_name: a_copy_that_finishes_but_checks_incomplete_is_recorded_unverified_and_stops_the_later_steps
+  file: crates/ah-local-db/tests/sds3_migration.rs
+  description: Issue #71, end to end on the new build's own first open. The copy takes over every record the legacy store lists and finishes. The check then finds a record that the backup holds (an earlier attempt's backup, taken before the record left daemon.sqlite) missing from history.sqlite. The marker reads sds3 copy unverified, the backup is kept, and drop-legacy-history and encrypt-database refuse. The record was removed on purpose, so the operator deletes the backup: another open in the same process does not check again, and the next start (forget_this_process_check_for_tests) checks again and records the copy as verified, leaving no backup.
+  status: passing 2026-12-11 (Linux)
+- test_name: the_pre_migration_backup_is_written_owner_only, the_daemon_start_makes_a_leftover_backup_owner_only
+  file: crates/ah-local-db/tests/sds3_migration.rs
+  description: Issue #71. The backup and its copied -wal are created 0600 even when daemon.sqlite is readable by every user. The daemon's own open of daemon.sqlite at start tightens a backup an older build left world-readable to 0600, before any history open.
+  status: passing 2026-12-11 (Linux)
+- test_name: every_pre_migration_backup_file_is_on_the_sandbox_hide_list, the_pre_sds3_backup_of_the_daemon_database_is_hidden_on_every_platform
+  file: crates/ah-local-db/tests/sds3_migration.rs, crates/ah-domain-types/src/agent_harbor_state.rs
+  description: Issue #71. The four backup files (daemon.sqlite.pre-sds3.bak and its -wal, -shm and -journal) are hidden by their exact names. They are hidden in every state root on Linux, macOS and Windows and beside an explicit AH_DAEMON_DB_PATH, and the names the migration writes are those on the list. A lookalike name stays visible.
+  status: passing 2026-12-11 (Linux; the macOS and Windows sets are computed and checked on Linux)
+- test_name: the_gated_conversion_removes_the_plaintext_pre_sds3_backup, the_gated_conversion_refuses_while_the_sds3_copy_is_unverified, the_gated_conversion_writes_its_backup_owner_only_and_never_beside_the_database, the_gated_conversion_refuses_a_backup_path_it_would_remove
+  file: crates/ah-local-db/tests/sds30_gated_conversion.rs
+  description: Issue #71, encrypt-database. A verified conversion removes the SDS3 backup and its sidecars, and a refused one keeps them. The conversion refuses while the SDS3 copy is not verified (an unverified marker, an older build's marker, or a backup with no copy recorded). It refuses a --backup that names the SDS3 backup, or that lies in the database's directory. It writes its own backup 0600. Each refusal writes nothing and leaves the database byte-identical.
+  status: passing 2026-12-11 (Linux)
 - test_name: test_plaintext_daemon_sqlite_is_encrypted_with_sqlcipher_export
   file: crates/ah-local-db/tests/sds3_daemon_encrypt.rs
   description: A plaintext SQLite file with a sentinel row is encrypted in place via sqlcipher_export; afterwards it has no plaintext SQLite header, the sentinel appears nowhere in the bytes, an unkeyed read fails, and the right key reads the sentinel back.

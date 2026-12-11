@@ -114,6 +114,18 @@ fn snapshot(path: &Path) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// Record an SDS3 migration of the chat history beside `database`: a
+/// `history.sqlite` and its marker, holding `marker` (what the migration
+/// writes: `sds3 copy verified`, `sds3 copy unverified: ...`, or an older
+/// build's `sds3 copy complete`).
+fn record_sds3_migration(database: &Path, marker: &[u8]) {
+    let history = ah_local_db::history::history_database_path_beside(database);
+    std::fs::write(&history, b"").expect("a history.sqlite");
+    let mut name = history.into_os_string();
+    name.push(".sds3-migrated");
+    std::fs::write(PathBuf::from(name), marker).expect("the migration's marker");
+}
+
 /// Run the conversion and collect its progress reports.
 async fn convert(
     database: &Path,
@@ -443,6 +455,9 @@ async fn the_gated_conversion_removes_the_plaintext_pre_sds3_backup() {
     let data = root.path().join("data");
     std::fs::create_dir_all(&data).expect("create the data directory");
     let path = plaintext_fixture(&data).await;
+    // The SDS3 migration verified its copy of the chat history (#71: an
+    // unverified copy stops the conversion, which would remove its backup).
+    record_sds3_migration(&path, b"sds3 copy verified\n");
     let pre_sds3 = ah_local_db::history::migration::backup_path_for(&path);
     std::fs::copy(&path, &pre_sds3).expect("the SDS3 migration's backup");
     let mut files = vec![pre_sds3.clone()];
@@ -522,6 +537,98 @@ async fn the_gated_conversion_refuses_a_backup_path_it_would_remove() {
         assert!(reports.is_empty(), "nothing started: {reports:?}");
         assert!(!backup.exists(), "nothing written at {}", backup.display());
         assert_eq!(snapshot(&path), before, "the database is unchanged");
+    }
+}
+
+/// #71: the conversion removes the SDS3 migration's backup of the database,
+/// so it refuses while that backup cannot be vouched for: the migration
+/// recorded its copy as unverified (the backup holds a record
+/// `history.sqlite` lacks), an older build recorded a copy nothing checked,
+/// or a backup is there and no verified copy is recorded at all. Each
+/// refusal comes before anything is written; the database is byte-identical.
+#[tokio::test]
+async fn the_gated_conversion_refuses_while_the_sds3_copy_is_unverified() {
+    for (case, marker, backup_present) in [
+        (
+            "unverified",
+            Some(&b"sds3 copy unverified: 1 conversation and 0 chat sessions missing\n"[..]),
+            false,
+        ),
+        (
+            "an older build's",
+            Some(&b"sds3 copy complete\n"[..]),
+            false,
+        ),
+        ("no record, a backup", None, true),
+    ] {
+        let root = tempfile::tempdir().expect("tempdir");
+        let data = root.path().join("data");
+        std::fs::create_dir_all(&data).expect("create the data directory");
+        let path = plaintext_fixture(&data).await;
+        if let Some(marker) = marker {
+            record_sds3_migration(&path, marker);
+        }
+        let pre_sds3 = ah_local_db::history::migration::backup_path_for(&path);
+        if backup_present {
+            std::fs::copy(&path, &pre_sds3).expect("the SDS3 migration's backup");
+        }
+        let escrow = escrow_in(&root.path().join("escrow"), DAEMON_KEY);
+        let backup = root.path().join("daemon.sqlite.pre-encrypt");
+        let before = snapshot(&path);
+
+        let (refused, reports) = convert(&path, &backup, &escrow, &key()).await;
+        assert!(
+            matches!(&refused, Err(error) if error.to_string().contains("not verified")),
+            "{case}: {refused:?}"
+        );
+        assert!(reports.is_empty(), "{case}: nothing started: {reports:?}");
+        assert!(!backup.exists(), "{case}: no backup written");
+        assert_eq!(snapshot(&path), before, "{case}: the database is unchanged");
+        assert_eq!(
+            pre_sds3.exists(),
+            backup_present,
+            "{case}: the SDS3 backup is left as it was"
+        );
+    }
+}
+
+/// #71: the conversion's own backup is a plaintext copy of the database, so it
+/// is refused inside the database's directory (Agent Harbor's state
+/// directory, where every sandbox reads what the hide list does not name),
+/// before anything is written, and a backup written elsewhere is its owner's
+/// alone.
+#[tokio::test]
+async fn the_gated_conversion_writes_its_backup_owner_only_and_never_beside_the_database() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let data = root.path().join("data");
+    std::fs::create_dir_all(data.join("backups")).expect("create the data directories");
+    let path = plaintext_fixture(&data).await;
+    let escrow = escrow_in(&root.path().join("escrow"), DAEMON_KEY);
+    let before = snapshot(&path);
+    for inside in [
+        data.join("daemon.sqlite.pre-encrypt"),
+        data.join("backups").join("daemon.sqlite.pre-encrypt"),
+        root.path().join("data").join("..").join("data").join("pre-encrypt"),
+    ] {
+        let (refused, reports) = convert(&path, &inside, &escrow, &key()).await;
+        assert!(
+            matches!(&refused, Err(error) if error.to_string().contains("sandbox")),
+            "{}: {refused:?}",
+            inside.display()
+        );
+        assert!(reports.is_empty(), "nothing started: {reports:?}");
+        assert!(!inside.exists(), "nothing written at {}", inside.display());
+        assert_eq!(snapshot(&path), before, "the database is unchanged");
+    }
+
+    let backup = root.path().join("daemon.sqlite.pre-encrypt");
+    let (result, _) = convert(&path, &backup, &escrow, &key()).await;
+    result.expect("the gated conversion");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&backup).expect("the backup").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the plaintext backup is its owner's alone");
     }
 }
 

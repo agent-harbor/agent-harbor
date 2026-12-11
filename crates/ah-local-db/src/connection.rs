@@ -672,7 +672,8 @@ pub(crate) fn copy_sqlite_main_file(from: &Path, to: &Path) -> std::io::Result<u
     #[cfg(unix)]
     {
         use std::io::Write as _;
-        let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(to)?;
+        // A copy of a database is its owner's alone (issue #71).
+        let mut output = create_owner_only(to)?;
         let copied = with_sqlite_vfs_main_file(from, |file, methods| {
             // SAFETY: `file` is open with `methods`.
             let (Some(size_of), Some(read)) = (unsafe { ((*methods).xFileSize, (*methods).xRead) })
@@ -731,6 +732,25 @@ pub(crate) fn copy_sqlite_main_file(from: &Path, to: &Path) -> std::io::Result<u
         }
         std::fs::copy(from, to)
     }
+}
+
+/// Create the new file `path` (it must not exist) for writing, readable by its
+/// owner only: mode `0600` on Unix, given as the file is created, so no other
+/// user can open it in between (the process umask can only narrow it).
+/// Elsewhere the file has its directory's access control list.
+///
+/// For copies of a database: the SDS3 pre-migration backup and the
+/// conversion's verified backup, each plaintext while the database is (issue
+/// #71).
+pub(crate) fn create_owner_only(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)
 }
 
 #[cfg(unix)]
@@ -2130,11 +2150,21 @@ impl Database {
     /// by the gated, operator-run step
     /// ([`crate::daemon_db_conversion::convert_database`], `ah server
     /// encrypt-database`).
+    ///
+    /// Before it opens anything, it makes the SDS3 migration's pre-migration
+    /// backup of the database readable by its owner only
+    /// ([`crate::history::migration::tighten_pre_migration_backup`], issue
+    /// #71); a failure there is logged and does not fail the start.
     pub async fn open_daemon_database(
         path: &Path,
         config: &PoolConfig,
         key: ah_vault_crypto::SymmetricKey,
     ) -> crate::Result<(Self, DaemonDatabaseKeying)> {
+        // Issue #71: the SDS3 migration's backup of this database, which an
+        // older build wrote readable by every user, is its owner's alone from
+        // the daemon's start on; the first history open removes it once its
+        // copy verifies (`history::open_history_backend`).
+        crate::history::migration::tighten_pre_migration_backup_logged(path);
         match Self::open_sqlite_path_keyed(path, config, key).await {
             Ok(database) => Ok((database, DaemonDatabaseKeying::Keyed)),
             Err(error @ crate::Error::PlaintextNotConverted { .. }) => {
