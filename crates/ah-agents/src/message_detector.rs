@@ -569,6 +569,30 @@ mod tests {
         assert_eq!(messages[0].content, "I'll create the file.");
     }
 
+    /// Test that a tool-completion line is a message boundary.
+    ///
+    /// A `✓`/`✗` line ends a message just as a tool start does: the message
+    /// before it is emitted when the line arrives, and a message after it is a
+    /// separate message, not a continuation of the first.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_detect_message_with_tool_end_boundary() {
+        let mut detector = AgentMessageDetector::new(AgentType::ClaudeCode);
+
+        let data =
+            b"\xe2\x8f\xba Running the tests.\n\xe2\x9c\x93 Passed\n\xe2\x8f\xba All green.\n";
+        let messages = detector.process_data(data);
+
+        assert_eq!(
+            messages.len(),
+            1,
+            "the tool end completes the first message"
+        );
+        assert_eq!(messages[0].content, "Running the tests.");
+        let last = detector.flush().expect("the second message is still pending");
+        assert_eq!(last.content, "All green.");
+    }
+
     /// Test that tool output is not detected as a message.
     #[test]
     #[serial_test::parallel(env)]
