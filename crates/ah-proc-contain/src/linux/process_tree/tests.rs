@@ -647,3 +647,22 @@ fn a_child_started_by_this_process_is_never_reaped_even_unnamed() {
     let _ = named.kill();
     let _ = named.wait();
 }
+
+/// A listed descendant names itself and its parent through its accessors: a
+/// child of this process is found by the pid it reports, with this process
+/// as its parent.
+#[test]
+#[serial_test::parallel(process_state)]
+fn a_listed_child_reports_its_own_pid_and_its_parent() {
+    let mut child = shell("sleep 30");
+    let pid = child.id();
+    wait_until("the child runs", || alive(pid));
+    let listed = ProcessTree::of_this_process().living_descendants();
+    let _ = child.kill();
+    let _ = child.wait();
+    let found = listed
+        .iter()
+        .find(|descendant| descendant.pid() == pid)
+        .expect("the child is listed under the pid it reports");
+    assert_eq!(found.parent(), std::process::id());
+}
