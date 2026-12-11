@@ -123,6 +123,7 @@ The default-resolution algorithm (process-tree ancestor walk → env var → uni
 | Cost-to-keep-alive | Whole desktop session (compositor + driver + any apps the agent launches).                                                                                                                                                                         |
 | Idle default       | **30 min**, matching `ah browser` for consistency. Heavyweight sessions that an agent owns should be created with `--idle-timeout 0` to opt out — see below.                                                                                       |
 | Auto-create        | Isolated (`real`) and `mock` sessions only. A session on the operator's own login session (`local`; every macOS session) starts only on an explicit `ah desktop session new` or `--new`; a verb that finds none fails and says so.                 |
+| Session id         | `d-` and 12 hex digits from the OS random source (48 bits). The id carries no creation time, so it cannot be guessed from when a session started.                                                                                                  |
 
 ```bash
 # Create a session

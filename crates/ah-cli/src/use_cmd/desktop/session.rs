@@ -1785,12 +1785,21 @@ pub(crate) async fn create_desktop_session(options: CreateDesktopSessionOptions)
     register_through_lifecycle_host(&id, &options).await
 }
 
-/// A fresh Agent Harbor desktop `sessionId` (`d-` and 12 hex digits of a v7
-/// UUID). Under the GuiAssert substrate it is also the GuiAssert session's
-/// `--name`, so the two ids coincide.
+/// A fresh Agent Harbor desktop `sessionId`: `d-` and 12 hex digits (48
+/// bits) from the OS random source. Under the GuiAssert substrate it is also
+/// the GuiAssert session's `--name`, so the two ids coincide.
+///
+/// The digits used to be the first 12 of a v7 UUID, which are its creation
+/// millisecond and nothing else (#522): an id could be guessed from the time
+/// a session was created, and two sessions created in the same millisecond
+/// got the same one. The length is unchanged, so every place that names a
+/// file or socket after the id keeps its length.
 pub(crate) fn new_session_id() -> String {
-    let uuid = uuid::Uuid::now_v7().simple().to_string();
-    format!("d-{}", &uuid[..12])
+    use rand::RngCore;
+    let mut bytes = [0u8; 6];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("d-{hex}")
 }
 
 /// Spawn the lifecycle host for session `id` and wait until it has
@@ -1836,8 +1845,7 @@ pub(crate) fn register_current_process_session(
 ) -> Result<Entity> {
     ensure_unique_name(name.as_deref())?;
     let registry = Registry::open(EntityKind::Desktop)?;
-    let uuid = uuid::Uuid::now_v7().simple().to_string();
-    let id = format!("d-{}", &uuid[..12]);
+    let id = new_session_id();
     let self_ref = self_process_ref()?;
     let owner = owner_process_ref().unwrap_or(self_ref);
     registry
@@ -3660,6 +3668,27 @@ mod tests {
         assert_eq!(
             endpoint_from_entity(&entity, DEFAULT_APPIUM_ENDPOINT),
             DEFAULT_APPIUM_ENDPOINT
+        );
+    }
+
+    /// #522: ids carry randomness, not the creation time. At the base two ids
+    /// minted in the same millisecond were equal, and consecutive ids shared
+    /// their leading digits (the timestamp's high bits).
+    #[test]
+    fn session_ids_are_random_not_timestamps() {
+        let ids: Vec<String> = (0..2000).map(|_| new_session_id()).collect();
+        let distinct: std::collections::BTreeSet<&String> = ids.iter().collect();
+        assert_eq!(distinct.len(), ids.len(), "two session ids collided");
+        for id in &ids {
+            assert!(id.starts_with("d-") && id.len() == 14, "{id}");
+            assert!(id[2..].bytes().all(|c| c.is_ascii_hexdigit()), "{id}");
+        }
+        // A v7 prefix minted in one burst shares its first 6 hex digits
+        // (~4.6 hours of milliseconds); random ids almost never do.
+        let shared_prefix = ids.windows(2).filter(|w| w[0][2..8] == w[1][2..8]).count();
+        assert!(
+            shared_prefix < 5,
+            "{shared_prefix} consecutive ids share a time prefix"
         );
     }
 
