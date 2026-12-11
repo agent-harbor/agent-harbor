@@ -54,7 +54,9 @@
 //! <https://pubs.opengroup.org/onlinepubs/9799919799/functions/fstatat.html>,
 //! <https://pubs.opengroup.org/onlinepubs/9799919799/functions/readlinkat.html>,
 //! <https://pubs.opengroup.org/onlinepubs/9799919799/utilities/pwd.html>
-//! (`-L` and `PWD`).
+//! (`-L` and `PWD`),
+//! <https://pubs.opengroup.org/onlinepubs/9799919799/utilities/cd.html>
+//! (a named path's `..`, [`logical_absolute`]).
 //!
 //! Windows has no `openat`. There, each component is examined with
 //! `symlink_metadata`, and a symbolic link or a junction is refused (both
@@ -282,6 +284,49 @@ pub fn resolve_launch_task_root(
 pub fn logical_current_dir() -> io::Result<PathBuf> {
     let physical = std::env::current_dir()?;
     Ok(logical_dir(std::env::var_os("PWD").as_deref(), &physical))
+}
+
+/// `path` made absolute as `cd -L` names a directory, with no link resolved.
+///
+/// A relative `path` (a `--cwd sub`) is taken relative to
+/// [`logical_current_dir`], the directory as the user named it. Then each
+/// `.` component is dropped and each `..` removes the name before it, by
+/// the path's text, as `cd` does without `-P`
+/// (<https://pubs.opengroup.org/onlinepubs/9799919799/utilities/cd.html>),
+/// never by asking the file system where a link leads. The result is the input
+/// [`resolve_task_root`] and [`resolve_launch_task_root`] need. A launcher
+/// that checks it must also *use* it as its working directory: resolved by
+/// the kernel instead, a `..` after a link leads somewhere else.
+///
+/// # Errors
+///
+/// The current directory cannot be read, for a relative `path`.
+pub fn logical_absolute(path: &Path) -> io::Result<PathBuf> {
+    if path.is_absolute() {
+        return Ok(lexical_absolute(path, Path::new("")));
+    }
+    Ok(lexical_absolute(path, &logical_current_dir()?))
+}
+
+/// [`logical_absolute`] over a given base: `path` joined to `base` (unless
+/// it is absolute), with `.` dropped and each `..` removing the name before
+/// it. A `..` at the root stays at the root, as `/..` is `/`.
+#[must_use]
+pub fn lexical_absolute(path: &Path, base: &Path) -> PathBuf {
+    let mut absolute = PathBuf::new();
+    for component in base.join(path).components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                absolute.push(component);
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // `pop` leaves the root (and a Windows prefix) in place.
+                absolute.pop();
+            }
+        }
+    }
+    absolute
 }
 
 /// [`logical_current_dir`] over given values: `pwd` (the `PWD` variable)

@@ -19,7 +19,8 @@
 
 use ah_proc_contain::contract::TestLog;
 use ah_proc_contain::task_root::{
-    TaskRoot, TaskRootError, logical_dir, resolve_launch_task_root, resolve_task_root,
+    TaskRoot, TaskRootError, lexical_absolute, logical_absolute, logical_dir,
+    resolve_launch_task_root, resolve_task_root,
 };
 use std::os::unix::fs::{MetadataExt as _, symlink};
 use std::path::{Path, PathBuf};
@@ -434,6 +435,64 @@ fn pwd_names_the_launch_directory_only_when_it_names_the_current_directory() {
                 }
             }
             Ok(())
+        },
+    );
+}
+
+/// A launch directory named with `..` (`--cwd sub/../src`) is made absolute
+/// by its text, as `cd -L` does: the walk then checks the directory the user
+/// named, not the parent of a link's target.
+#[test]
+fn a_named_launch_directory_is_made_absolute_by_its_text() {
+    logged(
+        "a_named_launch_directory_is_made_absolute_by_its_text",
+        |log| {
+            let cases = [
+                ("a/b", "/x/y", "/x/y/a/b"),
+                ("../c", "/x/y", "/x/c"),
+                ("./a/./b/", "/x", "/x/a/b"),
+                ("/r/s/../t/./u", "/ignored", "/r/t/u"),
+                ("/..", "/ignored", "/"),
+                ("a/../../..", "/x", "/"),
+            ];
+            for (path, base, expected) in cases {
+                let made = lexical_absolute(Path::new(path), Path::new(base));
+                log.record(format!("{path} from {base} -> {}", made.display()));
+                if made != Path::new(expected) {
+                    return Err(format!(
+                        "{path} from {base}: {} instead of {expected}",
+                        made.display()
+                    ));
+                }
+            }
+
+            let layout = Layout::new()?;
+            let link = layout.plant_link("sub", &layout.outside)?;
+            log.record(format!(
+                "{} -> {}",
+                link.display(),
+                layout.outside.display()
+            ));
+            // Through the kernel, `repo/sub/..` is `outside`'s parent; by its
+            // text it is the repository, and that is what is walked and used.
+            let named = layout.repo.join("sub/../src");
+            let made = logical_absolute(&named).map_err(|e| format!("logical_absolute: {e}"))?;
+            if made != layout.repo.join("src") {
+                return Err(format!("{}: made {}", named.display(), made.display()));
+            }
+            let root = resolve_task_root(&layout.repo, &made)
+                .map_err(|e| format!("{}: refused: {e}", made.display()))?;
+            if identity_of_root(&root)? != identity_of_path(&layout.repo.join("src"))? {
+                return Err(format!(
+                    "{}: the held directory is another one",
+                    made.display()
+                ));
+            }
+            // Left as given, the `..` is refused rather than compared by text.
+            match resolve_task_root(&layout.repo, &named) {
+                Err(TaskRootError::ParentComponent { .. }) => Ok(()),
+                other => Err(format!("{} as given: {other:?}", named.display())),
+            }
         },
     );
 }
