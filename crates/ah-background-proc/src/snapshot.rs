@@ -469,4 +469,28 @@ mod tests {
         let press_enter = PtySnapshot::new(vec!["Press Enter to continue...".to_string()], 30);
         assert!(press_enter.appears_to_need_input());
     }
+
+    /// The serialized timestamp is the snapshot's offset from the reference
+    /// instant, in milliseconds, and survives a round trip through
+    /// [`PtySnapshotData`]; against a later reference the snapshot lies in
+    /// the past and its offset is 0. The other round trip here compares only
+    /// the lines and the byte count.
+    #[test]
+    fn the_timestamp_round_trips_as_an_offset_from_the_reference() {
+        let reference = Instant::now();
+        let data = PtySnapshotData {
+            recent_output: vec!["line".to_string()],
+            total_bytes: 4,
+            timestamp_offset_ms: 5_000,
+        };
+        let restored = PtySnapshot::from_data(&data, reference);
+        assert_eq!(
+            restored.timestamp.duration_since(reference),
+            Duration::from_millis(5_000)
+        );
+        assert_eq!(restored.to_data(reference), data);
+
+        let later = reference + Duration::from_secs(10);
+        assert_eq!(restored.to_data(later).timestamp_offset_ms, 0);
+    }
 }

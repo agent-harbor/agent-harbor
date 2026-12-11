@@ -670,4 +670,32 @@ Exit code: 119 (detached - still running, not a failure; do not re-run)
         assert!(text.contains("CLASSIFICATION: interactive\n"));
         assert!(!text.contains("confidence"));
     }
+
+    /// The note names the auto-termination delay in the largest whole unit
+    /// that divides it, singular for one: whole hours, else whole minutes,
+    /// else seconds. Only minutes were rendered before, so an hour-long
+    /// delay could read "0 hours" or "12960000 hours" unnoticed.
+    #[test]
+    fn the_termination_note_names_the_delay_in_its_largest_whole_unit() {
+        for (delay, phrase) in [
+            (Duration::from_secs(3600), "terminated in 1 hour if not"),
+            (
+                Duration::from_secs(2 * 3600),
+                "terminated in 2 hours if not",
+            ),
+            (
+                Duration::from_secs(90 * 60),
+                "terminated in 90 minutes if not",
+            ),
+            (Duration::from_secs(60), "terminated in 1 minute if not"),
+            (Duration::from_secs(90), "terminated in 90 seconds if not"),
+            (Duration::from_secs(1), "terminated in 1 second if not"),
+            (Duration::ZERO, "terminated in 0 seconds if not"),
+        ] {
+            let mut block = sample();
+            block.auto_terminate_in = delay;
+            let text = block.render();
+            assert!(text.contains(phrase), "{delay:?} reads {phrase:?}: {text}");
+        }
+    }
 }
