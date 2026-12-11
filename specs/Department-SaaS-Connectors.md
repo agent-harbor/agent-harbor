@@ -2106,7 +2106,10 @@ two CLI flows and the WebUI **Credentials → Service Connectors** panel:
    with the destination rules in `destination.rs`) substitutes the real
    bearer/API token (refreshing expired OAuth2 access tokens automatically)
    **only** on outbound TLS requests whose SNI and HTTP `Host` header match the
-   connector's `allowed_egress_hosts`.
+   connector's `allowed_egress_hosts`, and only into the one request header
+   that credential is bound to, once per request; the upstream's answer is to
+   reach the sandbox only after the secret is scanned out of it (rule 3 of
+   [Destination lock](#destination-lock), issue #393).
 
 #### Destination lock
 
@@ -2128,14 +2131,39 @@ and before any token refresh:
    forbids it in SNI, and `host.` is a different DNS name some servers route to
    a default virtual host). Any other port, userinfo (`a@b`), IP literal,
    backslash, whitespace, control byte, `%`, wildcard or empty label is refused.
-3. **Placeholders are substituted in header values only.** A placeholder in the
-   request target, in a header name or in the body is refused
-   (`broker_ref_outside_header_values`): substituting into a URL puts the secret
-   in every access log, and into a body in whatever the API echoes back.
-   Detection is case-insensitive and conservative: `AH_BROKER_REF:` is refused
-   rather than ignored. A placeholder naming no binding, a malformed one, more
-   than 16 per request, and a secret containing CR/LF/NUL are all refused. When
-   a request names several placeholders, **every** one must be releasable.
+3. **Placeholders are substituted in their credential's auth header only, and
+   once.** A placeholder in the request target, in a header name or in the body
+   is refused (`broker_ref_outside_header_values`): substituting into a URL puts
+   the secret in every access log, and into a body in whatever the API echoes
+   back. ✓ Each credential is also bound to **one** request header
+   (issue #393, 2026-12-11): `Authorization` unless its binding names the
+   vendor's own (`ConnectorEgressPolicy::with_auth_header`, for an `x-api-key`
+   or `X-Shopify-Access-Token`; an RFC 9110 field name that is not a framing,
+   hop-by-hop or broker header). A placeholder in any other header is refused
+   (`broker_ref_outside_auth_header`), because a header the upstream reflects
+   (an echo endpoint, `User-Agent`, `Referer`, a cookie, an error that quotes
+   the request) hands the secret back; so is the same placeholder twice in one
+   request, in one value or in two copies of the header
+   (`broker_ref_repeated_placeholder`). Detection is case-insensitive and
+   conservative: `AH_BROKER_REF:` is refused rather than ignored. A placeholder
+   naming no binding, a malformed one, more than 16 per request, and a secret
+   containing CR/LF/NUL are all refused. When a request names several
+   placeholders, **every** one must be releasable. All of these are decided
+   before any secret is read or refreshed.
+   ✓ **The answer is scanned as well** (#393): `SubstitutedRequest::response_redactor`
+   returns a scanner (`crates/ah-credential-broker/src/redaction.rs`) for exactly
+   the secrets that request was lent, and it replaces each occurrence in the
+   response's header values and body with the placeholder: raw (ASCII
+   case-insensitive), percent- or form-encoded, JSON-escaped, hex, and base64 or
+   base64url at every alignment, which covers a reflected HTTP Basic blob. A
+   response header whose name carries the secret is dropped, and a body under a
+   content or transfer coding the scanner cannot read (anything but `identity`,
+   and `chunked` framing) is refused (`connector_response_encoded_body`) rather
+   than passed on unscanned. **Not built:** the broker listener
+   (`crates/llm-api-proxy/src/connector_broker.rs`) does not yet pass the
+   upstream's answer through that scanner or ask the upstream for an
+   `identity` body, and no manifest field yet names a vendor header binding,
+   so a connector that sends its key outside `Authorization` is refused.
 4. **Redirects do not carry the credential off the host.** A `Location` is
    followed only when it is relative or names exactly the host the credential
    was released to (same normalization, same port rule, `https` only), for at
@@ -2337,7 +2365,16 @@ and M7f); what each has delivered so far is stated in the item:
      (`http://ah-session:<secret>@<host>:<port>`), which curl, Python, Node's
      proxy agents and reqwest turn into that header. So a process of another
      uid, or of another session, cannot have the broker attach this
-     session's credential to a request.
+     session's credential to a request, as long as the secret stays out of
+     its reach: ✓ no launcher puts a connector server's `env` on a command
+     line, which every local user can read (`/proc/<pid>/cmdline`, `ps`).
+     Amp receives its MCP servers as an owner-only `--mcp-config <file>`
+     (issue #394, 2026-12-11; in the isolated session home, or for a
+     host-home launch in a fresh `0700` directory under the system temp
+     directory, never the caller's HOME), Claude Code's and Copilot's
+     `mcp-config.json` are written owner-only by the same writer, and launch
+     diagnostics mask the userinfo of any URL
+     (`redact_cli_args_for_diagnostics`).
    - _(Amended by [Drop-In Gated Executors](#drop-in-gated-executors),
      approved 2026-12-01 by ZK (drop-in package): the same broker also serves the agent's
      own traffic through a gate stage that classifies each request, and
