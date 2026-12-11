@@ -24,6 +24,44 @@ impl AgentStartArgs {
             })
     }
 
+    /// Linux: runs the sandbox, claiming it with the user's daemon once its
+    /// first child has created the PID namespace and ending the claim when
+    /// it exits (SBP-AREQ7; `crate::sandbox_claim::claim_on_started`).
+    #[cfg(target_os = "linux")]
+    pub(super) async fn exec_claimed(
+        &self,
+        sandbox: &mut sandbox_core::Sandbox,
+        observed: Option<(
+            (String, String),
+            sandbox_core::process::workload_observation::WorkloadObserver,
+        )>,
+    ) -> sandbox_core::Result<()> {
+        let (mut started, claim) =
+            crate::sandbox_claim::claim_on_started(self.session_id.clone(), self.agent_harbor_ui());
+        let result = sandbox.exec_process_observed_started(observed, &mut started).await;
+        crate::sandbox_claim::end_claim(&claim);
+        result
+    }
+
+    /// macOS: the Seatbelt stand-in, claiming its command's process tree for
+    /// this session (SBP-AREQ7).
+    #[cfg(target_os = "macos")]
+    pub(super) async fn run_seatbelt_claimed(
+        &self,
+        config: ah_macos_launcher::LauncherConfig,
+        inherited_fds: &[(std::os::fd::BorrowedFd<'_>, i32)],
+    ) -> anyhow::Result<std::process::ExitStatus> {
+        let claim = self.session_id.as_deref().map(|s| (s, self.agent_harbor_ui()));
+        crate::sandbox::run_seatbelt_stand_in_claimed(config, inherited_fds, claim).await
+    }
+
+    /// Windows: claims the run's `ah-sandbox-<session>` job (SBP-AREQ7).
+    #[cfg(windows)]
+    pub(super) async fn claim_session_job(&self) -> Option<crate::sandbox_claim::SandboxClaimHold> {
+        crate::sandbox_claim::claim_session_job(self.session_id.as_deref(), self.agent_harbor_ui())
+            .await
+    }
+
     /// The backend kind this launch runs under: the resolved spec's, or
     /// `disabled` before [`Self::resolve_sandbox`] ran.
     pub(crate) fn sandbox_kind(&self) -> ah_domain_types::sandbox::SandboxKind {
