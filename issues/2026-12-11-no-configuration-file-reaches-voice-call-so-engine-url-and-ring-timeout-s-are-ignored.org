@@ -1,0 +1,112 @@
+#+TITLE: No configuration file reaches =[voice.call]=: =engine_url= is read only from =AH_VOICE_ENGINE_URL=, =ring_timeout_s= is fixed at 45 s, and the other keys are read by nothing
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b7b7b366b
+  :area: crates/ah-rest-server/src/config.rs (=VoiceCallServerConfig=, =apply_env_overrides=); crates/ah-rest-server/src/main.rs; crates/ah-cli/src/daemon/runtime.rs; crates/ah-voice/src/config.rs (=RawVoiceConfig=)
+  :spec: specs/Voice-Channel.md § Persistent Voice Call Contract ("The call engine of the product's calls"), § How the call reaches the user, § Configuration
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  The hub's call settings are =VoiceCallServerConfig= (=config.rs:481-546@b7b7b366b=),
+  documented as "The call settings of =[voice.call]= the hub applies". Its
+  values come from two places only:
+
+  - =Default=, which sets =ring_timeout_millis= from
+    =voice_rings::DEFAULT_RING_TIMEOUT= (45 s) and no engine
+    (=config.rs:542-546=, =voice_rings.rs:28-30=);
+  - =apply_env_overrides=, which reads =AH_VOICE_ENGINE_URL= and the secret
+    =AH_VOICE_ENGINE_TOKEN= (=config.rs:519-534=). Both the standalone server
+    (=main.rs:249=) and =ah server start= (=daemon/runtime.rs:2603=) call it,
+    with the comment "The call engine's settings (=[voice.call]=), the same
+    way".
+
+  Nothing parses a =[voice.call]= table. The =ah= configuration schema has no
+  top-level =voice= section (=specs/config.schema.expected.json=), and the
+  hub's voice file (=AH_VOICE_REST_CONFIG=) is parsed by =VoiceConfig=, whose
+  =RawVoiceConfig= takes =enabled=, =pipeline=, =backends=, =privacy= and
+  =notes= only (=crates/ah-voice/src/config.rs:376-382@b7b7b366b=). A search
+  of the tree for each key of the table finds no reader:
+
+  #+begin_example
+  $ rg -l 'accept_call_requests|critical_ring_timeout_s|mark_learning_count|first_reply_budget_s|opening_deadline_ms|turn_end_silence_ms|talker_context_tokens|cooldown_after_decline_min' --glob '!specs/**' --glob '!issues/**' .
+  (no output)
+  #+end_example
+
+  =ring_timeout_s= is found only as the name of the constant and in tests;
+  =engine_url= only as the field and the test helper =with_engine_url=. The
+  hub's =prepare= frame to the engine carries none of the engine-side keys
+  (=voice_engine.rs:561-578=).
+
+  So a hub configured as the spec shows, with =[voice.call] engine_url= in a
+  configuration file and no environment variable, has no engine: every ring
+  keeps =engineReady= false, and an answered call has no media and no events
+  (the bridge's own module docs, =voice_engine.rs:27-29=). A tuned =ring_timeout_s= changes nothing; every ring
+  ends unanswered after 45 s.
+
+* Expected
+
+  =specs/Voice-Channel.md:286@b7b7b366b=: "The hub reaches it at =[voice.call]
+  engine_url=, one WebSocket per call." =:304-305=: "=AH_VOICE_ENGINE_URL= may
+  set =engine_url= the same way", which makes the environment an alternative
+  to the key, not the only source. Only the token is environment-only: "the
+  token is a server secret, set only in the environment
+  (=AH_VOICE_ENGINE_TOKEN=, from the dev-credentials), never in a
+  configuration file" (=:303-304=).
+
+  =:1019=: "each target rings for its own timeout (by default =ring_timeout_s=,
+  45 s)"; =:1220-1234= lists =[voice.call]= with =ring_timeout_s = 45=
+  ("initial value; to be tuned from the call records"),
+  =turn_end_silence_ms=, =talker_context_tokens=, =first_reply_budget_s=,
+  =opening_deadline_ms= and =engine_url= among its keys. =:1069-1070=: "The
+  defaults are initial values, to be tuned from the call records."
+
+  The urgent-call keys (=urgent_calls=, =max_per_hour=, =max_per_day=,
+  =cooldown_after_decline_min=, =critical_ring_timeout_s=, the mark learning)
+  govern the urgent-call policy that VUC-C6 and VUC-C7 still plan, so their
+  absence follows from that. =engine_url= and =ring_timeout_s= govern code
+  that is built.
+
+* Evidence
+
+  Found by reading code at b7b7b366b; nothing was built or run.
+
+  - Code read: =config.rs:478-546=, =main.rs:240-255=,
+    =daemon/runtime.rs:2595-2606=, =voice_rings.rs:20-45=,
+    =voice_engine.rs:440-460= and =550-588=, =crates/ah-voice/src/config.rs=.
+  - Searched for each =[voice.call]= key as above, and =git grep= of the call
+    engine (=PoC/voice-mode/conductor=) at b7b7b366b: it has its own
+    =RING_TIMEOUT_S = 45= constant and reads no =[voice.call]= key either.
+  - Searched =issues/= for =engine_url=, =ring_timeout= and =[voice.call]=:
+    only a mention in the failover-chain record. The =[voice.desktop]= record
+    below is the same kind of gap for another table.
+  - Inferred from code, not measured.
+
+* Related
+
+  - issues/2026-11-03-voice-channel-names-voice-desktop-always-on-keys-the-background-process-never-reads-and-the-leader-is-never-read-from-config.org
+    (=[voice.desktop]=)
+  - issues/2026-11-27-the-notification-router-never-executes-a-routes-failover-chain.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction: start =ah server start= without =AH_VOICE_ENGINE_URL=, with
+  =[voice.call] engine_url= set to a running engine and =ring_timeout_s = 10= in
+  the configuration; publish a call request. =GET /api/v1/voice/rings= shows
+  =engineReady= false, and the ring ends =unanswered= after 45 s, not 10 s.
+
+  Test idea: a server-config test that loads =[voice.call]= from a
+  configuration layer and asserts the ring store's timeout and the engine URL,
+  with =AH_VOICE_ENGINE_URL= taking precedence when set.
+
+  Control: the same server started with =AH_VOICE_ENGINE_URL= set to that
+  engine shows =engineReady= true today, so the engine is reachable and only
+  the configuration-file path is missing.

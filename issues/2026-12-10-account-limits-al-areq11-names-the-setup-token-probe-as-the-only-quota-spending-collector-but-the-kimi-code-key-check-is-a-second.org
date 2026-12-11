@@ -1,0 +1,89 @@
+#+TITLE: Account-Limits-Dashboard AL-AREQ11 names the setup-token probe as the only quota-spending collector, but the scheduled Kimi Code key check is a second one
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Account-Limits-Dashboard.md, crates/ah-account-limits/src/key_check.rs, crates/ah-cli/src/daemon/account_limits_scheduler.rs
+  :kind: contradiction
+  :severity: medium
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Account-Limits-Dashboard.md vs ah-account-limits collectors
+  :END:
+
+* Observed
+  The spec states the quota-spending exception to AL-AREQ11 three ways, each limited to the
+  Claude setup-token probe:
+
+  - § Goals, AL-AREQ11 (specs/Account-Limits-Dashboard.md:346-359@0abed1535a): "**The one
+    exception: the setup-token probe** ... one request of at most one output token, only for
+    setup-token Claude accounts ... Every other collector keeps AL-AREQ11 as stated, and every
+    test that names it still counts zero inference calls for them." (The second exception, at
+    :361, is the remote proxy's refusal re-check, which "is not a collector".)
+  - § Collectors, rank table (specs/Account-Limits-Dashboard.md:1866@0abed1535a): rank 5
+    "**Quota probe** | One minimal inference request: spends a little quota | Setup-token Claude
+    accounts only, bounded (AL25)".
+  - § Coverage (specs/Account-Limits-Dashboard.md:2783-2785@0abed1535a): "AL25 adds a sixth
+    source for that row only, `quota_probe`: `anthropic.unified_probe`".
+
+  The same spec, § Coding-plan usage sources (specs/Account-Limits-Dashboard.md:2829-2840@0abed1535a),
+  describes a second one: "Its one source is the `kimi_code.key_check` collector (milestone AL32),
+  a **quota probe** like the setup-token probe: one minimal Messages request to
+  `api.kimi.ai/coding`".
+
+  The code builds and schedules that second probe:
+  - crates/ah-account-limits/src/key_check.rs:279@0abed1535a `KIMI_CODE_KEY_CHECK`
+    ("kimi_code.key_check") and `KimiCodeKeyCheckCollector` (impl `AccountLimitCollector`,
+    `rank()` = `CollectorRank::QuotaProbe`, key_check.rs:356-390), which POSTs `/v1/messages`
+    with `max_tokens` 1 (`KEY_CHECK_PATH`, `KEY_CHECK_MAX_TOKENS`, key_check.rs:53-56).
+  - crates/ah-cli/src/daemon/account_limits_scheduler.rs:228-234@0abed1535a registers it in the
+    daemon's collector list beside `AnthropicUnifiedProbeCollector` ("The quota probes ... the
+    Kimi Code membership's key check (AL32)").
+  - crates/ah-account-limits/src/coverage.rs:583-590@0abed1535a lists `kimi-code` with source
+    `QuotaProbe` "kimi_code.key_check".
+  - milestones/2026-10-21-Account-Limits-Dashboard.milestones.org AL32 Deliverables: "it is the
+    second collector that spends model quota."
+
+  The scheduler gates every `CollectorRank::QuotaProbe` collector by
+  `[credentials.account-limits.probe]` (crates/ah-rest-server/src/account_limits/scheduler.rs:1618,
+  1647 `unattended_probe_allowed`@0abed1535a), so the behaviour is bounded; but AL-AREQ11, the
+  rank table and the Coverage note still promise that no collector other than the Claude
+  setup-token probe ever sends an inference request.
+
+  Also stale, same root: the module docs of crates/ah-account-limits/src/key_check.rs:22-25@0abed1535a
+  say the check "is deliberately **not** an [`crate::AccountLimitCollector`]: the scheduler can never
+  run it, and nothing but account onboarding calls it", while the same file defines
+  `KimiCodeKeyCheckCollector` and the daemon schedules it.
+
+* Expected
+  One statement of which collectors may spend model quota. Either AL-AREQ11 ("The one exception"),
+  the rank-5 row ("Setup-token Claude accounts only") and the Coverage note ("for that row only")
+  name the Kimi Code membership's key check as a second bounded exception, or the key check is
+  not scheduled (onboarding only, as key_check.rs's module docs say).
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read: the spec sections cited,
+  crates/ah-account-limits/src/key_check.rs, crates/ah-account-limits/src/coverage.rs,
+  crates/ah-cli/src/daemon/account_limits_scheduler.rs, the QuotaProbe branches of
+  crates/ah-rest-server/src/account_limits/scheduler.rs and milestone AL32.
+
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Amend AL-AREQ11 to "two bounded exceptions" (setup-token Claude accounts; Kimi Code membership
+  accounts, both under `[credentials.account-limits.probe]`), update the rank-5 row and the
+  Coverage sentence, and fix key_check.rs's module docs. The operator decision recorded for AL25
+  (Open Question 7) covered setup tokens only, so whether the Kimi Code probe was approved as a
+  quota-spending exception may need the operator's confirmation.
+
+* Related
+  milestones/2026-10-21-Account-Limits-Dashboard.milestones.org AL25, AL32;
+  specs/Account-Onboarding.md (OB7, the onboarding key check).
+  issues/2026-12-10-account-limits-coverage-section-omits-the-kimi-code-row-the-quota-probe-column-and-the-opencode-keys-the-code-reads.org (the same spec's Coverage table lacks the kimi-code row and the quota_probe
+  column; a fix of either should update both).
+
+* Confirmation
+  Not yet confirmed. Test idea: in crates/ah-account-limits (coverage.rs test module), assert that
+  the set of `CoverageSource::QuotaProbe` surfaces across `PROVIDERS` equals the set the spec's
+  AL-AREQ11 names (today {"anthropic.unified_probe"} per the spec; actual
+  {"anthropic.unified_probe", "kimi_code.key_check"}). Exact set comparison; all platforms.
+  The spec side is a text fix; no runtime behaviour is wrong.

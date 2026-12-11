@@ -1,0 +1,99 @@
+#+TITLE: A verdict confirmed or discarded on the large-screen card shows "Done" but is held in the page for 10 s, and closing the ended call in that time drops it, so the hub never receives it
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b7b7b366b
+  :area: webui/app/src/components/calls/large-screen/LargeVerdictCard.tsx (=finish=, =onCleanup(stopTimer)=), webui/app/src/components/calls/ActiveCall.tsx (large-screen Close), webui/app/src/components/layout/AppShell.tsx (=onDismiss=)
+  :spec: specs/Voice-Read-Back.md § What Is Read Back ("A call's verdict"); specs/WebUI-PRD.md § WCALL-AREQ9 (the verdict card)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  On the large-screen verdict card, Confirm or Discard switches the card to
+  "Done: confirmed" (or "discarded") with an Undo button, and starts a 10 s
+  timer; only when it runs out is the answer sent to the hub
+  (=webui/app/src/components/calls/large-screen/LargeVerdictCard.tsx:91-106@b7b7b366b=).
+  The module says why: "the hub relays a confirmed verdict at once, so the
+  card holds the answer instead" (=:13-15=). The timer lives in the
+  component, and the component stops it when it goes away:
+
+  #+begin_example
+  onCleanup(stopTimer);
+  #+end_example
+
+  (=:87=). Nothing sends the held answer on the way out.
+
+  The cards are shown only after the call has ended
+  (=LargeScreenCall.tsx:109-125@b7b7b366b=), and in the same state the
+  large-screen view offers Close (=ActiveCall.tsx:216-225=). Close calls
+  =onDismiss=, which clears the shell's active call (=AppShell.tsx:179=,
+  =setActive(undefined)=); the keyed =<Show>= around =ActiveCall=
+  (=AppShell.tsx:171=) then unmounts it with the card. So "Confirm, then
+  Close" within 10 s leaves the screen saying "Done: confirmed" and the hub
+  with nothing: the verdict stays =to_confirm=, nothing is relayed, and the
+  other surfaces never show it as done. Leaving =/calls/{id}?display=large=
+  (=CallPageView.tsx:96=) within the window has the same effect. So, by the
+  same reading, does a =verdict= event for that verdict arriving in the
+  window: =keepVerdict= replaces the verdict's object in the list
+  (=webui/app/src/lib/voice/calls/call.ts:335-340=), and =<For>= renders a
+  new card for a new object, dropping the old one with its timer.
+
+  The tests cover Undo and the countdown in Storybook
+  (=LargeScreen.stories.tsx:101-141=); none closes the call or leaves the page
+  during the countdown.
+
+* Expected
+
+  =specs/Voice-Read-Back.md:66-67@b7b7b366b=: "A confirm or a discard is
+  followed by "Done. Say undo to take it back", and "undo" within 10 s
+  reverses it." The answer is given when the user gives it; Undo takes it
+  back. =specs/WebUI-PRD.md:3909=: "A confirm or a discard shows "Done", with
+  *Undo*, for 10 s." =specs/Voice-Channel.md:1132-1133=: "A verdict confirmed
+  on any surface is confirmed everywhere, and the other surfaces show it as
+  done."
+
+  Nothing lets a confirm the screen calls done be lost. Proposed: the held
+  answer is sent at once when the card goes away (or the Close button waits
+  for, or sends, it), or the hub holds the relay for the undo window and the
+  page sends at once.
+
+* Evidence
+
+  Found by reading code at b7b7b366b; nothing was built or run. Inferred from
+  code, not measured.
+
+  - Code read: =LargeVerdictCard.tsx:1-130=, =LargeScreenCall.tsx:90-125=,
+    =ActiveCall.tsx:100-140= and =205-228=, =AppShell.tsx:165-185=.
+  - =rg -n 'onAnswer' webui/app/src/components/calls/large-screen/=: the
+    timer's callback is the only caller.
+  - Searched =issues/= and the audit claim ledger for =LargeVerdictCard=,
+    "undo" and "large screen": no record.
+
+* Related
+
+  - issues/2026-12-11-an-unconfirmed-call-verdict-leaves-the-inbox-and-can-no-longer-be-confirmed-once-the-hub-forgets-its-call.org
+    (what then happens to the verdict left =to_confirm=)
+  - The spoken verdict read-back and its "undo" are planned
+    (=milestones/2026-11-27-Voice-Calls-In-Product.milestones.org= VCP-M1j);
+    this record is about the built card.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea, a Vitest beside =large-screen.test.tsx= with fake timers: render
+  the ended large-screen call with one =to_confirm= verdict, press Confirm,
+  then Close (or unmount) after 3 s, and run the timers past 10 s. Assert
+  that the call's =answerVerdict= (the hub's =POST
+  /api/v1/voice/calls/{callId}/verdicts/1=) was called once with =confirm=.
+  Today it is never called. A Playwright check on =/calls/{id}?display=large=
+  can do the same against a stand-in hub.
+
+  Control: in the same test without Close, the timer running out calls
+  =answerVerdict= once, and Undo within the window keeps it from being
+  called; the Storybook countdown stories show both today.

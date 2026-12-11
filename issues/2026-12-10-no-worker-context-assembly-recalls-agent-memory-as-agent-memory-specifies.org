@@ -1,0 +1,54 @@
+#+TITLE: No worker context assembly recalls agent memory as Agent Memory specifies
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Memory.md, crates/ah-rest-server/src/handlers/manager_agent.rs, crates/ah-rest-server/src/handlers/tasks.rs
+  :kind: divergence
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Memory.md vs ah-rest-server manager prompt
+  :END:
+
+* Observed
+  - =specs/Agent-Memory.md= § "Context Assembly", lines 222-230@0abed1535a: "When the system assembles
+    context for a worker session that has no seed of its own, it: 1. Loads =preferences.md= in full
+    ... 2. Queries the Semantic Index with the task prompt, filtered to =doc_type: \"memory\"=. 3.
+    Includes the top-ranked memory chunks within the token budget. 4. Formats the recalled memories
+    as a structured block in the system prompt" (=## Recalled Memories=). § "Relationship to the
+    Manager Journal" (line 38): "Agent Memory is not in the seed."
+  - Code: the only assembly that reads memory is
+    =crates/ah-rest-server/src/handlers/manager_agent.rs= =load_memory_files= (line 127@0abed1535a),
+    which reads every top-level =.ah/memory/*.md= in full with no budget and no semantic query, and
+    =build_manager_prompt= (line 42), which inlines them under =# Agent Memory=. Its callers in
+    =crates/ah-rest-server/src/handlers/tasks.rs= (lines 2311-2319 and 2611-2619@0abed1535a) build the
+    prompt and then discard it (=let _ = &manager_prompt;= after a =TODO: Run manager agent ACP
+    session with manager_prompt=). =rg -n 'Recalled Memories'= over =crates=, =packages=, =apps=,
+    =ah-lib= finds nothing; no caller queries the index with =DocType::Memory= except =ah search
+    --memory= (=crates/ah-cli/src/search.rs= line 545) and the REST semantic search filter.
+
+* Expected
+  The § Context Assembly behaviour (preferences in full + top memory chunks within a token budget,
+  as a =Recalled Memories= block) for worker sessions without a seed; or a spec that states it is
+  not built and how agents read memory today (on demand, through =ah search --memory=).
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read: Agent-Memory §§ Context Assembly and
+  Relationship to the Manager Journal; =manager_agent.rs=; =tasks.rs= around lines 2270-2340; searches
+  as above. No milestone plans it (=rg -l 'Agent-Memory' milestones= finds only unrelated references;
+  Semantic-Index-Embeddings plans derived recall for the Manager, not this assembly).
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Mark § Context Assembly as planned (and give it a milestone) or remove it; delete or finish the
+  dead =build_manager_prompt= path, whose full-file inlining also contradicts "Agent Memory is not in
+  the seed" if it is ever wired.
+
+* Related
+  specs/Manager-Agent.md (Memory Layers, derived recall); milestones/2026-11-24-Semantic-Index-Embeddings.milestones.org.
+
+* Confirmation
+  Not yet confirmed. Test idea: a REST integration test (=crates/ah-rest-server/tests=) creating a
+  task in a workspace whose =.ah/memory/preferences.md= holds a unique token, with the mock agent
+  capturing its launch prompt; the spec expects the token inside a =## Recalled Memories= block;
+  today the captured prompt holds neither. Substring assertion; Linux.

@@ -1,0 +1,51 @@
+#+TITLE: A relative =task-template= path is read relative to the repository root, not to the configuration file that sets it
+# cspell:ignore tmpl
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/task.rs= (=get_editor_content=, =get_inline_editor_content=)
+  :spec: =specs/CLI/task.md= § "Preserved agent-task Behaviors", Editor Hints step 2, lines 621-622 @0abed1535a
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Both editor paths read the template with
+  =resolved_config.get("task-template")...map(|path| repo_root.join(path))=
+  (=crates/ah-cli/src/task.rs:3294-3300= and =:3336-3342@0abed1535a=). The
+  configuration loader does not rewrite this key (no reference to
+  =task-template= in =crates/config-core=; =TaskConfig::task_template= in
+  =crates/ah-core/src/task_config.rs:25-26= is a plain string). A
+  =task-template = "tmpl.md"= in the user configuration is looked up as
+  =<repo>/tmpl.md= in every repository, and the command fails with "Failed
+  to read task-template file" where none exists.
+
+* Expected
+
+  =specs/CLI/task.md:621-622@0abed1535a=: "treat it as a file path. The
+  configuration system ensures that relative file path are resolved in
+  relation to the file where they appear (or the working dir when supplied
+  from the command-line)."
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading.
+
+* Related
+
+  =2026-12-10-the-task-editor-hint-and-empty-prompt-abort-differ-from-the-spec.org=.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Put =task-template = "tmpl.md"= and =tmpl.md= in
+  =~/.config/agent-harbor/=; run =ah task create t= in a repository without
+  =tmpl.md=: "Failed to read task-template file".

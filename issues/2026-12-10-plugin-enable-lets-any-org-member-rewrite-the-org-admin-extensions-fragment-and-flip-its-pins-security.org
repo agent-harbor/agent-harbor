@@ -1,0 +1,98 @@
+#+TITLE: POST /plugin/enable lets any org member rewrite the org administrator's extensions fragment and flip its pins
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ c6725f1631
+  :area: crates/ah-rest-server/src/plugin_tenancy.rs
+  :kind: gap
+  :severity: medium
+  :class: security
+  :source: tm-ah-supply, threat-model audit, 2026-12-10
+  :spec: specs/Extensions.md § Where the owner grant lives, § Enablement pins
+  :END:
+
+* Observed
+
+  - =post_enable= and =post_disable= check only that =experimental.plugins=
+    is on and that =req.tenant= equals the caller's organization. They check
+    no owner or operator role
+    (=crates/ah-rest-server/src/plugin_tenancy.rs:538-548=, =:577-587=).
+    The router adds no role layer (=plugin_tenancy.rs:614-621=;
+    =crates/ah-rest-server/src/server.rs:1361-1366=; merged at =:1729=).
+  - =set_plugin_enabled_in_config= reads the org-scope =extensions= fragment,
+    sets =extensions.<plugin>.enabled= for whatever string the caller sends,
+    keeps the =enforced= list, and upserts it with =updated_by: None=
+    (=plugin_tenancy.rs:312-343=, =:349-360=). Nothing checks that
+    =<plugin>= is a UI plugin id or an installed Extension.
+  - A pin masks the layers above it with the pinning layer's own value
+    (=crates/config-core/src/lib.rs:517-524=). Rewriting the value while
+    keeping the pin therefore turns an admin's forbid pin into a mandate
+    for that name, and =disable= turns a mandate into a forbid.
+  - Server task launches merge this database org layer
+    (=crates/ah-rest-server/src/extensions_consume.rs:163-182=, =:888=,
+    =:929=). That layer is classified Configured, so no floor applies
+    (=crates/config-core/src/provenance.rs:145-170=). So a member can force
+    an installed privileged Extension (MCP servers, credentialed connectors)
+    on or off for every server-launched session in the organization. The
+    same call also starts that tenant's staged UI plugins.
+
+  Actor: any authenticated member of the organization, of any role. SDK
+  tokens are stopped by the SDK allowlist. Latent by default:
+  =plugins_enabled= defaults to false
+  (=crates/ah-plugin-protocol/src/gate.rs:17-22=, read by
+  =crates/ah-rest-server/src/plugin_frames.rs:981-992=), and the route
+  returns 404 then. Live on any
+  server where an operator turned the plugin framework on. There it is
+  high on a server with several members.
+
+* Expected
+
+  - specs/Extensions.md:578-583: the owner grants record is written only by
+    routes "authorized as an organization owner or operator", and the
+    organization's =extensions= configuration fragment "stays the
+    administrator ceiling over it".
+  - specs/Extensions.md:1010-1014: an org/team *admin* mandates or forbids
+    an Extension by pinning =extensions.<name>.enabled=; "the pin cannot be
+    reintroduced (overridden)".
+  - The other write path to the same fragment, =PUT /extensions/defaults=,
+    is admin-gated and audited
+    (=crates/ah-rest-server/src/handlers/extensions_defaults.rs:315-332=).
+
+* Evidence
+
+  Found by reading code at c6725f1631; nothing was run.
+  - plugin_tenancy.rs:312-362, 538-571, 577-587.
+  - server.rs:1361-1366, 1729.
+  - config-core lib.rs:517-524; provenance.rs:145-170.
+  - extensions_consume.rs:163-182.
+  - extensions_defaults.rs:315-332; ah-plugin-protocol gate.rs:17-22.
+  - Confirmed by an independent second reader at the same sha.
+
+* Suggested direction
+
+  Require owner or operator on both routes, as =extensions_defaults= does.
+  Accept only ids of UI plugins that an installed Extension of this org
+  links. Refuse to change a key the =enforced= list pins, and say so,
+  instead of rewriting its value. Record =updated_by= and audit the
+  change.
+
+* Related
+
+  - The reverse direction is deferred item 4 in
+    docs/audits/2026-12-10-threat-audit-tm-ah-supply.md: admin disables,
+    revocations and withdrawals never reach a running plugin host, because
+    =regenerate_host_file_from_config= has no caller
+    (=plugin_tenancy.rs:513-523=).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test (fails today, passes when fixed): with the plugin framework on and
+  an org =extensions= fragment whose =enforced= list pins an Extension's
+  enablement, an enable or disable call on that key from a member-role
+  principal of the org is refused with 403, and the stored fragment is
+  unchanged. Control: an owner's call on an unpinned key succeeds and is
+  recorded with =updated_by=.

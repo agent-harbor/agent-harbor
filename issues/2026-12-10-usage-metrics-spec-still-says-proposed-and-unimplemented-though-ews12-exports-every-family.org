@@ -1,0 +1,80 @@
+#+TITLE: The usage-metrics spec still says "proposed, nothing here is implemented" although EWS12 exports every family it defines
+# cspell:ignore promtool
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 56b0a9b1b7
+  :area: =specs/Remote-LLM-Proxy-Usage-Metrics.md= (status header, § What exists, § Where it is produced), =specs/Remote-LLM-Proxy.md= (spec index row)
+  :spec: =specs/Remote-LLM-Proxy-Usage-Metrics.md= status header, RUM-AREQ1 to RUM-AREQ5 =[status:proposed]=
+  :kind: stale
+  :severity: low
+  :source: audit-ah-top-8, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  Every family of the spec is implemented and tested on =agents=:
+  - =crates/llm-api-proxy/src/remote/usage_metrics.rs= (=UsageCounters=, =UsageObservation::of=,
+    =render_usage= at line 806@56b0a9b1b7, =rate_limit_readings= at line 977@56b0a9b1b7), fed from
+    =crates/llm-api-proxy/src/remote/injection.rs= (=record_usage_metrics= line 3842@56b0a9b1b7,
+    =observe_upstream_response= line 4917@56b0a9b1b7, =record_replayed_fault= line 4999@56b0a9b1b7) and
+    rendered from =remote/observability.rs= line 1412@56b0a9b1b7; rare series seeded at each scrape
+    (=observability.rs= line 702@56b0a9b1b7).
+  - Tests RUM-T-1 to RUM-T-8 exist in =crates/llm-api-proxy/tests/remote_usage_metrics.rs= (e.g.
+    =test_usage_tokens_by_type_per_dialect=, =test_usage_exposition_passes_promtool=,
+    =test_usage_rare_counters_are_zero_born=).
+  - =milestones/2026-11-14-Expiry-Weighted-Selection.milestones.org= EWS12 S1, S2, S3 are =[X]=.
+  - =specs/Remote-LLM-Proxy.md= line 688@56b0a9b1b7 says the families are "exported since EWS12", and
+    § Usage metrics (line 895ff) lists them with their EWS12 step.
+
+  Impact: documentation contract only; a reader (or an auditor) is told the
+  series do not exist while the proxy exports them
+
+* Expected
+  The spec's own status agrees with the code and with the parent spec. Instead:
+  - =specs/Remote-LLM-Proxy-Usage-Metrics.md:8@56b0a9b1b7=: "*Status:* 🚧 Proposed. Specs only; nothing here
+    is implemented until the operator approves this PR. The requirements are =[status:proposed]=."
+    Every RUM-AREQ heading still carries =[status:proposed]=.
+  - =specs/Remote-LLM-Proxy-Usage-Metrics.md:44-58@56b0a9b1b7= (§ What exists) still says =/metrics= "has no
+    usage family", and § Where it is produced (line 244) names a =UsageLedger= (an unrelated existing type of
+    =ah_llm_cost::live_usage=) where the code has =UsageCounters=.
+  - =specs/Remote-LLM-Proxy.md:323@56b0a9b1b7= (the part index) calls the part "proposed", while line 688 of the
+    same file says "exported since EWS12".
+
+* Evidence
+  Inferred from reading the specifications and the code at `agents` 56b0a9b1b7; nothing
+  was built or run (code reading during the ah-top-8 spec/implementation audit; not
+  measured in a process).
+
+  =git grep -n 'usage_tokens_total' origin/agents -- crates/= finds the implementation and tests above;
+  =git show origin/agents:specs/Remote-LLM-Proxy-Usage-Metrics.md | sed -n 8,12p= shows the header.
+  Fix: mark the requirements implemented (=[status:implemented]= or the repository's convention), replace the
+  status block with an implementation-status line naming EWS12 and the open gap below, turn § What exists into
+  history, name =UsageCounters= in § Where it is produced, and update the index row of =Remote-LLM-Proxy.md=.
+
+* Related
+  - =issues/2026-11-24-the-remote-proxy-usage-metrics-do-not-count-the-codex-overload-retries.org= (open; the one
+    known RUM-AREQ2 gap, which the new status line should name).
+  - =milestones/2026-11-14-Expiry-Weighted-Selection.milestones.org= EWS12.
+
+* Confirmation
+
+  Not yet confirmed. This is stale status text; the code side is already
+  covered by passing tests. What would demonstrate it: at the commit, the
+  tests RUM-T-1 to RUM-T-8 in =crates/llm-api-proxy/tests/remote_usage_metrics.rs=
+  (for example =test_usage_tokens_by_type_per_dialect= and
+  =test_usage_exposition_passes_promtool=) pass, so =/metrics= exports the
+  usage families.
+  - Assertion 1: per specs/Remote-LLM-Proxy-Usage-Metrics.md:8 and § What
+    exists (:44-58), =/metrics= has no usage family; the passing tests
+    contradict it.
+  - Assertion 2: per § Where it is produced (:244), the counters live in a
+    =UsageLedger=; =rg -n UsageLedger crates/llm-api-proxy/src/remote= finds
+    none, while =UsageCounters= is in =usage_metrics.rs=.
+  - Assertion 3: specs/Remote-LLM-Proxy.md:323 ("proposed") against line
+    688 of the same file ("exported since EWS12").
+  Control: the one known gap, RUM-AREQ2's overload retries
+  (=issues/2026-11-24-the-remote-proxy-usage-metrics-do-not-count-the-codex-overload-retries.org=),
+  is still absent from the counters, so the corrected status line must
+  keep naming it. Platform-independent.

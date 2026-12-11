@@ -1,0 +1,48 @@
+#+TITLE: The class-3 table says a session's inline session.messaged frame is "not built yet", though M17 shipped it
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Notification-Channel.md, crates/ah-notification-routing/src/agent_session_inbound.rs
+  :kind: stale
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Notification-Channel.md vs ah-notification-routing agent_session_inbound
+  :END:
+
+* Observed
+  =specs/Agent-Notification-Channel.md= § "3. Messages addressed to this agent", the
+  kinds table, row =session.messaged=, line 1181@0abed1535a: "From another session it
+  quotes the text in a frame naming that session (not built yet: the hub does not yet
+  authenticate a session as a sender)".
+
+  The code builds it. =crates/ah-notification-routing/src/agent_session_inbound.rs=
+  =session_messaged_event= (line 421@0abed1535a) composes the inline frame for a
+  =MessageSender::Session= sender. The prompt and messages routes accept
+  =AhSessionToken=: milestone M17 in
+  =milestones/2026-09-26-Agent-Notification-Channel.milestones.org= has =:status:
+  completed=, with all deliverables checked and verification tests passing in
+  =crates/ah-rest-server/tests/session_sender.rs=.
+
+* Expected
+  The row should describe the shipped behaviour, as ANC-AREQ7 and the paragraph below
+  the table ("=session.messaged= (2026-12-08) is the second exception") already do.
+
+* Evidence
+  Inferred from reading the code at 0abed1535a; nothing was run. Read: spec lines
+  1142-1205, M17 in the milestones file, =agent_session_inbound.rs= lines 240-470.
+  Re-checked at f358c1fb7f: still present. The row is now at line 1200 of the tip.
+
+* Suggested direction
+  Remove the parenthetical "(not built yet: …)" from the table row.
+
+* Related
+  Milestone M17 (completed). specs/REST-Service/API.md § Send Prompt to Existing Session,
+  "A session as the sender".
+
+* Confirmation
+  Not yet confirmed. Doc check: =rg -n 'not built yet: the hub does not yet authenticate'
+  specs/Agent-Notification-Channel.md= should return nothing once fixed. Today it
+  returns line 1181. The behaviour itself is covered by
+  =a_message_from_an_authenticated_session_arrives_inline_in_its_frame=
+  (=crates/ah-rest-server/tests/session_sender.rs=).

@@ -1,0 +1,61 @@
+#+TITLE: =ah grants revoke= has no =--force= flag and revokes without asking for confirmation
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/grants.rs= (=GrantsRevokeArgs=, =GrantsArgs::run=)
+  :spec: =specs/CLI/team.md= § ah grants, lines 33-43 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =GrantsRevokeArgs= (=crates/ah-cli/src/grants.rs:251-262@0abed1535a=) has the
+  REST target flags, the positional =GRANT_ID= and =--json=; it has no =--force=.
+  =GrantsArgs::run= (grants.rs:308-349) reads the grant, posts
+  =/api/v1/tp/grant/revoke= and prints the result; it never asks for
+  confirmation, on a terminal or otherwise. So =ah grants revoke g1 --force=
+  (the documented non-interactive form) is refused with "unexpected argument",
+  and the interactive form revokes at once.
+
+* Expected
+
+  =specs/CLI/team.md:34-43@0abed1535a=:
+
+  #+begin_example
+  ah grants <SUBCOMMAND> [OPTIONS]
+    revoke <GRANT_ID>            Revoke a third-party grant, closing relay sockets immediately
+    --json                       Output grant details as JSON
+    --force                      Skip interactive confirmation on revocation
+  #+end_example
+
+  That is, revocation confirms interactively unless =--force= is given (and,
+  under the global =--non-interactive=, presumably needs =--force=).
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading: =git show origin/agents:crates/ah-cli/src/grants.rs | sed -n '250,350p'=;
+  =git grep -n "force\|confirm" origin/agents -- crates/ah-cli/src/grants.rs= (no flag, no prompt).
+
+* Related
+
+  - =platform/specs/Third-Party-Web-Integration.md= (revocation independent of
+    the site; implemented: the server closes sockets, which matches team.md's
+    BEHAVIOR line).
+  - Note: =ah --json grants list= is ignored, because =GrantsListArgs= declares
+    its own =--json= and the dispatch (=main.rs:1518=) does not pass the global
+    one; =ah grants list --json= works. Not filed separately.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah grants revoke g1 --force= exits 2 ("unexpected argument '--force'").
+  Against a platform with a grant, =ah grants revoke <id>= from a terminal
+  revokes without a prompt.

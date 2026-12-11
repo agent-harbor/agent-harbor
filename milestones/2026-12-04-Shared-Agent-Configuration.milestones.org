@@ -1930,3 +1930,58 @@ Source issue: issues/2026-12-07-the-shipped-model-tiers-leave-out-codex-whose-ow
 - crates/ah-scenario-format/src/agent_question/config_facet/model_catalog.rs - per-version built-in model catalogs
 - crates/ah-agents/src/agent_config/model_tiers.rs - tier resolver, shared matching, tier_coverage
 - ah-lib/world-data/providers/{openai,anthropic,google}.toml - provider catalogs
+
+** SAC-M15: Muse Code credentials in the vault, so Muse starts on every host
+:PROPERTIES:
+:status: planned
+:depends_on: SAC-M12
+:END:
+
+Operator decision, 2026-12-11 (asked whether SAC-M8's real-login Muse run
+could use the Muse login): "Aren't my muse credentials already imported in the
+agent harbor vault? Someone should work towards importing them properly, so I
+can start muse on every host". They are not: =ah credentials= has no Muse
+provider (=issues/2026-10-17-ah-credentials-has-no-provider-for-muse-code.org=,
+open; =ah credentials import muse= is refused). Record the decision as an
+authoritative requirement in the governing credential spec
+(=specs/Credential-Automation.md= or =specs/Credential-Minting-and-Sync.md=,
+whichever owns per-agent providers; namespace per that spec), quoting the
+operator's words, with its observation: a Muse login imported once on one host
+lets =ah muse= start, logged in, on every fleet host.
+
+*** Deliverables
+- [ ] Spec: Muse Code as a credential provider: what a Muse login is (the
+  Meta-account device-code login with its refresh token, or a Meta API key),
+  where Muse keeps it on each OS (macOS Keychain by default; the file backend
+  =~/.config/muse/auth.json= under =TBH_CREDENTIAL_BACKEND=file=; Linux Secret
+  Service), whether it is reusable across devices (measure: does a refreshed
+  token invalidate other holders?), and how =ah muse= projects it into the
+  launch home (the file backend). Measure Muse's behaviour from its binary and
+  help text and from a session-private test login only; never read the
+  operator's keychain or credential file.
+- [ ] Code: =ah credentials import muse= (from the file backend, and on macOS
+  from the Keychain item, read only by the import the operator runs),
+  =ah credentials add muse= (API key from stdin), sealing into the vault and
+  =push=/=pull=/=sync=; =ah muse= on any host uses the synced credential
+  through its session-private file backend.
+- [ ] The operator's step: when the code has landed, print
+  =SAC-M15 BLOCKED: decision needed: operator import= naming the exact command
+  to run on m4 (where the operator's Muse login is) and what it reads; the
+  manager brings it to the operator. Then verify on a second host (e.g. arch)
+  that =ah muse= starts logged in, without printing or storing the credential
+  outside the vault and the launch home.
+- [ ] Close the 2026-10-17 issue with the landing commits.
+
+*** Verification
+- test_name: sac_m15_import_muse_file_backend
+  description: a synthetic Muse auth.json in a temp HOME is imported, sealed, and listed under Muse Accounts; the secret never appears in output or logs
+  status: pending
+- test_name: sac_m15_add_muse_api_key
+  description: an API key read from stdin is stored as a Muse account and projected as META_API_KEY or the file backend into the launch home
+  status: pending
+- test_name: sac_m15_muse_launch_uses_synced_credential
+  description: on a device that pulled the vault entry, ah muse's launch home holds the credential in Muse's file backend and Muse reads it (a stand-in endpoint or a recorded auth check, dummy credential)
+  status: pending
+- test_name: sac_m15_refresh_does_not_strand_other_holders
+  description: the reusability measured in the spec is enforced (non-reusable logins get one holder, as for Grok/agy)
+  status: pending
