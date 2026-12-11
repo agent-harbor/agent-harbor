@@ -3458,7 +3458,7 @@ class UnitFileTests(unittest.TestCase):
                 self.assertIn(f"{missing} is not set in /home/user/.config/land-queue/codetracer.env", ran.stderr)
 
     def test_land_queue_service_still_starts_today_s_queue(self) -> None:
-        """agent-harbor's own unit is untouched: its ExecStart parses to the same arguments as before."""
+        """agent-harbor's own unit is the one the gate host runs: its ExecStart parses to these arguments."""
 
         unit = read_unit(self.SERVICE)
         env = dict(value.partition("=")[::2] for value in unit_setting(unit, "Service", "Environment"))
@@ -3483,7 +3483,7 @@ class UnitFileTests(unittest.TestCase):
             "hub": "macbook-2012",
             "host": socket.gethostname(),
             "notify": "fleet-campaign send {host} {window} {message}",
-            "remote_notify": "",
+            "remote_notify": "/home/user/.local/bin/fleet-campaign send {host} {window} {message}",
             "notify_check": "fleet-campaign status {host} {window}",
             "notify_check_delay": 10.0,
             "notify_submit": "fleet-campaign send {host} {window} --keys --force Enter",
@@ -3495,10 +3495,10 @@ class UnitFileTests(unittest.TestCase):
             "no_lease": False,
             "no_hold": False,
             "no_gate_lease": False,
-            "gate_lease_memory": "14GiB",
-            "gate_lease_width": "4:8",
+            "gate_lease_memory": "22GiB",
+            "gate_lease_width": "4:4",
             "app_key": None,
-            "no_require_review": False,
+            "no_require_review": True,
             "managed_hook_sha256": None,
             "submodule_url": [],
         })
@@ -3510,11 +3510,13 @@ class UnitFileTests(unittest.TestCase):
         git calls timed out (memory.pressure full ~88%, 2026-11-27 to -29), so
         the service has a hard limit only. At eight jobs the gate's compiles
         still starved the host (2026-12-04), and its clippy peaked at 17.7 GB,
-        so a 14 GB limit killed it even at four jobs: four jobs, 20 GB."""
+        so a 14 GB limit killed it even at four jobs. A cold whole-workspace
+        gate at four jobs then peaked at 19.2 GiB and was OOM-killed at 20 GB
+        nine times (2026-12-01 to -06): four jobs, 26 GB, a 22 GiB lease."""
 
         unit = read_unit(self.SERVICE)
         self.assertEqual(unit_setting(unit, "Service", "MemoryHigh"), [])
-        self.assertEqual(unit_setting(unit, "Service", "MemoryMax"), ["20G"])
+        self.assertEqual(unit_setting(unit, "Service", "MemoryMax"), ["26G"])
         self.assertEqual(unit_setting(unit, "Service", "MemorySwapMax"), ["0"])
         self.assertIn("CARGO_BUILD_JOBS=4", unit_setting(unit, "Service", "Environment"))
         self.assertNotIn("CARGO_BUILD_JOBS=8", unit_setting(unit, "Service", "Environment"))
