@@ -588,6 +588,20 @@ fn run_with_ssh(
     target: &Path,
     ssh: &str,
 ) -> (Option<i32>, String, String) {
+    run_with(program, args, request, target, ssh, &[])
+}
+
+/// [`run_with_ssh`], with the variables `env` set on the child as the
+/// preparer's environment would set them. No proxy of the host is
+/// inherited: the tests reach only local servers.
+fn run_with(
+    program: &str,
+    args: &[&str],
+    request: &Value,
+    target: &Path,
+    ssh: &str,
+    env: &[(&str, &str)],
+) -> (Option<i32>, String, String) {
     let mut child = Command::new(program)
         .args(args)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -609,6 +623,13 @@ fn run_with_ssh(
         .env_remove("GIT_TRACE_PACKET")
         .env_remove("GIT_TRACE_CURL")
         .env_remove("GIT_CURL_VERBOSE")
+        .env_remove("http_proxy")
+        .env_remove("HTTP_PROXY")
+        .env_remove("https_proxy")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("all_proxy")
+        .env_remove("ALL_PROXY")
+        .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -809,6 +830,72 @@ fn the_binaries_never_report_the_url_userinfo() {
         Some(1),
         "{path}: a protocol error is exit 1: {stdout}"
     );
+
+    // resolve over `http://` with Git's curl trace on and its redaction off
+    // in the preparer's environment: Git would print the request headers,
+    // `Authorization: Basic` with `user:secret` in base64 among them, to the
+    // stderr that becomes the error. A local server asks for the
+    // credential (401), then refuses it (403).
+    let server = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a local port");
+    let port = server.local_addr().expect("local address").port();
+    std::thread::spawn(move || {
+        for stream in server.incoming().take(8).flatten() {
+            answer_http(stream);
+        }
+    });
+    let path = "ah-git-materializer resolve, http: Git's curl trace";
+    let request = resolve_from(&format!("http://user:{SECRET}@127.0.0.1:{port}/repo"));
+    let traces = [
+        ("GIT_TRACE_CURL", "1"),
+        ("GIT_TRACE_REDACT", "0"),
+        ("GIT_CURL_VERBOSE", "1"),
+    ];
+    let (code, stdout, stderr) = run_with(adapter, &[], &request, &missing, SSH_STAND_IN, &traces);
+    log.line(format!("{path}: exit {code:?}"));
+    for (stream, text) in [("stderr", &stderr), ("stdout", &stdout)] {
+        log.check(&format!("{path}: {stream}"), text, None);
+        assert!(
+            !text.contains(BASIC_CREDENTIAL),
+            "{path}: {stream}: the Authorization header leaked: {text}"
+        );
+    }
+    // The control: the server refused the credential, so Git sent it.
+    assert!(
+        stdout.contains("403"),
+        "{path}: the server never refused a credential: {stdout}"
+    );
+    assert_eq!(
+        code,
+        Some(1),
+        "{path}: a protocol error is exit 1: {stdout}"
+    );
+}
+
+/// `user:secret`, the user information of [`URL`], as HTTP Basic
+/// authentication sends it (base64, RFC 7617).
+const BASIC_CREDENTIAL: &str = "dXNlcjpzZWNyZXQ=";
+
+/// Answer one HTTP request: `401` with a Basic challenge when it carries no
+/// `Authorization` header, `403` when it does.
+fn answer_http(mut stream: std::net::TcpStream) {
+    use std::io::{BufRead as _, BufReader};
+    let mut authorized = false;
+    let mut reader = BufReader::new(stream.try_clone().expect("clone the stream"));
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) if line.trim().is_empty() => break,
+            Ok(_) => authorized |= line.to_ascii_lowercase().starts_with("authorization:"),
+        }
+    }
+    let answer = if authorized {
+        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    } else {
+        "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"r\"\r\n\
+         Content-Length: 0\r\nConnection: close\r\n\r\n"
+    };
+    let _ = stream.write_all(answer.as_bytes());
 }
 
 /// A stand-in for ssh that serves the first connection from the local

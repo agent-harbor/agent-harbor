@@ -5,7 +5,7 @@
 //!
 //! Every command runs with argv only (no shell), with `--` before
 //! user-supplied repository URLs, and without inherited `GIT_*` variables that
-//! would redirect it to another repository. Interactive credential prompts
+//! would redirect it to another repository or make it write traces. Interactive credential prompts
 //! are disabled: a materializer runs unattended.
 //!
 //! A repository URL may embed a credential (`https://user:token@host/…`). No
@@ -34,6 +34,15 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     for variable in REDIRECTING_VARIABLES {
         command.env_remove(variable);
     }
+    // Git's traces repeat URLs and, with `GIT_TRACE_CURL` or
+    // `GIT_CURL_VERBOSE`, HTTP headers such as `Authorization` (base64,
+    // which `redact_userinfo` cannot recognise), to the stderr that becomes
+    // the error or to a file: none is inherited (#664).
+    for (name, _) in std::env::vars_os() {
+        if name.to_str().is_some_and(writes_traces) {
+            command.env_remove(&name);
+        }
+    }
     let output = command
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
@@ -53,6 +62,13 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
         ));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Whether the environment variable `name` makes Git write traces
+/// (`GIT_TRACE`, `GIT_TRACE_CURL`, `GIT_TRACE2_EVENT`, … and
+/// `GIT_CURL_VERBOSE`, <https://git-scm.com/docs/git#_debugging>).
+fn writes_traces(name: &str) -> bool {
+    name.starts_with("GIT_TRACE") || name == "GIT_CURL_VERBOSE"
 }
 
 /// `text` with the user information (`user[:password]@`, RFC 3986
