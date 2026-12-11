@@ -1,0 +1,56 @@
+diff --git a/crates/ah-agents/src/extensions_translate.rs b/crates/ah-agents/src/extensions_translate.rs
+--- a/crates/ah-agents/src/extensions_translate.rs
++++ b/crates/ah-agents/src/extensions_translate.rs
+@@ -674,6 +674,52 @@
+     Ok(removed)
+ }
+ 
++// --- Red-at-base shim (audit #560; not part of any fix) -------------------
++// The role API the new tests call, composed from this base's own functions
++// exactly as ah-cli composes them (`materialize_role_extensions` joins
++// `<task root>/.ah/roles/<role>` and calls `materialize`; the session's
++// teardown guard calls `teardown(outcome, root)`).
++
++/// A role's materialization at the base: the outcome and the joined root.
++#[derive(Debug)]
++pub struct Materialization {
++    outcome: TranslationOutcome,
++    root: PathBuf,
++    artifacts: Vec<MaterializedArtifact>,
++}
++
++impl Materialization {
++    /// The root the artifacts were written under.
++    pub fn root(&self) -> PathBuf {
++        self.root.clone()
++    }
++
++    /// The native artifacts written.
++    pub fn artifacts(&self) -> &[MaterializedArtifact] {
++        &self.artifacts
++    }
++
++    /// The base teardown, as the session's guard runs it.
++    pub fn teardown(&self) -> Result<Vec<PathBuf>, TranslationError> {
++        teardown(&self.outcome, &self.root)
++    }
++}
++
++/// A role's materialization, as ah-cli composes it at the base.
++pub fn materialize_role(
++    outcome: &TranslationOutcome,
++    task_root: &Path,
++    role: &str,
++) -> Result<Materialization, TranslationError> {
++    let root = task_root.join(".ah").join("roles").join(role);
++    let artifacts = materialize(outcome, &root)?;
++    Ok(Materialization {
++        outcome: outcome.clone(),
++        root,
++        artifacts,
++    })
++}
++
+ /// [`teardown`]'s removals: each one removed goes into `removed`, and each
+ /// symbolic link met into `links`.
+ fn remove_artifacts(

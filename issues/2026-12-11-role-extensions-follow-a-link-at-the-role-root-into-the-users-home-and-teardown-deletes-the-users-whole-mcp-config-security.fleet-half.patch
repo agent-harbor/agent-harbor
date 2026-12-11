@@ -1,0 +1,375 @@
+From 63cd5bb0e411096049732e7e42e526b8476964c7 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 11 Dec 2026 09:20:43 +0000
+Subject: [PATCH] fix(ah-cli,ah-rest-server): materialize role Extensions under
+ a confined root
+
+The fleet half of audit #560; the ah-agents half is 85bb689190, which
+this applies on. ah-cli's materialize_role_extensions and the role loop
+of ah-rest-server's consume_task_extras_in joined
+<task root>/.ah/roles/<role> and passed it to
+extensions_translate::materialize, which opened it by its path: a link
+an earlier session's agent left at .ah, .ah/roles or the role's
+directory (to $HOME, say) was followed, and the user's
+~/.cursor/mcp.json and skills were written into. ah-cli's session
+teardown guard then ran extensions_translate::teardown(outcome, root),
+which opened the root by its path again.
+
+- materialize_role_extensions materializes with
+  extensions_translate::materialize_role: the task root is opened by
+  its path, and .ah, roles, the role's directory and every name below
+  them are reached without following a link. RoleMaterialization
+  carries the Materialization.
+- The task's own set materializes with materialize_in under
+  MaterializeRoot::trusted (the launch's home or workspace), and
+  MaterializedLaunch carries the Materialization.
+- ExtensionsTeardownGuard holds the Materializations and tears each
+  down by its record (Materialization::teardown), as does the failure
+  path after a credential-injection error; push_materialization takes
+  a Materialization.
+- ah-rest-server's translate_and_materialize takes a MaterializeRoot:
+  the provisioned workspace is trusted, and a role's root is
+  MaterializeRoot::role, which also refuses a role name that is not one
+  plain directory name.
+- Regression test: tests/extensions_launch_resolver.rs,
+  role_materialize_refuses_a_role_root_linked_out_of_the_task.
+
+Written in a cloud session that may not build ah-cli or ah-rest-server:
+neither built nor run there; rustfmt --check passes on the four files.
+
+#560. The record is held: the landing waits for the operator.
+
+Security: Security
+---
+ crates/ah-cli/src/agent/extensions_launch.rs  | 76 ++++++++++++-------
+ .../ah-cli/src/agent/start_launch_extras.rs   |  2 +-
+ .../tests/extensions_launch_resolver.rs       | 47 ++++++++++++
+ .../ah-rest-server/src/extensions_consume.rs  | 23 ++++--
+ 4 files changed, 111 insertions(+), 37 deletions(-)
+
+diff --git a/crates/ah-cli/src/agent/extensions_launch.rs b/crates/ah-cli/src/agent/extensions_launch.rs
+index db3c7a75f1..bc6ef5d7e8 100644
+--- a/crates/ah-cli/src/agent/extensions_launch.rs
++++ b/crates/ah-cli/src/agent/extensions_launch.rs
+@@ -46,7 +46,8 @@ use std::path::{Component, Path, PathBuf};
+ 
+ use ah_active_proxy::shield::ShieldPattern;
+ use ah_agents::extensions_translate::{
+-    self, EXTRA_CREDENTIAL_ENV_PLACEHOLDER_PREFIX, MaterializedArtifact, TranslationOutcome,
++    self, EXTRA_CREDENTIAL_ENV_PLACEHOLDER_PREFIX, Materialization, MaterializeRoot,
++    MaterializedArtifact, TranslationOutcome,
+ };
+ use ah_agents::traits::AgentLaunchConfig;
+ use ah_config_types::sandbox::SandboxConfig;
+@@ -540,12 +541,16 @@ pub fn gate_paid_extras(
+ /// files written, so the caller can hold a teardown guard for the session.
+ #[derive(Debug)]
+ pub struct MaterializedLaunch {
+-    /// The translation outcome (its skill/MCP list drives teardown).
++    /// The translation outcome.
+     pub outcome: TranslationOutcome,
+     /// The root the artifacts were materialized under.
+     pub root: PathBuf,
+     /// The native artifacts written to disk.
+     pub artifacts: Vec<MaterializedArtifact>,
++    /// What materialize wrote, and the record teardown takes it back by
++    /// ([`Materialization::teardown`], audit #560): only the files it created,
++    /// replaced or merged into, never a user's whole file.
++    pub materialization: Materialization,
+     /// Secrets materialized at launch for `file` / `keychain` inject targets,
+     /// recorded so the session-lifetime teardown removes them on exit. Empty
+     /// after [`materialize_and_apply`] alone; populated by the injection step in
+@@ -917,8 +922,13 @@ fn materialize_and_apply_for_session(
+             })?;
+     }
+ 
+-    let artifacts = extensions_translate::materialize(&outcome, root)
+-        .with_context(|| format!("materializing Extensions under {}", root.display()))?;
++    // The launch's root is the agent's isolated home or its workspace, which
++    // this launch was given: trusted whole. Below it every artifact is reached
++    // without following a link, and the record is kept for teardown.
++    let materialization =
++        extensions_translate::materialize_in(&outcome, &MaterializeRoot::trusted(root))
++            .with_context(|| format!("materializing Extensions under {}", root.display()))?;
++    let artifacts = materialization.artifacts().to_vec();
+ 
+     extensions_translate::apply_to_launch_config(&outcome, config);
+ 
+@@ -928,6 +938,7 @@ fn materialize_and_apply_for_session(
+         outcome,
+         root: root.to_path_buf(),
+         artifacts,
++        materialization,
+         injected_secrets: Vec::new(),
+         unsupported,
+         department_shield_patterns,
+@@ -1505,9 +1516,7 @@ pub fn materialize_apply_and_inject_with_options(
+             // artifacts before bubbling the error, so the fail-closed launch leaves
+             // a clean tree (no stale skill / MCP files persist to session teardown).
+             // The injector already removed any secret it partially materialized.
+-            if let Err(teardown_error) =
+-                extensions_translate::teardown(&materialized.outcome, &materialized.root)
+-            {
++            if let Err(teardown_error) = materialized.materialization.teardown() {
+                 tracing::warn!(
+                     target: "ah::agent::extensions",
+                     error = %teardown_error,
+@@ -2172,9 +2181,10 @@ fn teardown_injected_secret(secret: &InjectedSecret) -> Result<()> {
+ /// `run_prepared_command_and_exit`). [`teardown_now`](Self::teardown_now) marks
+ /// the guard torn-down so a subsequent [`Drop`] is a no-op — no double removal.
+ pub struct ExtensionsTeardownGuard {
+-    /// Every `(outcome, root)` materialized for the session — the task's main set
+-    /// plus any per-role sets (EX14) — so all are torn down together.
+-    materializations: Vec<(TranslationOutcome, PathBuf)>,
++    /// Every materialization for the session — the task's main set plus any
++    /// per-role sets (EX14) — so all are torn down together, each by its own
++    /// record of what it wrote (audit #560).
++    materializations: Vec<Materialization>,
+     /// The `file` / `keychain` secrets injected at launch, removed alongside the
+     /// native artifacts so no secret persists past the session.
+     injected_secrets: Vec<InjectedSecret>,
+@@ -2195,7 +2205,7 @@ impl ExtensionsTeardownGuard {
+     /// Arm teardown for a materialized launch (the task's main effective set).
+     pub fn new(materialized: &MaterializedLaunch) -> Self {
+         Self {
+-            materializations: vec![(materialized.outcome.clone(), materialized.root.clone())],
++            materializations: vec![materialized.materialization.clone()],
+             injected_secrets: materialized.injected_secrets.clone(),
+             held: Vec::new(),
+             outlive_agent: false,
+@@ -2244,10 +2254,10 @@ impl ExtensionsTeardownGuard {
+         self.outlive_agent
+     }
+ 
+-    /// Add a further `(outcome, root)` — a per-role materialization (EX14) — to be
+-    /// torn down alongside the task's main set when the session ends.
+-    pub fn push_materialization(&mut self, outcome: TranslationOutcome, root: PathBuf) {
+-        self.materializations.push((outcome, root));
++    /// Add a further materialization — a per-role one (EX14) — to be torn down
++    /// alongside the task's main set when the session ends.
++    pub fn push_materialization(&mut self, materialization: Materialization) {
++        self.materializations.push(materialization);
+     }
+ 
+     /// Remove the materialized artifacts and injected secrets now, idempotently.
+@@ -2266,12 +2276,9 @@ impl ExtensionsTeardownGuard {
+     }
+ 
+     /// Shared teardown body for the explicit and `Drop` paths.
+-    fn run_teardown(
+-        materializations: &[(TranslationOutcome, PathBuf)],
+-        secrets: &[InjectedSecret],
+-    ) {
+-        for (outcome, root) in materializations {
+-            match extensions_translate::teardown(outcome, root) {
++    fn run_teardown(materializations: &[Materialization], secrets: &[InjectedSecret]) {
++        for materialization in materializations {
++            match materialization.teardown() {
+                 Ok(removed) => tracing::info!(
+                     target: "ah::agent::extensions",
+                     removed = removed.len(),
+@@ -2327,12 +2334,15 @@ impl Drop for ExtensionsTeardownGuard {
+ pub struct RoleMaterialization {
+     /// The role name (a session-loop sub-agent or a `[[review_agents]]` role).
+     pub role: String,
+-    /// The translation outcome (drives teardown).
++    /// The translation outcome.
+     pub outcome: TranslationOutcome,
+     /// The role-scoped root the artifacts were written under.
+     pub root: PathBuf,
+     /// The native artifacts written to disk for this role.
+     pub artifacts: Vec<MaterializedArtifact>,
++    /// What materialize wrote under the role's root, and the record teardown
++    /// takes it back by (pushed onto the session's [`ExtensionsTeardownGuard`]).
++    pub materialization: Materialization,
+ }
+ 
+ /// Translate + materialize one role's **effective Extension set** under a role-scoped
+@@ -2395,19 +2405,27 @@ pub fn materialize_role_extensions(
+             })?;
+     confine_to_declared_capabilities(&resolved, &outcome)?;
+ 
+-    let root = task_root.join(".ah").join("roles").join(role);
+-    let artifacts = extensions_translate::materialize(&outcome, &root).with_context(|| {
+-        format!(
+-            "materializing role '{role}' Extensions under {}",
+-            root.display()
+-        )
+-    })?;
++    // `.ah/roles/<role>` lies in the task's tree, which the agent writes: an
++    // earlier session's agent can leave a link at `.ah`, `.ah/roles` or the
++    // role's own directory (to `$HOME`, say). Only the task root is opened by
++    // its path; each name below it is reached without following a link, so
++    // such a link is refused rather than written through (audit #560).
++    let materialization = extensions_translate::materialize_role(&outcome, task_root, role)
++        .with_context(|| {
++            format!(
++                "materializing role '{role}' Extensions under {}",
++                task_root.join(".ah").join("roles").join(role).display()
++            )
++        })?;
++    let root = materialization.root();
++    let artifacts = materialization.artifacts().to_vec();
+ 
+     Ok(RoleMaterialization {
+         role: role.to_string(),
+         outcome,
+         root,
+         artifacts,
++        materialization,
+     })
+ }
+ 
+diff --git a/crates/ah-cli/src/agent/start_launch_extras.rs b/crates/ah-cli/src/agent/start_launch_extras.rs
+index 65ace06cae..577a0b0a9d 100644
+--- a/crates/ah-cli/src/agent/start_launch_extras.rs
++++ b/crates/ah-cli/src/agent/start_launch_extras.rs
+@@ -422,7 +422,7 @@ impl AgentStartArgs {
+                         artifacts = role_materialized.artifacts.len(),
+                         "Materialized per-role effective Extension set"
+                     );
+-                    guard.push_materialization(role_materialized.outcome, role_materialized.root);
++                    guard.push_materialization(role_materialized.materialization);
+                 }
+                 Err(error) => tracing::warn!(
+                     target: "ah::agent::extensions",
+diff --git a/crates/ah-cli/tests/extensions_launch_resolver.rs b/crates/ah-cli/tests/extensions_launch_resolver.rs
+index 26d9146675..1b001eaac7 100644
+--- a/crates/ah-cli/tests/extensions_launch_resolver.rs
++++ b/crates/ah-cli/tests/extensions_launch_resolver.rs
+@@ -377,3 +377,50 @@ fn verify_remote_bundle_threads_options() {
+          not left raw): {live_skill:?}"
+     );
+ }
++
++/// Audit #560: a role's root, `.ah/roles/<role>`, lies in the task's tree, where
++/// an earlier session's agent can leave a symbolic link (to `$HOME`, say).
++/// Materializing the role refuses the link, and nothing is written through it:
++/// before the fix the role's skill landed in the link's target.
++#[cfg(unix)]
++#[test]
++fn role_materialize_refuses_a_role_root_linked_out_of_the_task() {
++    const ROLE_ADD: &str = "spec-review";
++    let temp = tempfile::TempDir::new().unwrap();
++    let store_root = temp.path().join("store");
++    fs::create_dir_all(&store_root).unwrap();
++    write_plain_skill(&store_root, ROLE_ADD);
++    let store = DirExtensionStore::new(vec![store_root.clone()]);
++
++    // The user's home, and a task whose role root is a link to it.
++    let home = temp.path().join("home");
++    fs::create_dir_all(home.join(".claude").join("skills")).unwrap();
++    fs::write(home.join(".bashrc"), "export PATH=\"$HOME/bin:$PATH\"\n").unwrap();
++    let task_root = temp.path().join("task");
++    fs::create_dir_all(task_root.join(".ah").join("roles")).unwrap();
++    std::os::unix::fs::symlink(&home, task_root.join(".ah").join("roles").join("reviewer"))
++        .unwrap();
++
++    let result = materialize_role_extensions(
++        "reviewer",
++        &v(&[ROLE_ADD]),
++        &store,
++        AgentSoftware::Claude,
++        VERSION,
++        &BTreeMap::new(),
++        &task_root,
++    );
++
++    assert!(
++        result.is_err(),
++        "a role root linked out of the task must be refused"
++    );
++    assert!(
++        !home.join(".claude").join("skills").join(ROLE_ADD).exists(),
++        "nothing may be written through the link into the user's home"
++    );
++    assert_eq!(
++        fs::read_to_string(home.join(".bashrc")).unwrap(),
++        "export PATH=\"$HOME/bin:$PATH\"\n"
++    );
++}
+diff --git a/crates/ah-rest-server/src/extensions_consume.rs b/crates/ah-rest-server/src/extensions_consume.rs
+index 074c6d5073..cf29573e2e 100644
+--- a/crates/ah-rest-server/src/extensions_consume.rs
++++ b/crates/ah-rest-server/src/extensions_consume.rs
+@@ -35,7 +35,7 @@ use std::collections::{BTreeMap, BTreeSet};
+ use std::path::{Path, PathBuf};
+ use std::sync::Arc;
+ 
+-use ah_agents::extensions_translate::{self, MaterializedArtifact, McpDelivery};
++use ah_agents::extensions_translate::{self, MaterializeRoot, MaterializedArtifact, McpDelivery};
+ use ah_agents::mcp_config::McpServerConfig;
+ use ah_domain_types::AgentSoftware;
+ use ah_extensions::enablement::{DisabledExclusion, ExtensionFacts, resolve_enablement};
+@@ -335,6 +335,9 @@ fn load_resolved(refs: &[String], store: &dyn ExtensionStore) -> Result<Vec<Reso
+ /// Translate the resolved Extensions (threading the per-Extension option overrides) and
+ /// materialize their native artifacts under `root`, reusing the SHARED translate
+ /// seam ([`translate_with_options`](extensions_translate::translate_with_options)).
++/// Only `root`'s trusted base is opened by its path: every name below it (a
++/// role's `.ah/roles/<role>` included) is reached without following a link
++/// ([`extensions_translate::materialize_in`], audit #560).
+ ///
+ /// With `for_launch` (the task's own session set), MCP servers go the way the
+ /// agent's launch takes them ([`extensions_translate::launch_mcp_delivery`]): for
+@@ -345,7 +348,7 @@ fn translate_and_materialize(
+     resolved: &[ResolvedExtension],
+     agent: AgentSoftware,
+     version: &str,
+-    root: &Path,
++    root: &MaterializeRoot,
+     option_overrides: &BTreeMap<String, BTreeMap<String, String>>,
+     for_launch: bool,
+     session_id: Option<&str>,
+@@ -425,8 +428,9 @@ fn translate_and_materialize(
+             ah_config_types::session_trust::third_party_grant_presence_from_env(),
+         )?;
+     }
+-    let artifacts = extensions_translate::materialize(&outcome, root)
+-        .with_context(|| format!("materializing Extensions under {}", root.display()))?;
++    let artifacts = extensions_translate::materialize_in(&outcome, root)
++        .with_context(|| format!("materializing Extensions under {}", root.path().display()))?
++        .into_artifacts();
+     let launch_servers = if outcome.mcp_delivery == McpDelivery::SessionLaunchConfig {
+         outcome.mcp_servers.clone()
+     } else {
+@@ -1106,11 +1110,12 @@ async fn consume_task_extras_in(
+     let (artifacts, launch_mcp_servers) = if resolved.is_empty() {
+         (Vec::new(), Vec::new())
+     } else {
++        // The workspace this server provisioned for the task: trusted whole.
+         translate_and_materialize(
+             &resolved,
+             agent,
+             version,
+-            &root,
++            &MaterializeRoot::trusted(&root),
+             &option_overrides,
+             true,
+             session_id,
+@@ -1133,7 +1138,11 @@ async fn consume_task_extras_in(
+             facts,
+         );
+ 
+-        let role_root = root.join(".ah").join("roles").join(&role);
++        // `.ah/roles/<role>` lies in the workspace's tree, which an agent writes:
++        // it is reached from the workspace root without following a link, and
++        // the role's name must be one plain directory name (audit #560).
++        let role_place = MaterializeRoot::role(&root, &role)?;
++        let role_root = role_place.path();
+         let role_resolved = load_resolved(&effective, store)?;
+         // Thread BOTH the task's per-task `with` options (so an Extension inherited
+         // from the task session set keeps its per-task override in the role) and
+@@ -1153,7 +1162,7 @@ async fn consume_task_extras_in(
+                 &role_resolved,
+                 agent,
+                 version,
+-                &role_root,
++                &role_place,
+                 &role_option_overrides,
+                 false,
+                 session_id,
+
+base-commit: 85bb689190d7a7ae71a321276309ee348e5713ff
+-- 
+2.43.0
+

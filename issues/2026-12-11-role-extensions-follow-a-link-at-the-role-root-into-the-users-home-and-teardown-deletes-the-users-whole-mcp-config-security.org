@@ -1,0 +1,185 @@
+#+TITLE: Role Extensions follow a link at the role's root into the user's home, and teardown deletes the user's whole MCP config
+
+* Issue
+  :PROPERTIES:
+  :status: open (ah-agents half fixed on branch =claude/role-materialize-symlink-fix-p7rq5e=, not landed; the ah-cli and ah-rest-server callers are the fleet half beside this file)
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor =agents= @ a0de943b6a, with =claude/agent-config-security-writes-ngzelc= @ 7c91fae4c9 merged (61b62d16b0)
+  :area: crates/ah-agents/src/extensions_translate.rs, crates/ah-cli/src/agent/extensions_launch.rs, crates/ah-cli/src/agent/start_launch_extras.rs, crates/ah-rest-server/src/extensions_consume.rs
+  :spec: specs/Extensions.md § Per-Agent Translation
+  :kind: defect
+  :class: security
+  :severity: high
+  :source: audit #560 (the same family as #550), handed to a cloud session by the campaign manager; reproduced there by the tests below
+  :fix: commit 85bb689190 on branch =claude/role-materialize-symlink-fix-p7rq5e= (ah-agents; landing held for the operator); the fleet half, this file's =.fleet-half.patch=
+  :END:
+
+* Observed
+
+  A role's Extensions are materialized under =<task root>/.ah/roles/<role>=.
+  ah-cli's =materialize_role_extensions= and the role loop of ah-rest-server's
+  =consume_task_extras_in= join that path and pass it to
+  =extensions_translate::materialize= as the root. That directory is inside
+  the task's tree, which the agent writes, so an earlier session's agent can
+  leave a symbolic link at =.ah=, =.ah/roles= or =.ah/roles/<role>= (to
+  =$HOME=, say).
+
+  - =materialize= made the root with =create_dir_all= and opened it by its
+    path, so the link was followed. Below the root it wrote through the
+    confined walk, which no longer helped: the walk started beyond the
+    link. For a Cursor role, the Extension's MCP servers were merged into
+    the user's real =~/.cursor/mcp.json= (a server of the same name
+    replaced), and its skill replaced the user's
+    =~/.cursor/skills/<name>/SKILL.md=. For Codex, the user's
+    =~/.codex/config.toml= was replaced whole.
+  - The session's teardown guard ran =extensions_translate::teardown(outcome,
+    root)=. It recomputed the artifact paths from the outcome, opened the
+    root by its path again, and removed each file whole. A link put at the
+    role's root after materialize (the agent can move the root away and
+    leave a link in its place while it runs) was followed the same way. The
+    user's whole =~/.cursor/mcp.json= went, with every server and key in it,
+    and so did their skill of the Extension's skill's name.
+  - With no link at all, teardown still removed whole a file materialize had
+    merged into or replaced in the role's root: an MCP file with other
+    servers, a skill or a Codex =config.toml= of the same name. It left the
+    directories materialize had made (=.ah=, =.ah/roles=, the role's
+    directory, =.cursor=, =.cursor/skills=).
+
+* Expected
+
+  Nothing outside the task's tree changes, whatever the agent left at
+  =.ah=, =.ah/roles= or the role's directory: a link there is refused, and
+  nothing is written or removed through it. Teardown takes back exactly what
+  materialize wrote, and only while it is still what materialize wrote: it
+  never removes a user's file whole, takes only its own servers out of a file
+  it merged into, puts back what it replaced, and removes only the
+  directories it made, once they are empty (specs/Extensions.md § Per-Agent
+  Translation, as amended by the fix).
+
+* Evidence
+
+  The tests of =crates/ah-agents/tests/extensions_roles_confinement.rs=
+  (commit 85bb689190) fail at the base, 61b62d16b0, with
+  [[file:2026-12-11-role-extensions-follow-a-link-at-the-role-root-into-the-users-home-and-teardown-deletes-the-users-whole-mcp-config-security.red-at-base.patch]]
+  applied: all five, for the reasons above. The run, and the mutation runs
+  at the fix, are under Confirmation.
+
+* Suggested direction
+
+  Apply the fleet half
+  ([[file:2026-12-11-role-extensions-follow-a-link-at-the-role-root-into-the-users-home-and-teardown-deletes-the-users-whole-mcp-config-security.fleet-half.patch]],
+  =git am= on top of 85bb689190), build and test it on the fleet
+  (=ah-cli=, =ah-rest-server=), and land both halves together:
+
+  - ah-cli materializes a role with =extensions_translate::materialize_role=
+    and the task's own set with =materialize_in= under
+    =MaterializeRoot::trusted=; =MaterializedLaunch= and =RoleMaterialization=
+    carry the =Materialization=, and =ExtensionsTeardownGuard= tears each down
+    by its record (=Materialization::teardown=), as does the failure path
+    after a credential-injection error;
+  - ah-rest-server's =translate_and_materialize= takes a =MaterializeRoot=:
+    the provisioned workspace trusted, a role's root =MaterializeRoot::role=,
+    which also refuses a role name that is not one plain directory name;
+  - its regression test,
+    =role_materialize_refuses_a_role_root_linked_out_of_the_task= in
+    =crates/ah-cli/tests/extensions_launch_resolver.rs=, is red until the
+    ah-cli half is applied.
+
+  Once both halves have landed, =extensions_translate::materialize= and
+  =teardown= (no record) have only one caller left,
+  =extensions_remote.rs=, which materializes into a staging directory it
+  made and never tears down; whether to keep them is the owner's question.
+
+* Related
+
+  - [[file:2026-12-10-agent-config-teardown-follows-a-symbolic-link-the-agent-planted-and-deletes-outside-the-delivery-root-security.org][Agent-config teardown follows a symbolic link the agent planted in a delivered path and deletes outside the delivery root]]
+    (the confined walk this fix builds on; its Left open listed the
+    Extensions translator's items this record takes over).
+
+* Left open
+
+  - The fleet half is neither built nor run: the session that wrote it may
+    not build =ah-cli= or =ah-rest-server=. Until it lands, ah-cli and
+    ah-rest-server still pass a joined role root to =materialize=, which
+    opens that root by its path, so a link at =.ah=, =.ah/roles= or the
+    role's directory is still followed on those paths. ah-cli's guard still
+    tears down with =teardown(outcome, root)=, which opens the root by its
+    path too; since 85bb689190 it removes a file there only while the file
+    holds exactly what materialize writes into an empty root, and takes out
+    of an MCP file only the outcome's servers that hold the value it gives
+    them, so a user's own files survive it, but a user's copy of the same
+    Extension (the same skill bytes, the same server) does not.
+  - The record lives in the launcher's memory. A launcher that dies before
+    teardown leaves the artifacts in place, as before; Codex's
+    =config.toml=, which materialize replaces whole, then keeps the
+    Extension's version, and the user's lies only in the lost record.
+    Merging into the TOML file (as the MCP JSON file is merged into), or
+    keeping the record on disk in the session's directory, would close that.
+  - The task root itself is opened by its path: nothing pins its identity
+    between materialize and teardown. The agent can put a link in its place
+    only if it can write the task root's parent.
+
+* Confirmation
+
+  Every run used
+  =timeout 1800 cargo test -p ah-agents --test extensions_roles_confinement --no-fail-fast=
+  on Linux (x86_64, the cloud session's container), in a local tree whose
+  =crates/ah-agents/Cargo.toml= and =Cargo.lock= lacked the =llm-api-proxy=
+  dev-dependency (as the related record's runs did). That dependency pulls
+  in =ah-server= and =ah-rest-server=; the test does not use it. Neither
+  file was committed.
+
+  - Green at the fix, 85bb689190 (tree a1e4a02a78): exit 0, 5 passed
+    (46 s). It was also green before =cargo fmt=, which changed only
+    whitespace.
+  - Red at the base: =crates/ah-agents/src= as at 61b62d16b0, the test file
+    of 85bb689190, and the red-at-base patch, which adds to the base's
+    =extensions_translate.rs= the role API the tests call, composed from the
+    base's own functions as ah-cli composes them
+    (=<task root>/.ah/roles/<role>= joined, =materialize=, then
+    =teardown(outcome, root)=). Exit 101, 0 passed, 5 failed (45 s):
+    - =roles_materialize_refuses_a_role_root_linked_to_home= (line 198):
+      the user's =~/.cursor/mcp.json= had the Extension's =figma= server in
+      place of theirs, and their skill held the Extension's;
+    - =roles_materialize_refuses_a_linked_directory_on_the_way_to_the_role_root=
+      (line 248, the link at =.ah=): =.cursor/mcp.json= and the skill were
+      written into =home/fake-ah/roles/reviewer=;
+    - =roles_teardown_does_not_follow_a_role_root_linked_after_materialize=
+      (line 287): =~/.cursor/mcp.json= and the skill's directory were gone
+      from the user's home;
+    - =roles_teardown_takes_back_only_what_materialize_wrote= (line 370):
+      "teardown removed the user's whole MCP file";
+    - =roles_materialize_and_teardown_a_normal_role= (line 474, the
+      control): its artifacts and teardown list were right, but =.ah=,
+      =.ah/roles=, the role's directory, =.cursor= and =.cursor/skills=
+      were left behind.
+  - Falsifying mutations, one per test, each made in
+    =extensions_translate/materialization.rs=, run once on 85bb689190 and
+    reverted. Each exited 101 (41 to 45 s):
+    - M1, a role's root trusted whole (=MaterializeRoot::role= returns the
+      joined root as the base, made and opened by its path): 4 failed, the
+      target =roles_materialize_refuses_a_role_root_linked_to_home= ("the
+      user's home changed through the link") with the =.ah= case, the
+      teardown link test and the control (the root's directories, made by
+      path, are not recorded);
+    - M2, =.ah/roles= trusted whole (a link at =.ah= or =.ah/roles= is
+      followed, one at the role's directory still refused): 2 failed, the
+      target =roles_materialize_refuses_a_linked_directory_on_the_way_to_the_role_root=
+      (written into =home/fake-ah/roles/reviewer=) and the control; the
+      role-root test passed;
+    - M3, teardown walks from the role's root opened by its path rather
+      than from the task root: 1 failed, the target
+      =roles_teardown_does_not_follow_a_role_root_linked_after_materialize=.
+      The user's home holds the same Extension (the skill's very bytes, the
+      server's very value), so only the walk that refuses the link keeps
+      them: a teardown that follows it finds what materialize wrote, and
+      takes it;
+    - M4, teardown ignores the record and removes whatever file stands at
+      an artifact's name (the base's removal): 1 failed, the target
+      =roles_teardown_takes_back_only_what_materialize_wrote= ("teardown
+      removed the user's whole MCP file");
+    - M5, teardown leaves the directories materialize made: 1 failed, the
+      control =roles_materialize_and_teardown_a_normal_role= ("teardown must
+      leave the task's tree as it was").
+  - The acceptance runs, with the committed manifest and every test target,
+    are in the message of the commit that adds this record.

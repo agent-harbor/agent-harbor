@@ -281,23 +281,14 @@
     a block had this window already. A lost block un-ignores that session's
     rule 3 files in =git status= until its teardown.
   - The Extensions translator, beyond what this branch fixed:
-    - Its =teardown= removes the whole MCP file, the user's keys and servers
-      with it. It does so even when =materialize= merged into a file that
-      was there before. Teardown recomputes the paths from the outcome and
-      keeps no record of the file as it was. Follow-up: record the file
-      before the merge, as =KeyedFile= does, or remove only the outcome's
-      servers (=crates/ah-agents/src/extensions_translate.rs=,
-      =remove_artifacts=). The integration test
-      =tests/extensions_translation.rs= asserts the removal now.
-    - Codex's =config.toml= is replaced whole by =materialize= and removed
-      whole by =teardown=.
-    - =materialize= makes a missing root by path. ah-cli passes a role's
-      root, =<task root>/.ah/roles/<role>=, inside the task's root, where the
-      agent works (=crates/ah-cli/src/agent/extensions_launch.rs=,
-      =materialize_role_extensions=). A link at =.ah= or =.ah/roles= is
-      followed when the root is made, and the walk then starts beyond it.
-      Follow-up: ah-cli passes the task root as the root and the role's
-      directory as part of the path.
+    - Its =teardown= removed the whole MCP file, Codex's =config.toml= was
+      replaced and removed whole, and =materialize= made a role's root,
+      =<task root>/.ah/roles/<role>=, by its path, so a link at =.ah=,
+      =.ah/roles= or the role's directory was followed. Audit #560 took
+      these over:
+      [[file:2026-12-11-role-extensions-follow-a-link-at-the-role-root-into-the-users-home-and-teardown-deletes-the-users-whole-mcp-config-security.org][Role Extensions follow a link at the role's root into the user's home]]
+      (branch =claude/role-materialize-symlink-fix-p7rq5e=; its ah-cli and
+      ah-rest-server callers are a fleet half beside that record).
     - =merge_and_write_mcp_config= still reads and writes by path for its
       launcher callers: =cursor.rs= (twice, =<working dir>/.cursor/mcp.json=)
       and =antigravity_gui.rs= (=<home>/.gemini/config/mcp_config.json=).
