@@ -858,3 +858,171 @@ async fn test_host_fs_provider_prepare_workspace_git() {
         "should have cleanup token"
     );
 }
+
+/// A `build-command` that appends one line to `build-ledger.txt`.
+///
+/// `echo`, `>>` mean the same under both interpreters `build-command` runs
+/// under (`sh -c` on Unix, `%ComSpec% /C` on Windows; see
+/// `ah_starting_point::build_shell`). The ledger is untracked, and a clean
+/// build snapshots every file, so a clean build's ledger holds one line per
+/// build in the chain it descends from.
+const BUILD_LEDGER_COMMAND: &str = "echo built>>build-ledger.txt";
+
+/// Count the builds recorded in `build-ledger.txt`, independent of the
+/// interpreter's line ending (`\n` from `sh`, `\r\n` from `cmd.exe`).
+fn ledger_entries(contents: &str) -> usize {
+    contents.lines().map(str::trim).filter(|line| !line.is_empty()).count()
+}
+
+/// Commit new `src.txt` contents in `repo` and return the new commit's hash.
+fn commit_src_change(repo: &Path, contents: &str, message: &str) -> String {
+    std::fs::write(repo.join("src.txt"), contents).expect("write src.txt");
+    run_git(repo, &["commit", "-am", message]);
+    let output = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(repo)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .reliable_output()
+        .expect("git rev-parse HEAD");
+    assert!(
+        output.status.success(),
+        "git rev-parse HEAD failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("UTF-8 commit hash").trim().to_string()
+}
+
+/// Advancing to a commit starts from the clean build of its CLOSEST ancestor
+/// (`specs/Session-Starting-Points.md` "Advancing to commit X+N": start from
+/// the clean build at commit X; `StartingPointProvider::create_clean_build`:
+/// "If a previous clean build exists for an ancestor commit, uses that for
+/// incremental build benefits"). With clean builds at A and B on history
+/// A-B-C, the build for C must start from B's build, not A's.
+///
+/// The in-memory catalog lists starting points oldest first, so A's build is
+/// considered before B's and only the distance comparison can prefer B's.
+/// The ledger of C's build counts its chain: A -> B -> C is three builds;
+/// starting from A's build would give two.
+///
+/// Kills: `src/host_fs.rs:1187:30: replace < with == in HostFsStartingPointProvider::best_incremental_clean_build`
+#[tokio::test]
+async fn test_host_fs_provider_incremental_clean_build_starts_from_closest_ancestor_git() {
+    let log = persistent_test_log("incremental-clean-build-closest-ancestor");
+    let _failure_log = PersistentFailureLog(&log);
+    let (repo_dir, commit_a) = create_test_repo();
+    let work_dir = TempDir::new().expect("create provider work directory");
+    let provider = HostFsStartingPointProvider::new(Box::new(create_git_provider(work_dir.path())));
+    let repo_url = repo_dir.path().to_str().expect("UTF-8 repository path");
+    let build_config = BuildConfig {
+        build_command: BUILD_LEDGER_COMMAND.to_string(),
+        env: Default::default(),
+        timeout: None,
+    };
+
+    let sp_a = provider
+        .create_clean_build(repo_url, &commit_a, &build_config)
+        .await
+        .unwrap_or_else(|error| panic!("clean build at A: {error:#}; log={}", log.display()));
+    let commit_b = commit_src_change(repo_dir.path(), "source code v2\n", "second commit");
+    let sp_b = provider
+        .create_clean_build(repo_url, &commit_b, &build_config)
+        .await
+        .unwrap_or_else(|error| panic!("clean build at B: {error:#}; log={}", log.display()));
+    let commit_c = commit_src_change(repo_dir.path(), "source code v3\n", "third commit");
+    let sp_c = provider
+        .create_clean_build(repo_url, &commit_c, &build_config)
+        .await
+        .unwrap_or_else(|error| panic!("clean build at C: {error:#}; log={}", log.display()));
+    append_test_log(
+        &log,
+        &format!(
+            "A={commit_a} sp_a={}\nB={commit_b} sp_b={}\nC={commit_c} sp_c={}",
+            sp_a.id, sp_b.id, sp_c.id
+        ),
+    );
+
+    let workspace = provider
+        .prepare_workspace(&sp_c, WorkingCopyMode::Worktree)
+        .await
+        .unwrap_or_else(|error| panic!("prepare C's build: {error:#}; log={}", log.display()));
+    let ledger = std::fs::read_to_string(workspace.exec_path.join("build-ledger.txt"))
+        .unwrap_or_else(|error| panic!("read build ledger: {error}; log={}", log.display()));
+    let src = std::fs::read_to_string(workspace.exec_path.join("src.txt"))
+        .unwrap_or_else(|error| panic!("read src.txt: {error}; log={}", log.display()));
+    provider
+        .cleanup_workspace(&workspace)
+        .await
+        .unwrap_or_else(|error| panic!("cleanup workspace: {error:#}; log={}", log.display()));
+    append_test_log(&log, &format!("ledger={ledger:?}\nsrc={src:?}"));
+
+    assert_eq!(
+        ledger_entries(&ledger),
+        3,
+        "C's build must start from B's build (closest ancestor), not A's; log={}",
+        log.display()
+    );
+    assert_eq!(src, "source code v3\n", "log={}", log.display());
+    append_test_log(&log, "result=pass");
+}
+
+/// A clean build at a commit that already has a clean clone starts from that
+/// clean clone instead of creating another one
+/// (`StartingPointProvider::create_clean_build`: "If a clean clone for the
+/// given commit exists, uses it as the base"; `specs/Session-Starting-Points.md`:
+/// "Clean mode maintains two snapshots per commit").
+///
+/// Kills: `src/host_fs.rs:1157:32: replace == with != in HostFsStartingPointProvider::clean_clone_for_commit`
+#[tokio::test]
+async fn test_host_fs_provider_clean_build_reuses_existing_clean_clone_git() {
+    let log = persistent_test_log("clean-build-reuses-existing-clean-clone");
+    let _failure_log = PersistentFailureLog(&log);
+    let (repo_dir, commit) = create_test_repo();
+    let work_dir = TempDir::new().expect("create provider work directory");
+    let provider = HostFsStartingPointProvider::new(Box::new(create_git_provider(work_dir.path())));
+    let repo_url = repo_dir.path().to_str().expect("UTF-8 repository path");
+
+    let clean_clone = provider
+        .create_clean_clone(repo_url, &commit)
+        .await
+        .unwrap_or_else(|error| panic!("create clean clone: {error:#}; log={}", log.display()));
+    let build_config = BuildConfig {
+        build_command: "echo built>build-flag.txt".to_string(),
+        env: Default::default(),
+        timeout: None,
+    };
+    let clean_build = provider
+        .create_clean_build(repo_url, &commit, &build_config)
+        .await
+        .unwrap_or_else(|error| panic!("create clean build: {error:#}; log={}", log.display()));
+
+    let listed = provider
+        .list(repo_url)
+        .await
+        .unwrap_or_else(|error| panic!("list: {error:#}; log={}", log.display()));
+    let listed_summary: Vec<String> =
+        listed.iter().map(|sp| format!("{}:{:?}", sp.id, sp.kind)).collect();
+    append_test_log(
+        &log,
+        &format!(
+            "clean_clone={} clean_build={} listed={listed_summary:?}",
+            clean_clone.id, clean_build.id
+        ),
+    );
+
+    // Exactly the two snapshots of this commit, newest first: no second clean clone.
+    assert_eq!(listed.len(), 2, "log={}", log.display());
+    assert_eq!(listed[0].id, clean_build.id, "log={}", log.display());
+    assert_eq!(listed[1].id, clean_clone.id, "log={}", log.display());
+    let found = provider
+        .find(repo_url, &commit, Some(StartingPointKind::CleanClone))
+        .await
+        .unwrap_or_else(|error| panic!("find clean clone: {error:#}; log={}", log.display()));
+    assert_eq!(
+        found.map(|sp| sp.id),
+        Some(clean_clone.id.clone()),
+        "the newest clean clone must still be the one created first; log={}",
+        log.display()
+    );
+    append_test_log(&log, "result=pass");
+}

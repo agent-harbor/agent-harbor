@@ -17,5 +17,6 @@
 
 mod auto_select;
 mod cost;
+mod host_fs;
 mod support;
 mod vm_provider;
