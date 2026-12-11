@@ -23,6 +23,8 @@
 //! * an international phone number ends before a run of separators;
 //! * a conformed signature (`/s/`) after other text names the signer, and a
 //!   signature-block cue counts up to six lines away on either side.
+//! * a session reports exactly the patterns it was built with, which are the
+//!   ones it applies.
 
 use std::error::Error;
 use std::fs::File;
@@ -346,4 +348,31 @@ fn a_block_cue_counts_within_six_lines_on_either_side() {
             Ok(())
         },
     );
+}
+
+/// `ShieldSession::patterns`: "The patterns this session applies." The
+/// accessor reports exactly the patterns the session was built with, in that
+/// order, and they are the ones it applies: an IBAN and an email are
+/// tokenized, a routing number outside the set is left as it is.
+#[test]
+fn a_session_reports_the_patterns_it_applies() {
+    run_logged("a_session_reports_the_patterns_it_applies", |log| {
+        let patterns = vec![ShieldPattern::CrmContactPii, ShieldPattern::Iban];
+        let mut session = ShieldSession::new(patterns.clone(), TokenKey::from_bytes([3; 32]));
+        writeln!(log, "{session:?}")?;
+        assert_eq!(session.patterns(), patterns.as_slice());
+        let text = "Pay DE89370400440532013000 via 021000021, receipt to ap@example.com";
+        let (shielded, report) = session.tokenize_text(text)?;
+        writeln!(log, "shielded: {shielded}")?;
+        assert_eq!(report.count(ShieldPattern::Iban), 1);
+        assert_eq!(report.count(ShieldPattern::CrmContactPii), 1);
+        assert_eq!(report.count(ShieldPattern::RoutingNumber), 0);
+        assert!(!shielded.contains("DE89370400440532013000"), "{shielded}");
+        assert!(!shielded.contains("ap@example.com"), "{shielded}");
+        assert!(shielded.contains("021000021"), "{shielded}");
+        assert_eq!(session.patterns(), patterns.as_slice());
+        let empty = ShieldSession::new(Vec::new(), TokenKey::from_bytes([3; 32]));
+        assert!(empty.patterns().is_empty());
+        Ok(())
+    });
 }
