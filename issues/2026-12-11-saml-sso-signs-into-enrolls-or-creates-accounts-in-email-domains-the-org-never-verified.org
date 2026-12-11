@@ -1,0 +1,242 @@
+#+TITLE: SAML SSO signs into, enrolls or creates accounts in email domains the org never verified
+* Issue
+  :PROPERTIES:
+  :status: in_progress fixed on platform claude/saml-sso-domain-scope-wfo713 (7a4945e945), pinned by agent-harbor claude/saml-sso-domain-scope-wfo713; delete this record when it lands
+  :recorded: 2026-12-11
+  :observed_in: platform 3cc44ca266 (claude/invitation-auth-session-required-uadml1, on the 863cec96bb pin); the SSO files are the same at 863cec96bb and at platform agents 1699284
+  :area: =platform/crates/ah-platform-api/src/sso_handlers.rs= (=saml_acs=, =complete_sso_login=, =provision_sso_user=), =platform/crates/ah-auth/src/sso_config.rs= (=manages_email=, =resolve_sso_assertion=)
+  :severity: critical (security: the owner of any org, and any signed-in user can create one, can sign in as the account at an address in any domain, enroll it in their org, or create the account at an address nobody has claimed yet)
+  :END:
+
+* Observed
+
+  The question: can SAML SSO sign into accounts in domains the org has not
+  verified? Yes. No SSO handler read the org's verified domains
+  (=org_verified_domains=). Only =share_sso_gate.rs:135= did. The path of an
+  assertion, at =3cc44ca266= (=platform/crates/...=):
+
+  1. =ah-platform-api/src/sso_handlers.rs:731= =saml_acs= verifies the
+     signature against the connection's pinned IdP certificate
+     (=verify_inbound_saml=, :776), records the assertion ID as single-use
+     (:793), and takes the NameID as the email
+     (=sso_secrets_store.rs:273= =extract_saml_subject=, called at :796).
+  2. It calls =complete_sso_login= with the issuer =sso:{org}:{provider}=,
+     the email as the subject, and =allow_legacy_email_link: true= (:811).
+  3. =complete_sso_login= (:979). Its only domain check is
+     =conn.manages_email(email)= (:987, =ah-auth/src/sso_config.rs:135=). That
+     compares the address with =managed_domains= (=sso_config.rs:104=), the
+     list the org's administrator typed. =PUT /api/v1/orgs/:org_id/sso=
+     (=sso_handlers.rs:239=) needs only =Permission::AdminOrg= (:248), and
+     =save_sso_config= (=sso_secrets_store.rs:64=) checks SSRF and seals
+     secrets, but checks nothing about the domains. =POST /api/v1/orgs=
+     (=org_handlers.rs:84=) needs only a signed-in user, who becomes the new
+     org's owner.
+  4. With no identity bound yet, it selects the account by the email, in the
+     global =users= table (:1005). An account that is an active member of the
+     org counts as provisioned (=is_active_org_member=, :1027).
+  5. =resolve_sso_assertion= (:1031, =sso_config.rs:247=): a provisioned user
+     signs in. Otherwise, with JIT on, the user is provisioned (=sso_config.rs:256=).
+  6. =provision_sso_user= (:1133): =INSERT ... ON CONFLICT (email) DO NOTHING=
+     with =email_verified= true (=user_storage.rs:107=), then a re-select by
+     email (:1160). For SAML the check that an existing row belongs to this
+     identity is skipped (:1166, =!identity.allow_legacy_email_link=). So the
+     existing account is adopted, the SAML identity is bound to it, and an
+     =org_members= row is added (:1201). =SignIn= binds the identity too
+     (:1049).
+  7. The 2FA gate (:1067) and then the session (=create_authenticated=,
+     :1077), for that account.
+
+  So an org owner who pinned their own IdP's certificate and typed
+  =victim.test= into =managed_domains= could post a signed assertion for
+  =ceo@victim.test= and:
+  - sign in as that account. It may be a member of other orgs. The owner gets
+    a full session, or the 2FA step-up for a privileged account (owner,
+    billing admin). The account is also enrolled in the owner's org, and
+    the SAML identity is bound to it, so later sign-ins skip the email lookup.
+  - or, with JIT on, create the account at an address nobody has claimed,
+    marked =email_verified=, before its owner signs up.
+
+  Enterprise OIDC (=oidc_callback=, =allow_legacy_email_link: false=, :677)
+  refuses an existing account found by email. Its JIT can still create the
+  account at an unclaimed address in a managed domain that the org never
+  verified (see Remaining).
+
+  Nothing in the platform writes =org_verified_domains= today: only tests
+  insert rows (=ws15_share_backends_pg.rs:179=). The table is the
+  commercial-side read model of the ECP's proof-of-ownership registry,
+  =tenant_verified_domain=
+  ([[file:../platform/specs/Enterprise-Control-Plane.md][Enterprise-Control-Plane.md]] §1.1.3;
+  [[file:../platform/specs/Platform-Commercial.md][Platform-Commercial.md]]
+  "verified domains ... → =tenant_verified_domain= (§1.1.2)").
+
+* Expected
+
+  A SAML assertion's email is an account key (it may JIT-provision the account
+  at the address, or sign into the existing one) only inside the org's
+  verified domains. Outside them, the assertion signs in only an identity the
+  connection already bound to an active member. It never selects an account by
+  its email there. Anything else is refused the same way, whether or not an
+  account exists at the address.
+
+  Microsoft states this rule for its own =email= claim, whose token types are
+  JWT and SAML: the value "isn't guaranteed to be correct, and is mutable over
+  time - never use it for authorization or to save data for a user". An email
+  counts as domain-verified (=xms_edov=) only when "it belongs to the tenant
+  where the user account resides and the tenant admin has done verification of
+  the domain", and "Facebook and SAML/WS-Fed accounts do not have verified
+  domains"
+  (https://learn.microsoft.com/en-us/entra/identity-platform/optional-claims-reference).
+
+* Fix
+
+  Platform =claude/saml-sso-domain-scope-wfo713=, on =3cc44ca266=:
+  - =39607bd06e= test(platform-api): SAML outside the org's verified domains
+    must be refused
+  - =e8a7f7dbc7= fix(platform-api): SAML email is an account key only in
+    verified domains
+  - =7a4945e945= test(platform-api): show what an out-of-domain SAML
+    assertion did
+
+  - =ah-auth=: =SsoEmailAuthority::from_verified_domains= answers =AccountKey=
+    or =BoundIdentityOnly=. It matches the address's domain exactly, folding
+    ASCII case only (=email_domain_is_one_of=). =manages_email= now uses the
+    same function, and an address with two =@= names no domain.
+    =resolve_sso_assertion= takes the authority and, before JIT, answers the
+    new =RejectOutsideVerifiedDomains= for a =BoundIdentityOnly= address that
+    is not an already-provisioned member.
+  - =complete_sso_login= reads the org's verified domains
+    (=org_verified_domains= rows with =verified_at= set, under the org's RLS
+    context) when =SsoIdentity::verified_domains_only= is set, which
+    =saml_acs= sets. Outside them it does not look the account up by email, so
+    only an identity this connection already bound to an active member signs
+    in. Anything else gets 403 "the asserted email is outside the
+    organization's verified domains".
+  - =oidc_callback= leaves the flag unset. Enterprise OIDC is unchanged.
+  - =ah-auth/SECURITY-AUDIT.md= records the rule.
+
+* Tests
+
+  In =platform/crates/ah-platform-api/tests/m15_sso_pg.rs=, on PostgreSQL with
+  forced RLS. Each test writes its own log under =/tmp/ah-m15-sso-tests=. An
+  org's connection manages one list of domains (=managed=) and the org has
+  verified another (=verified=). JIT is on.
+
+  - =saml_outside_verified_domains_cannot_sign_into_another_orgs_member=:
+    managed =attacker.test=, =victim.test=; verified =attacker.test=. The
+    assertion names =ceo@victim.test=, a viewer of their own company's org.
+    403, no session cookie, a body that does not name the account, and no
+    session, membership or identity for the victim.
+  - =saml_outside_verified_domains_cannot_create_an_account_at_an_unclaimed_address=:
+    the same org, plus a =victim.test= row whose proof never succeeded
+    (=verified_at= NULL). 403, no cookie, no user and no identity at the
+    address.
+  - =saml_outside_verified_domains_a_member_needs_an_identity_this_connection_bound=:
+    managed =contractor.test=, nothing verified. An active member the
+    connection never bound, who owns their own org: 403, no cookie, no
+    identity.
+  - =saml_outside_verified_domains_a_bound_identity_needs_an_active_membership=:
+    an identity bound while =contractor.test= was verified. The domain then
+    lapses and the membership is removed: 403, no cookie, not enrolled again.
+  - Controls. =saml_inside_a_verified_domain_provisions_and_signs_in=: a new
+    =acme.test= address is JIT-provisioned into an active membership, and an
+    existing =acme.test= account that is not a member signs in as itself.
+    =saml_identity_bound_before_keeps_signing_in_outside_verified_domains=:
+    the identity bound while the domain was verified keeps signing in after
+    it lapses.
+
+  =seed_saml_config= now records the fixture org's proof of =example.com=, so
+  the 9 existing tests keep exercising their own rule (JIT off, replay, 2FA
+  step-up, ...). Unit tests in =sso_config.rs= cover the exact match (subdomain,
+  suffix, trailing dot, U+0430 look-alike, two =@=, empty parts) and the
+  decision.
+
+* Evidence after the fix
+
+  Each run used =cargo test --locked= in =platform/= under =timeout=, with
+  =CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0=, rustc 1.97.0 from the container
+  (not the flake's pin), and a local PostgreSQL 16.15 as =DATABASE_URL=.
+  Durations include the build.
+
+  - Red at the base:
+    - =39607bd06e= (=3cc44ca266='s sources with the new tests),
+      =--test m15_sso_pg=: exit 101 in 53 s, 3 failed, 11 passed. The three
+      refusal tests got =200= where they expect =403=, and each response set a
+      session cookie. The 2 controls and the 9 existing tests passed.
+    - The tests of =7a4945e945= over the sources of =3cc44ca266= (the
+      working tree differed from =3cc44ca266= only in =m15_sso_pg.rs=),
+      =--test m15_sso_pg=: exit 101 in 53 s, 4 failed, 11 passed. Each
+      refusal test got =200=, where it expects =403=, with a session cookie.
+      What each log shows the assertion did:
+      - the other org's member: =status: authenticated= with =userId= equal
+        to the victim's own account id, 1 session for that account, 1
+        membership in the asserting org, 1 bound identity;
+      - the unclaimed address: =status: authenticated=, 1 account and 1
+        identity created at the address;
+      - the unbound member (who owns their own org, so the account is
+        privileged): =status: enrollment_required=, a pre-auth session at
+        the 2FA step-up, and the asserting connection's identity bound to
+        the account;
+      - the removed member: =status: authenticated= and enrolled again (1
+        active membership).
+      The 2 controls and the 9 existing tests passed.
+  - Green:
+    - =7a4945e945=, =--test m15_sso_pg=: exit 0 in 54 s, 15 passed.
+    - =e8a7f7dbc7=, =--test m15_sso_pg=: exit 0 in 19 s, 14 passed. The
+      two member cases were still one test there.
+    - =e8a7f7dbc7=, =-p ah-auth=: exit 0 in 19 s, 114 passed (lib), 0
+      doc-tests.
+    - =e8a7f7dbc7=, =-p ah-platform-api --lib=: exit 0 in 52 s, 803 passed.
+  - Falsifying mutation of =e8a7f7dbc7=, run once. It reads the connection's
+    =managed_domains= as if they were verified, which is the bug's own
+    premise:
+    #+begin_src diff
+    -        let verified_domains = org_verified_domains(state, &conn.org_id).await?;
+    +        let verified_domains = conn.managed_domains.clone();
+    #+end_src
+    =--test m15_sso_pg=: exit 101 in 58 s, 3 failed, 11 passed. The same
+    three refusal tests failed with =200= where they expect =403= (the two
+    member cases were still one test). The controls passed.
+  - Lint at =7a4945e945=: =cargo clippy --locked -p ah-auth -p ah-platform-api
+    --tests --all-targets --all-features --no-deps -- -D warnings=, the
+    workspace hook's flags over the two changed crates: exit 0 in 47 s.
+    =cargo fmt --check -p ah-auth -p ah-platform-api=: exit 0 in 2 s.
+  - =7a4945e945= changes only =m15_sso_pg.rs= after =e8a7f7dbc7=, so the
+    =ah-auth= and =--lib= results hold for it unchanged.
+
+* Remaining (not fixed here)
+
+  - Enterprise OIDC JIT: an OIDC assertion still creates an account at an
+    unclaimed address in a managed domain the org never verified, marked
+    verified on the IdP's own =email_verified= claim, which the org's IdP
+    controls. That is the second risk above, through OIDC. Its rule is
+    specified
+    ([[file:../platform/specs/Platform-Hosted-Front-Door-and-Identity.md][Platform-Hosted-Front-Door-and-Identity.md]]
+    § "Enterprise SSO"), so it is left for its owner: setting
+    =verified_domains_only= for OIDC would apply the same rule.
+  - Nothing writes =org_verified_domains= yet. Until ECP domain verification
+    (§1.1.3) feeds it, or an operator inserts rows, a SAML connection signs in
+    only identities it already bound: no new SAML account and no first SAML
+    sign-in anywhere.
+  - Bindings made before this fix keep signing in while their member is
+    active. Audit =user_identities= rows with =issuer LIKE 'sso:%'= whose
+    subject lies outside the issuing org's verified domains, together with the
+    memberships and the =email_verified= accounts SAML JIT created there.
+  - The match is exact. A subdomain of a verified domain, an IDNA U-label
+    and a trailing dot do not match. The ECP's normalization (A-label,
+    eTLD+1, delegated subdomains) would allow more. Until then the gate fails
+    closed.
+  - =save_sso_config= still accepts any =managed_domains=, and
+    =SsoRegistry::discover= and the stored =enforce_sso_for_managed_domains=
+    flag key on them. Neither is read by a production path today. Discovery
+    or enforcement wired to them must read the verified domains too.
+  - The share SSO gate (=share_sso_gate.rs=, rewritten by
+    =claude/sso-gate-email-verified-vm4x77= at =31479085=) reads the same
+    rows with its own query. One helper could serve both once that lands.
+  - For a privileged account the base gave the asserting org a pre-auth
+    session at the 2FA enrollment step. Whether that step lets the session
+    enroll a factor of its own, and so complete the sign-in, was not
+    checked. The fix refuses before any session.
+  - Not run here: the platform workspace's full suite (=just
+    test-platform=), the workspace-wide clippy and the prek hooks, the parent
+    workspace (no =ah-rest-server= build; its hosted SAML ACS is a fixture
+    that signs nobody in, =hosted_platform.rs:666=).
