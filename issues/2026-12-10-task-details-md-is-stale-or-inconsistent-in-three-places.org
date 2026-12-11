@@ -1,0 +1,73 @@
+#+TITLE: task-details.md is stale or inconsistent in three places
+# cspell:ignore lightbox
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =specs/Design-System/WebUI/task-details.md=; =webui/shared/src/components/task-details/TaskDetailsShell.tsx= (=RESIZE_KEY_STEP=, the Escape handler)
+  :spec: =specs/Design-System/WebUI/task-details.md= header, TDP-37, TDP-40
+  :kind: stale
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  Each item is a spec edit that can be ticked off on its own.
+
+  - [ ] *Stale metadata: story counts and the shell's path.*
+    =webui/app/src/stories/pages/TaskDetails.stories.tsx= exports 94 stories and
+    =TaskDetailsQuestions.stories.tsx= 25 (=git show ... | grep -cE '^export const [A-Z]'=).
+    All 44 + 6 ids listed in § 9.3 still exist; the other stories (for example =CardFork*=,
+    =Ring*=, =Account*=, =*MenuOpen=, =DefaultIPhone=) are not covered by the brief. The shell
+    is =webui/shared/src/components/task-details/TaskDetailsShell.tsx=; there is no such file
+    under =webui/app/src/components/task-details/=.
+
+  - [ ] *TDP-40's keyboard step is 16 px; every other spec and the code use 24 px.*
+    =export const RESIZE_KEY_STEP = 24;= (=webui/shared/src/components/task-details/TaskDetailsShell.tsx:374@70a2eb2cae=).
+
+  - [ ] *TDP-37's Escape layers leave out "restore a maximized sidebar".*
+    The code follows LSB-32: after the overlay case, =else if (props.expanded) { ... props.onExpandedChange?.(null); }=
+    (=TaskDetailsShell.tsx:640-650@70a2eb2cae=).
+
+  Severity: low. Spec text only; the code is right in each case.
+
+* Expected
+
+  - *Stale metadata* (=specs/Design-System/WebUI/task-details.md:8-10@70a2eb2cae=): the brief
+    owns "the 44 =Pages/TaskDetails= stories (and the 6 =Pages/TaskDetails/Questions=
+    stories)". Code path (=:32-33=): =components/task-details/TaskDetailsShell.tsx=.
+
+  - *TDP-40* (=task-details.md:269-270@70a2eb2cae=): "keyboard-resizable when focused (←/→ by
+    16 px)". =specs/Design-System/WebUI-Design-Brief.md:131-134@70a2eb2cae= (WUI-SH-4): "←/→
+    move it 24 px"; =specs/Design-System/WebUI/right-sidebar.md:360@70a2eb2cae= (RSB-45):
+    "arrows ±24 px". Fix: TDP-40 says 24 px.
+
+  - *TDP-37* (=task-details.md:256-259@70a2eb2cae=): Escape peels "lightbox → popup/menu → open
+    question form → a sidebar shown as a narrow-width overlay → nothing; it never collapses a
+    sidebar or switches the view."
+    =specs/Design-System/WebUI/left-sidebar.md:295-299@70a2eb2cae= (LSB-32): a maximized sidebar
+    — "Escape or a click on the toggle restores the normal width". Fix: TDP-37 adds "a
+    maximized sidebar" as the layer after the overlay.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Read the lines above at =70a2eb2cae=; the story counts come from grepping the exports at
+    =origin/agents=.
+  - Inferred from source, not exercised.
+
+* Related
+
+  - =issues/2026-12-10-task-details-md-sets-a-240px-left-sidebar-minimum-where-wui-sh-5-and-the-shell-use-220px.org=
+    (TDP-18, the other place where task-details.md disagrees with WUI-SH).
+
+* Confirmation
+
+  Not yet confirmed. No program run can demonstrate this: it is documentation
+  text the code has moved past. It is confirmed by an independent reader
+  re-checking the quotes in * Observed against the cited code at the current
+  tip, and closed by the edit to the document.

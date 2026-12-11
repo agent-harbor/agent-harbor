@@ -1,0 +1,71 @@
+#+TITLE: status-bar.md's keycap and panel rules contradict top-bar.md, the WebUI brief and POP-7
+# cspell:ignore keycap keycaps
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =specs/Design-System/WebUI/status-bar.md=, =specs/Design-System/WebUI/top-bar.md=, =specs/Design-System/WebUI-Design-Brief.md= (spec text); code =webui/app/src/components/layout/status-bar-shortcuts.tsx= (=<kbd class="kbd">=), =webui/app/src/app.css= (=.kbd=), =webui/app/src/components/layout/Footer.tsx= (panel width)
+  :spec: =specs/Design-System/WebUI/status-bar.md= STAT-5, STAT-19, STAT-20, STAT-29 (§ 4); =top-bar.md= TOP-67; =WebUI-Design-Brief.md= WUI-HF-2, WUI-HF-5a; =modals-and-popups.md= POP-7
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  Three pairs of rules disagree. All lines @70a2eb2cae.
+
+  1. *Hint key size and weight.*
+     - =status-bar.md:79-82= (STAT-5): the key "in mono 600 =--text-secondary= … at *12 px for both*";
+       =status-bar.md:236= (STAT-29, § 4): "keys mono 600". =WebUI-Design-Brief.md:341= (WUI-HF-2
+       table): "Status-bar shortcut keys *and* labels … *12 px* … key 600".
+     - =top-bar.md:85-87= (TOP-67): "every status-bar hint key [is] the one =.kbd= style: a 11 px mono
+       label on a tonal fill, no edge". =WebUI-Design-Brief.md:345= (WUI-HF-2 table): "=kbd= keycaps
+       *11 px* mono, 500".
+     - Code follows TOP-67: =<kbd class="kbd …">= (=webui/app/src/components/layout/status-bar-shortcuts.tsx:141=);
+       =.kbd= is =font-size: 0.6875rem; font-weight: 500=, a fill with no border
+       (=webui/app/src/app.css:2977-2994=).
+
+  2. *All shortcuts keycaps' edge.*
+     - =status-bar.md:171-175= (STAT-20): keys "as =kbd= keycaps (11 px mono, 16 px tall, 1 px border
+       at ≥ 3:1)".
+     - =top-bar.md:87= (TOP-67): "no edge"; =WebUI-Design-Brief.md:386-392= (WUI-HF-5a): "chips, tags,
+       badges and key caps are fills".
+     - Code: the panel rows use the same =.kbd= (=webui/app/src/components/layout/Footer.tsx:547=), no
+       border.
+
+  3. *All shortcuts panel width.*
+     - =status-bar.md:164-166= (STAT-19): "352 px wide".
+     - =modals-and-popups.md:94-95= (POP-7): "One width scale. 160, 256, 320, 448, 640 px".
+     - Code: =anchoredPopupPosition(anchor, 448, …)= (=Footer.tsx:122=), on the scale.
+
+  Severity: low. Spec text; the code follows one side, and a reviewer using
+  the other fails it.
+
+* Expected
+
+  One rule for each. The code and the later rules (TOP-67, WUI-HF-5a, POP-7) agree, so the
+  proposal is to change status-bar.md: hint keys are the 11 px / 500 =.kbd= fill (STAT-5, STAT-29
+  § 4 and the WUI-HF-2 status-bar row), STAT-20's keycaps have no border, and STAT-19's panel is
+  448 px. The operator decides.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Read the lines above at =70a2eb2cae=.
+  - Inferred from source, not measured.
+
+* Related
+
+  - =issues/2026-12-10-status-bar-md-still-describes-fixed-defects-and-uses-stat-29-twice.org=
+  - =specs/Design-System/WebUI/spec-audit.md:584-586= (STAT-19, STAT-20: PRD-side proposal).
+
+* Confirmation
+
+  Not yet confirmed. No program run can demonstrate this: two documents
+  disagree. It is confirmed by an independent reader re-checking the quotes
+  in * Observed and * Expected against both documents at the current tip, and
+  closed by the edit that makes them agree.

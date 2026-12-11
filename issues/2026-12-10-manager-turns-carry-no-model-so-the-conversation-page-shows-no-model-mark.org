@@ -1,0 +1,60 @@
+#+TITLE: Manager turns carry no model, so the conversation page shows no model mark
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/pages/home/home-page-vm.ts= (=feedTurn=), =webui/app/src/pages/home/types.ts= (=Turn=), =specs/REST-Service/API.md= (=Turn= schema)
+  :spec: =specs/Design-System/WebUI/home.md= HOME-13 (§ 2.3 Manager conversation)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  The conversation page draws its turns with the activity feed. The feed's turn type has a
+  =model= field for the mark: =ConversationTurnLike.model= "The model that wrote an agent turn (its
+  mark, FEED-11)" (=webui/app/src/lib/conversation-events.ts:27-28@70a2eb2cae=).
+
+  The home page never fills it. =feedTurn()= (=webui/app/src/pages/home/home-page-vm.ts:89-108@70a2eb2cae=)
+  copies =seq=, =author=, =text=, =at= and the fork link, and nothing else. The home =Turn= type has
+  no model (=webui/app/src/pages/home/types.ts:49-58=), and neither does the REST =Turn=
+  (=specs/REST-Service/API.md:7896-7907@70a2eb2cae=: =seq=, =author=, =text=, =at=, =forkSessionId=).
+  So no Manager turn shows a model mark.
+
+  Severity: medium. The operator cannot see which model answered a turn; the
+  feed's mark is built but never fed.
+
+* Expected
+
+  =specs/Design-System/WebUI/home.md:128-130@70a2eb2cae= (HOME-13): "The model that wrote a Manager
+  turn is a small avatar-like mark at the turn's top-right with the friendly name in its tooltip,
+  not a row or a text label of its own (operator, 2026-11-21)."
+
+  This needs the server to record the model per Manager turn and the =Turn= schema to carry it
+  (for example =model: string | null=), then =feedTurn= to pass it on.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =grep -n -i model webui/app/src/pages/home/types.ts= finds nothing; the only =model= lines in
+    =home-page-vm.ts= are the Advanced Launch =sendToModel= signal and the comment "v1 of the
+    conversations API takes no model" (=:396=).
+  - Inferred from source, not measured.
+
+* Related
+
+  - =issues/2026-12-10-the-model-mark-has-no-glyph-for-meta-mistral-deepseek-or-qwen-models.org= and
+    =issues/2026-12-10-the-model-marks-tooltip-omits-the-provider-and-never-shows-on-keyboard-focus.org=
+    (audit ah-ds-a: the mark itself).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea: a =home-page-vm= test whose stand-in conversation has a Manager turn with
+    =model: "claude-sonnet-4-5"=; expect the =ConversationTurnLike= it produces to carry the model,
+    and the =pages-home--conversation= story to show one model mark per Manager turn.

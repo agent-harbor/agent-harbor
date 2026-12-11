@@ -1,0 +1,65 @@
+#+TITLE: =ah review --multiplexer= refuses =ah=, one of the five values the spec lists
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/review/mod.rs= (=ReviewMultiplexer=), =crates/ah-cli/src/session_watch.rs= (=SessionWatchArgs::multiplexer=)
+  :spec: =specs/CLI/review.md= § "22) Review", OPTIONS =--multiplexer <TYPE>=, lines 170-173 @0abed1535a
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =ReviewCommonArgs::multiplexer= is =Option<ReviewMultiplexer>=, and the
+  =ReviewMultiplexer= value enum (=crates/ah-cli/src/review/mod.rs:136-146@0abed1535a=)
+  has only =Auto=, =Tmux=, =Zellij= and =Screen=. Its doc comment says the
+  native AH multiplexer is left out on purpose because "review execution
+  currently needs external backends with window/split APIs". So
+  =ah review codebase --multiplexer ah= is a clap usage error. The same enum
+  is the type of =ah session watch --multiplexer= (=session_watch.rs:43-45=),
+  which the loop uses to open reviewer panes.
+
+* Expected
+
+  =specs/CLI/review.md:170-173@0abed1535a=: "=--multiplexer <TYPE>=
+  Multiplexer for concurrent panes: auto, tmux, zellij, screen, or ah. When
+  omitted for concurrent review, ah auto-detects the active multiplexer
+  environment and falls back to tmux."
+
+  Either =ah= is accepted, or the spec drops it (and says why) as the code
+  comment does.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading at 0abed1535a; nothing was built or run.
+
+  #+begin_example
+  $ sed -n 131,146p crates/ah-cli/src/review/mod.rs
+  /// The general TUI multiplexer enum also includes the native AH multiplexer,
+  /// but review execution currently needs external backends with window/split
+  /// APIs.
+  #[derive(Clone, Debug, PartialEq, Eq, ValueEnum)]
+  pub enum ReviewMultiplexer {
+      Auto, Tmux, Zellij, Screen,   (doc comments elided)
+  }
+  #+end_example
+
+  No record in =issues/= mentions the review multiplexer values.
+
+* Related
+
+  - =specs/CLI/tui.md:10= lists =ah= for =ah tui --multiplexer=, where it is
+    supported.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah review codebase --multiplexer ah --dry-run= exits 2 with
+  "invalid value 'ah' for '--multiplexer <MULTIPLEXER>'".

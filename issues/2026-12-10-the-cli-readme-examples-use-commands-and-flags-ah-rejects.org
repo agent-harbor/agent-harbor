@@ -1,0 +1,67 @@
+#+TITLE: The CLI README's Examples use commands and flags =ah= rejects (=ah task --prompt=, =--runtime=, =ah attach=, =ah webui --local --rest=)
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/CLI/README.md= § Examples; =crates/ah-cli/src/task.rs= (=TaskCommands=, =TaskCreateArgs=), =crates/ah-cli/src/lib.rs= (=Commands=), =crates/ah-cli/src/webui.rs= (=WebuiArgs=)
+  :spec: =specs/CLI/README.md= § Examples, lines 215-286 @0abed1535a
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Read against the clap definitions at =0abed1535a=:
+
+  - =ah task --prompt … --repo . --agent openhands --runtime devcontainer --branch main --instances 2=
+    (README:219-227) and the two other =ah task --prompt …= examples
+    (README:231-246): =Commands::Task= takes a required subcommand
+    (=TaskCommands=, =crates/ah-cli/src/task.rs:350-367=: =create=, =get=,
+    =sessions=, …), so =ah task --prompt= is refused. Under =ah task create=,
+    =TaskCreateArgs= has no =--runtime= and takes the branch as the positional
+    =BRANCH=, not =--branch=; =--repo= is a top-level flag without =global = true=
+    (=lib.rs:355-356=), so it is refused after the subcommand.
+  - =ah attach my-repo/feature/auth-refactor --pane left= (README:258): there is
+    no top-level =attach= in =Commands=; attaching is =ah session attach=.
+  - =ah session audit <SESSION_ID> …= (README:264-273) is shown as a working
+    command; it is listed in =DOCUMENTED_BUT_UNIMPLEMENTED=
+    (=crates/ah-cli/tests/cli_doc_flag_parity.rs=, "Session audit log retrieval").
+  - =ah webui --local --port 8080 --rest http://127.0.0.1:8081= (README:285):
+    =WebuiArgs= (=crates/ah-cli/src/webui.rs:37-61=) has =--host=, =--port=,
+    =--open=, =--login-url= and the hidden =--gui-token=; =--local= and =--rest=
+    are refused. =specs/CLI/webui.md= documents no such flags either.
+
+  The =ah session list --status running --json=, =ah session logs … -f --tail 500=
+  and =ah tui --remote-server office-1 --multiplexer tmux= examples parse.
+
+* Expected
+
+  =specs/CLI/README.md:41@0abed1535a=: "Examples (shell fenced code) for common
+  workflows", and README:43: "The clap-derived help text in code MUST match the
+  synopsis and option descriptions captured here". An example in the overview
+  should be one the binary accepts, matching =specs/CLI/task.md:30=
+  (=ah task create [OPTIONS] [BRANCH_NAME]=) and =specs/CLI/webui.md=.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading: =git show origin/agents:crates/ah-cli/src/task.rs | sed -n '348,367p'=;
+  =git show origin/agents:crates/ah-cli/src/task.rs | grep -n 'long = "runtime"'= (none);
+  =git show origin/agents:crates/ah-cli/src/webui.rs | sed -n '35,61p'=.
+
+* Related
+
+  - =specs/CLI/webui.md:35-37= records that an earlier draft's =--remote-server=
+    never existed; the README example predates the same cleanup.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah task --prompt x --help=, =ah attach x=, =ah webui --local= each exit 2
+  with a clap usage error. A doc test could extract the README's bash blocks
+  and run each first line with =--help= appended.
