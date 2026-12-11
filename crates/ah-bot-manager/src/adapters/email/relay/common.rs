@@ -123,22 +123,50 @@ impl std::fmt::Debug for RelaySigningSecret {
     }
 }
 
+/// The shortest relay secret a relay starts with: the rule the deployment's
+/// own relay applies to its `AH_INBOUND_EMAIL_*` secrets
+/// (`ah_rest_server::inbound_email::relay::RelaySecrets::from_env_values`),
+/// so an install's secret is no weaker than the deployment's.
+///
+/// Only start-up applies it. A request is refused for an empty key alone
+/// ([`super::MailgunVerifier::verify`], [`super::SendgridVerifier::verify`],
+/// [`super::PostmarkAuth::verify`]), so an install whose shorter secret
+/// verifies genuine traffic today keeps working until it is validated.
+pub const RELAY_SECRET_MIN_LEN: usize = 16;
+
+/// Why `value` cannot be a relay secret, if it cannot: it is shorter than
+/// [`RELAY_SECRET_MIN_LEN`] bytes, or holds a byte that is not printable
+/// ASCII (a space or a control character included).
+pub(crate) fn relay_secret_rule_violation(value: &str) -> Option<&'static str> {
+    (value.len() < RELAY_SECRET_MIN_LEN || !value.bytes().all(|b| b.is_ascii_graphic()))
+        .then_some("must be at least 16 printable ASCII characters without spaces")
+}
+
 impl RelaySigningSecret {
-    /// Accept `value`, read from `field`, as `provider`'s signing key; an
+    /// Accept `value`, read from `field`, as `provider`'s signing key. An
     /// absent, empty or blank value is refused with
-    /// [`RelayConfigError::EmptySecret`]. A usable value is kept as given.
+    /// [`RelayConfigError::EmptySecret`], and one that breaks the
+    /// [`RELAY_SECRET_MIN_LEN`] rule with [`RelayConfigError::InvalidSecret`].
+    /// A usable value is kept as given.
     pub fn new(
         provider: RelayProvider,
         field: &'static str,
         value: Option<&str>,
     ) -> Result<Self, RelayConfigError> {
-        match value {
-            Some(value) if !value.trim().is_empty() => Ok(Self(Zeroizing::new(value.to_owned()))),
-            _ => Err(RelayConfigError::EmptySecret {
+        let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
+            return Err(RelayConfigError::EmptySecret {
                 provider: provider.name(),
                 field,
-            }),
+            });
+        };
+        if let Some(reason) = relay_secret_rule_violation(value) {
+            return Err(RelayConfigError::InvalidSecret {
+                provider: provider.name(),
+                field,
+                reason,
+            });
         }
+        Ok(Self(Zeroizing::new(value.to_owned())))
     }
 
     /// The key, for the provider's verifier.
@@ -546,11 +574,72 @@ mod tests {
         let postmark = RelayCredentials::from_install_metadata(&serde_json::json!({
             "relay_provider": "postmark",
             "postmark_basic_user": "ah-user",
-            "postmark_basic_password": "ah-pass",
+            "postmark_basic_password": "ah-pass-0123456789",
         }))
         .expect("configured");
         assert_eq!(postmark.provider(), RelayProvider::Postmark);
         assert!(!format!("{postmark:?}").contains("ah-pass"));
+    }
+
+    /// Start-up holds an install's secrets to the deployment relay's rule:
+    /// at least 16 printable ASCII characters without spaces.
+    #[test]
+    fn relay_credentials_refuse_short_or_non_printable_secrets_at_startup() {
+        for secret in [
+            "x",
+            "short-secret",
+            "0123456789abcde",
+            "0123456789 abcdef",
+            "0123456789abcdé",
+        ] {
+            let err = RelaySigningSecret::new(
+                RelayProvider::Mailgun,
+                RELAY_SIGNING_SECRET_FIELD,
+                Some(secret),
+            )
+            .expect_err("a weak secret must not start the relay");
+            assert!(
+                matches!(
+                    err,
+                    RelayConfigError::InvalidSecret {
+                        field: "relay_signing_secret",
+                        ..
+                    }
+                ),
+                "{secret:?}: {err:?}"
+            );
+            let text = err.to_string();
+            assert!(text.contains("16") && text.contains("Mailgun"), "{text}");
+            assert!(
+                !text.contains(secret),
+                "the error never quotes the value: {text}"
+            );
+        }
+        assert!(
+            RelaySigningSecret::new(
+                RelayProvider::Sendgrid,
+                RELAY_SIGNING_SECRET_FIELD,
+                Some("0123456789abcdef")
+            )
+            .is_ok(),
+            "16 printable characters are enough"
+        );
+        let err = RelayCredentials::from_install_metadata(&serde_json::json!({
+            "relay_provider": "postmark",
+            "postmark_basic_user": "ah-user",
+            "postmark_basic_password": "ah-pass",
+        }))
+        .expect_err("a short Postmark password must not start the relay");
+        assert!(
+            matches!(
+                err,
+                RelayConfigError::InvalidSecret {
+                    field: "postmark_basic_password",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
     }
 
     #[test]

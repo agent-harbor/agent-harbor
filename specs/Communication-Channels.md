@@ -744,8 +744,12 @@ providers add parsed copies), the raw message itself at most
 `max-message-bytes` (`413`). Audit records name the source
 (`adapter_key_id` `relay:mailgun` / `relay:sendgrid` / `relay:postmark`) and a
 random delivery id. Retries are not deduplicated at the door; login mail is
-single-use and the Email Channel deduplicates by `Message-ID`. These routes are
-separate from the Email Channel's per-install relay webhook.
+single-use and the Email Channel deduplicates by `Message-ID`. A Mailgun
+request's token is single-use here as well, in the deployment key's own share
+of the token store ([Inbound authentication](#inbound-authentication), "Mailgun
+tokens"): Mailgun's signature does not cover the body, so a captured request
+must not be replayed with another body and another `Message-ID`. These routes
+are separate from the Email Channel's per-install relay webhook.
 
 **IMAP source.** A self-hosted deployment can have the server poll one
 **dedicated catch-all mailbox** of its mail domain over IMAPS
@@ -855,6 +859,74 @@ Follow-ups are one-shot [Scheduled Tasks](Scheduled-Tasks.md) (the `at`
 trigger). The operator's interim tool, a per-request register of recipients
 with `sent` and `replies_read_until` marks read from the local mail store, is
 the usage pattern this replaces.
+
+#### Inbound authentication
+
+An Email Channel install in relay mode receives its inbound mail from
+SendGrid, Mailgun or Postmark as webhooks to
+`POST /api/v1/chat/email/relay-webhook/{secret}`, where `{secret}` is the
+install's `install_metadata.webhook_secret`. This per-install relay is
+separate from the deployment-level relay webhooks of the agent mailboxes.
+
+**Relay credentials.** `install_metadata.relay_provider` names the provider
+(`sendgrid`, `mailgun` or `postmark`). Its credentials are
+`relay_signing_secret`, the HMAC-SHA256 key of SendGrid and Mailgun requests,
+and `postmark_basic_user` and `postmark_basic_password`, the HTTP Basic
+credentials Postmark sends.
+
+- `relay_signing_secret` and `postmark_basic_password` are each at least 16
+  printable ASCII characters without spaces, the rule the deployment-level
+  relay secrets (`AH_INBOUND_EMAIL_MAILGUN_SIGNING_KEY` and the others)
+  follow.
+- `postmark_basic_user` is non-empty printable ASCII without spaces and
+  contains no `:`, which a Basic user-id cannot contain
+  ([RFC 7617 §2](https://www.rfc-editor.org/rfc/rfc7617#section-2)).
+- An install whose relay credentials are missing, empty or too short, or
+  unusable because its `relay_provider` is unknown, is refused with an error
+  that names the provider and the `install_metadata` field, never the value.
+- No request is authenticated against an empty key or empty Basic
+  credentials: with an empty `relay_signing_secret` every SendGrid and Mailgun
+  request is refused, and with an empty Postmark user or password
+  `Authorization: Basic Og==` (the encoding of `:`) is refused.
+
+**Mailgun tokens.** A Mailgun webhook signature is the HMAC-SHA256, keyed
+with the webhook signing key, of `timestamp + token` only; the form or
+multipart body of the request is not signed
+([Mailgun: Securing Webhooks](https://documentation.mailgun.com/docs/mailgun/user-manual/webhooks/securing-webhooks)).
+A captured signature would therefore authenticate any body, so each verified
+token is single-use:
+
+- a timestamp more than 300 seconds from the server clock, either way, is
+  refused, and so is an empty token or one longer than 256 bytes;
+- a verified token is remembered, with the SHA-256 of its request body, until
+  its timestamp leaves the ±300-second window; a second request with the same
+  token is refused as a replay, whether or not its body differs;
+- the tokens are kept separately per tenant, at most 10,000 live tokens each.
+  While a tenant's share is full, that tenant's new Mailgun requests are
+  refused (fail closed) until its tokens age out; other tenants are
+  unaffected.
+
+**Bound senders.** Mail from an address with an active user binding or
+project binding is dispatched to the agent only when it carries an aligned
+DKIM pass (`DkimResult::Pass`: a verifying signature whose `d=` is the From
+domain). From a bound address, unsigned mail (`None`), mail signed only by
+another domain (`Neutral`) and mail with a failing signature (`Fail`) is
+dropped (marked seen, not dispatched) and logged.
+
+An operator may opt specific addresses out of this rule for unsigned mail
+with `install_metadata.dkim_unsigned_opt_out`: a JSON array of exact
+addresses (`local@domain`, compared case-insensitively; no wildcards, display
+names, angle brackets or whitespace). For a listed address, `None` and
+`Neutral` mail is admitted and each admitted message is logged at warn level;
+`Fail` is never admitted. A malformed `dkim_unsigned_opt_out` (not an array,
+or an entry that is not a plain address) is ignored with a warning, so the
+strict rule applies.
+
+The same rule governs `/bind`, `/bind-project` and `/unbind`: only DKIM-pass
+mail can change a binding, except that `/unbind` is also accepted in mail the
+opt-out admits. Mail to an agent mailbox reaches an install only through the
+authentication gate of purpose dispatch above, which the opt-out does not
+relax.
 
 ### Voice Channel
 

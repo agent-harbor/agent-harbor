@@ -25,7 +25,8 @@ use zeroize::Zeroizing;
 
 use super::common::{
     POSTMARK_BASIC_PASSWORD_FIELD, POSTMARK_BASIC_USER_FIELD, RelayConfigError, RelayDelivery,
-    RelayParseError, RelayProvider, parsed_into_raw_email, split_recipients, validate_header_value,
+    RelayParseError, RelayProvider, parsed_into_raw_email, relay_secret_rule_violation,
+    split_recipients, validate_header_value,
 };
 use crate::adapters::email::client::RawEmail;
 
@@ -105,9 +106,11 @@ impl std::fmt::Debug for PostmarkCredentials {
 impl PostmarkCredentials {
     /// Accept `user` and `password` (an install's `postmark_basic_user` and
     /// `postmark_basic_password`) as the webhook's Basic credentials. An
-    /// empty or blank one is refused, since it would accept `Basic Og==`, and
-    /// so is a user containing `:`, which Basic authentication cannot carry
-    /// ([RFC 7617 §2](https://www.rfc-editor.org/rfc/rfc7617#section-2)).
+    /// empty or blank one is refused, since it would accept `Basic Og==`; so
+    /// is a user containing `:`, which Basic authentication cannot carry
+    /// ([RFC 7617 §2](https://www.rfc-editor.org/rfc/rfc7617#section-2)), or
+    /// one that is not printable ASCII, and a password that breaks the
+    /// [`super::common::RELAY_SECRET_MIN_LEN`] rule.
     pub fn new(user: &str, password: &str) -> Result<Self, RelayConfigError> {
         let provider = RelayProvider::Postmark.name();
         if user.trim().is_empty() {
@@ -127,6 +130,20 @@ impl PostmarkCredentials {
                 provider,
                 field: POSTMARK_BASIC_USER_FIELD,
                 reason: "contains `:`, which a Basic user cannot",
+            });
+        }
+        if !user.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(RelayConfigError::InvalidSecret {
+                provider,
+                field: POSTMARK_BASIC_USER_FIELD,
+                reason: "must be printable ASCII without spaces",
+            });
+        }
+        if let Some(reason) = relay_secret_rule_violation(password) {
+            return Err(RelayConfigError::InvalidSecret {
+                provider,
+                field: POSTMARK_BASIC_PASSWORD_FIELD,
+                reason,
             });
         }
         Ok(Self {
@@ -280,14 +297,25 @@ mod tests_unit {
             assert!(text.contains(field) && text.contains("Postmark"), "{text}");
         }
         assert!(matches!(
-            PostmarkCredentials::new("ah:user", "ah-pass"),
+            PostmarkCredentials::new("ah:user", "ah-pass-0123456789"),
             Err(RelayConfigError::InvalidSecret { .. })
         ));
-        let creds = PostmarkCredentials::new("ah-user", "ah-pass").expect("usable");
+        for (user, pass, field) in [
+            ("ah user", "ah-pass-0123456789", "postmark_basic_user"),
+            ("ah-user", "ah-pass", "postmark_basic_password"),
+            ("ah-user", "ah-pass 0123456789", "postmark_basic_password"),
+        ] {
+            let err = PostmarkCredentials::new(user, pass).expect_err("unusable credentials");
+            assert!(
+                matches!(err, RelayConfigError::InvalidSecret { field: f, .. } if f == field),
+                "{user:?}/{pass:?}: {err:?}"
+            );
+        }
+        let creds = PostmarkCredentials::new("ah-user", "ah-pass-0123456789").expect("usable");
         assert!(creds.verify("Basic Og==").is_err());
         let good = format!(
             "Basic {}",
-            base64::engine::general_purpose::STANDARD.encode("ah-user:ah-pass")
+            base64::engine::general_purpose::STANDARD.encode("ah-user:ah-pass-0123456789")
         );
         assert!(creds.verify(&good).is_ok());
         assert!(

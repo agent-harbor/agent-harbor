@@ -312,6 +312,21 @@ ECDSA Event Webhook signing must wrap the AH endpoint with a proxy
 that strips + re-signs (or extend the verifier with the operator's EC
 public key — out of scope for M3).
 
+`relay_signing_secret` (SendGrid, Mailgun) and `postmark_basic_password`
+must each be at least 16 printable ASCII characters without spaces,
+the rule the deployment-level relay secrets follow
+(`openssl rand -hex 32` satisfies it). `postmark_basic_user` must be
+non-empty printable ASCII without spaces and must not contain `:`
+(RFC 7617: a Basic user-id cannot). An install whose credentials are missing, empty or too
+short, or whose `relay_provider` is unknown, is refused with an error
+naming the provider and the `install_metadata` field, never the value;
+no request is authenticated against an empty key or empty Basic
+credentials. A Mailgun signature covers only `timestamp + token`, not
+the body, so each verified token is single-use: a second request with
+the same token is refused as a replay, as is a timestamp outside ±300
+seconds, and while a tenant holds 10,000 live tokens its new Mailgun
+requests are refused until they age out.
+
 ## 7. DMARC enforcement notes
 
 Two decisions are made separately for each inbound message.
@@ -320,12 +335,25 @@ Two decisions are made separately for each inbound message.
 message carries an aligned DKIM pass: a verifying signature whose
 `d=` is the From domain (`DkimResult::Pass`). Only such a message is
 looked up in `chat_user_bindings` or project bindings, and only such a
-message may run `/bind` or `/unbind`. A message that is unsigned,
-signed only by another domain (`Neutral`), or failing DKIM is
-unauthenticated: it reaches no binding and invokes no agent, whatever
-the domain's DMARC policy and whatever the install's override. The
-override below changes what happens to the message, never whether its
-sender is trusted.
+message may run `/bind`, `/bind-project` or `/unbind`. A message that
+is unsigned, signed only by another domain (`Neutral`), or failing
+DKIM is unauthenticated: it reaches no binding and invokes no agent,
+whatever the domain's DMARC policy and whatever the install's
+override; from a bound address it is dropped (marked seen, not
+dispatched) and logged. The override below changes what happens to the
+message, never whether its sender is trusted. The one exception is the
+opt-out that follows.
+
+**Unsigned-mail opt-out.** For a bound sender whose mail system does
+not sign, list its exact address in
+`install_metadata.dkim_unsigned_opt_out`: a JSON array of
+`local@domain` strings, compared case-insensitively (no wildcards,
+display names, angle brackets or whitespace). Unsigned and `Neutral`
+mail from a listed address is then treated as from that sender, and
+may run `/unbind` but not `/bind` or `/bind-project`; each such
+message is logged at WARN. `Fail` mail is never admitted. A malformed
+value (not an array, or an entry that is not a plain address) is
+ignored with a warning, and the strict rule above applies.
 
 **Disposition.** AH applies DMARC per the receiver-side semantics in
 RFC 7489:
@@ -343,7 +371,8 @@ RFC 7489:
   curl https://<ah-instance>/api/v1/chat/email/quarantine?tenant_id=<tenant-uuid>
   ```
 - **DKIM Fail, `Neutral` or unsigned, with DMARC `p=none` or no
-  record:** delivered as unauthenticated (no binding, no agent).
+  record:** delivered as unauthenticated (no binding, no agent),
+  except unsigned or `Neutral` mail the opt-out above admits.
 
 Per-tenant override on the install row:
 
