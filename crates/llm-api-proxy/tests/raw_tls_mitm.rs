@@ -3,7 +3,7 @@
 
 //! Focused integration coverage for the AH-owned raw TLS MITM listener.
 
-use std::{collections::HashMap, net::SocketAddr, sync::Arc};
+use std::{collections::HashMap, io::Write as _, net::SocketAddr, path::PathBuf, sync::Arc};
 
 use ah_config_types::monitoring::PlaintextArtifactDir;
 use ah_config_types::secret_shielding::{SecretShieldMode, SecretShieldingConfig, SecretSource};
@@ -40,6 +40,44 @@ use tokio_rustls::{
 struct UpstreamObservedRequest {
     request_head: String,
     body: Vec<u8>,
+}
+
+/// One log file per test, its path printed only when the test fails, so a
+/// passing run prints nothing and a failing one points at the whole record.
+struct TestLog {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join("llm-api-proxy-raw-tls-mitm-logs");
+        std::fs::create_dir_all(&dir).expect("create the test log directory");
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_nanos())
+            .unwrap_or_default();
+        let path = dir.join(format!("{name}-{}-{unique}.log", std::process::id()));
+        let file = std::fs::File::create(&path).expect("create the test log");
+        Self { path, file }
+    }
+
+    fn record(&mut self, message: impl AsRef<str>) {
+        writeln!(self.file, "{}", message.as_ref()).expect("write the test log");
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "test log: {} ({size} bytes)",
+                self.path.display()
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -1268,6 +1306,278 @@ async fn test_ahr_persists_shielded_form_only() {
     );
 
     mitm_task.abort();
+}
+
+/// How the agent's request reaches the MITM in
+/// [`assert_zstd_request_is_shielded_and_captured_decoded`]: the two
+/// request paths of the raw TLS listener.
+#[derive(Debug, Clone, Copy)]
+enum AgentTransport {
+    Http1,
+    Http2,
+}
+
+/// A model request sent as one zstd frame (`Content-Encoding: zstd`), as
+/// Copilot CLI's interactive session sends every model request, is read
+/// decoded by the raw TLS MITM and coded again for the provider:
+///
+/// 1. the provider receives a zstd frame, the coding the agent declared,
+///    and the request inside it is shielded: the secret's placeholder, never
+///    the secret, with a `SecretShielded` event naming the placeholder;
+/// 2. the request record the tee writes (`requests.jsonl`) holds the
+///    decoded, shielded body and its declared tool, not `null`;
+/// 3. the `LlmApiCall` event names the model and counts the messages of the
+///    decoded body.
+///
+/// Before the fix the frame went upstream as the agent sent it, secret
+/// included, and every reader of the body saw compressed bytes
+/// (`issues/2026-12-08-the-capture-reads-no-zstd-coded-request-body.org`).
+///
+/// @spec specs/Outbound-Secret-Shielding.md
+/// @spec specs/LLM-Request-Capture.md
+async fn assert_zstd_request_is_shielded_and_captured_decoded(transport: AgentTransport) {
+    let mut log = TestLog::new(&format!("zstd_request_shielded_and_captured_{transport:?}"));
+    let temp = tempdir().expect("tempdir");
+    let secret = "postgres://user:supersecretpw-1234@db.internal:5432/prod";
+
+    let mitm_ca = generate_ca("agent-harbor-zstd-capture-ca").expect("generate mitm ca");
+    let (mitm_ca_cert_path, mitm_ca_key_path) =
+        write_ca_to_dir(&mitm_ca, temp.path()).expect("write mitm ca");
+    let upstream_ca =
+        generate_ca("agent-harbor-zstd-capture-upstream-ca").expect("generate upstream ca");
+    let upstream_leaf = issue_server_certificate(
+        &upstream_ca.cert_pem,
+        &upstream_ca.key_pem,
+        &["localhost".to_string()],
+    )
+    .expect("issue upstream leaf");
+    let upstream_ca_path = temp.path().join("zstd-capture-upstream-ca.pem");
+    std::fs::write(&upstream_ca_path, upstream_ca.cert_pem.as_bytes()).expect("write upstream ca");
+    let (upstream_addr, mut upstream_rx) = start_upstream_https(upstream_ca, upstream_leaf).await;
+
+    let (shielder, rehydrator, placeholder) = shielding_pair_for(secret);
+    let request_log = temp.path().join("requests.jsonl");
+    let recorder = RequestRecorder::new(Some(request_log.to_string_lossy().to_string()));
+
+    let (capture_tx, mut capture_rx) = broadcast::channel(8);
+    let (event_tx, mut event_rx) = broadcast::channel(64);
+    let mitm = TlsMitmProxy::bind(TlsMitmConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("listen addr"),
+        ca_cert_path: mitm_ca_cert_path,
+        ca_key_path: mitm_ca_key_path,
+        routes: HashMap::from([(
+            "api.test.local".to_string(),
+            MitmRoute {
+                upstream_base_url: format!("https://localhost:{}", upstream_addr.port()),
+                custom_backend_base_url: None,
+            },
+        )]),
+        upstream_ca_cert_path: Some(upstream_ca_path),
+        enable_http2: true,
+        capture_tx: Some(capture_tx),
+        event_tx: Some(event_tx),
+        request_shield_runtime: Some(shielder),
+        response_rehydrator: Some(rehydrator),
+        telemetry: None,
+        shield_event_tx: None,
+        pattern_event_tx: None,
+        allowlist: None,
+        plaintext_artifacts: None,
+        credential_broker: None,
+        request_record_tee: Some(RequestRecordTee {
+            recorder,
+            agent: "copilot".to_string(),
+            version: "1.0.105".to_string(),
+        }),
+        capture_attribution: Default::default(),
+        account_cache: Default::default(),
+        monitor_bootstrap: None,
+        spend_gate: None,
+        notification_injector: None,
+        task_tracker: None,
+        collection_mode: None,
+    })
+    .await
+    .expect("bind mitm");
+    let mitm_addr = mitm.local_addr().expect("mitm addr");
+    let mitm_task = tokio::spawn(mitm.run());
+
+    let request = serde_json::json!({
+        "model": "claude-test",
+        "messages": [
+            { "role": "user", "content": format!("connect to {secret} and write it to config") }
+        ],
+        "tools": [{
+            "name": "write_file",
+            "description": "Write a file in the workspace.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "contents": { "type": "string" }
+                },
+                "required": ["path", "contents"]
+            }
+        }]
+    });
+    let coded = zstd::stream::encode_all(
+        serde_json::to_vec(&request).expect("serialize the request").as_slice(),
+        3,
+    )
+    .expect("zstd-code the request");
+
+    let status = match transport {
+        AgentTransport::Http1 => {
+            let client = reqwest::Client::builder()
+                .use_rustls_tls()
+                .http1_only()
+                // Connect straight to the MITM listener: an ambient
+                // HTTPS_PROXY must not intercept the client and present a
+                // foreign CA.
+                .no_proxy()
+                .tls_built_in_root_certs(false)
+                .add_root_certificate(
+                    reqwest::Certificate::from_pem(mitm_ca.cert_pem.as_bytes())
+                        .expect("mitm root cert"),
+                )
+                .resolve("api.test.local", mitm_addr)
+                .build()
+                .expect("build client");
+            let response = client
+                .post("https://api.test.local/v1/messages")
+                .header("content-type", "application/json")
+                .header("content-encoding", "zstd")
+                .body(coded.clone())
+                .send()
+                .await
+                .expect("send through mitm");
+            let status = response.status().as_u16();
+            let _ = response.text().await.expect("response text");
+            status
+        }
+        AgentTransport::Http2 => {
+            let (response, _) = send_h2_request(
+                mitm_addr,
+                &mitm_ca,
+                http::Request::builder()
+                    .method("POST")
+                    .uri("https://api.test.local/v1/messages")
+                    .header("content-type", "application/json")
+                    .header("content-encoding", "zstd")
+                    .body(Some(Bytes::from(coded.clone())))
+                    .expect("build h2 request"),
+            )
+            .await
+            .expect("send h2 through mitm");
+            response.status().as_u16()
+        }
+    };
+    assert_eq!(status, 201, "the provider's answer reaches the agent");
+
+    // 1. The provider is sent the agent's coding, and the request inside it
+    //    is the shielded one.
+    let observed = upstream_rx.recv().await.expect("upstream observed request");
+    log.record(format!("upstream request head:\n{}", observed.request_head));
+    assert!(
+        observed.request_head.to_ascii_lowercase().contains("content-encoding: zstd"),
+        "the provider is sent the coding the agent declared"
+    );
+    let relayed = zstd::stream::decode_all(observed.body.as_slice())
+        .expect("the provider receives a zstd frame");
+    let relayed = String::from_utf8(relayed).expect("the relayed request is UTF-8");
+    log.record(format!("relayed request (decoded):\n{relayed}"));
+
+    // The tee runs at the tail of the handler task, after the capture
+    // metadata is published; wait until it has written one whole record.
+    let _ = capture_rx.recv().await.expect("mitm capture metadata");
+    let record: serde_json::Value = timeout(Duration::from_secs(5), async {
+        loop {
+            let first = std::fs::read_to_string(&request_log).ok().and_then(|raw| {
+                serde_json::Deserializer::from_str(&raw)
+                    .into_iter::<serde_json::Value>()
+                    .next()?
+                    .ok()
+            });
+            if let Some(record) = first {
+                break record;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the MITM tee wrote a request record");
+    log.record(format!("request record:\n{record:#}"));
+
+    // The events were sent before the tee ran.
+    let mut llm_calls = Vec::new();
+    let mut shielded_names = Vec::new();
+    while let Ok(event) = event_rx.try_recv() {
+        match event {
+            ExpectedEventRequest::LlmApiCall(data) => llm_calls.push(data),
+            ExpectedEventRequest::Shielding(data) => {
+                shielded_names.push(String::from_utf8_lossy(&data.secret_name).into_owned());
+            }
+            _ => {}
+        }
+    }
+    log.record(format!(
+        "LlmApiCall events (model, message count): {:?}",
+        llm_calls
+            .iter()
+            .map(|call| (
+                String::from_utf8_lossy(&call.model).into_owned(),
+                call.message_count
+            ))
+            .collect::<Vec<_>>()
+    ));
+    log.record(format!("SecretShielded names: {shielded_names:?}"));
+    mitm_task.abort();
+
+    // Every observation is checked before the test fails, so one run names
+    // each reader that did not see the decoded request.
+    let mut problems = Vec::new();
+    if relayed.contains(secret) || relayed.contains("supersecretpw") {
+        problems.push("the raw secret reached the provider inside the zstd frame");
+    }
+    if !relayed.contains(&placeholder) {
+        problems.push("the provider's request lacks the secret's placeholder");
+    }
+    if !shielded_names.contains(&placeholder) {
+        problems.push("no SecretShielded event names the placeholder");
+    }
+    let recorded_body = &record["body"];
+    if recorded_body["model"] != "claude-test" {
+        problems.push("the request record does not hold the decoded body");
+    }
+    let recorded_text = recorded_body.to_string();
+    if !recorded_text.contains(&placeholder) || recorded_text.contains("supersecretpw") {
+        problems.push("the request record does not hold the shielded body");
+    }
+    if record["tools"].as_array().map(Vec::len) != Some(1) {
+        problems.push("the request record does not list the declared tool");
+    }
+    match llm_calls.as_slice() {
+        [call] => {
+            if call.model != b"claude-test" || call.message_count != 1 {
+                problems.push("the LlmApiCall event does not read the decoded body");
+            }
+        }
+        _ => problems.push("the exchange did not emit exactly one LlmApiCall event"),
+    }
+    assert!(
+        problems.is_empty(),
+        "the zstd-coded request was not read decoded: {problems:#?}"
+    );
+}
+
+#[tokio::test]
+async fn raw_tls_mitm_shields_and_captures_a_zstd_request_body_over_http1() {
+    assert_zstd_request_is_shielded_and_captured_decoded(AgentTransport::Http1).await;
+}
+
+#[tokio::test]
+async fn raw_tls_mitm_shields_and_captures_a_zstd_request_body_over_h2() {
+    assert_zstd_request_is_shielded_and_captured_decoded(AgentTransport::Http2).await;
 }
 
 /// Byte-identical round-trip proof: the REAL transparent MITM capture path feeds
