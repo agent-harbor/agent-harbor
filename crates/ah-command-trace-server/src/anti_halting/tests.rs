@@ -2033,6 +2033,75 @@ fn test_a_progressing_command_is_extended_beyond_its_maximum_extensions() {
     assert_extended_past_the_maximum(&monitor, &run, &events, &log);
 }
 
+/// A scripted command tree for the `AAH-AREQ3` tests over a
+/// [`ah_hang_diag::MockBackend`]: it writes one 4 KiB chunk every 50 ms, by
+/// the wall clock, from its creation until [`Self::stop`], and nothing after.
+#[derive(Clone)]
+struct SteadyWriter {
+    started: Instant,
+    stopped: Arc<std::sync::Mutex<Option<Instant>>>,
+}
+
+impl SteadyWriter {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            stopped: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    /// The tree stops working: later samples read what it had written.
+    fn stop(&self) {
+        let mut stopped = self.stopped.lock().unwrap_or_else(|p| p.into_inner());
+        stopped.get_or_insert_with(Instant::now);
+    }
+}
+
+impl ah_hang_diag::progress::ProgressSampler for SteadyWriter {
+    fn sample(
+        &self,
+        _pid: u32,
+    ) -> Result<ah_hang_diag::progress::ProgressSample, ah_hang_diag::progress::SamplerError> {
+        let until =
+            (*self.stopped.lock().unwrap_or_else(|p| p.into_inner())).unwrap_or_else(Instant::now);
+        let chunks = until.saturating_duration_since(self.started).as_millis() / 50;
+        Ok(ah_hang_diag::progress::ProgressSample::builder()
+            .io_bytes(4096 * u64::try_from(chunks).unwrap_or(u64::MAX))
+            .build())
+    }
+}
+
+/// A monitor of the scripted command `pid`, whose tree `writer` samples and
+/// whose ladder levels find nothing confident, already past its first
+/// deadline.
+fn scripted_monitor(
+    pid: u32,
+    writer: &SteadyWriter,
+    config: AntiHaltingConfig,
+) -> (
+    AntiHaltingMonitor,
+    tokio::sync::mpsc::UnboundedReceiver<ah_hang_diag::LadderEvent>,
+) {
+    use ah_hang_diag::{EngineConfig, HangDiagnosticEngine, MockBackend};
+
+    let backend = MockBackend::new()
+        .with_process(pid, 1, "cargo")
+        .with_progress_sampler(writer.clone());
+    let engine = Arc::new(HangDiagnosticEngine::new(
+        Arc::new(backend),
+        EngineConfig::default(),
+    ));
+    let (forwarder, mut ladder) = LadderEventForwarder::channel();
+    let mut monitor = AntiHaltingMonitor::with_engine(config, engine);
+    monitor.set_event_emitter(Arc::new(forwarder));
+    monitor
+        .start_command(pid, "cargo build --release > build.log 2>&1")
+        .expect("start");
+    drain_ladder(&mut ladder);
+    std::thread::sleep(Duration::from_millis(250));
+    (monitor, ladder)
+}
+
 /// [`test_a_progressing_command_is_extended_beyond_its_maximum_extensions`]
 /// over a scripted engine, so that it holds on every host: the command's
 /// tree writes 4 KiB every 50 ms by the wall clock, and the ladder levels
@@ -2041,42 +2110,15 @@ fn test_a_progressing_command_is_extended_beyond_its_maximum_extensions() {
 /// monitor's own rule wherever that sampler cannot.
 #[test]
 fn test_a_progressing_command_is_extended_beyond_its_maximum_extensions_scripted() {
-    use ah_hang_diag::progress::{ProgressSample, ProgressSampler, SamplerError};
-    use ah_hang_diag::{EngineConfig, HangDiagnosticEngine, MockBackend};
-
-    /// A tree that writes one 4 KiB chunk every 50 ms since it started.
-    struct SteadyWriter(Instant);
-
-    impl ProgressSampler for SteadyWriter {
-        fn sample(&self, _pid: u32) -> Result<ProgressSample, SamplerError> {
-            let chunks = self.0.elapsed().as_millis() / 50;
-            Ok(ProgressSample::builder()
-                .io_bytes(4096 * u64::try_from(chunks).unwrap_or(u64::MAX))
-                .build())
-        }
-    }
-
-    const PID: u32 = 4_000_777;
     let mut log = TestLog::new(
         "test_a_progressing_command_is_extended_beyond_its_maximum_extensions_scripted",
     );
-    let backend = MockBackend::new()
-        .with_process(PID, 1, "cargo")
-        .with_progress_sampler(SteadyWriter(Instant::now()));
-    let engine = Arc::new(HangDiagnosticEngine::new(
-        Arc::new(backend),
-        EngineConfig::default(),
-    ));
     let evidence = tempfile::tempdir().expect("evidence dir");
-    let (forwarder, mut ladder) = LadderEventForwarder::channel();
-    let mut monitor =
-        AntiHaltingMonitor::with_engine(one_extension_config(evidence.path()), engine);
-    monitor.set_event_emitter(Arc::new(forwarder));
-    monitor
-        .start_command(PID, "cargo build --release > build.log 2>&1")
-        .expect("start");
-    drain_ladder(&mut ladder);
-    std::thread::sleep(Duration::from_millis(250));
+    let (mut monitor, mut ladder) = scripted_monitor(
+        4_000_777,
+        &SteadyWriter::new(),
+        one_extension_config(evidence.path()),
+    );
 
     let run = check_through_deadlines(
         &mut monitor,
@@ -2089,67 +2131,186 @@ fn test_a_progressing_command_is_extended_beyond_its_maximum_extensions_scripted
     assert_extended_past_the_maximum(&monitor, &run, &events, &log);
 }
 
-/// The control for
-/// [`test_a_progressing_command_is_extended_beyond_its_maximum_extensions`]:
-/// a command that makes no progress is still concluded once its extensions
-/// are used up, and its bundle says how many it was granted.
-#[test]
-fn test_a_stalled_command_is_concluded_once_its_extensions_are_used() {
-    use ah_hang_diag::HangEvidenceBundle;
-    use ah_hang_diag_fixtures::{FixtureCommand, FixtureStdin};
-
-    let mut log = TestLog::new("test_a_stalled_command_is_concluded_once_its_extensions_are_used");
-    // Blocks forever in a read of a pipe whose write end it holds and never
-    // writes.
-    let fixture = FixtureCommand::new("hang_pipe_read")
-        .stdin(FixtureStdin::Null)
-        .spawn_ready(Duration::from_secs(15))
-        .unwrap_or_else(|error| panic!("fixture: {error} ({log})"));
-    let evidence = tempfile::tempdir().expect("evidence dir");
-    let (mut monitor, mut ladder) = monitor_with_ladder(one_extension_config(evidence.path()));
-    monitor.start_command(fixture.pid(), "./wait-for-peer").expect("start");
-    // A command that never progresses earns no extension, so its one
-    // extension is marked as used rather than earned.
-    monitor.use_up_timeout_extensions();
-    drain_ladder(&mut ladder);
-    std::thread::sleep(Duration::from_millis(250));
-
-    let results = check_until_decided(&mut monitor, Duration::from_secs(30));
-    let events = drain_ladder(&mut ladder);
-    log.line(format!("results: {results:#?}\nladder: {events:#?}"));
-
+/// Drive a command that works through its first deadline and then stops:
+/// check until it is extended once (and not concluded), call `stop_working`,
+/// then check until its stall is concluded. The deadlines in between may
+/// still extend it, while the progress window covers the last of its work.
+/// Asserts the conclusion — one `stall.concluded`, a persisted bundle that
+/// says how many extensions the command was granted — and returns that
+/// bundle.
+fn extend_then_conclude(
+    monitor: &mut AntiHaltingMonitor,
+    ladder: &mut tokio::sync::mpsc::UnboundedReceiver<ah_hang_diag::LadderEvent>,
+    stop_working: impl FnOnce(),
+    log: &mut TestLog,
+) -> ah_hang_diag::HangEvidenceBundle {
+    let working = check_through_deadlines(monitor, 1, Duration::from_secs(60), log);
     assert!(
-        results
-            .iter()
-            .all(|result| !matches!(result.action, HangAction::ExtendDeadline(_))),
-        "a command that is not progressing is not extended: {log}"
+        working.extended == 1 && working.results.iter().all(|r| r.conclusion.is_none()),
+        "the command was extended while it worked (deadlines {}, extensions {}): {log}",
+        working.diagnosed,
+        working.extended
     );
-    let decided = results.last().unwrap_or_else(|| panic!("nothing decided: {log}"));
-    assert_eq!(decided.action, HangAction::Kill, "{log}");
-    let conclusion = decided
-        .conclusion
-        .clone()
-        .unwrap_or_else(|| panic!("the stall was concluded: {log}"));
+
+    stop_working();
+    log.line("--- the command stopped working");
+    let mut extensions = working.extended;
+    let until = Instant::now() + Duration::from_secs(60);
+    let conclusion = loop {
+        assert!(
+            Instant::now() < until,
+            "a command that stopped working is concluded within 60 s (extensions {extensions}): \
+             {log}"
+        );
+        if let Some(result) = monitor.check_hang_conditions().expect("check") {
+            log.line(format!(
+                "after stopping, extension {extensions}: {result:#?}"
+            ));
+            if matches!(result.action, HangAction::ExtendDeadline(_)) {
+                extensions += 1;
+            }
+            if let Some(conclusion) = result.conclusion {
+                assert_eq!(result.action, HangAction::Kill, "{log}");
+                break conclusion;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let events = drain_ladder(ladder);
+    log.line(format!("ladder: {events:#?}"));
     assert_eq!(
         events.iter().filter(|event| event.is_conclusion()).count(),
         1,
         "exactly one conclusion: {log}"
     );
+
     let path = conclusion
         .bundle_path
         .clone()
         .unwrap_or_else(|| panic!("the bundle was persisted: {log}"));
     let raw = std::fs::read_to_string(&path).expect("read the bundle");
     log.line(format!("bundle {}:\n{raw}", path.display()));
-    let bundle: HangEvidenceBundle = serde_json::from_str(&raw).expect("parse the bundle");
+    let bundle: ah_hang_diag::HangEvidenceBundle =
+        serde_json::from_str(&raw).expect("parse the bundle");
+    let granted = format!("deadline extended {extensions} time(s)");
     assert!(
-        bundle
-            .classification
-            .evidence
-            .iter()
-            .any(|line| line.starts_with("deadline extended 1 time(s)")),
-        "the bundle says how many extensions the command was granted: {:?} {log}",
+        bundle.classification.evidence.iter().any(|line| line.starts_with(&granted)),
+        "the bundle says the command was granted {extensions} extension(s): {:?} {log}",
         bundle.classification.evidence
+    );
+    bundle
+}
+
+/// The control for
+/// [`test_a_progressing_command_is_extended_beyond_its_maximum_extensions`]:
+/// a command that works through its one extension and then stops working is
+/// concluded, and its bundle says how many extensions it was granted.
+///
+/// The command is a real process tree: a shell runs `progress_tmpfs_write`
+/// in the background and waits to be released; released, it kills the
+/// writer and becomes (`exec`, the same pid) `hang_pipe_read`, which blocks
+/// forever in a read of a pipe nobody writes. The release is a file the
+/// shell polls for, so the test never blocks on the shell.
+#[cfg(unix)]
+#[test]
+fn test_a_command_that_stops_working_is_concluded_once_its_extensions_are_used() {
+    use ah_hang_diag_fixtures::fixture_binary_path;
+    use ah_test_process_tree::ProcessTree;
+
+    const SCRIPT: &str = r#""$1" & writer=$!
+while [ ! -e "$3" ]; do sleep 0.05; done
+kill "$writer"; wait "$writer"
+exec "$2""#;
+
+    let test = "test_a_command_that_stops_working_is_concluded_once_its_extensions_are_used";
+    let mut log = TestLog::new(test);
+    let fixture = |name: &str| {
+        fixture_binary_path(name).unwrap_or_else(|| {
+            panic!("fixture {name} is built (cargo build -p ah-hang-diag-fixtures)")
+        })
+    };
+    let scratch = tempfile::tempdir().expect("scratch dir");
+    let release = scratch.path().join("release");
+    let mut tree = ProcessTree::new(test);
+    let pid = tree
+        .spawn(
+            Command::new("sh")
+                .arg("-c")
+                .arg(SCRIPT)
+                .arg("sh")
+                .arg(fixture("progress_tmpfs_write"))
+                .arg(fixture("hang_pipe_read"))
+                .arg(&release)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        )
+        .expect("spawn the command's tree")
+        .id();
+    let evidence = tempfile::tempdir().expect("evidence dir");
+    let (mut monitor, mut ladder) = monitor_with_ladder(one_extension_config(evidence.path()));
+    monitor.start_command(pid, "cargo build && ./wait-for-peer").expect("start");
+    drain_ladder(&mut ladder);
+    std::thread::sleep(Duration::from_millis(250));
+
+    let bundle = extend_then_conclude(
+        &mut monitor,
+        &mut ladder,
+        || {
+            File::create(&release).expect("release the shell");
+        },
+        &mut log,
+    );
+    assert_eq!(bundle.pid, pid, "{log}");
+}
+
+/// [`test_a_command_that_stops_working_is_concluded_once_its_extensions_are_used`]
+/// over a scripted engine, so that it holds on every host.
+#[test]
+fn test_a_command_that_stops_working_is_concluded_once_its_extensions_are_used_scripted() {
+    let mut log = TestLog::new(
+        "test_a_command_that_stops_working_is_concluded_once_its_extensions_are_used_scripted",
+    );
+    let writer = SteadyWriter::new();
+    let evidence = tempfile::tempdir().expect("evidence dir");
+    let (mut monitor, mut ladder) =
+        scripted_monitor(4_000_778, &writer, one_extension_config(evidence.path()));
+    extend_then_conclude(&mut monitor, &mut ladder, || writer.stop(), &mut log);
+}
+
+/// `max_timeout_extensions = 0` turns timeout extensions off: a command
+/// past its deadline is diagnosed without regard to progress and concluded,
+/// however hard it works. That is what an operator setting 0 asks for, and
+/// the one case in which `AAH-AREQ3`'s full-ladder extensions do not apply.
+#[test]
+fn test_zero_max_timeout_extensions_turns_extensions_off() {
+    let mut log = TestLog::new("test_zero_max_timeout_extensions_turns_extensions_off");
+    let evidence = tempfile::tempdir().expect("evidence dir");
+    let (mut monitor, mut ladder) = scripted_monitor(
+        4_000_779,
+        &SteadyWriter::new(),
+        one_extension_config(evidence.path()).with_max_timeout_extensions(0),
+    );
+
+    let results = check_until_decided(&mut monitor, Duration::from_secs(30));
+    let events = drain_ladder(&mut ladder);
+    log.line(format!("results: {results:#?}\nladder: {events:#?}"));
+    assert!(
+        results
+            .iter()
+            .all(|result| !matches!(result.action, HangAction::ExtendDeadline(_))),
+        "with extensions off, a working command is not extended: {log}"
+    );
+    let decided = results.last().unwrap_or_else(|| panic!("nothing decided: {log}"));
+    assert_eq!(decided.action, HangAction::Kill, "{log}");
+    assert!(
+        decided.conclusion.is_some(),
+        "the command was concluded: {log}"
+    );
+    assert_eq!(
+        events.iter().filter(|event| event.is_conclusion()).count(),
+        1,
+        "{log}"
     );
 }
 
