@@ -47,6 +47,70 @@ pub const PERSONAL_VAULT_ID_PREFIX: &str = "personal:";
 /// installs and pushes nothing for the vault (`vault/format-2-seen.json`).
 const FORMAT_2_SEEN_FILE: &str = "format-2-seen.json";
 
+/// Whether a joining device refuses an enrollment grant that carries no
+/// format marker ([`crate::EnrollmentGrant::format_marker`]): one from an
+/// approving device of an earlier release, or one a relay stripped. With the
+/// marker, a device joining a migrated vault starts migrated whatever the
+/// relay serves its first pass; a relay that strips it from a grant that
+/// need not carry one keeps the joining device in format 1 until the relay
+/// serves it a format-2 copy (`specs/Platform-Login-and-Credential-Sync.md`
+/// § "Object binding", "A new device's first pass"). On, as the landing
+/// review recommends; the operator's ruling on that open decision may turn
+/// it off, which lets devices of earlier releases approve again.
+pub const ENROLLMENT_FORMAT_MARKER_REQUIRED: bool = true;
+
+/// The associated-data domain of an enrollment grant's format marker.
+const GRANT_MARKER_DOMAIN: &[u8] = b"AH/vault/enrollment-format-marker/v1";
+/// The plaintext of a grant's format marker for a vault in format 1.
+const GRANT_MARKER_FORMAT_1: u8 = 1;
+/// The plaintext of a grant's format marker for a vault in format 2.
+const GRANT_MARKER_FORMAT_2: u8 = 2;
+
+/// The associated data of the format marker sealed into the grant for
+/// `device_id` of the vault `vault_id`: the domain, then each id length
+/// prefixed (u64, big endian).
+fn grant_marker_ad(vault_id: &str, device_id: &str) -> Vec<u8> {
+    let mut ad =
+        Vec::with_capacity(GRANT_MARKER_DOMAIN.len() + 16 + vault_id.len() + device_id.len());
+    ad.extend_from_slice(GRANT_MARKER_DOMAIN);
+    for part in [vault_id.as_bytes(), device_id.as_bytes()] {
+        ad.extend_from_slice(&(part.len() as u64).to_be_bytes());
+        ad.extend_from_slice(part);
+    }
+    ad
+}
+
+/// Open the format marker of a grant for `device_id` of the vault
+/// `vault_id` under `umk`: whether the approving device had migrated the
+/// vault. A marker that does not open (made for another device or vault,
+/// or altered) or names no known format is
+/// [`VaultError::Malformed`]: the grant is refused.
+pub(super) fn open_grant_format_marker(
+    umk: &SymmetricKey,
+    vault_id: &str,
+    device_id: &str,
+    marker_hex: &str,
+) -> Result<bool> {
+    let blob = crate::hex::decode(marker_hex)
+        .map_err(|_| VaultError::Malformed("the enrollment grant's format marker is not hex"))?;
+    let plaintext = Zeroizing::new(
+        ah_vault_crypto::aead::open(umk, &blob, &grant_marker_ad(vault_id, device_id)).map_err(
+            |_| {
+                VaultError::Malformed(
+                    "the enrollment grant's format marker does not open for this device and vault",
+                )
+            },
+        )?,
+    );
+    match plaintext.as_slice() {
+        [GRANT_MARKER_FORMAT_1] => Ok(false),
+        [GRANT_MARKER_FORMAT_2] => Ok(true),
+        _ => Err(VaultError::Malformed(
+            "the enrollment grant's format marker names no known format",
+        )),
+    }
+}
+
 /// The file, beside the ledger, that names the personal objects whose content
 /// at rest a relay served ([`Vault::relay_content`]). Never synced.
 const RELAY_CONTENT_FILE: &str = "relay-content.json";
@@ -593,6 +657,46 @@ impl Vault {
             })
             .map(|(id, _)| id)
             .collect())
+    }
+
+    /// The format marker this approving device seals into the enrollment
+    /// grant for `device_id` ([`crate::EnrollmentGrant::format_marker`]), hex:
+    /// format 1 on a vault this device has not migrated, and format 2
+    /// otherwise: the step running, a marker missing beside a format-2 object
+    /// at rest, or a markers file that cannot be read count as migrated (the
+    /// grant fails closed). Requires an unlocked session.
+    pub(super) fn seal_grant_format_marker(&mut self, device_id: &str) -> Result<String> {
+        let umk = self.unlocked()?.umk.clone();
+        let vault_id = self.object_vault_id()?;
+        let format = if self.verdict_under(&umk, &vault_id)? == MarkerVerdict::NotMigrated {
+            GRANT_MARKER_FORMAT_1
+        } else {
+            GRANT_MARKER_FORMAT_2
+        };
+        let blob = ah_vault_crypto::aead::seal(
+            ah_vault_crypto::aead::AeadAlg::XChaCha20Poly1305,
+            &umk,
+            &[format],
+            &grant_marker_ad(&vault_id, device_id),
+        )?;
+        Ok(crate::hex::encode(&blob))
+    }
+
+    /// Start a device that joined a migrated vault migrated: write the
+    /// vault's completed marker under `umk`, so its first pass refuses every
+    /// format-1 copy. Called by the join once the vault's files are written.
+    pub(super) fn start_migrated_from_grant(&self, umk: &SymmetricKey) -> Result<()> {
+        let vault_id = self.object_vault_id()?;
+        let verdict = self.verdict_under(umk, &vault_id)?;
+        if verdict == MarkerVerdict::Migrated {
+            return Ok(());
+        }
+        if verdict == MarkerVerdict::Invalid {
+            return Err(VaultError::Malformed(
+                "the format markers file cannot be read, and is not overwritten",
+            ));
+        }
+        self.write_format_marker(umk, &vault_id, MigrationStep::Complete, verdict)
     }
 
     /// The personal objects whose content at rest came from a relay: a copy a

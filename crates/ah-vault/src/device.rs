@@ -797,6 +797,17 @@ pub struct EnrollmentGrant {
     pub wrapped_ed25519_seed: Vec<u8>,
     /// The roster after the approval (it includes the joiner).
     pub roster: DeviceRoster,
+    /// The approving device's format for the vault, sealed for this joiner
+    /// (hex): format 1, or format 2 on a vault the approving device migrated,
+    /// under the UMK with the vault id and the joining device's id in its
+    /// associated data, so the relay that carries the grant can neither
+    /// forge it nor move it to another grant. A joiner that reads format 2
+    /// starts migrated, whatever the relay serves its first pass
+    /// ([`crate::Vault::join_with_grant`]). `None` in a grant from an
+    /// earlier release, which a joiner refuses while
+    /// [`crate::ENROLLMENT_FORMAT_MARKER_REQUIRED`] is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_marker: Option<String>,
 }
 
 /// The `format` tag of an [`EnrollmentGrant`].

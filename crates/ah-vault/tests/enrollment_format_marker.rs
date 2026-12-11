@@ -1,0 +1,151 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! A device that joins a vault from an enrollment grant takes the vault's
+//! format from the approving device's format marker, sealed into the grant
+//! (`specs/Platform-Login-and-Credential-Sync.md` § "Object binding", "A new
+//! device's first pass"), not from what the relay serves its first pass.
+//!
+//! No mocks: real vault directories in temp dirs; the "relay" between the
+//! devices is a JSON round trip of the grant, which is what the relay stores
+//! and may alter.
+
+use ah_vault::{
+    ENROLLMENT_FORMAT_MARKER_REQUIRED, EnrollmentGrant, Vault, VaultError, generate_device,
+    new_enrollment_request,
+};
+use ah_vault_crypto::vault_format::MarkerVerdict;
+
+const PASS_A: &str = "approving-device-passphrase";
+const PASS_B: &str = "joining-device-passphrase";
+
+/// Device A creates the vault and seals a credential, and migrates the vault
+/// to format 2 when `migrated`.
+fn approving_device(dir: &tempfile::TempDir, migrated: bool) -> Vault {
+    let mut a = Vault::open(dir.path().join("credentials"));
+    a.create_first_device(PASS_A, "device-a").expect("create the vault");
+    a.seal_registry_credential("work", "claude", br#"{"token":"work-1"}"#)
+        .expect("seal");
+    if migrated {
+        a.migrate_to_format_2().expect("the migration step");
+    }
+    a
+}
+
+/// A grant from `a` for a new device, as the relay hands it back (JSON), with
+/// the device's keypair.
+fn grant_for(a: &mut Vault, name: &str) -> (ah_vault::GeneratedDevice, EnrollmentGrant) {
+    let generated = generate_device();
+    let request = new_enrollment_request(&generated, name);
+    let grant = a
+        .approve_enrollment_grant(&request, &request.computed_fingerprint())
+        .expect("approve");
+    let grant: EnrollmentGrant =
+        serde_json::from_slice(&serde_json::to_vec(&grant).expect("json")).expect("json");
+    (generated, grant)
+}
+
+/// A grant for a migrated vault starts the joining device migrated: it
+/// refuses format-1 copies from its first pass, whatever the relay serves.
+#[test]
+fn a_device_joining_a_migrated_vault_starts_migrated() {
+    let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut a = approving_device(&dir_a, true);
+    let (generated, grant) = grant_for(&mut a, "device-b");
+    assert!(
+        grant.format_marker.is_some(),
+        "the grant carries the marker"
+    );
+
+    let mut b = Vault::open(dir_b.path().join("credentials"));
+    b.join_with_grant(generated, &grant, PASS_B).expect("join");
+    assert_eq!(
+        b.object_format_verdict().expect("verdict"),
+        MarkerVerdict::Migrated
+    );
+}
+
+/// A grant for a vault in format 1 leaves the joining device in format 1.
+#[test]
+fn a_device_joining_a_vault_in_format_1_starts_in_format_1() {
+    let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut a = approving_device(&dir_a, false);
+    let (generated, grant) = grant_for(&mut a, "device-b");
+    assert!(
+        grant.format_marker.is_some(),
+        "the grant carries the marker"
+    );
+
+    let mut b = Vault::open(dir_b.path().join("credentials"));
+    b.join_with_grant(generated, &grant, PASS_B).expect("join");
+    assert_eq!(
+        b.object_format_verdict().expect("verdict"),
+        MarkerVerdict::NotMigrated
+    );
+}
+
+/// A relay that strips the marker from the grant of a migrated vault: while
+/// the marker is required the joining device refuses the grant and writes
+/// nothing; otherwise it would join in format 1.
+#[test]
+fn a_grant_without_its_format_marker_is_refused_while_required() {
+    let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut a = approving_device(&dir_a, true);
+    let (generated, mut grant) = grant_for(&mut a, "device-b");
+    grant.format_marker = None;
+
+    let mut b = Vault::open(dir_b.path().join("credentials"));
+    let joined = b.join_with_grant(generated, &grant, PASS_B);
+    if ENROLLMENT_FORMAT_MARKER_REQUIRED {
+        assert!(
+            matches!(joined, Err(VaultError::Malformed(message)) if message.contains("format marker")),
+            "{joined:?}"
+        );
+        assert!(!b.is_initialized(), "nothing is written");
+    } else {
+        joined.expect("join");
+        assert_eq!(
+            b.object_format_verdict().expect("verdict"),
+            MarkerVerdict::NotMigrated
+        );
+    }
+}
+
+/// The marker is sealed for one joining device and one vault: a relay that
+/// moves the marker of a grant for a vault in format 1 into another device's
+/// grant of the same vault, once the vault is migrated, gets the grant
+/// refused, and an altered marker is refused too.
+#[test]
+fn a_format_marker_moved_to_another_grant_or_altered_is_refused() {
+    let (dir_a, dir_b, dir_c) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let mut a = approving_device(&dir_a, false);
+    let (_, format_1_grant) = grant_for(&mut a, "device-c");
+    a.migrate_to_format_2().expect("the migration step");
+    let (generated, mut grant) = grant_for(&mut a, "device-b");
+    grant.format_marker = format_1_grant.format_marker.clone();
+
+    let mut b = Vault::open(dir_b.path().join("credentials"));
+    let joined = b.join_with_grant(generated, &grant, PASS_B);
+    assert!(
+        matches!(joined, Err(VaultError::Malformed(message)) if message.contains("format marker")),
+        "{joined:?}"
+    );
+    assert!(!b.is_initialized(), "nothing is written");
+
+    let (generated, mut grant) = grant_for(&mut a, "device-c2");
+    let mut marker = grant.format_marker.clone().expect("marker");
+    let last = marker.pop().expect("a hex digit");
+    marker.push(if last == '0' { '1' } else { '0' });
+    grant.format_marker = Some(marker);
+    let mut c = Vault::open(dir_c.path().join("credentials"));
+    let joined = c.join_with_grant(generated, &grant, PASS_B);
+    assert!(
+        matches!(joined, Err(VaultError::Malformed(message)) if message.contains("format marker")),
+        "{joined:?}"
+    );
+    assert!(!c.is_initialized(), "nothing is written");
+}

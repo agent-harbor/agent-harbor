@@ -209,12 +209,15 @@ rotating it everywhere.
        lost its floor store, and for a newly configured relay vault, the first
        pass trusts which objects the relay holds then, and at which versions.
        In format 2 it never trusts their labels, and a new device takes the
-       vault's format from the objects that open, never from its missing
-       marker
+       vault's format from the marker its approving device sealed into the
+       enrollment grant for it, then from the objects that open, never from
+       its missing marker
        ([a new device's first pass](Platform-Login-and-Credential-Sync.md#object-binding)).
-       No device compares its floors with another device's; consistency
-       across devices, and an enrollment that hands the joining device the
-       approving device's marker, are open design decisions for the operator.
+       A grant without the marker is refused while
+       `ENROLLMENT_FORMAT_MARKER_REQUIRED` is on (the default; keeping it is
+       the operator's ruling). No device compares its floors with another
+       device's; consistency across devices is an open design decision for
+       the operator.
      - _Versions are not authenticated in format 1, and no vault is in
        format 2 yet._ A personal object in format 2 binds its vault, object
        id, version and tombstone flag

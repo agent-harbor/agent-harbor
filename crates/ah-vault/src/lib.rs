@@ -108,7 +108,9 @@ pub use unlock::{
     os_keychain_available, os_keyring_refusal, os_keyring_refusal_with, passkey_prf_disposition,
     release_local_device_secret, tpm_available,
 };
-pub use vault::{FormatMigration, LocalObject, PulledObject, Vault};
+pub use vault::{
+    ENROLLMENT_FORMAT_MARKER_REQUIRED, FormatMigration, LocalObject, PulledObject, Vault,
+};
 
 #[cfg(test)]
 mod tests {

@@ -44,7 +44,9 @@ use ah_vault_crypto::SymmetricKey;
 use ah_vault_crypto::envelope::{unwrap_dek, wrap_dek};
 use ah_vault_crypto::wrap::{RecipientPublicKey, wrap_to_recipient};
 use format2::ContentOrigin;
-pub use format2::{FormatMigration, PERSONAL_VAULT_ID_PREFIX, PulledObject};
+pub use format2::{
+    ENROLLMENT_FORMAT_MARKER_REQUIRED, FormatMigration, PERSONAL_VAULT_ID_PREFIX, PulledObject,
+};
 use rand_core::{OsRng, RngCore};
 use std::fs;
 use std::path::Path;
@@ -630,12 +632,14 @@ impl Vault {
     ) -> Result<EnrollmentGrant> {
         let upload = self.approve_enrollment(request, confirmed_fingerprint)?;
         let wrapped = self.read_wrapped()?;
+        let format_marker = Some(self.seal_grant_format_marker(&upload.device_id)?);
         Ok(EnrollmentGrant {
             format: ENROLLMENT_GRANT_FORMAT.to_string(),
             upload,
             wrapped_x25519_secret: wrapped.wrapped_x25519_secret.clone(),
             wrapped_ed25519_seed: wrapped.wrapped_ed25519_seed.clone(),
             roster: self.read_devices()?,
+            format_marker,
         })
     }
 
@@ -774,6 +778,24 @@ impl Vault {
                 "the enrollment grant's roster does not list this device",
             ));
         }
+        // The approving device's format for the vault, sealed for this
+        // device: a grant for a migrated vault starts this device migrated.
+        let vault_id = format!(
+            "{PERSONAL_VAULT_ID_PREFIX}{}",
+            grant.vault_fingerprint().digest_hex
+        );
+        let migrated = match &grant.format_marker {
+            Some(marker) => {
+                format2::open_grant_format_marker(&umk, &vault_id, &upload.device_id, marker)?
+            }
+            None if format2::ENROLLMENT_FORMAT_MARKER_REQUIRED => {
+                return Err(VaultError::Malformed(
+                    "the enrollment grant carries no format marker (an approving device of an \
+                     earlier release, or one the relay removed)",
+                ));
+            }
+            None => false,
+        };
         let ruk = PassphraseBackend::from_wrapped(&wrapped, passphrase).root_unlock_key()?;
         let (this_device, _keypair) = generated.seal_at_rest(&ruk)?;
 
@@ -793,7 +815,11 @@ impl Vault {
                 self.write_sync_state(&SyncState::default())?;
             }
             self.write_devices(&grant.roster)?;
-            self.write_this_device(&this_device)
+            self.write_this_device(&this_device)?;
+            if migrated {
+                self.start_migrated_from_grant(&umk)?;
+            }
+            Ok(())
         })();
         if let Err(error) = written {
             if let Some(dir) = &displaced {

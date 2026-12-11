@@ -94,23 +94,27 @@
     rejected instead of ending the pass.
   - =a174d6e331=: client-level tests that a format-1 copy fails closed on
     every read path, and for an id swap and a tombstone replay.
+  - =ff565f45e0=: the counter walk is bounded per pass
+    (=DEFAULT_WALK_PUTS_PER_PASS=, =SyncReport::walk_pending=).
+  - The enrollment-grant marker (decision 4), behind one switch: the
+    approving device seals its format into the grant
+    (=EnrollmentGrant::format_marker=, under the UMK with the vault id and
+    the joining device's id in its associated data), and a joiner of a
+    migrated vault writes the completed marker as it joins. A grant without
+    it is refused while =ENROLLMENT_FORMAT_MARKER_REQUIRED= (on).
 
   Not done (this issue stays open):
   - Nothing in the product runs the migration step, so no vault is in
     format 2 and the relay can still relabel, move and replay every object.
     The binding protects nothing for real users until the FLEET half below
     adds the command.
-  - The enrollment-grant marker (open decision 4, pending with the
-    operator): a device never served a format-2 copy that opens still
-    certifies what it holds if its user runs the step. =EnrollmentGrant= is
-    built only in =ah-vault= (=approve_enrollment_grant=), so the marker can
-    be added there: a field always present in a new grant, sealed under the
-    UMK with the vault id and the joining device's id in its associated data
-    (a relay can neither forge nor move it), which the joiner opens after
-    unwrapping the UMK and, when it says "migrated", writes the completed
-    marker before its first pass; one switch decides whether a grant without
-    it (an older approver, or a relay that stripped it) is refused. Not
-    implemented in this branch.
+  - The enrollment-grant marker closes the first pass only for a joiner
+    whose approving device had migrated. A grant from an approving device
+    that had not (while another had) still leaves the joiner to the objects
+    that open, and a device that holds objects and is never served a
+    format-2 copy that opens still certifies what it holds if its user runs
+    the step. Whether =ENROLLMENT_FORMAT_MARKER_REQUIRED= stays on is
+    decision 4.
   - Adoption (=envelope::adopt_object=) has no vault or =ah= command. It is
     the only way out of the rollout race the spec now describes (a format-1
     copy acknowledged before a migrated device's step push lands), in which
@@ -367,9 +371,12 @@
 
   4. A relay can withhold every format-2 object from a new device's first
      pass, which then starts in format 1 until it is served one and pauses.
-     Whether an enrollment grant should carry the approving device's marker,
-     which closes that (pending with the operator, item 170; the design is
-     under "Not done" above).
+     The enrollment grant now carries the approving device's marker, and a
+     grant without one is refused while =ENROLLMENT_FORMAT_MARKER_REQUIRED=
+     is on (the default, as the review recommends). Pending with the
+     operator (item 170): whether it stays on. On, a device of an earlier
+     release can no longer approve a new device; off, a relay that strips
+     the marker leaves the joiner to the objects that open.
   5. Resolved by =21e41f3bcb=: a shared object is verified before it is
      installed, also while the vault is locked, and deferred while its team
      is unknown.
