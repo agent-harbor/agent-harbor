@@ -10,6 +10,9 @@
 //!
 //! - the daemon database (`daemon.sqlite`) and the CLI state database
 //!   (`state.db`), with their SQLite `-wal`, `-shm` and `-journal` companions;
+//! - the SDS3 migration's pre-migration backup of the daemon database
+//!   (`daemon.sqlite.pre-sds3.bak`, a complete copy of it) and its three
+//!   companions, by their exact names (issue #71);
 //! - the key files (`chat-history.master.key`, `sandbox-capability.key`, and
 //!   `daemon-db.key`, the Linux key file of the daemon key that encrypts
 //!   `daemon.sqlite`) and the step-up factors (`step-up-factors.json`);
@@ -72,12 +75,35 @@ pub const APP_DIR_NAME: &str = "agent-harbor";
 /// (`ah_local_db::Database::default_daemon_path`).
 pub const DAEMON_DATABASE_FILE_NAME: &str = "daemon.sqlite";
 
+/// The SQLite companion files of a database, as suffixes of its file name:
+/// the `-wal` log, the `-shm` wal-index and the `-journal` rollback journal
+/// (<https://www.sqlite.org/tempfiles.html>). Each can hold pages of the
+/// database.
+pub const SQLITE_COMPANION_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+/// The suffix the SDS3 migration appends to the daemon database's file name
+/// for its pre-migration backup
+/// (`ah_local_db::history::migration::backup_path_for`): a complete copy of
+/// the database, plaintext while the database is. The backup and its SQLite
+/// companions ([`SQLITE_COMPANION_SUFFIXES`]) are hidden by their exact names
+/// ([`SENSITIVE_STATE_FILE_NAMES`]), and beside an explicit
+/// `AH_DAEMON_DB_PATH` (issue #71).
+pub const PRE_SDS3_BACKUP_SUFFIX: &str = ".pre-sds3.bak";
+
 /// File names inside a state root that hold keys or database content.
 pub const SENSITIVE_STATE_FILE_NAMES: &[&str] = &[
     DAEMON_DATABASE_FILE_NAME,
     "daemon.sqlite-wal",
     "daemon.sqlite-shm",
     "daemon.sqlite-journal",
+    // The SDS3 migration's pre-migration backup of the daemon database and
+    // its companions ([`PRE_SDS3_BACKUP_SUFFIX`]; issue #71): a complete copy
+    // of the database, plaintext while the database is. The migration
+    // removes it once its copy verifies; until then no sandbox reads it.
+    "daemon.sqlite.pre-sds3.bak",
+    "daemon.sqlite.pre-sds3.bak-wal",
+    "daemon.sqlite.pre-sds3.bak-shm",
+    "daemon.sqlite.pre-sds3.bak-journal",
     "state.db",
     "state.db-wal",
     "state.db-shm",
@@ -566,10 +592,20 @@ pub fn agent_harbor_state_roots(
         let name = db.file_name().map(|n| n.to_string_lossy().into_owned());
         push_unique(&mut roots.explicit_paths, db.clone());
         if let Some(name) = name {
-            for suffix in ["-wal", "-shm", "-journal"] {
+            for suffix in SQLITE_COMPANION_SUFFIXES {
                 push_unique(
                     &mut roots.explicit_paths,
                     db.with_file_name(format!("{name}{suffix}")),
+                );
+            }
+            // And the SDS3 migration's backup of it, with its companions
+            // (issue #71).
+            let backup = format!("{name}{PRE_SDS3_BACKUP_SUFFIX}");
+            push_unique(&mut roots.explicit_paths, db.with_file_name(&backup));
+            for suffix in SQLITE_COMPANION_SUFFIXES {
+                push_unique(
+                    &mut roots.explicit_paths,
+                    db.with_file_name(format!("{backup}{suffix}")),
                 );
             }
         }
@@ -1208,6 +1244,109 @@ mod tests {
         // root itself stays visible.
         assert!(!set.contains(&PathBuf::from("/ah")));
         assert!(!set.contains(&PathBuf::from("/home/u/.local/state/agent-harbor")));
+    }
+
+    /// Security (#71): the SDS3 migration's pre-migration backup of the daemon
+    /// database (`daemon.sqlite.pre-sds3.bak`, a complete copy of the
+    /// database, plaintext while the database is) and the three SQLite
+    /// companions it can have are hidden by their exact names: in every state
+    /// root on Linux, macOS and Windows, and beside an explicit
+    /// `AH_DAEMON_DB_PATH` on each. The control: a file that only resembles
+    /// one of them stays visible, because the set names exact paths, not
+    /// patterns.
+    #[test]
+    fn the_pre_sds3_backup_of_the_daemon_database_is_hidden_on_every_platform() {
+        const BACKUP_FILES: [&str; 4] = [
+            "daemon.sqlite.pre-sds3.bak",
+            "daemon.sqlite.pre-sds3.bak-wal",
+            "daemon.sqlite.pre-sds3.bak-shm",
+            "daemon.sqlite.pre-sds3.bak-journal",
+        ];
+        const LOOKALIKES: [&str; 3] = [
+            "daemon.sqlite.pre-sds3.bak.txt",
+            "daemon.sqlite.bak",
+            "notes.txt",
+        ];
+        let windows_env: &[(&str, &str)] = &[
+            ("USERPROFILE", r"C:\Users\u"),
+            ("LOCALAPPDATA", r"C:\Users\u\AppData\Local"),
+            ("APPDATA", r"C:\Users\u\AppData\Roaming"),
+        ];
+        let layouts: [(StatePlatform, &[(&str, &str)], Vec<PathBuf>); 3] = [
+            (
+                StatePlatform::Linux,
+                &[("HOME", "/home/u")],
+                vec![
+                    PathBuf::from("/home/u/.local/share/agent-harbor"),
+                    PathBuf::from("/home/u/.local/state/agent-harbor"),
+                ],
+            ),
+            (
+                StatePlatform::MacOs,
+                &[("HOME", "/Users/u")],
+                vec![PathBuf::from(
+                    "/Users/u/Library/Application Support/agent-harbor",
+                )],
+            ),
+            (
+                StatePlatform::Windows,
+                windows_env,
+                vec![
+                    PathBuf::from(r"C:\Users\u\AppData\Roaming").join("agent-harbor"),
+                    PathBuf::from(r"C:\Users\u\AppData\Local").join("agent-harbor"),
+                ],
+            ),
+        ];
+        for (platform, env, roots) in &layouts {
+            let set = paths(*platform, env);
+            for root in roots {
+                for name in BACKUP_FILES {
+                    let expected = root.join(name);
+                    assert!(
+                        set.contains(&expected),
+                        "{platform:?}: missing {}: {set:?}",
+                        expected.display()
+                    );
+                }
+                for name in LOOKALIKES {
+                    let lookalike = root.join(name);
+                    assert!(
+                        !set.contains(&lookalike),
+                        "{platform:?}: {} is not a backup file",
+                        lookalike.display()
+                    );
+                }
+            }
+
+            // An explicit database path: its own backup, beside it.
+            let mut with_db: Vec<(&str, &str)> = env.to_vec();
+            let db = if *platform == StatePlatform::Windows {
+                r"D:\db\d.sqlite"
+            } else {
+                "/db/d.sqlite"
+            };
+            with_db.push(("AH_DAEMON_DB_PATH", db));
+            let set = paths(*platform, &with_db);
+            for suffix in [
+                ".pre-sds3.bak",
+                ".pre-sds3.bak-wal",
+                ".pre-sds3.bak-shm",
+                ".pre-sds3.bak-journal",
+            ] {
+                let expected = PathBuf::from(format!("{db}{suffix}"));
+                assert!(
+                    set.contains(&expected),
+                    "{platform:?}: missing {}: {set:?}",
+                    expected.display()
+                );
+            }
+            let lookalike = PathBuf::from(format!("{db}.pre-sds3.bak.txt"));
+            assert!(
+                !set.contains(&lookalike),
+                "{platform:?}: {} is not a backup file",
+                lookalike.display()
+            );
+        }
     }
 
     /// The remote-server key store `keys/` that `ah server add` writes beside
