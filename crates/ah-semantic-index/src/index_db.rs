@@ -20,12 +20,25 @@
 //!
 //! - removing it (`--rebuild`) deletes the entry of the directory it was
 //!   reached through (`unlinkat(2)`), never what a link names;
-//! - opening it first creates it in that directory (`O_CREAT | O_NOFOLLOW`),
-//!   refuses a link where SQLite puts its `-wal`, `-shm` or `-journal` file,
-//!   and then gives SQLite, which opens files by name, the canonical name with
+//! - opening it first creates it in that directory (`O_CREAT | O_NOFOLLOW`)
+//!   when it does not exist, refuses a link where SQLite puts its `-wal`,
+//!   `-shm` or `-journal` file, removes a `-journal` file, and then gives
+//!   SQLite, which opens files by name, the canonical name with
 //!   `SQLITE_OPEN_NOFOLLOW`, under which SQLite checks every component of the
 //!   name and refuses one that has become a link since
 //!   (<https://www.sqlite.org/c3ref/open.html>).
+//!
+//! The rollback journal is removed because SQLite plays back a journal it
+//! finds beside a database before it reads the database, and a journal can
+//! name a "super-journal" anywhere, which SQLite then deletes
+//! (<https://www.sqlite.org/fileformat2.html#the_rollback_journal>,
+//! `pager_delsuper` in `sqlite3.c`): a checkout that commits a database with
+//! such a journal beside it could make `ah search` delete any file the user
+//! can write. The index keeps its transactions in its write-ahead log, so a
+//! journal beside it is the checkout's, or one left while a new index was
+//! switched to WAL (or on a file system without WAL); dropping that one costs
+//! at most a rebuild, and an `ah search` switching the same new index at that
+//! moment fails once.
 //!
 //! What remains is a link swapped in between SQLite's own check and its
 //! `open(2)`, which needs a process racing the search; a cloned repository's
@@ -44,7 +57,11 @@ use std::path::{Path, PathBuf};
 
 /// The files SQLite keeps beside a database, named after it
 /// (<https://www.sqlite.org/tempfiles.html>).
-const SIDE_FILE_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
+const SIDE_FILE_SUFFIXES: [&str; 3] = ["-wal", "-shm", JOURNAL_SUFFIX];
+
+/// The suffix of the rollback journal, which is removed before SQLite opens
+/// a database inside the state directory (see the module documentation).
+const JOURNAL_SUFFIX: &str = "-journal";
 
 /// A file inside the repository's state directory: its components below the
 /// repository root, `.ah` first and the file name last.
@@ -236,7 +253,8 @@ impl IndexDb {
     }
 
     /// Open the index, creating the database and the directories on the way
-    /// when they do not exist.
+    /// when they do not exist. Inside the state directory, a rollback journal
+    /// beside the database is removed first (see the module documentation).
     ///
     /// # Errors
     ///
@@ -299,9 +317,10 @@ impl Confined {
         }
     }
 
-    /// Make the directories, check the database and its side files, and
-    /// create the database: the name SQLite is to open, which has no link in
-    /// it when nothing was swapped meanwhile.
+    /// Make the directories, check the database and its side files, remove a
+    /// rollback journal, and create the database when it does not exist: the
+    /// name SQLite is to open, which has no link in it when nothing was
+    /// swapped meanwhile.
     fn prepare(&self, shown: &Path) -> Result<PathBuf> {
         let dir = self.walk(shown, true)?.ok_or_else(|| {
             SemanticIndexError::Other(format!(
@@ -309,21 +328,34 @@ impl Confined {
                 shown.display()
             ))
         })?;
-        self.check_database(shown, &dir)?;
+        let exists = self.check_database(shown, &dir)?;
         for suffix in SIDE_FILE_SUFFIXES {
             let side = format!("{}{suffix}", self.name);
             match dir.kind(&side)? {
-                None | Some(Kind::File) => {}
+                None => {}
+                // Played back before the database is read, it could name any
+                // file for SQLite to delete (see the module documentation).
+                Some(Kind::File) if suffix == JOURNAL_SUFFIX => match dir.remove_file(&side) {
+                    Ok(()) => {}
+                    // Its own transaction's end removed it meanwhile.
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                },
+                Some(Kind::File) => {}
                 Some(other) => return Err(refusal(shown, &self.relative(&side), other)),
             }
         }
-        dir.create_file(&self.name).map_err(|e| {
-            SemanticIndexError::Other(format!(
-                "refusing the semantic index {}: it cannot be created as a regular file \
-                 without following a link: {e}",
-                shown.display()
-            ))
-        })?;
+        // An existing database is left to SQLite, which opens it for reading
+        // only when the user cannot write it.
+        if !exists {
+            dir.create_file(&self.name).map_err(|e| {
+                SemanticIndexError::Other(format!(
+                    "refusing the semantic index {}: it cannot be created as a regular file \
+                     without following a link: {e}",
+                    shown.display()
+                ))
+            })?;
+        }
         let mut name = sqlite_root(&self.root)?;
         name.extend(&self.dirs);
         name.push(&self.name);
