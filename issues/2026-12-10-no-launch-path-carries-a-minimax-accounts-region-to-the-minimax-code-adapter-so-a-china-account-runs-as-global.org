@@ -1,0 +1,84 @@
+#+TITLE: No launch path carries a MiniMax account's region to the MiniMax Code adapter, so a China account runs as global
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor branch claude/minimax-mavis-region (fix ce5e0db53 on agents 3453e7f22)
+  :area: crates/ah-credentials (account projection), crates/ah-rest-server/src/executor.rs, crates/ah-cli/src/agent_launchers.rs, crates/ah-agents/src/minimax_code.rs
+  :kind: divergence
+  :severity: medium
+  :END:
+
+* Observed
+
+  The MiniMax Code adapter now resolves each launch's region
+  (=MinimaxRegion::for_launch=) from =AH_MINIMAX_REGION=, in the launch's
+  =env_vars= first and then the launcher's own environment, and is =global=
+  when neither names one. From it, it sets =MAVIS_REGION= (=en= or =cn=) on
+  every =mcode= run and =--region= on =mcode login= / =mcode acp login=
+  (=prepare_login=).
+
+  Nothing sets =AH_MINIMAX_REGION=. The account's region lives in its sealed
+  companions (=region=, =ah_subscriptions::coding_plan::MINIMAX_REGION_COMPANION=,
+  read by =KeyPlan::is_china_region= in =crates/ah-credentials/src/onboarding.rs=),
+  and no projection exports it. So every launch, including one for an account
+  sealed with =region=cn= (under =minimax-cn-coding-plan=), runs as =global=:
+  =MAVIS_REGION=en=, the international services.
+
+  Even an exported value would not reach the adapter on the recorded path:
+  =crates/ah-cli/src/agent_launchers.rs= forwards only
+  =MCODE_PROVIDER_API_KEY= and =AH_MCODE_BINARY= from the caller's
+  environment into the recorded MiniMax Code child, and
+  =crates/ah-config-types/src/agent_config/launcher_env.rs= does not list
+  =AH_MINIMAX_REGION= among the MiniMax launcher variables.
+
+* Expected
+
+  =specs/3rd-Party-Agents/MiniMax-Code.md= § "Known issues and quirks": AH
+  derives the region from the session's account (its =region= companion,
+  =global= when absent) and passes it on every launch surface. A =cn=
+  account's runs get =MAVIS_REGION=cn= and its logins =--region cn=.
+
+* Options
+
+  1. *Recommended: export it with the credential projection.* Where a MiniMax
+     account's key is projected into a launch (as =MCODE_PROVIDER_API_KEY=,
+     which the REST executor hands over in the environment,
+     =RestProviderCredentialTransport::EnvironmentComplete=), also
+     export =AH_MINIMAX_REGION= from the account's =region= companion, and
+     add it to the MiniMax Code forward list in =agent_launchers.rs= and to
+     =launcher_env.rs=. The adapter already reads it, so no launch builder
+     changes.
+  2. Alternative: a typed field on =AgentLaunchConfig= (for example
+     =minimax_region=) set by the launch builders. It is checked at compile
+     time, but means changing the roughly 40 places that build an
+     =AgentLaunchConfig= literal.
+
+* Evidence
+
+  #+begin_example
+  $ git grep -n AH_MINIMAX_REGION -- crates platform | grep -v crates/ah-agents/src/minimax_code.rs; echo "exit=$?"
+  exit=1
+  #+end_example
+
+  The adapter's own behaviour is covered by its unit tests
+  (=minimax_code_every_launch_carries_the_accounts_mavis_region=,
+  =minimax_code_logins_pass_the_accounts_region=,
+  =minimax_region_parses_the_account_companion_and_its_precedence=,
+  =minimax_code_unknown_account_region_is_refused=).
+
+* Confirmation
+
+  The regression test the fix owes projects a MiniMax account sealed with
+  =region=cn= into a MiniMax Code launch and asserts that the prepared
+  =mcode= command carries =MAVIS_REGION=cn=. Today it carries =en=. The
+  control is an account with no =region=, which carries =en= before and after.
+
+* Related
+
+  - =milestones/2026-11-23-MiniMax-Code-Integration.milestones.org= M18
+    ("Acquisition (region-explicit browser login)"), whose login would call
+    =MinimaxCodeAgent::prepare_login=.
+  - The fix that made the adapter set =MAVIS_REGION=: "fix(ah-agents): set
+    MAVIS_REGION from the account's region on every mcode run" (ce5e0db53).
