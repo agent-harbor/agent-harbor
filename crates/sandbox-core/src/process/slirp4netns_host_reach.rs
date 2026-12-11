@@ -43,8 +43,13 @@
 //! than the main one therefore goes on unchanged; every other one fails with
 //! `EPERM`.
 //!
-//! If the broker is gone (the launcher died), the calls the filter sends it
-//! fail with `ENOSYS`: slirp4netns fails closed.
+//! If the broker is gone (the launcher died or the launch ended), the calls
+//! the filter sends it fail with `ENOSYS`: slirp4netns fails closed. No
+//! later filter can take them over, because the socket filter lets no
+//! process make a seccomp listener (a newer filter's listener would get a
+//! call both filters send to one), nor take the broker's listener from the
+//! launcher (`pidfd_getfd`, `ptrace`, `process_vm_*` fail). A `sendto(2)`
+//! to `AF_UNSPEC`, which an IPv4 UDP socket reads as `AF_INET`, is refused.
 //!
 //! The policy refuses the host itself (loopback, the unspecified addresses,
 //! every address one of the host's interfaces holds), link-local addresses
@@ -1066,6 +1071,14 @@ fn broker_call(
     let raw = &mut raw[..address_len as usize];
     caller.read(address, raw)?;
     let destination = parse_destination(raw)?;
+    // `AF_UNSPEC` only disconnects a socket in connect(2), but an IPv4 UDP
+    // socket's sendto(2) reads it as `AF_INET`, as BSD did, and sends to the
+    // address it carries (`udp_sendmsg`, net/ipv4/udp.c): refused, unchecked
+    // as it would be. libslirp never sends one.
+    if call == Call::SendTo && destination == Destination::Unspecified {
+        debug!("slirp4netns's broker refuses a sendto(2) to AF_UNSPEC (#464)");
+        return Err(libc::EACCES);
+    }
     let data_len = if call == Call::SendTo {
         let len = args[2] as usize;
         if len > payload.len() {
@@ -1142,7 +1155,13 @@ mod tests {
     /// goes to a [`Broker`] with `policy`, as a launch runs slirp4netns, and
     /// return the raw results `op` records. `op` must not allocate (the test
     /// process is multithreaded).
-    fn brokered<F: FnOnce(&mut [i64; 8])>(policy: HostReachPolicy, op: F) -> [i64; 8] {
+    /// How many results an operation under [`brokered`] reports.
+    const BROKERED_RESULTS: usize = 9;
+
+    fn brokered<F: FnOnce(&mut [i64; BROKERED_RESULTS])>(
+        policy: HostReachPolicy,
+        op: F,
+    ) -> [i64; BROKERED_RESULTS] {
         let filter = SocketFilter::new().expect("socket filter");
         let mut broker = Broker::start(policy).expect("broker");
         let child_end = broker.child_end();
@@ -1158,7 +1177,7 @@ mod tests {
                     // SAFETY: ends the child.
                     unsafe { libc::_exit(101) };
                 }
-                let mut results = [0i64; 8];
+                let mut results = [0i64; BROKERED_RESULTS];
                 op(&mut results);
                 // SAFETY: `results` is valid for its size.
                 unsafe {
@@ -1173,7 +1192,7 @@ mod tests {
             nix::unistd::ForkResult::Parent { child } => {
                 let _ = nix::unistd::close(results_write);
                 broker.close_child_end();
-                let mut bytes = [0u8; 64];
+                let mut bytes = [0u8; BROKERED_RESULTS * 8];
                 let read = crate::process::read_with_deadline(
                     results_read,
                     &mut bytes,
@@ -1188,7 +1207,7 @@ mod tests {
                     broker.setup_failure()
                 );
                 assert_eq!(read.expect("the results"), bytes.len());
-                let mut results = [0i64; 8];
+                let mut results = [0i64; BROKERED_RESULTS];
                 for (i, chunk) in bytes.chunks_exact(8).enumerate() {
                     results[i] = i64::from_ne_bytes(chunk.try_into().expect("8 bytes"));
                 }
@@ -1282,6 +1301,18 @@ mod tests {
                     raw(libc::socket(libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_ICMP).into());
                 out[7] =
                     raw(libc::socket(libc::AF_INET, libc::SOCK_STREAM, libc::IPPROTO_SCTP).into());
+                // An AF_UNSPEC address, which an IPv4 UDP socket's sendto(2)
+                // reads as AF_INET.
+                let mut unspecified = sockaddr_in(udp_port);
+                unspecified.sin_family = libc::AF_UNSPEC as libc::sa_family_t;
+                out[8] = raw(libc::sendto(
+                    udp,
+                    b"x".as_ptr().cast(),
+                    1,
+                    0,
+                    (&unspecified as *const libc::sockaddr_in).cast(),
+                    SOCKADDR_IN_LEN,
+                ) as libc::c_long);
             }
         });
         assert_eq!(
@@ -1314,6 +1345,11 @@ mod tests {
             results[7],
             -i64::from(libc::EPROTONOSUPPORT),
             "an SCTP socket"
+        );
+        assert_eq!(
+            results[8],
+            -i64::from(libc::EACCES),
+            "a datagram to AF_UNSPEC (read as AF_INET)"
         );
         assert!(
             named.accept().is_ok(),

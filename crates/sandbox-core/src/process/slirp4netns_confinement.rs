@@ -23,8 +23,10 @@
 //!   never passes), `socketpair(2)` only the `AF_UNIX` `SOCK_STREAM` pair
 //!   slirp4netns hands its tap helper (a datagram pair could still be
 //!   `sendto`'d to any Unix datagram path), `io_uring` (which can create and
-//!   connect sockets without `socket(2)`) and the keyring calls (the
-//!   launcher uid's keys) fail, and a call of another ABI (x32, i386
+//!   connect sockets without `socket(2)`), the keyring calls (the launcher
+//!   uid's keys) and the calls that reach into another process
+//!   (`pidfd_open`, `pidfd_getfd`, `ptrace`, `process_vm_*`) fail, and a call
+//!   of another ABI (x32, i386
 //!   `int 0x80`, whose `socketcall(2)` hides its arguments) kills it;
 //! - [`inherit_only`]: slirp4netns inherits the standard streams, the user
 //!   namespace descriptor and the ready pipe, and nothing else, so no socket
@@ -39,13 +41,17 @@
 //!   thread of the launcher, which refuses the host's loopback, link-local,
 //!   metadata and LAN addresses and performs every other call itself, on its
 //!   own copy of the address; `setsockopt(2)` may set only the options
-//!   libslirp sets (no source routes, no `SO_BINDTODEVICE`), and `socket(2)`
+//!   libslirp sets (no source routes, no `SO_BINDTODEVICE`), `socket(2)`
 //!   may create stream and datagram sockets of the TCP, UDP and ICMP echo
-//!   protocols only.
+//!   protocols only, and `seccomp(2)` may not make a listener of its own,
+//!   which could take the broker's calls over once the broker is gone.
 //!
 //! What this does NOT stop: slirp4netns can still `bind(2)` and `listen(2)`
-//! on the host's ports, signal processes of the launcher's uid, and reach the
-//! host's public address through a router that hairpins it; see
+//! on the host's ports, signal processes of its own uid, reach the host's
+//! public address through a router that hairpins it, and fork a process that
+//! outlives the launch (which stops slirp4netns's main process only); that
+//! process keeps the confinement, and once the broker is gone its brokered
+//! calls fail with `ENOSYS`. See
 //! `specs/Sandboxing/Local-Sandboxing-on-Linux.md` §7.
 
 use std::os::unix::io::RawFd;
@@ -107,15 +113,25 @@ const SOCK_TYPE_MASK: u32 = 0xf;
 /// System calls that fail with `EPERM` (as in the workload's deny-risky
 /// filter): `io_uring` creates and connects sockets through its own
 /// operations (`IORING_OP_SOCKET`, `IORING_OP_CONNECT`), out of the socket
-/// rules' sight, and the keyring calls reach the launcher uid's keys.
-/// slirp4netns, libslirp and GLib call none of them.
-const DENIED_SYSCALLS: [libc::c_long; 6] = [
+/// rules' sight, and the keyring calls reach the launcher uid's keys. The
+/// calls that reach into another process (`pidfd_open`, `pidfd_getfd`,
+/// `ptrace`, `process_vm_*`) would let slirp4netns, which a non-root launcher
+/// runs as its own uid, take the launcher's descriptors, the host-reach
+/// broker's listener among them (audit #464); slirp4netns's own filter denies
+/// them too, but not in every version. slirp4netns, libslirp and GLib call
+/// none of them.
+const DENIED_SYSCALLS: [libc::c_long; 11] = [
     libc::SYS_io_uring_setup,
     libc::SYS_io_uring_enter,
     libc::SYS_io_uring_register,
     libc::SYS_keyctl,
     libc::SYS_add_key,
     libc::SYS_request_key,
+    libc::SYS_pidfd_open,
+    libc::SYS_pidfd_getfd,
+    libc::SYS_ptrace,
+    libc::SYS_process_vm_readv,
+    libc::SYS_process_vm_writev,
 ];
 
 /// The options libslirp sets (`slirp_socket_set_*` in its `util.h`,
@@ -168,6 +184,7 @@ enum Label {
     SocketType,
     SocketProtocol,
     SendTo,
+    Seccomp,
     SetSockOpt,
     /// The option checks of [`SETSOCKOPT_ALLOWED`]'s level at this index.
     Level(usize),
@@ -278,6 +295,7 @@ fn socket_filter_insns(arch: u32) -> Vec<Insn> {
         Insn::JumpEq(libc::SYS_sendto as u32, To(Label::SendTo), Next),
         Insn::JumpEq(libc::SYS_sendmsg as u32, To(Label::Notify), Next),
         Insn::JumpEq(libc::SYS_sendmmsg as u32, To(Label::Denied), Next),
+        Insn::JumpEq(libc::SYS_seccomp as u32, To(Label::Seccomp), Next),
         Insn::JumpEq(
             libc::SYS_setsockopt as u32,
             To(Label::SetSockOpt),
@@ -291,6 +309,16 @@ fn socket_filter_insns(arch: u32) -> Vec<Insn> {
         Insn::JumpEq(0, Next, To(Label::Notify)),
         Insn::Load(seccomp_data_arg_high(4)),
         Insn::JumpEq(0, To(Label::Allow), To(Label::Notify)),
+        // seccomp(2): no filter with a listener of its own
+        // (`SECCOMP_FILTER_FLAG_NEW_LISTENER`, in `args[1]`). Once the
+        // broker's listener is gone, the kernel would hand a call both filters
+        // send to a listener to the newer filter's, which could let it go on;
+        // without one the call fails with ENOSYS. A filter without a listener
+        // still installs, as slirp4netns's own does.
+        Insn::Mark(Label::Seccomp),
+        Insn::Load(seccomp_data_arg_low(1)),
+        Insn::And(libc::SECCOMP_FILTER_FLAG_NEW_LISTENER as u32),
+        Insn::JumpEq(0, To(Label::Allow), To(Label::Denied)),
         // socket(2): the family, `args[0]`, then the type (flags aside) and
         // the protocol.
         Insn::Mark(Label::Socket),
@@ -360,7 +388,8 @@ fn socket_filter_insns(arch: u32) -> Vec<Insn> {
         Insn::Mark(Label::Denied),
         Insn::Return(ret_errno(libc::EPERM)),
         // Without a listener (the broker is gone) the kernel fails the call
-        // with ENOSYS: closed, not open.
+        // with ENOSYS: closed, not open, since no later filter can make a
+        // listener to take the call over (see `Label::Seccomp`).
         Insn::Mark(Label::Notify),
         Insn::Return(libc::SECCOMP_RET_USER_NOTIF),
     ]);
@@ -1077,6 +1106,111 @@ mod tests {
     /// `int 0x80` (i386, whose `socket` could otherwise create a Unix socket
     /// out of the rules' sight) does.
     #[cfg(target_arch = "x86_64")]
+    /// A process under the filter cannot reach into another: `pidfd_open`,
+    /// `pidfd_getfd`, `ptrace` and `process_vm_*` fail with `EPERM`, so a
+    /// compromised slirp4netns cannot take the host-reach broker's listener
+    /// from its launcher, whatever slirp4netns's own filter denies (audit
+    /// #464).
+    #[test]
+    fn socket_filter_denies_reaching_into_other_processes() {
+        fn vm(write: bool) -> libc::c_long {
+            let mut byte = 0u8;
+            let source = 7u8;
+            let local = libc::iovec {
+                iov_base: (&mut byte as *mut u8).cast(),
+                iov_len: 1,
+            };
+            let remote = libc::iovec {
+                iov_base: (&source as *const u8).cast_mut().cast(),
+                iov_len: 1,
+            };
+            // SAFETY: both vectors describe bytes on this stack.
+            raw(unsafe {
+                if write {
+                    libc::process_vm_writev(libc::getpid(), &remote, 1, &local, 1, 0)
+                } else {
+                    libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0)
+                }
+            } as libc::c_long)
+        }
+        let calls: [(&str, Op); 5] = [
+            ("pidfd_open", || {
+                // SAFETY: plain system call.
+                raw(unsafe { libc::syscall(libc::SYS_pidfd_open, libc::getppid(), 0) })
+            }),
+            ("pidfd_getfd", || {
+                // SAFETY: plain system call, on no descriptor.
+                raw(unsafe { libc::syscall(libc::SYS_pidfd_getfd, -1, 0, 0) })
+            }),
+            ("ptrace", || {
+                // SAFETY: plain system call; this process traces nothing.
+                raw(unsafe {
+                    libc::syscall(
+                        libc::SYS_ptrace,
+                        libc::PTRACE_PEEKDATA,
+                        libc::getppid(),
+                        0,
+                        0,
+                    )
+                })
+            }),
+            ("process_vm_readv", || vm(false)),
+            ("process_vm_writev", || vm(true)),
+        ];
+        for (name, op) in calls {
+            let (baseline, filtered) = baseline_and_filtered(op);
+            assert_ne!(
+                baseline,
+                Outcome::Errno(libc::EPERM),
+                "{name} without the filter"
+            );
+            assert_eq!(filtered, Outcome::Errno(libc::EPERM), "{name}");
+        }
+    }
+
+    /// Under the filter no process can make a seccomp listener: a filter
+    /// with `SECCOMP_FILTER_FLAG_NEW_LISTENER` fails with `EPERM`, so once
+    /// the broker's listener is gone no later filter can take over the calls
+    /// the socket filter sends there (they fail with `ENOSYS`). A filter
+    /// without a listener still installs, as slirp4netns's own does (audit
+    /// #464).
+    #[test]
+    fn socket_filter_refuses_a_listener_of_another_filter() {
+        fn install(flags: libc::c_ulong) -> libc::c_long {
+            let allow = libc::sock_filter {
+                code: (libc::BPF_RET | libc::BPF_K) as u16,
+                jt: 0,
+                jf: 0,
+                k: libc::SECCOMP_RET_ALLOW,
+            };
+            let program = libc::sock_fprog {
+                len: 1,
+                filter: (&allow as *const libc::sock_filter).cast_mut(),
+            };
+            // SAFETY: plain system calls on stack data.
+            unsafe {
+                libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+                raw(libc::syscall(
+                    libc::SYS_seccomp,
+                    libc::SECCOMP_SET_MODE_FILTER,
+                    flags,
+                    &program as *const libc::sock_fprog,
+                ))
+            }
+        }
+        let (baseline, filtered) = baseline_and_filtered(|| {
+            install(libc::SECCOMP_FILTER_FLAG_NEW_LISTENER as libc::c_ulong)
+        });
+        assert_eq!(baseline, Outcome::Ok, "a listener without the filter");
+        assert_eq!(filtered, Outcome::Errno(libc::EPERM), "a listener under it");
+        let (baseline, filtered) = baseline_and_filtered(|| install(0));
+        assert_eq!(
+            (baseline, filtered),
+            (Outcome::Ok, Outcome::Ok),
+            "a filter without a listener"
+        );
+    }
+
     #[test]
     fn socket_filter_kills_calls_of_other_abis() {
         let (_, filtered) = baseline_and_filtered(|| {
