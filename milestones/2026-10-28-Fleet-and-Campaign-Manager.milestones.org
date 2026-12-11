@@ -2640,6 +2640,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - =specs/CLI/manager.md=: =ah manager tui=, =ah manager journal=.
     - One account for S, the operator's fork and every event fork; sandboxed host-home launches choose, take =--account= and project like unsandboxed ones. _Approved 2026-12-07 by ZK (sandboxed host-home accounts, v2)._ (relayed by fm-mgr). Changed: =specs/Credentials-Management.md= § Stored accounts with the host HOME (the sandboxed host-home exception removed; carriers in and out of the sandbox, cleanup by the launcher, the hardened interposer option not taken), =specs/CLI/direct-launchers.md= (=--home-isolation host=), =specs/Manager-Agent.md= (=launchConfig.account=; § The seed script, "One account"), =specs/CLI/manager.md= (=ah manager tui --account/--accounts-strategy=). Cause (m4 step-0 smoke 6, 2026-12-07): S and the operator's fork ran sandboxed in the host home without =--account=, so =host_home_keeps_its_own_login= kept Claude Code's expired OAuth login although m4 held five stored accounts.
     - One model for S, the operator's fork and every event fork: the workspace's =manager.model=. Operator ruling 2026-12-10 ("Pin Opus only"), relayed by fm-mgr. Changed: =specs/Manager-Agent.md= (=launchConfig.model=; § The seed script, "One model"; the =manager.model= bullet), =specs/CLI/manager.md= (=--print-seed= shows =model=). Cause (found by bridge-behaviour, 2026-12-10): =ah manager tui= ignored =manager.model=; the key was read only by the daemon's own Manager.
+    - =manager.model-fallback=: whether Claude Code may substitute another model when a Manager session's model is refused; default =true=; =false= sets =CLAUDE_CODE_NO_MODEL_FALLBACK=1= on every Manager session, seeded or not. _Approved 2026-12-10 by ZK (manager.model-fallback)._ (relayed by fm-mgr). Changed: =specs/Configuration.md= (=[manager]= Section), =specs/Manager-Agent.md= (the =manager.model= bullets; § The seed script, "When the model is refused"). Background: Implementation Notes, "Model fallback".
 
 *** Deliverables
     - [X] The format, agreed with FM20 (=specs/Manager-Agent.md= § The seed script). Its type, =ah_domain_types::manager_seed::SeedScript=, lands with FM20's branch.
@@ -2651,6 +2652,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - [X] One account: =launchConfig.account= (=ManagerLaunchConfig::account=), =--account= on S and the operator's fork, =agents[].settings.account= on every event fork's task request (=manager_task_request=); =ah manager tui --account/--accounts-strategy=; without =--account=, local mode chooses one account by the selection policy before S starts (=launch_credentials::choose_seeded_launch_account=), remote mode leaves it to the fleet proxy (Q119).
     - [X] Sandboxed host-home accounts: a sandboxed host-home launch selects and projects as an unsandboxed one (=host_home_keeps_its_own_login=, =project_host_home_account=); a directory carrier's own projection home is the one the sandbox exposes, writable, under the hidden projection root (=host_home_projection::sandbox_projection_exposure=; Linux binds, macOS Seatbelt re-open); the macOS stand-in releases the projection before =process::exit=.
     - [X] One model: =ah manager tui= resolves =manager.model= from the workspace's precedence chain (=manager_seeded_launch::workspace_manager_model=), passes =--model= to S and the operator's fork, and registers =launchConfig.model= (=ManagerLaunchConfig::model=); an event fork's task request takes it as =agents[].model=, ahead of the host's own =manager.model= (=manager_task_request=); =--print-seed= shows =model=.
+    - [X] Model fallback: =manager.model-fallback= (=layered_model_fallback=, a TOML boolean through =LayeredSetting::effective_flag=). The seeded launch reads it from the workspace and, when =false=, adds =CLAUDE_CODE_NO_MODEL_FALLBACK=1= to the environment S and every fork share (=launchConfig.env=); =--print-seed= shows =modelFallback=. The daemon reads it from the host's layers: an unseeded Manager session's task request carries =settings.modelFallback = false=, which the executor turns into the variable on the Manager's own launches only (=manager_model_fallback_env=), and the ACP host's starter gets it.
 
 *** Verification
     - test_name: seeded_launch_fork_runs_a_tool_on_the_launch_path
@@ -2714,6 +2716,29 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       file: crates/ah-domain-types/src/manager_feed_launch.rs
       description: launchConfig.model round-trips; an empty or non-string model is refused.
       status: passing
+    - test_name: test_manager_model_fallback_is_a_switch_defaulting_to_true
+      file: crates/ah-cli/src/manager_session_agent.rs
+      description: manager.model-fallback reads a TOML boolean from a file and its text from AH_MANAGER_MODEL_FALLBACK, defaults to true, and refuses a non-boolean naming its layer.
+      status: passing
+    - test_name: a_seeded_manager_without_model_fallback_holds_every_process_to_its_model
+      file: crates/ah-cli/src/manager_seeded_launch_tests.rs
+      description: With model-fallback false, S, the operator's fork and the registered launchConfig.env carry CLAUDE_CODE_NO_MODEL_FALLBACK=1 and --print-seed shows modelFallback; with the default none does.
+      status: passing
+    - test_name: the_launch_reads_the_workspaces_model_fallback
+      file: crates/ah-cli/src/manager_seeded_launch_tests.rs
+      description: The seeded launch reads [manager] model-fallback from the workspace, true when unset, and refuses a non-boolean naming its layer.
+      status: passing
+    - test_name: an_unseeded_manager_session_without_model_fallback_asks_for_none
+      file: crates/ah-rest-server/src/manager_fresh_spawn.rs
+      description: With model-fallback false, an unseeded Manager session's task request carries settings.modelFallback false; a seeded fork's does not; the default adds nothing.
+      status: passing
+    - test_name: task_executor_manager_model_fallback_setting_becomes_the_claude_switch
+      file: crates/ah-rest-server/src/executor/tests/mod.rs
+      description: settings.modelFallback false becomes CLAUDE_CODE_NO_MODEL_FALLBACK=1 on the Manager's own launch, is refused on any other, and true, none or a non-boolean behave as specified.
+      status: passing
+
+*** Implementation Notes
+    - Model fallback (2026-12-10). m4's step-0 smoke 8 ran the operator's fork on Sonnet although it asked for Opus: Claude Code's start-up check of claude-opus-5-5 (a 1-token request) got a 429 rate_limit_error with no anthropic-ratelimit-unified-* headers, and the whole session then ran on claude-sonnet-5-5 with nothing in the conversation saying so. Claude Code 2.1.322's substitution checks the model alone, not whether =--model= or its settings named it; =CLAUDE_CODE_NO_MODEL_FALLBACK= turns it off. Against a local stub returning that 429, =--model opus= and settings ="opus"= behaved alike, with =-p= and interactively. The operator's ruling, 2026-12-10: "I guess we can have an option for this. I don't think falling back is all that bad", so the fallback stays the default and =manager.model-fallback = false= is the opt-in.
 
 ** FM22: The Manager on Any Server, Placed Like Any Session (Bridge Manager BRM1)
    :PROPERTIES:
