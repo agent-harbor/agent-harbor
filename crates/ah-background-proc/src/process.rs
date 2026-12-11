@@ -567,4 +567,30 @@ mod tests {
         std::thread::sleep(timeout * 2);
         assert!(process.is_expired(), "a resumed deadline runs again");
     }
+
+    /// A process expires once it has *exceeded* its timeout: with exactly its
+    /// whole timeout used, it is at its deadline, not past it; any time beyond
+    /// that expires it. Both anchors are set ahead of now so that both clocks
+    /// read no time used toward a zero timeout: the wall clock through the
+    /// backwards-clock fallback in `elapsed_toward_timeout`, the monotonic
+    /// clock because `Instant::elapsed` saturates at zero for a later instant.
+    #[test]
+    fn a_process_at_its_deadline_has_not_yet_exceeded_it() {
+        let mut process = BackgroundProcess::new(1, "on its deadline".to_string(), Duration::ZERO);
+        process.created_at = Instant::now() + Duration::from_secs(3600);
+        process.wall_clock_anchor = SystemTime::now() + Duration::from_secs(3600);
+        assert_eq!(process.time_remaining(), Duration::ZERO);
+        assert!(
+            !process.is_expired(),
+            "a used-up timeout is not yet exceeded"
+        );
+
+        process.created_at = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .expect("an instant a millisecond ago");
+        assert!(
+            process.is_expired(),
+            "a millisecond past the deadline expires it"
+        );
+    }
 }
