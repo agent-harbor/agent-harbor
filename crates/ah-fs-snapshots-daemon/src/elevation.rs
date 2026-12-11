@@ -18,14 +18,18 @@
 //!   whose credentials could not be read is refused;
 //! - a token records the uid that registered it, and is redeemed only if
 //!   that uid could have registered it ([`registrant_may_arm`]);
-//! - the child's environment is fixed by the daemon ([`elevated_child_env`])
-//!   and its working directory is [`ELEVATED_CHILD_CWD`]; the request's
-//!   `env` and `workdir` are not used, except a terminal type;
+//! - the child's environment is fixed by the daemon ([`elevated_child_env`]);
+//!   the request's `env` is not used, except a terminal type;
+//! - the child's working directory is the requested one only when it is
+//!   absolute and reached with no symlink in any component
+//!   ([`open_elevated_cwd`]); the child enters it through that descriptor;
 //! - an `argv[0]` override is accepted only when it names the program the
 //!   token authorises ([`bound_arg0`]), so a multi-call binary cannot be
 //!   steered to a different applet than the approved command names.
 
-use std::ffi::CStr;
+use std::ffi::{CStr, OsStr};
+use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use crate::server::PeerCred;
@@ -35,9 +39,6 @@ use crate::server::PeerCred;
 /// through a path the peer chose.
 pub(crate) const ELEVATED_CHILD_PATH: &str =
     "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-
-/// The working directory of an elevated child.
-pub(crate) const ELEVATED_CHILD_CWD: &str = "/";
 
 /// The one request variable an elevated child may keep, after
 /// [`is_plain_term`] checks it: the terminal type, which a PTY session needs
@@ -78,12 +79,35 @@ pub(crate) fn authorize_elevation_peer(
     }
 }
 
+/// Open the working directory a `RunElevated` request names, for the child
+/// to enter by descriptor. An empty `workdir` means `/`. The path must be
+/// absolute, hold no `.` or `..` component, and be reached with no symlink in
+/// any component (`containment::open_no_symlinks`), so a path the requester
+/// can redirect never decides where an elevated child starts.
+pub(crate) fn open_elevated_cwd(workdir: &[u8]) -> Result<OwnedFd, String> {
+    let path = if workdir.is_empty() {
+        Path::new("/")
+    } else {
+        Path::new(OsStr::from_bytes(workdir))
+    };
+    crate::containment::open_no_symlinks(path, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .map_err(|error| {
+            format!(
+                "RunElevated refused: working directory {} must be absolute and reached with \
+                 no symlink: {error}",
+                path.display()
+            )
+        })
+}
+
 /// The `argv[0]` an elevated child is given. Without an override it is the
 /// program itself. An override is accepted only when its file name is the
 /// program's (the broker passes what the user typed: `ls` or `./ls` for
 /// `/usr/bin/ls`); anything else is refused, because a multi-call binary
 /// picks what it does by the file name in `argv[0]`, and the token
-/// authorises the program, not a name the request chose.
+/// authorises the program, not a name the request chose. The directory part
+/// of an accepted override selects nothing: the program is `argv[0]` of the
+/// authorised command, resolved by the daemon.
 pub(crate) fn bound_arg0(program: &str, requested: Option<&str>) -> Result<Option<String>, String> {
     let Some(requested) = requested else {
         return Ok(None);

@@ -616,8 +616,9 @@ The paths below show **production** locations (no `AH_DEV_MODE`). In dev mode, a
   a stale or inaccessible one included, which then fails socket validation loudly
   rather than being bypassed — and the user-started socket otherwise. A daemon running
   as root with no `--socket-path` binds the system socket.
-- Per-user root: `/run/agentharborfsd/{uid}/` for the system service (a
-  user-started daemon: `$XDG_RUNTIME_DIR/agentharborfsd/{uid}/`;
+- Per-user root: `/run/agentharborfsd-users/{uid}/` for the system service,
+  a sibling of the socket directory (a user-started daemon:
+  `$XDG_RUNTIME_DIR/agentharborfsd-users/{uid}/`;
   `AGENTHARBORFSD_USER_ROOT` overrides the base). The daemon serves a FUSE
   mount point, an interpose runtime directory or an interpose socket only
   strictly beneath the caller's per-user root, and refuses every other path

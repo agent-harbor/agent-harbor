@@ -508,7 +508,7 @@ AUTOMOUNT="${AGENTHARBORFS_FUSE_AUTOMOUNT:-1}"
 
 # The daemon just started serves a mount point or interpose runtime
 # directory only strictly beneath the caller's per-user root
-# (`<base>/<uid>/`, `/run/agentharborfsd/<uid>/` for this root daemon), which
+# (`<base>/<uid>/`, `/run/agentharborfsd-users/<uid>/` for this root daemon), which
 # it names and makes once it is up (`print-user-root`). Ask the daemon on
 # $SOCKET_PATH, not the default socket: the mount point printed is beneath
 # the root of the daemon this script started. The root and everything above

@@ -80,14 +80,18 @@ pub(crate) fn drops_privileges(supervisor_euid: u32, uid: u32) -> bool {
     supervisor_euid == 0 && uid != 0
 }
 
-/// Arrange for `command` to run as `uid:gid`, with the requester's
-/// supplementary groups and only the capabilities `retained` names.
+/// Arrange for `command` to run as `uid:gid`, with `gid` as its only group
+/// (no supplementary groups from the user database: a group the requester
+/// has dropped is not handed back to it, `specs/Sandboxing/Privileged-Daemon.md`
+/// § "Identifying the principal") and only the capabilities `retained`
+/// names.
 ///
 /// Call it only when [`drops_privileges`] says so: a non-root supervisor
 /// cannot change its groups (`setgroups` needs `CAP_SETGID`).
 ///
-/// The child sets its groups, then its gid, then its uid (`setgid` after
-/// `setuid` would fail). With [`RetainedCapabilities::Nothing`] it then
+/// The child sets its groups (`setgroups([gid])`), then its gid, then its
+/// uid (`setgid` after `setuid` would fail). It reads no user database after
+/// the fork, so nothing in it can block on a lock another thread held. With [`RetainedCapabilities::Nothing`] it then
 /// checks that it cannot become root again, so a failed drop never reaches
 /// `execve` (CERT POS37-C).
 #[cfg(unix)]
@@ -97,11 +101,9 @@ pub(crate) fn drop_privileges_before_exec(
     gid: u32,
     retained: RetainedCapabilities,
 ) {
-    let username = lookup_username(uid);
-    // SAFETY: the closure runs in the forked child before `execve`. It calls
-    // only the identity and capability system calls below plus
-    // `initgroups`, which the FUSE host spawn has used here since it first
-    // dropped privileges.
+    // SAFETY: the closure runs in the forked child before `execve` and calls
+    // only the identity and capability system calls below, which are
+    // async-signal-safe.
     unsafe {
         command.pre_exec(move || {
             #[cfg(target_os = "linux")]
@@ -112,11 +114,8 @@ pub(crate) fn drop_privileges_before_exec(
                 // without it a 0 → non-zero setuid clears every capability.
                 return Err(io::Error::last_os_error());
             }
-            let groups_set = match &username {
-                Some(name) => libc::initgroups(name.as_ptr(), gid as _) == 0,
-                None => false,
-            };
-            if !groups_set && libc::setgroups(0, std::ptr::null()) != 0 {
+            let groups = [gid as libc::gid_t];
+            if libc::setgroups(1, groups.as_ptr()) != 0 {
                 return Err(io::Error::last_os_error());
             }
             if libc::setgid(gid) != 0 {
@@ -207,36 +206,6 @@ unsafe fn raise_ambient_sys_admin() -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-/// The user name of `uid` from the password database, for `initgroups`.
-/// `None` when the user is unknown or the lookup fails.
-#[cfg(unix)]
-pub(crate) fn lookup_username(uid: u32) -> Option<std::ffi::CString> {
-    use std::ffi::CStr;
-    // getpwuid_r(3) with a buffer larger than _SC_GETPW_R_SIZE_MAX usually is.
-    let mut buf = vec![0u8; 4096];
-    // SAFETY: `passwd` is plain data; getpwuid_r fills it or leaves `result`
-    // null, and its strings point into `buf`, which outlives their use here.
-    let mut passwd: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut result: *mut libc::passwd = std::ptr::null_mut();
-    let ret = unsafe {
-        libc::getpwuid_r(
-            uid,
-            &mut passwd,
-            buf.as_mut_ptr() as *mut libc::c_char,
-            buf.len(),
-            &mut result,
-        )
-    };
-    if ret != 0 || result.is_null() {
-        return None;
-    }
-    let name_ptr = unsafe { (*result).pw_name };
-    if name_ptr.is_null() {
-        return None;
-    }
-    Some(unsafe { CStr::from_ptr(name_ptr) }.to_owned())
 }
 
 /// Retains the process-group identity after Tokio has reaped the direct child.

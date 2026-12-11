@@ -583,7 +583,7 @@ mod interpose_cleanup_token_tests {
         std::env::remove_var("AGENTHARBORFS_FUSE_MOUNT_POINT");
 
         let base = ah_domain_types::get_default_mount_point();
-        let user_root = Path::new("/run/agentharborfsd/1000");
+        let user_root = Path::new("/run/agentharborfsd-users/1000");
         let w1 = Path::new("/home/u/project-one");
         let w2 = Path::new("/home/u/project-two");
 

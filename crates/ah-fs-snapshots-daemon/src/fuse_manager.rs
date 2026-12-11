@@ -302,6 +302,14 @@ impl AgentHarborFsFuseManager {
         let host_bin = FUSE_HOST.locate().map_err(FuseError::runtime)?;
         debug!(operation = "fuse_mount_host_bin_resolved", host_bin = %host_bin.display(), "Resolved AgentHarborFS FUSE host binary");
 
+        // A host that keeps the daemon's identity (macOS) would open a
+        // HostFs store as root: refused for any requester but root.
+        refuse_hostfs_for_a_host_that_keeps_root(
+            &request.backstore,
+            host_keeps_daemon_identity(daemon_ids().0, request.uid),
+            request.uid,
+        )?;
+
         debug!(operation = "fuse_mount_prepare_runtime", mount_point = ?String::from_utf8_lossy(&request.mount_point), "Preparing FUSE runtime paths");
         let runtime = Arc::new(FuseRuntimePaths::prepare(&request, mount_point.root())?);
         debug!(operation = "fuse_mount_runtime_prepared", mount_point = ?String::from_utf8_lossy(&request.mount_point), "FUSE runtime paths prepared");
@@ -924,6 +932,54 @@ fn build_fs_config(
     Ok(config)
 }
 
+/// Whether the FUSE host serving `uid` keeps the identity of the daemon
+/// (effective uid `daemon_euid`) instead of running as `uid`: the daemon
+/// serves another user and does not drop privileges for the host
+/// (`spawn_agentharborfs_host`: never on macOS, whose macFUSE mounts need the
+/// session's privileges; on Linux whenever a root daemon serves a non-root
+/// requester).
+fn host_keeps_daemon_identity(daemon_euid: u32, uid: u32) -> bool {
+    let host_drops = cfg!(not(target_os = "macos"))
+        && crate::supervisor_process::drops_privileges(daemon_euid, uid);
+    daemon_euid != uid && !host_drops
+}
+
+/// Refuse a `HostFs` backstore for a non-root requester whose host keeps the
+/// daemon's identity (`keeps_daemon_identity`, from
+/// [`host_keeps_daemon_identity`]; macOS, whose macFUSE host keeps root).
+///
+/// Such a host opens the store as root: `Store::open` makes the root and
+/// what is missing below it, creates its lock file and opens its database,
+/// all by path. Confining the root to the requester's per-user root was not
+/// enough: a directory there the requester owns (a former mount point, its
+/// interpose runtime directory) can hold the requester's symlinks
+/// (`store.lock`, `blobs`, `snapshots/<id>` to `/etc` or
+/// `/Library/LaunchDaemons`), which root would follow (audit-mgr #565 on
+/// macOS, review). An `Overlay` backstore is refused the same way: such a
+/// host would read its lower root as root, past the permissions of every
+/// directory above it. A root requester could act as root anyway and is
+/// served as before.
+fn refuse_hostfs_for_a_host_that_keeps_root(
+    backstore: &AgentHarborFsFuseBackstore,
+    keeps_daemon_identity: bool,
+    uid: u32,
+) -> Result<(), FuseError> {
+    if matches!(
+        backstore,
+        AgentHarborFsFuseBackstore::HostFs(_) | AgentHarborFsFuseBackstore::Overlay(_)
+    ) && keeps_daemon_identity
+        && uid != 0
+    {
+        return Err(FuseError::runtime(
+            "a HostFs or Overlay backstore needs a host that runs as the requester; this \
+             platform's FUSE host keeps the daemon's identity, so it is refused for uid other \
+             than root"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn backstore_from_request(
     backstore: &AgentHarborFsFuseBackstore,
     tmpfs_root: Option<&Path>,
@@ -938,8 +994,11 @@ fn backstore_from_request(
             // 0755 directories wherever it named (under `/etc`, say). The
             // host opens the store and makes what is missing of it
             // (`agentharborfs_core::persist::Store::open`) with the rights
-            // it runs with: the requester's wherever the supervisor drops
-            // privileges to it (`spawn_agentharborfs_host`).
+            // it runs with: the requester's where the supervisor drops
+            // privileges to it (Linux), and the daemon's where it does not
+            // (macOS, whose macFUSE host keeps root), in which case only a
+            // root requester gets here
+            // (`refuse_hostfs_for_a_host_that_keeps_root`).
             // A disk backstore is a persistent store: a host the supervisor
             // restarts (or the next daemon) reopens every snapshot and branch
             // (AgentHarborFS-Persistence.md). In-memory and tmpfs backstores
@@ -1102,7 +1161,12 @@ async fn supervisor_loop(context: FuseSupervisorContext) {
                         )
                         .await;
                         runtime.clear_pid();
-                        unmount_until_gone(&mount_point, &cleanup_status).await;
+                        unmount_contained_until_gone(
+                            &contained_mount_point,
+                            &mount_point,
+                            &cleanup_status,
+                        )
+                        .await;
                         if shutdown.is_cancelled() {
                             break;
                         }
@@ -1163,7 +1227,7 @@ async fn supervisor_loop(context: FuseSupervisorContext) {
                         )
                         .await;
                         runtime.clear_pid();
-                        unmount_until_gone(&mount_point, &cleanup_status).await;
+                        unmount_contained_until_gone(&contained_mount_point, &mount_point, &cleanup_status).await;
 
                         if shutdown.is_cancelled() || terminal_error.is_some() {
                             break;
@@ -1242,7 +1306,7 @@ async fn supervisor_loop(context: FuseSupervisorContext) {
         runtime: &runtime,
         restart_count,
     };
-    unmount_until_gone(&mount_point, &cleanup_status).await;
+    unmount_contained_until_gone(&contained_mount_point, &mount_point, &cleanup_status).await;
 
     #[cfg(target_os = "linux")]
     if let Some(tmpfs_mount) = tmpfs_mount.as_mut() {
@@ -1328,6 +1392,27 @@ async fn terminate_transport_until_reaped(
             }
         }
     }
+}
+
+/// [`unmount_until_gone`] for a mount point under a per-user root, after the
+/// directories above it are checked again (`ContainedPath::check_ancestors`):
+/// still the daemon's and on the per-user root's filesystem. The unmount
+/// commands resolve the path by name as root, so a mount in one of those
+/// directories could otherwise answer for the last component (a symlink to
+/// another mount point, which root would unmount). When the check fails,
+/// nothing is unmounted by path; the failure is reported instead.
+async fn unmount_contained_until_gone(
+    contained: &ContainedPath,
+    mount_point: &Path,
+    cleanup_status: &FuseCleanupStatus<'_>,
+) {
+    if let Err(error) = contained.check_ancestors() {
+        let message = format!("the FUSE mount point is not unmounted by path: {error}");
+        warn!(error = %error, path = %mount_point.display(), "refusing to unmount a FUSE mount point whose directories changed");
+        cleanup_status.report_failure(0, message).await;
+        return;
+    }
+    unmount_until_gone(mount_point, cleanup_status).await;
 }
 
 /// Confirm that the mount is gone before allowing a restart or releasing the
@@ -1431,18 +1516,6 @@ async fn spawn_agentharborfs_host(
         // On Linux, drop privileges as before
         #[cfg(not(target_os = "macos"))]
         if current_euid == 0 && request.uid != 0 {
-            // Look up username from uid for initgroups call. We need the username
-            // to properly initialize supplementary groups.
-            let username = crate::supervisor_process::lookup_username(request.uid);
-            let username_for_log = username.as_ref().map(|s| s.to_string_lossy().into_owned());
-
-            debug!(
-                uid = request.uid,
-                gid = request.gid,
-                username = ?username_for_log,
-                "looked up username for privilege drop"
-            );
-
             // The unsafe block is required by CommandExt but the operations are
             // limited to setting the uid/gid of the child process plus
             // preserving CAP_SYS_ADMIN through setuid + execve via the
@@ -2680,5 +2753,59 @@ while true; do sleep 1; done
         unsafe {
             libc::utimes(cpath.as_ptr(), times.as_ptr());
         }
+    }
+
+    /// Audit review (#565 on macOS): a host that keeps the daemon's
+    /// identity would open a HostFs store as root, following symlinks the
+    /// requester planted in it, so a HostFs backstore is refused for a
+    /// non-root requester of such a host; a host that runs as the requester
+    /// (Linux) is given any root, and a root requester is served as before.
+    #[test]
+    fn contain_hostfs_backstore_is_refused_when_the_host_keeps_root() {
+        let hostfs =
+            AgentHarborFsFuseBackstore::HostFs(crate::types::AgentHarborFsHostFsBackstore {
+                root: b"/private/var/stand-in/store".to_vec(),
+                prefer_native_snapshots: false,
+            });
+        let refused = refuse_hostfs_for_a_host_that_keeps_root(&hostfs, true, 501);
+        assert!(
+            refused.as_ref().is_err_and(|e| e.to_string().contains("runs as the requester")),
+            "a non-root requester's HostFs store is refused for a root host: {refused:?}"
+        );
+        assert!(
+            refuse_hostfs_for_a_host_that_keeps_root(&hostfs, true, 0).is_ok(),
+            "a root requester is served as before"
+        );
+        let overlay =
+            AgentHarborFsFuseBackstore::Overlay(crate::types::AgentHarborFsHostFsBackstore {
+                root: b"/Users/someone/private/sub".to_vec(),
+                prefer_native_snapshots: false,
+            });
+        assert!(
+            refuse_hostfs_for_a_host_that_keeps_root(&overlay, true, 501).is_err(),
+            "a root host would read a non-root requester's overlay lower root as root"
+        );
+        assert!(
+            refuse_hostfs_for_a_host_that_keeps_root(&hostfs, false, 1000).is_ok(),
+            "a host that runs as the requester opens its own store"
+        );
+        assert!(
+            refuse_hostfs_for_a_host_that_keeps_root(
+                &AgentHarborFsFuseBackstore::InMemory(Vec::new()),
+                true,
+                501
+            )
+            .is_ok()
+        );
+
+        // Who keeps the daemon's identity: never the requester's own daemon
+        // or root serving root; a root daemon serving another user on macOS
+        // (macFUSE needs it), never on Linux (the host drops to the user).
+        assert!(!host_keeps_daemon_identity(1000, 1000));
+        assert!(!host_keeps_daemon_identity(0, 0));
+        #[cfg(target_os = "macos")]
+        assert!(host_keeps_daemon_identity(0, 501));
+        #[cfg(not(target_os = "macos"))]
+        assert!(!host_keeps_daemon_identity(0, 1000));
     }
 }

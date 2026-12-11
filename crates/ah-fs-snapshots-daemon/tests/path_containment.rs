@@ -921,3 +921,121 @@ async fn contain_caller_paths_never_land_in_the_daemons_runtime_dir() {
         log.display()
     );
 }
+
+/// Mount a tmpfs with `options` on `dir`, and say whether that worked.
+#[cfg(target_os = "linux")]
+fn mount_tmpfs(options: &str, dir: &Path) -> bool {
+    std::process::Command::new("mount")
+        .args(["-t", "tmpfs", "-o", options, "tmpfs"])
+        .arg(dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Unmount `dir`, and say whether that worked.
+#[cfg(target_os = "linux")]
+fn unmount(dir: &Path) -> bool {
+    std::process::Command::new("umount")
+        .arg(dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Audit review (mount crossing, HIGH): a caller FUSE-mounted its own server
+/// on a mount point the daemon gave it, had the server report that
+/// directory as root's (mode 0755), and named a mount point below it; the
+/// walk accepted the "daemon's" directory, and the host then mounted by a
+/// path the caller's server resolved (a symlink to `/etc`). A tmpfs owned by
+/// root stands in for that server here: a directory on another filesystem
+/// than the per-user root is refused as an ancestor, and a caller's
+/// directory that is already a mount point is neither chowned nor mounted
+/// over. Needs root (it mounts tmpfs), so it is ignored by default and run
+/// as root with `--ignored`; run that way without root, it fails.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root: sudo -E cargo test -p ah-fs-snapshots-daemon --test path_containment -- --ignored contain_fuse_mount_point_across_a_mount_is_refused"]
+async fn contain_fuse_mount_point_across_a_mount_is_refused() {
+    // SAFETY: geteuid has no preconditions.
+    assert_eq!(
+        unsafe { libc::geteuid() },
+        0,
+        "contain_fuse_mount_point_across_a_mount_is_refused mounts tmpfs and needs root"
+    );
+    let _lock = ENV_LOCK.lock().await;
+    let root = Root::new();
+    let state = root.state();
+    let (uid, gid) = requester();
+    let log = log_path("contain_fuse_mount_point_across_a_mount_is_refused");
+    let user_root = root.user_root(uid);
+    let open = std::fs::Permissions::from_mode(0o755);
+    // The caller's former mount point, now covered by "its" filesystem that
+    // reports root's 0755 directory, as a daemon directory would be.
+    let crossed = user_root.join("a");
+    // A daemon directory, and in it a caller's directory with a mount on it.
+    let leaf = user_root.join("sessions/leaf");
+    let sessions = user_root.join("sessions");
+    for dir in [&user_root, &crossed, &sessions, &leaf] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::set_permissions(dir, open.clone()).unwrap();
+    }
+    std::os::unix::fs::chown(&leaf, Some(uid), Some(gid)).unwrap();
+    let mounted_crossed = mount_tmpfs("mode=0755", &crossed);
+    let mounted_leaf = mount_tmpfs(&format!("mode=0755,uid={uid},gid={gid}"), &leaf);
+
+    let below = crossed.join("b");
+    let through_mount = send(&state, fuse_request(&below, uid, gid), uid, gid).await;
+    let below_made = below.exists();
+    let on_mount = send(&state, fuse_request(&leaf, uid, gid), uid, gid).await;
+    let host_ran = leaf.join(".agentharborfs").exists();
+    let leaf_owner = stat(&leaf);
+    for mount_point in [&below, &leaf] {
+        let _ = send(
+            &state,
+            Request::UnmountAgentHarborFsFuse(
+                mount_point.to_string_lossy().into_owned().into_bytes(),
+            ),
+            uid,
+            gid,
+        )
+        .await;
+    }
+    let unmounted = [&leaf, &crossed].map(|dir| unmount(dir.as_path()));
+    std::fs::write(
+        &log,
+        format!(
+            "mounted: crossed {mounted_crossed}, leaf {mounted_leaf}\n\
+             through the mount: {through_mount:?}\nmade below it: {below_made}\n\
+             on the mount: {on_mount:?}\nhost ran: {host_ran}\nleaf: {leaf_owner:?}\n\
+             unmounted: {unmounted:?}\n"
+        ),
+    )
+    .unwrap();
+
+    assert!(
+        mounted_crossed && mounted_leaf,
+        "the test's tmpfs mounts failed; log {}",
+        log.display()
+    );
+    assert!(
+        refusal_text(&through_mount)
+            .is_some_and(|t| t.contains("refused") && t.contains("per-user root")),
+        "a mount point below a directory on another filesystem must be refused: \
+         {through_mount:?}; log {}",
+        log.display()
+    );
+    assert!(
+        !below_made,
+        "nothing is made through the mount; log {}",
+        log.display()
+    );
+    assert!(
+        matches!(on_mount, Response::Error(_)) && !host_ran,
+        "a caller's directory that is already a mount point is not mounted over: \
+         {on_mount:?}; log {}",
+        log.display()
+    );
+}

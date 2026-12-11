@@ -38,7 +38,7 @@
   check and before the unmount, the user swaps =~/x= for a symlink (for example
   =renameat2(RENAME_EXCHANGE)= in a loop) to a directory that holds a mount
   named =agentharborfs-a=: another user's AgentHarborFS mount under their
-  per-user root (=/run/agentharborfsd/<uid>/agentharborfs-<hash>=, names
+  per-user root (=/run/agentharborfsd-users/<uid>/agentharborfs-<hash>=, names
   readable in =/proc/self/mountinfo=), or any other mount point with that name.
   Root then runs =fusermount -u -z= / =umount -l= through the symlink and
   detaches that mount, and =rmdir= removes it when empty. The daemon's

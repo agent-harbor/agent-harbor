@@ -14,9 +14,15 @@
 //! Now every such path must lie strictly beneath the caller's **per-user
 //! root**, `<base>/<uid>/`, a directory the daemon owns and only it creates
 //! entries in. A root daemon's base is [`DEFAULT_USER_ROOT_BASE`]:
-//! `/run/agentharborfsd` on Linux, `/var/run/agentharborfsd` on macOS, whose
-//! sealed system volume has no `/run` to make (`/var/run` is
+//! `/run/agentharborfsd-users` on Linux, `/var/run/agentharborfsd-users` on
+//! macOS, whose sealed system volume has no `/run` to make (`/var/run` is
 //! `/private/var/run`, root's and writable); [`USER_ROOT_ENV`] overrides it.
+//! The base is a sibling of the daemon's socket directory
+//! (`/run/agentharborfsd`), never inside it: a sandbox that is given the
+//! socket's directory sees no per-user root, and a user who may not enter
+//! the socket's directory (it is `0750` to the access group) can still reach
+//! its own mount points. The base is `0711` (users pass through it, nobody
+//! lists it), like the clone root `/run/agentharborfsd-clones`.
 //! The daemon acts on these paths only through descriptors:
 //!
 //! - each component is resolved from the per-user root's descriptor with
@@ -64,19 +70,21 @@ use std::fmt;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-/// The base of the per-user roots of a root daemon on Linux.
+/// The base of the per-user roots of a root daemon on Linux: a sibling of
+/// the socket directory `/run/agentharborfsd`, never inside it.
 #[cfg(not(target_os = "macos"))]
-pub const DEFAULT_USER_ROOT_BASE: &str = "/run/agentharborfsd";
+pub const DEFAULT_USER_ROOT_BASE: &str = "/run/agentharborfsd-users";
 
 /// The base of the per-user roots of a root daemon on macOS: `/run` cannot
 /// be made on the sealed read-only system volume, so a base there failed
 /// every FUSE and interpose mount. `/var/run` (`/private/var/run`) is
 /// root's, writable, and cleared at boot like Linux's `/run`.
 #[cfg(target_os = "macos")]
-pub const DEFAULT_USER_ROOT_BASE: &str = "/var/run/agentharborfsd";
+pub const DEFAULT_USER_ROOT_BASE: &str = "/var/run/agentharborfsd-users";
 
 /// Overrides the base of the per-user roots (tests, development daemons).
 pub const USER_ROOT_ENV: &str = "AGENTHARBORFSD_USER_ROOT";
@@ -100,8 +108,8 @@ pub fn user_root_base_from_env() -> PathBuf {
 
 /// [`user_root_base_from_env`] for the given override, effective uid and
 /// `XDG_RUNTIME_DIR`. An unprivileged daemon without `XDG_RUNTIME_DIR` uses
-/// `/run/user/<uid>` on Linux and its own temporary directory on macOS
-/// (`$TMPDIR`, private to the user; there is no `/run` there).
+/// `/run/user/<uid>` on Linux and [`private_tmp_base`] on macOS (there is no
+/// `/run` there).
 fn user_root_base(
     override_base: Option<std::ffi::OsString>,
     euid: u32,
@@ -115,10 +123,26 @@ fn user_root_base(
     }
     let runtime_dir = xdg_runtime_dir.filter(|value| !value.is_empty()).map(PathBuf::from);
     #[cfg(target_os = "macos")]
-    let runtime_dir = runtime_dir.unwrap_or_else(std::env::temp_dir);
+    let Some(runtime_dir) = runtime_dir else {
+        return private_tmp_base(euid);
+    };
     #[cfg(not(target_os = "macos"))]
     let runtime_dir = runtime_dir.unwrap_or_else(|| PathBuf::from(format!("/run/user/{euid}")));
-    runtime_dir.join("agentharborfsd")
+    // A sibling of the user daemon's socket directory
+    // (`<runtime dir>/agentharborfsd`), never inside it.
+    runtime_dir.join("agentharborfsd-users")
+}
+
+/// The base of an unprivileged macOS daemon without `XDG_RUNTIME_DIR`:
+/// `/tmp/ahfsd-<uid>`, short enough that an interpose socket
+/// `<base>/<uid>/interpose-sessions/<pid>-<n>-<8 hex>/agentharborfs.sock`
+/// stays within macOS's 104-byte `sun_path` (`$TMPDIR`, under
+/// `/var/folders/…/T/`, did not). It lies in the shared `/tmp`, so
+/// [`UserRoot::open`] makes it `0700` and refuses one that is another user's,
+/// a symlink, or writable by a group or other.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn private_tmp_base(euid: u32) -> PathBuf {
+    PathBuf::from(format!("/tmp/ahfsd-{euid}"))
 }
 
 fn effective_ids() -> (u32, u32) {
@@ -286,6 +310,20 @@ fn is_dir(st: &libc::stat) -> bool {
 /// symlink: `openat2(RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH)` on Linux,
 /// `openat(O_NOFOLLOW)` elsewhere or when the kernel predates `openat2`.
 pub fn open_beneath(dir: BorrowedFd<'_>, name: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
+    open_beneath_with(dir, name, flags, false)
+}
+
+/// [`open_beneath`] that, with `same_mount`, also refuses to cross into
+/// another mount (`RESOLVE_NO_XDEV`, failing with `EXDEV`) on Linux. The
+/// `O_NOFOLLOW` fallback cannot tell; its callers compare `st_dev`.
+fn open_beneath_with(
+    dir: BorrowedFd<'_>,
+    name: &CStr,
+    flags: libc::c_int,
+    same_mount: bool,
+) -> io::Result<OwnedFd> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = same_mount;
     #[cfg(target_os = "linux")]
     {
         // SAFETY: an all-zero `open_how` is valid; the fields are set below.
@@ -293,6 +331,9 @@ pub fn open_beneath(dir: BorrowedFd<'_>, name: &CStr, flags: libc::c_int) -> io:
         how.flags = (flags | libc::O_CLOEXEC) as u64;
         how.resolve =
             libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS;
+        if same_mount {
+            how.resolve |= libc::RESOLVE_NO_XDEV;
+        }
         // SAFETY: `dir` is live, `name` NUL-terminated, `how` initialised
         // and its size passed; the result is a new descriptor or -1.
         let fd = unsafe {
@@ -328,6 +369,20 @@ pub fn open_beneath(dir: BorrowedFd<'_>, name: &CStr, flags: libc::c_int) -> io:
 fn open_dir_beneath(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<OwnedFd> {
     open_beneath(dir, name, libc::O_RDONLY | libc::O_DIRECTORY)
 }
+
+/// [`open_dir_beneath`] that never crosses into another mount on Linux
+/// (`EXDEV`): for the walk below a per-user root, which also compares
+/// `st_dev` with the root's on every platform.
+fn open_dir_same_mount(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<OwnedFd> {
+    open_beneath_with(dir, name, libc::O_RDONLY | libc::O_DIRECTORY, true)
+}
+
+/// Why a directory under a per-user root on another filesystem is refused.
+const ANCESTOR_MOUNT_DETAIL: &str = "a directory above it is a mount point (another filesystem \
+     than the per-user root); a caller's own mount could answer for it";
+/// Why a caller's directory that is already a mount point is refused.
+const LEAF_MOUNT_DETAIL: &str = "it is already a mount point (another filesystem than the \
+     per-user root); nothing is mounted over a caller's mount";
 
 /// `fchown` then `fchmod` the inode behind `fd`.
 pub fn fchown_fchmod(fd: BorrowedFd<'_>, uid: u32, gid: u32, mode: libc::mode_t) -> io::Result<()> {
@@ -383,6 +438,10 @@ pub fn contain_lexically(
 pub struct UserRoot {
     path: PathBuf,
     fd: Arc<OwnedFd>,
+    /// The filesystem of the per-user root: every directory a contained path
+    /// walks must be on it, so no mount (a caller's FUSE server, say) answers
+    /// for one.
+    dev: libc::dev_t,
     uid: u32,
     gid: u32,
 }
@@ -418,7 +477,12 @@ impl UserRoot {
             });
         }
         let (euid, egid) = effective_ids();
-        match std::fs::create_dir_all(base) {
+        // A root daemon's base is passed through by every user it serves and
+        // listed by none (`0711`); a non-root daemon's is its own user's
+        // alone, made private (one in the shared `/tmp` must not be listable
+        // by others).
+        let base_mode: u32 = if euid == 0 { 0o711 } else { 0o700 };
+        match std::fs::DirBuilder::new().recursive(true).mode(base_mode).create(base) {
             Ok(()) => {}
             Err(error) => return Err(io_err(base, error)),
         }
@@ -451,6 +515,15 @@ impl UserRoot {
                          be writable by no group or other",
             });
         }
+        if euid != 0 {
+            // A non-root daemon's base is its user's alone (0700), also when
+            // an earlier daemon made it 0755: tightened through the
+            // descriptor just checked to be the daemon's.
+            // SAFETY: `base_fd` is a live descriptor of a directory the
+            // daemon owns.
+            cvt(unsafe { libc::fchmod(base_fd.as_raw_fd(), 0o700) })
+                .map_err(|error| io_err(base, error))?;
+        }
 
         let path = base.join(uid.to_string());
         let name = CString::new(uid.to_string()).expect("a decimal uid holds no NUL byte");
@@ -461,8 +534,10 @@ impl UserRoot {
                 return Err(io_err(&path, error));
             }
         }
+        // Not across a mount (`EXDEV`): the root's filesystem is the one
+        // every contained path must stay on.
         let fd =
-            open_dir_beneath(base_fd.as_fd(), &name).map_err(|error| ContainError::Symlink {
+            open_dir_same_mount(base_fd.as_fd(), &name).map_err(|error| ContainError::Symlink {
                 what: WHAT,
                 path: path.clone(),
                 error,
@@ -481,6 +556,7 @@ impl UserRoot {
         Ok(Self {
             path,
             fd: Arc::new(fd),
+            dev: st.st_dev,
             uid,
             gid,
         })
@@ -499,10 +575,13 @@ impl UserRoot {
             )
         };
         assert!(fd >= 0, "open test root {}", dir.display());
+        // SAFETY: `fd` was just opened and is owned by nothing else.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let dev = fstat(fd.as_fd()).expect("stat test root").st_dev;
         Self {
             path: dir.to_path_buf(),
-            // SAFETY: `fd` was just opened and is owned by nothing else.
-            fd: Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }),
+            fd: Arc::new(fd),
+            dev,
             uid,
             gid,
         }
@@ -649,6 +728,9 @@ impl ContainedPath {
         if !is_dir(st) {
             return Err(self.symlink(io::Error::from_raw_os_error(libc::ENOTDIR)));
         }
+        // Before the owner: a mount answers for its own root, so a caller's
+        // FUSE server can report root's uid and mode 0755 for it.
+        self.check_same_filesystem(st, ANCESTOR_MOUNT_DETAIL)?;
         if st.st_uid != euid {
             return Err(self.foreign(st.st_uid, euid));
         }
@@ -660,6 +742,47 @@ impl ContainedPath {
             });
         }
         Ok(())
+    }
+
+    /// Refuse `st` (a directory resolved under the per-user root) when it is
+    /// on another filesystem than the root: a mount point, which whoever
+    /// mounted it answers for (audit review: a caller's FUSE server mounted
+    /// on its own mount point reported root's directory there, and a symlink
+    /// to `/etc` below it).
+    fn check_same_filesystem(
+        &self,
+        st: &libc::stat,
+        detail: &'static str,
+    ) -> Result<(), ContainError> {
+        if st.st_dev != self.root.dev {
+            return Err(ContainError::Occupied {
+                what: self.what,
+                path: self.path.clone(),
+                detail,
+            });
+        }
+        Ok(())
+    }
+
+    /// The refusal of a walk that `RESOLVE_NO_XDEV` stopped at a mount.
+    fn crossed_mount(&self, error: io::Error, detail: &'static str) -> ContainError {
+        if error.raw_os_error() == Some(libc::EXDEV) {
+            ContainError::Occupied {
+                what: self.what,
+                path: self.path.clone(),
+                detail,
+            }
+        } else {
+            self.symlink(error)
+        }
+    }
+
+    /// Check again, without making anything, that every directory above the
+    /// last component is still the daemon's and on the per-user root's
+    /// filesystem: before the daemon acts on the path by name (an unmount),
+    /// which resolves it again.
+    pub fn check_ancestors(&self) -> Result<(), ContainError> {
+        self.walk_ancestors(self.components.len() - 1, false).map(drop)
     }
 
     /// Walk the directories above the component at `upto` from the root's
@@ -682,12 +805,12 @@ impl ContainedPath {
                     }
                 }
             }
-            let next = match open_dir_beneath(current.as_fd(), name) {
+            let next = match open_dir_same_mount(current.as_fd(), name) {
                 Ok(fd) => fd,
                 Err(error) if !make && error.raw_os_error() == Some(libc::ENOENT) => {
                     return Ok(None);
                 }
-                Err(error) => return Err(self.symlink(error)),
+                Err(error) => return Err(self.crossed_mount(error, ANCESTOR_MOUNT_DETAIL)),
             };
             if made {
                 // mkdirat applied the umask; state the mode exactly.
@@ -783,8 +906,13 @@ impl ContainedPath {
                 return Err(self.io(error));
             }
         }
-        let dir = open_dir_beneath(parent.as_fd(), name).map_err(|error| self.symlink(error))?;
+        let dir = open_dir_same_mount(parent.as_fd(), name)
+            .map_err(|error| self.crossed_mount(error, LEAF_MOUNT_DETAIL))?;
         let st = fstat(dir.as_fd()).map_err(|error| self.io(error))?;
+        // Checked here, right before the daemon chowns it and the host
+        // mounts on it: a caller's own mount there is never chowned or
+        // mounted over.
+        self.check_same_filesystem(&st, LEAF_MOUNT_DETAIL)?;
         if !made && st.st_uid != self.root.uid {
             return Err(self.foreign(st.st_uid, self.root.uid));
         }
@@ -834,8 +962,44 @@ impl ContainedPath {
     }
 }
 
+/// Whether `st` is a socket the daemon may give to `uid`: a socket, with no
+/// other hard link, of `uid` or of the daemon. A caller who owns the
+/// directory can hard-link any socket on its filesystem in at the name (a
+/// root-owned one included, where nothing like Linux's
+/// `fs.protected_hardlinks` stops it), and a chown of the name would give
+/// that socket away; a link elsewhere shows as a second link.
+fn check_socket_to_give(st: &libc::stat, uid: u32) -> io::Result<()> {
+    if st.st_mode & libc::S_IFMT != libc::S_IFSOCK {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the interpose socket path does not hold a socket",
+        ));
+    }
+    if st.st_nlink != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "the interpose socket has {} links; a socket linked from elsewhere is not given",
+                st.st_nlink
+            ),
+        ));
+    }
+    let (euid, _) = effective_ids();
+    if st.st_uid != uid && st.st_uid != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "the interpose socket belongs to uid {}, neither to uid {uid} nor to the daemon",
+                st.st_uid
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Give the socket `name` in `parent` to `uid:gid` with `mode`, acting on
-/// the socket inode itself (never through a symlink planted in its place).
+/// the socket inode itself (never through a symlink planted in its place)
+/// and only on a socket [`check_socket_to_give`] accepts, before and after.
 pub fn give_socket_at(
     parent: BorrowedFd<'_>,
     name: &CStr,
@@ -844,12 +1008,7 @@ pub fn give_socket_at(
     mode: libc::mode_t,
 ) -> io::Result<()> {
     let st = fstatat_nofollow(parent, name)?;
-    if st.st_mode & libc::S_IFMT != libc::S_IFSOCK {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "the interpose socket path does not hold a socket",
-        ));
-    }
+    check_socket_to_give(&st, uid)?;
     #[cfg(target_os = "linux")]
     {
         // An `O_PATH | O_NOFOLLOW` descriptor names the socket inode itself.
@@ -869,6 +1028,9 @@ pub fn give_socket_at(
                 "the interpose socket changed while it was given",
             ));
         }
+        // The inode the descriptor holds, checked again: what is changed
+        // below is exactly this one.
+        check_socket_to_give(&opened, uid)?;
         let empty = c"";
         // SAFETY: `fd` is live; AT_EMPTY_PATH acts on `fd` itself.
         cvt(unsafe {
@@ -887,10 +1049,12 @@ pub fn give_socket_at(
             .expect("a decimal descriptor holds no NUL byte");
         // SAFETY: `proc_path` is NUL-terminated.
         cvt(unsafe { libc::chmod(proc_path.as_ptr(), mode) })?;
-        Ok(())
+        check_socket_to_give(&fstat(fd.as_fd())?, uid)
     }
     #[cfg(not(target_os = "linux"))]
     {
+        // No `O_PATH` here: the name is changed with AT_SYMLINK_NOFOLLOW and
+        // checked again afterwards to be the same single-link socket.
         // SAFETY: `parent` is live and `name` NUL-terminated.
         cvt(unsafe {
             libc::fchownat(
@@ -910,7 +1074,13 @@ pub fn give_socket_at(
                 libc::AT_SYMLINK_NOFOLLOW,
             )
         })?;
-        Ok(())
+        let after = fstatat_nofollow(parent, name)?;
+        if after.st_dev != st.st_dev || after.st_ino != st.st_ino {
+            return Err(io::Error::other(
+                "the interpose socket changed while it was given",
+            ));
+        }
+        check_socket_to_give(&after, uid)
     }
 }
 
@@ -1338,9 +1508,14 @@ mod tests {
     #[test]
     fn contain_default_user_root_base_is_one_root_can_make_on_this_os() {
         #[cfg(target_os = "linux")]
-        assert_eq!(DEFAULT_USER_ROOT_BASE, "/run/agentharborfsd");
+        assert_eq!(DEFAULT_USER_ROOT_BASE, "/run/agentharborfsd-users");
         #[cfg(target_os = "macos")]
-        assert_eq!(DEFAULT_USER_ROOT_BASE, "/var/run/agentharborfsd");
+        assert_eq!(DEFAULT_USER_ROOT_BASE, "/var/run/agentharborfsd-users");
+        // Never the socket's directory, nor inside it.
+        assert!(
+            !Path::new(DEFAULT_USER_ROOT_BASE)
+                .starts_with(ah_domain_types::workspace::LINUX_SYSTEM_SOCKET_DIR)
+        );
         assert_eq!(
             user_root_base(None, 0, None),
             PathBuf::from(DEFAULT_USER_ROOT_BASE)
@@ -1356,7 +1531,7 @@ mod tests {
         );
         assert_eq!(
             user_root_base(None, 1000, Some("/run/user/1000".into())),
-            PathBuf::from("/run/user/1000/agentharborfsd")
+            PathBuf::from("/run/user/1000/agentharborfsd-users")
         );
         #[cfg(target_os = "macos")]
         assert!(!user_root_base(None, 501, None).starts_with("/run"));
@@ -1544,5 +1719,134 @@ mod tests {
             );
         }
         assert!(!root.path().join(FUSE_RUNTIME_DIR_NAME).exists());
+    }
+
+    /// Audit review (mount crossing): a directory under the per-user root
+    /// that is on another filesystem (a mount: a caller's FUSE server
+    /// reporting root's uid and mode 0755 for its root) is refused as an
+    /// ancestor, and the same check refuses a caller's directory that is
+    /// already a mount point. A synthetic `stat` stands in for the mount, so
+    /// this runs unprivileged.
+    #[test]
+    fn contain_a_directory_on_another_filesystem_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let (uid, gid) = requester();
+        let root = UserRoot::open(&base(temp.path()), uid, gid).unwrap();
+        let path = root.contain("mount point", &root.path().join("a/b")).unwrap();
+        // SAFETY: an all-zero `stat` is a valid value.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        st.st_mode = libc::S_IFDIR | 0o755;
+        st.st_uid = effective_ids().0;
+        st.st_dev = root.dev;
+        assert!(
+            path.check_ancestor(&st).is_ok(),
+            "a directory of the daemon's on the root's filesystem is an ancestor"
+        );
+        st.st_dev = root.dev ^ 1;
+        assert!(
+            matches!(
+                path.check_ancestor(&st),
+                Err(ContainError::Occupied { detail, .. }) if detail == ANCESTOR_MOUNT_DETAIL
+            ),
+            "an ancestor on another filesystem must be refused"
+        );
+        assert!(matches!(
+            path.check_same_filesystem(&st, LEAF_MOUNT_DETAIL),
+            Err(ContainError::Occupied { detail, .. }) if detail == LEAF_MOUNT_DETAIL
+        ));
+        // The refusal names the per-user root, as every containment refusal.
+        let text = path.check_ancestor(&st).unwrap_err().to_string();
+        assert!(
+            text.contains("refused") && text.contains("per-user root"),
+            "{text}"
+        );
+    }
+
+    /// Audit review (hard-linked socket): a caller who owns the runtime
+    /// directory hard-links another socket in at the socket path; the daemon
+    /// gives away nothing with a second link, and changes nothing about it.
+    #[test]
+    fn contain_a_hard_linked_socket_is_not_given() {
+        let temp = tempfile::tempdir().unwrap();
+        let (euid, egid) = effective_ids();
+        let socket = temp.path().join("sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let elsewhere = temp.path().join("elsewhere");
+        std::fs::hard_link(&socket, &elsewhere).unwrap();
+        let dir = open_dir_nofollow(temp.path()).unwrap();
+        let mode = |path: &Path| std::fs::symlink_metadata(path).unwrap().mode() & 0o777;
+
+        let refused = give_socket_at(dir.as_fd(), c"sock", euid, egid, 0o660);
+        assert!(
+            refused.as_ref().is_err_and(|e| e.to_string().contains("links")),
+            "a socket with two links must not be given: {refused:?}"
+        );
+        assert_eq!(
+            mode(socket.as_path()),
+            0o600,
+            "a linked socket is left as it was"
+        );
+
+        // The control: with its one link, the socket is given.
+        std::fs::remove_file(&elsewhere).unwrap();
+        give_socket_at(dir.as_fd(), c"sock", euid, egid, 0o660).unwrap();
+        assert_eq!(mode(socket.as_path()), 0o660);
+    }
+
+    /// Audit review (sun_path): the base of an unprivileged macOS daemon
+    /// without `XDG_RUNTIME_DIR` keeps the longest interpose socket a client
+    /// names within macOS's 104-byte `sun_path` (Linux allows 108), where
+    /// `$TMPDIR/agentharborfsd` (about 63 bytes) did not; and a non-root
+    /// daemon makes its base private (0700) and refuses a symlinked one.
+    #[test]
+    fn contain_unprivileged_base_is_short_and_private() {
+        const SUN_PATH_MAX: usize = 104;
+        // `<pid>-<n>-<8 hex>`: a macOS pid has at most 5 digits; 6 digits
+        // of the per-process counter.
+        let suffix = format!(
+            "/{}/interpose-sessions/99999-999999-ffffffff/agentharborfs.sock",
+            u32::MAX
+        );
+        for base in [
+            private_tmp_base(u32::MAX),
+            PathBuf::from(DEFAULT_USER_ROOT_BASE),
+        ] {
+            let length = base.as_os_str().len() + suffix.len();
+            assert!(
+                length < SUN_PATH_MAX,
+                "{}{suffix} is {length} bytes; with its NUL it must fit in {SUN_PATH_MAX}",
+                base.display()
+            );
+        }
+        #[cfg(target_os = "macos")]
+        assert_eq!(user_root_base(None, 501, None), private_tmp_base(501));
+
+        let temp = tempfile::tempdir().unwrap();
+        let (uid, gid) = requester();
+        let fresh = temp.path().join("ahfsd-fresh");
+        UserRoot::open(&fresh, uid, gid).unwrap();
+        if effective_ids().0 != 0 {
+            let mode = std::fs::metadata(&fresh).unwrap().mode() & 0o777;
+            assert_eq!(mode, 0o700, "a non-root daemon's base is private");
+        }
+        // An existing base an earlier daemon made 0755 is tightened too.
+        let older = temp.path().join("ahfsd-older");
+        std::fs::create_dir(&older).unwrap();
+        std::fs::set_permissions(&older, std::fs::Permissions::from_mode(0o755)).unwrap();
+        UserRoot::open(&older, uid, gid).unwrap();
+        if effective_ids().0 != 0 {
+            let mode = std::fs::metadata(&older).unwrap().mode() & 0o777;
+            assert_eq!(
+                mode, 0o700,
+                "a non-root daemon's existing base is made private"
+            );
+        }
+        let link = temp.path().join("ahfsd-link");
+        symlink(&fresh, &link).unwrap();
+        assert!(
+            UserRoot::open(&link, uid, gid).is_err(),
+            "a symlinked base is refused"
+        );
     }
 }

@@ -2659,6 +2659,18 @@ impl DaemonState {
                     );
                     return Response::error(msg);
                 }
+                // Check the working directory before the single-use token is
+                // spent, so a refused workdir does not burn an approved token
+                // (the handler opens it again the same way).
+                if let Err(msg) = crate::elevation::open_elevated_cwd(&req.workdir) {
+                    warn!(
+                        operation = "run_elevated_denied",
+                        requested_uid = req.run_as_uid,
+                        reason = %msg,
+                        "Rejected RunElevated: working directory not usable"
+                    );
+                    return Response::error(msg);
+                }
                 if let Err(msg) = self.decision_tokens.validate_and_consume(
                     &req.decision_token,
                     &actual_canonical,
@@ -4078,10 +4090,12 @@ impl DaemonState {
                 true
             }
         });
-        // SECURITY: the child runs outside any sandbox, so nothing that steers
-        // it comes from the request: its argv[0] may only name the authorised
-        // program, its environment is the daemon's (`elevated_child_env`) and
-        // its working directory is `/`. The request's `workdir` is ignored.
+        // SECURITY: the child runs outside any sandbox, so the request does
+        // not steer it: its argv[0] may only name the authorised program, its
+        // environment is the daemon's (`elevated_child_env`), and its working
+        // directory is the requested one only when that is absolute and
+        // reached with no symlink in any component (`open_elevated_cwd`); the
+        // child enters it by descriptor.
         let arg0_override = match crate::elevation::bound_arg0(&argv[0], arg0_override.as_deref()) {
             Ok(arg0) => arg0,
             Err(msg) => {
@@ -4095,7 +4109,18 @@ impl DaemonState {
             }
         };
         let env = crate::elevation::elevated_child_env(request.run_as_uid, &env);
-        let workdir = crate::elevation::ELEVATED_CHILD_CWD.to_string();
+        let cwd = match crate::elevation::open_elevated_cwd(&request.workdir) {
+            Ok(cwd) => cwd,
+            Err(msg) => {
+                warn!(
+                    operation = "run_elevated_denied",
+                    requested_uid = request.run_as_uid,
+                    reason = %msg,
+                    "Rejected RunElevated: working directory not usable"
+                );
+                return Response::error(msg);
+            }
+        };
         let uid = request.run_as_uid;
         let gid = request.run_as_gid;
         let stdio_mode = request.stdio_mode;
@@ -4229,8 +4254,18 @@ impl DaemonState {
         for (k, v) in env {
             cmd.env(k, v);
         }
-        if !workdir.is_empty() {
-            cmd.current_dir(&workdir);
+        // Enter the checked working directory through its descriptor, so no
+        // path is resolved again in the child. `cwd` lives until the spawn.
+        let cwd_fd = cwd.as_raw_fd();
+        // SAFETY: the closure runs in the forked child before `execve` and
+        // calls only fchdir(2), which is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fchdir(cwd_fd) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
         }
 
         // Privilege transition (NO drop to a sandbox; we become the requested

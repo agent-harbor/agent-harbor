@@ -229,12 +229,13 @@ async fn elevation_a_stranger_peer_cannot_run_an_elevation() {
 }
 
 /// The control, and the environment and working directory: the daemon's
-/// own user registers and runs a command, which runs, in the daemon's fixed
-/// environment and in `/`, whatever `env` and `workdir` the request named.
+/// own user registers and runs a command, which runs in the daemon's fixed
+/// environment whatever `env` the request named, and in the requested
+/// working directory (reached with no symlink).
 #[tokio::test]
-async fn elevation_the_child_gets_the_daemons_env_and_cwd() {
+async fn elevation_the_child_gets_the_daemons_env_and_the_checked_cwd() {
     let temp = tempfile::tempdir().expect("temp");
-    let log = log_path("elevation_the_child_gets_the_daemons_env_and_cwd");
+    let log = log_path("elevation_the_child_gets_the_daemons_env_and_the_checked_cwd");
     let state = state(temp.path());
     let out = temp.path().join("out");
     let (argv, canonical) = shell(&format!(
@@ -254,6 +255,9 @@ async fn elevation_the_child_gets_the_daemons_env_and_cwd() {
     );
     let peer_dir = temp.path().join("peer-cwd");
     std::fs::create_dir(&peer_dir).unwrap();
+    // The physical path: a symlink anywhere in the request's workdir is
+    // refused (the next test), and the temporary directory may sit below one.
+    let peer_dir = std::fs::canonicalize(&peer_dir).unwrap();
     let response = send(
         &state,
         run(
@@ -296,9 +300,11 @@ async fn elevation_the_child_gets_the_daemons_env_and_cwd() {
         text.contains("xterm-256color"),
         "a plain TERM is kept:\n{text}"
     );
+    let expected_cwd = format!("CWD={}", peer_dir.display());
     assert!(
-        text.lines().any(|line| line == "CWD=/"),
-        "the child's cwd is not /:\n{text} (log {})",
+        text.lines().any(|line| line == expected_cwd),
+        "the child's cwd is not the requested directory {}:\n{text} (log {})",
+        peer_dir.display(),
         log.display()
     );
 }
@@ -368,5 +374,61 @@ async fn elevation_an_arg0_override_must_name_the_program() {
     assert!(
         wait_for_done(&marker).await.is_some(),
         "the program's own name must run"
+    );
+}
+
+/// A working directory reached through a symlink is refused and nothing
+/// runs: the requester must not be able to redirect where an elevated child
+/// starts after the daemon checked the path.
+#[tokio::test]
+async fn elevation_a_workdir_through_a_symlink_is_refused() {
+    let temp = tempfile::tempdir().expect("temp");
+    let log = log_path("elevation_a_workdir_through_a_symlink_is_refused");
+    let state = state(temp.path());
+    let marker = temp.path().join("ran");
+    let (argv, canonical) = shell(&format!("echo DONE > {}", marker.display()));
+    let real = std::fs::canonicalize(temp.path()).unwrap().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let link = real.parent().unwrap().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    let response = send(
+        &state,
+        registration(b"tok-cwd", &canonical, owner()),
+        owner(),
+    )
+    .await;
+    assert!(matches!(response, Response::Success(_)), "{response:?}");
+    let response = send(
+        &state,
+        run(b"tok-cwd", argv, &canonical, &[], &link),
+        owner(),
+    )
+    .await;
+    std::fs::write(&log, format!("workdir via symlink: {response:?}\n")).ok();
+    assert!(
+        refusal(&response)
+            .as_deref()
+            .is_some_and(|t| t.starts_with("RunElevated refused")),
+        "a workdir through a symlink was accepted: {response:?}"
+    );
+    assert_never_ran(&marker, "a workdir through a symlink").await;
+
+    // The refusal comes before the single-use token is spent: the same
+    // token still runs the approved command in a usable directory.
+    let (argv, _) = shell(&format!("echo DONE > {}", marker.display()));
+    let response = send(
+        &state,
+        run(b"tok-cwd", argv, &canonical, &[], &real),
+        owner(),
+    )
+    .await;
+    assert!(
+        matches!(response, Response::ElevatedResult(_)),
+        "a refused workdir spent the token: {response:?}"
+    );
+    assert!(
+        wait_for_done(&marker).await.is_some(),
+        "the approved command ran"
     );
 }

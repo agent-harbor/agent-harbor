@@ -405,11 +405,12 @@ the agent-side shim owns the PTY master, the daemon gets the slave FD), the same
 Critically, the daemon authorizes the run via the broker's `decision_token`, not
 merely the peer uid — the broker, not the daemon, owns sudo policy. The daemon
 serves `RegisterDecisionToken` and `RunElevated` only to root and to its own
-user, and the child runs in a fixed environment, in `/`, with an `argv[0]` that
-names the program ([Privileged Daemon](Privileged-Daemon.md) § "Elevation is
-armed only by the daemon's own user or root"). The request's `env` and
-`workdir` are not used. A broker that runs as an ordinary user is therefore
-refused by a root daemon and uses the `sudo -n` backend.
+user, and the child runs in a fixed environment, with an `argv[0]` that names
+the program, in the requested working directory only when that is absolute
+and reached with no symlink ([Privileged Daemon](Privileged-Daemon.md) §
+"Elevation is armed only by the daemon's own user or root"). The request's
+`env` is not used. A broker that runs as an ordinary user is therefore refused
+by a root daemon and uses the `sudo -n` backend.
 
 When no privileged daemon is present, the per-session broker runs the command
 itself under `sudo -n`, reusing the identical PTY/FD/signal forwarding code path
@@ -704,7 +705,10 @@ These are added to `configuration-keys-inventory.md` and the config JSON schema.
   `RegisterDecisionToken` and `RunElevated` only to root and its own user, and
   additionally requires a broker-minted single-use `decision_token`, so a stray
   client that can reach the socket, a sandboxed agent among them, cannot arm or
-  run an elevation, not even as its own uid.
+  run an elevation through a root daemon, not even as its own uid. A daemon
+  that runs as a user (development, tests) serves that user, so an agent
+  sandboxed as that same user can still reach it; such a daemon must not be
+  carried into a sandbox.
 - **Credential handling**: the broker never persists a password; the fallback
   backend holds only an OS sudo timestamp, dropped on disarm. With a root
   daemon, no credential is transmitted at all.

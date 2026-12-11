@@ -715,7 +715,8 @@ async fn handle_zfs_clone_inner(
     }
 
     // Cloning an AH snapshot hands the caller its contents: only its
-    // creator (or root) may.
+    // creator (or root) may. The origin is only read, so a legacy adoption
+    // of it is not recorded.
     if let Some(peer) = peer {
         if let Err(error) = authorize_zfs_peer_uid(&snapshot, peer, ZfsUnlabelled::Allow).await {
             return Response::error(error);
@@ -730,11 +731,13 @@ async fn handle_zfs_clone_inner(
         let Some(identity) = identity.as_ref() else {
             return Response::error(format!("ZFS dataset {clone} already exists"));
         };
-        if let Some(peer) = peer {
-            if let Err(error) = authorize_zfs_peer_uid(&clone, peer, ZfsUnlabelled::Refuse).await {
-                return Response::error(error);
-            }
-        }
+        let creator = match peer {
+            Some(peer) => match authorize_zfs_peer_uid(&clone, peer, ZfsUnlabelled::Refuse).await {
+                Ok(creator) => creator,
+                Err(error) => return Response::error(error),
+            },
+            None => ZfsCreator::Verified,
+        };
         match zfs_resource_matches_stable_identity(&clone, identity).await {
             Ok(true) => {}
             Ok(false) => {
@@ -752,6 +755,9 @@ async fn handle_zfs_clone_inner(
                 ));
             }
             Err(error) => return Response::error(error),
+        }
+        if let Err(error) = creator.record().await {
+            return Response::error(error);
         }
         return usable_clone_response(&clone).await;
     }
@@ -877,9 +883,10 @@ pub async fn handle_zfs_create_owned(
         Err(error) => return Response::error(error),
     };
     if zfs_dataset_exists(&dataset).await {
-        if let Err(error) = authorize_zfs_peer_uid(&dataset, peer, ZfsUnlabelled::Refuse).await {
-            return Response::error(error);
-        }
+        let creator = match authorize_zfs_peer_uid(&dataset, peer, ZfsUnlabelled::Refuse).await {
+            Ok(creator) => creator,
+            Err(error) => return Response::error(error),
+        };
         match zfs_resource_matches_stable_identity(&dataset, &identity).await {
             Ok(true) => {}
             Ok(false) => {
@@ -888,6 +895,9 @@ pub async fn handle_zfs_create_owned(
                 ));
             }
             Err(error) => return Response::error(error),
+        }
+        if let Err(error) = creator.record().await {
+            return Response::error(error);
         }
         let mountpoint = match mounted_zfs_path(&dataset).await {
             Ok(mountpoint) => mountpoint,
@@ -1094,24 +1104,116 @@ fn remove_partial_zfs_mountpoint(target: &str) -> Result<(), String> {
     }
 }
 
+/// Open the mounted root of a ZFS dataset at `path` with no symlink in any
+/// component of its path (`containment::open_no_symlinks`).
+fn open_zfs_mountpoint(path: &str) -> std::io::Result<std::fs::File> {
+    crate::containment::open_no_symlinks(Path::new(path), libc::O_RDONLY | libc::O_DIRECTORY)
+        .map(std::fs::File::from)
+}
+
+/// `statfs(2)` `f_type` of a ZFS filesystem on Linux (`ZFS_SUPER_MAGIC`).
+#[cfg(target_os = "linux")]
+const ZFS_SUPER_MAGIC: u64 = 0x2fc1_2fc1;
+
+/// Refuse a directory, opened at `path`, that is not the root of a mounted
+/// ZFS filesystem: a dataset's mounted root is on another device than the
+/// directory it is mounted on, and on Linux its filesystem type is ZFS. The
+/// parent is opened with no symlink in its path too. A directory at `path`
+/// that is merely part of the parent's filesystem (the dataset is not
+/// mounted there), or another filesystem mounted over it (a user's FUSE
+/// mount, which reports its owner's uid), is not the dataset's root.
+fn verify_zfs_mount_root(path: &str, directory: &std::fs::File) -> Result<(), String> {
+    let metadata = directory
+        .metadata()
+        .map_err(|error| format!("failed to stat opened ZFS mountpoint {path:?}: {error}"))?;
+    if treated_as_mount_root_for_test(metadata.dev(), metadata.ino()) {
+        return Ok(());
+    }
+    let parent = Path::new(path)
+        .parent()
+        .ok_or_else(|| format!("ZFS mountpoint {path:?} has no parent directory"))?;
+    let parent_metadata =
+        crate::containment::open_no_symlinks(parent, libc::O_RDONLY | libc::O_DIRECTORY)
+            .map(std::fs::File::from)
+            .and_then(|parent| parent.metadata())
+            .map_err(|error| {
+                format!(
+                    "failed to open the parent of ZFS mountpoint {path:?} without symlinks: {error}"
+                )
+            })?;
+    if parent_metadata.dev() == metadata.dev() {
+        return Err(format!(
+            "ZFS mountpoint {path:?} is not the root of a mounted filesystem (it is on its \
+             parent directory's device)"
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: an all-zero `statfs` is a valid out-parameter.
+        let mut stats: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `directory` is a live descriptor and `stats` is writable.
+        if unsafe { libc::fstatfs(directory.as_raw_fd(), &mut stats) } != 0 {
+            return Err(format!(
+                "failed to statfs ZFS mountpoint {path:?}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        #[allow(clippy::unnecessary_cast)]
+        let filesystem_type = stats.f_type as u64;
+        if filesystem_type != ZFS_SUPER_MAGIC {
+            return Err(format!(
+                "ZFS mountpoint {path:?} is not a ZFS filesystem (statfs type \
+                 {filesystem_type:#x})"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The `(st_dev, st_ino)` of directories this test thread treats as mount
+    /// roots ([`treat_as_mount_root_for_test`]).
+    static TEST_MOUNT_ROOTS: std::cell::RefCell<Vec<(u64, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Tests: treat the directory at `path` as a mount root on this thread. The
+/// fake `zfs` reports plain temporary directories as mounted datasets, and
+/// only root can mount one. Production builds have no such hook.
+#[cfg(test)]
+pub(crate) fn treat_as_mount_root_for_test(path: &Path) {
+    let metadata = std::fs::metadata(path).expect("stat the test mount root");
+    TEST_MOUNT_ROOTS.with(|roots| roots.borrow_mut().push((metadata.dev(), metadata.ino())));
+}
+
+#[cfg(test)]
+fn treated_as_mount_root_for_test(dev: u64, ino: u64) -> bool {
+    TEST_MOUNT_ROOTS.with(|roots| roots.borrow().contains(&(dev, ino)))
+}
+
+#[cfg(not(test))]
+fn treated_as_mount_root_for_test(_dev: u64, _ino: u64) -> bool {
+    false
+}
+
 /// Give the mounted root of a ZFS dataset to `uid:gid`, by descriptor.
 ///
 /// The mountpoint is opened with no symlink in any component
 /// (`containment::open_no_symlinks`), not merely in the last one: a symlink
 /// in a parent directory would otherwise redirect the root daemon's `fchown`
-/// to a directory of the attacker's choosing.
+/// to a directory of the attacker's choosing. It must also be the root of a
+/// mounted filesystem ([`verify_zfs_mount_root`]): a mountpoint at which the
+/// dataset is not actually mounted is a plain directory of its parent.
 fn chown_mounted_directory(path: &str, uid: u32, gid: u32) -> Result<(), String> {
-    use crate::containment::open_no_symlinks;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
 
-    let open = || {
-        open_no_symlinks(Path::new(path), libc::O_RDONLY | libc::O_DIRECTORY)
-            .map(std::fs::File::from)
-    };
+    let open = || open_zfs_mountpoint(path);
     let directory = open().map_err(|error| {
         format!("failed to open ZFS mountpoint {path:?} without symlinks: {error}")
     })?;
+    verify_zfs_mount_root(path, &directory)?;
     let result = unsafe { libc::fchown(directory.as_raw_fd(), uid, gid) };
     if result != 0 {
         return Err(format!(
@@ -1186,7 +1288,8 @@ async fn handle_zfs_snapshot_inner(
     }
 
     // A snapshot of an AH resource is a copy of it: only its creator (or
-    // root) may take one.
+    // root) may take one. The source is only read, so a legacy adoption of
+    // it is not recorded.
     if let Some(peer) = peer {
         if let Err(error) = authorize_zfs_peer_uid(&source, peer, ZfsUnlabelled::Allow).await {
             return Response::error(error);
@@ -1198,14 +1301,20 @@ async fn handle_zfs_snapshot_inner(
         let Some(identity) = identity.as_ref() else {
             return Response::error(format!("ZFS snapshot {snapshot} already exists"));
         };
-        if let Some(peer) = peer {
-            if let Err(error) = authorize_zfs_peer_uid(&snapshot, peer, ZfsUnlabelled::Refuse).await
-            {
-                return Response::error(error);
+        let creator = match peer {
+            Some(peer) => {
+                match authorize_zfs_peer_uid(&snapshot, peer, ZfsUnlabelled::Refuse).await {
+                    Ok(creator) => creator,
+                    Err(error) => return Response::error(error),
+                }
             }
-        }
+            None => ZfsCreator::Verified,
+        };
         return match zfs_resource_matches_stable_identity(&snapshot, identity).await {
-            Ok(true) => Response::success(),
+            Ok(true) => match creator.record().await {
+                Ok(()) => Response::success(),
+                Err(error) => Response::error(error),
+            },
             Ok(false) => Response::error(format!(
                 "refusing to adopt existing ZFS snapshot {snapshot}: AH identity does not match"
             )),
@@ -1367,6 +1476,63 @@ enum ZfsUnlabelled {
     Allow,
 }
 
+/// What [`authorize_zfs_peer_uid`] found the target to be.
+#[must_use = "a legacy adoption is recorded with `record` once the request's identity check passes"]
+enum ZfsCreator {
+    /// The target records the peer's uid, the peer is root, or the target is
+    /// a plain dataset the request only reads.
+    Verified,
+    /// A legacy AH resource ([`legacy_zfs_owner`]) the peer may act on, whose
+    /// uid is recorded by [`ZfsCreator::record`] after the request's identity
+    /// check and before it acts.
+    Legacy { target: String, uid: u32 },
+}
+
+impl ZfsCreator {
+    /// Record a legacy adoption (`zfs set ah:owner-uid=<uid>` on the target),
+    /// so the recorded uid decides from then on. Nothing for `Verified`.
+    async fn record(self) -> Result<(), String> {
+        let ZfsCreator::Legacy { target, uid } = self else {
+            return Ok(());
+        };
+        let property = format!("{}={uid}", crate::types::ZFS_OWNER_UID_PROPERTY);
+        run_privileged_command("zfs", &["set", &property, &target])
+            .await
+            .map_err(|error| format!("failed to record {property} on {target}: {error}"))?;
+        warn!(
+            operation = "zfs_legacy_owner_uid_recorded",
+            target = %target,
+            uid,
+            "Recorded the creator of a legacy AH ZFS resource"
+        );
+        Ok(())
+    }
+}
+
+/// The value of `property` in `values` (from [`read_zfs_properties`]) when
+/// it is set locally, not inherited.
+fn local_zfs_value<'a>(
+    values: &'a std::collections::HashMap<String, (String, String)>,
+    property: &str,
+) -> Option<&'a str> {
+    values
+        .get(property)
+        .filter(|(_, source)| source == "local")
+        .map(|(value, _)| value.as_str())
+}
+
+/// `ah:owner-uid` and `ah:lifecycle` of `target`, with their sources.
+async fn read_zfs_owner_properties(
+    target: &str,
+) -> Result<std::collections::HashMap<String, (String, String)>, String> {
+    let properties = format!(
+        "{},{}",
+        crate::types::ZFS_OWNER_UID_PROPERTY,
+        crate::types::ZFS_LIFECYCLE_PROPERTY
+    );
+    read_zfs_properties(target, &properties).await
+}
+
 /// Refuse `peer` acting on the existing ZFS resource `target` unless the
 /// uid recorded on it ([`crate::types::ZFS_OWNER_UID_PROPERTY`]) is the
 /// peer's, or the peer is root (audit-mgr #566).
@@ -1377,32 +1543,25 @@ enum ZfsUnlabelled {
 /// the peer's kernel credentials, does. The uid must be set on `target`
 /// itself (source `local`): an inherited value comes from a parent dataset
 /// and says nothing about who created this one. An AH resource without it
-/// (created before the daemon recorded it) is left to root.
+/// (created before the daemon recorded it) is the peer's only by the legacy
+/// rule ([`legacy_zfs_owner`]); the caller records that adoption
+/// ([`ZfsCreator::record`]) after its identity check. Otherwise it is root's.
 async fn authorize_zfs_peer_uid(
     target: &str,
     peer: PeerCred,
     unlabelled: ZfsUnlabelled,
-) -> Result<(), String> {
+) -> Result<ZfsCreator, String> {
     if peer.uid == 0 {
-        return Ok(());
+        return Ok(ZfsCreator::Verified);
     }
-    let properties = format!(
-        "{},{}",
-        crate::types::ZFS_OWNER_UID_PROPERTY,
-        crate::types::ZFS_LIFECYCLE_PROPERTY
-    );
-    let values = read_zfs_properties(target, &properties).await?;
-    let local = |property: &str| {
-        values
-            .get(property)
-            .filter(|(_, source)| source == "local")
-            .map(|(value, _)| value.as_str())
-    };
+    let values = read_zfs_owner_properties(target).await?;
     // `zfs get` reports a user property that is neither set nor inherited
     // with the source `-`.
     let unset = |property: &str| values.get(property).is_none_or(|(_, source)| source == "-");
-    match local(crate::types::ZFS_OWNER_UID_PROPERTY) {
-        Some(recorded) if recorded.parse::<u32>().ok() == Some(peer.uid) => Ok(()),
+    match local_zfs_value(&values, crate::types::ZFS_OWNER_UID_PROPERTY) {
+        Some(recorded) if recorded.parse::<u32>().ok() == Some(peer.uid) => {
+            Ok(ZfsCreator::Verified)
+        }
         Some(recorded) => Err(format!(
             "refusing ZFS operation on {target}: it belongs to uid {recorded}, not to the \
              caller (uid {})",
@@ -1412,15 +1571,96 @@ async fn authorize_zfs_peer_uid(
             && unset(crate::types::ZFS_LIFECYCLE_PROPERTY)
             && unset(crate::types::ZFS_OWNER_UID_PROPERTY) =>
         {
-            Ok(())
+            Ok(ZfsCreator::Verified)
         }
-        None => Err(format!(
-            "refusing ZFS operation on {target}: it has no locally set {} recording its \
-             creator, so only root may act on it (the caller is uid {})",
-            crate::types::ZFS_OWNER_UID_PROPERTY,
-            peer.uid
-        )),
+        None => match legacy_zfs_owner(target, peer, &values).await {
+            Ok(()) => Ok(ZfsCreator::Legacy {
+                target: target.to_string(),
+                uid: peer.uid,
+            }),
+            Err(reason) => Err(format!(
+                "refusing ZFS operation on {target}: it has no locally set {} recording its \
+                 creator, and it cannot be adopted as the caller's ({reason}), so only root \
+                 may act on it (the caller is uid {})",
+                crate::types::ZFS_OWNER_UID_PROPERTY,
+                peer.uid
+            )),
+        },
     }
+}
+
+/// The legacy rule of [`authorize_zfs_peer_uid`], for an AH resource created
+/// before the daemon recorded `ah:owner-uid`. It decides only; nothing is
+/// recorded here.
+///
+/// - The target must carry a locally set `ah:lifecycle`: a dataset that is
+///   not an AH resource is never adopted (its descendants would inherit the
+///   recorded uid).
+/// - A snapshot is the peer's when its dataset records the peer's uid
+///   locally. The owner of a mounted root never decides a snapshot.
+/// - A clone (its `origin` is set) is never adopted: the daemon never gave a
+///   clone's root to its creator, so the root's owner is its origin's. Nor
+///   is a filesystem one of whose snapshots has clones: a clone promoted
+///   before the uid was recorded has no `origin` any more, but its former
+///   origin is now its clone, and its root still has the origin's owner.
+/// - A filesystem that is not a clone is the peer's when its mounted root is
+///   a directory the peer's uid owns, opened with no symlink in its path and
+///   verified to be the dataset's mount root: `CreateZfsOwned` gave the
+///   roots it made to their caller.
+async fn legacy_zfs_owner(
+    target: &str,
+    peer: PeerCred,
+    values: &std::collections::HashMap<String, (String, String)>,
+) -> Result<(), String> {
+    if local_zfs_value(values, crate::types::ZFS_LIFECYCLE_PROPERTY).is_none() {
+        return Err(format!(
+            "it has no locally set {}, so it is not an AH resource",
+            crate::types::ZFS_LIFECYCLE_PROPERTY
+        ));
+    }
+    if let Some((dataset, _)) = target.split_once('@') {
+        let dataset_values = read_zfs_owner_properties(dataset).await?;
+        return match local_zfs_value(&dataset_values, crate::types::ZFS_OWNER_UID_PROPERTY) {
+            Some(recorded) if recorded.parse::<u32>().ok() == Some(peer.uid) => Ok(()),
+            Some(recorded) => Err(format!("its dataset {dataset} belongs to uid {recorded}")),
+            None => Err(format!(
+                "its dataset {dataset} has no locally set {} either",
+                crate::types::ZFS_OWNER_UID_PROPERTY
+            )),
+        };
+    }
+    if let Some(origin) = zfs_property(target, "origin").await? {
+        return Err(format!(
+            "it is a clone of {origin}, whose mounted root shows its origin's owner, not its \
+             creator"
+        ));
+    }
+    if let Some((snapshot, clones)) = zfs_snapshots_with_clones(target)
+        .await?
+        .into_iter()
+        .find(|(_, clones)| !clones.is_empty())
+    {
+        return Err(format!(
+            "its snapshot {snapshot} has the clones {}, so it may be a promoted clone whose \
+             mounted root shows its former origin's owner, not its creator",
+            clones.join(", ")
+        ));
+    }
+    let mountpoint = mounted_zfs_path(target).await?;
+    let root = open_zfs_mountpoint(&mountpoint).map_err(|error| {
+        format!("failed to open ZFS mountpoint {mountpoint:?} without symlinks: {error}")
+    })?;
+    verify_zfs_mount_root(&mountpoint, &root)?;
+    let owner = root
+        .metadata()
+        .map_err(|error| format!("failed to stat ZFS mountpoint {mountpoint:?}: {error}"))?
+        .uid();
+    if owner != peer.uid {
+        return Err(format!(
+            "its mounted root {mountpoint} belongs to uid {owner}"
+        ));
+    }
+    Ok(())
 }
 
 async fn authorize_zfs_owned_resource(
@@ -1430,8 +1670,9 @@ async fn authorize_zfs_owned_resource(
 ) -> Result<(), String> {
     let owner = zfs_identity_field("ZFS AH owner", &policy.owner)?;
     let lifecycle = zfs_lifecycle(&policy.lifecycle)?;
-    authorize_zfs_peer_uid(target, peer, ZfsUnlabelled::Refuse).await?;
-    authorize_zfs_resource_identity(target, &owner, &lifecycle, None).await
+    let creator = authorize_zfs_peer_uid(target, peer, ZfsUnlabelled::Refuse).await?;
+    authorize_zfs_resource_identity(target, &owner, &lifecycle, None).await?;
+    creator.record().await
 }
 
 async fn authorize_zfs_exact_resource(
@@ -1700,6 +1941,7 @@ pub async fn handle_zfs_renew_lease(
     };
 
     let mut targets = Vec::with_capacity(request.targets.len());
+    let mut creators = Vec::with_capacity(request.targets.len());
     let mut seen = std::collections::HashSet::new();
     for raw in &request.targets {
         let target = match std::str::from_utf8(raw) {
@@ -1709,8 +1951,9 @@ pub async fn handle_zfs_renew_lease(
         if !seen.insert(target.clone()) {
             return Response::error("duplicate ZFS lease target".to_string());
         }
-        if let Err(error) = authorize_zfs_peer_uid(&target, peer, ZfsUnlabelled::Refuse).await {
-            return Response::error(error);
+        match authorize_zfs_peer_uid(&target, peer, ZfsUnlabelled::Refuse).await {
+            Ok(creator) => creators.push(creator),
+            Err(error) => return Response::error(error),
         }
         match zfs_resource_matches_stable_identity(&target, &request.identity).await {
             Ok(true) => {}
@@ -1751,6 +1994,12 @@ pub async fn handle_zfs_renew_lease(
         }
     }
 
+    // Every member is validated: record any legacy adoption, then renew.
+    for creator in creators {
+        if let Err(error) = creator.record().await {
+            return Response::error(error);
+        }
+    }
     let expiry = properties[3].as_str();
     for target in targets {
         if let Err(error) = run_privileged_command("zfs", &["set", expiry, &target]).await {
@@ -1925,9 +2174,10 @@ pub async fn handle_zfs_delete_exact(
         Ok(true) => {}
         Err(error) => return Response::error(error),
     }
-    if let Err(error) = authorize_zfs_peer_uid(&target, peer, ZfsUnlabelled::Refuse).await {
-        return Response::error(error);
-    }
+    let creator = match authorize_zfs_peer_uid(&target, peer, ZfsUnlabelled::Refuse).await {
+        Ok(creator) => creator,
+        Err(error) => return Response::error(error),
+    };
     if let Err(error) = authorize_zfs_exact_resource(&target, &policy).await {
         // A snapshot a promote charged to another branch is no longer this
         // obligation's to delete: it is done with it.
@@ -1936,6 +2186,9 @@ pub async fn handle_zfs_delete_exact(
             Ok(false) => Response::error(error),
             Err(read) => Response::error(format!("{error}; {read}")),
         };
+    }
+    if let Err(error) = creator.record().await {
+        return Response::error(error);
     }
     handle_zfs_delete_inner(target, true).await
 }
@@ -2049,8 +2302,9 @@ async fn prepare_zfs_clone_teardown_exact(
     if !zfs_resource_presence(clone).await? {
         return Ok(plan);
     }
-    authorize_zfs_peer_uid(clone, peer, ZfsUnlabelled::Refuse).await?;
+    let creator = authorize_zfs_peer_uid(clone, peer, ZfsUnlabelled::Refuse).await?;
     authorize_zfs_exact_resource(clone, policy).await?;
+    creator.record().await?;
     let own_origin = zfs_property(clone, "origin").await?;
 
     // First the clone's own snapshots that nothing depends on (a promoted
@@ -2066,8 +2320,13 @@ async fn prepare_zfs_clone_teardown_exact(
             )
             .await
             .is_ok()
-            && authorize_zfs_peer_uid(&snapshot, peer, ZfsUnlabelled::Refuse).await.is_ok()
         {
+            // Not the caller's: left for its own obligation.
+            let Ok(creator) = authorize_zfs_peer_uid(&snapshot, peer, ZfsUnlabelled::Refuse).await
+            else {
+                continue;
+            };
+            creator.record().await?;
             run_privileged_command("zfs", &["destroy", &snapshot])
                 .await
                 .map_err(|error| format!("failed to delete ZFS snapshot {snapshot}: {error}"))?;
@@ -2141,9 +2400,10 @@ async fn prepare_zfs_clone_teardown_exact(
         )
         .await
         .map_err(|error| format!("refusing to promote the dependent of {snapshot}: {error}"))?;
-        authorize_zfs_peer_uid(&promoted, peer, ZfsUnlabelled::Refuse)
+        let creator = authorize_zfs_peer_uid(&promoted, peer, ZfsUnlabelled::Refuse)
             .await
             .map_err(|error| format!("refusing to promote the dependent of {snapshot}: {error}"))?;
+        creator.record().await?;
         tracing::info!(operation = "zfs_promote", clone = %promoted, from = %clone, snapshot = %snapshot, "promoting the dependent clone");
         run_privileged_command("zfs", &["promote", &promoted])
             .await
@@ -2480,10 +2740,14 @@ pub async fn handle_zfs_unmount_exact(
         Ok(true) => {}
         Err(error) => return Response::error(error),
     }
-    if let Err(error) = authorize_zfs_peer_uid(&dataset, peer, ZfsUnlabelled::Refuse).await {
+    let creator = match authorize_zfs_peer_uid(&dataset, peer, ZfsUnlabelled::Refuse).await {
+        Ok(creator) => creator,
+        Err(error) => return Response::error(error),
+    };
+    if let Err(error) = authorize_zfs_exact_resource(&dataset, &policy).await {
         return Response::error(error);
     }
-    if let Err(error) = authorize_zfs_exact_resource(&dataset, &policy).await {
+    if let Err(error) = creator.record().await {
         return Response::error(error);
     }
     handle_zfs_unmount_inner(dataset, true).await
@@ -2559,16 +2823,11 @@ pub async fn handle_btrfs_clone(
         return Response::error(format!("Btrfs subvolume {} does not exist", source));
     }
 
-    let snapshot = |source: String, destination: String| async move {
-        run_privileged_command("btrfs", &["subvolume", "snapshot", &source, &destination])
-            .await
-            .map(drop)
-    };
     match clone_btrfs_subvolume(
         Path::new(&source),
         Path::new(&destination),
         peer_cred,
-        snapshot,
+        create_btrfs_snapshot,
     )
     .await
     {
@@ -2606,6 +2865,116 @@ fn proc_fd_path(fd: std::os::fd::BorrowedFd<'_>) -> String {
     format!("/proc/{}/fd/{}", std::process::id(), fd.as_raw_fd())
 }
 
+/// `BTRFS_SUBVOL_NAME_MAX` (<https://github.com/torvalds/linux/blob/master/include/uapi/linux/btrfs.h>).
+#[cfg(target_os = "linux")]
+const BTRFS_SUBVOL_NAME_MAX: usize = 4039;
+
+/// `BTRFS_IOC_SNAP_CREATE_V2`: `_IOW(BTRFS_IOCTL_MAGIC (0x94), 23,
+/// struct btrfs_ioctl_vol_args_v2)` with the struct's 4096 bytes, as
+/// `include/uapi/linux/btrfs.h` defines it (the generic `_IOC` encoding of
+/// x86-64, AArch64 and RISC-V).
+#[cfg(target_os = "linux")]
+const BTRFS_IOC_SNAP_CREATE_V2: u32 = 0x5000_9417;
+
+/// `struct btrfs_ioctl_vol_args_v2` (`include/uapi/linux/btrfs.h`): the
+/// source subvolume's descriptor, flags (0: a writable snapshot), and the
+/// name of the new entry. The kernel's two unions are laid out as their
+/// largest members: `unused[4]` (the qgroup-inherit size and pointer share
+/// it) and `name[BTRFS_SUBVOL_NAME_MAX + 1]` (`devid`/`subvolid` share it).
+#[cfg(target_os = "linux")]
+#[repr(C)]
+// Only the kernel reads the fields.
+#[allow(dead_code)]
+struct BtrfsIoctlVolArgsV2 {
+    fd: i64,
+    transid: u64,
+    flags: u64,
+    unused: [u64; 4],
+    name: [u8; BTRFS_SUBVOL_NAME_MAX + 1],
+}
+
+/// Snapshot the subvolume behind `source` as the new entry `name` of the
+/// directory behind `parent`, by descriptor (`BTRFS_IOC_SNAP_CREATE_V2` on
+/// `parent`): nothing is resolved by path, and the kernel makes `name` a
+/// new entry, failing with `EEXIST` when anything (a symlink a caller
+/// planted included) is there.
+#[cfg(target_os = "linux")]
+fn btrfs_snapshot_by_ioctl(
+    source: std::os::fd::BorrowedFd<'_>,
+    parent: std::os::fd::BorrowedFd<'_>,
+    name: &std::ffi::CStr,
+) -> std::io::Result<()> {
+    let bytes = name.to_bytes();
+    if bytes.is_empty() || bytes.len() > BTRFS_SUBVOL_NAME_MAX || bytes.contains(&b'/') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a single name a subvolume can have",
+        ));
+    }
+    let mut args = BtrfsIoctlVolArgsV2 {
+        fd: i64::from(source.as_raw_fd()),
+        transid: 0,
+        flags: 0,
+        unused: [0; 4],
+        name: [0; BTRFS_SUBVOL_NAME_MAX + 1],
+    };
+    args.name[..bytes.len()].copy_from_slice(bytes);
+    // SAFETY: `parent` is a live directory descriptor, and `args` is a
+    // valid, NUL-terminated `btrfs_ioctl_vol_args_v2` the kernel only reads.
+    let ret = unsafe {
+        libc::ioctl(
+            parent.as_raw_fd(),
+            BTRFS_IOC_SNAP_CREATE_V2 as _,
+            &mut args as *mut BtrfsIoctlVolArgsV2,
+        )
+    };
+    if ret < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The `snapshot` step of [`handle_btrfs_clone`]: snapshot the checked
+/// subvolume `source` as the new entry `name` of the checked directory
+/// `parent`.
+///
+/// A root daemon does it by descriptor ([`btrfs_snapshot_by_ioctl`]):
+/// `btrfs subvolume snapshot <src> <parent>/<name>` resolved the
+/// destination again, and the parent may be the caller's own directory, so
+/// a symlink the caller planted at `name` after the check (to a directory
+/// under `/etc`, say) made root snapshot the caller's files into it
+/// (btrfs-progs snapshots *into* an existing directory). A non-root daemon
+/// keeps btrfs-progs, run directly (never through `sudo`), on the
+/// `/proc/<pid>/fd` paths of the same descriptors: it acts with its own
+/// user's rights, which the caller (the same user, by the identity rule)
+/// already has.
+async fn create_btrfs_snapshot(
+    source: std::os::fd::OwnedFd,
+    parent: std::os::fd::OwnedFd,
+    name: CString,
+) -> Result<(), String> {
+    use std::os::fd::AsFd;
+    #[cfg(target_os = "linux")]
+    {
+        if running_as_root() {
+            return btrfs_snapshot_by_ioctl(source.as_fd(), parent.as_fd(), &name)
+                .map_err(|e| format!("BTRFS_IOC_SNAP_CREATE_V2: {e}"));
+        }
+    }
+    let source_arg = proc_fd_path(source.as_fd());
+    let destination_arg = format!(
+        "{}/{}",
+        proc_fd_path(parent.as_fd()),
+        name.to_string_lossy()
+    );
+    run_command(
+        "btrfs",
+        &["subvolume", "snapshot", &source_arg, &destination_arg],
+    )
+    .await
+    .map(drop)
+}
+
 /// Clone the subvolume `source` to `destination` for `peer` (audit-mgr #351).
 ///
 /// - `source` and the directory of `destination` are opened with no symlink
@@ -2614,8 +2983,10 @@ fn proc_fd_path(fd: std::os::fd::BorrowedFd<'_>) -> String {
 /// - The source must be the caller's (or the caller root): cloning another
 ///   user's subvolume handed the caller that user's files. A request with no
 ///   peer credential is refused (audit-mgr #568).
-/// - `snapshot` (the `btrfs subvolume snapshot` step; tests pass a fake) is
-///   given `/proc/<pid>/fd` paths of those descriptors.
+/// - `snapshot` (the snapshot step, [`create_btrfs_snapshot`]; tests pass a
+///   fake) is given duplicates of those descriptors and the destination's
+///   leaf name, never a path: the new entry is made beneath the checked
+///   directory, so nothing planted at the name after the check is followed.
 /// - The clone is then reached again through the destination directory's
 ///   descriptor without following a symlink, and given to the caller by
 ///   descriptor (`containment::chown_tree_nofollow`), never by
@@ -2628,7 +2999,7 @@ pub(crate) async fn clone_btrfs_subvolume<F, Fut>(
     snapshot: F,
 ) -> Result<(), String>
 where
-    F: FnOnce(String, String) -> Fut,
+    F: FnOnce(std::os::fd::OwnedFd, std::os::fd::OwnedFd, CString) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
     use crate::containment::{
@@ -2679,13 +3050,16 @@ where
         Err(error) => return Err(format!("Destination {}: {error}", destination.display())),
     }
 
-    let source_arg = proc_fd_path(source_dir.as_fd());
-    let destination_arg = format!(
-        "{}/{}",
-        proc_fd_path(parent.as_fd()),
-        name.to_string_lossy()
-    );
-    snapshot(source_arg, destination_arg).await.map_err(|e| {
+    let duplicate = |fd: std::os::fd::BorrowedFd<'_>| {
+        fd.try_clone_to_owned().map_err(|e| {
+            format!(
+                "Btrfs clone {}: cannot duplicate a checked descriptor ({e})",
+                destination.display()
+            )
+        })
+    };
+    let (source_fd, parent_fd) = (duplicate(source_dir.as_fd())?, duplicate(parent.as_fd())?);
+    snapshot(source_fd, parent_fd, name.clone()).await.map_err(|e| {
         format!(
             "Failed to create Btrfs snapshot {} from {}: {e}",
             destination.display(),
@@ -4563,6 +4937,8 @@ exit 1
             .join("mounted-child");
         std::fs::create_dir_all(&fake_bin).expect("create fake bin");
         std::fs::create_dir(&mountpoint).expect("create replay mountpoint");
+        // The fake reports this plain directory as the mounted dataset.
+        treat_as_mount_root_for_test(&mountpoint);
         let fake_zfs = fake_bin.join("zfs");
         // The replay is the caller's own dataset: it records the caller's
         // uid, and its mounted root is given to the caller again.
@@ -6624,6 +7000,9 @@ mod command_cost_logging_tests {
 #[cfg(test)]
 mod btrfs_containment_tests {
     use super::{PeerCred, clone_btrfs_subvolume, delete_btrfs_subvolume};
+    use std::ffi::CStr;
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -6679,12 +7058,53 @@ mod btrfs_containment_tests {
         (temp, victim, pool, mine)
     }
 
-    /// A fake snapshot: copy the one file of `source` into a new directory
-    /// at `destination` (both `/proc/<pid>/fd` paths, as `btrfs` gets them).
-    fn fake_snapshot(source: &str, destination: &str) -> Result<(), String> {
-        std::fs::create_dir(destination).map_err(|e| e.to_string())?;
-        let data = std::fs::read(Path::new(source).join("file")).map_err(|e| e.to_string())?;
-        std::fs::write(Path::new(destination).join("file"), data).map_err(|e| e.to_string())
+    /// `openat(dir, name, flags)` without following a symlink, as a `File`.
+    fn open_at(dir: &OwnedFd, name: &CStr, flags: libc::c_int) -> Result<std::fs::File, String> {
+        // SAFETY: `dir` is live and `name` NUL-terminated; the result is new.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o644 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            return Err(format!(
+                "{}: {}",
+                name.to_string_lossy(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: openat returned a new descriptor that nothing owns.
+        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    }
+
+    /// A fake snapshot that does what `BTRFS_IOC_SNAP_CREATE_V2` does with
+    /// the descriptors it is given: make `name` a new entry of `parent`
+    /// (`EEXIST` when anything, a symlink included, is there; nothing is
+    /// followed) and copy the one file of `source` into it.
+    fn fake_snapshot(source: &OwnedFd, parent: &OwnedFd, name: &CStr) -> Result<(), String> {
+        // SAFETY: `parent` is live and `name` NUL-terminated.
+        if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o755) } != 0 {
+            return Err(format!(
+                "{}: {}",
+                name.to_string_lossy(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        let mut data = Vec::new();
+        open_at(source, c"file", libc::O_RDONLY)?
+            .read_to_end(&mut data)
+            .map_err(|e| e.to_string())?;
+        let made = OwnedFd::from(open_at(parent, name, libc::O_RDONLY | libc::O_DIRECTORY)?);
+        open_at(
+            &made,
+            c"file",
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+        )?
+        .write_all(&data)
+        .map_err(|e| e.to_string())
     }
 
     #[tokio::test]
@@ -6698,8 +7118,8 @@ mod btrfs_containment_tests {
             &mine,
             &clone,
             Some(PeerCred::new(uid, gid)),
-            |source, destination| async move {
-                fake_snapshot(&source, &destination)?;
+            |source, parent, name| async move {
+                fake_snapshot(&source, &parent, &name)?;
                 // The race: the clone is moved away and a symlink to the
                 // victim takes its name before the daemon gives it away.
                 std::fs::rename(&swap_clone, swap_clone.with_extension("moved"))
@@ -6752,9 +7172,9 @@ mod btrfs_containment_tests {
             &theirs,
             &pool.join("stolen"),
             Some(thief),
-            |s, d| async move {
+            |s, p, n| async move {
                 seen.store(true, Ordering::SeqCst);
-                fake_snapshot(&s, &d)
+                fake_snapshot(&s, &p, &n)
             },
         )
         .await;
@@ -6789,14 +7209,14 @@ mod btrfs_containment_tests {
         // is changed as the link, never followed. Deleting it is allowed.
         let victim = pool.parent().unwrap().join("victim");
         let before = (stat(&victim), stat(&victim.join("secret")));
-        let link_victim = victim.clone();
+        let (link_victim, link_at) = (victim.clone(), pool.join("copy/link"));
         let own = clone_btrfs_subvolume(
             &mine,
             &pool.join("copy"),
             Some(PeerCred::new(uid, gid)),
-            |s, d| async move {
-                fake_snapshot(&s, &d)?;
-                symlink(&link_victim, Path::new(&d).join("link")).map_err(|e| e.to_string())
+            |s, p, n| async move {
+                fake_snapshot(&s, &p, &n)?;
+                symlink(&link_victim, &link_at).map_err(|e| e.to_string())
             },
         )
         .await;
@@ -6916,9 +7336,9 @@ mod btrfs_containment_tests {
         })
         .await;
         let seen = called.clone();
-        let cloned = clone_btrfs_subvolume(&mine, &pool.join("copy"), None, |s, d| async move {
+        let cloned = clone_btrfs_subvolume(&mine, &pool.join("copy"), None, |s, p, n| async move {
             seen.store(true, Ordering::SeqCst);
-            fake_snapshot(&s, &d)
+            fake_snapshot(&s, &p, &n)
         })
         .await;
         let path = log(
@@ -6958,6 +7378,119 @@ mod btrfs_containment_tests {
         assert!(super::parse_btrfs_rootid(b"5\n").is_err());
         assert!(super::parse_btrfs_rootid(b"ERROR: not a btrfs\n").is_err());
     }
+
+    /// The snapshot step gets the checked descriptors and the leaf name,
+    /// never a path: the destination's directory it is handed is the one
+    /// checked, and the name is a single component (review of the clone:
+    /// btrfs-progs resolved `<parent>/<name>` again, through a symlink the
+    /// caller could plant there).
+    #[tokio::test]
+    async fn contain_btrfs_clone_snapshot_gets_descriptors_and_a_name() {
+        let (_temp, _victim, pool, mine) = tree();
+        let (uid, gid) = caller();
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let record = seen.clone();
+        let result = clone_btrfs_subvolume(
+            &mine,
+            &pool.join("copy"),
+            Some(PeerCred::new(uid, gid)),
+            |s, p, n| async move {
+                let parent = std::fs::File::from(p.try_clone().map_err(|e| e.to_string())?)
+                    .metadata()
+                    .map_err(|e| e.to_string())?;
+                let source = std::fs::File::from(s.try_clone().map_err(|e| e.to_string())?)
+                    .metadata()
+                    .map_err(|e| e.to_string())?;
+                *record.lock().unwrap() = Some((
+                    (parent.dev(), parent.ino()),
+                    (source.dev(), source.ino()),
+                    n.to_bytes().to_vec(),
+                ));
+                fake_snapshot(&s, &p, &n)
+            },
+        )
+        .await;
+        let seen = seen.lock().unwrap().clone();
+        let path = log(
+            "contain_btrfs_clone_snapshot_gets_descriptors_and_a_name",
+            &format!("result: {result:?}\nseen: {seen:?}\n"),
+        );
+        let identity = |path: &Path| {
+            let meta = std::fs::metadata(path).unwrap();
+            (meta.dev(), meta.ino())
+        };
+        assert!(result.is_ok(), "{result:?}; log {}", path.display());
+        assert_eq!(
+            seen,
+            Some((
+                identity(pool.as_path()),
+                identity(mine.as_path()),
+                b"copy".to_vec()
+            )),
+            "the snapshot step gets the checked directory, the checked source and the leaf \
+             name; log {}",
+            path.display()
+        );
+    }
+
+    /// A symlink the caller plants at the destination name between the
+    /// check and the snapshot (here by the snapshot hook, before it makes
+    /// the entry) is not followed: the new entry cannot be made (`EEXIST`),
+    /// the clone fails, and nothing is made where the link points.
+    #[tokio::test]
+    async fn contain_btrfs_clone_symlink_planted_at_the_name_is_not_followed() {
+        let (_temp, victim, pool, mine) = tree();
+        let (uid, gid) = caller();
+        let before = (stat(&victim), std::fs::read_dir(&victim).unwrap().count());
+        let clone = pool.join("clone");
+        let (plant_at, plant_to) = (clone.clone(), victim.clone());
+        let result = clone_btrfs_subvolume(
+            &mine,
+            &clone,
+            Some(PeerCred::new(uid, gid)),
+            |s, p, n| async move {
+                symlink(&plant_to, &plant_at).map_err(|e| e.to_string())?;
+                fake_snapshot(&s, &p, &n)
+            },
+        )
+        .await;
+        let after = (stat(&victim), std::fs::read_dir(&victim).unwrap().count());
+        let path = log(
+            "contain_btrfs_clone_symlink_planted_at_the_name_is_not_followed",
+            &format!("result: {result:?}\nbefore: {before:?}\nafter: {after:?}\n"),
+        );
+        assert!(
+            result.is_err(),
+            "a clone whose name was taken must fail: {result:?}; log {}",
+            path.display()
+        );
+        assert_eq!(
+            after,
+            before,
+            "nothing is made or changed where the link points; log {}",
+            path.display()
+        );
+        assert!(
+            !victim.join("file").exists() && !victim.join("clone").exists(),
+            "the caller's files are not snapshotted into the link's target; log {}",
+            path.display()
+        );
+    }
+
+    /// `struct btrfs_ioctl_vol_args_v2` is 4096 bytes with the name at
+    /// offset 56, and the request number is `_IOW(0x94, 23, that size)`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn contain_btrfs_snapshot_ioctl_matches_the_kernel_abi() {
+        use super::{BTRFS_IOC_SNAP_CREATE_V2, BtrfsIoctlVolArgsV2};
+        let size = std::mem::size_of::<BtrfsIoctlVolArgsV2>();
+        assert_eq!(size, 4096);
+        assert_eq!(std::mem::offset_of!(BtrfsIoctlVolArgsV2, name), 56);
+        // _IOC(_IOC_WRITE = 1, type, nr, size): dir << 30 | size << 16 |
+        // type << 8 | nr.
+        let expected = (1u32 << 30) | ((size as u32) << 16) | (0x94 << 8) | 23;
+        assert_eq!(BTRFS_IOC_SNAP_CREATE_V2, expected);
+    }
 }
 
 /// audit-mgr #566: the daemon acts on an existing AH ZFS resource only for
@@ -6973,29 +7506,44 @@ mod zfs_owner_uid_containment_tests {
         chown_mounted_directory, handle_zfs_clone_owned, handle_zfs_create_owned,
         handle_zfs_delete_exact, handle_zfs_delete_owned, handle_zfs_prepare_clone_teardown_exact,
         handle_zfs_renew_lease, handle_zfs_snapshot_owned, handle_zfs_unmount_exact,
-        handle_zfs_unmount_owned,
+        handle_zfs_unmount_owned, treat_as_mount_root_for_test,
     };
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::path::{Path, PathBuf};
 
     /// The fake `zfs`. A target whose name holds `new` does not exist; every
     /// other one does and carries the AH identity of [`identity`]. Its
-    /// `ah:owner-uid` is `$AH_FAKE_ZFS_OWNER_UID` with source
-    /// `$AH_FAKE_ZFS_OWNER_UID_SOURCE` (default `local`), or absent when the
-    /// former is empty. Allocating and destructive commands succeed.
+    /// `ah:owner-uid` is `$AH_FAKE_ZFS_OWNER_UID` (for a snapshot
+    /// `$AH_FAKE_ZFS_SNAPSHOT_OWNER_UID` when that is set) with source
+    /// `$AH_FAKE_ZFS_OWNER_UID_SOURCE` (default `local`), or absent when
+    /// empty. `$AH_FAKE_ZFS_UNLABELLED` makes `ah:lifecycle` absent, and
+    /// `$AH_FAKE_ZFS_ORIGIN` is every dataset's `origin` (default `-`).
+    /// `$AH_FAKE_ZFS_SNAPSHOT_CLONES`, when set, lists one snapshot of the
+    /// dataset with those dependent clones.
+    /// Allocating and destructive commands succeed.
     const FAKE_ZFS: &str = r#"#!/bin/sh
 printf 'zfs' >> "$AH_FAKE_ZFS_ARGV_LOG"
 for arg in "$@"; do printf '\t%s' "$arg" >> "$AH_FAKE_ZFS_ARGV_LOG"; done
 printf '\n' >> "$AH_FAKE_ZFS_ARGV_LOG"
 case " $* " in
   *" ah:owner-uid,ah:lifecycle "*)
-    if [ -n "$AH_FAKE_ZFS_OWNER_UID" ]; then
-      printf 'ah:owner-uid\t%s\t%s\n' "$AH_FAKE_ZFS_OWNER_UID" "${AH_FAKE_ZFS_OWNER_UID_SOURCE:-local}"
+    for arg in "$@"; do target=$arg; done
+    uid=$AH_FAKE_ZFS_OWNER_UID
+    case "$target" in
+      *@*) uid=${AH_FAKE_ZFS_SNAPSHOT_OWNER_UID-$uid} ;;
+    esac
+    if [ -n "$uid" ]; then
+      printf 'ah:owner-uid\t%s\t%s\n' "$uid" "${AH_FAKE_ZFS_OWNER_UID_SOURCE:-local}"
     else
       printf 'ah:owner-uid\t-\t-\n'
     fi
-    printf 'ah:lifecycle\tephemeral-workspace\tlocal\n'
+    if [ -n "$AH_FAKE_ZFS_UNLABELLED" ]; then
+      printf 'ah:lifecycle\t-\t-\n'
+    else
+      printf 'ah:lifecycle\tephemeral-workspace\tlocal\n'
+    fi
     exit 0 ;;
+  *" origin "*) printf '%s\n' "${AH_FAKE_ZFS_ORIGIN:--}"; exit 0 ;;
   *" ah:owner,ah:branch,ah:lease-id,ah:lease-expires,ah:lifecycle "*)
     printf 'ah:owner\tah-local\tlocal\n'
     printf 'ah:branch\tbranch-uid\tlocal\n'
@@ -7009,6 +7557,13 @@ esac
 case "$1" in
   list)
     for arg in "$@"; do target=$arg; done
+    case " $* " in
+      *" name,clones "*)
+        if [ -n "$AH_FAKE_ZFS_SNAPSHOT_CLONES" ]; then
+          printf '%s@ah_snapshot_moved\t%s\n' "$target" "$AH_FAKE_ZFS_SNAPSHOT_CLONES"
+        fi
+        exit 0 ;;
+    esac
     case "$target" in
       *new*) printf 'dataset does not exist\n' >&2; exit 1 ;;
     esac
@@ -7097,6 +7652,12 @@ exit 99
             std::fs::read_to_string(&self.log).unwrap()
         }
 
+        /// Treat the reported mountpoint as a mounted dataset's root on this
+        /// thread (it is a plain directory: only root can mount one).
+        fn mount(&self) {
+            treat_as_mount_root_for_test(&self.mountpoint);
+        }
+
         /// Whether `zfs <subcommand>` ran, directly or through `sudo`.
         fn ran(&self, subcommand: &str) -> bool {
             let direct = format!("zfs\t{subcommand}\t");
@@ -7163,6 +7724,7 @@ exit 99
         let _guard = ZFS_TEST_ENV_LOCK.blocking_lock();
         let peer = caller();
         let fake = FakeZfs::new("contain_zfs_owned_create_records_the_peer_uid", None);
+        fake.mount();
 
         let response = tokio_test::block_on(handle_zfs_create_owned(
             "pool/work/ah_branch_new-uid".to_string(),
@@ -7201,6 +7763,7 @@ exit 99
             "contain_zfs_adopting_another_uids_dataset_is_refused_and_nothing_is_chowned",
             Some(peer.uid + 1),
         );
+        fake.mount();
         let before = owner_of(&fake.mountpoint);
 
         // The replay repeats the dataset's AH labels exactly, as anyone can.
@@ -7397,8 +7960,8 @@ exit 99
             "a peerless request must run no zfs command; argv:\n{argv}"
         );
         assert!(
-            !fake.ran("destroy") && !argv.contains("\tmounted\t"),
-            "nothing may be destroyed or adopted; argv:\n{argv}"
+            !fake.ran("destroy") && !fake.ran("set") && !argv.contains("\tcreate\t"),
+            "nothing may be destroyed, recorded or adopted; argv:\n{argv}"
         );
 
         // Root may act on it.
@@ -7428,6 +7991,7 @@ exit 99
             "contain_zfs_the_creators_own_resources_are_adopted_and_deleted",
             Some(peer.uid),
         );
+        fake.mount();
 
         let adopted = tokio_test::block_on(handle_zfs_create_owned(
             "pool/work/ah_branch_uid".to_string(),
@@ -7477,6 +8041,8 @@ exit 99
         let link = base.join("link");
         symlink(&real, &link).unwrap();
         let (uid, gid) = owner_of(&mounted);
+        // Only the symlink is under test: the directory stands for a mount.
+        treat_as_mount_root_for_test(&mounted);
 
         let through_link = chown_mounted_directory(link.join("mnt").to_str().unwrap(), uid, gid);
         assert!(
@@ -7487,6 +8053,292 @@ exit 99
         assert!(
             direct.is_ok(),
             "the same directory by its real path is accepted: {direct:?}"
+        );
+    }
+
+    #[test]
+    fn contain_zfs_mountpoint_chown_refuses_a_directory_that_is_not_a_mount_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        // A plain directory on its parent's device: the dataset is not
+        // mounted there, so it is not the dataset's root to give away.
+        let plain = base.join("not-mounted");
+        std::fs::create_dir(&plain).unwrap();
+        let before = owner_of(&plain);
+        let peer = caller();
+
+        let result = chown_mounted_directory(plain.to_str().unwrap(), peer.uid, peer.gid);
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|error| error.contains("not the root of a mounted filesystem")),
+            "a directory that is not a mount root must be refused: {result:?}"
+        );
+        assert_eq!(
+            owner_of(&plain),
+            before,
+            "the refused directory keeps its owner"
+        );
+    }
+
+    /// The position in `argv` of the first line `line` is a prefix of.
+    fn position(argv: &str, line: &str) -> Option<usize> {
+        argv.lines().position(|recorded| recorded.starts_with(line))
+    }
+
+    #[test]
+    fn contain_zfs_legacy_filesystem_whose_mounted_root_is_the_peers_is_recorded_after_the_identity_check()
+     {
+        let _guard = ZFS_TEST_ENV_LOCK.blocking_lock();
+        let peer = caller();
+        // Made before the daemon recorded creators: no ah:owner-uid at all,
+        // not a clone, and its mounted root is the peer's (CreateZfsOwned
+        // gave it away).
+        let fake = FakeZfs::new(
+            "contain_zfs_legacy_filesystem_whose_mounted_root_is_the_peers_is_recorded_after_the_identity_check",
+            None,
+        );
+        fake.mount();
+        std::os::unix::fs::chown(&fake.mountpoint, Some(peer.uid), Some(peer.gid)).unwrap();
+        let target = "pool/work-ah_branch_uid";
+
+        let deleted = tokio_test::block_on(handle_zfs_delete_owned(
+            target.to_string(),
+            policy(),
+            Some(peer),
+        ));
+        let argv = fake.argv();
+        assert!(
+            matches!(deleted, Response::Success(_)),
+            "the peer deletes its own legacy dataset: {deleted:?}; log {}",
+            fake.log.display()
+        );
+        let identity_read = position(
+            &argv,
+            "zfs\tget\t-H\t-p\t-o\tproperty,value,source\tah:owner,ah:branch,",
+        );
+        let recorded = position(
+            &argv,
+            &format!("zfs\tset\tah:owner-uid={}\t{target}", peer.uid),
+        );
+        let destroyed = position(&argv, &format!("zfs\tdestroy\t{target}"));
+        assert!(
+            matches!(
+                (identity_read, recorded, destroyed),
+                (Some(read), Some(set), Some(destroy)) if read < set && set < destroy
+            ),
+            "the creator is recorded after the identity check and before the delete; argv:\n{argv}"
+        );
+    }
+
+    #[test]
+    fn contain_zfs_legacy_snapshot_is_the_peers_only_by_its_datasets_recorded_uid() {
+        let _guard = ZFS_TEST_ENV_LOCK.blocking_lock();
+        let peer = caller();
+        // The dataset records the peer; its legacy snapshot records no one.
+        let fake = FakeZfs::new(
+            "contain_zfs_legacy_snapshot_is_the_peers_only_by_its_datasets_recorded_uid",
+            Some(peer.uid),
+        );
+        let _snapshot_uid = EnvVar::set("AH_FAKE_ZFS_SNAPSHOT_OWNER_UID", "");
+        let target = "pool/work-ah_branch_uid@ah_snapshot_uid";
+
+        let deleted = tokio_test::block_on(handle_zfs_delete_owned(
+            target.to_string(),
+            policy(),
+            Some(peer),
+        ));
+        let thief = tokio_test::block_on(handle_zfs_delete_owned(
+            target.to_string(),
+            policy(),
+            Some(PeerCred::new(peer.uid + 1, peer.gid)),
+        ));
+        let argv = fake.argv();
+        assert!(
+            matches!(deleted, Response::Success(_)),
+            "the dataset's recorded creator deletes its legacy snapshot: {deleted:?}; argv:\n{argv}"
+        );
+        assert!(
+            position(
+                &argv,
+                &format!("zfs\tset\tah:owner-uid={}\t{target}", peer.uid)
+            )
+            .is_some(),
+            "the snapshot's creator is recorded; argv:\n{argv}"
+        );
+        let error = error_text(&thief)
+            .unwrap_or_else(|| panic!("another uid must be refused: {thief:?}; argv:\n{argv}"));
+        assert!(
+            error.contains(&format!("belongs to uid {}", peer.uid)) && error.contains("only root"),
+            "the refusal names the dataset's recorded creator: {error}"
+        );
+        assert!(
+            position(&argv, &format!("zfs\tset\tah:owner-uid={}\t", peer.uid + 1)).is_none(),
+            "nothing is recorded for the refused uid; argv:\n{argv}"
+        );
+    }
+
+    #[test]
+    fn contain_zfs_legacy_clone_is_left_to_root_even_when_its_root_is_the_peers() {
+        let _guard = ZFS_TEST_ENV_LOCK.blocking_lock();
+        let peer = caller();
+        // A clone's root keeps its origin's owner: the peer owning it shows
+        // only that the origin was the peer's, not who made the clone.
+        let fake = FakeZfs::new(
+            "contain_zfs_legacy_clone_is_left_to_root_even_when_its_root_is_the_peers",
+            None,
+        );
+        let _origin = EnvVar::set("AH_FAKE_ZFS_ORIGIN", "pool/work@ah_snapshot_origin");
+        fake.mount();
+        std::os::unix::fs::chown(&fake.mountpoint, Some(peer.uid), Some(peer.gid)).unwrap();
+
+        let responses = [
+            tokio_test::block_on(handle_zfs_delete_owned(
+                "pool/work-ah_branch_uid".to_string(),
+                policy(),
+                Some(peer),
+            )),
+            tokio_test::block_on(handle_zfs_delete_exact(
+                "pool/work-ah_branch_uid".to_string(),
+                exact_policy(),
+                Some(peer),
+            )),
+        ];
+        let argv = fake.argv();
+        for response in &responses {
+            let error = error_text(response).unwrap_or_else(|| {
+                panic!("a legacy clone must be left to root: {response:?}; argv:\n{argv}")
+            });
+            assert!(
+                error.contains("is a clone of pool/work@ah_snapshot_origin")
+                    && error.contains("only root"),
+                "the refusal says why a clone is not adopted: {error}"
+            );
+        }
+        assert!(
+            !fake.ran("set") && !fake.ran("destroy"),
+            "a legacy clone is neither recorded nor destroyed; argv:\n{argv}"
+        );
+    }
+
+    #[test]
+    fn contain_zfs_legacy_filesystem_whose_snapshot_has_clones_is_left_to_root() {
+        let _guard = ZFS_TEST_ENV_LOCK.blocking_lock();
+        let peer = caller();
+        // A clone promoted before the uid was recorded: no origin, but its
+        // former origin is now a clone of its snapshot, and its root keeps
+        // the original owner's uid (here the peer's).
+        let fake = FakeZfs::new(
+            "contain_zfs_legacy_filesystem_whose_snapshot_has_clones_is_left_to_root",
+            None,
+        );
+        let _clones = EnvVar::set("AH_FAKE_ZFS_SNAPSHOT_CLONES", "pool/work");
+        fake.mount();
+        std::os::unix::fs::chown(&fake.mountpoint, Some(peer.uid), Some(peer.gid)).unwrap();
+
+        let response = tokio_test::block_on(handle_zfs_delete_owned(
+            "pool/work-ah_branch_uid".to_string(),
+            policy(),
+            Some(peer),
+        ));
+        let argv = fake.argv();
+        let error = error_text(&response).unwrap_or_else(|| {
+            panic!("a filesystem with dependent clones must be left to root: {response:?}; argv:\n{argv}")
+        });
+        assert!(
+            error.contains("has the clones pool/work") && error.contains("only root"),
+            "the refusal names the dependent clones: {error}"
+        );
+        assert!(
+            !fake.ran("set") && !fake.ran("destroy"),
+            "it is neither recorded nor destroyed; argv:\n{argv}"
+        );
+    }
+
+    #[test]
+    fn contain_zfs_dataset_that_is_not_an_ah_resource_is_never_adopted() {
+        let _guard = ZFS_TEST_ENV_LOCK.blocking_lock();
+        let peer = caller();
+        // A user's own dataset with no AH lifecycle: recording a uid on it
+        // would hand that uid to every descendant that inherits it.
+        let fake = FakeZfs::new(
+            "contain_zfs_dataset_that_is_not_an_ah_resource_is_never_adopted",
+            None,
+        );
+        let _unlabelled = EnvVar::set("AH_FAKE_ZFS_UNLABELLED", "1");
+        fake.mount();
+        std::os::unix::fs::chown(&fake.mountpoint, Some(peer.uid), Some(peer.gid)).unwrap();
+
+        let response = tokio_test::block_on(handle_zfs_delete_exact(
+            "pool/home-user".to_string(),
+            exact_policy(),
+            Some(peer),
+        ));
+        let argv = fake.argv();
+        let error = error_text(&response).unwrap_or_else(|| {
+            panic!(
+                "a dataset that is not an AH resource must be refused: {response:?}; argv:\n{argv}"
+            )
+        });
+        assert!(
+            error.contains("not an AH resource") && error.contains("only root"),
+            "the refusal says it is not an AH resource: {error}"
+        );
+        assert!(
+            !fake.ran("set") && !fake.ran("destroy"),
+            "no uid is recorded on a dataset that is not an AH resource; argv:\n{argv}"
+        );
+    }
+
+    #[test]
+    fn contain_zfs_legacy_resource_whose_mounted_root_is_another_uids_is_refused() {
+        let _guard = ZFS_TEST_ENV_LOCK.blocking_lock();
+        let owner = caller();
+        let thief = PeerCred::new(owner.uid + 1, owner.gid);
+        let fake = FakeZfs::new(
+            "contain_zfs_legacy_resource_whose_mounted_root_is_another_uids_is_refused",
+            None,
+        );
+        fake.mount();
+        std::os::unix::fs::chown(&fake.mountpoint, Some(owner.uid), Some(owner.gid)).unwrap();
+
+        let responses = [
+            (
+                "DeleteZfsOwned",
+                tokio_test::block_on(handle_zfs_delete_owned(
+                    "pool/work-ah_branch_uid".to_string(),
+                    policy(),
+                    Some(thief),
+                )),
+            ),
+            (
+                "DeleteZfsExact",
+                tokio_test::block_on(handle_zfs_delete_exact(
+                    "pool/work-ah_branch_uid".to_string(),
+                    exact_policy(),
+                    Some(thief),
+                )),
+            ),
+        ];
+        let argv = fake.argv();
+        for (request, response) in &responses {
+            let error = error_text(response).unwrap_or_else(|| {
+                panic!(
+                    "{request} of another uid's legacy resource must be refused: {response:?}; \
+                     log {}",
+                    fake.log.display()
+                )
+            });
+            assert!(
+                error.contains(&format!("belongs to uid {}", owner.uid))
+                    && error.contains("only root"),
+                "{request}: the refusal names the root's owner: {error}; log {}",
+                fake.log.display()
+            );
+        }
+        assert!(
+            !fake.ran("set") && !fake.ran("destroy"),
+            "a refused legacy resource is neither recorded nor destroyed; argv:\n{argv}"
         );
     }
 }

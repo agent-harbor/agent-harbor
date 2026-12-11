@@ -853,7 +853,18 @@ mod platform {
 
         /// Give the socket the daemon made to the caller, on the socket inode
         /// itself (`containment::give_socket_at`).
+        ///
+        /// Not when the daemon runs as the caller (a root supervisor serving
+        /// another user): the socket it made is the caller's already, and
+        /// the caller owns the directory, so it could have hard-linked
+        /// another socket (a root-owned one) in at the name for root to give
+        /// away (audit review). `give_socket_at` also refuses a socket with
+        /// a second link or of a third uid.
         fn give_socket(&self) -> io::Result<()> {
+            // SAFETY: geteuid has no preconditions.
+            if drops_privileges(unsafe { libc::geteuid() }, self.owner_uid) {
+                return Ok(());
+            }
             containment::give_socket_at(
                 self.socket_dir.as_fd(),
                 self.socket.leaf(),
@@ -1703,6 +1714,7 @@ if [[ -z "$backstore_root" || ! -d "$backstore_root" ]]; then
 fi
 # Who the supervisor ran this as (audit-mgr #361: never root for a user).
 id -u > "$backstore_root/spawned-uid" 2>/dev/null || true
+id -G > "$backstore_root/spawned-groups" 2>/dev/null || true
 if [[ -e "$lower_dir/.agentharborfs-never-ready" ]]; then
   printf '%s' "$$" > "$backstore_root/transport.pid"
   trap 'exit 0' SIGTERM SIGINT
@@ -2010,7 +2022,6 @@ while true; do sleep 1; done
         /// requester's authority. Red before: the daemon kept root.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn contain_interpose_daemon_runs_as_its_requester() {
-            use std::os::unix::fs::PermissionsExt;
             assert!(
                 drops_privileges(0, 65534),
                 "root serving a user drops to it"
@@ -2020,11 +2031,23 @@ while true; do sleep 1; done
                 !drops_privileges(65534, 65534),
                 "a user daemon is already its user"
             );
+        }
+
+        /// The spawn itself: a root supervisor runs the interpose daemon as
+        /// the requester, with the requester's gid as its only group (no
+        /// supplementary groups from the user database). Only root can run a
+        /// child as another user, so this is ignored by default and run as
+        /// root with `--ignored`; run that way without root, it fails.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "needs root: sudo -E cargo test -p ah-fs-snapshots-daemon --lib -- --ignored contain_interpose_daemon_spawn_runs_as_its_requester_with_one_group"]
+        async fn contain_interpose_daemon_spawn_runs_as_its_requester_with_one_group() {
+            use std::os::unix::fs::PermissionsExt;
             // SAFETY: geteuid has no preconditions.
-            if unsafe { libc::geteuid() } != 0 {
-                // Only a root supervisor can run a child as another user.
-                return;
-            }
+            assert_eq!(
+                unsafe { libc::geteuid() },
+                0,
+                "only a root supervisor can run a child as another user"
+            );
             let _lock = GUARD.lock().await;
             let log = unique_test_log("contain_interpose_daemon_runs_as_its_requester");
             let base = tempdir().unwrap();
@@ -2058,14 +2081,18 @@ while true; do sleep 1; done
                     "contain-dropped",
                 )
                 .await;
-            let spawned = backstore_entries(&runtime)
-                .first()
+            let store = backstore_entries(&runtime).first().cloned();
+            let spawned = store
+                .as_ref()
                 .and_then(|store| std::fs::read_to_string(store.join("spawned-uid")).ok());
+            let groups = store
+                .as_ref()
+                .and_then(|store| std::fs::read_to_string(store.join("spawned-groups")).ok());
             manager.unmount().await.expect("unmounted");
             std::fs::write(
                 &log,
                 format!(
-                    "mount: {:?}\nspawned uid: {spawned:?}\n",
+                    "mount: {:?}\nspawned uid: {spawned:?}\nspawned groups: {groups:?}\n",
                     mounted.as_ref().map(|s| s.pid)
                 ),
             )
@@ -2080,6 +2107,12 @@ while true; do sleep 1; done
                 spawned.as_deref().map(str::trim),
                 Some("65534"),
                 "the daemon must run as the requester; log {}",
+                log.display()
+            );
+            assert_eq!(
+                groups.as_deref().map(str::trim),
+                Some("65534"),
+                "the daemon must hold only the requester's gid; log {}",
                 log.display()
             );
         }
