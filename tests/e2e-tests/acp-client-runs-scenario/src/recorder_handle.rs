@@ -702,8 +702,15 @@ impl RecorderHandle {
         // through this one line. See `ah_core::child_working_dir`.
         ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, working_dir);
 
-        // Configure stdio
-        cmd.stdin(Stdio::piped());
+        // Configure stdio. The recorder's stdin is `/dev/null`, never a pipe:
+        // a recorded launch hands a piped stdin to the agent it records
+        // (`specs/CLI/direct-launchers.md`: "the agent gets the pipe itself,
+        // output through the PTY"), and a TUI agent such as Codex then refuses
+        // to start ("stdin is not a terminal"). With `/dev/null` the recorder
+        // keeps the PTY as the agent's stdin. Input reaches the agent through
+        // the session socket ([`Self::inject_input`]), so the harness never
+        // writes to the recorder's stdin.
+        cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
         cmd.kill_on_drop(true);
@@ -952,10 +959,9 @@ impl RecorderHandle {
         outcome.into_result().map(|_| ()).map_err(std::io::Error::other)
     }
 
-    /// Send input directly via stdin (fallback if the session socket is unavailable).
-    ///
-    /// This is a simpler method that doesn't go through the IPC socket.
-    /// Use `inject_input` for more reliable input injection.
+    /// Send input directly via the recorder's stdin. The harness starts the
+    /// recorder with `/dev/null` as its stdin (so the recorded agent keeps its
+    /// PTY), so this always fails; use [`Self::inject_input`].
     pub async fn send_stdin(&mut self, input: &str) -> Result<()> {
         if let Some(ref mut stdin) = self.stdin {
             stdin.write_all(input.as_bytes()).await?;
@@ -1382,6 +1388,42 @@ mod tests {
         assert!(builder.options.headless);
         assert_eq!(builder.options.cols, Some(120));
         assert_eq!(builder.options.rows, Some(40));
+    }
+
+    /// The agent a harness recorder starts has its PTY as stdin, not a pipe:
+    /// a recorded launch hands a piped stdin to the agent, and a TUI agent
+    /// (Codex) refuses to start without a terminal on stdin. Runs the real
+    /// `ah agent record` (no mock) with a shell agent that reports whether its
+    /// stdin is a terminal.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_recorded_agent_stdin_is_its_terminal() -> Result<()> {
+        let temp = tempfile::TempDir::new()?;
+        let marker = temp.path().join("stdin-kind");
+        let agent = format!(
+            "if [ -t 0 ]; then echo terminal > '{m}'; else echo not-a-terminal > '{m}'; fi",
+            m = marker.display()
+        );
+        let mut recorder = RecorderBuilder::new()
+            .agent_cmd(agent)
+            .working_dir(temp.path())
+            .out_file(temp.path().join("session.ahr"))
+            .headless()
+            .spawn()
+            .await?;
+        let hint = recorder.output_log_hint();
+        let status = recorder
+            .wait_timeout(Duration::from_secs(60))
+            .await
+            .with_context(|| format!("recorder did not exit; {hint}"))?;
+        let kind = std::fs::read_to_string(&marker)
+            .with_context(|| format!("the agent wrote no marker (recorder {status}); {hint}"))?;
+        assert_eq!(
+            kind.trim(),
+            "terminal",
+            "the recorded agent's stdin; {hint}"
+        );
+        Ok(())
     }
 
     /// Tests RecorderBuilder fails without agent_cmd.
