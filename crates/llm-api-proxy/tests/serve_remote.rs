@@ -1416,3 +1416,55 @@ async fn e2e_remote_proxy_reports_limit_headers_to_server() {
         );
     }
 }
+
+/// FHA-M5 (`specs/LLM-Request-Capture.md`, `--cutover-buffer`): a buffer
+/// whose backlog would pass the cap starts with the cap and a warning naming
+/// the buffer, the bound it would need and the cap; a refused value is logged
+/// as an error and the default is used, with no cap warning. Control: the
+/// default starts with neither.
+#[tokio::test]
+async fn a_cutover_buffer_past_the_cap_warns_at_start_and_a_refused_one_keeps_the_default() {
+    let mut log = TestLog::new("a_cutover_buffer_past_the_cap_warns_at_start");
+    for (run, value) in [
+        ("day", Some("24h")),
+        ("refused", Some("25h")),
+        ("default", None),
+    ] {
+        let work = tempfile::tempdir().expect("tempdir");
+        let mut setup = ProxySetup::new(work.path()).await;
+        if let Some(value) = value {
+            setup.extra_args = vec!["--cutover-buffer".to_string(), value.to_string()];
+        }
+        let proxy = setup.start(&mut log, run).await;
+        let output = proxy.output();
+        let cap_warning = output.lines().find(|line| {
+            line.contains("WARN") && line.contains("usage backlog") && line.contains("cap")
+        });
+        let refusal = output
+            .lines()
+            .find(|line| line.contains("ERROR") && line.contains("--cutover-buffer"));
+        match run {
+            "day" => {
+                let line =
+                    cap_warning.unwrap_or_else(|| log.fail(format!("no cap warning: {output}")));
+                log.check(
+                    line.contains("24h") && line.contains("576000") && line.contains("262144"),
+                    format!("the warning names the buffer, the needed bound and the cap: {line}"),
+                );
+                log.check(refusal.is_none(), "24h is in range");
+            }
+            "refused" => {
+                let line = refusal.unwrap_or_else(|| log.fail(format!("no refusal: {output}")));
+                log.check(
+                    line.contains("25h") && line.contains("30m"),
+                    format!("the refusal names the value and the default used: {line}"),
+                );
+                log.check(cap_warning.is_none(), "the default needs no cap");
+            }
+            _ => log.check(
+                cap_warning.is_none() && refusal.is_none(),
+                "control: the default starts with neither",
+            ),
+        }
+    }
+}

@@ -176,7 +176,115 @@ impl Default for BacklogBounds {
     }
 }
 
+/// `serve-remote --cutover-buffer`'s default: how long a hub stop the usage
+/// backlog is sized to ride out. The quantity, grammar, range and default
+/// of the daemon's `[hub] cutover-buffer` (`specs/Configuration.md`
+/// § `[hub]`; `specs/LLM-Request-Capture.md` LRC-AREQ1, "Remote proxy").
+pub const CUTOVER_BUFFER_DEFAULT: Duration = Duration::from_secs(30 * 60);
+
+/// The shortest `--cutover-buffer` taken.
+pub const CUTOVER_BUFFER_MIN: Duration = Duration::from_secs(60);
+
+/// The longest `--cutover-buffer` taken.
+pub const CUTOVER_BUFFER_MAX: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The usage records one proxy is sized to produce in a minute: three times
+/// the one measured peak, ~66 a minute during the hub outage of 2026-11-22
+/// (395 records in under six minutes), for the account pool's growth. A
+/// later measured peak revises this number, not the formula.
+pub const USAGE_RECORDS_PER_MINUTE: u64 = 200;
+
+/// The headroom over [`USAGE_RECORDS_PER_MINUTE`].
+pub const USAGE_BACKLOG_HEADROOM: u64 = 2;
+
+/// The bytes an item is sized at for the byte bound: the floor's own ratio
+/// (32 MiB for 32,768 items).
+pub const USAGE_BACKLOG_ITEM_BYTES: usize = 1024;
+
+/// The most items the backlog is ever sized for, whatever the buffer.
+pub const USAGE_BACKLOG_ITEMS_CAP: usize = 262_144;
+
+/// The most bytes the backlog is ever sized for: the cap keeps the proxy's
+/// memory, and the backlog file it reads at start (at most twice the byte
+/// bound), known.
+pub const USAGE_BACKLOG_BYTES_CAP: usize = 256 * 1024 * 1024;
+
+/// The backlog's bounds for a `--cutover-buffer`, and what an uncapped bound
+/// would have been.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BacklogSizing {
+    /// The bounds the backlog is given.
+    pub bounds: BacklogBounds,
+    /// The bounds the buffer asks for, before the cap.
+    pub needed: BacklogBounds,
+}
+
+impl BacklogSizing {
+    /// Whether the cap cut the bounds the buffer asks for.
+    pub fn capped(&self) -> bool {
+        self.bounds != self.needed
+    }
+}
+
+/// Read a `--cutover-buffer` value: a whole number followed by `s`, `m` or
+/// `h`, from [`CUTOVER_BUFFER_MIN`] to [`CUTOVER_BUFFER_MAX`] (the grammar
+/// of `[hub] cutover-buffer`).
+///
+/// # Errors
+///
+/// Why the value is refused.
+pub fn parse_cutover_buffer(text: &str) -> Result<Duration, String> {
+    let unit_at = text
+        .char_indices()
+        .last()
+        .map(|(at, _)| at)
+        .ok_or_else(|| "an empty value".to_string())?;
+    let (number, unit) = text.split_at(unit_at);
+    let seconds_per_unit = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 60 * 60,
+        _ => return Err(format!("{text:?} does not end in s, m or h")),
+    };
+    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!("{text:?} is not a whole number of s, m or h"));
+    }
+    let value = number
+        .parse::<u64>()
+        .ok()
+        .and_then(|count| count.checked_mul(seconds_per_unit))
+        .map(Duration::from_secs)
+        .ok_or_else(|| format!("{text:?} is too large"))?;
+    if !(CUTOVER_BUFFER_MIN..=CUTOVER_BUFFER_MAX).contains(&value) {
+        return Err(format!("{text:?} is outside 1 minute to 24 hours"));
+    }
+    Ok(value)
+}
+
 impl BacklogBounds {
+    /// The bounds for a hub stop of `buffer`
+    /// (`specs/LLM-Request-Capture.md` LRC-AREQ1, "Remote proxy"):
+    /// `items = max(32,768, ceil(minutes x 200 x 2))`,
+    /// `bytes = max(32 MiB, items x 1 KiB)`, each capped
+    /// ([`USAGE_BACKLOG_ITEMS_CAP`], [`USAGE_BACKLOG_BYTES_CAP`]).
+    pub fn for_cutover(buffer: Duration) -> BacklogSizing {
+        let floor = Self::default();
+        let per_minute = USAGE_RECORDS_PER_MINUTE.saturating_mul(USAGE_BACKLOG_HEADROOM);
+        let at_rate = buffer.as_secs().saturating_mul(per_minute).div_ceil(60);
+        let items = floor.max_items.max(usize::try_from(at_rate).unwrap_or(usize::MAX));
+        let needed = Self {
+            max_items: items,
+            max_bytes: floor.max_bytes.max(items.saturating_mul(USAGE_BACKLOG_ITEM_BYTES)),
+        };
+        BacklogSizing {
+            bounds: Self {
+                max_items: needed.max_items.min(USAGE_BACKLOG_ITEMS_CAP),
+                max_bytes: needed.max_bytes.min(USAGE_BACKLOG_BYTES_CAP),
+            },
+            needed,
+        }
+    }
+
     /// The largest backlog file read at start: twice the byte bound leaves
     /// room for the JSON around the items and a post's items over the bound
     /// while in flight, and a file larger than that is not one this proxy
@@ -2118,6 +2226,174 @@ mod tests {
             refused.windows(2).any(|pair| pair[1] - pair[0] > Duration::from_secs(10)),
             "{refused:?}"
         );
+    }
+
+    /// FHA-M5 (`specs/LLM-Request-Capture.md` LRC-AREQ1, "Remote proxy"): the
+    /// backlog is sized for a hub stop of `--cutover-buffer` at 200 records a
+    /// minute, x2, but never below the floor it had before the setting. The
+    /// default 30 minutes (12,000 items) keeps the floor, and so does
+    /// anything up to about 82 minutes.
+    #[test]
+    fn the_default_cutover_buffer_keeps_the_floor() {
+        let floor = BacklogBounds::default();
+        assert_eq!(
+            (floor.max_items, floor.max_bytes),
+            (32_768, 32 * 1024 * 1024)
+        );
+        for buffer in [CUTOVER_BUFFER_DEFAULT, Duration::from_secs(81 * 60)] {
+            let sizing = BacklogBounds::for_cutover(buffer);
+            assert_eq!(sizing.bounds, floor, "{buffer:?}");
+            assert!(!sizing.capped(), "{buffer:?}");
+        }
+        assert_eq!(CUTOVER_BUFFER_DEFAULT, Duration::from_secs(30 * 60));
+        // Vacuity: past the floor the formula takes over.
+        assert_eq!(
+            BacklogBounds::for_cutover(Duration::from_secs(82 * 60)).bounds.max_items,
+            32_800
+        );
+    }
+
+    /// Two hours of a hub stop: 48,000 items (120 x 200 x 2) and 48,000 KiB
+    /// (46.9 MiB), under the cap.
+    #[test]
+    fn a_two_hour_cutover_buffer_holds_48000_items_and_46_9_mib() {
+        let sizing = BacklogBounds::for_cutover(Duration::from_secs(2 * 60 * 60));
+        assert_eq!(
+            sizing.bounds,
+            BacklogBounds {
+                max_items: 48_000,
+                max_bytes: 48_000 * 1024,
+            }
+        );
+        assert!(!sizing.capped());
+        assert_eq!(sizing.needed, sizing.bounds);
+    }
+
+    /// A day's buffer would need 576,000 items and 562.5 MiB: it gets the cap,
+    /// 262,144 items and 256 MiB, and says what it would have needed.
+    #[test]
+    fn a_24_hour_cutover_buffer_gets_the_cap() {
+        let sizing = BacklogBounds::for_cutover(CUTOVER_BUFFER_MAX);
+        assert_eq!(
+            sizing.bounds,
+            BacklogBounds {
+                max_items: 262_144,
+                max_bytes: 256 * 1024 * 1024,
+            }
+        );
+        assert!(sizing.capped());
+        assert_eq!(
+            sizing.needed,
+            BacklogBounds {
+                max_items: 576_000,
+                max_bytes: 576_000 * 1024,
+            }
+        );
+        assert_eq!(CUTOVER_BUFFER_MAX, Duration::from_secs(24 * 60 * 60));
+    }
+
+    /// The setting's grammar is the daemon's `[hub] cutover-buffer`'s: a whole
+    /// number of `s`, `m` or `h`, from 1 minute to 24 hours.
+    #[test]
+    fn the_cutover_buffer_reads_the_hub_grammar() {
+        for (text, secs) in [("30m", 1800), ("60s", 60), ("2h", 7200), ("24h", 86_400)] {
+            assert_eq!(
+                parse_cutover_buffer(text),
+                Ok(Duration::from_secs(secs)),
+                "{text}"
+            );
+        }
+        for text in ["59s", "25h", "", "30", "m", "1.5h", "-1m", "30 m", "1d"] {
+            assert!(parse_cutover_buffer(text).is_err(), "{text:?}");
+        }
+    }
+
+    /// A hub stop of the whole `--cutover-buffer`, with records arriving at the
+    /// stated rate with its headroom (400 a minute), loses none: every record
+    /// is delivered once, in order, when the hub answers. Two hours is the
+    /// case that shows it, 48,000 records, since below about 82 minutes the
+    /// floor alone would hold them.
+    #[tokio::test(start_paused = true)]
+    async fn a_hub_stop_of_the_cutover_buffer_drops_no_usage_record() {
+        let buffer = Duration::from_secs(2 * 60 * 60);
+        let per_minute = USAGE_RECORDS_PER_MINUTE * USAGE_BACKLOG_HEADROOM;
+        let poster = Outage::new(buffer, Duration::ZERO);
+        let forwarder = UsageForwarder::start_configured(
+            poster.clone(),
+            UsageFeedConfig {
+                bounds: BacklogBounds::for_cutover(buffer).bounds,
+                ..UsageFeedConfig::new(USAGE_QUEUE_CAPACITY)
+            },
+        );
+        let minutes = buffer.as_secs() / 60;
+        let ids = numbered(usize::try_from(minutes * per_minute).expect("fits"));
+        for minute in ids.chunks(usize::try_from(per_minute).expect("fits")) {
+            for id in minute {
+                forwarder.emit(item(id));
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+        // Wait for the backlog to empty, not for every record: a backlog
+        // that dropped some never delivers them all, and the assertions
+        // below say so at once.
+        until(buffer * 2, "the backlog delivered", || {
+            forwarder.held() == 0 && !poster.taken_ids().is_empty()
+        })
+        .await;
+        assert_eq!(
+            forwarder.backlog_dropped(),
+            0,
+            "a stop of the buffer drops nothing"
+        );
+        assert_eq!(forwarder.dropped(), 0);
+        assert_eq!(poster.taken_ids(), ids, "every record once, in order");
+        // Vacuity: the records outnumber the floor, so the floor alone drops.
+        assert!(ids.len() > BacklogBounds::default().max_items);
+    }
+
+    /// Past the bound, today's behaviour: the oldest records are dropped
+    /// first, counted (`usage_feed_dropped_total{reason="backlog_full"}`) and
+    /// logged, exactly as many as did not fit.
+    #[tokio::test(start_paused = true)]
+    async fn past_the_cutover_bound_drops_are_counted_and_logged() {
+        let log = Captured::default();
+        let _guard = log.install();
+        let buffer = Duration::from_secs(2 * 60 * 60);
+        let bounds = BacklogBounds::for_cutover(buffer).bounds;
+        // The hub stays down until every record is in, so all of the excess
+        // meets a full backlog (they take about 123 minutes at 400 a minute).
+        let poster = Outage::new(buffer * 2, Duration::ZERO);
+        let forwarder = UsageForwarder::start_configured(
+            poster.clone(),
+            UsageFeedConfig {
+                bounds,
+                ..UsageFeedConfig::new(USAGE_QUEUE_CAPACITY)
+            },
+        );
+        let excess = 1000;
+        let ids = numbered(bounds.max_items + excess);
+        for minute in ids.chunks(400) {
+            for id in minute {
+                forwarder.emit(item(id));
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+        until(buffer * 3, "the backlog delivered", || {
+            forwarder.held() == 0 && !poster.taken_ids().is_empty()
+        })
+        .await;
+        assert_eq!(forwarder.backlog_dropped(), excess as u64);
+        assert_eq!(
+            poster.taken_ids(),
+            ids[excess..].to_vec(),
+            "the oldest went first"
+        );
+        let logged: usize = log
+            .lines_with("the usage record backlog is full")
+            .iter()
+            .map(|line| field(line, "records"))
+            .sum();
+        assert_eq!(logged, excess, "every drop logged");
     }
 
     /// A backlog over its bound drops its oldest items, counts them and logs

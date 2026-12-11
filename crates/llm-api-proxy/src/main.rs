@@ -2233,6 +2233,13 @@ struct ServeRemoteArgs {
     )]
     capture_sessions_per_device: u64,
 
+    /// How long a hub stop the usage backlog is sized to ride out: a whole
+    /// number of `s`, `m` or `h`, 1 minute to 24 hours (default `30m`), the
+    /// quantity of the daemon's `[hub] cutover-buffer`. A refused value is
+    /// logged as an error and the default is used.
+    #[arg(long = "cutover-buffer", value_name = "DURATION")]
+    cutover_buffer: Option<String>,
+
     /// Seconds between the regular posts of the limit observations to the
     /// server (`specs/Account-Limits-Dashboard.md` AL17 sink (c), "Cadence");
     /// a limited flip, a reset change or a recorded binding goes within 2 s
@@ -2548,6 +2555,7 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
     // LRC-AREQ1: the usage feed keeps what the hub has not taken in this
     // directory while the hub is down, so a restart keeps it too.
     let usage_backlog_dir = state_dir.clone();
+    let usage_backlog_bounds = usage_backlog_bounds(args.cutover_buffer.as_deref());
     // AL17 sink (c), "Kept across a restart": likewise the limit
     // observations the hub has not taken, and their next number.
     let limit_backlog_dir = state_dir.clone();
@@ -2635,6 +2643,7 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
             client.clone(),
             llm_api_proxy::remote::UsageFeedConfig {
                 state_dir: Some(usage_backlog_dir),
+                bounds: usage_backlog_bounds,
                 ..llm_api_proxy::remote::UsageFeedConfig::new(
                     llm_api_proxy::remote::usage_feed::USAGE_QUEUE_CAPACITY,
                 )
@@ -12505,6 +12514,51 @@ fn extract_and_broadcast_anthropic_sse_events(
     }
 }
 
+/// The usage backlog's bounds for `serve-remote --cutover-buffer` (FHA-M5;
+/// `specs/LLM-Request-Capture.md` LRC-AREQ1, "Remote proxy"). A refused
+/// value is logged as an error and the default is used; a buffer whose
+/// bounds pass the cap is logged as a warning naming the buffer, the bound
+/// it would need and the cap.
+fn usage_backlog_bounds(value: Option<&str>) -> llm_api_proxy::remote::BacklogBounds {
+    use llm_api_proxy::remote::usage_feed::{CUTOVER_BUFFER_DEFAULT, parse_cutover_buffer};
+    let (buffer, text) = match value {
+        None => (CUTOVER_BUFFER_DEFAULT, "30m".to_string()),
+        Some(text) => match parse_cutover_buffer(text) {
+            Ok(buffer) => (buffer, text.to_string()),
+            Err(why) => {
+                tracing::error!(
+                    value = %text,
+                    "serve-remote refuses --cutover-buffer {text}: {why}; using the default 30m"
+                );
+                (CUTOVER_BUFFER_DEFAULT, "30m".to_string())
+            }
+        },
+    };
+    let sizing = llm_api_proxy::remote::BacklogBounds::for_cutover(buffer);
+    if sizing.capped() {
+        tracing::warn!(
+            cutover_buffer = %text,
+            needed_items = sizing.needed.max_items,
+            needed_bytes = sizing.needed.max_bytes,
+            cap_items = sizing.bounds.max_items,
+            cap_bytes = sizing.bounds.max_bytes,
+            "the usage backlog for --cutover-buffer {text} would need {} items ({} bytes); it gets the \
+             cap, {} items ({} bytes)",
+            sizing.needed.max_items,
+            sizing.needed.max_bytes,
+            sizing.bounds.max_items,
+            sizing.bounds.max_bytes,
+        );
+    } else {
+        tracing::info!(
+            cutover_buffer = %text,
+            items = sizing.bounds.max_items,
+            bytes = sizing.bounds.max_bytes,
+            "the usage backlog is sized for a hub stop of {text}"
+        );
+    }
+    sizing.bounds
+}
 #[cfg(test)]
 mod tests {
     use super::*;
