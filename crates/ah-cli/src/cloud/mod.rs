@@ -10,13 +10,19 @@
 //! * [`policy`]: the repository policy `approve` applies;
 //! * [`land`]: what `ah cloud land` runs in a checkout (CLD-AREQ9);
 //! * [`launch`]: `ah cloud preflight` and `ah cloud launch` (CLD-M3);
+//! * [`acp_agent`]: `ah acp agent claude-web`, cloud sessions as an ACP
+//!   agent (CLD-M13);
+//! * [`resets`]: `ah cloud resets`, Claude's banked resets read and claimed
+//!   (CLD-M10, CLD-M11);
 //! * [`aws`]: `ah cloud aws audit|reap`, the AWS account contract's
 //!   inspection and clean-up tools (AWC-AREQ7, `specs/CLI/cloud-aws.md`).
 
+pub mod acp_agent;
 pub mod aws;
 pub mod commands;
 pub mod land;
 pub mod launch;
 pub mod policy;
 pub mod registry;
+pub mod resets;
 pub mod watch;

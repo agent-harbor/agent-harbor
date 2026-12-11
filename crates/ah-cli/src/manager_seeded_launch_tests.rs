@@ -41,6 +41,7 @@ fn seed(watches: bool) -> SeedAssembly {
         operator_env: BTreeMap::from([("TMUX".into(), "/tmp/tmux-1/default,1,0".into())]),
         sandbox: ManagerSandbox::LocalWithNetwork,
         account: None,
+        model: None,
     }
 }
 
@@ -375,5 +376,97 @@ fn the_tui_takes_an_account_or_a_strategy() {
             "balanced",
         ])
         .is_err()
+    );
+}
+
+/// S and the operator's fork run the launch's one model (`--model`, before the
+/// agent's own arguments), the registration names it so the host runs every
+/// event fork on it, and `--print-seed` shows it (Manager-Agent.md § The seed
+/// script, "One model"). Without one, no process names a model, and each runs
+/// the agent's default.
+#[test]
+fn every_process_runs_the_launchs_one_model() {
+    let launcher_part = |args: &[String]| -> Vec<String> {
+        args.iter().take_while(|a| *a != "--").cloned().collect()
+    };
+    let with = |model: Option<&str>| {
+        let mut seed = seed(false);
+        seed.model = model.map(String::from);
+        let launch = plan(
+            &seed,
+            Path::new("/home/op/dotfiles"),
+            Path::new("/state"),
+            S,
+            F,
+            &resume,
+        )
+        .unwrap();
+        (seed, launch)
+    };
+    let (seed, named) = with(Some("opus"));
+    for args in [&named.baseline.args, &named.fork.args] {
+        let ours = launcher_part(args);
+        assert!(
+            ours.windows(2).any(|w| w == ["--model", "opus"]),
+            "{ours:?}"
+        );
+    }
+    assert_eq!(named.launch_config.model.as_deref(), Some("opus"));
+    assert_eq!(
+        registration(&named, Path::new("/home/op/m/manager"))["launchConfig"]["model"],
+        "opus"
+    );
+    assert_eq!(printed_seed(&seed)["model"], "opus");
+    let (seed, unnamed) = with(None);
+    for args in [&unnamed.baseline.args, &unnamed.fork.args] {
+        assert!(!args.contains(&"--model".to_string()), "{args:?}");
+    }
+    assert!(
+        registration(&unnamed, Path::new("/home/op/m/manager"))["launchConfig"]
+            .get("model")
+            .is_none()
+    );
+    assert!(printed_seed(&seed)["model"].is_null());
+}
+
+/// The launch reads `manager.model` from the workspace's own configuration
+/// (`<workspace>/.agents/config.toml`, `[manager] model`), as `ah config show
+/// manager.model` run there does, and finds none in a workspace that sets
+/// none. Fleet smoke on m4, 2026-12-10: `[manager] model = "opus"` in the
+/// workspace left the seeded launch without `--model`.
+#[test]
+#[serial_test::serial(env)]
+fn the_launch_reads_the_workspaces_manager_model() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    let home = tempfile::tempdir().expect("tempdir");
+    for (var, value) in [
+        ("HOME", home.path().as_os_str()),
+        ("AH_HOME", home.path().join("ah").as_os_str()),
+        ("XDG_CONFIG_HOME", home.path().join("config").as_os_str()),
+    ] {
+        unsafe { std::env::set_var(var, value) };
+    }
+    for var in [
+        crate::manager_session_agent::MANAGER_MODEL_ENV_VAR,
+        ah_rest_server::task_config::TASK_CONFIG_ENV,
+    ] {
+        unsafe { std::env::remove_var(var) };
+    }
+    let workspace = |config: &str| {
+        let root = tempfile::tempdir_in(home.path()).expect("workspace");
+        std::fs::create_dir_all(root.path().join(".git")).expect(".git");
+        std::fs::create_dir_all(root.path().join(".agents")).expect(".agents");
+        std::fs::write(root.path().join(".agents/config.toml"), config).expect("config");
+        root
+    };
+    let pinned = workspace("[manager]\nmodel = \"opus\"\n");
+    assert_eq!(
+        workspace_manager_model(pinned.path()).expect("resolves").as_deref(),
+        Some("opus")
+    );
+    let unset = workspace("");
+    assert_eq!(
+        workspace_manager_model(unset.path()).expect("resolves"),
+        None
     );
 }

@@ -408,23 +408,25 @@
 
    Serves CLD-AREQ10 (as amended on 2026-12-10), CLD-AREQ17 and AL-AREQ17. Executor: =nixos-ci-bare-001:cld-resets@cloud-mgr=, workspace =~/ah/fixes/cld-resets=.
 
+   Notes (2026-12-11): landed on agents in 4a56fa46a2, with two follow-ups for hosts whose Agent Harbor app predates durable browser instances: 56b0a9b1b7 (a page script reruns once in the one-step form when the named instance is gone) and b7b7b366bb (the instance that run created is killed after it). Grants are read through the account's claude.ai web session (=--route web=, the default). The full login's bearer request answers no =cedar_ember= member in any variant. =live_usage_request_variants_compared= passed on m1-mini (cloud-accounts@cloud-mgr, v4 binary sha256 a6e37ebd, a copy of the store under =AH_HOME=, live store untouched). The bearer route compared plain, =cedar_ember= and =at_wall= on a limited and an unlimited account, with no grants. The web route on nikif and nik: plain carries the windows only, =cedar_ember= and =at_wall= both answer the one grant (=full=, resets_left 1, ends 2027-03-09T07:59Z, clears =five_hour,seven_day_overage_included=), banked 1. Open: issues/2026-12-11-the-account-limits-browser-collector-reads-nothing-on-a-host-whose-agent-harbor-app-predates-durable-browser-instances.org.
+
 *** Deliverables
-    - [ ] Grants read with the held full login (=/api/oauth/usage?cedar_ember=1&skip_spend=1=, =at_wall= at a limit), keeping =ends_at=, =clears=, =usable_now=, =use_requires_limit= and =type= per grant, served through account-limits.
-    - [ ] The depletion policy drains several accounts at once under a per-account cap, accounts with grants expiring within the drain horizon first.
+    - [X] Grants read with the held full login (=/api/oauth/usage?cedar_ember=1&skip_spend=1=, =at_wall= at a limit), keeping =ends_at=, =clears=, =usable_now=, =use_requires_limit= and =type= per grant, served through account-limits.
+    - [X] The depletion policy drains several accounts at once under a per-account cap, accounts with grants expiring within the drain horizon first.
 
 *** Verification
     - test_name: cedar_ember_grants_keep_expiry_and_count
       description: every grant of a cedar_ember body keeps its expiry, count, clears and usability
-      status: pending
+      status: passing
     - test_name: depletion_prefers_accounts_with_expiring_grants
       description: an account whose grant expires within the horizon is drained before one with a sooner weekly reset
-      status: pending
+      status: passing
     - test_name: several_accounts_drain_at_once_under_the_per_account_cap
       description: the policy keeps several accounts busy and never exceeds an account's cap
-      status: pending
+      status: passing
     - test_name: live_usage_request_variants_compared
       description: on m1-mini, the plain, cedar_ember=1 and at_wall=1 reads compared on a limited and an unlimited account (live)
-      status: pending
+      status: passing
 
 ** CLD-M11: Claiming banked resets
    :PROPERTIES:
@@ -435,25 +437,27 @@
 
    Serves CLD-AREQ17. Executor: =nixos-ci-bare-001:cld-resets@cloud-mgr=. Credentials-Management.md's banked-reset section is rewritten to the operator's rule.
 
+   Notes (2026-12-11): landed with CLD-M10 (4a56fa46a2, 56b0a9b1b7, b7b7b366bb); =ah cloud resets claim-due= is the trigger, and the switch stays off. =live_first_claim= is open: the only grant left is launch-2610-fable (valid to 2027-03-09), and spending it is the operator's decision (operator-morning.md). It clears =five_hour= and =seven_day_overage_included= but not =seven_day=, so the claim gate skips it as =no_usable_grant= under the current rule. The dry runs on the copy root (2026-12-11) answered =not_at_limit= for nik (weekly 32%). For nikif they answered =cannot_launch=, because its newest preflight failed at the canary and it never had a canary pass, although =claude --cloud= launches on it. Unresolved: on 2026-12-10 the claude.ai settings page showed launch-2610-fable's button disabled while the read says =usable_now: true=.
+
 *** Deliverables
-    - [ ] The claim (=POST /api/organizations/{org}/reset_rate_limits=) sent by the login's holder under the held lock, with the request id persisted first, one open claim per account and the account frozen on an unknown outcome.
-    - [ ] Triggered by =ah cloud= only under CLD-AREQ17's constraint; every attempt and answer recorded.
+    - [X] The claim (=POST /api/organizations/{org}/reset_rate_limits=) sent by the login's holder under the held lock, with the request id persisted first, one open claim per account and the account frozen on an unknown outcome.
+    - [X] Triggered by =ah cloud= only under CLD-AREQ17's constraint; every attempt and answer recorded.
 
 *** Verification
     - test_name: claim_requires_queued_work_and_the_account_at_its_limit
       description: no claim is sent without queued work, or for an account not at the limit its grant clears
-      status: pending
+      status: passing
     - test_name: request_id_persisted_before_send
       description: the request id is durable before the claim leaves the host, and a retry reuses it
-      status: pending
+      status: passing
     - test_name: unknown_outcome_freezes_the_account
       description: a claim whose answer is lost freezes further claims on that account until it is resolved
-      status: pending
+      status: passing
     - test_name: every_claim_attempt_is_recorded
       description: each attempt and its answer appear in the claim log with account, grant, trigger and queue depth
-      status: pending
+      status: passing
     - test_name: live_first_claim
-      description: on m1-mini, the first claim on a drained account answers reset, a replay answers already_used (live; reported to cloud-mgr before a second claim)
+      description: on m1-mini, the first claim on an account at its weekly limit answers reset (live; reported to cloud-mgr before a second claim). already_used stays untested on purpose: a replay that might spend a second reset is itself a claim
       status: pending
 
 ** CLD-M12: Queue, supervisor and all-account watch
@@ -517,6 +521,25 @@
     - test_name: acp_client_bridge_drives_the_cloud_agent_end_to_end
       description: ah acp client drives the adapter through a whole session against the fixture server
       status: pending
+    - test_name: acp_limit_event_surfaces_as_an_update
+      description: a rejected rate_limit_event arrives as a session_info_update and the turn ends waiting-limit
+      status: pending
+    - test_name: acp_prompt_answers_a_pending_approval_before_posting
+      description: a prompt to a session waiting on the add_repo approval answers it (asking the client) before it posts the message
+      status: pending
+    - test_name: send_refuses_while_an_approval_is_pending
+      description: ah cloud send to a session waiting on an approval exits 17 and posts nothing; --supersede-approval sends
+      status: pending
+    - test_name: add_repo_tool_approval_is_waiting_github
+      description: the add_repo tool approval (captured live 2026-12-10) maps to waiting-github with its request id
+      status: pending
+
+*** Notes
+    - Follow-up (cloud-mgr, 2026-12-10): a sandbox policy for provider-session adapters that allows exactly the adapter's network to its provider origin and its own state (credential dir, registry, launcher slots and clones). Until it exists the adapter runs under =ah acp client --no-sandbox=; the egress allowlist is enforced on Linux only, and the live checks run on macOS (Claude-Code-Web.md § "Prompts and the sandbox").
+    - Follow-up (cloud-mgr, 2026-12-10): =waiting-on-own-work= as a state of its own instead of a =running= state detail (rule 11) needs a new registry value, migrations on both backends and a hub upgrade.
+    - Live check of 2026-12-10 (m1-mini, cloud-accounts@cloud-mgr): the bridge, load, follow-up, archive and the adapter preamble passed; the approval answer and the interrupt were not exercised (Claude-Code-Web.md § Live check). A second run needs an environment whose sessions ask for approvals and a foreground long command.
+    - Next round, from the live check: =issues/2026-12-11-ah-acp-client-run-inside-an-agent-session-resumes-that-session-instead-of-starting-its-own.org= (the bridge needs =env -i= inside an agent session) and =issues/2026-12-11-ah-cloud-read-commands-ignore-account-when-choosing-the-login.org= (=status= and =log= need =--claude-config-dir=); the adapter's missing git credentials are recorded in =issues/2026-10-12-an-agent-in-an-ah-managed-home-cannot-authenticate-git-to-private-remotes.org=.
+    - The exemption of provider-session adapters from ANC-AREQ4's base prompt is cloud-mgr's decision of 2026-12-10; ANC-AREQ4 (Agent-Notification-Channel.md) is approved, so the exemption awaits the operator's approval there.
 
 ** CLD-M14: WebUI chat providers as ACP agents
    :PROPERTIES:
