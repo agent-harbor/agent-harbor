@@ -1115,6 +1115,26 @@ enum Commands {
         #[arg(long = "plaintext-artifacts")]
         plaintext_artifacts: bool,
 
+        /// Write each request's whole body to the request log
+        /// (`requests.jsonl`), for `capture-agent-request-fixtures from-log`
+        /// (`specs/LLM-Request-Capture.md` LRC-AREQ8,
+        /// `specs/Agent-Request-Fixtures.md`). Without it the log's lines
+        /// carry the request's metadata and no body. Refused under a
+        /// third-party grant, like every raw-body sink.
+        #[arg(long = "request-fixtures")]
+        request_fixtures: bool,
+
+        /// The cap on the `plaintext/` bodies this session's directory keeps
+        /// (LRC-AREQ8, `llm-proxy.capture-max-bytes`): past it the oldest
+        /// exchanges are evicted first, each logged in
+        /// `<out-dir>/body-evictions.ndjson`. Default 2 GiB.
+        #[arg(
+            long = "capture-dir-max-bytes",
+            value_name = "BYTES",
+            value_parser = clap::value_parser!(u64).range(1..)
+        )]
+        capture_dir_max_bytes: Option<u64>,
+
         /// Route provider requests through a **credential broker process** at
         /// `ip:port` on loopback (TPWI **M20** / M19 residual 1).
         ///
@@ -1307,6 +1327,7 @@ enum Commands {
                 "populate_command_allowlist", "secret_shield_mode", "shield_secret",
                 "shield_secrets_file", "shield_from", "shield_env", "shield_department_patterns",
                 "agent", "agent_version", "request_log", "plaintext_artifacts",
+                "request_fixtures", "capture_dir_max_bytes",
                 "credential_broker", "credential_broker_dir", "account_credentials",
                 "active_account", "active_account_file", "cache_affinity_ledger",
                 "account_limits_database", "account_limits_device_id", "account_limits_agent",
@@ -1846,6 +1867,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             agent_version,
             request_log,
             plaintext_artifacts,
+            request_fixtures,
+            capture_dir_max_bytes,
             credential_broker,
             credential_broker_dir,
             ah_session_id,
@@ -1962,6 +1985,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 request_log,
                 DataHandlingCliArgs {
                     plaintext_artifacts,
+                    request_fixtures,
+                    capture_dir_max_bytes,
                     credential_broker,
                     credential_broker_dir,
                 },
@@ -3066,6 +3091,10 @@ struct DataHandlingCliArgs {
     /// `--plaintext-artifacts`. An **InvokingUser**-tier request, and refused
     /// under a grant rather than ignored.
     plaintext_artifacts: bool,
+    /// `--request-fixtures`: the request log keeps whole bodies (LRC-AREQ8).
+    request_fixtures: bool,
+    /// `--capture-dir-max-bytes`: the cap on the `plaintext/` bodies.
+    capture_dir_max_bytes: Option<u64>,
     /// `--credential-broker IP:PORT`.
     credential_broker: Option<String>,
     /// `--credential-broker-dir DIR` — the form that reads the endpoint and the
@@ -3956,6 +3985,16 @@ async fn run_raw_tls_mitm_launch(
             refusal.to_string(),
         ))
     })?;
+    // LRC-AREQ8: the bodies the writer keeps are capped per session, and an
+    // exchange's are removed once its events went to the connected recorder.
+    let plaintext_artifacts = plaintext_artifacts.map(|dir| {
+        dir.with_max_bytes(
+            data_handling
+                .capture_dir_max_bytes
+                .unwrap_or(ah_domain_types::capture_dir::DEFAULT_CAPTURE_MAX_BYTES),
+        )
+        .removing_recorded_exchanges()
+    });
 
     // ---- RAW REQUEST-BODY CAPTURE, ALSO AT CONFIG-VALIDATION TIME ----
     //
@@ -3978,9 +4017,10 @@ async fn run_raw_tls_mitm_launch(
             record_llm_bodies: None,
             ..Default::default()
         },
-        record_agent.is_some(),
+        // LRC-AREQ8: whole bodies only when fixtures are asked for.
+        record_agent.is_some() && data_handling.request_fixtures,
         request_log.clone().unwrap_or_else(|| out_dir.join("requests.jsonl")),
-        Some("--agent"),
+        Some("--request-fixtures"),
     )
     .map_err(|refusal| -> Box<dyn std::error::Error> {
         Box::new(std::io::Error::new(
@@ -4444,16 +4484,25 @@ async fn run_raw_tls_mitm_launch(
     // The sink is resolved and then CONSUMED to build the tee, so the decision
     // cannot be consulted and discarded: `record_agent.is_some()` is no longer what
     // decides, the resolved `Option<RawBodyCaptureSink>` is.
-    let request_record_tee = raw_body_sink.as_ref().and_then(|sink| {
-        record_agent
-            .as_ref()
-            .map(|agent| llm_api_proxy::request_recorder::RequestRecordTee {
-                recorder: llm_api_proxy::request_recorder::RequestRecorder::new(Some(
-                    sink.path().to_string_lossy().to_string(),
-                )),
-                agent: agent.clone(),
-                version: record_agent_version.clone().unwrap_or_default(),
-            })
+    //
+    // LRC-AREQ8: without `--request-fixtures` the sink is not resolved and the
+    // tee still writes each request's line, with its metadata and no body.
+    let request_log_path = request_log.clone().unwrap_or_else(|| out_dir.join("requests.jsonl"));
+    let request_record_tee = record_agent.as_ref().map(|agent| {
+        let recorder = match raw_body_sink.as_ref() {
+            Some(sink) => llm_api_proxy::request_recorder::RequestRecorder::new(Some(
+                sink.path().to_string_lossy().to_string(),
+            )),
+            None => llm_api_proxy::request_recorder::RequestRecorder::new(Some(
+                request_log_path.to_string_lossy().to_string(),
+            ))
+            .without_bodies(),
+        };
+        llm_api_proxy::request_recorder::RequestRecordTee {
+            recorder,
+            agent: agent.clone(),
+            version: record_agent_version.clone().unwrap_or_default(),
+        }
     });
 
     // Captured before the value moves into the config. `None` is reported as JSON
@@ -9476,7 +9525,12 @@ async fn handle_gemini_generate_content_inner(
         streaming: false,
     };
 
-    match proxy_guard.proxy_request(proxy_request).await {
+    let result = proxy_guard.proxy_request(proxy_request).await;
+    // NI-AREQ3: this handler answers an error with its own envelope, so
+    // the agent never reads the provider's `401`; the recorder learns of
+    // the refused login from the proxy instead.
+    broadcast_login_rejected(event_tx.as_deref(), &result, &request_id);
+    match result {
         Ok(response) => {
             let gemini_payload = openai_chat_response_to_gemini_payload(&response.payload);
             if let Some(tx) = &event_tx {
@@ -9602,7 +9656,12 @@ async fn handle_chat_completion(
     };
 
     // Process the request through the proxy
-    match proxy_guard.proxy_request(proxy_request).await {
+    let result = proxy_guard.proxy_request(proxy_request).await;
+    // NI-AREQ3: this handler answers an error with its own envelope, so
+    // the agent never reads the provider's `401`; the recorder learns of
+    // the refused login from the proxy instead.
+    broadcast_login_rejected(event_tx.as_deref(), &result, &request_id);
+    match result {
         Ok(response) => {
             // Extract and broadcast expected events from the response
             if let Some(tx) = &event_tx {
@@ -10350,6 +10409,7 @@ async fn handle_openai_responses(
 
     // Process through the proxy and return the response (including SSE data)
     let result = proxy_guard.proxy_request(proxy_request).await;
+    broadcast_login_rejected(event_tx.as_deref(), &result, &request_id);
     // HD-AREQ6: what this answer delivers to the session's held overload
     // sequence, reported once the handler has handed the answer over.
     let delivered = rewriting_overload_delivery(&result);
@@ -10460,6 +10520,54 @@ async fn handle_openai_responses(
 /// answer or a failure by its status. The proxy publishes no session id on
 /// this path: its notification socket belongs to the recorder that started
 /// it, as for its absorbed overloads.
+/// Publish the provider refusing the agent's login (NI-AREQ3,
+/// `specs/Session-Activity-States.md` § An expired login): `result` is a
+/// provider `401` (`Error::Provider`; the proxy's own refusals are other
+/// errors) that is not the organization refusal
+/// ([`llm_api_proxy::notification_socket::passes_on_login_rejection`]).
+/// The Responses handlers pass it on to the agent unchanged; the Anthropic
+/// messages, chat completions and Gemini handlers answer it with their own
+/// `200` error envelope (issues/2026-12-11-the-rewriting-proxy-answers-a-
+/// provider-401-with-a-200-envelope-on-three-routes.org), so there the
+/// notice is the only sign of the refused login.
+fn broadcast_login_rejected(
+    tx: Option<&broadcast::Sender<ExpectedEventRequest>>,
+    result: &Result<llm_api_proxy::proxy::ProxyResponse, llm_api_proxy::error::Error>,
+    request_id: &str,
+) {
+    let (
+        Some(tx),
+        Err(llm_api_proxy::error::Error::Provider {
+            status,
+            message,
+            provider,
+            ..
+        }),
+    ) = (tx, result)
+    else {
+        return;
+    };
+    if !llm_api_proxy::notification_socket::passes_on_login_rejection(
+        *status,
+        false,
+        message.as_bytes(),
+    ) {
+        return;
+    }
+    let event = llm_api_proxy::notification_socket::LoginRejectedData {
+        session_id: Vec::new(),
+        upstream_request_id: request_id.as_bytes().to_vec(),
+        provider_host: provider.as_bytes().to_vec(),
+        received_at_ns: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos() as u64)
+            .unwrap_or(0),
+    };
+    if let Err(error) = llm_api_proxy::notification_socket::send_login_rejected_event(tx, event) {
+        tracing::warn!(%error, "Could not publish the login-rejected notification");
+    }
+}
+
 fn rewriting_overload_delivery(
     result: &Result<llm_api_proxy::proxy::ProxyResponse, llm_api_proxy::error::Error>,
 ) -> llm_api_proxy::overload_sequence::Delivered {
@@ -10697,6 +10805,7 @@ async fn handle_openai_responses_websocket(
         let (request_id, request_payload_for_events, result, sequences) = result;
         // HD-AREQ6: reported to the session's held overload sequence once the
         // answer has been sent on the socket.
+        broadcast_login_rejected(event_tx.as_deref(), &result, "");
         let delivered = rewriting_overload_delivery(&result);
         let publish_delivery = || {
             sequences.publish(
@@ -11234,7 +11343,12 @@ async fn handle_anthropic_messages(
     };
 
     // Process the request through the proxy
-    match proxy_guard.proxy_request(proxy_request).await {
+    let result = proxy_guard.proxy_request(proxy_request).await;
+    // NI-AREQ3: this handler answers an error with its own envelope, so
+    // the agent never reads the provider's `401`; the recorder learns of
+    // the refused login from the proxy instead.
+    broadcast_login_rejected(event_tx.as_deref(), &result, &request_id);
+    match result {
         Ok(response) => {
             // A turn Agent Harbor synthesized (the M9 monitor bootstrap) is not
             // provider output: it is recorded in the bootstrap's audit ledger and

@@ -1,0 +1,81 @@
+#+TITLE: Workspace-Feed.md says the commit sweep plans only with plain Git and calls the shipped named-materializer planning and Reprobuild tracking planned
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b7b7b366b
+  :area: specs/Workspace-Feed.md, crates/ah-rest-server/src/workspace_feed_sweep.rs, crates/ah-rest-server/src/handlers/execution_profiles.rs
+  :spec: specs/Workspace-Feed.md § What the feed carries ("Implemented (EP17, 2026-10-15)")
+  :kind: stale
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  =specs/Workspace-Feed.md:141-144@b7b7b366b=: "The server plans with its
+  built-in plain Git materializer, as previews do; planning through the
+  materializer a workspace names is planned with the Reprobuild adapter
+  (Workspace-and-Execution-Profiles WA2b)." And =:128-129=: "The Reprobuild
+  adapter will track each repo fragment's =branch= (planned,
+  Workspace-and-Execution-Profiles WA2b)."
+
+  The code plans through the materializer the workspace names:
+
+  - =CatalogTrackedRepositories::plan_workspace=
+    (=crates/ah-rest-server/src/workspace_feed_sweep.rs:266-301@b7b7b366b=)
+    reads =source.materializer= from the enrollment (=:354=), selects it
+    with =select_named(&registry, named)= (=:275=), and plans from the
+    snapshot that materializer recorded for the accepted commit.
+  - The module documentation (=:41-52=): "The materializer is the one the
+    workspace names ... a workspace resolved only by the Reprobuild
+    adapter is swept through it."
+  - Previews do the same: =ServerPlanner::plan=
+    (=crates/ah-rest-server/src/handlers/execution_profiles.rs:171=) calls
+    =select_named(&planning.registry, workspace.materializer.as_deref())=.
+  - The Reprobuild adapter reports each repository's =track= as its
+    fragment's branch (=track_of=,
+    =crates/ah-reprobuild-materializer/src/lib.rs:170=).
+
+  WA2b is completed: the campaign file's =:next_steps:= reads "WA2b is
+  completed (2026-11-17 ...) it reports each repository's =track= as its
+  repo fragment's =branch=; the server plans through the materializer a
+  workspace names, and the production server's own sweep passed on Linux"
+  (=milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org:5@b7b7b366b=).
+
+* Expected
+
+  =specs/Workspace-Repositories.md:624-644@b7b7b366b= (Tracked branches):
+  "The workspace names its materializer ... The sweep plans each workspace
+  from the snapshot _its_ materializer recorded for the accepted commit,
+  and execution profile previews plan through the same one ... A workspace
+  that names a materializer the server cannot run ... is logged and is
+  part of the sweep's report ... ✓ Implemented by WA2b." Workspace-Feed.md
+  should say the same, and drop the two "planned" notes.
+
+* Evidence
+
+  Found by reading the specifications, the campaign file (=git show
+  b7b7b366b:milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org=)
+  and the code at =b7b7b366b=. Nothing was run. The sweep's behaviour is
+  covered by =crates/ah-rest-server/tests/wa2b_feed_sweep_e2e.rs= (named
+  in WA2b); that test was not run here.
+
+* Related
+
+  - specs/Workspace-Repositories.md § Project materializer protocol, "Tracked branches"
+  - issues/2026-11-29-a-new-hosted-workspace-has-no-specified-operation-that-records-its-first-resolution-snapshot.org (the same paragraph's "the server plans what =ah workspace materialize= or a launch resolved")
+
+* Confirmation
+
+  Not yet confirmed. A document defect, confirmed by reading: the code's
+  behaviour is the one the governing document (Workspace-Repositories.md)
+  states. Expected: Workspace-Feed.md says the sweep plans through the
+  materializer a workspace names, without the two "planned" notes. The
+  behaviour it should describe is exercised by
+  =crates/ah-rest-server/tests/wa2b_feed_sweep_e2e.rs=, which sweeps a
+  workspace through its named materializer. Control: a workspace that names
+  no materializer is planned with the built-in plain Git one (=select_named=
+  falls back to =PLAIN_GIT_ID=), the only case the current sentences
+  describe.

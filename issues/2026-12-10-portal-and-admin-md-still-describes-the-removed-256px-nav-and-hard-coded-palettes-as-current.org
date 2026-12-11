@@ -1,0 +1,82 @@
+#+TITLE: portal-and-admin.md still describes the removed 256 px nav, the glowing Create key button and the hard-coded palettes as current
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =specs/Design-System/WebUI/portal-and-admin.md= (PORT-10, PORT-11, PORT-26, PORT-51, PORT-65, PORT-66, PORT-90, PORT-110)
+  :spec: =specs/Design-System/WebUI/portal-and-admin.md=
+  :kind: stale
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  The code at =70a2eb2cae=, against each sentence quoted under Expected:
+
+  - [ ] *PORT-90*: The brief's own §2.1 (=:64-70=) and PORT-4 (=:97-98=)
+    say the 256 px left nav was replaced on 2026-11-24 by the app frame and a
+    section tab row, with no drawer. At 900 px the content is the app
+    column minus its sidebars and gutters.
+  - [ ] *PORT-10*: Create Key is =class="btn btn-primary"=
+    (=webui/app/src/components/portal/PortalApiKeyManager.tsx:215=), no
+    glow.
+  - [ ] *PORT-11*: Status cells are =chip chip-success= / =chip-warning= /
+    =chip-error= (=PortalApiKeyManager.tsx:485-495=).
+  - [ ] *PORT-26*: The empty title is =text-sm text-muted= with no opacity
+    (=CredentialsManager.tsx:208=); the remaining tone delta is in the
+    portal small-details issue.
+  - [ ] *PORT-51*: =FleetDashboard.tsx= uses =--status-*= tokens; no palette
+    class remains.
+  - [ ] *PORT-65 and PORT-66*: None of these classes is left in
+    =webui/app/src/components/marketplace=.
+  - [ ] *PORT-110*: A =git grep= for those classes over
+    =components/portal=, =components/admin=, =components/marketplace= and
+    their pages finds none.
+
+  Severity: low. Documentation; a reviewer looks for defects the code no
+  longer has, and PORT-90 sizes the page for a layout that is gone.
+
+* Expected
+
+  Each sentence below is stale at =70a2eb2cae=; the fix is to the brief.
+
+  - *PORT-90 (=:304-305=)*: "Nav visible (≥ 768 px), content 644 px −
+    48 px padding".
+  - *PORT-10 (=:134-135=)*: "today =text-black= plus a cyan glow
+    shadow".
+  - *PORT-11 (=:141-142=)*: "today =bg-green-900/30 text-green-400= pills
+    fail in light".
+  - *PORT-26 (=:205-206=)*: "today =opacity-60= on =--text-muted=".
+  - *PORT-51 (=:229-230=)*: "today =emerald-400=, =amber-400=, =red-400=".
+  - *PORT-65 (=:266-267=) and PORT-66 (=:280-281=)*: "=bg-red-400/15 text-red-400=",
+    "Amber warnings (=text-amber-400=) and cyan route chips (=text-cyan-300=)".
+  - *PORT-110 (=:331-334=)*: "the component files' hard-coded palettes
+    (=green-400/500=, =red-300/400/500=, =yellow-400=, =amber-400=,
+    =emerald-400=, =cyan-300/400=, =gray-*=, =white/[0.02]=, =bg-black/20=,
+    =teal-600=) are each a finding." The rule can stay; the list of current
+    offenders should go.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git grep -n -E '(green|red|yellow|amber|emerald|cyan|gray|teal)-[0-9]{3}|white/\[0\.02\]|bg-black/20|text-black' origin/agents -- webui/app/src/components/portal webui/app/src/components/admin webui/app/src/components/marketplace webui/app/src/pages/portal webui/app/src/pages/admin webui/app/src/pages/credentials=
+    → no match outside stories and tests.
+  - =git show origin/agents:specs/Design-System/WebUI/portal-and-admin.md | sed -n 300,306p=.
+
+* Related
+
+  - =settings.md= SET-100 repeats the 644 px figure; filed in the
+    settings.md stale issue of 2026-12-10.
+  - =specs/Design-System/WebUI/spec-audit.md:371-373= records the nav
+    removal (PORT-4 superseded).
+
+* Confirmation
+
+  Not yet confirmed. No program run can demonstrate this: it is documentation
+  text the code has moved past. It is confirmed by an independent reader
+  re-checking the quotes in * Observed against the cited code at the current
+  tip, and closed by the edit to the document.

@@ -1,0 +1,53 @@
+#+TITLE: The Agent Activity TUI PRD gives command flags and operators two different colours, one pair of them tokens the theme does not define
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Activity-TUI-PRD.md, specs/TUI-Color-Theme.md
+  :kind: contradiction
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Activity-TUI-PRD.md vs crates/ah-tui/src/view/agent_session_view.rs
+  :END:
+
+* Observed
+  specs/Agent-Activity-TUI-PRD.md § Visual Structure, Body, Commands, Syntax
+  Highlighting (lines 193-197@0abed1535a): "Operators (=|=, =&=, etc.):
+  =color:command-operator=. Flags (=-help=): =color:command-flag=."
+
+  The same PRD, § Theme Colors → Syntax Highlighting (TUI Specific)
+  (lines 329-332): "Flags: =color:accent=; Operators: =color:warning=", and
+  § Specific Functional Roles → Command Elements (lines 363-365): "Flag:
+  =color:accent=; Operator: =color:warning=".
+
+  specs/TUI-Color-Theme.md defines no =command-flag= or =command-operator=
+  (=rg -n 'command-flag|command-operator'= over it and crates/ah-tui/src/theme.rs:
+  none); it says =warning= is for "Warnings, operators" (line 40) and "pipeline
+  operators (=|=, =&&=)" (line 75).
+
+  The code follows the second form: =format_command_line=
+  (crates/ah-tui/src/view/agent_session_view.rs:755-756@0abed1535a) colours a
+  word starting with =-= =theme.accent=, and the =|= (lines 785-789)
+  =theme.warning= bold.
+
+* Expected
+  One colour rule per element, naming tokens the theme defines.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Unchanged at
+  origin/agents e7c6710207.
+
+* Suggested direction
+  Replace lines 195-196 with =color:warning= and =color:accent=, or add the two
+  tokens to TUI-Color-Theme.md (aliasing warning and accent) and use them in
+  both PRD places.
+
+* Related
+  None.
+
+* Confirmation
+  Not yet confirmed. Spec lint: every =color:<token>= in
+  specs/Agent-Activity-TUI-PRD.md is a token of specs/TUI-Color-Theme.md (today
+  =command-operator= and =command-flag= fail). A unit test beside
+  =format_command_line= asserting flag = accent and =|= = warning already
+  matches the code.

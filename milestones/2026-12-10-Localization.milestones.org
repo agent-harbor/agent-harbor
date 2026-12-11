@@ -2,16 +2,16 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Queue the cloud tasks l10n-T6 and l10n-T7 (they can start now), then l10n-T5 after T6; the owner answers D-L10N-2 to D-L10N-6 in specs/Localization.md; L10N.T8 and L10N.F5 stay blocked until D-L10N-2 is answered (B or C), and L10N.T9 until a later marketing-copy decision.
-  :last_updated: 2026-12-10
+  :next_steps: 2026-12-11: L10N-AREQ2 (t!/t`…` source-text messages next to typed IDs over one Msg type) and L10N-AREQ3 (providers selected at build time) added to the spec; L10N.T6 and L10N.T5 now build them, so their executors read spec § Message API and § Catalog providers first. Queue the cloud tasks l10n-T6 and l10n-T7 (they can start now), then l10n-T5 after T6; the owner answers D-L10N-2 to D-L10N-6 in specs/Localization.md; L10N.T8 and L10N.F5 stay blocked until D-L10N-2 is answered (B or C), and L10N.T9 until a later marketing-copy decision.
+  :last_updated: 2026-12-11
   :current_milestone: L10N.T6
-  :executive_summary: Plan for L10N-AREQ1 (English plus zh-Hans, ja, de, es, fr, pt-BR and bg; RTL-ready layouts). Nothing built yet; five decisions open, design written on their proposals.
+  :executive_summary: Plan for L10N-AREQ1 (English plus zh-Hans, ja, de, es, fr, pt-BR and bg; RTL-ready layouts), L10N-AREQ2 (source-text and typed-ID messages over one Msg type) and L10N-AREQ3 (catalog providers selected at build time). Nothing built yet; five decisions open, design written on their proposals.
   :END:
 
 * Introduction
   :PROPERTIES:
   :initiative_goals: Make Agent Harbor's user interface available in English and the seven first-wave languages, with layouts that work right to left, as specs/Localization.md designs it: runtimes per surface, per-namespace catalogs, a catalog checker, source-code checks, string extraction by WebUI area, one catalog task per language, and pseudo-locale screenshot runs.
-  :related_specs: [[file:../specs/Localization.md][Localization]] (L10N-AREQ1; D-L10N-2 to D-L10N-6), [[file:../specs/WebUI-PRD.md][WebUI PRD § Accessibility and i18n]], [[file:../specs/WebUI-Testing-Architecture.md][WebUI Testing Architecture]], [[file:../specs/Editor-Support/VS-Code-Extension-PRD.md][VS Code Extension PRD]], [[file:../specs/TUI-Color-Theme.md][TUI Color Theme]], [[file:../specs/Slint-Tier1-Launcher-PRD.md][Slint Tier 1 Launcher PRD]], [[file:../specs/Agent-Harbor-Electron.md][Agent Harbor Electron]], [[file:../specs/Configuration.md][Configuration]], [[file:Docs-Site.status.md][Docs Site status]]
+  :related_specs: [[file:../specs/Localization.md][Localization]] (L10N-AREQ1 to L10N-AREQ3; D-L10N-2 to D-L10N-6), [[file:../specs/WebUI-PRD.md][WebUI PRD § Accessibility and i18n]], [[file:../specs/WebUI-Testing-Architecture.md][WebUI Testing Architecture]], [[file:../specs/Editor-Support/VS-Code-Extension-PRD.md][VS Code Extension PRD]], [[file:../specs/TUI-Color-Theme.md][TUI Color Theme]], [[file:../specs/Slint-Tier1-Launcher-PRD.md][Slint Tier 1 Launcher PRD]], [[file:../specs/Agent-Harbor-Electron.md][Agent Harbor Electron]], [[file:../specs/Configuration.md][Configuration]], [[file:Docs-Site.status.md][Docs Site status]]
   :END:
 
   The product is defined in [[file:../specs/Localization.md][Localization.md]]; each
@@ -93,6 +93,8 @@
     - [ ] The catalog checker, =just l10n-check= and its pre-commit hook on catalog files, with rules 1 to 5 of spec § Catalog checker over Fluent trees and VS Code NLS and =l10n= files (rule 3 assumes D-L10N-3 A).
     - [ ] The ESLint literal-string rule and the physical-direction architecture test of spec § Source-code checks, applied to files that import the runtime.
     - [ ] The Playwright configurations pin =locale: 'en-US'= (spec § Tests).
+    - [ ] The TypeScript message API of spec § Message API: the branded =Msg= type, =verbatim=, the =t= tag and =tn=, the Vite/Vitest plugin that rewrites tags into keys (§ Message API, Keys), generates =msg= typed IDs from the =en= catalogs, fails the build on a non-static tag, a non-identifier interpolation, an unknown argument or a key collision, and selects the providers of spec § Catalog providers (=bundled=, =lazy=, =overrides=).
+    - [ ] =just l10n-extract= for TypeScript sources (=<tree>/en/<namespace>.literals.ftl=, fuzzy carry-forward) and =just l10n-po-export= / =l10n-po-import=; checker rule 6.
 
 *** Verification
     - test_name: l10n_negotiation_table_webui
@@ -115,6 +117,21 @@
     - test_name: l10n_direction_classes
       description: The architecture test reports ml-2 and text-left in a file that imports the runtime and accepts ms-2 and text-start.
       status: pending
+    - test_name: l10n_ts_both_forms
+      description: A test component uses t`Save draft`, tn and a generated msg typed ID; each renders in en and in a fixture de catalog, the literal's de translation keyed by its t- spelling.
+      vacuity_guard: The de fixture texts differ from en, so a runtime that ignores the locale fails.
+      status: pending
+    - test_name: l10n_ts_compile_errors
+      description: tsc and the Vite plugin reject, each with a named message, a string passed to a Msg-typed component prop, a misspelt msg argument, t applied to a non-static template, an interpolation that is not a bare identifier, and two literals forced to collide through the plugin's test-only key truncation; each case has a corrected twin that builds.
+      falsifying_mutation: Comparing only keys and not the stored text in the plugin's registry must let the forced collision build.
+      status: pending
+    - test_name: l10n_keys_cross_language
+      description: The plugin's keys for the shared golden vectors (text, context, explicit id, CR LF, decomposed é) equal the vectors in l10n/key-vectors.toml, which ah-l10n's test reads too.
+      vacuity_guard: The test asserts it compared every vector in the file and that the file holds at least ten.
+      status: pending
+    - test_name: l10n_ts_provider_selection
+      description: The WebUI test build with providers ['bundled'] and with ['lazy'] renders the same de text for every fixture message; with lazy, switching to de fetches only de assets.
+      status: pending
 
 ** L10N.T5: The ah-l10n crate
    :PROPERTIES:
@@ -129,6 +146,9 @@
     - [ ] A localizer over compile-time-embedded catalogs per namespace with =en= fallback; bidi isolation only for right-to-left locales; the pseudo-locale transforms; the locale's direction.
     - [ ] The =locale= configuration key and =AH_LOCALE=, with the scope declaration Configuration.md § Key scopes requires, recorded in Configuration.md.
     - [ ] The Rust and shell test entry points pin =AH_LOCALE=en= (spec § Tests).
+    - [ ] The Rust message API of spec § Message API: =Msg= (no =From<&str>=, no =Display=), =Msg::verbatim=, the =t!= and =tn!= macros in =crates/ah-l10n-macros=, the =build.rs= helper generating a consumer's =msg= module from its =en= catalogs, keys per § Message API, Keys, shared vectors in =l10n/key-vectors.toml=.
+    - [ ] The providers of spec § Catalog providers as Cargo features (=embedded= default, =files= with the =l10n.dir= key, =overrides=), layered in their declared order.
+    - [ ] The =syn= scanner behind =just l10n-extract= for Rust sources.
 
 *** Verification
     - test_name: ah_l10n_negotiation_table
@@ -142,6 +162,18 @@
       status: pending
     - test_name: ah_l10n_no_isolation_marks_in_english
       description: Formatting an en message with a placeable yields no U+2068/U+2069; ar-XB does.
+      status: pending
+    - test_name: ah_l10n_both_forms
+      description: A test binary uses t!("Save draft"), tn! and a generated msg typed ID; each renders in en and in a fixture de catalog, the literal's de translation keyed by its t- spelling; keys match l10n/key-vectors.toml.
+      vacuity_guard: The de fixture texts differ from en, and the key test asserts it compared every vector.
+      status: pending
+    - test_name: ah_l10n_compile_fail
+      description: trybuild cases fail with named messages for a &str passed where Msg is required, a misspelt argument to t! and to a generated msg function, and t! applied to a non-literal; each has a passing twin.
+      falsifying_mutation: Adding impl From<&str> for Msg must make the first case compile and fail the test.
+      status: pending
+    - test_name: ah_l10n_provider_layering
+      description: With features embedded, files and overrides, a de override beats a de data file, which beats the embedded de catalog, which beats the en text; a data-file entry with an unknown variable is refused with its reason; a build without the files feature contains no file loader symbol.
+      vacuity_guard: The three de fixture texts differ from each other and from en, and the symbol check finds the loader in the build with the feature, so it can see one.
       status: pending
 
 ** L10N.T7: VS Code extension

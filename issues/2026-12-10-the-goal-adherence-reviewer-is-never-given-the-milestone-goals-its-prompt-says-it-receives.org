@@ -1,0 +1,103 @@
+#+TITLE: The goal-adherence reviewer is never given the milestone goals its prompt says it receives
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2ca
+  :area: =ah-lib/loops/review-prompts.ts= (=dynamicPromptContext=, =composeReviewerPrompt=), =crates/ah-cli/src/review/milestone.rs= (=review_milestone=), =ah-lib/loops/milestone-execution.ts= (=REVIEW_LENSES=)
+  :spec: =specs/Code-Review-Agents/Goal-Adherence-Reviewer.md= § Prompt (symlink to =ah-lib/review-agents/Goal-Adherence-Reviewer.md=)
+  :kind: divergence
+  :severity: high
+  :source: audit-ah-cra, spec-vs-implementation audit of specs/Code-Review-Agents, 2026-12-10
+  :END:
+
+* Observed
+
+  No path that runs the =goal-adherence= reviewer hands it a milestone.
+
+  - =ah review changes|codebase --goal-adherence= (or by default: it is in
+    =DEFAULT_REVIEWERS=, =crates/ah-cli/src/review/invocation.rs:29-30@70a2eb2ca=)
+    composes the prompt in =composeReviewerPrompt=
+    (=ah-lib/loops/review-prompts.ts:467-492@70a2eb2ca=) from the harness, the
+    invocation context, the optional project fragment and the raw role file.
+    The invocation context (=dynamicPromptContext=,
+    =ah-lib/loops/review-prompts.ts:214-316@70a2eb2ca=) carries the review
+    mode, target summary, path filter, =--focus=, completion policy, file list
+    and diff. Nothing in it, nor in =crates/ah-cli/src/review/{dispatch,subject,run}.rs=,
+    mentions a milestone (=grep -i milestone= finds nothing there), and
+    =ReviewCommonArgs= has no milestone/file flag.
+  - =ah review milestone <ID> [FILE]= (=review_milestone=,
+    =crates/ah-cli/src/review/milestone.rs:26-80@70a2eb2ca=) launches no
+    reviewer at all: it calls =crate::milestone::complete_milestone= (the lint +
+    completion gate) and writes =:review: passed <date> by <who>=.
+  - The milestone loop that does have the milestone (=ah implement=,
+    =ah-lib/loops/milestone-execution.ts:131@70a2eb2ca=) does not use the
+    specialist prompts: it renders =milestone-execution/review.md= with two
+    generic lenses, =REVIEW_LENSES = ['correctness and completeness', 'design, risk and maintainability']=
+    (=:548-556@70a2eb2ca=). =Goal-Adherence-Reviewer.md= is read only by
+    =REVIEWER_PROMPTS= (=ah-lib/loops/review-prompts.ts:332@70a2eb2ca=), i.e.
+    only by =ah review changes|codebase=.
+
+  So the reviewer reads, in its own prompt, "You will be provided with ... 2.
+  The milestone goals/deliverables from the .milestones.org file 3. The
+  verification criteria", and receives neither. Inferred from code reading,
+  not run.
+
+  Severity: high. The one blocking reviewer whose job is "verify the diff
+  meets the milestone goals" has no milestone to check against, so its
+  pass/fail verdict is made against goals it invents from the diff.
+
+* Expected
+
+  =ah-lib/review-agents/Goal-Adherence-Reviewer.md:21-24@70a2eb2ca= (§ Prompt):
+  "You will be provided with: 1. The diff to review 2. The milestone
+  goals/deliverables from the .milestones.org file 3. The verification
+  criteria". Its § Configuration (=:114-119=) names
+  =status_file_pattern = "**/*.milestones.org"= as where they come from; that
+  key is read nowhere (=git grep status_file_pattern= hits only the spec).
+
+  Further claims that a reader would take to mean this works:
+  - =ah-lib/guides/AI-Development-Guide.md:123@70a2eb2ca=: "=ah review changes=
+    / =ah review milestone <id>= | Dispatch independent reviewer agents
+    (security, correctness, architecture, test coverage) across uncommitted
+    diffs or completed milestones." =ah review milestone= dispatches none
+    (=specs/CLI/review.md:601-631@70a2eb2ca= describes it, correctly, as the
+    integrity + completion gate only).
+  - =specs/Long-Horizon-Task-Execution.md:2297@70a2eb2ca= and the table at
+    =:2396-2411= ("Goal Adherence | Milestone requirements match | Yes") place
+    this reviewer at milestone boundaries, where the shipped loop uses the two
+    lenses instead.
+
+  Proposed: either give =ah review= a way to name the milestone (e.g.
+  =--milestone <ID> [--milestone-file FILE]=, auto-discovered like =ah review
+  milestone=) and inject the milestone's goals, deliverables and verification
+  block into the goal-adherence prompt (refusing or warning when none is found),
+  or reword the prompt to "derive the goals from the commit messages / =--focus=
+  you are given" and fix the two documents above.
+
+* Evidence
+
+  Found by reading code at 70a2eb2ca; nothing was run.
+
+  #+begin_src sh
+  git show origin/agents:ah-lib/review-agents/Goal-Adherence-Reviewer.md | sed -n 18,30p
+  git grep -n -i milestone origin/agents -- crates/ah-cli/src/review/dispatch.rs crates/ah-cli/src/review/subject.rs crates/ah-cli/src/review/run.rs ah-lib/loops/review-prompts.ts ah-lib/loops/review-fan-out.ts
+  git show origin/agents:crates/ah-cli/src/review/milestone.rs | sed -n 26,80p
+  git grep -n 'REVIEW_LENSES\|renderWorkflowTemplate' origin/agents -- ah-lib/loops/milestone-execution.ts
+  #+end_src
+
+* Related
+
+  - =specs/CLI/review.md= § "ah review milestone" (=--shared-context-fork=, planned by FM11 of
+    =milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org=, mentions
+    "the milestone's Spec Changes / governing specs" as shared context but does
+    not give them to =goal-adherence= today)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: in =ah-lib/tests/review-prompts.test.ts=, compose the
+  =goal-adherence= prompt for a run that names a milestone and assert the
+  milestone's deliverable text appears in it; today no input can make it appear.

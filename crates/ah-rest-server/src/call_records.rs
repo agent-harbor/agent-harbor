@@ -126,7 +126,7 @@ pub fn spawn_recorder(
                         .insert((tenant, ring.ring_id), record.clone());
                     write(&database, record).await;
                 }
-                RingEvent::RingUpdated { .. } => {}
+                RingEvent::RingUpdated { .. } | RingEvent::Display { .. } => {}
                 RingEvent::RingEnded {
                     ring_id,
                     outcome,

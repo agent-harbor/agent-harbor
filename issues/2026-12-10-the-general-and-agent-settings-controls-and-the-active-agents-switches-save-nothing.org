@@ -1,0 +1,83 @@
+#+TITLE: The General and Agent Settings controls and the Active Agents switches save nothing
+# cspell:ignore tabindex
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/pages/settings/SettingsPageView.tsx= (=GeneralSettings=, =AgentSettings=, =ActiveAgentsSettings=)
+  :spec: =specs/Design-System/WebUI/settings.md= SET-22 (Save model), SET-51 (General), SET-54 (Agent Settings), SET-55 (Active Agents)
+  :kind: divergence
+  :severity: high
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  - General tab: Default IDE is =<select><option>VS Code</option><option>Cursor</option><option>Windsurf</option></select>=
+    and Activity Lines is =<input type="number" value="3" min="1" max="10" class="input w-20" />=
+    (=SettingsPageView.tsx:1024-1036=). Neither has a =value= bound to state,
+    an =onChange=/=onInput=, or a service call.
+  - Agent Settings tab: Default Agent, Sandbox Mode and Working Copy Mode
+    are the same kind of uncontrolled =<select>= (=:1106-1125=).
+  - Active Agents tab: the agents are a hard-coded array
+    (=:1132-1137=: "Claude Code"/"Claude Opus 4.6", "Codex"/"GPT-5.2",
+    "Copilot"/"GPT-4 Turbo", "Gemini"/"Gemini 3"), not the configured agents.
+    Each "switch" is a styled =<div class="flex h-5 w-9 cursor-pointer ...">=
+    (=:1157-1163=) with no handler, no =role="switch"=, no =aria-checked= and
+    no =tabindex=, so it cannot be toggled or reached with the keyboard.
+  - None of these show a save state ("Saved", error) of any kind.
+  - By contrast Theme, Motion and Motion speed on the same tab persist
+    (=webui/shared/src/lib/ui-settings.ts=, =webui/shared/src/lib/motion.ts=).
+
+  Severity: high. Six user-facing preferences look editable and silently do
+  nothing; the Active Agents list is invented data.
+
+* Expected
+
+  =settings.md:188-198= SET-22: "Each form declares one model, visibly:
+  auto-save (...) within 1 s of the change an inline "Saved" (...); a failure
+  reverts the control (...); explicit save (...)". The brief itself adds
+  "Today the General and Agent Settings tabs persist nothing and show
+  nothing: a reviewer marks every control without a save model as failing."
+
+  =settings.md:342-345= SET-55: "One row per agent: name, model, a switch
+  (SET-17)."
+
+  =specs/Design-System/WebUI/spec-audit.md:335-340, 350-353= proposes:
+  "Every Settings control persists its value through the REST preferences
+  API" and "Active Agents lists the configured agents with their default
+  model and a switch; a disabled agent is hidden from the model picker and
+  the launch dialog."
+
+  Until a backing preference exists, the honest alternative is to remove
+  or visibly disable these controls rather than show settings that do not
+  apply.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git show origin/agents:webui/app/src/pages/settings/SettingsPageView.tsx | sed -n 1024,1036p=, =1106,1125p=, =1132,1163p=.
+
+* Related
+
+  - =settings.md:197-198= (the brief notes this gap); =spec-audit.md:335-353=
+    (SET-22, SET-55 proposals). No issue or milestone records it
+    (=git grep -il "default IDE\|Active Agents" origin/agents -- issues milestones= → none).
+  - The setting-row accessible-name issue of 2026-12-10 covers the same
+    controls' missing names.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Reproduction (inferred from source, not run): change Default IDE to
+    Cursor, reload =/settings=; it shows VS Code. Tab through the Active
+    Agents tab; focus skips every switch.
+
+  - Test idea: a route test with a stand-in preferences service; change
+    Default IDE and assert the service was called with the new value and a
+    =role="status"= "Saved" appears; on the Active Agents tab assert each
+    row has a =role="switch"= control that toggles on Space.

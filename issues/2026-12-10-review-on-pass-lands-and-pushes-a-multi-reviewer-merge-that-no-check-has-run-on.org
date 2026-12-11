@@ -1,0 +1,85 @@
+#+TITLE: ah review --merge-policy on-pass lands and pushes a multi-reviewer merge that no check has run on
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2ca
+  :area: =crates/ah-cli/src/review/merge.rs= (=apply_review_completion_policy=, =land_coordinator_branch=), =crates/ah-cli/src/review/conflict.rs= (=resolution_checks_for=, =resolve_review_conflict_inner=)
+  :spec: =specs/Code-Review-Agents/Code-Review-Agents-Overview.md= § Supervisor Policy; =specs/Long-Horizon-Task-Execution.md= § "Verify Integrity"
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cra, spec-vs-implementation audit of specs/Code-Review-Agents, 2026-12-10
+  :END:
+
+* Observed
+
+  The coordinator merge runs the verification check only when two reviewer
+  branches conflict. =resolution_checks_for= (conflict.rs:419@70a2eb2ca) has
+  exactly one caller, =resolve_review_conflict_inner= (conflict.rs:638@70a2eb2ca).
+  When every reviewer branch merges textually cleanly,
+  =apply_review_completion_policy= (merge.rs:959-994@70a2eb2ca) goes straight
+  to =land_coordinator_branch= and then =push_current_branch=:
+
+  #+begin_src rust
+  land_coordinator_branch(repo_root, branch, original_head)?;
+  if push_policy == ReviewPushPolicy::OnPass {
+      push_current_branch(repo_root).await?;
+  }
+  #+end_src
+
+  The design comment on =resolution_checks_for= (conflict.rs:400-418@70a2eb2ca)
+  states the assumption: "every other reviewer branch merged **cleanly**. The
+  only unverified thing is the resolution itself". A clean textual merge of two
+  branches that each pass is not a verified tree. Reviewer A renames a function
+  and fixes its callers, and reviewer B adds a new call to the old name in
+  another file. Both branches pass alone, git merges them without a conflict,
+  and the result does not compile. =on-pass= lands that result and
+  =--push-policy on-pass= pushes it. Inferred from code reading, not run.
+
+  Severity: medium. With =--push-policy on-pass=, a tree that may not build is
+  pushed to the remote, and the conflict path, which already has the check,
+  shows the machinery is there.
+
+* Expected
+
+  Code-Review-Agents-Overview.md:85@70a2eb2ca (§ Supervisor Policy): "*Fixed
+  Issues*: Automatically merged if verification tests pass."
+  Long-Horizon-Task-Execution.md:2236-2239@70a2eb2ca (§ Verify Integrity):
+  "After merging patches, you *MUST run the project's full test suite*. Do not
+  rely on previous results; the detailed interaction of patches might break the
+  build." The Overview itself (:113-114) cites "Verify Integrity" as the
+  reason a merged result is checked before acceptance. It applies that only to
+  conflict resolutions, and Overview:160 says only "after reviewer
+  verification", so the specs do not settle the clean multi-branch case.
+
+  Proposed: when =--merge-policy on-pass= is about to land a coordinator branch
+  that merged two or more reviewer branches, run the same check
+  (=--resolution-check=, or the derived =cargo check= + =cargo test -p=
+  for the packages the branches touched) on the coordinator tree first. A
+  failure leaves the coordinator branch for the caller, as =manual= does, and
+  exits non-zero. A single-branch merge needs no extra check, because the
+  reviewer verified that exact tree. State the rule in
+  Code-Review-Agents-Overview.md § Supervisor Policy and in
+  specs/CLI/review.md under =--merge-policy=.
+
+* Evidence
+
+  Found by reading code at 70a2eb2ca; nothing was run.
+
+  - =git -C agent-harbor grep -n "resolution_checks_for" -- crates/ah-cli/src/review/=: one non-test caller (conflict.rs:638).
+  - =git show 70a2eb2ca:crates/ah-cli/src/review/merge.rs | sed -n 959,994p=
+
+* Related
+
+  - =crates/ah-cli/tests/review_loop_modes.rs= =test_a_clean_merge_launches_no_resolver= (the clean path is correct to launch no agent; this issue is about the check, not the agent)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea: two reviewer branches off one base. A renames =fn foo= to
+    =fn bar= in =lib.rs= and updates =main.rs=. B adds a call to =foo()= in
+    =other.rs=. Run =ah review merge <run> --merge-policy on-pass
+    --resolution-check 'cargo check'= and assert that the invoking branch does
+    not move and the exit is non-zero. Today it lands.

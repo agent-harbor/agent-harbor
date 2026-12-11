@@ -1,0 +1,112 @@
+#+TITLE: The Settings page differs from settings.md in six small details
+# cspell:ignore executorsummary extensionsdefaulteditors
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/pages/settings/SettingsPageView.tsx= (=KeyboardSettings=, =AgentSettings=, =ExtensionsSettings=, =ExtensionsDefaultEditors=), =webui/shared/src/components/telemetry/TelemetryHealthPanel.tsx=, =webui/app/src/components/layout/ExecutorSummary.tsx=
+  :spec: =specs/Design-System/WebUI/settings.md= SET-53, SET-54, SET-56, SET-57, SET-2, SET-62, SET-76, SET-110
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  Each item cites the code at =70a2eb2cae=; all are read from source. The
+  brief's side of each is under Expected.
+
+  - [ ] *Keyboard Shortcuts key caps and copy (SET-53).* The list is
+    hard-coded (=SettingsPageView.tsx:1043-1060=; only
+    =SEARCH_BOX_SHORTCUTS= comes from a registry) and each row is one
+    =<kbd class="kbd">{s.keys}</kbd>= for the whole chord (=:1086=), e.g.
+    one cap "Ctrl+N". Glyphs are mixed: "Ctrl+N", "Ctrl+F" beside "⌘+,"
+    (=:1044, :1051, :1052=). The description says "View and customize
+    keyboard shortcuts." (=:1066=) and no row can be edited.
+  - [ ] *"Recommended" in an option label; no warning for None (SET-54).*
+    =<option>Docker (Recommended)</option>= (=SettingsPageView.tsx:1115=);
+    choosing =None= shows nothing. (These selects also save nothing; that
+    is a separate 2026-12-10 issue.)
+  - [ ] *The =clamped= badge has no explanation (SET-56).*
+    =<span class="rounded-full bg-danger/20 ...">clamped</span>=
+    (=SettingsPageView.tsx:1304-1308=), no =title= or tooltip.
+  - [ ] *Telemetry tab label and heading (SET-57, SET-2).* The button reads
+    "Send test export" (=TelemetryHealthPanel.tsx:316=). The tab's heading
+    is =<h2 class="text-lg font-bold text-heading">=
+    (=TelemetryHealthPanel.tsx:85=) while every other tab's =h2= is
+    =text-base font-semibold= (=SettingsPageView.tsx:961, 1065, 1102, 1142,
+    1416=).
+  - [ ] *Default-editor enabled-set rows (SET-62).* A row shows an
+    =enabled= chip, not a tier badge (=SettingsPageView.tsx:1496=); the
+    options chip is sans =text-[11px] text-secondary= with no truncation or
+    tooltip (=:1498-1502=); the button's visible text is "Remove" while its
+    accessible name is "Disable <name>" (=:1505-1513=), so a speech-input
+    user saying "Remove" does not match the name.
+  - [ ] *Executor fleet popup heading and labels in mono (SET-76, SET-110).*
+    The heading is =<h3 class="mb-2 font-mono text-xs font-semibold uppercase ...">Executor Fleet</h3>=
+    (=ExecutorSummary.tsx:70-72=) and the OS labels, "Total" and server
+    names are =font-mono= (=:82, :92, :110=).
+
+  Severity: low. Wording, labels and type choices; each item is independent.
+
+* Expected
+
+  The brief is =specs/Design-System/WebUI/settings.md= at =70a2eb2cae=.
+
+  - *SET-53*: =settings.md:331-337=: "one cap per key with "+" between
+    ("Ctrl" "N", not one cap "Ctrl+N"); platform glyphs (⌘ on macOS, Ctrl
+    elsewhere) consistent within the table (...). The description promises
+    "customize": either rows have an Edit affordance or the copy says
+    "View"." spec-audit.md SET-53 (=:346-350=) adds "every global shortcut
+    from the shortcut registry".
+  - *SET-54*: =settings.md:338-341=: ""Recommended" is helper text or a
+    badge, not part of the option label. Selecting "None" sandbox shows a
+    warning helper (SET-13 warning tone)."
+  - *SET-56*: =settings.md:347-349=: "=clamped= badge (error tone, with a
+    tooltip saying what clamped means)".
+  - *SET-57, SET-2*: =settings.md:356= names the button "Run test export".
+    =settings.md:66-68= SET-2: "The same title size on every secondary
+    page".
+  - *SET-62*: =settings.md:381-382=: "name, tier badge, an options chip
+    (=k=v= in mono 11–12 px, truncated with a tooltip), a Disable button."
+  - *SET-76, SET-110*: =settings.md:425-427= (heading 11–12 px uppercase
+    =--text-secondary=; counts "in tabular mono") and =:526-528= SET-110:
+    "JetBrains Mono only for code, key caps, commands, ids, endpoints,
+    numbers in dense tables. Headings and labels are not mono."
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git show origin/agents:webui/app/src/pages/settings/SettingsPageView.tsx | sed -n 1043,1066p=, =1115p=, =1304,1308p=, =1496,1513p=.
+  - =git grep -n "Send test export\|text-lg font-bold" origin/agents -- webui/shared/src/components/telemetry/TelemetryHealthPanel.tsx=.
+  - Story captures that show each item: =pages-settings--keyboard-shortcuts=,
+    =pages-settings--agent-settings=, =pages-settings--extensions=,
+    =pages-settings--telemetry=, =components-settings-extensionsdefaulteditors--default=,
+    =components-layout-executorsummary--multi-os-open=.
+
+* Related
+
+  - Executor popup dismissal (Escape, outside click):
+    =issues/2026-12-10-the-share-popup-and-the-executor-fleet-popover-ignore-escape.org=.
+  - Executor badge count font and failed-read text: ah-ds-a's DASH-38 issues.
+  - The Default editor add form's malformed override:
+    =issues/2026-12-10-the-extension-default-editor-silently-drops-a-malformed-option-override.org=.
+
+* Confirmation
+
+  Not yet confirmed. Story and component checks in =webui/app=, one per item:
+  on =pages-settings--keyboard-shortcuts= a chord renders one =kbd= per key
+  and the glyphs are consistent within the table (SET-53); on
+  =pages-settings--agent-settings= no =option= label contains "Recommended"
+  and choosing None shows a warning helper (SET-54); the =clamped= badge on
+  =pages-settings--extensions= has a tooltip or =title= (SET-56); on
+  =pages-settings--telemetry= the button reads "Run test export" and the =h2=
+  has the other tabs' classes (SET-57, SET-2); on
+  =components-settings-extensionsdefaulteditors--default= a row shows a tier
+  badge, a truncated mono options chip and a button whose visible text matches
+  its accessible name (SET-62); on
+  =components-layout-executorsummary--multi-os-open= the heading and labels
+  are not =font-mono= (SET-76, SET-110).

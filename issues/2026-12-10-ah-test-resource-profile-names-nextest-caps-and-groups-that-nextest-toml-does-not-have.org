@@ -1,0 +1,56 @@
+#+TITLE: AH-Test-Resource-Profile gives nextest caps and groups that .config/nextest.toml does not have, though it says it codifies that file
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/AH-Test-Resource-Profile.md, .config/nextest.toml
+  :kind: stale
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/AH-Test-Resource-Profile.md vs .config/nextest.toml
+  :END:
+
+* Observed
+  specs/AH-Test-Resource-Profile.md § See also (line 825@0abed1535a) calls `.config/nextest.toml` "the empirical
+  scheduling table this document codifies". Its statements about that file disagree with it at 0abed1535a:
+
+  | Spec (line@0abed1535a) | .config/nextest.toml@0abed1535a |
+  |---|---|
+  | 19: "The `matrix_native_tui` resource group remains serial (`max-threads = 1`)." | No such group. The binary's overrides (default profile at line 1688, `single` at 2506) put `binary(matrix_native_tui)` in `test-group = 'host-interactive-e2e'`, which is `{ max-threads = 2 }` (line 549). The 16 × 60 s timeouts the same bullet gives do match. |
+  | 239: `agentharborfs` provider tests "`--test-threads 8` (matches `agentharborfs-shared-mount` group)", source "Empirical; existing config" | `agentharborfs-shared-mount = { max-threads = 1 }` (line 476) |
+  | 243: "`--test-threads 4` for `acp-spawn-heavy`", source "Existing + (a)" | `acp-spawn-heavy = { max-threads = 1 }` (line 559) |
+  | 244: "`pty-terminal-sessions` (multiplexer family) — `--test-threads 4` — Existing" (and table row 209) | No group by that name. PTY and multiplexer tests share `host-interactive-e2e` (2). |
+  | 248 and 782-789: "The current `.config/nextest.toml` has no per-group cap for `ah-tui` and falls through to the workspace default of 4 ... A follow-up PR should add a new test group `ah-tui-fuzz-soak` with `max-threads = 2`." | No `ah-tui-fuzz-soak` group. The fuzz and soak binaries (`package(ah-tui) & binary(/^(degenerate_state_fuzz_tests|…|fuzz_viewmodel_tests|…|rendered_soak_tests)$/)`, override at about line 3003) have `test-group = 'host-interactive-e2e'`. The comment at about line 2975 says this was done on purpose: "it cannot have an independent concurrency allowance on top of those other interactive consumers". |
+
+  The values in the table come from the 2026-06-01 pass. The 2026-08-19 section at the top of the page was written
+  later and still names a serial `matrix_native_tui` group.
+
+* Expected
+  The recommendations table and the "insight" paragraph either state the caps the file has now (and the shared
+  `host-interactive-e2e` pool that replaced the proposed `ah-tui-fuzz-soak` group), or are clearly marked as the
+  2026-06-01 snapshot that the file has since diverged from. A reader sizing a VM guest from this table would set
+  caps several times higher than the ones the suite actually runs with.
+
+* Evidence
+  Inferred from reading specs/AH-Test-Resource-Profile.md and .config/nextest.toml at 0abed1535a; nothing was run.
+  Searched `rg -n 'pty-terminal-sessions|ah-tui-fuzz-soak|matrix-native-tui' .config/nextest.toml` (no hits), and
+  read the `[test-groups]` table (lines 470-600) and the `matrix_native_tui` and ah-tui fuzz/soak overrides. At the
+  GitHub tip f358c1fb7f, .config/nextest.toml changes only two setup-script filters, and the spec is unchanged.
+
+* Suggested direction
+  Update the "Recommended per-target `--test-threads` caps" table and § New scheduling-engineering insight to the
+  current groups, and fix the 2026-08-19 bullet to say the binary runs in `host-interactive-e2e`. Alternatively, add
+  a dated "historical" note and point to `crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs`, which
+  pins the live values.
+
+* Related
+  - crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs (pins the `matrix_native_tui` filter and timeout,
+    not the group name used in the spec).
+  - M33/M37 in reprobuild-specs/Multi-OS-VM-Automation-Campaign.milestones.org (external; not checked out).
+
+* Confirmation
+  Not yet confirmed. Test idea: extend crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs. Parse
+  `[test-groups]` from .config/nextest.toml and the caps table of specs/AH-Test-Resource-Profile.md. Assert that
+  every group the table names exists, with the `max-threads` the table states. Today this fails for
+  `agentharborfs-shared-mount` (8 vs 1), `acp-spawn-heavy` (4 vs 1), and the missing `pty-terminal-sessions` and
+  `ah-tui-fuzz-soak`. Exact comparison; any platform.

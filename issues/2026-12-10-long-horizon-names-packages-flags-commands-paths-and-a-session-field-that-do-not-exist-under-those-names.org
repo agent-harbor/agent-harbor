@@ -1,0 +1,78 @@
+#+TITLE: Long-Horizon-Task-Execution.md names packages, a flag, a command, output paths, feedback routes and a session field that do not exist under those names
+# cspell:ignore LHTE
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/Long-Horizon-Task-Execution.md=; =packages/=, =crates/ah-cli/src/ask.rs= (=incognito=), =ah-lib/loops/rigid/research.ts=, =crates/ah-rest-server/src/server.rs= (feedback routes), =crates/ah-rest-server/src/handlers/sdk.rs= (=prompt_prefix=)
+  :severity: low
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  Each item is a name in LHTE (lines @0abed1535a) against what the tree has:
+
+  1. :1346-1347 (§Manager Execution Modes) gives the Manager "the harness
+     implementations (=packages/cloud-harness/=, =packages/manager-harness/=,
+     =packages/loop-driver/=)". =packages/= holds coding-agent-harness,
+     delegating-agent-harness, loop-driver, workflow-sdk and
+     workspace-manager-harness; neither named harness exists.
+  2. :243 (§Research phase) names =ah ask --private=. The flag is =--incognito=
+     (alias =--temporary=), crates/ah-cli/src/ask.rs:155-172@0abed1535a; =--private=
+     is rejected. specs/CLI/session.md:2881 records the rename only in a Draft
+     "Planned Changes" block.
+  3. :1290 (§Phase CLI table) gives the Research output as =specs/features/*.org=.
+     LHTE's own :208 and :1305 and the code use =specs/<project>/features/=
+     (ah-lib/loops/rigid/research.ts:185-198@0abed1535a, whose comment calls the
+     flat =specs/features/= layout a former bug).
+  4. :318 names =ah feature-catalog to-milestones=. =rg 'to-milestones' crates/ah-cli/src
+     ah-lib= has no hit; there is no =feature-catalog= command.
+  5. :1742-1743 (§Feedback endpoints) serve feedback content at
+     =GET /api/v1/tasks/{id}/feedback/{fid}/= and =/feedback/{fid}/*=. The routes
+     are =/tasks/:id/feedback/:fid/content=, =/content/= and =/content/*path=
+     (crates/ah-rest-server/src/server.rs:1977-1991@455b516656), as
+     specs/Agent-Feedback.md:222, :709 document; =GET /tasks/:id/feedback/:fid=
+     returns the request's JSON details (:1956-1959).
+  6. :138 (§Session Graph Topology) tracks compaction continuations via
+     =continues_from= "and =compaction_prompt= (the starting prompt injected into the
+     continuation to reconstruct context)". The SDK spawn field is =prompt_prefix=
+     (crates/ah-rest-server/src/handlers/sdk.rs:202-216@0abed1535a; =compactionPrompt=
+     survives only as a =serde(alias)=), and the handler only prepends it to the
+     prompt; specs/Task-Orchestration-SDK.md:255-267 explains the rename and that
+     compaction is =sdk.requestCompaction= plus =continuesFrom=.
+
+* Expected
+
+  Each passage must name what exists: the shipped packages, =--incognito=,
+  =specs/<project>/features/*.org=, a real command for feature-to-milestone mapping
+  (or none), the =/content/= feedback routes, and =prompt_prefix= /
+  =sdk.requestCompaction= as Task-Orchestration-SDK.md describes them.
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged when re-checked at 455b516656 (code read, not run) for
+  every cited code path and for the spec.
+
+* Related
+
+  - issues/2026-11-26-three-relative-links-in-agent-harbor-specs-point-at-files-that-do-not-exist-at-the-stated-path.org
+    covers LHTE's broken link at :1572 only.
+  - specs/Feature-Catalog-WebUI.md:84 also names =ah feature-catalog to-milestones=.
+  - specs/WebUI-PRD.md:1861 lists a =compaction_prompt= session field "for inspection".
+
+* Confirmation
+
+  Not yet confirmed. Checks that would show the expected behaviour, one per item: (1)
+  =git ls-tree origin/agents packages/= lists =cloud-harness= and =manager-harness= (today it
+  does not); (2) =ah ask --private x= is accepted (today it fails with clap's
+  unexpected-argument error); (3) the Research phase writes under =specs/features/= (today
+  =specs/<project>/features/=); (4) =rg -n 'to-milestones' crates ah-lib= finds the command
+  (today no hit); (5) =curl .../api/v1/tasks/<id>/feedback/<fid>/= serves the content's
+  index.html (today it returns the JSON details); (6) the SDK spawn accepts a field named
+  =compaction_prompt= (today only the =compactionPrompt= alias of =prompt_prefix=). Controls:
+  =ah ask --incognito x= is accepted, and =.../feedback/<fid>/content/= serves the content,
+  both of which pass today. Since the likely fix is to the spec, each check may instead be read
+  against the corrected passage.

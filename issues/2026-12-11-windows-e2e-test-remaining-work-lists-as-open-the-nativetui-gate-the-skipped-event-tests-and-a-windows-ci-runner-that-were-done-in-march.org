@@ -1,0 +1,124 @@
+#+TITLE: Windows-E2E-Test-Remaining-Work lists as open the NativeTui gate, the four skipped event tests and a Windows CI runner, all done since March, and lacks the follow-up another spec says it tracks
+# cspell:ignore taskmanager
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b7b7b366b
+  :area: specs/Windows-E2E-Test-Remaining-Work.md, tests/e2e-tests/acp-client-runs-scenario/src/harness_matrix.rs (=HarnessType::is_available=), tests/e2e-tests/acp-client-runs-scenario/tests/expected_events.rs (=wait_for_socket=), .github/workflows/ci.yml (=test-rust-windows=)
+  :spec: specs/Windows-E2E-Test-Remaining-Work.md § Status Summary, § 3 NativeTui Harness, § 4 Server Event / LocalTask Harness, § 5 AppContainer, § 7 CI Integration, § Priority Order; specs/Command-Execution-Tracing.md § Platform Backends
+  :kind: stale
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  The document is the Windows E2E work list. Three of its open items describe
+  code that has since changed, and one item another spec points to is not in
+  it.
+
+  1. *NativeTui.* The status table says "NativeTui harness | Not available |
+     Requires ConPTY integration" (=specs/Windows-E2E-Test-Remaining-Work.md:13@b7b7b366b=),
+     and § 3 says "The =NativeTui= harness type is gated behind =cfg!(unix)=
+     because it requires PTY support" and asks for a Windows branch in
+     =HarnessType::is_available()= (=:73-82=). The code has no gate:
+
+     #+begin_example
+     // NativeTui: Unix uses direct PTY, Windows uses recorder wrapper
+     // (ah agent record handles ConPTY EOF issues internally)
+     Self::NativeTui => true,
+     #+end_example
+
+     (=tests/e2e-tests/acp-client-runs-scenario/src/harness_matrix.rs:119-121@b7b7b366b=,
+     since 2026-03-18 per =git blame=), and the unit test asserts it: "NativeTui
+     is available on all platforms" (=harness_matrix.rs:873-875=). On Windows
+     the recorder uses its piped backend, not ConPTY
+     (=specs/ah-agent-record.md:1897=), so the ConPTY work itself is still open;
+     the gate the section describes is gone.
+  2. *Event notification.* § 4 says "Four tests in =expected_events.rs= are
+     skipped on Windows" with =ci_skip_tracker::skip!("Server lifecycle and Unix
+     domain sockets not supported on Windows")=, and that "the event
+     notification layer has not been ported" (=:95-105=). The four tests
+     (=e2e_proxy_chain_expected_events_simple=, =_multi_tool=, =_cross_style=,
+     =e2e_expected_events_taskmanager_integration=,
+     =tests/e2e-tests/acp-client-runs-scenario/tests/expected_events.rs:510=,
+     =670=, =810=, =986@b7b7b366b=) have no such skip; =wait_for_socket= reaches
+     the notification socket through =ah_ipc::connect= on Windows (=:287-298=,
+     since 2026-03-18). =HarnessType::LocalTask= is available on every platform,
+     "LocalTask uses ah-ipc for cross-platform IPC (Unix sockets / Windows named
+     pipes)" (=harness_matrix.rs:114-115=, since 2026-03-17).
+  3. *CI.* § 7 says "there is no Windows CI runner executing them
+     automatically" and asks for one, running sandbox smoke and integration on
+     every PR and WinFsp overlay tests (=:165-175=). At the tip, =ci.yml= runs on
+     every pull request to =dev= and in the merge queue (=ci.yml:51=, =56=);
+     its =test-rust-windows= job runs on a Windows runner (=:2152-2157=),
+     mounts the AgentHarborFS WinFsp host on =Z:= (=:2706=) and runs =just
+     test-rust-shard= (=:2712=), which is =cargo nextest run --workspace=
+     excluding only =unified-e2e= and =cgroup-enforcement-tests= on Windows
+     (=Justfile:382-384=, =444=). That includes the =ah-sandbox-windows= and
+     =ah-sandbox-windows-e2e-tests= packages the =test-windows-sandbox-*= targets
+     run. (The job is =continue-on-error=; that is filed separately, below.)
+  4. *A missing item.* =specs/Command-Execution-Tracing.md:300@b7b7b366b= says
+     re-enabling input forwarding to a recorded child on Windows is "tracked as
+     a follow-up in =specs/Windows-E2E-Test-Remaining-Work.md=". The document has
+     no item about stdin or input forwarding.
+  5. *A path.* § 5 lists =crates/ah-sandbox-windows/src/app_container.rs=
+     (=:138=); the file is =appcontainer.rs=.
+
+  The Priority Order (=:179-188=) still ranks the CI integration, the event
+  notification port and the NativeTui work as next steps.
+
+* Expected
+
+  A work list states what remains. Proposed: § 3 keeps the ConPTY backend as
+  the open item (the one =Command-Execution-Tracing.md:302= points at) and drops
+  the =cfg!(unix)= gate and "Not available"; § 4 is marked done; § 7 records
+  the =test-rust-windows= job and what is still open there (its
+  =continue-on-error=, and installing WinFsp, which the runner must carry); the
+  stdin-forwarding follow-up is added or the reference in
+  Command-Execution-Tracing removed; the AppContainer path is corrected.
+
+  The table row "WinFsp in DIY toolchain | Complete | Auto-installed via env.ps1
+  sync" (=:10=) and § 1 also name =env.ps1=, which =c1eb1c9c8f= deleted; that
+  commit says it left some spec and status files alone on purpose, as a record,
+  so this record does not ask for those lines to change.
+
+* Evidence
+
+  Found by reading code and the tip's workflow at b7b7b366b; nothing was built
+  or run. Inferred from code, not measured.
+
+  - =rg -n 'cfg!\(windows\)|ci_skip_tracker' tests/e2e-tests/acp-client-runs-scenario/tests/expected_events.rs=:
+    only the =wait_for_socket= branch.
+  - =git blame -L 103,124= of =harness_matrix.rs= and =-L 286,300= of
+    =expected_events.rs= at b7b7b366b: the changes are from 2026-03-17 and
+    2026-03-18; the document was last edited 2026-11-25 (=b536e92ebd=).
+  - =git show b7b7b366b:.github/workflows/ci.yml= and =:Justfile= for the job
+    and the Windows test selection.
+  - =ls crates/ah-sandbox-windows/src/= for the AppContainer file.
+  - Searched =issues/= and the audit claim ledger for this document, NativeTui
+    and =expected_events=: no record.
+
+* Related
+
+  - issues/2026-11-05-the-only-windows-rust-ci-lane-is-continue-on-error-so-ungated-unix-code-keeps-breaking-the-native-windows-build.org
+  - issues/2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org
+  - specs/Command-Execution-Tracing.md § Platform Backends (=:300=, =:302=)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  This is a document defect; it is confirmed by reading, not by a test.
+  Expected: the work list names only what remains (the ConPTY backend, the
+  =continue-on-error= lane, the stdin-forwarding follow-up). A check that
+  the listed items are done: =HarnessType::NativeTui.is_available()= and
+  =HarnessType::LocalTask.is_available()= return true in a Windows build
+  (the existing unit test at =harness_matrix.rs:866-876= asserts both); a
+  Windows run of =expected_events.rs= reports the four tests run, not
+  skipped; and the =test-rust-windows= job's nextest report lists
+  =ah-sandbox-windows= tests. Control: the item the list rightly keeps open,
+  the ConPTY backend, has no Windows path in the recorder, which uses its
+  piped backend (=specs/ah-agent-record.md:1897=).

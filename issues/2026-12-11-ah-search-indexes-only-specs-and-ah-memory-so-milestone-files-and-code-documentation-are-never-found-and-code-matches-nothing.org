@@ -1,0 +1,64 @@
+#+TITLE: =ah search= indexes only =specs/= and =.ah/memory=, so milestone files outside =specs/= and code documentation are never found and =--code= matches nothing
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-semantic-index/src/scanner.rs (scan, ScannerConfig::new, classify_doc_type)
+  :spec: =specs/Semantic-Index.md= "Summary", "Goals", "CLI Integration (=ah-cli=)"
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  The scanner walks two directories and the configured extra paths
+  (crates/ah-semantic-index/src/scanner.rs:82-91@56b0a9b1b7):
+  =let dirs = [PathBuf::from("specs"), PathBuf::from(".ah/memory")]
+  .into_iter().chain(config.extra_paths ...)=.
+  =ScannerConfig::new= sets =extra_paths: vec![]= (:32), and both production
+  callers use it unchanged: =ah search= (crates/ah-cli/src/search.rs:416) and
+  the workspace scan (=scanner_config=, crates/ah-semantic-index/src/workspace.rs:66-74).
+  No configuration key adds a path (=[semantic-index]= refuses unknown keys).
+
+  =classify_doc_type= would call a =.md= file outside =specs/= a =code_doc= and a
+  =.milestones.org= or =.plan.org= file a =milestone= (scanner.rs:226-250), but
+  the walk never reaches files outside the two directories. So:
+  - this repository's =milestones/*.milestones.org= are not indexed;
+  - nothing is ever indexed as =code_doc=, so =ah search --code ...=
+    (=doc_types.push(DocType::CodeDoc)=, search.rs:541-543) always prints "No
+    results found", with no hint why;
+  - =--docs= finds only docsets ingested from =DASHT_DOCSETS_DIR=.
+
+* Expected
+  specs/Semantic-Index.md:11@56b0a9b1b7 ("Summary"): the index "provides hybrid
+  BM25 + vector search over project documents (specs, milestone files, code
+  documentation, dependency docs)". :16 ("Goals"): "Index all project
+  knowledge: specs, =.milestones.org= files, code comments, dependency
+  documentation". "CLI Integration" (:578-588): "Search across all indexed
+  content (specs, docs, memory, code docs)" and =ah search --code
+  "SnapshotProvider"=.
+
+  Only watching is marked planned (:414); the scan scope is not.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading; not run.
+
+* Related
+  - specs/Semantic-Index.md:73: the SI-AREQ5 baseline is measured over "the
+    documents =ah search reindex= indexes", so it is consistent with the narrow
+    scan; the Summary, Goals and CLI text are not.
+  - Searched issues/ for "ah search", "milestone", "code_doc": nothing on this.
+
+* Confirmation
+  Not yet confirmed. In this repository run
+  =ah search reindex --stats=, then =ah search --code "SnapshotProvider"= and
+  =ah search "Semantic Index Embeddings Milestones"=. Expected: =code_doc= hits
+  and the milestone file =milestones/2026-11-24-Semantic-Index-Embeddings.milestones.org=.
+  Actual, from the code: no =code_doc= document exists, and the milestone file is
+  not in the index. A scanner test in =crates/ah-semantic-index= on a fixture
+  tree with =ScannerConfig::new= would assert the same. Control: a document
+  under =specs/= (or =.ah/memory/=) in the same tree is indexed today.

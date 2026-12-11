@@ -1,0 +1,104 @@
+#+TITLE: The SDKs' feedback.ask queues the request and returns at once instead of uploading its content, waiting for the answer and raising on timeout
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: js-libs/sdk/src/index.ts, python-libs/agent-harbor-sdk/agent_harbor/sdk.py, specs/Agent-Feedback.md, specs/Task-Orchestration-SDK.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Feedback.md vs js-libs/sdk and python-libs/agent-harbor-sdk
+  :END:
+
+* Observed
+  Spec, =specs/Agent-Feedback.md= § "Language wrappers for the feedback
+  endpoints" → "TypeScript" (lines 1294-1343@0abed1535a):
+
+  #+begin_quote
+  // Blocking style — pauses until the user responds or the timeout fires.
+  const { selectedOptions } = await feedback.ask({ ... contentDir: './feedback-content/', // SDK uploads everything under this dir
+  #+end_quote
+
+  § "Both SDKs share these behaviors" (lines 1365-1379):
+
+  #+begin_quote
+  1. They create the request via `POST .../feedback`, capturing the id. If
+     `contentDir` is set, they create it staged (`"staged": true`).
+  2. If `contentDir` is set, they walk the directory and upload each file
+     via `PUT .../content/{rel_path}` in parallel (4-way concurrency by
+     default), then publish the request [...]
+  3. They wait for the response — SSE if the SDK has an event bus
+     subscription, otherwise polling at 2 s intervals.
+  4. They convert the JSON response to the language-native shape [...]
+  5. `ask` raises a `FeedbackTimeout` / `FeedbackWithdrawn` /
+     `FeedbackExpired` exception when the response is not `answered`.
+  #+end_quote
+
+  =specs/Task-Orchestration-SDK.md= § Feedback (line 634@0abed1535a):
+  "`feedback.ask(request)` — blocking; returns the user's response."
+
+  Code:
+  - TypeScript, =js-libs/sdk/src/index.ts=, =TaskOrchestrationSDK.feedback=
+    (lines 1814-1822@0abed1535a): =queue= POSTs the request body and returns
+    the server's answer; =ask: async (request) => this.feedback.queue(request)=.
+  - Python, =python-libs/agent-harbor-sdk/agent_harbor/sdk.py=,
+    =FeedbackClient= (lines 505-514@0abed1535a): =def ask(self, request): return self.queue(request)=.
+  - Neither reads =contentDir=, uploads files, publishes, polls or
+    subscribes, converts the response, or defines the three exceptions
+    (=rg -n 'FeedbackTimeout|FeedbackWithdrawn|FeedbackExpired' js-libs python-libs=
+    finds nothing). =ask= returns the create response (=id=, =status: "pending"=,
+    =links=, …), so the spec's own example
+    =const { selectedOptions } = await feedback.ask(...)= yields =undefined=.
+  - The documented import shapes do not exist either:
+    =import { feedback, MediaAttachment } from '@agent-harbor/sdk'= (the
+    package exports the class =TaskOrchestrationSDK=, no top-level =feedback=
+    or =MediaAttachment=), and =from agent_harbor import feedback=
+    (=agent_harbor/__init__.py= exports no =feedback=).
+
+  The limitation is known in passing:
+  =milestones/ah-workflow-commands.milestones.org= line 1325 notes
+  "=sdk.feedback.ask= queues the request rather than blocking" as the reason
+  a test cannot cover a loop's finalization; no milestone plans to change it.
+
+* Expected
+  =feedback.ask= blocks until the request is answered (SSE or 2 s polling),
+  uploads and publishes =contentDir= first, returns the language-native
+  response, and raises =FeedbackTimeout= / =FeedbackWithdrawn= /
+  =FeedbackExpired= otherwise; =feedback.queue= is the non-blocking form.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read the two spec
+  sections, =js-libs/sdk/src/index.ts= (=feedback= object, exports),
+  =python-libs/agent-harbor-sdk/agent_harbor/sdk.py= (=FeedbackClient=) and
+  =__init__.py=. Searched =issues/= and deleted issue names for
+  =sdk=/=ask=/=feedback=: none about this. Unchanged at the GitHub tip
+  f358c1fb7f (=ask= is still an alias of =queue=).
+
+* Suggested direction
+  Implement =ask= on top of =queue= + =get= polling (and upload/publish once
+  the server supports staging), or change both specs to say =ask= is
+  currently an alias of =queue= and callers poll =get=. Loops that call
+  =sdk.feedback.ask= (=ah-lib/loops/rigid/design.ts=, =design-first.ts=,
+  =speculate.ts=) should be checked for which behaviour they assume.
+
+* Related
+  - [[file:../specs/Agent-Feedback.md][Agent-Feedback.md]] § "Language wrappers for the feedback endpoints".
+  - [[file:../specs/Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]] § Feedback.
+  - [[file:../milestones/ah-workflow-commands.milestones.org][ah-workflow-commands.milestones.org]] (line 1325, the note above).
+  - =2026-12-10-feedback-content-is-never-sealed-and-the-staged-publish-flow-does-not-exist.org= (this audit; the server half of steps 1-2).
+
+* Confirmation
+  Not yet confirmed. Unit tests with a stub HTTP transport, beside the
+  existing SDK tests (=js-libs/sdk/tests/sdk.test.ts=, and the Python SDK's
+  =tests/=):
+  1. Stub =POST .../feedback= → ={"id":"7","status":"pending"}= and
+     =GET .../feedback/7= → pending twice, then
+     ={"status":"answered","response":{"selectedOptions":["a"]}}=. Assert
+     =await sdk.feedback.ask(req)= resolves only after the third GET and
+     yields =selectedOptions: ["a"]=. Today it resolves after the POST with
+     the create response.
+  2. Stub GET → ={"status":"expired"}=; assert =ask= rejects with
+     =FeedbackExpired=. Today it resolves.
+  3. With =contentDir= naming a temp dir of two files, assert two
+     =PUT .../content/...= calls precede the wait. Today none.
+  Exact assertions on call sequence and result. Platform independent.

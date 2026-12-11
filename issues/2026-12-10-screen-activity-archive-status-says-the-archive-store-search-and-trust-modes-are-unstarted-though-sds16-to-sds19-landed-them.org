@@ -1,0 +1,68 @@
+#+TITLE: Screen-Activity-Archive's status says the archive store, search and trust modes are unstarted, though SDS16 to SDS19 built them
+# cspell:ignore Archiver archivers unstarted
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-screen-archive (Archive, ChunkWriter, ScreenActivityIndex, AgentSessionArchiver, OrgMonitoredArchiver), crates/ah-rest-server/src/handlers/screen_activity.rs
+  :spec: =specs/Screen-Activity-Archive.md= "Implementation Status"
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  The code has the parts that the spec lists as not started:
+  - The archive store. =crates/ah-screen-archive/src/chunk.rs@421bab188b=
+    has the sealed chunks, written by a =ChunkWriter= that holds only the
+    public key. =index.rs= has the page-encrypted FTS5 index, and
+    =ingest.rs= has chain-verifying ingest and an age and size =sweep=.
+    =trust_mode.rs= has the three trust modes with separate keys.
+  - Search and delivery to agents. =GET /api/v1/history/screen-activity/search=
+    (=crates/ah-rest-server/src/handlers/screen_activity.rs@421bab188b=),
+    =ah history search --source screen-activity=
+    (=crates/ah-cli/src/history_cmd.rs:366@421bab188b=) and the MCP tool
+    =screen_activity_search= (=crates/ah-cli/src/history_cmd/mcp.rs:174@421bab188b=).
+    Masking, budgets, audit and images gated by the grant are in place.
+  - Agent-session and organization-monitored archivers
+    (=crates/ah-screen-archive/src/session.rs=, =org_monitored.rs=), with the
+    config keys =[screen-activity] archive-agent-sessions= and =org-monitored=
+    (=crates/ah-config-types/src/screen_activity.rs:74@421bab188b=, =:81=).
+  The milestones record this work. SDS16 to SDS19 are =in_progress=, and
+  their main deliverables are checked
+  (=milestones/2026-10-16-Sensitive-Data-Sources.milestones.org:1930@421bab188b=
+  onward). What is still open is the live capture loop, the unlock trigger,
+  the retention scheduler, the indicator overlay and the WebUI views.
+
+* Expected
+  The spec should say what exists. =specs/Screen-Activity-Archive.md:5@421bab188b=
+  (status banner) says that only "the layer-1 capture building blocks are
+  implemented". The table at =specs/Screen-Activity-Archive.md:60@421bab188b=
+  marks "Sealed-to-public-key write path" as ☐, and line 61 marks "Capture
+  tool, archive store, search, trust modes" as ☐ "This spec". The spec has
+  no "as implemented" section for layers 3 and 4. Its two new config keys,
+  =archive-agent-sessions= and =org-monitored=, appear in no spec.
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading. =git grep -n "screen-activity/search" origin/agents -- crates/ah-rest-server/src/server.rs=
+  finds the route. =git ls-tree origin/agents crates/ah-screen-archive/src=
+  lists the store modules. Neither is mentioned in the spec's status table.
+
+* Related
+  =issues/2026-10-31-screen-activity-metadata-filters-match-before-masking.org=
+  is a defect in the SDS17 search and assumes that the search exists.
+  Searched =issues/= for "Screen-Activity-Archive", "screen-archive" and
+  "Implementation Status". None found.
+
+* Confirmation
+  Not yet confirmed. A doc check: each ☐ row in the status table of
+  =specs/Screen-Activity-Archive.md= (lines 60-61) is compared with the code;
+  it fails today because =crates/ah-screen-archive/src= has =chunk.rs=,
+  =index.rs=, =ingest.rs= and =trust_mode.rs= and the
+  =screen-activity/search= route exists. Control: the layer-1 capture
+  building blocks, which the banner already marks implemented, pass the same
+  check.

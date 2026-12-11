@@ -1,0 +1,106 @@
+#+TITLE: Modals and popups differ from modals-and-popups.md in 8 small details
+# cspell:ignore pointermove workspacetemplatepicker
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/app.css= (=.popup-item=, =.popup-item-meta=, =.popup-surface=), =webui/shared/src/components/task-details/ActivityStrip.tsx=, =webui/shared/src/components/common/Tooltip/Tooltip.tsx=, =webui/shared/src/components/common/Modal.tsx=, =webui/shared/src/components/task-details/OutputInspectionModal.tsx= (=TextView=), =webui/app/src/components/layout/WorkspaceTemplatePicker.tsx=, =webui/app/src/components/task-details/ModelSwitchDialog.tsx=
+  :spec: =specs/Design-System/WebUI/modals-and-popups.md= POP-3, POP-5, POP-6, POP-14, POP-19, POP-24, POP-25, POP-32, POP-39, POP-50, §8
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  Each item can be fixed and ticked off on its own. All lines are at =@70a2eb2cae=.
+
+  - [ ] *1. The activity-strip popup opens and closes with no delay (POP-14).*
+    =webui/shared/src/components/task-details/ActivityStrip.tsx:173-179=: =onPointerMove= calls =setOpen(true)= at
+    once; =:331= =onPointerLeave={close}= closes at once.
+    Expected (=modals-and-popups.md:151-153=): "Hover-opened popups (the strip, tooltips) open after ≥ 300 ms …
+    stay open while the pointer moves into them, and close ≤ 150 ms after it leaves both."
+    (The =backdrop-blur-sm= on the strip popups, =ActivityStrip.tsx:454=, =:568=, is already named by the spec's
+    POP-1 "today" note, =:63-64=.)
+
+  - [ ] *2. Popup rows are 6 × 10 px and metadata is 12 px (POP-5, POP-6).*
+    =webui/app/src/app.css:2899=: =.popup-item { padding: 0.375rem 0.625rem }= (6 × 10 px).
+    =:2959-2960=: =.popup-item-meta { font-size: 0.75rem }= (12 px). The CSS comment (=:2887-2889=) cites POP-5/6
+    but states "meta 12 px" and "6 x 10 px rows".
+    Expected: =:83-84= "rows 6 px × 12 px"; =:88-89= "metadata 11 px". Either the CSS or the spec should move.
+
+  - [ ] *3. The named radius and shadow tokens do not exist (POP-3, POP-4, POP-19).*
+    =--radius-popup=, =--radius-modal= and =--shadow-modal= are defined nowhere in =webui/=
+    (=git grep -n -E 'radius-popup|radius-modal|shadow-modal' origin/agents -- webui= finds none). Radii are
+    literals: =.popup-surface { border-radius: 0.5rem }= (=app.css:2794-2795=), =rounded-xl= on the modal panel
+    (=Modal.tsx:217=). Modals use =--shadow-popup= through =.popup-surface=, so there is no separate modal elevation.
+    Expected: =:74-76= "=--radius-popup= 8 px … =--radius-modal= 12 px"; =:79-80= "=--shadow-popup=, =--shadow-modal=".
+    (The width tokens =--popup-w-*= of POP-7 are also missing; that part is already named by the spec's "today" note at =:96-98=.)
+
+  - [ ] *4. The shared Tooltip has no Escape dismissal (POP-25).*
+    =webui/shared/src/components/common/Tooltip/Tooltip.tsx= now has the specified 450 ms delay (=:66=),
+    320 px width (=:69=), 12 px text and z-80 (=:294-296=), but no =Escape= handling (none in the file).
+    Expected: =:220-221= "never covers its own trigger; Escape dismisses."
+    (That native =title= attributes and the terminal and LLM-tab tooltips are still used is already in the
+    POP-25 "today" note, =:221-224=. Only one component imports the shared =Tooltip=:
+    =webui/app/src/components/common/InboxNavigation.tsx=.)
+
+  - [ ] *5. Modals have no open or close motion (POP-24, POP-50).*
+    =Modal.tsx:185= (backdrop) and =:217= (panel) carry no transition or animation class; =app.css= has no modal
+    or backdrop keyframes (its only =@keyframes= are =btn-busy-spin= =:2589= and =popup-scroll-fade= =:2856=).
+    Expected: =:210-211= "Open: backdrop fade 150 ms, dialog fade + scale 0.98 → 1 in 150 ms; close 100 ms; none
+    under reduced motion."
+
+  - [ ] *6. The output inspector renders every line (POP-32).*
+    =webui/shared/src/components/task-details/OutputInspectionModal.tsx:181-192= (=TextView=): =<For each={props.lines}>=
+    renders all lines into a =max-h-[60vh]= scroller. Only the hex view is capped (=HEX_VIEW_LIMIT=, =:81=).
+    A command with ~100k lines puts ~100k rows in the DOM.
+    Expected: =:292= "long output virtualized."
+
+  - [ ] *7. The workspace template picker has no Retry, no card grid and no copy for the CLI command (POP-39).*
+    =webui/app/src/components/layout/WorkspaceTemplatePicker.tsx:132-136=: the load error is text only.
+    =:125=: the cards sit in one stacked column (=md:grid-cols-[20rem_1fr]=, list then detail).
+    =:113-117=: the fallback command is a =<pre>= with no copy button.
+    Expected: =:324-329= "a grid of template cards (auto-fill, 240 px min) … load error (with Retry) … not hosted
+    (falls back to the CLI command, copyable)."
+
+  - [ ] *8. The model dialog falls back to a centred modal when its chip is not shown (§8, POP-40).*
+    =webui/app/src/components/task-details/ModelSwitchDialog.tsx:43-53=: when the anchor has a zero rect,
+    =position= is unset, and =:77=, =:84= then draw =flex items-center justify-center … w-full max-w-md=, a centred box.
+    Expected: =:470-471= (§8) "A centred modal where an anchored popup is specified (… the model dialog)";
+    POP-40 (=:331-332=) "an anchored panel, not a centred modal, per TDP-AREQ24". If no anchor is visible, the
+    spec should say where the panel goes, or the dialog should anchor to the model chip's row.
+
+  Severity: low. Each item is a small visual, motion or robustness delta; none
+  blocks a task.
+
+* Expected
+
+  See each item. The spec is =specs/Design-System/WebUI/modals-and-popups.md@70a2eb2cae=.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Reads of the files and lines in each item; =git grep= as quoted.
+  - Inferred from source, not measured or rendered.
+
+* Related
+
+  - =issues/2026-12-10-modals-and-popups-md-is-stale-or-inconsistent-in-several-places.org= (the spec-text side).
+  - =issues/2026-12-10-the-model-dialog-does-not-take-focus-trap-tab-or-return-focus-to-the-model-chip.org= (ah-ds-a, CARD-21).
+  - =issues/2026-12-10-cards-buttons-and-popups-use-tailwind-shadow-utilities-instead-of-only-the-popup-shadow.org= (ah-ds-a).
+  - =issues/2026-12-10-expanded-output-grows-without-bound-and-only-pipelines-offer-open-full-output.org= (ah-ds-a; the feed's route to the inspector).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test ideas: (1) fake timers: the strip popup is closed 200 ms after =pointermove= and open after 300 ms;
+    (2) computed padding and font-size of =.popup-item= / =.popup-item-meta= in a story;
+    (4) Escape on a shown =Tooltip= hides it; (5) the modal panel has a 150 ms opacity/transform transition and
+    none under =data-motion=off=; (6) render =OutputInspectionModal= with 50k lines and assert fewer than 1000
+    row nodes; (7) the =components-workspacetemplatepicker--load-error= story has a Retry button;
+    (8) render =ModelSwitchDialog= with a hidden anchor and assert the panel is not centred.

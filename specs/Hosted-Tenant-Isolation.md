@@ -1,7 +1,7 @@
 ---
 title: Hosted Tenant Isolation
 status: Draft
-last_updated: 2026-11-29
+last_updated: 2026-12-11
 ---
 
 # Hosted Tenant Isolation
@@ -1472,11 +1472,15 @@ host or network. This is the network counterpart of
 
 One classifier decides what is global, for every server-side connection to a
 supplied destination (`ah_rest_server::outbound_address`): the repository state
-fetcher below, the egress proxy of the project materializers' fetches
-([Workspace-Repositories.md](Workspace-Repositories.md#project-materializer-protocol),
-"Isolation of each operation"), the GitLab install flow's `platform_base_url` guard, and the chat
+fetcher below, the GitLab install flow's `platform_base_url` guard, and the chat
 channels' install validation and workers, which connect to a tenant's IMAP and
-SMTP hosts (Email), IRC server and Matrix homeserver. Each resolves the host
+SMTP hosts (Email), IRC server and Matrix homeserver. ☐ Planned (WA9 in
+[2026-10-06-Workspace-and-Execution-Profiles.milestones.org](../milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org)):
+the project materializers' fetches leave through an egress proxy that applies
+the same classifier
+([Workspace-Repositories.md](Workspace-Repositories.md#project-materializer-protocol),
+"Isolation of each operation"). Not built: the materializers' fetches are not
+yet held to the classifier. Each user of the classifier resolves the host
 once, refuses it when any resolved address is not global and not allow-listed,
 and pins the connection to the vetted address. Not global, and refused: `0.0.0.0/8`,
 loopback (`127.0.0.0/8`, `::1`), private (`10.0.0.0/8`, `172.16.0.0/12`,
