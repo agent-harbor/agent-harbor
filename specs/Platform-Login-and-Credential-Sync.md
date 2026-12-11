@@ -578,6 +578,15 @@ reader installs nothing and does not raise the object's floor. It keeps its
 own copy and reports the object: a decryption failure as a relay integrity
 alert, and a format-1 object as a format downgrade.
 
+The kind of an object, personal or shared, is the kind the device holds it as.
+The `kind` tag of the wire envelope is the relay's, and no key covers it, so a
+copy tagged with the other kind (a shared copy of a personal object, or the
+reverse) is refused unopened as a relay integrity alert: on a pull, in a push
+conflict, and on a reader. A shared copy is installed only once its provenance
+verifies against a team the device knows, which needs no unlock; a copy that
+names a team the device does not know is deferred, as a personal copy is on a
+locked vault: nothing is installed, and its floor is not raised.
+
 **What the binding does not stop.** It makes the relay's labels authentic, not
 fresh:
 

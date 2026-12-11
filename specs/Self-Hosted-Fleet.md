@@ -1175,9 +1175,11 @@ does what `ah credentials pull` does after its transfer: it opens the pulled
 objects with the unlocked vault and writes the accounts into the credential
 registry, so a pulled account launches with `ah agent start --account` with no
 `pull`. The pass unlocks the vault without a prompt (`AH_VAULT_PASSPHRASE`, the
-passphrase file, or the OS keystore); a locked vault only pulls. It installs shared and
-handover objects as they came (opaque ciphertext) and leaves a personal object on the relay,
-because a personal object is installed only once it opens under the relay's labels
+passphrase file, or the OS keystore); a locked vault only pulls. It installs handover objects
+as they came (opaque ciphertext), a shared object once its provenance verifies against a team
+the device knows (which needs no unlock; a team it does not know defers the object), and
+leaves a personal object on the relay, because a personal object is installed only once it
+opens under the relay's labels
 ([object binding](Platform-Login-and-Credential-Sync.md#object-binding)); a push that meets a
 conflict has to open the local object, and materialization waits for a pass that can open
 it. Every pass

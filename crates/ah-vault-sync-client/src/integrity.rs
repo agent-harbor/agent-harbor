@@ -136,8 +136,10 @@ pub enum RelayIntegrityViolation {
     /// relabelled with another version (an older ciphertext presented as a
     /// current one), moved from another object or vault, or a tombstone
     /// replayed at a later version; in format 1, a copy that does not open
-    /// under the vault's key. Nothing from it was installed, and the object's
-    /// floor stayed.
+    /// under the vault's key. In either, a copy whose kind is not the kind
+    /// the device holds the object as (a shared copy of a personal object, or
+    /// the reverse): the kind is the relay's tag, which no key covers. Nothing
+    /// from it was installed, and the object's floor stayed.
     Unauthenticated {
         /// The object id asked for.
         object_id: String,

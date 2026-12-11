@@ -1000,6 +1000,13 @@ impl VaultSyncClient {
         }
         let remote_object = objectkind::decode(&remote.ciphertext)?;
         Self::ensure_wire_object_matches("remote object body", id, &remote_object)?;
+        // The relay's tag never changes the kind of the object this device
+        // holds: a remote copy of the other kind neither wins nor is pushed
+        // over.
+        if !Self::same_kind(&local_object, &remote_object) {
+            integrity::record(report, Some(integrity::unauthenticated(id, remote.version)));
+            return Ok(());
+        }
 
         // Decrypt both candidates to read their freshness fields, dispatching on
         // kind. A shared object is gated by M7 provenance before it can win; a
@@ -1311,6 +1318,9 @@ impl VaultSyncClient {
             version,
             object,
         } = fetched;
+        if Self::refuse_kind_change(vault, &id, version, &object, report)? {
+            return Ok(());
+        }
         let served = match object {
             WireObject::Personal(sealed) if !id.starts_with(HANDOVER_PREFIX) => {
                 let Some(pulled) =
@@ -1321,24 +1331,25 @@ impl VaultSyncClient {
                 Served::Opened(pulled)
             }
             WireObject::Shared(shared) => {
-                // Shared objects: gate on M7 provenance before installing, when
-                // we can (vault unlocked + team known). A failed gate rejects
-                // the object.
-                if vault.is_unlocked() {
-                    match Self::verify_shared(vault, &shared) {
-                        Ok(()) => {}
-                        Err(SyncError::Vault(VaultError::ProvenanceVerification(_)))
-                        | Err(SyncError::Vault(VaultError::MissingProvenance(_))) => {
-                            // Reject: do NOT install an unverifiable shared version.
-                            note(&mut report.rejected, &id);
-                            return Ok(());
-                        }
-                        // Team unknown locally (cannot verify yet) or another
-                        // vault error: install the opaque ciphertext but do not
-                        // claim it verified — the member verifies on first open.
-                        Err(SyncError::Vault(VaultError::TeamNotFound(_))) => {}
-                        Err(e) => return Err(e),
+                // A shared copy is installed only once its M7 provenance
+                // verifies against a team this device knows. Verifying reads
+                // the team's public roster and needs no unlock, so a locked
+                // vault gates it too. A failed gate rejects the copy; a team
+                // this device does not know (yet) defers it, as a personal copy
+                // a locked vault cannot open is deferred: nothing is installed,
+                // no floor is recorded, and a later pass fetches it again.
+                match Self::verify_shared(vault, &shared) {
+                    Ok(()) => {}
+                    Err(SyncError::Vault(VaultError::ProvenanceVerification(_)))
+                    | Err(SyncError::Vault(VaultError::MissingProvenance(_))) => {
+                        note(&mut report.rejected, &id);
+                        return Ok(());
                     }
+                    Err(SyncError::Vault(VaultError::TeamNotFound(_))) => {
+                        note(&mut report.deferred, &id);
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
                 }
                 Served::AsItCame(WireObject::Shared(shared))
             }
@@ -1544,7 +1555,8 @@ impl VaultSyncClient {
     }
 
     /// Open a copy a reader fetched ([`Self::read_object`]): only a personal
-    /// object other than a handover object opens here.
+    /// object other than a handover object opens here, and only for an object
+    /// this device does not hold as shared ([`Self::refuse_kind_change`]).
     fn open_read_copy(
         vault: &mut Vault,
         id: &str,
@@ -1552,12 +1564,52 @@ impl VaultSyncClient {
         object: WireObject,
         report: &mut SyncReport,
     ) -> Result<Option<PulledObject>> {
+        if Self::refuse_kind_change(vault, id, version, &object, report)? {
+            return Ok(None);
+        }
         match object {
             WireObject::Personal(sealed) if !id.starts_with(HANDOVER_PREFIX) => {
                 Self::open_remote_personal(vault, id, version, &sealed, report)
             }
             _ => Ok(None),
         }
+    }
+
+    /// Whether two copies of an object are of one kind (both personal, or both
+    /// shared).
+    fn same_kind(a: &WireObject, b: &WireObject) -> bool {
+        matches!(
+            (a, b),
+            (WireObject::Personal(_), WireObject::Personal(_))
+                | (WireObject::Shared(_), WireObject::Shared(_))
+        )
+    }
+
+    /// Refuse a copy of `id` the relay served at `version` whose kind is not
+    /// the kind this device holds the object as: a shared copy (`{"kind":
+    /// "shared"}`) of an object held as personal, or a personal copy of one
+    /// held as shared. The kind is the relay's tag, which no key covers, so it
+    /// never decides how an object the device holds is opened or replaced:
+    /// such a copy is a copy that does not open under the labels the reader
+    /// holds ([`RelayIntegrityViolation::Unauthenticated`], recorded in
+    /// `report`), and nothing from it is installed or shown. A copy of an
+    /// object the device does not hold passes, to be opened (personal) or
+    /// verified (shared) by kind. Returns whether the copy was refused.
+    fn refuse_kind_change(
+        vault: &Vault,
+        id: &str,
+        version: i64,
+        served: &WireObject,
+        report: &mut SyncReport,
+    ) -> Result<bool> {
+        let Some(held) = vault.read_object(id)? else {
+            return Ok(false);
+        };
+        if Self::same_kind(&Self::to_wire(held), served) {
+            return Ok(false);
+        }
+        integrity::record(report, Some(integrity::unauthenticated(id, version)));
+        Ok(true)
     }
 
     /// Decrypt a wire object for conflict resolution. Personal objects open under

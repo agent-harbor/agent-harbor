@@ -201,11 +201,19 @@
     =payment_=): format 1 binds no id, so the relay can relabel another
     object of the same vault (the refusal covers a local-only id whose body
     does not open; that case was not tested separately);
-  - a body sent as a shared object naming a team the device does not know
-    still replaces a personal object (=client.rs=, the =TeamNotFound= arm of
-    the pull);
   - a local object that does not open still ends =resolve_conflict= with an
     error (=open_for_conflict(vault, &local_object)=), and the reconcile.
+
+  The shared-tag case (a body sent as a shared object naming a team the
+  device does not know replaced a personal object, through the
+  =TeamNotFound= arm of the pull) is fixed by the commit that adds
+  =a_shared_tag_never_replaces_a_personal_object=
+  (=crates/ah-vault-sync-client/tests/format2_sync.rs=): the relay's =kind=
+  tag never changes the kind the device holds an object as, so a shared copy
+  of a personal object is refused as =Unauthenticated= on a pull, in a push
+  conflict and on a reader, and a shared copy naming a team the device does
+  not know is deferred, not installed. The test fails on the sources of
+  =f047480f7b=, where the pull reported the shared tag as pulled.
 
   The test proposed when this was recorded, before the wiring: a test in
   =crates/ah-vault-sync-client/tests/= (beside

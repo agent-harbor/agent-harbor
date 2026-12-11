@@ -600,3 +600,91 @@ async fn the_relay_readers_refuse_a_copy_below_the_floor_or_missing() {
     assert_eq!(device.local(&object()), ("second".to_string(), 2, Some(2)));
     assert_eq!(device.floor(&object()), Some(2), "a reader writes no floor");
 }
+
+/// A shared object's wire body for `id`, naming `team`, a team no device of
+/// these tests knows: what a relay can make up, since the kind is its tag.
+fn shared_body(id: &str, team: &str) -> String {
+    let shared: ah_vault::SharedObject = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "id": id,
+        "team_id": team,
+        "team_key_epoch": 1,
+        "wrapped_dek": "00",
+        "sealed_secret": "00",
+    }))
+    .expect("a shared object");
+    objectkind::encode(&WireObject::Shared(shared)).expect("encode")
+}
+
+/// **The relay's tag never changes an object's kind.** The relay serves a
+/// personal object's id as a shared object (`{"kind":"shared"}`) naming a
+/// team the device does not know. It is refused as a copy that does not open
+/// under the reader's labels on a pull, on a push that meets it in a
+/// conflict, and on a reader; the local copy and its floor stay, and nothing
+/// is pushed over it. A shared copy of an object the device does not hold,
+/// naming a team it does not know, is deferred rather than installed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shared_tag_never_replaces_a_personal_object() {
+    let log = TestLog::new("a_shared_tag_never_replaces_a_personal_object");
+    let (url, relay) = start_relay().await;
+    let mut device = Device::new(&url);
+    device.seal(&object(), "mine");
+    ok(device.sync(SyncDirection::Push).await);
+    relay.set(&object(), 2, &shared_body(&object(), "strangers"));
+
+    let outcome = device.sync(SyncDirection::Pull).await;
+    log.line(format!("pull of the shared tag: {outcome:?}"));
+    let report = alerted(outcome);
+    assert_eq!(report.relay_integrity, vec![unauthenticated(2)]);
+    assert!(report.pulled.is_empty(), "{report:?}");
+    assert!(
+        report.deferred.is_empty(),
+        "refused, not deferred: {report:?}"
+    );
+    assert_eq!(device.local(&object()), ("mine".to_string(), 1, Some(1)));
+    assert_eq!(device.floor(&object()), Some(1), "the floor stays");
+
+    device.seal(&object(), "mine again");
+    let outcome = device.sync(SyncDirection::Push).await;
+    log.line(format!("push meeting the shared tag: {outcome:?}"));
+    let report = alerted(outcome);
+    assert_eq!(report.relay_integrity, vec![unauthenticated(2)]);
+    assert!(report.pushed.is_empty(), "{report:?}");
+    assert_eq!(
+        device.local(&object()),
+        ("mine again".to_string(), 2, Some(1))
+    );
+    assert_eq!(device.floor(&object()), Some(1));
+    let (version, _) = relay.get(&object()).expect("stored");
+    assert_eq!(version, 2, "nothing was pushed over it");
+
+    let mut report = SyncReport::default();
+    let read = device
+        .client
+        .read_object(&mut device.vault, &object(), &mut report)
+        .await
+        .expect("the read");
+    log.line(format!("reader: {report:?}"));
+    assert!(read.is_none());
+    assert_eq!(report.relay_integrity, vec![unauthenticated(2)]);
+
+    relay.set(
+        &other_object(),
+        1,
+        &shared_body(&other_object(), "strangers"),
+    );
+    let outcome = device.sync(SyncDirection::Pull).await;
+    log.line(format!(
+        "pull of a shared copy naming an unknown team: {outcome:?}"
+    ));
+    // The listing names the personal object at the version the local write
+    // holds, so this pass does not fetch it again.
+    let report = ok(outcome);
+    assert_eq!(report.deferred, vec![other_object()]);
+    assert!(report.pulled.is_empty(), "{report:?}");
+    assert!(
+        device.vault.read_object(&other_object()).expect("read").is_none(),
+        "nothing is installed until the team verifies it"
+    );
+    assert_eq!(device.floor(&other_object()), None);
+}
