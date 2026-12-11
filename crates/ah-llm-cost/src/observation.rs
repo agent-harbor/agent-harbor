@@ -660,4 +660,37 @@ mod tests {
         let mut decoder = ObservationDecoder::new();
         assert!(decoder.decode(&second).is_err());
     }
+
+    /// Request numbers start at 1 and grow by one per request of the stream
+    /// (`CacheObservation::seq`), and a turn that extends an OLDER request (a
+    /// main conversation interleaved with a sub-agent) is encoded against
+    /// that request and decodes to its own chain.
+    #[test]
+    fn interleaved_requests_are_numbered_and_decode_against_their_own_base() {
+        let mut encoder = ObservationEncoder::new("s");
+        let mut decoder = ObservationDecoder::new();
+        let main_1 = json!({"system": "main", "messages": [{"role": "user", "content": "q0"}]});
+        let side =
+            json!({"system": "sub-agent", "messages": [{"role": "user", "content": "look"}]});
+        let main_2 = json!({"system": "main", "messages": [
+            {"role": "user", "content": "q0"},
+            {"role": "assistant", "content": "a0"},
+            {"role": "user", "content": "q1"}
+        ]});
+        let mut seqs = Vec::new();
+        for request in [&main_1, &side, &main_2] {
+            let observation = encoder
+                .observe(UsageDialect::AnthropicMessages, "m", request)
+                .expect("observation");
+            seqs.push(observation.seq);
+            let flat = prompt::flatten_request(UsageDialect::AnthropicMessages, request);
+            assert_eq!(
+                decoder.decode(&observation).expect("decodes"),
+                prompt::fingerprint_chain(UsageDialect::AnthropicMessages, "m", &flat.blocks),
+                "request {}",
+                observation.seq
+            );
+        }
+        assert_eq!(seqs, [1, 2, 3]);
+    }
 }

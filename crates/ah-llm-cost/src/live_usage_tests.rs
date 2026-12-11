@@ -401,3 +401,27 @@ fn a_complete_stream_is_the_providers_usage_and_a_cut_one_is_estimated() {
     // Not an Anthropic stream.
     assert!(stream_usage(br#"{"usage":{"input_tokens":1}}"#).is_none());
 }
+
+/// `SessionLlmUsageEvent::source` spellings: every source reads back as
+/// itself (a local capture stays a proxy's record), and an unknown spelling
+/// reads as the least trusted source, a transcript's, never as a proxy's.
+#[test]
+fn usage_sources_round_trip_their_wire_spelling_and_an_unknown_one_is_a_transcript() {
+    for source in [
+        UsageSource::LocalProxy,
+        UsageSource::RemoteProxy,
+        UsageSource::Transcript,
+        UsageSource::Gap,
+    ] {
+        assert_eq!(
+            UsageSource::from_wire(source.as_str()),
+            source,
+            "{source:?}"
+        );
+    }
+    assert!(UsageSource::from_wire("local-proxy").is_proxy());
+    assert!(UsageSource::from_wire("remote-proxy").is_proxy());
+    let unknown = UsageSource::from_wire("browser-extension");
+    assert_eq!(unknown, UsageSource::Transcript);
+    assert!(!unknown.is_proxy());
+}

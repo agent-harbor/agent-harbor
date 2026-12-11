@@ -726,4 +726,82 @@ mod tests {
         );
         assert_eq!(UsageBreakdown::from_usage(&openai).output, 300);
     }
+
+    /// The provider a dialect names is the one the price table bills its
+    /// models under ("as the price table names it"), and an unidentified
+    /// dialect names none.
+    #[test]
+    fn each_dialect_names_the_price_table_provider_of_its_models() {
+        let table = crate::prices::PriceTable::builtin().expect("builtin table");
+        for (dialect, model) in [
+            (UsageDialect::AnthropicMessages, "claude-sonnet-4-5"),
+            (UsageDialect::OpenAiChatCompletions, "gpt-5-mini"),
+            (UsageDialect::OpenAiResponses, "gpt-5-mini"),
+            (UsageDialect::GeminiGenerateContent, "gemini-2.5-flash"),
+        ] {
+            let (provider, _) = table.find(model, None).expect(model);
+            assert_eq!(
+                dialect.provider(),
+                Some(provider.id.as_str()),
+                "{dialect:?}"
+            );
+        }
+        assert_eq!(UsageDialect::Unknown.provider(), None);
+    }
+
+    /// A gateway that does not speak the dialect its path names keeps every
+    /// count it reports: Grok's `/v1/responses` answers with Chat-style
+    /// `prompt_tokens`, and each field the Responses names leave empty is
+    /// filled from the other dialects' names, so the request is priced from
+    /// its real input, cache read and output (`specs/LLM-Request-Capture.md`
+    /// § "Implementation status (EP14)", "One usage normalizer").
+    #[test]
+    fn a_chat_style_usage_on_the_responses_path_keeps_its_reported_counts() {
+        let dialect = UsageDialect::from_path("/v1/responses");
+        assert_eq!(dialect, UsageDialect::OpenAiResponses);
+        let usage = normalize_usage_as_reported(
+            dialect,
+            &json!({"id": "resp_grok", "object": "response", "model": "grok-build",
+                    "usage": {"prompt_tokens": 2900, "completion_tokens": 110,
+                              "total_tokens": 3010,
+                              "prompt_tokens_details": {"cached_tokens": 2688}}}),
+            TokenUsageSource::ProxyResponse,
+        );
+        assert_eq!(usage.input_tokens, Some(2900));
+        assert_eq!(usage.output_tokens, Some(110));
+        assert_eq!(usage.total_tokens, Some(3010));
+        assert_eq!(usage.input_cached_tokens, Some(2688));
+        let breakdown = UsageBreakdown::from_usage(&usage);
+        assert_eq!(breakdown.uncached_input, 212);
+        assert_eq!(breakdown.cache_read, 2688);
+        assert_eq!(breakdown.output, 110);
+    }
+
+    /// The cache hit rate is the share of ALL input (uncached, read and
+    /// written) that was read from the cache, and there is none while no
+    /// input is reported (a session before its first request, a usage that
+    /// carries only output): `None`, not a 0/0
+    /// (`UsageBreakdown::cache_hit_rate`).
+    #[test]
+    fn the_cache_hit_rate_is_the_read_share_of_all_input_and_none_without_input() {
+        let usage = normalize_usage(
+            UsageDialect::AnthropicMessages,
+            &json!({"input_tokens": 12, "output_tokens": 420, "cache_read_input_tokens": 30000,
+                    "cache_creation_input_tokens": 1500}),
+            TokenUsageSource::ProxyResponse,
+        );
+        let rate = UsageBreakdown::from_usage(&usage).cache_hit_rate().expect("input reported");
+        assert!((rate - 30_000.0 / 31_512.0).abs() < 1e-12, "{rate}");
+
+        assert_eq!(UsageBreakdown::default().cache_hit_rate(), None);
+        let output_only = normalize_usage(
+            UsageDialect::AnthropicMessages,
+            &json!({"output_tokens": 12}),
+            TokenUsageSource::ProxyResponse,
+        );
+        assert_eq!(
+            UsageBreakdown::from_usage(&output_only).cache_hit_rate(),
+            None
+        );
+    }
 }
