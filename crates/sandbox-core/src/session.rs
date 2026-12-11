@@ -780,4 +780,48 @@ mod tests {
             Err(Error::Config(_))
         ));
     }
+
+    /// A directory on the way to a readable path that cannot be listed is an
+    /// error (here a regular file stands where the directory should be); only
+    /// a missing one means there is nothing to hide below it.
+    #[test]
+    fn an_unlistable_directory_on_the_way_to_a_readable_path_is_an_error() {
+        let scratch = workspace();
+        let file = scratch.path().join("not-a-directory");
+        std::fs::write(&file, "x").unwrap();
+        let error = hidden_outside_readable(&[file.join("inner")])
+            .expect_err("a file on the way cannot be listed");
+        assert!(error.to_string().contains("cannot list"), "{error}");
+
+        let absent = scratch.path().join("absent");
+        let hidden = hidden_outside_readable(&[absent.join("inner")])
+            .expect("a missing directory is no error");
+        assert!(
+            hidden.iter().all(|path| !path.starts_with(&absent)),
+            "{hidden:?}"
+        );
+    }
+
+    /// Endpoint directories must be absolute and normalized; such a list is
+    /// accepted.
+    #[test]
+    fn endpoint_directories_must_be_absolute_and_normalized() {
+        let ws = workspace();
+        let sandbox =
+            || SessionSandbox::new(SessionSandboxConfig::isolated(ws.path(), Vec::new())).unwrap();
+        for bad in ["relative/broker", "/run/../etc/broker"] {
+            assert!(
+                matches!(
+                    sandbox().with_endpoint_dirs(vec![PathBuf::from(bad)]),
+                    Err(Error::Config(_))
+                ),
+                "{bad} was accepted"
+            );
+        }
+        assert!(
+            sandbox()
+                .with_endpoint_dirs(vec![PathBuf::from("/run/user/1000/broker")])
+                .is_ok()
+        );
+    }
 }
