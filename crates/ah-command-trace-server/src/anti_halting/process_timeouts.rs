@@ -810,4 +810,56 @@ mod tests {
         shared.advance(Duration::from_secs(3600));
         assert_eq!(clock.now(), start + Duration::from_secs(3600));
     }
+
+    /// A refused value's message names its durations the way the
+    /// configuration writes them — whole hours in `h`, whole minutes in `m`,
+    /// whole seconds in `s` (zero included), anything else in `ms` — so the
+    /// operator recognises the value they wrote.
+    #[test]
+    fn test_process_timeout_problems_name_durations_as_the_configuration_writes_them() {
+        let message = |json: serde_json::Value| {
+            let (_, problems) = settings(json).validated();
+            match problems.as_slice() {
+                [problem] if problem.key == "max_notification_interval" => problem.message.clone(),
+                other => panic!("expected one max_notification_interval problem, got {other:?}"),
+            }
+        };
+        assert_eq!(
+            message(serde_json::json!({
+                "initial_timeout": "2h",
+                "max_notification_interval": "1h",
+            })),
+            "1h is shorter than initial_timeout (2h); reminders are 2h apart"
+        );
+        assert_eq!(
+            message(serde_json::json!({ "max_notification_interval": "0s" })),
+            "0s is shorter than initial_timeout (1m); reminders are 1m apart"
+        );
+        assert_eq!(
+            message(serde_json::json!({
+                "initial_timeout": "90s",
+                "max_notification_interval": "1500ms",
+            })),
+            "1500ms is shorter than initial_timeout (90s); reminders are 90s apart"
+        );
+    }
+
+    /// A mode displays as the spelling the configuration takes, so a message
+    /// that names one can be pasted back into `[anti_halting.process_timeouts]`.
+    #[test]
+    fn test_process_timeout_modes_display_as_the_configuration_spells_them() {
+        for mode in [
+            ProcessTimeoutMode::Auto,
+            ProcessTimeoutMode::Monitor,
+            ProcessTimeoutMode::AutoBackground,
+        ] {
+            let shown = mode.to_string();
+            assert_eq!(shown, mode.as_str());
+            assert_eq!(ProcessTimeoutMode::parse(&shown), Some(mode));
+        }
+        assert_eq!(
+            ProcessTimeoutMode::AutoBackground.to_string(),
+            "auto_background"
+        );
+    }
 }
