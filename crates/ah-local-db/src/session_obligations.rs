@@ -397,6 +397,16 @@ pub struct NativeSessionIdentities {
     pub provider_job_id: Option<String>,
 }
 
+/// What [`SessionObligationStore::record_native_session_id`] did with an
+/// offered native session id (Agent Session Supervision SS-17, "Write-once").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeSessionIdRecording {
+    /// The obligation named no native session id; it names this one now.
+    Recorded,
+    /// The obligation already named this very id; nothing changed.
+    AlreadyRecorded,
+}
+
 /// What [`SessionObligationStore::record_execution_adopted`] records: the
 /// execution the adopting daemon validated, that daemon's boot id, and the
 /// `execution_adopted` record (Agent Session Supervision §10.1) appended in
@@ -3356,6 +3366,91 @@ impl SessionObligationStore {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Record `native_session_id` as the native session id of the open
+    /// obligation of `session_id`, write-once (Agent Session Supervision
+    /// SS-17): an obligation that names no native session id names this one
+    /// afterwards; one that already names this very id is left unchanged
+    /// ([`NativeSessionIdRecording::AlreadyRecorded`]); one that names a
+    /// different id keeps it, and the write is refused. The id is part of
+    /// the state a compare-and-swap reads (a terminal proof must name it), so
+    /// recording one advances `revision`.
+    ///
+    /// A first launch records the id it chose in its admission instead; this
+    /// is for an obligation that was committed before that id was chosen (a
+    /// launch that allocates its own workspace commits its obligation before
+    /// the workspace exists, SS-1).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Conflict`] when a different id is recorded; an empty id, no
+    /// open obligation for `session_id`, or a database error otherwise.
+    /// Nothing is written then.
+    pub async fn record_native_session_id(
+        &self,
+        session_id: &str,
+        native_session_id: &str,
+    ) -> Result<NativeSessionIdRecording> {
+        require_non_empty("native_session_id", native_session_id)?;
+        let (org_id, mut tx) = self.begin_operation().await?;
+        if !lock_obligation_in_tx(&mut tx, org_id.as_str(), session_id).await? {
+            tx.rollback().await?;
+            return Err(Error::generic(format!(
+                "session {session_id} has no obligation to record its native session id on"
+            )));
+        }
+        let current = get_obligation_in_tx(&mut tx, org_id.as_str(), session_id)
+            .await?
+            .ok_or_else(|| {
+                Error::generic("obligation vanished before its native id was recorded")
+            })?;
+        match current.native_identities.native_session_id.as_deref() {
+            Some(recorded) if recorded == native_session_id => {
+                tx.commit().await?;
+                return Ok(NativeSessionIdRecording::AlreadyRecorded);
+            }
+            Some(recorded) => {
+                tx.rollback().await?;
+                return Err(Error::Conflict(format!(
+                    "session {session_id} already records native session id {recorded}; a \
+                     recorded native session id is never replaced (refused {native_session_id})"
+                )));
+            }
+            None => {}
+        }
+        if current.desired_progress() == DesiredProgress::Terminal {
+            tx.rollback().await?;
+            return Err(Error::generic(format!(
+                "session {session_id} has no open obligation to record its native session id on"
+            )));
+        }
+        let now = db_now_conn(&mut tx).await?;
+        let org_bind = uuid_bind(tx.as_mut());
+        let update = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE session_obligations SET native_session_id = ?, updated_at = ?, \
+                 revision = revision + 1 \
+                 WHERE org_id = {org_bind} AND session_id = ? \
+                 AND native_session_id IS NULL AND revision = ?"
+            ),
+        );
+        let changed = sqlx::query(&update)
+            .bind(native_session_id)
+            .bind(&now)
+            .bind(org_id.as_str())
+            .bind(session_id)
+            .bind(as_i64(current.revision, "revision")?)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if changed != 1 {
+            tx.rollback().await?;
+            return Err(cas_lost("record native session id", session_id));
+        }
+        tx.commit().await?;
+        Ok(NativeSessionIdRecording::Recorded)
     }
 
     pub async fn get(&self, session_id: &str) -> Result<Option<SessionObligation>> {
