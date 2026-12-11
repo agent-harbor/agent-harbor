@@ -47,6 +47,7 @@ pub const MAX_FDS_PER_MESSAGE: usize = 16;
 /// # Example
 ///
 /// ```no_run
+/// use std::os::unix::io::AsRawFd;
 /// use std::os::unix::net::UnixStream;
 /// use ah_proc_contain::fd_passing::send_fds;
 ///
@@ -179,7 +180,7 @@ pub fn send_fds<S: AsRawFd>(socket: &S, fds: &[RawFd], data: &[u8]) -> io::Resul
 ///
 /// ```no_run
 /// use std::os::unix::net::UnixStream;
-/// use ah_recorder::pty_utils::recv_fds;
+/// use ah_proc_contain::fd_passing::recv_fds;
 ///
 /// let (sock_a, sock_b) = UnixStream::pair().unwrap();
 ///
