@@ -661,4 +661,95 @@ mod tests {
         assert!(ctx.has_tty_stdin);
         assert_eq!(ctx.stdin_fd_type, Some(FdType::Tty));
     }
+
+    /// "If L0 is high confidence or budget is tight, return L0 result"
+    /// (`L1Classifier::classify`): with no time left, L1 hands back exactly
+    /// what L0 read, however unsure, instead of starting a per-thread
+    /// analysis it has no budget for.
+    #[test]
+    fn an_exhausted_budget_returns_the_l0_reading_unchanged() {
+        let classifier = L1Classifier::new();
+        let pid = std::process::id();
+        let exhausted = DiagnosticBudget::new(Duration::ZERO);
+
+        let l0 = classifier.classify_l0(pid, &exhausted).expect("the test process exists");
+        let l1 = classifier.classify(pid, &exhausted).expect("the test process exists");
+
+        assert!(l0.confidence < 0.7, "{l0:?}");
+        assert_eq!(l1, l0);
+    }
+
+    /// L1 adds "Per-thread syscall and wchan analysis" and "Full file
+    /// descriptor enumeration and correlation" (module documentation):
+    /// refining a reading of the test process covers each of its threads,
+    /// the main thread (whose id is the process id) among them, with a line
+    /// of evidence per thread, and summarises the descriptors it holds.
+    #[test]
+    fn refinement_reads_every_thread_and_summarises_the_descriptors() {
+        let classifier = L1Classifier::new();
+        let pid = std::process::id();
+        let l0 = Classification::new(BlockedCategory::BusyLoop, 0.5);
+
+        let refined = classifier
+            .refine_l0(pid, &DiagnosticBudget::infinite(), l0)
+            .expect("the test process exists");
+
+        let has_line = |prefix: &str| refined.evidence.iter().any(|l| l.starts_with(prefix));
+        assert!(
+            refined.threads.iter().any(|thread| thread.thread_id == pid),
+            "{refined:?}"
+        );
+        assert!(has_line(&format!("Thread {pid} -> ")), "{refined:?}");
+        assert!(has_line("FDs: "), "{refined:?}");
+    }
+
+    /// A thread's confidence grows with each kind of evidence L1 holds about
+    /// it ("Higher confidence scoring through evidence aggregation", module
+    /// documentation): with nothing read it is zero, the descriptor table
+    /// adds to it both alone and on top of a syscall and a wait channel, and
+    /// it stays within the 0 to 1 range of every confidence in this crate.
+    #[test]
+    fn thread_confidence_grows_with_each_kind_of_evidence() {
+        let classifier = L1Classifier::new();
+        let no_fds = HashMap::new();
+        let mut fds = HashMap::new();
+        fds.insert(0, FdInfo::new(0, FdType::Pipe));
+        let blocked = ThreadEvidence {
+            syscall_number: Some(0),
+            syscall_name: Some("read".to_string()),
+            wchan: Some("pipe_read".to_string()),
+        };
+
+        let nothing = classifier.thread_confidence(&ThreadEvidence::default(), &no_fds);
+        let fds_only = classifier.thread_confidence(&ThreadEvidence::default(), &fds);
+        let without_fds = classifier.thread_confidence(&blocked, &no_fds);
+        let everything = classifier.thread_confidence(&blocked, &fds);
+
+        assert!(nothing.abs() < f32::EPSILON, "{nothing}");
+        assert!(fds_only > nothing, "{fds_only} <= {nothing}");
+        assert!(without_fds > nothing, "{without_fds} <= {nothing}");
+        assert!(everything > without_fds, "{everything} <= {without_fds}");
+        assert!(everything > fds_only, "{everything} <= {fds_only}");
+        assert!(everything <= 1.0, "{everything}");
+    }
+
+    /// When the threads agree on a category L0 did not name, "Strong thread
+    /// agreement overrides L0" (`aggregate_thread_classifications`), at a
+    /// confidence in the band of strong evidence that never passes 1, the
+    /// top of the scale every confidence in this crate lives on.
+    #[test]
+    fn unanimous_threads_override_l0_with_a_strong_confidence_of_at_most_one() {
+        let classifier = L1Classifier::new();
+        let threads = [
+            BlockedInfo::new(1, BlockedCategory::Network),
+            BlockedInfo::new(2, BlockedCategory::Network),
+            BlockedInfo::new(3, BlockedCategory::Network),
+        ];
+        let l0 = Classification::new(BlockedCategory::WaitingForEvent, 0.5);
+
+        let (category, confidence) = classifier.aggregate_thread_classifications(&threads, &l0);
+
+        assert_eq!(category, BlockedCategory::Network);
+        assert!((0.8..=1.0).contains(&confidence), "{confidence}");
+    }
 }

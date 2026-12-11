@@ -603,4 +603,109 @@ mod tests {
         assert!(ctx.has_tty_stdin);
         assert_eq!(ctx.syscall_name, Some("read".to_string()));
     }
+
+    /// Wait channels are matched by substring, "since kernel function names
+    /// can vary between kernel versions and configurations" (module
+    /// documentation): a wait channel containing any one of a family's
+    /// patterns is classified as that family, whichever of its patterns it
+    /// is. The table holds kernel functions of the lock, network, IPC, event,
+    /// timer and file I/O families, most of which contain just one of their
+    /// family's patterns.
+    #[test]
+    fn each_wait_channel_pattern_classifies_on_its_own() {
+        let table = [
+            ("futex_wait_queue", BlockedCategory::DeadlockOrContention),
+            ("mutex_lock_killable", BlockedCategory::DeadlockOrContention),
+            ("down_read_killable", BlockedCategory::DeadlockOrContention),
+            ("down_write_killable", BlockedCategory::DeadlockOrContention),
+            ("sk_wait_data", BlockedCategory::Network),
+            ("inet_csk_accept", BlockedCategory::Network),
+            ("inet_wait_for_connect", BlockedCategory::Network),
+            ("tcp_recvmsg", BlockedCategory::Network),
+            ("tcp_sendmsg", BlockedCategory::Network),
+            ("udp_recvmsg", BlockedCategory::Network),
+            ("sock_alloc_send_pskb", BlockedCategory::Network),
+            ("sk_stream_wait_memory", BlockedCategory::Network),
+            ("netlink_recvmsg", BlockedCategory::Network),
+            ("inet_stream_connect", BlockedCategory::Network),
+            ("do_semtimedop", BlockedCategory::ResourceWait),
+            ("do_msgrcv", BlockedCategory::ResourceWait),
+            ("do_msgsnd", BlockedCategory::ResourceWait),
+            ("poll_schedule_timeout", BlockedCategory::WaitingForEvent),
+            ("do_poll", BlockedCategory::WaitingForEvent),
+            ("do_select", BlockedCategory::WaitingForEvent),
+            ("ep_poll", BlockedCategory::WaitingForEvent),
+            ("do_epoll_wait", BlockedCategory::WaitingForEvent),
+            ("schedule_timeout", BlockedCategory::WaitingForEvent),
+            ("eventfd_read", BlockedCategory::WaitingForEvent),
+            ("inotify_read", BlockedCategory::WaitingForEvent),
+            ("signalfd_dequeue", BlockedCategory::WaitingForEvent),
+            ("hrtimer_nanosleep", BlockedCategory::WaitingForEvent),
+            ("do_nanosleep", BlockedCategory::WaitingForEvent),
+            ("clock_nanosleep", BlockedCategory::WaitingForEvent),
+            ("schedule_hrtimeout_range", BlockedCategory::WaitingForEvent),
+            ("generic_file_read_iter", BlockedCategory::FileIO),
+            ("generic_file_write_iter", BlockedCategory::FileIO),
+            ("vfs_read", BlockedCategory::FileIO),
+            ("vfs_write", BlockedCategory::FileIO),
+            ("nfs_wait_bit_killable", BlockedCategory::FileIO),
+            ("ext4_file_write_iter", BlockedCategory::FileIO),
+            ("xfs_file_fsync", BlockedCategory::FileIO),
+            ("io_schedule", BlockedCategory::FileIO),
+        ];
+        for (wchan, category) in table {
+            let result = classify_wchan(wchan);
+            assert_eq!(result.category, category, "{wchan}: {result:?}");
+        }
+    }
+
+    /// A wait channel of `0` (what the kernel prints for a task that is not
+    /// sleeping) or of nothing is the "running" reading, the same as an
+    /// explicit `running`, not an unrecognized wait channel called `0`
+    /// (`classify_wchan_with_context`'s first check;
+    /// `ah_proc_inspect::linux::procfs::wchan::parse_wchan_content` reads the
+    /// three the same way).
+    #[test]
+    fn a_zero_or_empty_wchan_reads_as_running_not_as_an_unknown_wait() {
+        let running = classify_wchan("running");
+        assert_eq!(running.category, BlockedCategory::Unknown, "{running:?}");
+        assert!(running.reason.contains("running"), "{running:?}");
+        for wchan in ["0", ""] {
+            let result = classify_wchan(wchan);
+            assert_eq!(result.category, running.category, "{wchan:?}: {result:?}");
+            assert_eq!(result.reason, running.reason, "{wchan:?}: {result:?}");
+            assert!(
+                (result.confidence - running.confidence).abs() < f32::EPSILON,
+                "{wchan:?}: {result:?}"
+            );
+        }
+    }
+
+    /// `wait_woken` is a generic sleep, and the syscall name is what "helps
+    /// disambiguate wchan meanings" (`WchanContext::syscall_name`): for a
+    /// context that knows only that stdin is a TTY and which syscall the
+    /// thread is in, a `read` makes it an interactive read, while a `write`
+    /// on the same TTY stays a generic wait.
+    #[test]
+    fn the_syscall_name_tells_a_tty_read_from_a_generic_wait_woken() {
+        let read = WchanContext {
+            stdin_fd_type: Some(FdType::Tty),
+            syscall_name: Some("read".to_string()),
+            ..WchanContext::empty()
+        };
+        let result = classify_wchan_with_context("wait_woken", &read);
+        assert_eq!(result.category, BlockedCategory::Interactive, "{result:?}");
+
+        let write = WchanContext {
+            stdin_fd_type: Some(FdType::Tty),
+            syscall_name: Some("write".to_string()),
+            ..WchanContext::empty()
+        };
+        let result = classify_wchan_with_context("wait_woken", &write);
+        assert_eq!(
+            result.category,
+            BlockedCategory::WaitingForEvent,
+            "{result:?}"
+        );
+    }
 }

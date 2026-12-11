@@ -569,4 +569,73 @@ mod tests {
         assert_eq!(ctx.fd_type, Some(FdType::Tty));
         assert!(ctx.is_stdin);
     }
+
+    /// Every blocking syscall the map knows is classified by what a thread
+    /// blocked in it waits on, never as `Unknown`, which is left for the
+    /// numbers it does not know. The socket calls are network I/O whichever
+    /// way the data flows: `Network` is "Blocked on network I/O (connect,
+    /// recv, send)" (`specs/Agent-Anti-Halting.md` § "Linux: procfs syscall +
+    /// wchan + fdinfo"). The positional vectored calls are file I/O: they
+    /// fail with `ESPIPE` on a pipe, socket or FIFO, so a thread blocked in
+    /// one is blocked on a file
+    /// (<https://man7.org/linux/man-pages/man2/preadv.2.html>).
+    #[test]
+    fn every_known_blocking_syscall_maps_to_what_it_waits_on() {
+        use x86_64::*;
+
+        let table = [
+            (SYS_POLL, BlockedCategory::WaitingForEvent),
+            (SYS_SELECT, BlockedCategory::WaitingForEvent),
+            (SYS_PSELECT6, BlockedCategory::WaitingForEvent),
+            (SYS_PPOLL, BlockedCategory::WaitingForEvent),
+            (SYS_EPOLL_WAIT, BlockedCategory::WaitingForEvent),
+            (SYS_EPOLL_PWAIT, BlockedCategory::WaitingForEvent),
+            (SYS_EPOLL_PWAIT2, BlockedCategory::WaitingForEvent),
+            (SYS_NANOSLEEP, BlockedCategory::WaitingForEvent),
+            (SYS_CLOCK_NANOSLEEP, BlockedCategory::WaitingForEvent),
+            (SYS_WAIT4, BlockedCategory::WaitingForEvent),
+            (SYS_FUTEX, BlockedCategory::DeadlockOrContention),
+            (SYS_FLOCK, BlockedCategory::DeadlockOrContention),
+            (SYS_CONNECT, BlockedCategory::Network),
+            (SYS_ACCEPT, BlockedCategory::Network),
+            (SYS_ACCEPT4, BlockedCategory::Network),
+            (SYS_RECVFROM, BlockedCategory::Network),
+            (SYS_RECVMSG, BlockedCategory::Network),
+            (SYS_SENDTO, BlockedCategory::Network),
+            (SYS_SENDMSG, BlockedCategory::Network),
+            (SYS_SEMOP, BlockedCategory::ResourceWait),
+            (SYS_MSGRCV, BlockedCategory::ResourceWait),
+            (SYS_PREADV, BlockedCategory::FileIO),
+            (SYS_PWRITEV, BlockedCategory::FileIO),
+        ];
+        for (syscall_nr, category) in table {
+            let result = classify_syscall(syscall_nr);
+            assert_eq!(result.category, category, "{syscall_nr}: {result:?}");
+        }
+    }
+
+    /// A blocked `write` is classified by the descriptor it writes to, like
+    /// a `read` (module table: "`write` | (varies by fd type)"): a full
+    /// socket buffer is network I/O, a full pipe waits for its reader, a file
+    /// waits for the disk, and a terminal blocks only while it takes no
+    /// output (flow control, or a pseudo-terminal nobody reads), which is an
+    /// event to wait for rather than an unknown wait. Without the
+    /// descriptor's type there is nothing to go on.
+    #[test]
+    fn a_blocked_write_is_classified_by_the_descriptor_it_writes_to() {
+        let cases = [
+            (FdType::Socket, BlockedCategory::Network),
+            (FdType::Pipe, BlockedCategory::WaitingForEvent),
+            (FdType::File, BlockedCategory::FileIO),
+            (FdType::Tty, BlockedCategory::WaitingForEvent),
+            (FdType::Unknown, BlockedCategory::Unknown),
+        ];
+        for (fd_type, category) in cases {
+            let context = SyscallContext::with_fd(1, fd_type);
+            let result = classify_syscall_with_context(x86_64::SYS_WRITE, &context);
+            assert_eq!(result.category, category, "{fd_type:?}: {result:?}");
+        }
+        let result = classify_syscall_with_context(x86_64::SYS_WRITE, &SyscallContext::empty());
+        assert_eq!(result.category, BlockedCategory::Unknown, "{result:?}");
+    }
 }

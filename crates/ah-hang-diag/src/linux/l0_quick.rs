@@ -538,4 +538,44 @@ mod tests {
         let classification = result.ok();
         assert!(classification.is_some());
     }
+
+    /// A wait channel that names the wait more surely than the syscall does
+    /// decides the reading ("Wchan has stronger evidence - override",
+    /// `synthesize_classification`): when L0 read no syscall, or one the
+    /// syscall map does not know, the wait channel's category stands, at the
+    /// wait channel's own confidence.
+    #[test]
+    fn a_stronger_wait_channel_overrides_a_weaker_or_missing_syscall() {
+        let classifier = L0Classifier::new();
+        let pid = std::process::id();
+        let no_context = WchanContext::empty();
+
+        let timer = classify_wchan_with_context("hrtimer_nanosleep", &no_context);
+        let wchan_only = L0Evidence {
+            wchan: Some("hrtimer_nanosleep".to_string()),
+            ..L0Evidence::default()
+        };
+        let reading = classifier.synthesize_classification(pid, wchan_only);
+        assert_eq!(reading.category, timer.category, "{reading:?}");
+        assert!(
+            (reading.confidence - timer.confidence).abs() < f32::EPSILON,
+            "{reading:?}"
+        );
+
+        let lock = classify_wchan_with_context("futex_wait_queue", &no_context);
+        let unknown_syscall = L0Evidence {
+            syscall: Some(SyscallEvidence {
+                number: 99_999,
+                name: None,
+            }),
+            wchan: Some("futex_wait_queue".to_string()),
+            ..L0Evidence::default()
+        };
+        let reading = classifier.synthesize_classification(pid, unknown_syscall);
+        assert_eq!(reading.category, lock.category, "{reading:?}");
+        assert!(
+            (reading.confidence - lock.confidence).abs() < f32::EPSILON,
+            "{reading:?}"
+        );
+    }
 }

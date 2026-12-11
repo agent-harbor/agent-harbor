@@ -8,12 +8,18 @@
 //! blocking conditions.
 
 use super::LinuxClassifier;
+use super::l0_quick::L0Classifier;
 use crate::budget::DiagnosticBudget;
 use crate::category::BlockedCategory;
+use crate::classification::Classification;
 use crate::traits::Classifier;
 
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Helper struct to spawn and manage test processes.
@@ -425,4 +431,117 @@ fn test_linux_classify_network_connect() {
     // Classify current process (won't be network-blocked, but verifies no crash)
     let result = classifier.classify(pid, Duration::from_millis(500));
     assert!(result.is_ok());
+}
+
+/// Whether a line of the classification's evidence starts with `prefix`.
+fn has_evidence(classification: &Classification, prefix: &str) -> bool {
+    classification.evidence.iter().any(|line| line.starts_with(prefix))
+}
+
+/// A thread of the test process that spins in user space, in no syscall and
+/// no wait channel, until it is dropped: what a busy loop looks like from
+/// `/proc`, without a fixture process.
+struct SpinningThread {
+    /// The spinning thread's kernel id: `/proc/<tid>` shows that thread's own
+    /// state, syscall and wait channel (proc(5)).
+    tid: u32,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl SpinningThread {
+    /// Starts the thread and returns once it has reported its id.
+    fn start() -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let spinner_stop = Arc::clone(&stop);
+        let (tid_tx, tid_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            // `/proc/thread-self` links to `<pid>/task/<tid>` for the thread
+            // that reads it (proc(5)).
+            let tid = std::fs::read_link("/proc/thread-self")
+                .ok()
+                .and_then(|link| link.file_name()?.to_str()?.parse::<u32>().ok());
+            let _ = tid_tx.send(tid);
+            while tid.is_some() && !spinner_stop.load(Ordering::Relaxed) {
+                std::hint::spin_loop();
+            }
+        });
+        let tid = tid_rx
+            .recv()
+            .ok()
+            .flatten()
+            .expect("/proc/thread-self names the thread that reads it");
+        Self {
+            tid,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for SpinningThread {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// A thread spinning in user space shows L0 no syscall and no wait channel,
+/// only a running state, and L0 keeps that as a low-confidence busy-loop
+/// reading "instead of collapsing to a zero-confidence unknown"
+/// (`L0Classifier::synthesize_classification`): a running thread in no
+/// syscall at all is "what a busy loop _is_" (`specs/Agent-Anti-Halting.md`
+/// § "Implementation: `HangDiagnosticEngine`").
+#[test]
+fn l0_reads_a_thread_spinning_in_user_space_as_a_possible_busy_loop() {
+    let spinner = SpinningThread::start();
+
+    let reading = L0Classifier::new()
+        .classify(spinner.tid, &DiagnosticBudget::infinite())
+        .expect("the spinning thread exists");
+
+    assert_eq!(reading.category, BlockedCategory::BusyLoop, "{reading:?}");
+    assert!(
+        has_evidence(&reading, "Process state: running"),
+        "{reading:?}"
+    );
+}
+
+/// L0 reads the type of the target's stdin ("particularly stdin, fd 0",
+/// `l0_quick` module documentation) and names it in the evidence: a `cat`
+/// whose stdin is a pipe shows "Stdin type: pipe", whatever it is doing.
+#[test]
+fn l0_names_the_type_of_the_targets_stdin() {
+    let Some(process) = TestProcess::spawn_cat() else {
+        // Cannot spawn cat process in this environment; skip gracefully.
+        return;
+    };
+
+    let reading = L0Classifier::new()
+        .classify(process.pid(), &DiagnosticBudget::infinite())
+        .expect("the cat process exists");
+
+    assert!(has_evidence(&reading, "Stdin type: pipe"), "{reading:?}");
+}
+
+/// An L0 reading below 0.7 is refined by L1 while time allows ("If L0 is
+/// confident or budget is tight, return L0", otherwise "Refine with L1
+/// analysis", `LinuxClassifier::classify`; "> 1s: Full L1 classification
+/// with refinement"): to L0 a spinning thread is only a possible busy loop,
+/// so a generous timeout adds the per-thread analysis to the evidence.
+#[test]
+fn an_unsure_l0_reading_is_refined_per_thread_when_the_budget_allows() {
+    let spinner = SpinningThread::start();
+    let tid = spinner.tid;
+
+    let refined = LinuxClassifier::new()
+        .classify(tid, Duration::from_secs(60))
+        .expect("the spinning thread exists");
+
+    assert!(
+        has_evidence(&refined, &format!("Thread {tid} -> ")),
+        "{refined:?}"
+    );
 }
