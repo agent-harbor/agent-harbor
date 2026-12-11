@@ -1032,7 +1032,7 @@ fn spawn_local_resource_reconciler() -> Option<tokio::task::JoinHandle<()>> {
     Some(tokio::spawn(async move {
         // No relative `daemon.sqlite` fallback: a ledger in whatever directory
         // the daemon runs in is not the host's.
-        let fs_db_path = match ah_local_db::Database::default_daemon_path() {
+        let fs_db_path = match host_resource_ledger_path() {
             Ok(path) => path,
             Err(error) => {
                 warn!(
@@ -1266,6 +1266,16 @@ fn record_queue_location(database: &std::path::Path, postgres: bool) {
 /// `ah server set-password` writes beside the file the server reads even when
 /// `AH_DAEMON_DB_PATH` or `AH_HOME` was relative to the server's own working
 /// directory (<https://doc.rust-lang.org/std/path/fn.absolute.html>).
+/// The host's own `daemon.sqlite`, the resource-intent ledger that the REST
+/// server's intent writers and the local reconciler share (FHA-M4 row 6):
+/// [`ah_local_db::Database::default_daemon_path`] made absolute, with no
+/// relative fallback, so the two can never point at different files.
+fn host_resource_ledger_path() -> Result<std::path::PathBuf> {
+    let path = ah_local_db::Database::default_daemon_path()
+        .context("resolving the host's daemon.sqlite, the resource-intent ledger")?;
+    Ok(std::path::absolute(&path).unwrap_or(path))
+}
+
 fn opened_daemon_database() -> std::path::PathBuf {
     let database = ah_server::recorder::default_daemon_db_path();
     std::path::absolute(&database).unwrap_or(database)
@@ -2693,7 +2703,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 .context("selecting single-owner PostgreSQL mode")?;
             // The resource intents name this host's datasets: they stay in
             // the host's file, which the local reconciler reads (FHA-M4 row 6).
-            server_config.host_resource_ledger = Some(daemon_db_path.clone());
+            // A path that cannot be resolved fails the start: a relative
+            // fallback would split the writers from the reconciler.
+            server_config.host_resource_ledger = Some(host_resource_ledger_path()?);
             // The notification store is in that database too, the
             // agent-notification queue included: the hub holds no state outside
             // its database (FHA-M4, `specs/Durable-Execution-State-and-HA.md`
@@ -6587,6 +6599,22 @@ mod tests {
 mod resource_reconciler_tests {
     use super::*;
     use std::path::Path;
+
+    /// The REST writers' ledger and the reconciler's are one path, and it is
+    /// the file the daemon keys (`opened_daemon_database`), so its installed
+    /// key opens it.
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_host_ledger_path_is_the_daemons_keyed_file() {
+        let dir = tempfile::tempdir().expect("state directory");
+        let file = dir.path().join("daemon.sqlite");
+        // SAFETY: serial(env); nextest runs each test in its own process.
+        unsafe { std::env::set_var("AH_DAEMON_DB_PATH", &file) };
+        let ledger = host_resource_ledger_path().expect("resolved");
+        assert_eq!(ledger, file);
+        assert_eq!(ledger, opened_daemon_database());
+        unsafe { std::env::remove_var("AH_DAEMON_DB_PATH") };
+    }
 
     /// On a PostgreSQL hub the reconciler's ledger is the host's file, where
     /// the snapshot service and the resume machinery write the intents; only
