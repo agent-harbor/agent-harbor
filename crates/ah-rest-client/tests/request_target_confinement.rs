@@ -282,6 +282,52 @@ async fn typed_call_ids_reach_only_the_intended_route() {
     );
 }
 
+/// #695 as the daemon reaches it: a routed `GetSessionDiff` hands a caller's
+/// `path` to `diff_session_file`, and a routed subscription hands a route
+/// built from a caller's id to `open_event_stream`
+/// (`issues/2026-11-01-a-routed-session-read-amplifies-into-credentialed-upstream-requests.org`,
+/// parts 2 and 3). A file path keeps its `/` segments and stays under the
+/// diff route; one that climbs out of it, and a stream route holding a dot
+/// segment, are refused before anything is sent.
+#[tokio::test]
+async fn caller_chosen_paths_stay_on_the_route_they_were_given() {
+    let mut log = TestLog::new("caller_chosen_paths_stay_on_the_route_they_were_given");
+    let server = Recorder::json("{}").await;
+    let client = client_of(&server);
+
+    for file in ["../../../tasks/x", "a/../../../x", ".."] {
+        let result = client.diff_session_file("s1", file, None).await;
+        let seen = server.take();
+        log.seen(&format!("diff_session_file(\"s1\", {file:?})"), &seen);
+        assert!(result.is_err(), "file {file:?} is refused {}", log.at());
+        assert!(seen.is_empty(), "file {file:?} sent nothing {}", log.at());
+    }
+    for (file, target) in [
+        ("src/a b.rs", "/api/v1/sessions/s1/diff/src/a%20b.rs"),
+        ("a/../b.rs", "/api/v1/sessions/s1/diff/b.rs"),
+        ("%2e%2e/x", "/api/v1/sessions/s1/diff/%252e%252e/x"),
+        ("dir/x?y#z", "/api/v1/sessions/s1/diff/dir/x%3Fy%23z"),
+    ] {
+        let _ = client.diff_session_file("s1", file, None).await;
+        let seen = server.take();
+        log.seen(&format!("diff_session_file(\"s1\", {file:?})"), &seen);
+        assert_eq!(seen.len(), 1, "file {file:?} sent one request {}", log.at());
+        assert_eq!(seen[0].target, target, "file {file:?} {}", log.at());
+    }
+
+    for route in [
+        "/api/v1/sessions/../../admin/events",
+        "/api/v1/sessions/%2e%2e/events",
+        "/api/v1/sessions/s1/.%2E/x",
+    ] {
+        let result = client.open_event_stream(route).await;
+        let seen = server.take();
+        log.seen(&format!("open_event_stream({route:?})"), &seen);
+        assert!(result.is_err(), "route {route:?} is refused {}", log.at());
+        assert!(seen.is_empty(), "route {route:?} sent nothing {}", log.at());
+    }
+}
+
 /// #695: a query value stays one value: `&`, `=` and `#` inside it cannot add
 /// a parameter or cut the query.
 #[tokio::test]
