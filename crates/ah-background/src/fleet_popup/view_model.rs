@@ -149,10 +149,11 @@ pub enum PopupTarget {
     /// The app's fleet dialog at this capacity's node.
     Capacity(Factor),
     /// A remedy: accepted from the popup when it `runs_inline`, then the app
-    /// opens its `href` (Fleet-Summary.md § Remedies).
+    /// opens its `href` (Fleet-Summary.md § Remedies); with no `href` there
+    /// is nothing to open.
     Remedy {
         id: String,
-        href: String,
+        href: Option<String>,
         runs_inline: bool,
     },
     OpenApp,
