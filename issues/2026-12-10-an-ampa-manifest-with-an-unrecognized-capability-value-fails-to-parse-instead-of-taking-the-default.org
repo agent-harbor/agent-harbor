@@ -1,0 +1,81 @@
+#+TITLE: An AMPA manifest with a capability enum value the host does not recognize fails to parse and is skipped, instead of warning and taking the namespace's default
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-ampa-manifest/src/lib.rs, crates/ah-ampa-placement/src/lib.rs, specs/Agent-Messaging-and-Presence-Adapters.md
+  :kind: divergence
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Messaging-and-Presence-Adapters.md vs crates/ah-ampa-manifest
+  :END:
+
+* Observed
+  Spec, =specs/Agent-Messaging-and-Presence-Adapters.md= § 7 "Capability
+  Descriptors", after § 7.2 (line 526@0abed1535a):
+
+  #+begin_quote
+  New capability values are added by minor protocol revisions. Adapters
+  declaring an enum value the host does not recognize cause the host to log
+  a warning and proceed treating the value as the namespace's default; this
+  is the forward-compatibility lever.
+  #+end_quote
+
+  § 7.1 (line 481) says the same for v1.1 fields: "Hosts that do not
+  understand them treat them as defaults". § 1.3 goal 6: "A v1 adapter must
+  still work when the host upgrades to v1.x".
+
+  Code, =crates/ah-ampa-manifest/src/lib.rs=:
+  - The capability enums =AdapterClass= (line 107), =SessionPersistence=
+    (line 140), =ExpectedVolume= (line 165), =ConversationUnit= (line 344),
+    =BodyFormat= (line 362) and =InboundTransport= (line 481) are plain
+    =#[derive(Deserialize)] #[serde(rename_all = "snake_case")]= enums with
+    no =#[serde(other)]= fallback (=rg -n 'serde\(other\)|untagged' crates/ah-ampa-manifest/src/lib.rs=
+    finds nothing).
+  - =AdapterManifest::parse_json_str= (line 756) deserializes with
+    =serde_json::from_value(raw)?=, so an unknown variant such as
+    ="expected_volume": "burst"= or ="body_format": "discord_markdown"= makes
+    the whole parse fail with a serde error. Only unknown /fields/ are
+    tolerated (kept in =extras= with a =ParseWarning=); the crate's own doc
+    comment (lines 28-41) quotes the §7 sentence and claims to implement it.
+  - =ManifestStore::load_directory= (=crates/ah-ampa-placement/src/lib.rs=
+    lines 195-235) then logs "skip malformed manifest" and does not register
+    the adapter at all.
+
+  So a manifest written for a later minor revision that adds one enum value
+  makes the host drop the adapter rather than run it with the default.
+
+* Expected
+  § 7: log a warning and treat the unrecognized value as the namespace's
+  default (=api_native=, =tokens_in_install=, =moderate_support=, …), keeping
+  the rest of the manifest.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read the enum
+  definitions, =parse_json_str=, =collect_warnings=, =ManifestStore::load_directory=
+  and the test list of =crates/ah-ampa-manifest/tests/parse_manifests.rs= (it
+  covers unknown fields, =unknown_capability_field_warns_but_parses=, not
+  unknown values). Unchanged at the GitHub tip f358c1fb7f. Nothing in use
+  loads external manifests yet (the discovery loader is deferred to E.4b of
+  =milestones/AMPA-v1.1.milestones.org=), hence low severity.
+
+* Suggested direction
+  Add an =Unknown(String)= (or =#[serde(other)] Unknown=) variant per enum,
+  map it to the namespace default after parsing, and emit a
+  =ParseWarning::UnknownCapabilityValue { field, value }=. For enums with no
+  defined default (=conversation_unit=, =body_format=,
+  =recommended_inbound_transport=), the spec should name the default or say
+  the manifest is refused.
+
+* Related
+  - [[file:../specs/Agent-Messaging-and-Presence-Adapters.md][Agent-Messaging-and-Presence-Adapters.md]] § 7, § 7.1, § 12.2.
+  - [[file:../milestones/AMPA-v1.1.milestones.org][AMPA-v1.1.milestones.org]] E.1 (parser), E.4b (discovery loader).
+
+* Confirmation
+  Not yet confirmed. A test in =crates/ah-ampa-manifest/tests/parse_manifests.rs=:
+  take the §8.1 Slack example, set ="expected_volume": "burst"=, and call
+  =AdapterManifest::parse_json_str=. Assert it returns =Ok=, with
+  =capabilities.expected_volume == ExpectedVolume::ModerateSupport= and a
+  warning naming =expected_volume=. Today it returns =Err= (unknown variant).
+  A second case for =adapter_class: "hybrid_ui"= → =ApiNative=. Exact
+  assertions; platform independent.

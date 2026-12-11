@@ -1,0 +1,68 @@
+#+TITLE: Feedback content with an unlisted extension (a font, an .ico, a .wasm) is refused with 415 instead of served as application/octet-stream
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/handlers/feedback.rs, specs/Agent-Feedback.md, specs/REST-Service/API.md
+  :kind: divergence
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Feedback.md vs crates/ah-rest-server/src/handlers/feedback.rs
+  :END:
+
+* Observed
+  Spec, =specs/Agent-Feedback.md= § "Security and abuse" (lines 1393-1395@0abed1535a):
+
+  #+begin_quote
+  - **MIME enforcement.** The server determines `Content-Type` from a
+    trusted extension table when serving, not from the agent's upload
+    request. Unknown extensions are served as `application/octet-stream`.
+  #+end_quote
+
+  § "Content directory" (line 589) puts "Images, videos, fonts, CSS, JS"
+  under =assets/=. =specs/REST-Service/API.md= § Feedback content (lines
+  5786-5790@0abed1535a) agrees: "others default to `application/octet-stream`".
+
+  Code, =crates/ah-rest-server/src/handlers/feedback.rs=,
+  =feedback_content_type= (lines 320-349@0abed1535a): a path with no
+  extension, or one outside html/htm, js/mjs, css, json, txt, csv, png,
+  jpg/jpeg, gif, webp, svg, mp4, webm, is an error,
+  =ServerError::UnsupportedMediaType("Feedback content extension '.{ext}' is not allowed")=.
+  It is called before every write and read: =put_feedback_content= (line
+  1827), =serve_feedback_content_path= (line 1799), the remote and relayed
+  serving paths (lines 536, 602) and the listing (=content_file_metadata=,
+  line 719). So an agent's =assets/inter.woff2=, =favicon.ico=, =chart.wasm=
+  or =data/README.md= is refused on upload, and a filesystem-direct file of
+  that kind is refused when served and makes the listing fail.
+
+* Expected
+  § "Security and abuse": unknown extensions are served as
+  =application/octet-stream= (with the same CSP and =nosniff=), and fonts are
+  usable from =assets/=.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read
+  =feedback_content_type= and its callers in =handlers/feedback.rs=, and the
+  two spec passages. Unchanged at the GitHub tip f358c1fb7f. No issue or
+  milestone mentions it (=rg -il 'octet-stream' issues milestones= finds
+  nothing about feedback).
+
+* Suggested direction
+  Either serve unknown extensions as =application/octet-stream= (as both
+  specs say; =nosniff= and the CSP already keep the browser from executing
+  them) and add font types (=woff=, =woff2=, =ttf=, =otf=) to the table, or,
+  if refusing is the intended hardening, change both specs to state the
+  allow-list and the =415=, and drop "fonts" from the content-directory
+  example.
+
+* Related
+  - [[file:../specs/Agent-Feedback.md][Agent-Feedback.md]] § "Security and abuse", § "Content directory".
+  - [[file:../specs/REST-Service/API.md][REST-Service/API.md]] § Feedback content upload.
+
+* Confirmation
+  Not yet confirmed. A REST server test (=crates/ah-rest-server/tests/=):
+  create a =custom_form= request, =PUT .../content/assets/inter.woff2= with
+  some bytes; assert =200=, and that =GET= of it answers =200= with
+  =Content-Type: application/octet-stream= (or =font/woff2= if fonts join the
+  table) and the feedback CSP. Today the PUT answers =415=. Exact status and
+  header comparison; platform independent.

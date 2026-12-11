@@ -1,0 +1,103 @@
+#+TITLE: Feedback content is never sealed: there is no staged request or publish route, and content can be changed after the request is delivered or answered
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/handlers/feedback.rs, crates/ah-rest-server/src/server.rs, crates/ah-rest-api-contract/src/types.rs, specs/Agent-Feedback.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Feedback.md vs crates/ah-rest-server/src/handlers/feedback.rs
+  :END:
+
+* Observed
+  Spec, =specs/Agent-Feedback.md= § "2. Upload content files (optional,
+  remote agents)" (lines 1207-1217@0abed1535a), with no "proposed" marker:
+
+  #+begin_quote
+  **Content is sealed when the request is published.** A request created with
+  `"staged": true` is neither delivered nor answerable until
+  `POST /api/v1/tasks/{tid}/feedback/{fid}/publish`; its content can be uploaded
+  and deleted only while it is staged. [...] Publishing records a manifest of the content (each path with its
+  SHA-256, and a digest over the manifest), then delivers the request. From then
+  on `PUT` and `DELETE` of its content are refused with `409`
+  `feedback_content_sealed`, and the server serves only files that match the
+  manifest, so content changed on disk in filesystem-direct mode is refused, not
+  shown. A response records the manifest digest it answered.
+  #+end_quote
+
+  The same section's SDK steps depend on it (§ "Both SDKs share these
+  behaviors", items 1-2, lines 1367-1372: create staged, upload, then
+  =POST .../publish=), and § "Persistence and audit" (line 1422) shows the
+  Feedback Log naming "(manifest sha256:…)". The text was added by f41d6af30a
+  (2026-12-04, "docs(agent-feedback): publish a request after its content,
+  and seal the content"), whose message records that =put_feedback_content=
+  and =delete_feedback_content= "check none" of the request's status.
+
+  Code at 0abed1535a:
+  - Routes (=crates/ah-rest-server/src/server.rs= lines 1943-1990): POST/GET
+    =/tasks/:id/feedback=, GET/DELETE =/tasks/:id/feedback/:fid=, =respond=,
+    =exploration=, and GET/PUT/DELETE =content=. There is no =.../publish= route.
+  - =CreateFeedbackRequest= (=crates/ah-rest-api-contract/src/types.rs=) has
+    no =staged= field (=rg -n staged crates/ah-rest-api-contract/src/types.rs=
+    finds only unrelated plugin text), so every request is delivered at
+    creation (=create_task_feedback= calls =feedback_channels::deliver=
+    right after the insert, =handlers/feedback.rs= line 950).
+  - =put_feedback_content= (=handlers/feedback.rs= line 1817) and
+    =delete_feedback_content= (line 1887) read the request only to find its
+    content root (=feedback_content_root=) and never look at its status: a
+    pending, answered, withdrawn or expired request's files can be replaced
+    or deleted at any time.
+  - No manifest, digest or =feedback_content_sealed= error exists
+    (=rg -n 'feedback_content_sealed|manifest' crates/ah-rest-server/src/handlers/feedback.rs=
+    finds nothing); files are served from disk as they are now
+    (=serve_feedback_content_path=), and a response records no digest.
+
+  Consequence: the delivery announced on the originating channel can open a
+  form whose files are still being uploaded, and an answer (for example an
+  approval of a preview) is not tied to the content the person actually saw,
+  since the agent can change it afterwards.
+
+* Expected
+  As quoted: staged creation, =POST .../publish= recording a manifest and
+  then delivering, =409 feedback_content_sealed= for PUT/DELETE after
+  publication, serving only manifest-matching files, and the response
+  recording the manifest digest.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read the spec
+  sections above, =crates/ah-rest-server/src/server.rs= (feedback routes),
+  =crates/ah-rest-server/src/handlers/feedback.rs= (=create_task_feedback=,
+  =put_feedback_content=, =delete_feedback_content=, =serve_feedback_content_path=),
+  and =git show --stat f41d6af30a=. Searched =rg -n 'feedback_content_sealed|content is sealed|"staged"|feedback/\{fid\}/publish' .=
+  (spec only), =milestones/= and =issues/= (and the deleted-issue file names)
+  for sealing/staged/publish: no milestone or issue records it. Unchanged at
+  the GitHub tip f358c1fb7f.
+
+* Suggested direction
+  Either build it (a =staged= flag, a publish handler that hashes the
+  content into a manifest stored on the row and then calls =deliver=, a
+  status check in PUT/DELETE, a manifest check when serving, the digest on
+  the response row), or mark the paragraph and the SDK steps "☐ proposed,
+  not built" until a milestone plans it. The first closes a real integrity
+  gap; the second only stops the spec from claiming it.
+
+* Related
+  - [[file:../specs/Agent-Feedback.md][Agent-Feedback.md]] § "2. Upload content files", § "Both SDKs share these behaviors", § "Persistence and audit".
+  - =issues/2026-11-28-agent-authored-feedback-html-can-submit-a-response-recorded-as-the-viewing-users-answer.org= (another way the recorded answer can differ from what a person approved; different mechanism).
+  - The SDK side: =2026-12-10-the-sdk-feedback-ask-queues-the-request-and-returns-instead-of-uploading-publishing-and-waiting.org= (this audit).
+
+* Confirmation
+  Not yet confirmed. REST server tests in =crates/ah-rest-server/tests/=
+  (in-process server, sqlite, a task with a recorded origin):
+  1. =POST .../feedback= with ={"type":"custom_form","question":"q","staged":true}=;
+     assert the request is not delivered (=delivery= absent / no channel
+     send) and =POST .../respond= is refused. Today =staged= is ignored and the
+     request is delivered.
+  2. =PUT .../content/index.html=, then =POST .../publish=; assert =200= and a
+     delivery. Today the route does not exist (=404/405=).
+  3. After publishing, =PUT .../content/index.html= again; assert =409= with
+     =feedback_content_sealed=. Today =200=.
+  4. Answer the request; assert the stored response carries the manifest
+     digest. Today none.
+  Exact status codes and error codes. Platform independent.
