@@ -1391,3 +1391,261 @@ fn test_half_a_core_with_system_calls_stays_undecided() {
     assert_eq!(classification.category, BlockedCategory::Unknown, "{log}");
     assert!(classification.confidence <= 0.4, "{log}");
 }
+
+/// A level after L1 that is confident about a network question still ends
+/// the ladder: escalation stops once any level reaches the early-stop
+/// confidence (the module documentation; `specs/Agent-Anti-Halting.md`
+/// § "Implementation: `HangDiagnosticEngine`"), so a 95% `WaitingForEvent`
+/// at L2 leaves L3 unrun and says why.
+#[test]
+fn test_a_confident_l2_reading_ends_the_ladder_before_l3() {
+    let mut log = TestLog::new("test_a_confident_l2_reading_ends_the_ladder_before_l3");
+    let backend = MockBackend::new()
+        .with_process(ROOT, 1, "cmd")
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L0,
+            finding(BlockedCategory::Unknown, 0.3),
+            Duration::ZERO,
+        )
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L1,
+            finding(BlockedCategory::WaitingForEvent, 0.5),
+            Duration::ZERO,
+        )
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L2,
+            finding(BlockedCategory::WaitingForEvent, 0.95),
+            Duration::ZERO,
+        )
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L3,
+            finding(BlockedCategory::Network, 0.99),
+            Duration::ZERO,
+        );
+    let (engine, backend) = build_engine(backend, EngineConfig::default());
+    let (outcome, _) = run(
+        &engine,
+        &DiagnosisRequest::new(ROOT).with_progress_aware(false),
+    );
+    let outcome = outcome.expect("diagnosis");
+    log.line(format!("{:?}\n{:#?}", backend.calls(), outcome.bundle));
+
+    assert_eq!(
+        backend.calls(),
+        vec![
+            (ROOT, DiagnosticLevel::L0),
+            (ROOT, DiagnosticLevel::L1),
+            (ROOT, DiagnosticLevel::L2),
+        ],
+        "L3 must not run after a confident L2: {log}"
+    );
+    assert_eq!(
+        outcome.bundle.classification.category,
+        BlockedCategory::WaitingForEvent,
+        "{log}"
+    );
+    assert_eq!(
+        outcome.bundle.diagnostic_level,
+        DiagnosticLevel::L2,
+        "{log}"
+    );
+    let skipped_because = format!("skipped: 95% confident at {}", DiagnosticLevel::L2);
+    assert!(
+        outcome
+            .bundle
+            .levels
+            .iter()
+            .any(|record| record.level == DiagnosticLevel::L3 && record.outcome == skipped_because),
+        "{log}"
+    );
+}
+
+/// L0 looks at the processes of the tree within its own budget: once that
+/// is spent it inspects no further process, and the bundle says how many it
+/// reached (L0 ≤ 200 ms, `specs/Agent-Anti-Halting.md` § "Diagnostic
+/// Escalation Ladder").
+///
+/// Every process's L0 is scripted to outlast the 50 ms budget, so the first
+/// one inspected spends all of it whichever process that is; the check does
+/// not depend on how fast the host runs.
+#[test]
+fn test_l0_stops_walking_the_tree_once_its_budget_is_spent() {
+    let mut log = TestLog::new("test_l0_stops_walking_the_tree_once_its_budget_is_spent");
+    let slow = Duration::from_secs(5);
+    let backend = MockBackend::new()
+        .with_process(ROOT, 1, "make")
+        .with_process(CHILD, ROOT, "cc")
+        .with_process(CHILD + 1, ROOT, "cc")
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L0,
+            finding(BlockedCategory::Unknown, 0.3),
+            slow,
+        )
+        .with_level(
+            CHILD,
+            DiagnosticLevel::L0,
+            finding(BlockedCategory::Unknown, 0.3),
+            slow,
+        )
+        .with_level(
+            CHILD + 1,
+            DiagnosticLevel::L0,
+            finding(BlockedCategory::Unknown, 0.3),
+            slow,
+        );
+    let config = EngineConfig::default()
+        .with_level_budget(DiagnosticLevel::L0, Duration::from_millis(50))
+        .with_max_level(DiagnosticLevel::L0);
+    let (engine, backend) = build_engine(backend, config);
+    let (outcome, _) = run(
+        &engine,
+        &DiagnosisRequest::new(ROOT).with_progress_aware(false),
+    );
+    let outcome = outcome.expect("diagnosis");
+    log.line(format!("{:?}\n{:#?}", backend.calls(), outcome.bundle));
+
+    let l0_calls = backend
+        .calls()
+        .iter()
+        .filter(|(_, level)| *level == DiagnosticLevel::L0)
+        .count();
+    assert_eq!(l0_calls, 1, "{log}");
+    assert!(
+        outcome
+            .bundle
+            .degradation_reasons
+            .iter()
+            .any(|reason| reason == "L0 budget exhausted after 1 of 3 processes of the tree"),
+        "{log}"
+    );
+}
+
+/// L0 classifies at most `max_tree_processes` processes of a large tree,
+/// and the bundle says it saw only part of the tree.
+#[test]
+fn test_l0_considers_at_most_the_configured_number_of_processes() {
+    let mut log = TestLog::new("test_l0_considers_at_most_the_configured_number_of_processes");
+    let backend = MockBackend::new()
+        .with_process(ROOT, 1, "make")
+        .with_process(CHILD, ROOT, "cc")
+        .with_process(CHILD + 1, ROOT, "cc")
+        .with_process(CHILD + 2, ROOT, "cc");
+    let config = EngineConfig {
+        max_tree_processes: 2,
+        ..EngineConfig::default()
+    }
+    .with_max_level(DiagnosticLevel::L0);
+    let (engine, backend) = build_engine(backend, config);
+    let (outcome, _) = run(
+        &engine,
+        &DiagnosisRequest::new(ROOT).with_progress_aware(false),
+    );
+    let outcome = outcome.expect("diagnosis");
+    log.line(format!("{:?}\n{:#?}", backend.calls(), outcome.bundle));
+
+    let l0_calls = backend
+        .calls()
+        .iter()
+        .filter(|(_, level)| *level == DiagnosticLevel::L0)
+        .count();
+    assert_eq!(l0_calls, 2, "{log}");
+    assert!(outcome.bundle.degraded, "{log}");
+    assert!(
+        outcome
+            .bundle
+            .degradation_reasons
+            .iter()
+            .any(|reason| reason == "L0 considered 2 of the tree's 4 processes"),
+        "{log}"
+    );
+}
+
+/// The bundle says the diagnosis budget ran out only when it did: a ladder
+/// that climbed every level well within its 5 s cap and still concluded
+/// nothing confident is a complete diagnosis, not a truncated one.
+#[test]
+fn test_an_unsure_ladder_within_its_budget_does_not_report_running_out() {
+    let mut log =
+        TestLog::new("test_an_unsure_ladder_within_its_budget_does_not_report_running_out");
+    let backend = MockBackend::new()
+        .with_process(ROOT, 1, "cmd")
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L0,
+            finding(BlockedCategory::Unknown, 0.3),
+            Duration::ZERO,
+        )
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L1,
+            finding(BlockedCategory::WaitingForEvent, 0.5),
+            Duration::ZERO,
+        )
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L3,
+            finding(BlockedCategory::Network, 0.6),
+            Duration::ZERO,
+        );
+    let (engine, backend) = build_engine(backend, EngineConfig::default());
+    let (outcome, _) = run(
+        &engine,
+        &DiagnosisRequest::new(ROOT).with_progress_aware(false),
+    );
+    let outcome = outcome.expect("diagnosis");
+    log.line(format!("{:?}\n{:#?}", backend.calls(), outcome.bundle));
+
+    assert_eq!(outcome.verdict, Verdict::Stalled, "{log}");
+    assert_eq!(
+        outcome.bundle.diagnostic_level,
+        DiagnosticLevel::L3,
+        "{log}"
+    );
+    assert!(outcome.bundle.classification.confidence < 0.9, "{log}");
+    assert!(
+        !outcome
+            .bundle
+            .degradation_reasons
+            .iter()
+            .any(|reason| reason.contains("diagnosis budget ran out")),
+        "{log}"
+    );
+}
+
+/// `capture_network = false` (`EngineConfig::with_capture_network`) keeps
+/// L3 from inspecting sockets at all: the ladder stops before it and the
+/// bundle records why, however much the reading is a network question.
+#[test]
+fn test_disabling_network_capture_skips_l3() {
+    let mut log = TestLog::new("test_disabling_network_capture_skips_l3");
+    let backend = MockBackend::new().with_process(ROOT, 1, "cmd").with_level(
+        ROOT,
+        DiagnosticLevel::L2,
+        finding(BlockedCategory::Network, 0.5),
+        Duration::ZERO,
+    );
+    let config = EngineConfig::default().with_capture_network(false);
+    assert!(!config.capture_network);
+    let (engine, backend) = build_engine(backend, config);
+    let (outcome, _) = run(
+        &engine,
+        &DiagnosisRequest::new(ROOT).with_progress_aware(false),
+    );
+    let outcome = outcome.expect("diagnosis");
+    log.line(format!("{:?}\n{:#?}", backend.calls(), outcome.bundle));
+
+    assert!(
+        !backend.calls().contains(&(ROOT, DiagnosticLevel::L3)),
+        "{log}"
+    );
+    assert!(
+        outcome.bundle.levels.iter().any(|record| record.level == DiagnosticLevel::L3
+            && record.outcome == "skipped: network capture is disabled"),
+        "{log}"
+    );
+}

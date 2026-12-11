@@ -233,4 +233,20 @@ mod tests {
         );
         assert!(classify_network(&NetworkDiagnostics::empty()).is_none());
     }
+
+    /// `LevelFindings::degraded` is a level that could not run: it carries
+    /// the reason (which the engine copies into the bundle's degradation
+    /// reasons) and no reading of its own.
+    #[test]
+    fn findings_of_a_level_that_could_not_run_carry_only_the_reason() {
+        let findings = LevelFindings::degraded("L2 unavailable: stack sampler refused");
+        assert_eq!(
+            findings.degraded,
+            vec!["L2 unavailable: stack sampler refused".to_string()]
+        );
+        assert!(findings.classification.is_none());
+        assert!(findings.stacks.is_none());
+        assert!(findings.network.is_none());
+        assert!(!findings.active);
+    }
 }
