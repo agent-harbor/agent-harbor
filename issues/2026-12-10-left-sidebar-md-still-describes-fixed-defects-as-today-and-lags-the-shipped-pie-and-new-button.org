@@ -1,0 +1,101 @@
+#+TITLE: left-sidebar.md still describes fixed defects as "today" and lags the shipped pie track and + New button
+# cspell:ignore oklab
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =specs/Design-System/WebUI/left-sidebar.md=, =specs/WebUI-PRD.md= (WHOME-AREQ2), =webui/app/src/components/sidebar/WorkspaceSidebar.tsx=, =webui/shared/src/components/task-details/ProgressDot.tsx= (=PROGRESS_DOT_TRACK=), =webui/app/src/components/fleet-pulse/FleetPulseStrip.tsx=
+  :spec: =specs/Design-System/WebUI/left-sidebar.md= LSB-7, 8, 9, 13, 15, 18, 26, 27, 35, 37, 44, 46 (and WHOME-AREQ2 in =specs/WebUI-PRD.md=)
+  :kind: stale
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  Each item can be ticked off on its own.
+
+  Severity: low. Spec text only, plus one cosmetic delta; a reviewer reading
+  the brief is told that fixed defects still fail.
+
+** Stale "today" notes: the defect they describe is fixed
+  - [ ] LSB-7 (=left-sidebar.md:164-165@70a2eb2cae=): "Today they are 10 px bold =--text-muted= (2.59:1 dark)
+    ... Fails." The group headings now use the shared =SIDEBAR_HEADING= =text-xs font-semibold uppercase
+    tracking-wide text-secondary= (=webui/app/src/components/sidebar/sidebar-heading.ts:10@70a2eb2cae=,
+    =GroupHeading= at =WorkspaceSidebar.tsx:330-331=).
+  - [ ] LSB-8 (=:167=): "(today "Active branches")". The heading reads "Active Branches"
+    (=WorkspaceSidebar.tsx:1065@70a2eb2cae=).
+  - [ ] LSB-9 (=:171=): "(today a 9 px =▶=)". The chevron is =text-[10px]= (=WorkspaceSidebar.tsx:1110=).
+  - [ ] LSB-15 (=:214=): "(today exactly 16 × 16, fails)". The count is a =h-6 min-w-6= (24 px) button
+    (=WorkspaceSidebar.tsx:272=).
+  - [ ] LSB-18 (=:225-227=): "today =opacity-50= makes their titles 2.85:1". Settled rows use
+    =[&_[data-row-title]]:text-muted= (=WorkspaceSidebar.tsx:564=); there is no =opacity-50= in the file.
+  - [ ] LSB-26 (=:267-268=): "not =red-300= on =red-500/10=". The banner uses =NOTICE_ERROR= =border-status-error/60
+    bg-status-error/[0.08]= (=WorkspaceSidebar.tsx:309=).
+  - [ ] LSB-27 (=:272-273=): "(today a bare =×= in =px-1=)". Dismiss is =btn btn-ghost btn-sm w-6= with
+    =aria-label="Dismiss"= (=WorkspaceSidebar.tsx:1004-1006=).
+  - [ ] LSB-35 (=:311-312=): "Today the sidebar opens it unanchored". It passes =anchor={progressAnchor()}=
+    (=WorkspaceSidebar.tsx:1147=).
+  - [ ] LSB-37 (=:318-320=): "(today 7–8 px role labels ... fail)" and the =gray-*=, =cyan-400=, =yellow-400=
+    list. =SessionGraph.tsx= at the tip has only =text-[11px]=, a "Viewing" label and no palette classes.
+  - [ ] LSB-44 (=:368-375=): the list of =red-300=, =emerald-*=, =amber-300/80=, =white/[0.05]= ... to migrate,
+    and "the dark =--text-muted= #475c85 fails at 2.59:1". None of those classes is left in the sidebar,
+    and dark =--text-muted= is =#8190b5= (=webui/app/src/app.css:270@70a2eb2cae=).
+  - [ ] LSB-46 (=:388=): "(today a 1 px =brand/50= ring, too faint)". Rows use =focus-ring-after=
+    (=WorkspaceSidebar.tsx:198=).
+
+** The spec lags a deliberate change
+  - [ ] LSB-13 pie track. Spec (=left-sidebar.md:193-198@70a2eb2cae=): the ring's "colour is the state's status
+    token ... and the progress is an arc of a subtly different shade of the same hue". TOP-12
+    (=specs/Design-System/WebUI/top-bar.md:330-335@70a2eb2cae=) repeats it. Code: once a row has progress,
+    the track is =PROGRESS_DOT_TRACK= = =color-mix(in oklab, var(--border-interactive) 85%, var(--text-primary))=
+    (=ProgressDot.tsx:101-107@70a2eb2cae=, drawn at =:219-229=); only the done arc is in the state colour
+    (=:230-244=). So a running, waiting or failed branch at 0 % shows the same grey ring as an idle one.
+    Commit =324442219= (2026-11-24) made this change for LSB-44's ≥ 3:1 ("pie tracks and hollow rings are
+    >= 3:1 in both themes"). The =ProgressDot.tsx:14-15= docstring still says "over a faint track of the
+    same hue". Fix the spec (and the docstring), or tint the track with the state hue at ≥ 3:1.
+
+** A contradiction with the PRD
+  - [ ] WHOME-AREQ2 (=specs/WebUI-PRD.md:312-314@70a2eb2cae=): "1. *Manager conversations*: a *New
+    Conversation* entry, capitalized so ..., heads the group". left-sidebar.md LSB-1/LSB-2
+    (=left-sidebar.md:102-111, 135-142@70a2eb2cae=) moved + New into the top row beside the fleet pulse strip
+    (operator, 2026-11-24, FBAL-AREQ11). The code follows the brief: heading "Conversations"
+    (=WorkspaceSidebar.tsx:1038=) and a "New" button in the top row
+    (=FleetPulseStrip.tsx:412-414@70a2eb2cae=). WHOME-AREQ2 should be amended to match.
+
+** A small code delta
+  - [ ] LSB-15 / LSB-42 count numeral. Spec (=left-sidebar.md:213=, and the table at =:356=): "Count, relative
+    date | 10–11 px mono". Code: =text-[11px] leading-none font-semibold tabular-nums= in the sans face
+    (=WorkspaceSidebar.tsx:284@70a2eb2cae=). Either add =font-mono= or drop "mono" from the spec.
+
+* Expected
+
+  The brief states only what is still true, so a reviewer can trust its "Fails" marks. Each stale note
+  above is deleted or turned into a dated "fixed" note. LSB-13 and TOP-12 describe the shipped track.
+  WHOME-AREQ2 agrees with LSB-1/LSB-2 on where New Conversation sits.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  Read =left-sidebar.md=, =WebUI-PRD.md=, =WorkspaceSidebar.tsx=, =sidebar-heading.ts=, =ProgressDot.tsx=,
+  =SessionGraph.tsx= and =FleetPulseStrip.tsx= at =70a2eb2cae=; =git log -1 324442219=. Inferred from source,
+  not exercised.
+
+* Related
+
+  - =issues/2026-12-10-a-running-row-with-progress-in-the-left-sidebar-does-not-pulse.org= (session ah-ds-a)
+    covers the other half of LSB-13: the pulse.
+  - =specs/Design-System/WebUI/spec-audit.md:93-96@70a2eb2cae= already records the heading-name mismatch
+    ("Manager conversations" vs "Conversations"); the New Conversation move is not recorded there.
+  - Other left-sidebar.md contradictions are filed by session ah-ds-a: the header rule (LSB-1/52), the
+    selection bar (LSB-50/20), LSB-12 vs WSID, the removed mock-banner capture, and LSB-46's 2 px ring.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea for the pie: render =ProgressDot tone="failed" fraction={0}= and =tone="idle" fraction={0}=; today
+  both draw only =progress-dot-track= in the same colour.

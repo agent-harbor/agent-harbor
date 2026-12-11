@@ -1,0 +1,72 @@
+#+TITLE: An inject-mid-turn (Codex) session is not counted as having an active notification channel, so an agent's message to it is typed as a turn instead of riding the channel
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Notification-Channel.md, crates/ah-notification-routing/src/agent_session_channel.rs, crates/ah-rest-server/src/session_delivery.rs
+  :kind: divergence
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Notification-Channel.md vs ah-notification-routing agent_session_channel
+  :END:
+
+* Observed
+  =specs/Agent-Notification-Channel.md= ANC-AREQ7, line 213@0abed1535a: "A session has an
+  active channel when its own =ah agent notifications= is attached [...] or when its
+  launch resolved the =native-hook= tier with a verified hook, =inject-mid-turn= or
+  =proxy-inject= (§ "Tiers"). TUI injection (=inject-next-turn=) is not an active
+  channel". At 0abed1535a the backstop bullet that followed said: "Only the session's
+  own =ah agent notifications= and TUI injection start a turn by themselves". At
+  f358c1fb7f that bullet is replaced by "Every channel has an idle backstop" (amendment
+  approved 2026-12-10), whose backstop is TUI injection typing the event. Either way
+  =inject-mid-turn= is TUI injection itself (§ "TUI injection (=inject-next-turn=,
+  =inject-mid-turn=)"), so it reaches an idle agent with no separate backstop.
+
+  =crates/ah-notification-routing/src/agent_session_channel.rs=,
+  =session_has_active_channel= (line 49@0abed1535a), returns only
+  =MonitorPresence::attached=. Its module docs (lines 11-23) leave out every launch tier
+  and say: "=inject-next-turn= and =inject-mid-turn= are TUI injection, which types into
+  the terminal like the fallback itself." =crates/ah-rest-server/src/session_delivery.rs=
+  (lines 1009-1050) routes a message onto the channel only when this function returns
+  true. Otherwise it types the message at the next turn boundary with the agent tag.
+
+  So a message from a peer session to a Codex session on =inject-mid-turn= with no
+  monitor attached does not travel as a =session.messaged= event steered into the
+  running turn. It is typed at the next turn boundary as a prompt that opens with
+  =[agent message from … via Agent Harbor, not typed by the operator]=.
+
+* Expected
+  ANC-AREQ7: an =inject-mid-turn= launch is an active channel, so a message from an
+  agent or the substrate "is delivered on that channel". It needs no backstop, since
+  TUI injection starts a turn by itself.
+
+* Evidence
+  Inferred from reading the code at 0abed1535a; nothing was run. Read: ANC-AREQ7 (lines
+  172-357), =agent_session_channel.rs= (whole module), =session_delivery.rs= lines
+  1000-1052, and M16 in =milestones/2026-09-26-Agent-Notification-Channel.milestones.org=
+  (which covers only =native-hook= and =proxy-inject=).
+  Re-checked at f358c1fb7f: still present. =agent_session_channel.rs= and =session_delivery.rs=
+  are unchanged; ANC-AREQ7's active-channel bullet is at line 219 of the tip and still lists
+  =inject-mid-turn=; the backstop bullet was rewritten (see Observed). M16 at the tip ("An idle
+  agent receives its message on every channel", planned) names =native-hook=, =proxy-inject= and
+  an attached =ah agent notifications=, still not =inject-mid-turn=.
+
+* Suggested direction
+  Either count a launch whose recorded tier is =inject-mid-turn= in
+  =session_has_active_channel=, or amend ANC-AREQ7 to drop =inject-mid-turn= from the
+  list, if typing at the boundary is the intended behaviour. The code comment argues
+  for the second. The spec states the first.
+
+* Related
+  - issues/2026-12-08-a-message-routed-to-a-native-hook-or-proxy-inject-channel-never-reaches-an-agent-idle-at-its-prompt.org
+    and milestone M16 (planned). These cover leaving =native-hook= and =proxy-inject=
+    out of the predicate until a backstop exists. They do not cover =inject-mid-turn=,
+    which needs no backstop.
+
+* Confirmation
+  Not yet confirmed. Test in =crates/ah-notification-routing/tests/agent_session_channel.rs=,
+  all platforms: record a session whose launch resolved =inject-mid-turn= (TUI injection
+  reader armed, no monitor presence), and call =session_has_active_channel=. Expected per
+  ANC-AREQ7: =true=. Actual: =false=. End-to-end variant in
+  =crates/ah-rest-server/tests/session_sender.rs=: an authenticated session's message to
+  that session should produce one =session.messaged= event and no tagged typed turn.

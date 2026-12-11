@@ -1,0 +1,52 @@
+#+TITLE: =ah agent followers accept-connections= is documented but not implemented
+# cspell:ignore unrecognised
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =crates/ah-cli/src/agent/followers.rs= (=FollowersCommands=)
+  :spec: =specs/CLI/server.md= § ah agent followers accept-connections, lines 3587-3598 @0abed1535a
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =FollowersCommands= (=crates/ah-cli/src/agent/followers.rs:78@0abed1535a=)
+  has =run=, =sync-fence=, =list= and =slurp=; there is no
+  =accept-connections= subcommand, and no =--session= / =--hosts= handshake
+  anywhere in =ah-cli=. The only code mention is the allowlist
+  =DOCUMENTED_BUT_UNIMPLEMENTED= in =crates/ah-cli/tests/cli_doc_flag_parity.rs:549=,
+  which exempts it from the spec-heading parity test.
+
+* Expected
+
+  =specs/CLI/server.md:3587-3598@0abed1535a=:
+  =ah agent followers accept-connections --session <ID> [OPTIONS]= —
+  "Initiate and wait for follower acknowledgements; prints per-host status",
+  with =--hosts <list>= and =--timeout <sec>=. The section carries no
+  Provisional/planned marker.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run. Line references given
+  @0abed1535a are unchanged at 70a2eb2cae.
+
+  =grep -rni 'accept-connections\|accept_connections\|AcceptConnections' crates specs issues milestones=
+  finds only the spec and the test allowlist (code reading; not run).
+
+* Related
+
+  - =crates/ah-cli/tests/cli_doc_flag_parity.rs= =DOCUMENTED_BUT_UNIMPLEMENTED=
+    (tracks the gap in a test, not in an issue or milestone).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah agent followers accept-connections --session x= fails with an
+  unrecognised-subcommand error. Either implement it or mark the section
+  Provisional like =ah agent relay tail=.

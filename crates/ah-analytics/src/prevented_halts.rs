@@ -645,7 +645,9 @@ impl PreventedHaltsDerivation {
                 match e.kind {
                     AwaitingInputKind::QuestionPending => leaf::MANAGER_ANSWER,
                     AwaitingInputKind::TurnEnded => leaf::MANAGER_CONTINUE,
-                    AwaitingInputKind::Unknown => return None,
+                    // A resume after credential rotation is not a Manager's
+                    // answer or continue.
+                    AwaitingInputKind::Unknown | AwaitingInputKind::LoginExpired => return None,
                 },
             ),
             _ => return None,

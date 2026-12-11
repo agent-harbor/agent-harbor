@@ -1,0 +1,95 @@
+#+TITLE: =ah executor provision --enroll= runs =ah agent enroll --identity insecure=, which clap refuses, in the background, then reports the machine enrolled
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/executor/provision.rs= (=enroll_executor=)
+  :spec: =specs/CLI/executor.md= § "ah executor provision", =--enroll= / step 5 "Optionally enroll the machine as an executor"
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =enroll_executor= (crates/ah-cli/src/executor/provision.rs:968-1014@0abed1535a)
+  starts the enrollment on the remote host as:
+
+  #+begin_src rust
+  let enroll_cmd = format!(
+      "nohup ah agent enroll --remote-server '{}' --identity insecure > /tmp/ah-enroll.log 2>&1 &",
+      access_point_url
+  );
+  #+end_src
+
+  =--identity= is the =IdentityProvider= value enum
+  (crates/ah-cli/src/agent/enroll.rs:75-101@0abed1535a), whose values are
+  =spiffe=, =files=, =vault= and =exec=; there is no =insecure= value or
+  alias. The remote =ah agent enroll= therefore exits at argument parsing.
+  Because it is backgrounded with =nohup … &=, that failure is invisible to
+  the shell's exit status, and the function then checks:
+
+  #+begin_src rust
+  let verify_result = transport.exec("sleep 2 && pgrep -f 'ah agent enroll' > /dev/null 2>&1");
+  #+end_src
+
+  When that succeeds it prints "Executor enrolled and daemon running on remote
+  host"; when it fails it only warns and still returns =Ok(())=. Either way
+  =provision= continues and ends with "Provisioning complete." The =pgrep -f=
+  pattern also occurs in the command line of the remote shell running the
+  check (=sh -c "sleep 2 && pgrep -f 'ah agent enroll' …"=), so it is likely
+  to match that shell and report a running daemon that is not there.
+
+  Even with a valid identity, =ah agent enroll= is a hidden, deprecated
+  command (crates/ah-cli/src/lib.rs:876-878@0abed1535a, "Use `ah executor
+  enroll` instead"), and the current enrollment path is =ah login
+  --bootstrap-token-file= (Executor-Enrollment.md §2.3; the hint in
+  crates/ah-cli/src/executor/discovery.rs:175-180@0abed1535a).
+
+* Expected
+
+  specs/CLI/executor.md:196-205,218-221@0abed1535a:
+
+  #+begin_quote
+  ... and optionally enrolling the
+  machine as an executor with an access point.
+  ...
+  5. Optionally enroll the machine as an executor
+  ...
+  --enroll                    Enroll the machine as an executor after provisioning.
+                              Requires --access-point.
+  #+end_quote
+
+  The machine is enrolled, or the command fails and says so.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading, not run against a remote host.
+  =grep -n '"insecure"\|Insecure' crates/ah-cli/src/agent/enroll.rs= finds
+  nothing. The unit tests use =MockTransport=, which returns a default
+  success for any command (provision.rs =MockTransport::exec=), so they cannot
+  see either failure. milestones/Session-Starting-Points.plan.org M41
+  (=partially_completed=) lists =test_provision_with_enrollment= as =pending=.
+
+* Related
+
+  - milestones/Session-Starting-Points.plan.org M41 "Remote Provisioning Command"
+  - specs/CLI/server.md § "ah executor enroll"
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - On any host with =ah=: =ah agent enroll --remote-server https://x
+    --identity insecure= exits with "invalid value 'insecure' for
+    '--identity'".
+  - Unit test: run =provision= with a mock transport that answers the
+    enrollment command with a parse failure written to the log and answers
+    =pgrep= with failure; =provision= must return an error. Today it returns
+    =Ok(())=.
+  - =ssh host "sleep 2 && pgrep -f 'ah agent enroll' > /dev/null 2>&1"; echo $?=
+    on a host where no enrollment runs; 0 shows the self-match.

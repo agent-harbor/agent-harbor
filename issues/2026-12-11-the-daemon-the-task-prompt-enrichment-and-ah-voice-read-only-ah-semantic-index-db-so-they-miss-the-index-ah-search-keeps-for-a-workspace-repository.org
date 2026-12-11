@@ -1,0 +1,79 @@
+#+TITLE: The daemon's semantic search, the task prompt enrichment and =ah voice= read only =<repo>/.ah/semantic-index.db=, so they never see the index =ah search= keeps for a workspace repository or a configured =db-path=
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/handlers/semantic_search.rs (db_path), crates/ah-rest-server/src/handlers/manager_agent.rs (query_semantic_index), crates/ah-cli/src/voice.rs (run_correct, run_rebuild_dictionary)
+  :spec: =specs/Semantic-Index.md= "Workspace Search", "Keyword-only operation"
+  :severity: medium
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  =ah search= keeps a Reprobuild workspace's indexes in the user cache:
+  =dir.join(index_file_name(&repository.name, &repository.root))= with
+  =dir = default_index_dir()= (crates/ah-cli/src/search.rs:418-426@56b0a9b1b7;
+  =<cache>/agent-harbor/semantic-index=, crates/ah-semantic-index/src/workspace.rs:34-39).
+  Outside a workspace it uses =db-path= (search.rs:415).
+
+  Every other reader hard-codes the legacy location:
+  - =POST /api/v1/semantic-search= and its =status=: =db_path(workspace_path)=
+    is =PathBuf::from(workspace_path).join(".ah").join("semantic-index.db")=
+    (crates/ah-rest-server/src/handlers/semantic_search.rs:71-73@56b0a9b1b7,
+    used at :244 and :314). A missing file answers empty results, no
+    =keyword_only= and =document_count: 0= (:249-257).
+  - The AgentHarbor executor's prompt enrichment ("Step 1: Query semantic index
+    for relevant specs", crates/ah-rest-server/src/handlers/tasks.rs:2282-2289)
+    calls =query_semantic_index=, which opens
+    =Path::new(workspace_path).join(".ah").join("semantic-index.db")= and returns
+    nothing when it is absent (manager_agent.rs:175-180).
+  - =ah voice correct= and =ah voice rebuild-dictionary= open
+    =repo_root.join(".ah/semantic-index.db")= (crates/ah-cli/src/voice.rs:1152,
+    :1180); without it they say "Run 'ah search reindex' first".
+
+  So in a Reprobuild workspace (this repository's own setup), after
+  =ah search reindex=, the daemon search and the task enrichment find no index,
+  and =ah voice rebuild-dictionary= tells the user to run the command they just
+  ran. A =db-path= set in the user's configuration is ignored by all three.
+
+* Expected
+  specs/Semantic-Index.md:345@56b0a9b1b7 ("Workspace Search"): "In a workspace
+  the indexes live in the user cache,
+  =<user cache>/agent-harbor/semantic-index/<repository>-<hash>.db= ... never in
+  the checkouts ...; =db-path= names the index of a search outside a workspace."
+  :323: "=ah search= resolves the section from its repository's layers; the
+  daemon, which serves every repository, from the host's own layers."
+  :391 ("Keyword-only operation"): "The daemon's semantic search responses carry
+  the same reason (=keyword_only=) and the coverage (=vectors=)." :438 makes the
+  vocabulary the input of voice transcription correction.
+
+  specs/REST-Service/API.md:8167 still describes the endpoint as reading
+  =.ah/semantic-index.db=, which contradicts the workspace location above.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading; not run.
+
+* Related
+  - issues/2026-12-10-ah-voice-rebuild-dictionary-only-prints-the-vocabulary-and-rebuilds-nothing.org
+    (audit area cli-c; a ledger name, not in issues/ at 56b0a9b1b7 yet): a
+    different defect of the same command.
+  - milestones/2026-11-24-Semantic-Index-Embeddings.milestones.org SIE6 (the
+    Manager's recall over this index) is planned and would hit the same path.
+  - Searched issues/ and the audit ledger for "semantic-index.db",
+    "semantic-search", "workspace index": nothing on this.
+
+* Confirmation
+  Not yet confirmed. In a Reprobuild workspace: run
+  =ah search reindex=, then =ah voice rebuild-dictionary=. Expected: the
+  vocabulary of the index just built. Actual, from the code: "No semantic index
+  found. Run 'ah search reindex' first." Same setup:
+  =POST /api/v1/semantic-search= with that repository's =workspace_path= returns
+  =results: []= and =document_count: 0=, with no reason. Control: =ah search=
+  in the same workspace finds the indexed documents, and a repository outside
+  a workspace whose index sits at =<repo>/.ah/semantic-index.db= is found by
+  all three readers today, so the failure is the hard-coded path.

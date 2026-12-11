@@ -1,0 +1,87 @@
+#+TITLE: A lazy AgentHarborFS import rejects every file larger than 1 MiB as a hash mismatch, because it checks a flat BLAKE3 of the bytes against a manifest hash that is the chunked-blob root
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/ah-rest-server/src/agentharborfs_snapshots.rs= (=ImportedBranchRuntime::fetch_verified_blob=, =collect_manifest_entries_inner=); =crates/agentharborfs-cas/src/lib.rs= (=DiskBlobStore::write_blob=, =chunked_blob_root=)
+  :spec: =specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md= (§Snapshot Merkle structure, blob node; §Lazy blob fetch, step 3)
+  :kind: divergence
+  :severity: high
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - The source names each file in its manifest by =DiskBlobStore::write_blob(...).hash=
+    (=agentharborfs_snapshots.rs:5088-5096@3ea0520f05=). For content longer than
+    =CHUNK_SIZE= (1 MiB), that hash is the chunked-blob root, i.e. BLAKE3 of the
+    encoded chunk list, not of the bytes
+    (=crates/agentharborfs-cas/src/lib.rs:249-264,174-189,731-745@3ea0520f05=).
+  - The source's blob route returns the reassembled file bytes for that root
+    (=read_blob= → =DiskBlobStore::read_blob=, =lib.rs:285-300=).
+  - The receiver verifies them with a flat hash
+    (=agentharborfs_snapshots.rs:4008-4022@3ea0520f05=):
+    #+begin_src rust
+    let actual = blake3::hash(&bytes).to_hex().to_string();
+    if actual != entry.hash {
+        ... record_error("hash-mismatch", ...); return Err(ServerError::Internal(message));
+    #+end_src
+    For a file over 1 MiB, =actual= (the flat hash) never equals =entry.hash= (the
+    chunked root).
+  - What reaches that check:
+    - =ImportedBranchFs::read= (FUSE) → EIO (=4417-4430=).
+    - =prefetch= propagates the first error (=3846=).
+    - =export_branch_ahr= of an import → =blob_for_hash= → =fetch_verified_blob=
+      (=2270-2272=, =3678-3688=).
+  - Paths that still work, and why the tests are green:
+    - AHR imports compare =write_blob(...).hash= with the carried hash (=2650-2666=),
+      so both sides use the chunked root.
+    - The M30/M39 lazy-import tests (=complete_editor_support_m30_agentharborfs_import.rs=,
+      =tests/ide-e2e/harness/tests/rendezvous.rs=) use no file over 1 MiB. A search for
+      =1024 * 1024=, =MiB= or =CHUNK_SIZE= in them finds nothing.
+
+  Severity: the core cross-machine read path cannot read any file over 1 MiB. A
+  FUSE read returns EIO, =POST .../prefetch= returns 500 as soon as its set
+  holds such a file, and an AHR export of a lazily imported branch fails. This
+  happens whenever the receiver does not already hold the blob, which is the
+  normal cross-machine case and every multi-tenant import.
+
+* Expected
+
+  - =specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md:90@3ea0520f05=: "Files larger
+    than 1 MiB are chunked into 1 MiB pieces ... and hashed as a length-prefixed list of
+    chunk hashes — call this a /chunked-blob/ node."
+  - Line 201: "Daemon verifies the response by recomputing =H(bytes) == hash=". =H= for
+    a chunked blob is the chunked-blob root, so the receiver must recompute that root,
+    e.g. by writing through =DiskBlobStore::write_blob= and comparing its returned hash,
+    as the AHR path already does.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  The spec's per-chunk lazy fetch ("or chunk of a chunked file", line 197) is not
+  implemented either: the receiver fetches whole files and re-reads the whole blob
+  on every FUSE =read= call (=4417-4426=). That is not filed separately.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  In the M30 two-daemon harness, add a 2 MiB file to the source workspace, snapshot
+  it, create a branch, import it on the receiver, and =read= the file through the
+  mount.
+
+  - Today: EIO, with =GET .../branches/<id>/status= showing an error of kind
+    =hash-mismatch= whose =actualHash= is =blake3(file)=.
+  - Expected: the bytes, verified.
+
+  Unit-level: assert
+  =DiskBlobStore::write_blob(&vec![7u8; 2 << 20], Local).hash != blake3::hash(..).to_hex()=,
+  then feed the bytes through =fetch_verified_blob='s check.

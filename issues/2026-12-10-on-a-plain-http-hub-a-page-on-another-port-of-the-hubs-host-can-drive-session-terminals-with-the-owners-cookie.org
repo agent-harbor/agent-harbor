@@ -1,0 +1,158 @@
+#+TITLE: On a plain-HTTP hub, a page on another port of the hub's host can drive session terminals with the owner's cookie
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ f358c1fb7f
+  :area: crates/ah-rest-server/src/data_auth.rs (password_session_admits, cookie_request_is_same_origin), crates/ah-rest-server/src/middleware/tenant.rs (password-session admission), crates/ah-rest-server/src/handlers/sessions.rs (stream_session_terminal), crates/ah-rest-server/src/handlers/novnc_proxy.rs (proxy_websocket)
+  :kind: divergence
+  :severity: medium
+  :class: security
+  :source: tm-ah-webui, threat-model audit, 2026-12-10
+  :spec: specs/Sensitive-Data-Sources.md § Daemon authentication as implemented ("The cookie and other loopback ports"); specs/Self-Hosted-Fleet.md § 3.9 (step 2a, plain-HTTP fallback); specs/Platform-Login-and-Credential-Sync.md (gate matrix: WebSocket =Origin= must match)
+  :actor: whoever controls a web page on another port of the hub's host or IP (another account's service, a dev server an agent started, a compromised sibling service), opened by the signed-in owner
+  :END:
+
+* Observed
+
+  *Where it is live.* A single-user hub with REST auth reached over plain
+  HTTP. That is today's documented deployment: the hub's WebUI is served on
+  plain HTTP on the home LAN, and SHF-AREQ1 (HTTPS) is not met
+  (=specs/Self-Hosted-Fleet.md:768-770=, =:1637-1645=).
+
+  Not live:
+  - over HTTPS, where the browser sends =Sec-Fetch-Site: same-site= and it
+    is refused;
+  - on a loopback daemon reached as =localhost=, which is a trustworthy
+    origin and gets the same header.
+
+  The session terminal is a WebSocket upgrade, which is a =GET=:
+  - Route: =/api/v1/sessions/:id/terminal= (=server.rs:2901-2904=).
+  - The tenant middleware admits a cookie request with no =Authorization=
+    header as the owner when =password_session_admits= is true
+    (=middleware/tenant.rs:326-342@f358c1fb7f=).
+
+  =password_session_admits= (=crates/ah-rest-server/src/data_auth.rs:1061-1089@f358c1fb7f=)
+  admits it because:
+  - =cookie_request_is_same_origin= returns =true= when =Sec-Fetch-Site= is
+    absent (:1135-1140, =None => true=);
+  - =GET= counts as a safe method (:1073), so the =Origin= check of the
+    plain-HTTP fallback, which runs only for changes, is never reached for
+    it (=(safe_method || proven_same_origin) && …=, :1088).
+
+  =stream_session_terminal= (=handlers/sessions.rs:15993-16053=) checks no
+  =Origin= and gives the owner role read-write. The noVNC
+  =proxy_websocket= (=novnc_proxy.rs:658-690=) behaves the same way. Only the
+  handoff view proxy checks =Origin= on its socket
+  (=handoff_view_proxy.rs:224-238=, =:500-515=).
+
+  What the browser does here:
+  - A page at =http://<hub>:<other-port>= is not a potentially trustworthy
+    origin, so it sends no Fetch Metadata.
+  - It is the same site as the hub: ports are ignored, and =ws= matches
+    =http=.
+  - So the =SameSite=Strict= =ah_ui_session= cookie, which has no
+    =__Host-= prefix and is not bound to a port (=webui_session.rs:626-641=),
+    is attached to a WebSocket that page opens to the hub's terminal route.
+
+  Such a page can therefore read and type into the agent's terminal, and the
+  noVNC socket (=/novnc/<id>/websockify=) admits it the same way to the
+  provider sign-in browser.
+
+  How the page learns a session id is not established here. Ids, handles
+  and prefixes of four or more characters are accepted.
+
+  A second, weaker variant: any server on another port of the host receives
+  the cookie whenever the owner visits it, and can present it to every owner
+  route. The specs accept that replay for plain HTTP (below). Their reason
+  was a 12-hour session that ends at restart, but hub web sessions now
+  persist and slide up to 30 days (WSIGN-AREQ3/4,
+  =specs/WebUI-PRD.md:3060-3155=).
+
+  Severity: medium for the in-browser case (it needs content on the hub's
+  host and a signed-in owner); low for the replay variant, which the specs
+  already accept.
+
+* Expected
+
+  =specs/Sensitive-Data-Sources.md:789-802@f358c1fb7f=: a page on another
+  port receives the cookie, but "The daemon refuses the cookie on a request
+  whose =Sec-Fetch-Site= is =same-site= or =cross-site= … That stops such a
+  page from reading through the user's browser." On plain HTTP no header is
+  sent, and a terminal socket is read-write.
+
+  =specs/Self-Hosted-Fleet.md:1626-1632@f358c1fb7f=: "a request from another
+  site is refused for every method. A request *without* the header can change
+  state only through the plain-HTTP fallback" (whose =Origin= check is
+  =origin_is_the_hubs_own=). Opening a read-write terminal is a change of
+  state carried on a =GET=.
+
+  =specs/Platform-Login-and-Credential-Sync.md:982@f358c1fb7f= (gate matrix,
+  WebSocket upgrades): "=Origin= must match the Host allow-list (no
+  cross-site WebSocket hijacking)". This row belongs to a proposed design,
+  but it states the invariant these sockets need. The threat model's first
+  objective (=docs/Security-Review-Threat-Model.md:26-27=) is the same idea.
+
+* Evidence
+
+  Found by reading code at f358c1fb7f; nothing was built or run. The cited
+  code was unchanged at 84784f626d. At the current origin/agents
+  =cookie_request_is_same_origin= still answers =true= for an absent header
+  (=data_auth.rs:1135-1141=), =password_session_admits= still admits a safe
+  method without the =Origin= check (:1073, :1088), and
+  =stream_session_terminal= (=handlers/sessions.rs:15993=) still checks no
+  =Origin=. A second, independent reader confirmed the finding.
+
+  #+begin_example
+  data_auth.rs:1135-1140  fn cookie_request_is_same_origin … None => true,
+  data_auth.rs:1073       let safe_method = matches!(*method, Method::GET | Method::HEAD);
+  data_auth.rs:1088       (safe_method || proven_same_origin) && ui_auth.authenticate_browser_session(secret)
+  sessions.rs:15993-16053 stream_session_terminal: no Origin check
+  handoff_view_proxy.rs:224-238, 500-515: the only websocket Origin check
+  #+end_example
+
+  The browser behaviour (no Fetch Metadata to a non-trustworthy origin;
+  same-site across ports) is from the Fetch Metadata and Secure Contexts
+  specs, which =Self-Hosted-Fleet.md:1637-1645= also cites. It was not
+  exercised in a browser here.
+
+* Suggested direction
+
+  - Every WebSocket upgrade that admits the cookie (terminal, noVNC, any
+    future one) requires an =Origin= equal to the hub's own (the same
+    =origin_is_the_hubs_own= test the fallback uses), or
+    =Sec-Fetch-Site: same-origin= where it is sent.
+  - The terminal's read-write mode is never granted on the cookie alone
+    without that check.
+  - Longer term, HTTPS (SHF-AREQ1) and a =__Host-= cookie end the
+    same-site-across-ports class.
+  - Revisit the SDS5 residual: its stated bound (12 h, ends at restart)
+    no longer holds for hub sessions.
+
+* Related
+
+  - =issues/2026-11-14-the-hub-webui-over-plain-http-asks-for-the-password-on-every-task-page.org=
+    (introduced the plain-HTTP =Origin= fallback, for non-=GET= requests only).
+  - Deferred lead in the ledger: on a per-user daemon *without* REST auth the
+    same sockets take the unauthenticated default-tenant path with no =Origin=
+    check at all. Not confirmed end to end.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Regression tests in =crates/ah-rest-server/tests/terminal_ws.rs= (and a
+  noVNC counterpart), on a hub with password sign-in and a signed-in owner
+  cookie, plus a unit test of =password_session_admits= in
+  =data_auth.rs= (=mod tests=). They assert:
+
+  - a cookie-bearing upgrade to =/api/v1/sessions/<id>/terminal= with
+    =Origin: http://<hub>:<other-port>= and no =Sec-Fetch-Site= is refused
+    before the upgrade;
+  - the same for =/novnc/<id>/websockify=;
+  - =password_session_admits= refuses a cookie-only WebSocket upgrade whose
+    =Origin= is not the hub's own when =Sec-Fetch-Site= is absent.
+
+  They fail today and pass once fixed. Control: the same upgrade with the
+  hub's own =Origin= succeeds, in read-write mode for the owner.

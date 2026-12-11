@@ -1,0 +1,52 @@
+#+TITLE: The =--agent acp= launch never sets =ACP_OUTPUT=json=, which server.md lists among the variables it forwards
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =crates/ah-agents/src/acp.rs= (ACP agent =prepare_launch=)
+  :spec: =specs/CLI/server.md= § ah agent start, Agent Execution, "ACP client", line 2757 @0abed1535a
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The ACP agent's =prepare_launch= (=crates/ah-agents/src/acp.rs:383-530@0abed1535a=)
+  sets =ACP_LLM_API=, =ACP_LLM_API_KEY=, =ACP_INITIAL_PROMPT= and
+  =ACP_SNAPSHOT_CMD= on the command (lines 500-530), and passes the output
+  mode as =--output-format <fmt>= (and =--non-interactive=) arguments to the
+  =ah= ACP client it starts (lines 512-518). =ACP_OUTPUT= is set nowhere:
+  =git grep -n ACP_OUTPUT -- crates= finds only =crates/ah-agents/README.md:1114=.
+
+* Expected
+
+  =specs/CLI/server.md:2757@0abed1535a=: "Environment forwarded:
+  =ACP_LLM_API=, =ACP_LLM_API_KEY=, =ACP_INITIAL_PROMPT=, =ACP_OUTPUT=json=
+  (when =--output json*=), =ACP_SNAPSHOT_CMD=." (Also
+  =docs/contributors/how-to-add-support-for-new-agents.md:163=.)
+
+  Either set the variable for =--output-format json|stream-json=, or drop it
+  from the spec and docs (no reader of it exists in the tree).
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run. First seen at
+  0abed1535a; the cited paths are unchanged since.
+
+  Inferred from code reading of =acp.rs:500-530= and the grep above.
+
+* Related
+
+  - =crates/ah-agents/README.md:1114= (same claim).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah agent start --agent acp --acp-agent-cmd 'sh -c "env > /tmp/acp-env; sleep 1"' --output-format json --prompt x=
+  and inspect =/tmp/acp-env= (if the bridge passes its environment to the
+  agent): =ACP_INITIAL_PROMPT= is present, =ACP_OUTPUT= is not. A unit test
+  on =prepare_launch='s =Command::get_envs()= shows it without a run.

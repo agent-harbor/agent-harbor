@@ -1,0 +1,47 @@
+#+TITLE: ah browser and ah desktop never exit 137 when the targeted entity is OOM-killed
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-cli/src/browser.rs, crates/ah-cli/src/browser_host.rs, crates/ah-cli/src/use_cmd/desktop/session.rs
+  :kind: divergence
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Automation-Session-Lifecycle.md vs ah browser / ah desktop exit codes
+  :END:
+
+* Observed
+  =specs/Automation-Session-Lifecycle.md= § "Exit codes" (line 272@0abed1535a), "Across both
+  commands": "| 137 | Entity OOM-killed (SIGKILL from kernel or from the host's own memory cap). |"
+
+  =crates/ah-cli/src/browser.rs:44-47@0abed1535a= defines =EXIT_UNAVAILABLE= (69),
+  =EXIT_TEMPFAIL= (75), =EXIT_DOCTOR_FAILED= (2) and =EXIT_TIMEOUT= (124) and nothing for 137;
+  =crates/ah-cli/src/use_cmd/desktop/session.rs:30= defines only =EXIT_UNAVAILABLE=.
+  =rg -n '\b137\b' crates/ah-cli/src/browser*.rs crates/ah-cli/src/use_cmd/desktop/= finds only
+  PNG byte literals. A durable browser host whose Electron dies is reported as a failed command
+  (exit 1) and the stale registration then yields 69; no path detects a SIGKILL of the entity and
+  maps it to 137. No host memory cap was found either (=rg -n -i 'oom|memory cap'
+  crates/ah-cli/src/browser_host.rs= finds nothing).
+
+* Expected
+  A command whose target entity was killed by SIGKILL (kernel OOM killer or a host memory cap)
+  exits 137, per the table; or the spec drops the row.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read the exit-code constants and the
+  browser host's stop reasons (=StopReason= in =browser_host.rs=).
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  If kept: the host (or the command, on losing its connection) checks the Electron/desktop child's
+  wait status for SIGKILL and reports it; the command maps that to 137. Otherwise remove the row,
+  since the "host's own memory cap" it mentions does not exist.
+
+* Related
+  None.
+
+* Confirmation
+  Not yet confirmed. Test idea (Linux, =crates/ah-cli/tests/browser_instance.rs=): create a durable
+  instance, start a long =ah browser run-script= against it, SIGKILL the Electron child of the
+  host, and assert the command's exit status is 137 (exact). Expected to fail at 0abed1535a
+  (exit 1).

@@ -57,6 +57,8 @@
 
 * Confirmation
 
+  Not yet confirmed.
+
   Documentation check: the Glossary's Terminal Outcome definition lists every
   string =TerminalOutcome::as_str= can return. A unit test asserting
   =TerminalOutcome::from_status("stopped") == Some(TerminalOutcome::Stopped)=

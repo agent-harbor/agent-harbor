@@ -1,0 +1,31 @@
+#+TITLE: The remote capture-log test counts three files, but a session now writes last-inference.json
+#+DATE: 2026-12-11
+#+STATUS: open
+
+* Observed
+
+=remote_capture_log_attributes_requests_to_capture_session=
+(crates/llm-api-proxy/tests/remote_injection.rs) fails at its negative
+control:
+
+#+begin_example
+FAILURE: two sessions, three files each
+#+end_example
+
+It asserts that the capture-sessions tree holds exactly six files
+(=session.json=, =requests.jsonl= and =events.jsonl= per session). Since
+84c0c19eda ("live sessions by time since the last inference", EWS14 D4,
+2026-12-07) a session that served an inference also writes
+=last-inference.json= (=INFERENCE_FILE=, crates/llm-api-proxy/src/remote/capture.rs),
+so the tree holds eight.
+
+* Expected
+
+The test names every file a capture session keeps, and its credential scan
+covers the new file too. Not decided: whether =last-inference.json= should also
+be checked for private permissions like the other three.
+
+* Found by
+
+needs-input@agent-upgrades, running the remote-injection tests for the
+login_expired slice 3b (NI-AREQ3), which does not touch these files.

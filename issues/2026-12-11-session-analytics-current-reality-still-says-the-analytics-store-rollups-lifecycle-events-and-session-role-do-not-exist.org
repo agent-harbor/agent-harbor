@@ -1,0 +1,86 @@
+#+TITLE: Session-Analytics.md's current-reality notes say the analytics store, rollups, lifecycle events and session role do not exist, though the code has them
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Session-Analytics.md (crates/ah-analytics, crates/ah-rest-server/src/handlers/analytics.rs)
+  :spec: =specs/Session-Analytics.md= "Current Reality and Feasibility"
+  :severity: low
+  :kind: contradiction
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  The code has the pieces that the spec's status notes call missing:
+  - Analytics store and rollups: =crates/ah-analytics/src/lib.rs:1@56b0a9b1b7=
+    has =store=, =processor=, =activity=, =rollup=, =wait_time=, =feedback=
+    and =pipeline=. The genesis migration creates =analytics_counters= and
+    =analytics_samples=
+    (=crates/ah-local-db/migrations/20260921000001_genesis.up.sql:37@56b0a9b1b7=, =:52=).
+    =GET /api/v1/analytics= serves session, project and global rollups
+    (=crates/ah-rest-server/src/handlers/analytics.rs:115@56b0a9b1b7=, =get_analytics=).
+  - Session =role= and =project_id= columns:
+    =20260921000001_genesis.up.sql:1404@56b0a9b1b7= (=role TEXT, project_id TEXT=).
+    =session_context= reads the role and project (=analytics.rs:46@56b0a9b1b7=).
+  - Lifecycle events: =SessionEvent::SessionAwaitingInput= and
+    =SessionResumed{deliverer}= exist
+    (=crates/ah-rest-api-contract/src/types.rs:9150@56b0a9b1b7=).
+    =activity::reconstruct= builds idle intervals and turns from them
+    (=crates/ah-analytics/src/activity.rs:80@56b0a9b1b7=).
+  - Request timing: =wait_time::RequestTiming= carries =request_started_at_ns=
+    and the latency (=crates/ah-analytics/src/wait_time.rs:32@56b0a9b1b7=).
+  - Snapshot REST: the provider label is derived per session
+    (=session_snapshot_provider_label=,
+    =crates/ah-rest-server/src/handlers/sessions.rs:925@56b0a9b1b7=), and
+    =POST /sessions/:id/fs-snapshots/reclaim= exists
+    (=crates/ah-rest-server/src/server.rs:2622@56b0a9b1b7=).
+
+* Expected
+  Status notes that match the code. The section calls itself "the
+  authoritative status; the per-metric 'caveat' notes above defer to it"
+  (=specs/Session-Analytics.md:387@56b0a9b1b7=). These notes are out of date:
+  - :73: "The **derived layer does not exist yet** and must be built: there
+    is no analytics counter table, no time-series/sample table, and no
+    rollup code today." :408 rates the rollup store "New instrumentation
+    (greenfield)".
+  - :79-81: "**project** is only stored inside a =runtime_config= JSON blob
+    today (no =projects= table)". :259-262: "agent role is not persisted
+    anywhere queryable".
+  - :118-121: "discrete idle/feedback-request/resume/turn-boundary events do
+    **not** exist in the recorded event stream today". :404 rates the
+    activity model "no idle/resume/turn-boundary events".
+  - :403: "no request-start/latency captured".
+  - :344-346: "the session-scoped REST listing hardcodes
+    =provider:\"agentharborfs\"=".
+
+  The same file contradicts these notes. Its § Implementation (:441-450)
+  lists =crates/ah-analytics= and its tests. § "Native CLI turn
+  boundaries" (:452-457) says the Claude =Stop= hook emits
+  =SessionAwaitingInput= and =UserPromptSubmit= emits =SessionResumed=.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  - =issues/2026-11-14-the-per-process-cpu-io-ratio-has-no-production-caller.org=
+    covers one metric's wiring, not the status notes.
+  - =milestones/Session-Analytics.milestones.org= M0 to M5 delivered the
+    store, the role and project columns and the rollup endpoint.
+  - Searched =issues/= at 56b0a9b1b7 for =Session-Analytics.md= with
+    =Current Reality=, =derived layer= and =stale=: none found.
+
+* Confirmation
+  Not yet confirmed. Run
+  =git grep -n "analytics_counters\|role TEXT, project_id" origin/agents -- crates/ah-local-db/migrations=
+  and =git ls-tree origin/agents crates/ah-analytics/src=. Then compare
+  with =specs/Session-Analytics.md= lines 73, 79, 118, 259, 344, 403-408.
+  As a doc check: assert that while the migration creates
+  =analytics_counters= and the session =role= column, the spec's "Current
+  Reality and Feasibility" section contains neither "derived layer does not
+  exist yet" nor "not persisted anywhere queryable"; it fails today. Control:
+  the same file's § Implementation (:441-450) already lists
+  =crates/ah-analytics=, so a check that it names the crate passes.

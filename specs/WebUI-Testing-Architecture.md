@@ -215,12 +215,12 @@ belong in the View layer (not ViewModel) and should be co-located with the View 
 or in a shared `view/presentation/` directory:
 
 ```typescript
-// view/presentation/save-status-display.ts
+// components/task-details/save-status-display.ts (namespace `task-details`)
 import type { SaveStatusType } from '~/viewmodel/types';
-import { t } from '~/i18n'; // hypothetical i18n function
+import { msg, type Msg } from '@agent-harbor/webui-shared/l10n'; // Localization.md § Message API
 
 export interface SaveStatusDisplay {
-  text: string; // Localized text
+  text: Msg; // Message value; the component renders it with format() or <T>
   icon: string; // Icon character or component
   colorClass: string; // Tailwind CSS class
   bgClass: string; // Tailwind CSS class
@@ -230,28 +230,28 @@ export const getSaveStatusDisplay = (status: SaveStatusType): SaveStatusDisplay 
   switch (status) {
     case 'saved':
       return {
-        text: t('status.saved'),
+        text: msg.taskDetails.saveStatusSaved(),
         icon: '✓',
         colorClass: 'text-green-600',
         bgClass: 'bg-green-50',
       };
     case 'saving':
       return {
-        text: t('status.saving'),
+        text: msg.taskDetails.saveStatusSaving(),
         icon: '⟳',
         colorClass: 'text-orange-600',
         bgClass: 'bg-orange-50',
       };
     case 'unsaved':
       return {
-        text: t('status.unsaved'),
+        text: msg.taskDetails.saveStatusUnsaved(),
         icon: '○',
         colorClass: 'text-gray-500',
         bgClass: 'bg-gray-50',
       };
     case 'error':
       return {
-        text: t('status.saveFailed'),
+        text: msg.taskDetails.saveStatusFailed(),
         icon: '✗',
         colorClass: 'text-red-600',
         bgClass: 'bg-red-50',

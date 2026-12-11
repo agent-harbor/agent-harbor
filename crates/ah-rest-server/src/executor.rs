@@ -1472,6 +1472,32 @@ fn manager_feed_launch_env(session: &Session) -> anyhow::Result<Vec<(String, Str
         .collect())
 }
 
+/// The variable an unseeded Manager session's `settings.modelFallback =
+/// false` stands for (`manager.model-fallback`): Claude Code fails a turn
+/// whose model is refused rather than continue on another. Honoured only on
+/// the Manager's own launches, as `managerFeed` is; empty for every other
+/// launch.
+fn manager_model_fallback_env(
+    session: &Session,
+    launched_by_manager: bool,
+) -> anyhow::Result<Vec<(String, String)>> {
+    use ah_domain_types::manager_feed_launch::{MODEL_FALLBACK_SETTING, NO_MODEL_FALLBACK_ENV};
+    match session.agent.settings.get(MODEL_FALLBACK_SETTING) {
+        None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(true)) => {
+            Ok(Vec::new())
+        }
+        Some(serde_json::Value::Bool(false)) => {
+            if !launched_by_manager {
+                anyhow::bail!(
+                    "settings.modelFallback is honoured only on the Manager's own launches"
+                );
+            }
+            Ok(vec![(NO_MODEL_FALLBACK_ENV.to_string(), "1".to_string())])
+        }
+        Some(_) => anyhow::bail!("settings.modelFallback must be a boolean"),
+    }
+}
+
 /// The words that resume Claude Code conversation `conversation`, as an
 /// `ah claude` launcher hands them to the agent after `--`: the passthrough
 /// rendering of the resume recipe of Claude Code's native CLI entry in
@@ -3144,6 +3170,26 @@ impl TaskExecutor {
         }
         if !self.campaign_telemetry.claim(&session.id) {
             return;
+        }
+        // FHA-M8 (G5): once per campaign across hub replicas, not only in
+        // this process. One replica may stop the root while another observes
+        // its end; the shared claim decides which one emits. A claim that
+        // cannot be written emits nothing, since a missing span is better
+        // than a duplicate root.
+        match ah_local_db::EffectClaimStore::new(self.db.pool())
+            .claim(ah_local_db::EffectClaimStore::CAMPAIGN_SPAN, &session.id)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                warn!(
+                    session_id = %session.id,
+                    %error,
+                    "could not claim the campaign span; emitting none"
+                );
+                return;
+            }
         }
         let span = crate::campaign_telemetry::campaign_span(
             &session,
@@ -4952,6 +4998,12 @@ impl TaskExecutor {
             return Ok(());
         }
 
+        // FHA-M8 (G1): the replica that relaunches a session owns it, as the
+        // one that claims a queued session does. (A supervised session thawed
+        // above is this daemon's own already.) Taken before the status
+        // moves, so no replica starting meanwhile sees the session resuming
+        // without an owner and adopts it.
+        self.session_store.take_ownership(session_id).await?;
         self.transition_session_status(session_id, SessionStatus::Resuming, None)
             .await?;
 
@@ -7966,6 +8018,10 @@ impl TaskExecutor {
         // The Manager's baseline conversation (`manager_feed_cli_args`):
         // after every other launcher argument, since it ends them with `--`.
         let launched_by_manager = contract_is_manager_launch(launch_context.contract.as_ref());
+        env_vars.extend(
+            manager_model_fallback_env(&internal_session.session, launched_by_manager)
+                .with_context(|| format!("refusing to launch session {session_id}"))?,
+        );
         extra_cli_args.extend(
             manager_feed_cli_args(
                 &internal_session.session,
@@ -8010,6 +8066,15 @@ impl TaskExecutor {
         // committed and the one-shot launch fence consumed before the process
         // exists (`managed_launch`, Agent Session Supervision SS-1).
         let task_id = self.session_task_id(&internal_session.session).await.ok().flatten();
+        // The vault entry of the task's one-off provider key, which the
+        // capsule names instead of the value (Agent Session Supervision §3.1
+        // rule 3).
+        let credential_references = self
+            .session_store
+            .session_llm_credential_reference(&internal_session.session.id)
+            .await
+            .into_iter()
+            .collect();
         let managed = managed_launch::ManagedSpawn {
             session: internal_session.session.clone(),
             task_id,
@@ -8025,6 +8090,7 @@ impl TaskExecutor {
             extra_cli_args, // Pass sandbox and ACP configuration as CLI args
             headless: true, // REST API execution has no terminal
             secrets: launch_secrets,
+            credential_references,
         };
         // From the spawn until the process is registered in `running_tasks` the
         // launch is not cancellable: it runs in a task of its own, which
@@ -8428,6 +8494,7 @@ impl TaskExecutor {
                 dispatcher,
                 &tenant,
                 &task_id,
+                source_session_id,
                 target_rest_url,
                 remote_task_id,
             )
@@ -10959,6 +11026,9 @@ impl TaskExecutor {
                             // Never returned: `recv_request` hands a probe's
                             // answer to the probe that asked.
                             | Ok(ExpectedEventRequest::OverloadProbeResult(_))
+                            // Applied to the session's activity by the
+                            // recorder (NI-AREQ3).
+                            | Ok(ExpectedEventRequest::LoginRejected(_))
                             // Folded into the episode it precedes by the
                             // client; never returned (Session-Analytics M7 D2).
                             | Ok(ExpectedEventRequest::RateLimitAbsorbedReason(_))

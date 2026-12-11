@@ -1,0 +1,97 @@
+#+TITLE: The fleet summary draws an unmeasured compute supply as a zero capacity bar and puts the throughput rule at 0
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: webui/app/src/components/fleet-pulse/FleetDialog.tsx (=supplyOf=, =Capacities=), crates/ah-background/src/fleet_popup/derive.rs (=supply_of=), crates/ah-background/src/fleet_popup/view_model.rs (=capacity_rows=)
+  :spec: specs/Fleet-Balance/Fleet-Summary.md § Design principles 4, § The dialog (Capacity now), § Tray presentation (Capacity now)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Both presentations draw a capacity row's bar whenever the snapshot's pool
+  =any= is present, taking =compute= and =inference= as known numbers.
+  Only the operator and the backlog fall back to "what each reports today"
+  (=supplyOf= returns =pool[factor]= for compute and inference; the tray's
+  =supply_of= does the same).
+
+  The daemon now serves =GET /api/v1/fleet/balance= (FBAL-M2). Its
+  production host-measures provider is =UnmeasuredHosts=, so every live
+  executor is =unknown=. An =unknown= executor contributes nothing to =C=
+  (=executor_compute= returns =None=), so the snapshot reports
+  =compute: 0= with =unknown.executors= = N. Throughput is the minimum of the
+  supplies present, and =C= is always present, so =throughput= is 0.
+
+  The WebUI fleet dialog therefore shows, on a real daemon today:
+  - "Machines 0", with an empty bar;
+  - the key "The rule is what runs (0); a bar past it is spare.", with the
+    rule at the left edge;
+  - the accessible name "Machines: 0 sessions ...".
+  The Sessions indicator meanwhile shows sessions working, and the verdict
+  says the bottleneck is not known ("… N machines not reporting").
+
+  The tray popup has the same code path (=capacity_rows=), and will show
+  the same once STL-M14 feeds it the live snapshot. All offline or unknown
+  accounts give =inference= the same treatment.
+
+* Expected
+
+  Fleet-Summary.md, Design principles 4 (lines 461-464): "A presentation
+  that lacks a source shows the designed unavailable state naming what is
+  missing, never an estimate or a zero." Constraints (lines 437-441): each
+  presentation "names what is missing, never a placeholder number".
+
+  Capacity now gives the designed state for a capacity that is not measured:
+  "without the balance, what each reports today" (line 51, lines 1108-1112).
+  For machines that is the proxy "5 of 6 machines up". The contract itself
+  says unknown inputs are "never counted as zero supply".
+
+  Proposed: when a pool's =unknown.executors= (or =unknown.accounts=)
+  covers every executor (account) of the pool, show that row's proxy, as is
+  done for an unknown operator or backlog. Show no throughput key while the
+  rule would be drawn from an unmeasured supply. The model side (whether
+  =C= should be =null= when nothing is measured) belongs to the
+  Balance-Model audit.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =specs/Fleet-Balance/Fleet-Summary.md=: lines 437-441, 461-464 (no zero for a missing source), line 51 and lines 1108-1112 (Capacity now; what each reports today)
+  - =webui/app/src/components/fleet-pulse/FleetDialog.tsx=: lines 224-228 (=supplyOf=: =return pool[factor]=), lines 1916-1990 (=Capacities=: bar and value whenever =v() !== null=, key "The rule is what runs (…)" at 1935, the accessible name at 1957)
+  - =crates/ah-background/src/fleet_popup/derive.rs=: lines 134-142 (=supply_of=: =Factor::Compute => pool.compute=)
+  - =crates/ah-background/src/fleet_popup/view_model.rs=: lines 1080-1116 (=capacity_rows=)
+  - =crates/ah-rest-server/src/fleet_balance/providers.rs=: lines 7-11, 94-96 (=UnmeasuredHosts=: "every live executor is =unknown=")
+  - =crates/ah-rest-server/src/fleet_balance/mod.rs=: lines 104-117 (the default settings install =UnmeasuredHosts=)
+  - =crates/ah-cli/src/daemon/runtime.rs=: lines 2620-2633 (the daemon installs the computed source with the default providers)
+  - =crates/ah-fleet-balance/src/compute.rs=: line 224 (an =unknown= executor contributes =None=)
+  - =crates/ah-fleet-balance/src/state.rs=: lines 66-70 (=throughput= over the supplies present; =C= always present)
+  - =crates/ah-rest-api-contract/src/fleet_balance.rs=: lines 192-193, 209-210 (=compute: f64=; unknown inputs "never counted as zero supply")
+
+* Related
+
+  None found (searched issues/ for "rule is what runs", "unknown.executors",
+  "machines not reporting", "unmeasured"; audit-claim check on
+  =webui/app/src/components/fleet-pulse=). The model side is for the
+  Balance-Model audit. A daemon with no executor at all would have =C= = 0
+  with =unknown.executors= = 0. It would then read =compute= as binding
+  with nothing able to run, unless the backlog is unknown. I did not run
+  this case.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A FleetDialog component test, and a =fleet_popup= view-model test, on a
+  snapshot whose pool =any= has =compute: 0=, =unknown.executors: 3=,
+  =state: unknown= and an executor summary of 3 of 3 online. The test fails
+  today: the Machines row shows "0" and the key says "(0)". It passes once
+  the row shows "3 of 3 machines up" and no zero rule is drawn. Negative
+  control: the same snapshot with =unknown.executors: 0= and =compute: 6=
+  still draws the bar at 6.

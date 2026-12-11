@@ -1,0 +1,40 @@
+#+TITLE: An empty file crates/ah-tui/src/llm_traffic/render.rs.new is committed
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-tui/src/llm_traffic/render.rs.new=
+  :severity: low
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =git ls-tree origin/agents crates/ah-tui/src/llm_traffic/= lists
+  =render.rs.new= (blob =e69de29bb2=, the empty blob, size 0) next to
+  =render.rs=. It is present at 0abed1535a and at 455b516656. No module and no
+  build file refers to it. It looks like an editor or rewrite leftover.
+
+* Expected
+
+  Not specified. Proposed: delete the file. Optionally add a pre-commit check
+  that rejects =*.new= / =*.orig= / =*.rej= files under =crates/=.
+
+* Evidence
+
+  =git cat-file -s origin/agents:crates/ah-tui/src/llm_traffic/render.rs.new=
+  prints =0=. Read at 0abed1535a and re-checked at 455b516656 with git only; nothing was
+  built or run.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. By reading: the tree at 0abed1535a holds
+  =crates/ah-tui/src/llm_traffic/render.rs.new= with size 0; expected: no such file. A
+  program check is cheap: =git ls-files 'crates/*.new' 'crates/*.orig' 'crates/*.rej'=
+  should print nothing (it prints this file today), and passes once it is deleted.

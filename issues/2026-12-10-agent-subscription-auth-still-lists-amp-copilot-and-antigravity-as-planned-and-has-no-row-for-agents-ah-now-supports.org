@@ -1,0 +1,76 @@
+#+TITLE: Agent-Subscription-Auth still lists Amp, Copilot and Antigravity as Planned, and has no row for agents AH now supports
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Subscription-Auth.md, crates/ah-domain-types/src/agent.rs
+  :kind: stale
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Subscription-Auth.md vs AgentSoftware::credential_capable_variants and specs/3rd-Party-Agents/*
+  :END:
+
+* Observed
+  The catalog says, in specs/Agent-Subscription-Auth.md:
+  - §AH-support legend (lines 43-46@0abed1535a): "**Supported** today (native credential
+    handling): Codex, Claude, Cursor, Gemini, Grok; Goose and OpenCode as harnesses … **Planned**:
+    Copilot, Warp/Oz, Kiro, Amp, ClinePass, Augment, Antigravity, …".
+  - Master matrix: "GitHub Copilot CLI | Planned" (line 58) and "Amp | Planned" (line 61). Yet the
+    row "Gemini / Antigravity | Supported" (line 56) marks as Supported the same Antigravity that
+    the legend calls Planned.
+
+  The code at 0abed1535a:
+  - =crates/ah-domain-types/src/agent.rs= =AgentSoftware::credential_capable_variants= (lines
+    425-442) includes =AntiGravity=, =Amp=, =Goose=, =Qwen= and =Copilot=.
+  - `ah credentials add amp` / `import amp` exist (=crates/ah-cli/src/credentials/amp.rs=, module
+    doc lines 4-22).
+  - `ah credentials add copilot` / `import copilot` exist
+    (=crates/ah-credentials/src/copilot_login.rs=, module doc lines 4-19).
+  - =crates/ah-credentials/src/kind.rs= =RefreshTokenSemantics::of= (lines 116-121) classifies
+    AntiGravity's Google login.
+
+  The matrix has no row at all for agents whose per-agent docs carry an `# ah:credentials` block:
+  - Muse (specs/3rd-Party-Agents/Muse.md:576)
+  - Z.ai ZCode (Zai-ZCode.md:374)
+  - MiniMax Code (MiniMax-Code.md:417)
+  - OpenCode as an agent with its own logins (OpenCode.md:270)
+
+  Qwen Code, Kimi Code and Muse are `AgentSoftware` variants or catalog providers with
+  credentials. The spec states (lines 114-115) that "the per-agent block is the source of truth
+  for its row", so a block without a row is drift.
+
+* Expected
+  The catalog's own §Generated-view convention (lines 109-115) and its opening paragraph (lines
+  17-24): this is a view that indexes the per-agent docs and "is the place per-agent data
+  accretes". Its support column should match what AH supports, and its legend should not
+  contradict its matrix.
+
+* Evidence
+  Inferred from reading the spec, the per-agent `# ah:credentials` blocks, =agent.rs=, =amp.rs=,
+  =copilot_login.rs= and =kind.rs= at 0abed1535a; nothing was run.
+
+  The live issue issues/2026-10-23-the-credential-registry-cannot-hold-copilot-accounts.org quotes
+  this catalog's "Planned" for Copilot. Copilot has since been added to
+  =credential_capable_variants= (agent.rs:441), so that issue may also be stale. This draft is
+  about the catalog, not that issue's registry defect.
+
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  - Update the legend and AH-status column: Amp, Copilot, Antigravity/agy, Qwen and Goose are
+    Supported.
+  - Add rows for Muse, ZCode, MiniMax Code and Kimi Code from their blocks.
+  - Bump `last_updated`.
+
+  The planned generator would prevent the recurrence.
+
+* Related
+  specs/Credentials-Management.md (links this catalog, line 25);
+  issues/2026-10-23-the-credential-registry-cannot-hold-copilot-accounts.org;
+  milestones/Credential-Automation.milestones.org.
+
+* Confirmation
+  Not yet confirmed. Spec review: for each `AgentSoftware` in =credential_capable_variants=, the
+  catalog's AH-status column says Supported. A script under `scripts/` can assert that every
+  `specs/3rd-Party-Agents/*.md` with an `# ah:credentials` block has a matrix row. Text
+  comparison; platform-independent.

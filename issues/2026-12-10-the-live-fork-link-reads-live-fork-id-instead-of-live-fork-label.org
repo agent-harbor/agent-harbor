@@ -1,0 +1,34 @@
+#+TITLE: The conversation's live fork link reads "live: <session id>" where HOME-5 asks for "Live fork: <id>" with the tooltip "the session serving the current turn"
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/pages/home/HomePageView.tsx= (=HomePageView=, =home-live-fork=)
+  :spec: =specs/Design-System/WebUI/home.md= HOME-5, § 2.1 Top bar on these pages
+  :severity: low -- copy
+  :END:
+
+* Observed
+
+  HomePageView.tsx:403-414@0abed1535a: a mono 11 px link with text =live: {fork()}= and title "The fork
+  serving the current turn: its terminal and activity".
+
+* Expected
+
+  home.md:75-76@0abed1535a, HOME-5: "The live fork is a quiet link with a label a user understands
+  ("Live fork: b7", tooltip "the session serving the current turn"), ≥ 11 px." §8 (home.md:297-298):
+  "`fork-b7` without a label".
+
+* Evidence
+
+  Read of the link. Size (11 px) meets HOME-5; the label does not. Inferred from code reading.
+
+* Reproduction / test idea
+
+  =pages-home--conversation=: =[data-testid=home-live-fork]= text starts with "Live fork:".
+
+* Related
+
+  HOME-38 (≥ 11 px: met).

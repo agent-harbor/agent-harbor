@@ -258,6 +258,15 @@ Proxy-Authorization: <the device's credential: Bearer <device token>, or the rel
 
 - `seq` is the record's 1-based line number in `requests.jsonl`, so a reader
   resumes with `after` and a record is never counted twice.
+- `loginRejected: true` marks a record whose answer, passed on to the agent,
+  was the provider refusing the agent's login: a provider `401` that was not
+  the proxy's own answer (a switch coordinator's `401` included) nor the
+  organization refusal. It is absent on every other record, and from a proxy
+  that predates it. The session's recorder applies each such record to the
+  session's activity as a passed-on login refusal
+  ([Session-Activity-States.md § An expired login](Session-Activity-States.md#an-expired-login)).
+  _Approved 2026-12-11 by ZK (loginRejected capture records)._ Relayed by
+  fm-mgr.
 - At most 1000 records are returned per call. A full page means the reader
   should ask again.
 - Only the device and token the session was issued under are answered. Any

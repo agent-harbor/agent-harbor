@@ -1,0 +1,64 @@
+#+TITLE: The UPGRADE column never shows pending (checkpoint unobservable), (untested, probing) or (probe failed: <check>), though the spec defers only waiting for checkpoint and upgrading
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/session_cmd.rs= (=format_upgrade_column=), =crates/ah-cli/src/upgrade_cmd.rs= (=agent_upgrade_label=)
+  :severity: medium
+  :classification: MISSING
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =format_upgrade_column= (crates/ah-cli/src/session_cmd.rs:6777-6786@0abed1535a)
+  returns only =failed (<reason>)=, =pending agent <from>→?= and
+  =runner behind=; =agent_upgrade_label= (upgrade_cmd.rs, used by
+  =ah upgrade status=) returns only =failed (<reason>)= and
+  =pending agent <from>→<to>=. =git grep -n 'checkpoint unobservable\|untested, probing\|probe failed:' origin/agents -- crates webui=
+  finds these strings in no code that prints them.
+
+  The data for =pending (checkpoint unobservable)= already reaches the
+  client: every runner publishes =checkpoint_blockers= with
+  =unobservable:<class>= entries (crates/ah-rest-api-contract/src/types.rs:3586-3593@0abed1535a).
+  A session whose agent has no =sub_agent_report= (every agent but Claude
+  Code) and a pending upgrade therefore reads =pending agent …→?= and never
+  says why it will not move. The two probe values cannot be produced because
+  no probe runs (see Related).
+
+* Expected
+
+  specs/Live-Upgrades.md:1019-1023@0abed1535a, § Safe checkpoint: a field no
+  signal can observe "counts as *not empty*: such a session reaches no
+  =eager= checkpoint and shows =pending (checkpoint unobservable)=".
+  :2620-2625@0abed1535a, § Display: "=ah session list= gains an =UPGRADE=
+  column: empty, =pending agent 2.1.312→2.1.320=, =pending agent … (untested,
+  probing)=, =pending agent … (probe failed: <check>)=, =waiting for
+  checkpoint=, =upgrading=, =failed (<reason>)=, =pending (checkpoint
+  unobservable)=, and =runner behind=". The LU-M6 slice-3a amendment
+  (:2697-2702@0abed1535a) defers only "=waiting for checkpoint= and
+  =upgrading= are not shown yet".
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged at 455b516656; re-checked at 455b516656, code
+  read, not run. No test asserts any of the three values.
+
+* Related
+
+  issues/2026-12-10-an-eager-agent-upgrade-runs-no-version-probe-and-moves-a-session-to-an-agent-version-outside-tested-versions.org
+  (the probe whose outcome the two probe values report).
+  milestones/Live-Upgrades.milestones.org LU-M6 (in progress; none of these
+  strings is a listed deliverable).
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a test in crates/ah-cli (next to the
+  =format_upgrade_column= tests) for an =eager= codex session with a pending agent
+  upgrade and an =unobservable:<class>= entry in =checkpoint_blockers=, asserting that
+  =ah session list= shows =pending (checkpoint unobservable)=; today it shows
+  =pending agent <version>→?=. The two probe values wait on the probe of the related
+  issue and get their assertions with it. Control: the same session without a pending
+  upgrade shows an empty column, and a failed upgrade shows =failed (<reason>)=, both
+  passing today.

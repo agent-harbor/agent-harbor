@@ -1,0 +1,68 @@
+#+TITLE: extensions.md gives ah extensions add/remove two different --scope sets; the binary takes user/repo/repo-user, not tenant/team/workspace/repo
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/extensions/commands.rs= (=ScopeArg=, =ExtensionsCommands::Add=, =ExtensionsCommands::Remove=)
+  :spec: =specs/CLI/extensions.md= "ah extensions add", "ah extensions remove", "Planned Changes: Enabled Practices"
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =ScopeArg= (crates/ah-cli/src/extensions/commands.rs:122-131@0abed1535a) has three values,
+  =user= (default, =$AH_HOME/config.toml=), =repo= (=.agents/config.toml=) and =repo-user=
+  (=.agents/config.user.toml=). =Add= and =Remove= take
+  =#[arg(long, value_enum, default_value_t = ScopeArg::User)] scope: ScopeArg= (commands.rs:192-194,
+  204-206@0abed1535a). =ah extensions add NAME --scope tenant= (or =team=, =workspace=) is rejected
+  by clap.
+
+* Expected
+
+  The spec states both things at once.
+
+  specs/CLI/extensions.md:76@0abed1535a ("ah extensions add") and :90 ("ah extensions remove"):
+
+  #+begin_example
+  --scope <SCOPE>              Scope to update (tenant, team, workspace, repo; default: tenant)
+  #+end_example
+
+  with the description (:70-72) "setting =extensions.<NAME>.enabled = true= in the =extensions=
+  fragment at the chosen scope. Repo-scope enablement propagates to every workspace including the
+  repo."
+
+  specs/CLI/extensions.md:244-246@0abed1535a ("Planned Changes: Enabled Practices", marked ✓):
+
+  #+begin_example
+  The scopes are the configuration files `add` and `remove` write: the user file,
+  the repository's `.agents/config.toml` (`repo`) and `.agents/config.user.toml`
+  (`repo-user`), the latter two found from `--repo`.
+  #+end_example
+
+  The second matches the code; the =add= / =remove= blocks should say =user, repo, repo-user;
+  default: user= (and drop the database-scope wording), or the code should gain the database scopes.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Code reading of =ScopeArg= and the two variants. No issue or milestone records the mismatch
+  (=grep -rn 'default: tenant\|tenant, team' milestones issues= finds nothing). Inferred from code
+  reading, not run.
+
+* Related
+
+  - =2026-12-10-ah-extensions-options-scope-is-named-org-not-tenant.org= (the same naming drift on
+    =options=).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah extensions add some-ext --scope tenant= exits 2 ("invalid value 'tenant' for '--scope'"). Pin
+  =ah extensions add= in =crates/ah-cli/tests/cli_doc_flag_parity.rs= and add a value check for
+  =--scope= against the documented list.

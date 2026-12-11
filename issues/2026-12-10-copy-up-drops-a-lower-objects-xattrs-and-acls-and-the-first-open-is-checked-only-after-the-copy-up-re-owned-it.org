@@ -1,0 +1,115 @@
+#+TITLE: Copy-up drops a lower object's extended attributes and ACLs, and the first open of a lower file is permission-checked only after the copy-up has given it to the caller
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/agentharborfs-core/src/vfs.rs (=copy_up_from_lower_in_branch=, =open_in_branch=, =open=, =check_path_access=), crates/agentharborfs-fuse-host/src/adapter.rs (=branch_open= caller)
+  :kind: divergence
+  :severity: medium
+  :class: security
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :spec: specs/AgentHarborFS/AgentHarborFS.md § Functional Requirements (copy-up), § Security and Access Control, § Metadata Initialization in Overlay Mode; specs/AgentHarborFS/AgentHarborFS-Core.md § Copy-up & metadata initialization; specs/AgentHarborFS/AgentHarborFS-Core-Testing.md (T2)
+  :END:
+
+* Observed
+
+  - *Extended attributes and ACLs.* =copy_up_from_lower_in_branch= sets the
+    copy's mode, owner, times, inode and host identity, and nothing else
+    (=crates/agentharborfs-core/src/vfs.rs:2852-3018@3ea0520f05=; no =xattr=
+    or =acl= in it). Before copy-up, =xattr_get=/=xattr_list= of a
+    lower-only file answer from the lower layer (=vfs.rs:13879-13905=).
+    After any copy-up (a write, a =chmod=, an open) the node has none. Lost:
+    =security.capability= on a workspace binary, =system.posix_acl_access=,
+    =com.apple.quarantine=/=FinderInfo=, =user.*=.
+  - *Order of check and copy.* =open_in_branch= handles a lower-only file by
+    copying it up first and checking permission second
+    (=vfs.rs:9396-9418=: =copy_up_from_lower= at =:9401=, then
+    =allowed_for_user(node, ..)= on the new node). The copy has been given to
+    the caller whenever the caller is not the lower owner (=vfs.rs:2883-2886=,
+    the re-owning the companion issue describes). So the check reads *owner*
+    bits against the caller:
+    - a root-owned =0644= file opens for writing;
+    - where the serving process can read the lower file (a daemon running as
+      root, whose persistent path opens through =open_in_branch=,
+      =vfs.rs:9637=), a root-owned =0600= file opens for reading;
+    - a refused open still leaves the copy in the branch. For example, a
+      lower file of mode =0000= that the serving process can read is copied
+      and then refused.
+
+    The FUSE adapter checks only the parent's search bit and FIFOs before
+    =branch_open= (=crates/agentharborfs-fuse-host/src/adapter.rs:3209-3226=).
+  - The core already has the right check for a lower-only path:
+    =check_path_access= judges it by the lower object's owner, group and
+    mode (=vfs.rs:9547-9561=). =open_in_branch= and =open= never call it.
+
+  Severity: medium. A lower file the caller does not own is opened on its
+  owner bits, a refused open still copies the file into the branch, and every
+  copy-up loses xattrs and ACLs (file capabilities, POSIX ACLs, macOS
+  quarantine and FinderInfo). Where the serving process runs as root, the
+  first also gives read access to root-only files of the workspace.
+
+* Expected
+
+  - =specs/AgentHarborFS/AgentHarborFS.md:118@3ea0520f05=: copy-up
+    "materialize[s] an upper node with *metadata initialized from lower*
+    (owner, group, mode, times, xattrs)". =:266=: "initial *mode/owner/ACLs*
+    are cloned from the lower entry". =:275=: "... and selected xattrs *from
+    the lower object*".
+  - =:277=: "*Access checks* on unmodified paths use *lower metadata*."
+  - =specs/AgentHarborFS/AgentHarborFS-Core.md:38=: "Initializes
+    mode/uid/gid/acl/xattrs from lower". =AgentHarborFS-Core-Testing.md:13=
+    (T2): "assert upper mode/uid/gid/ACL/xattrs cloned from lower per
+    policy".
+
+* Evidence
+
+  Found by reading code at 3ea0520f05 (audit ah-ahfs); nothing was run.
+
+  The cited functions are =copy_up_from_lower_in_branch=
+  (=vfs.rs:2852-3018=, the re-owning at =:2883-2886=), =open_in_branch=
+  (=:9396-9418=), =check_path_access= (=:9547-9561=), =xattr_get= /
+  =xattr_list= (=:13879-13905=) and the persistent open path (=:9637=). No
+  commit after 3ea0520f05 touches =crates/agentharborfs-core/src/vfs.rs=, and
+  the cited lines read the same at the current origin/agents.
+
+* Suggested direction
+
+  - Call =check_path_access= (lower metadata) before =copy_up_from_lower= in
+    =open_in_branch= and =open=, so a refused open neither copies nor
+    re-owns.
+  - Copy the lower object's xattrs and ACLs in
+    =copy_up_from_lower_in_branch=.
+
+* Related
+
+  - =issues/2026-12-10-a-read-only-open-of-a-lower-only-file-through-a-branch-copies-it-up-into-the-branch-and-re-owns-it-to-the-reader.org=
+    (the copy-up on read and the re-owning itself; this record adds the lost
+    xattrs and ACLs, on every copy-up trigger, and the access decision made
+    against the re-owned copy, including refused opens that still copy).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Core tests in =crates/agentharborfs-core/src/tests/= (beside
+  =unix.rs=), on Linux and macOS, assert the expected behaviour, so they fail
+  today and pass once fixed:
+
+  - xattrs: an overlay core over a lower =/x= carrying =user.k= = =v=.
+    =set_mode(pid, "/x", 0o644)=, which copies up, then
+    =xattr_get(pid, "/x", "user.k")= returns exactly =b"v"=. Today it is
+    =NotFound=. The same assertion after a write and after an open for
+    writing covers the other copy-up triggers.
+  - order: with a =LowerFs= test double (or a core running as root), a lower
+    =/secret= owned by uid 0 with mode =0600=, and
+    =enforce_posix_permissions = true=. As registered uid 1000,
+    =open_in_branch(.., read: true)= is =AccessDenied= and leaves no upper
+    node for =/secret=. Today it returns a handle onto a copy owned by 1000.
+  - a lower file owned by uid 0 with mode =0644=, opened for writing by
+    uid 1000, is =AccessDenied= and leaves no upper node.
+
+  Control: the same opens by the lower file's owner (uid 0) succeed, and
+  =check_path_access= for uid 1000 on the lower-only =/secret= already
+  answers =AccessDenied= today, by the code.

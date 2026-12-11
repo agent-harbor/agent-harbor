@@ -1,0 +1,77 @@
+#+TITLE: stackable-hooks caches the real function in the shared registry with plain stores, though the ABI says a release store
+# cspell:ignore preresolved
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/stackable-hooks/src/ld_preload.rs (__stackable_call_real_F, __stackable_register_node_F_hook), crates/stackable-hooks/src/dyld_insert_libraries.rs (__stackable_call_real_F)
+  :spec: =specs/Stackable-Hooks-Coordination-ABI.md= "1. The registry of a hooked function" (The real function)
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  The =real= field of =__STACKABLE_SHARED_F= is a plain
+  =*const c_void= (=crates/stackable-hooks/src/ld_preload.rs:695-699@56b0a9b1b7=),
+  read and written without atomics:
+  - =ld_preload.rs:755-760= (=__stackable_call_real_F=):
+    =if (*shared).real.is_null() { (*shared).real = resolve_original(...); }=,
+    then =transmute((*shared).real)= at 829-830 and a call.
+  - =ld_preload.rs:940-946= (the registration constructor):
+    =(*shared).real = preresolve_original(...)=, a plain store.
+  - =crates/stackable-hooks/src/dyld_insert_libraries.rs:1008-1014@56b0a9b1b7=
+    (macOS =__stackable_call_real_F=): the same plain check and store.
+
+  The crate does use acquire/release for the macOS inactive-copy cache
+  (=PRIVATE_REAL.load(Acquire)= / =store(.., Release)=,
+  =dyld_insert_libraries.rs:1110-1120=), but that cache is private. The
+  shared one, which other participants read, is not.
+
+  Several threads can make a first hooked call of =F= at once (or one can
+  race the constructor of a participant loaded with =dlopen=). Each then does
+  a non-atomic read and write of the same word. A foreign participant that
+  follows the document and pairs an acquire load with AH's store gets no
+  ordering from AH's side.
+
+* Expected
+  =specs/Stackable-Hooks-Coordination-ABI.md:136-138@56b0a9b1b7= (§ 1, "The
+  real function."): "=real= caches the address of the real =F= (§ 4). A
+  participant that finds it =NULL= resolves it, and stores the address with a
+  release store."
+
+  This paragraph is not marked **new**. The header (lines 15-19) says
+  unmarked text pins the behaviour the crate "has shipped since v0.6.16". So
+  either the stores and loads should become release/acquire atomics (as the
+  propagation registry and the private macOS cache already are), or the
+  document should mark this rule **new** next to "Publication (new)".
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading: =git show origin/agents:crates/stackable-hooks/src/ld_preload.rs | sed -n '750,760p;938,946p'=
+  and the same for =dyld_insert_libraries.rs= lines 1004-1014.
+
+* Related
+  - =issues/2026-12-01-stackable-hooks-links-hook-nodes-with-plain-stores-that-lock-free-dispatchers-read.org=:
+    the same class of race for =head= / =next= (the spec's "Publication
+    (new)" item). It does not mention =real=.
+  - Searched =issues/= for "release store", "acquire" with "stackable"; and
+    the audit ledger. Nothing else found.
+
+* Confirmation
+  Not yet confirmed. Test idea: a
+  loom model of =__stackable_call_real_F= with two threads finding =real=
+  NULL; or run a Linux build under ThreadSanitizer with two threads making
+  the first call of a hooked function while a second participant is loaded
+  with =dlopen= (the conformance check C10 setup) and look for a report on
+  =__STACKABLE_SHARED_*=. The expected result is no report on =real=.
+  Control: in the same TSan run, the macOS-style private cache
+  (=PRIVATE_REAL=, acquire/release) and a run where =real= was preresolved
+  by the constructor before any thread starts produce no report, so a
+  report on the shared =real= isolates the plain store. If the owner instead
+  marks the rule **new**, a doc check that the paragraph at
+  =specs/Stackable-Hooks-Coordination-ABI.md:136-138= carries that marker
+  replaces the test.

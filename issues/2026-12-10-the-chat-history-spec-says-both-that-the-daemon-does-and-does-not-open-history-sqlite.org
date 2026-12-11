@@ -1,0 +1,48 @@
+#+TITLE: Encrypted-Chat-History-Database says both that the daemon does not open =history.sqlite= yet and that it does
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: specs/Encrypted-Chat-History-Database.md
+  :kind: stale
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =specs/Encrypted-Chat-History-Database.md@3f2dea326c= :19 (status
+  table: "not yet wired into the daemon") and :2880-2882 ("The daemon does
+  not open =history.sqlite= yet") say it is not wired; :2795 says
+  =open_history_backend= is where every server opens the store. The REST
+  handlers call =open_history_backend_with=
+  (=crates/ah-rest-server/src/handlers/chat_history.rs:374=,
+  =crates/ah-rest-server/src/session_index.rs:652=).
+
+  Severity: low. The spec contradicts itself.
+
+* Expected
+
+  Drop the "not wired" statements.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. The status-table line was corrected from :18 to :19 in the
+  format pass.
+
+* Related
+
+  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding ECHD-9.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: it is documentation text the code
+  has moved past. It is confirmed by an independent reader re-checking the
+  quotes in * Observed against the cited code at the current tip, and
+  closed by the edit to the document.

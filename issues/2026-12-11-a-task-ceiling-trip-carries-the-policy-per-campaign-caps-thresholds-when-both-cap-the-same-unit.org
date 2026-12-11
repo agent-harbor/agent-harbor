@@ -1,0 +1,85 @@
+#+TITLE: A task-ceiling trip carries the policy per_campaign cap's thresholds when both cap the same unit
+# cspell:ignore microdollars
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-spend-gate/src/lib.rs (SpendGate::refused_breaker); crates/ah-rest-server/src/spend_dispatch.rs (session_turn_gate, task_ceiling_limit)
+  :spec: =specs/Spend-Circuit-Breakers.md= "Boundary 1: llm-api-proxy and ah-active-proxy Turn Gate" (item 1, the task's own ceiling; M10-1, pending review, describing built code)
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  =SpendGate::refused_breaker= (=crates/ah-spend-gate/src/lib.rs:278-297@56b0a9b1b7=)
+  takes the thresholds from the *first* limit with the refusal's scope kind,
+  scope id and window that caps the refused unit:
+
+  #+begin_example
+  let limit = self.limits.iter().find(|limit| {
+      limit.scope_kind == utilization.scope_kind
+          && limit.scope_id == utilization.scope_id
+          && limit.window == utilization.window
+          && match utilization.unit {
+              SpendUnit::Usd => limit.usd_microdollars.is_some(), ...
+  #+end_example
+
+  =session_turn_gate= (=crates/ah-rest-server/src/spend_dispatch.rs:1206-1219@56b0a9b1b7=)
+  puts the policy caps first and appends the task ceiling last. The policy's
+  =campaign= =per_campaign= cap (=[spend] per_campaign_usd=) has the
+  organization's thresholds. The task ceiling always has a 100 % hard
+  threshold (=task_ceiling_limit=, lines 1168-1196). When both cap the task's
+  =campaign= =per_campaign= row in USD (or both in tokens), the policy cap is
+  found first, even when the task ceiling alone refused the turn. The breaker
+  signal, and the =BudgetCircuitBreakerTripped= event the recorder writes
+  from it (=crates/ah-tui/src/record.rs:3271-3280@56b0a9b1b7=), then carry the
+  refusing cap's =limit= with the other cap's =hard_limit_percent=.
+
+  The test =the_refused_breaker_carries_the_thresholds_of_the_cap_that_refused=
+  (=crates/ah-spend-gate/tests/spend_gate.rs:789-845@56b0a9b1b7=) covers only
+  a USD policy cap with a token ceiling.
+
+  The effect is small. The event's hard threshold is shown (ACP bridge
+  =hardLimitPercent=, =crates/ah-acp-bridge/src/lib.rs:1545=) and stored in
+  the timeline. Approvals recompute thresholds from the policy.
+
+* Expected
+  =specs/Spend-Circuit-Breakers.md:502-504@56b0a9b1b7= (§ "Boundary 1",
+  item 1): "When the policy also caps the task's =per_campaign= window, both
+  caps apply, and a refused turn's breaker signal carries the thresholds of
+  the cap that refused it."
+
+  Line 1295 (§ "M5 status (round A)") says the trip event carries the "hard
+  threshold". Milestone M10's Implementation Details claim that
+  =refused_breaker= "also matches the refused unit, so when the task ceiling
+  and the policy's =per_campaign= cap share the window, the trip carries the
+  thresholds of the cap that refused".
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  - =milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org= M10,
+    Implementation Details "Open": the warning and arming of a shared row (a
+    different case). Spec Changes M10-1 is pending approval.
+  - =issues/2026-12-07-no-production-session-has-a-spend-gate-installed-in-its-proxy.org=
+    (open).
+  - Searched =issues/= for =refused_breaker= and the audit claim ledger for
+    =refused_breaker|thresholds of the cap=.
+
+* Confirmation
+  Not yet confirmed. Test idea: copy
+  =the_refused_breaker_carries_the_thresholds_of_the_cap_that_refused=
+  (=crates/ah-spend-gate/tests/spend_gate.rs=), but give the
+  policy cap =usd_microdollars: Some(50_000_000)= with thresholds (70, 90),
+  and the task ceiling =usd_microdollars: Some(40_000_000)= with (80, 100).
+  Settle $40.00. The next admission is refused with limit 40,000,000 (the
+  task ceiling).
+  - Expected: =refused_breaker= returns (80, 100).
+  - Actual: (70, 90).
+  Control: the original test (USD policy cap, token ceiling) passes today.

@@ -1,0 +1,64 @@
+#+TITLE: The REST client reads the leaderboard from /arena/leaderboard?category=…, where ArenaMode names GET /api/v1/leaderboard/:category
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: js-libs/rest-client/src/client.ts, specs/ArenaMode.md, webui/app/src/pages/leaderboard/live-services.ts
+  :kind: divergence
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/ArenaMode.md vs js-libs/rest-client
+  :END:
+
+* Observed
+  specs/ArenaMode.md § API Endpoints, lines 155-171@0abed1535a, lists the platform API:
+
+  | Method | Path | Description |
+  | POST | `/api/v1/arena/battles` | Start a new arena battle |
+  | POST | `/api/v1/arena/battles/:id/vote` | Submit vote, returns model reveals |
+  | POST | `/api/v1/arena/battles/:id/submit` | Submit full AHR session for analysis and scoring |
+  | GET | `/api/v1/arena/battles` | List battle history |
+  | GET | `/api/v1/leaderboard/:category` | Get leaderboard for a category |
+  | GET | `/api/v1/arena/stats` | Global arena statistics |
+
+  specs/Review-Bench/Leaderboards.md (line 15) and specs/Review-Bench/Current-State.md (line 79) repeat
+  `GET /api/v1/leaderboard/:category`.
+
+  The client, js-libs/rest-client/src/client.ts@0abed1535a, whose base URL includes `/api/v1`:
+  - `startArenaBattle` → `POST /arena/battles`, `voteArenaBattle` → `POST /arena/battles/${battleId}/vote` and
+    `getArenaBattleHistory` → `GET /arena/battles`. These match the spec.
+  - `getLeaderboard` (line 6416) → `GET /arena/leaderboard?category=…&language=…&timeRange=…`. That is a different
+    path, with the category in the query and not in the path.
+  - No method for `/arena/battles/:id/submit` or `/arena/stats` (`rg -n 'arena/stats|/submit' js-libs/rest-client/src`
+    finds none for arena).
+  - webui/app/src/pages/leaderboard/live-services.ts names the same path ("`GET /api/v1/arena/leaderboard` has a client
+    method"). That module does not call it yet: it returns an empty board until the server serves arena routes.
+
+  crates/ah-rest-server serves no arena routes, and the platform submodule that would serve them is not checked out
+  here. So this audit cannot tell which path the platform implements.
+
+* Expected
+  One path for the leaderboard across ArenaMode.md, Review-Bench and the client: `GET /api/v1/leaderboard/:category`
+  as specified, or the spec changed to the client's `/arena/leaderboard` with query filters (which also gives
+  `language` and `timeRange` somewhere to go; the spec lists neither).
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read: the "Arena Operations" block of client.ts (lines
+  6374-6440), webui/app/src/pages/leaderboard/live-services.ts and webui/app/src/pages/arena/live-services.ts.
+  Searched `rg -n 'arena/leaderboard|leaderboard/:category' specs webui/app/src js-libs/rest-client/src`. At the GitHub
+  tip f358c1fb7f, client.ts gains 70 lines, none of them about arena or leaderboard.
+
+* Suggested direction
+  Decide on the path, preferably together with platform/specs/Platform-API.md. The fix is in whichever of the spec
+  or the client does not match. Wire `live-services.ts` only after that.
+
+* Related
+  - milestones/2026-11-30-WebUI-Brief-Gaps.milestones.org (WBG-M1, the battle API on the platform; WBG leaderboard
+    states, which reads `readLeaderboard`).
+  - 2026-12-10-arenamode-and-webui-prd-route-the-arena-and-leaderboards-to-pages-the-webui-does-not-serve.org.
+
+* Confirmation
+  Not yet confirmed. Test idea: in js-libs/rest-client (vitest), stub `fetch`, call
+  `client.getLeaderboard({ category: 'coding' })` and assert the requested URL ends with `/leaderboard/coding` (today it
+  is `/arena/leaderboard?category=coding`). Or, if the spec changes, a contract test against the platform's route table.
+  Exact string comparison; any platform.

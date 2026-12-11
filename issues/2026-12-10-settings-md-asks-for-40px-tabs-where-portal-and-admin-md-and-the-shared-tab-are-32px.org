@@ -1,0 +1,54 @@
+#+TITLE: settings.md asks for 40 px tabs with 13–14 px labels where portal-and-admin.md and the shared =.tab= use 32 px and 12 px
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =specs/Design-System/WebUI/settings.md= (SET-34), =specs/Design-System/WebUI/portal-and-admin.md= (PORT-3, PORT-120), =webui/app/src/app.css= (=.tab=)
+  :spec: =specs/Design-System/WebUI/settings.md= SET-34 (Tabs) vs =specs/Design-System/WebUI/portal-and-admin.md= PORT-120 (Targets)
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  Settings, Portal and Admin all render the one underline tab class
+  =.tab= (=SettingsPageView.tsx:253=, =components/layout/SectionTabsPage.tsx=).
+  =app.css:2669-2681= defines it as =height: 2rem= (32 px),
+  =font-size: 0.75rem= (12 px).
+
+  Severity: low. Two briefs give the same component two sizes; one review must
+  fail whichever the code picks.
+
+* Expected
+
+  - =settings.md:234-235= SET-34: "Tab height 40 px, label 13–14 px 500".
+  - =portal-and-admin.md:350-351= PORT-120: "section tabs 32 px (=.tab=)";
+    PORT-3 (=:84-88=) says the portal and admin rows use "the app's
+    underline tabs (=.tab=)", "the same header as Settings".
+  - =settings.md:515= SET-103 only bounds the whole bar at ≤ 44 px, which
+    both readings meet.
+
+  The owner picks one size for =.tab= and edits the other brief. The code
+  matches PORT-120 today; if 40 px is chosen, =.tab= changes for all three
+  areas at once.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git show origin/agents:webui/app/src/app.css | sed -n 2669,2681p=.
+  - =git show origin/agents:specs/Design-System/WebUI/settings.md | sed -n 232,238p=; =git show origin/agents:specs/Design-System/WebUI/portal-and-admin.md | sed -n 349,352p=.
+
+* Related
+
+  - Tab semantics (=aria-controls=, arrows): the 2026-12-10 Settings tabs keyboard issue.
+
+* Confirmation
+
+  Not yet confirmed. No program run can demonstrate this: two documents
+  disagree. It is confirmed by an independent reader re-checking the quotes
+  in * Observed and * Expected against both documents at the current tip, and
+  closed by the edit that makes them agree.
