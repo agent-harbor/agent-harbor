@@ -54,7 +54,9 @@ use ah_extensions::update::{InstalledRecordError, apply_update, installed_revisi
 use ah_extensions::update_policy::{
     CheckStatus, HardCheck, PartKey, ReleaseRelation, UpdatePolicy,
 };
-use ah_extensions::{PublisherIdentity, Registry, VerifiedArtifact, load_extension};
+use ah_extensions::{
+    PublisherIdentity, Registry, TrustRoot, TrustRootScope, VerifiedArtifact, load_extension,
+};
 use config_core::Scope;
 use serde_json::json;
 use support::logged;
@@ -307,8 +309,11 @@ impl World {
         let workdir = temp.path().join("work");
         let store = temp.path().join("store");
         fs::create_dir_all(&store)?;
-        let registry = Registry::new(temp.path().join("market"));
         let publisher = PublisherIdentity::from_seed("figma-labs", [11; 32]);
+        let registry = Registry::with_trust_root(
+            temp.path().join("market"),
+            TrustRoot::empty().with_pinned(publisher.designation(), TrustRootScope::User)?,
+        );
         let owner_store = FileFragmentStore::new(temp.path().join("config/owner.json"));
         let admin_store = FileFragmentStore::new(temp.path().join("config/admin.json"));
         let repo_store = FileFragmentStore::new(temp.path().join("config/repo.json"));

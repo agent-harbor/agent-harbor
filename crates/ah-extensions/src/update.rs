@@ -219,11 +219,22 @@ pub fn plan_update(
         });
     }
     let installed = installed_revision(&fragment.document, extra)?;
+    // A candidate signed by a key no configured trust root pins verified only
+    // against what its registry offered: that is a blocked signature check,
+    // whatever the caller supplied for it, and the update stays pending.
+    let untrusted = !candidate.publisher_trust().is_trusted();
     let candidate = candidate
         .revision_snapshot()
         .map_err(|error| UpdateError::Derivation(format!("{error:#}")))?;
     let policies = resolve_policies(&installed, &candidate, owner, admin);
-    let decision = evaluate_update(&installed, &candidate, &policies, relation, checks);
+    let mut decision = evaluate_update(&installed, &candidate, &policies, relation, checks);
+    let signature_blocked = UpdateBlocker::HardCheck {
+        check: HardCheck::SignatureAndContent,
+        status: CheckStatus::Blocked,
+    };
+    if untrusted && !decision.blockers.contains(&signature_blocked) {
+        decision.blockers.push(signature_blocked);
+    }
     Ok(PlannedUpdate {
         extra: extra.to_string(),
         installed,

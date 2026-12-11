@@ -1321,9 +1321,12 @@ reviewed it, and publishing outward is gated by `publication.approve`
 A site pack's scripts run as first-party code inside the browser that holds the
 site's login, while the reasoning agent stays untrusted and receives only the
 files and status the scripts produce. Agent Harbor therefore runs a pack in a
-credentialed profile only when the pack is signed (bundled or marketplace,
-under the marketplace's trust rules) or a person has reviewed and approved that
-version (organization and workspace packs). The browser host refuses any origin
+credentialed profile only when the pack is signed (bundled, or installed from
+a registry and signed by a publisher the configured
+[publisher trust root](#publisher-trust-root) trusts: the built-in first-party
+key or a key the organization or the user pinned, never a key only the registry
+itself offers) or a person has reviewed and approved that version (organization
+and workspace packs, and packs from an unpinned publisher). The browser host refuses any origin
 outside the pack's declared domains, and a new version of a pack needs the same
 approval again before it runs.
 
@@ -1425,9 +1428,13 @@ It runs the pack when the pack is **signed**:
 
 - bundled: a built-in Extension of the ah-lib chain trusted configuration
   selects; or
-- installed from the Marketplace: its signature verified at install
-  (provenance `known-publisher`), and the bytes on disk still those that
-  verified (the recorded version identity equals the loaded one).
+- installed from a registry: its signature verified at install by a key the
+  [publisher trust root](#publisher-trust-root) trusts (provenance
+  `first-party`, or `pinned-publisher` while the trust root still pins that
+  account to that key), and the bytes on disk still those that verified (the
+  recorded version identity equals the loaded one). A pack from an unpinned
+  publisher (`unpinned-publisher`), or recorded under the retired
+  `known-publisher` class, is not signed.
 
 Every other pack (a local `--from` install, which is how an organization's or
 a workspace's own pack enters the store, a hand-placed one, a Marketplace
@@ -1538,7 +1545,7 @@ signed, versioned registry at `<workspace>/.ah/org/extensions` that
 
 ```text
 .ah/org/extensions/
-├── publishers.toml                       # trust anchor (Registry)
+├── publishers.toml                       # keys the registry offers; not a trust anchor
 └── <extension>/
     ├── <version>/                        # one immutable artifact per version
     │   ├── extension.toml, scripts/…, fixtures/…
@@ -1590,8 +1597,9 @@ approval promotes.
 approval (`site_pack`) says "let this version run in a credentialed profile",
 decided where the pack runs. A promotion puts the version in the set every
 workspace of the organization installs from, and an Extension installed from
-a signed registry counts as signed (SITE-AREQ3), so it then runs everywhere
-without a per-workspace approval. An approval covers the step the person was
+a signed registry counts as signed (SITE-AREQ3) where the organization's
+[publisher trust root](#publisher-trust-root) pins the key that signs the set,
+so it then runs everywhere without a per-workspace approval. An approval covers the step the person was
 shown (APR-AREQ1), so the promotion is its own card. Both use `org.change`,
 the authority over the organization's own set (see "Why `org.change`"), so the
 person who may admit a pack's code to run is the one who may admit it to the
@@ -1895,7 +1903,9 @@ install Extensions. Design borrows the deferred adapter-marketplace framing
   Extensions live in the versioned `.ah/org/` set. An Extension carrying site
   packs reaches either only through a person's approval of each pack's exact
   version ([Promotion and publication](#promotion-and-publication-sp2)).
-- **Trust:** signed, versioned, content-addressed; the manifest's
+- **Trust:** signed, versioned, content-addressed; a publisher is trusted
+  only through the configured [publisher trust root](#publisher-trust-root),
+  never through a registry's own `publishers.toml`; the manifest's
   declared capabilities (which MCP servers, which credential scopes,
   which network egress) are the **audit surface**; third-party Extensions run
   under the sandbox posture of
@@ -1906,6 +1916,72 @@ install Extensions. Design borrows the deferred adapter-marketplace framing
   injectable `EntitlementSource` at launch and refuses an unentitled SKU
   fail-closed. The platform SKU catalog + per-SKU entitlement endpoint is the
   server side, tracked as PM1 (cross-repo `platform/`).
+
+### Publisher trust root
+
+A registry is a directory anyone can hand to `ah extensions install
+--marketplace <DIR>`, so nothing inside it decides whom to trust. Its
+`publishers.toml` lists the keys the registry **offers** for its publishers;
+it is never a trust anchor, and installing from it never adds to one. Agent
+Harbor trusts a publisher's key only through the **configured publisher trust
+root**, which is never read from a registry or a repository:
+
+- **The built-in first-party key** that an Agent Harbor release carries. Only
+  an artifact this key signed is **first-party** (provenance `first-party`):
+  the launcher's first-party tier, without its network clamp, is for it alone.
+  A pin never makes a publisher first-party.
+- **Pinned publisher keys**, in `extension-publishers.toml` beside the system
+  (organization) configuration file and beside the user configuration file
+  (`$AH_HOME/extension-publishers.toml` when `AH_HOME` is set). The
+  repository configuration layers carry no pins.
+
+```toml
+# /etc/agent-harbor/extension-publishers.toml (organization)
+[[publishers]]
+publisher-id = "figma-labs"
+ed25519-public = "<64 hex characters>"
+note = "checked SHA256:… with the publisher on 2026-12-11"
+
+[[registries]]
+path = "/srv/agent-harbor/extensions"
+```
+
+A missing file pins nothing. An unreadable or malformed file, an unknown key,
+a relative registry path, and an account pinned to two different keys (within
+or across the two files, or a pin that would re-key the first-party account)
+fail closed: no install from a registry proceeds until the file is fixed.
+
+Verification takes the key from the trust root whenever the root trusts the
+claimed account, so a registry can neither re-key a pinned publisher nor
+vouch for one: an artifact another key signed fails verification. A publisher
+the root does not trust is **unpinned**. Its signature is still verified,
+against the key the registry offers, and the result is a decision for a
+person, `NeedsTrustDecision { publisher, fingerprint }`; the fingerprint is
+`SHA256:` and the hex SHA-256 of the key's 32 raw bytes. The install-time
+trust policy treats an unpinned publisher like an unsigned source: `refuse`,
+and `require-signature = true`, refuse the install with that decision; `warn`
+installs it with a warning naming the fingerprint; `allow` installs it.
+Nothing pins a key on first use. A person who has checked the fingerprint with
+the publisher pins it in one scope's file (`pin_publisher`, which appends a
+`[[publishers]]` entry and keeps the file's comments), and the install is
+retried.
+
+The installed Extension's provenance sidecar records how its key was
+classified at install (`trust`: `first-party`, `pinned-publisher` or
+`unpinned-publisher`) and the key that verified. A `pinned-publisher` install
+stays trusted only while the trust root still pins that account to that key.
+An `unpinned-publisher` install, and one recorded under the retired
+`known-publisher` class (written before the trust root existed), is untrusted:
+the launcher runs it as third-party and asks a person first, and its site
+packs need a person's approval (SITE-AREQ3). Pinning a key later does not
+upgrade an existing install; reinstalling it does. An update to a version from
+an unpinned publisher is blocked on its signature check.
+
+Server installs have no person to ask. The install endpoints refuse an
+unpinned publisher, carrying the decision in the error, and accept a
+`marketplace` path only when it is one of the `[[registries]]` a trust-root
+file configures (compared after resolving symlinks); a path the request names
+is otherwise refused before anything in it is read.
 
 ### Immutable verified payload boundary
 
@@ -1972,9 +2048,10 @@ schemes, unknown fields, duplicate fields, and malformed selectors. Removing a
 v2 selector or changing it to v1 cannot make the v2 signature verify. V2's
 advisory `name`, `version`, and `content_hash` must agree with the recomputed
 captured identity; they never replace it as the byte authority. The account
-selects its public key from the trusted registry and is itself in the signed
-message. Relabeling account A as account B fails even when both accounts
-legitimately share one key. Duplicate publisher IDs in the trust anchor still
+selects its public key (from the [publisher trust root](#publisher-trust-root)
+when it trusts the account, otherwise the key the registry offers, which leaves
+the publisher unpinned) and is itself in the signed message. Relabeling account A as account B fails even when both accounts
+legitimately share one key. Duplicate publisher IDs in a registry's publisher list still
 fail closed, including duplicates with identical keys; distinct IDs may share
 a key, as existing CLI and REST callers support.
 
@@ -2017,8 +2094,8 @@ marker. Discovery ignores absent or short markers, and installation still
 verifies the complete content and signature. A failed write can leave an
 unavailable reserved generation that requires administrator recovery; it never
 overwrites a previously published version. Publisher registration holds a short
-per-registry file lock while rereading and validating the trust anchor, then
-replaces it atomically. Concurrent generations cannot silently re-key one
+per-registry file lock while rereading and validating the registry's publisher
+list, then replaces it atomically. Concurrent generations cannot silently re-key one
 account or lose other publisher entries; payload capture and plugin execution
 are not serialized by this management-plane lock. This is not yet the atomic
 installed-store plus configuration transaction required by EX18.

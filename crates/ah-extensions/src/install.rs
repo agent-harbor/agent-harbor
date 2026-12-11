@@ -460,6 +460,17 @@ pub fn install_verified_extension(
         .ok_or_else(|| InstallError::UnauthenticatedPublisher(name.clone()))?
         .to_string();
 
+    // 1b. Trust. A signature that verified against a key only the registry
+    //     offered proves the artifact matches that registry, not that anyone
+    //     this installation trusts published it. This path has no person to
+    //     ask, so it installs only first-party and pinned publishers.
+    if let Some(decision) = artifact.publisher_trust().trust_decision() {
+        return Err(InstallError::UntrustedPublisher {
+            extension: name,
+            decision: decision.clone(),
+        });
+    }
+
     // 2. Current activation checks. Omission is never a pass.
     for check in HardCheck::ALL {
         let status = request.checks.get(&check).copied().unwrap_or_default();
@@ -556,7 +567,7 @@ pub fn install_verified_extension(
     // 7. Commit the store and the fragment together. The generation read in
     //    step 6 is carried through so a fragment that moved underneath this
     //    install is refused rather than overwritten.
-    let store_dir = commit(&name, artifact, &publisher, request, generation, &next)?;
+    let store_dir = commit(&name, artifact, request, generation, &next)?;
 
     Ok(InstallOutcome {
         extra: name,
@@ -573,7 +584,6 @@ pub fn install_verified_extension(
 fn commit(
     name: &str,
     artifact: &VerifiedArtifact,
-    publisher: &str,
     request: InstallRequest<'_>,
     expected: FragmentGeneration,
     next: &FragmentDocument,
@@ -592,13 +602,9 @@ fn commit(
         artifact.materialize(&staging).map_err(|error| {
             InstallError::Derivation(format!("materialize verified artifact: {error:#}"))
         })?;
-        ExtensionProvenance::known_publisher(
-            InstallSource::Marketplace,
-            publisher,
-            artifact.identity().to_string(),
-        )
-        .write_to_store_dir(&staging)
-        .map_err(|error| InstallError::Derivation(format!("record provenance: {error:#}")))
+        ExtensionProvenance::from_verified(InstallSource::Marketplace, artifact)
+            .write_to_store_dir(&staging)
+            .map_err(|error| InstallError::Derivation(format!("record provenance: {error:#}")))
     })();
     if let Err(error) = staged {
         remove_dir(&staging);
@@ -1196,6 +1202,17 @@ pub enum InstallError {
          artifact cannot seed account-bound capability grants"
     )]
     UnauthenticatedPublisher(String),
+    /// The artifact is signed by a key no configured publisher trust root pins
+    /// ([`crate::trust_root`]): its registry offered the key, and a registry
+    /// cannot vouch for itself. Nothing was installed; a person decides
+    /// whether to trust the key (the decision carries its fingerprint).
+    #[error("Extension '{extension}' is refused: {decision}")]
+    UntrustedPublisher {
+        /// The Extension that was to be installed.
+        extension: String,
+        /// The publisher and the fingerprint of the offered key.
+        decision: crate::trust_root::NeedsTrustDecision,
+    },
     /// A required activation check did not pass at install time.
     #[error("activation check {check:?} is {status:?}; installation is refused")]
     HardCheck {

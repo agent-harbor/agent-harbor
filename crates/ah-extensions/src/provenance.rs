@@ -6,12 +6,21 @@
 //!
 //! At install time [`crate::manage`] records, next to each Extension's source tree
 //! (`$AH_HOME/extras/<name>/extra.toml`), a `.provenance.toml` sidecar that
-//! captures **how the Extension entered the store** and **whether its source was
-//! vouched for by a signature-verified Marketplace publisher**. The launch trust
-//! tier ([`crate::store`] consumers in `ah-cli`) reads this sidecar so it can
-//! distinguish a known-publisher install from an unsigned/hand-placed one — a
-//! signal the introducing config scope alone cannot carry (a user can add an
-//! unsigned Extension at the trusted user scope).
+//! captures **how the Extension entered the store** and **how the configured
+//! publisher trust root classified the key that signed it**
+//! ([`crate::trust_root`]): the built-in first-party key, a key an operator
+//! pinned, or a key only the registry offered. The launch trust tier
+//! ([`crate::store`] consumers in `ah-cli`) and the site-pack gate
+//! ([`crate::site_pack`]) read this sidecar — a signal the introducing config
+//! scope alone cannot carry (a user can add an unsigned Extension at the
+//! trusted user scope).
+//!
+//! Only [`ExtensionProvenance::is_first_party`] keeps an Extension first-party,
+//! and only [`ExtensionProvenance::is_trusted_publisher_under`] makes a site
+//! pack count as signed. A sidecar written before the configured trust root
+//! existed says `known-publisher`, which meant "verified against the
+//! registry's own `publishers.toml`"; that vouched for nothing, so such a
+//! record is neither (re-install from a pinned publisher to restore it).
 //!
 //! The sidecar is inert to everything else: it is not `extra.toml`, and
 //! [`crate::load_extension`] folds only the manifest + declared payload files into
@@ -24,6 +33,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::trust_root::{BUILTIN_FIRST_PARTY, PublisherTrust, TrustRoot};
+
 /// Basename of the per-installed-Extension provenance sidecar in the store, written
 /// alongside `extra.toml` under `$AH_HOME/extras/<name>/`.
 pub const PROVENANCE_SIDECAR: &str = ".provenance.toml";
@@ -32,9 +43,9 @@ pub const PROVENANCE_SIDECAR: &str = ".provenance.toml";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum InstallSource {
-    /// Fetched from a Marketplace registry and Ed25519-verified against the
-    /// registry trust anchor before it landed in the store
-    /// ([`crate::market::Registry::fetch_verified`]).
+    /// Fetched from a Marketplace registry and Ed25519-verified before it
+    /// landed in the store ([`crate::market::Registry::fetch_verified`]); the
+    /// [`TrustClass`] says whether a trusted key verified it.
     Marketplace,
     /// Fetched + verified from an org-internal `.ah/org/extensions` registry.
     /// Reserved: the current install path drives both outward-Marketplace and
@@ -47,18 +58,29 @@ pub enum InstallSource {
     LocalFile,
 }
 
-/// Whether an installed Extension's source was vouched for by a signature-verified
-/// publisher. The launch trust tier raises suspicion on anything that is not
-/// [`TrustClass::KnownPublisher`].
+/// How the configured publisher trust root ([`crate::trust_root`]) classified
+/// the key that signed an installed Extension's source. The launch trust tier
+/// raises suspicion on anything that is not [`TrustClass::FirstParty`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TrustClass {
-    /// The source's Ed25519 signature verified against a registry trust anchor,
-    /// binding the exact installed bytes to an authorized publisher key.
+    /// LEGACY (`known-publisher`): written before the configured trust root
+    /// existed, when a signature verified against the registry's own
+    /// `publishers.toml`. That file is whatever the registry's owner wrote, so
+    /// this class vouches for nothing: it is neither first-party nor trusted.
     KnownPublisher,
-    /// No trust-anchored signature: a local `--from` install (or a hand-placed
-    /// tree). Its declared capabilities are not vouched for by a publisher key.
+    /// No signature: a local `--from` install (or a hand-placed tree). Its
+    /// declared capabilities are not vouched for by a publisher key.
     Unsigned,
+    /// Signed by the built-in first-party key ([`BUILTIN_FIRST_PARTY`]).
+    FirstParty,
+    /// Signed by a key an operator pinned in the configured trust root.
+    PinnedPublisher,
+    /// Signed by a key only the registry offered, installed without a person
+    /// pinning it (an `unsigned = "warn" | "allow"` trust policy). Treated
+    /// like an unsigned source: the launcher asks before it runs with
+    /// first-party trust, and its site packs need a person's approval.
+    UnpinnedPublisher,
 }
 
 /// The publisher-provenance record persisted per installed Extension (the
@@ -69,10 +91,16 @@ pub struct ExtensionProvenance {
     pub source: InstallSource,
     /// The trust classification of that source.
     pub trust: TrustClass,
-    /// The trust-anchored publisher id whose key verified the signature. Present
-    /// only for a [`TrustClass::KnownPublisher`] install.
+    /// The publisher id whose key verified the signature. Present for a
+    /// signature-verified install.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publisher_id: Option<String>,
+    /// The Ed25519 public key (hex) that verified the signature, so a later
+    /// install can tell a change of publisher key from an update, and the
+    /// first-party test can compare it with the built-in key. Absent for an
+    /// unsigned install and for a sidecar an earlier version wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher_key: Option<String>,
     /// The verified `name@version+blake3:<hex>` version identity, recorded for
     /// audit/display. Present for a signature-verified install.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -89,9 +117,10 @@ pub struct ExtensionProvenance {
 }
 
 impl ExtensionProvenance {
-    /// A signature-verified Marketplace install: the source's signature verified
-    /// against the registry trust anchor for `publisher_id`, binding the exact
-    /// installed bytes (`version_identity`).
+    /// LEGACY constructor: a [`TrustClass::KnownPublisher`] record, as an
+    /// install before the configured trust root wrote it. Such a record is
+    /// neither first-party nor trusted; installs record
+    /// [`Self::from_verified`] instead.
     pub fn known_publisher(
         source: InstallSource,
         publisher_id: impl Into<String>,
@@ -101,7 +130,30 @@ impl ExtensionProvenance {
             source,
             trust: TrustClass::KnownPublisher,
             publisher_id: Some(publisher_id.into()),
+            publisher_key: None,
             version_identity: Some(version_identity.into()),
+            source_dir: None,
+        }
+    }
+
+    /// The provenance of a signature-verified install of `artifact`: the
+    /// publisher account and key that verified, the exact version identity,
+    /// and how the configured trust root classified the key.
+    pub fn from_verified(
+        source: InstallSource,
+        artifact: &crate::market::VerifiedArtifact,
+    ) -> Self {
+        let trust = match artifact.publisher_trust() {
+            PublisherTrust::FirstParty => TrustClass::FirstParty,
+            PublisherTrust::Pinned(_) => TrustClass::PinnedPublisher,
+            PublisherTrust::Unpinned(_) => TrustClass::UnpinnedPublisher,
+        };
+        Self {
+            source,
+            trust,
+            publisher_id: Some(artifact.publisher_id().to_string()),
+            publisher_key: Some(artifact.publisher_key().to_ascii_lowercase()),
+            version_identity: Some(artifact.identity().to_string()),
             source_dir: None,
         }
     }
@@ -113,6 +165,7 @@ impl ExtensionProvenance {
             source: InstallSource::LocalFile,
             trust: TrustClass::Unsigned,
             publisher_id: None,
+            publisher_key: None,
             version_identity: None,
             source_dir: None,
         }
@@ -132,10 +185,76 @@ impl ExtensionProvenance {
         }
     }
 
-    /// Whether this provenance is a signature-verified known-publisher install
-    /// (the only classification that keeps a trusted-scope Extension first-party).
+    /// Whether the launch trust tier may treat this install as first-party:
+    /// exactly [`Self::is_first_party`].
+    ///
+    /// The name predates the configured trust root, when any signature that
+    /// verified against a registry's own `publishers.toml` counted; that
+    /// vouched for nothing, so a key a registry offered, a key an operator
+    /// pinned and a legacy `known-publisher` record all answer `false` here.
     pub fn is_known_publisher(&self) -> bool {
-        matches!(self.trust, TrustClass::KnownPublisher)
+        self.is_first_party()
+    }
+
+    /// Whether the built-in first-party key ([`BUILTIN_FIRST_PARTY`]) signed
+    /// this install: the only record that keeps a trusted-scope Extension
+    /// first-party at launch.
+    pub fn is_first_party(&self) -> bool {
+        let builtin = BUILTIN_FIRST_PARTY.map(|builtin| builtin.designation());
+        self.is_first_party_for(builtin.as_ref())
+    }
+
+    /// [`Self::is_first_party`] against `root`'s first-party key.
+    pub fn is_first_party_under(&self, root: &TrustRoot) -> bool {
+        self.is_first_party_for(root.first_party())
+    }
+
+    fn is_first_party_for(
+        &self,
+        first_party: Option<&crate::market::PublisherDesignation>,
+    ) -> bool {
+        // The class alone is not enough: the recorded account and key must be
+        // the first-party designation's, so a sidecar cannot promote itself.
+        self.trust == TrustClass::FirstParty
+            && first_party.is_some_and(|first_party| {
+                self.publisher_id.as_deref() == Some(first_party.publisher_id.as_str())
+                    && self
+                        .publisher_key
+                        .as_deref()
+                        .is_some_and(|key| key.eq_ignore_ascii_case(&first_party.ed25519_public))
+            })
+    }
+
+    /// Whether this install was signed by a key `root` trusts *now*: the
+    /// first-party key, or a pinned key `root` still pins for the recorded
+    /// account. Re-checked against the current root, so un-pinning a
+    /// publisher withdraws the trust its earlier installs carried.
+    pub fn is_trusted_publisher_under(&self, root: &TrustRoot) -> bool {
+        match self.trust {
+            TrustClass::FirstParty => self.is_first_party_under(root),
+            TrustClass::PinnedPublisher => match (&self.publisher_id, &self.publisher_key) {
+                (Some(id), Some(key)) => {
+                    root.designation_for(id).is_some_and(|(designation, trust)| {
+                        trust.is_trusted() && designation.ed25519_public.eq_ignore_ascii_case(key)
+                    })
+                }
+                _ => false,
+            },
+            TrustClass::KnownPublisher | TrustClass::Unsigned | TrustClass::UnpinnedPublisher => {
+                false
+            }
+        }
+    }
+
+    /// Whether the install came from a publisher key no configured trust root
+    /// pinned — an unpinned key, or a legacy `known-publisher` record whose key
+    /// was never checked against one — so the launcher must ask a person
+    /// before it runs.
+    pub fn requires_publisher_approval(&self) -> bool {
+        matches!(
+            self.trust,
+            TrustClass::UnpinnedPublisher | TrustClass::KnownPublisher
+        )
     }
 
     /// The sidecar path within a store Extension directory.
@@ -188,7 +307,12 @@ mod tests {
 
         let loaded = ExtensionProvenance::load_from_store_dir(&dir).expect("sidecar loads back");
         assert_eq!(loaded, prov);
-        assert!(loaded.is_known_publisher());
+        // A legacy `known-publisher` record (verified only against a registry's
+        // own publishers.toml) is neither first-party nor trusted.
+        assert!(!loaded.is_known_publisher());
+        assert!(!loaded.is_first_party());
+        assert!(!loaded.is_trusted_publisher_under(&TrustRoot::empty()));
+        assert!(loaded.requires_publisher_approval());
         assert_eq!(loaded.publisher_id.as_deref(), Some("acme"));
 
         // Kebab-case tokens on disk.

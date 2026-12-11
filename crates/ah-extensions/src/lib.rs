@@ -72,6 +72,7 @@ pub mod status_bar_widgets;
 pub mod store;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+pub mod trust_root;
 pub mod update;
 pub mod update_policy;
 pub mod with_selection;
@@ -134,6 +135,10 @@ pub use schema::{
     load_extension, load_extension_payload, validate_egress_host,
 };
 pub use store::{DirExtensionStore, ExtensionStore, extensions_store_root, extensions_store_roots};
+pub use trust_root::{
+    BUILTIN_FIRST_PARTY, NeedsTrustDecision, PinOutcome, PublisherTrust, TRUST_ROOT_FILE,
+    TrustRoot, TrustRootScope, key_fingerprint, pin_publisher,
+};
 pub use update::{
     InstalledRecordError, PlannedUpdate, UpdateError, apply_update, installed_revision, plan_update,
 };

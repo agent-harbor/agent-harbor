@@ -555,7 +555,9 @@ fn verified_snapshot_retains_original_bytes_and_verifying_key_after_source_chang
                 .verify("mixed", "1.0.0")
                 .unwrap_err()
                 .to_string()
-                .contains("not in the registry")
+                // The registry's `publishers.toml` no longer offers the key, and
+                // no configured trust root pins it: nothing can verify it.
+                .contains("the registry offers no key for")
         );
         Ok(())
     });

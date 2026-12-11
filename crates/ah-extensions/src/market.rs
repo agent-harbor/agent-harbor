@@ -10,7 +10,7 @@
 //!
 //! ```text
 //! <root>/
-//! ├── publishers.toml                 # trust anchor: publisher id → ed25519 key
+//! ├── publishers.toml                 # offered keys: publisher id → ed25519 key (not trusted)
 //! └── <name>/<version>/
 //!     ├── extension.toml              # the manifest, copied verbatim under the
 //!     │                               # source's filename (legacy: extra.toml)
@@ -29,11 +29,17 @@
 //! manifest + payload, so the signature binds to the exact bytes an installer
 //! will materialize.
 //!
-//! **Trust.** `publishers.toml` is the trust anchor, mirroring the vault's
-//! `RefresherDesignation` model: verification trusts the *authorized* publisher
-//! key recorded there, never a key an artifact merely claims. The registry
-//! establishes a publisher's key on first publish (trust-on-first-use) and
-//! rejects a later publish that presents a different key for the same id.
+//! **Trust comes from outside the registry.** `publishers.toml` is the
+//! registry's own record of the keys its publishers registered: it is written on
+//! a publisher's first publish and refuses a later publish that presents a
+//! different key for the same id, but whoever controls the directory controls
+//! it, so it is never a trust anchor. Verification takes the key of an account
+//! the configured [`crate::trust_root::TrustRoot`] trusts (the built-in
+//! first-party key, or a key an operator pinned outside every registry) from
+//! that root, and checks an account the root does not trust against the key the
+//! registry *offers*, classifying the result
+//! [`crate::trust_root::PublisherTrust::Unpinned`]: consistent, but not trusted
+//! until a person decides (`specs/Extensions.md` § "Publisher trust root").
 //!
 //! **Install reduces to add-from-file.** [`Registry::fetch_verified`] fetches an
 //! artifact into a caller-supplied directory *after* verifying its signature;
@@ -56,6 +62,7 @@ use crate::payload::{
 };
 use crate::revocation::RevocationList;
 use crate::schema::VersionIdentity;
+use crate::trust_root::{NeedsTrustDecision, PublisherTrust, TrustRoot};
 
 /// Basename of the trust-anchor file at a registry root.
 const PUBLISHERS_FILE: &str = "publishers.toml";
@@ -166,7 +173,7 @@ pub struct PublisherDesignation {
 
 impl PublisherDesignation {
     /// The [`ProvenanceVerifier`] for this designation's public key.
-    fn verifier(&self) -> Result<ProvenanceVerifier> {
+    pub(crate) fn verifier(&self) -> Result<ProvenanceVerifier> {
         let bytes = hex::decode(&self.ed25519_public)
             .with_context(|| format!("publisher '{}' has a non-hex key", self.publisher_id))?;
         let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
@@ -226,8 +233,9 @@ impl PublisherDesignation {
     }
 }
 
-/// The trust anchor at a registry root: the set of authorized publisher
-/// designations.
+/// A registry root's own record of its publishers' keys (`publishers.toml`).
+/// It is what the registry *offers* an installer, never a trust anchor: the
+/// configured [`crate::trust_root::TrustRoot`] decides which keys are trusted.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PublisherRegistry {
     #[serde(default)]
@@ -292,6 +300,7 @@ pub struct VerifiedArtifact {
     identity: VersionIdentity,
     publisher: PublisherDesignation,
     signature_scheme: ArtifactSignatureScheme,
+    trust: PublisherTrust,
 }
 
 impl VerifiedArtifact {
@@ -305,11 +314,21 @@ impl VerifiedArtifact {
         &self.snapshot.extra().manifest
     }
 
-    /// Account selected through the trust-anchor designation that verified.
+    /// Account selected through the designation that verified.
     /// This accessor alone is NOT evidence that the account was signed. Use
     /// [`Self::authenticated_publisher_id`] for that stronger requirement.
     pub fn publisher_id(&self) -> &str {
         &self.publisher.publisher_id
+    }
+
+    /// How the configured trust root classifies the key that verified: the
+    /// built-in first-party key, a pinned key, or a key only the registry
+    /// offered ([`PublisherTrust::Unpinned`], carrying the decision a person
+    /// must make). This is the only trust evidence a verification carries: a
+    /// signature that verified against an offered key proves the artifact is
+    /// consistent with the registry, nothing more.
+    pub fn publisher_trust(&self) -> &PublisherTrust {
+        &self.trust
     }
 
     /// Account authenticated by the v2 signature, or `None` for legacy v1.
@@ -477,12 +496,42 @@ pub struct PublishedArtifact {
 /// or a workspace's `.ah/org/extensions/`).
 pub struct Registry {
     root: PathBuf,
+    /// The trust root verification classifies publisher keys against. `None`
+    /// loads this process's configured root ([`TrustRoot::discover`]) at each
+    /// verification, so a caller that names only a directory still never
+    /// trusts the directory.
+    trust_root: Option<TrustRoot>,
 }
 
 impl Registry {
-    /// A registry rooted at `root`.
+    /// A registry rooted at `root`, verified against this process's configured
+    /// publisher trust root ([`TrustRoot::discover`]).
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            trust_root: None,
+        }
+    }
+
+    /// A registry rooted at `root`, verified against `trust_root`.
+    pub fn with_trust_root(root: impl Into<PathBuf>, trust_root: TrustRoot) -> Self {
+        Self {
+            root: root.into(),
+            trust_root: Some(trust_root),
+        }
+    }
+
+    /// The registry root directory.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The trust root this registry's artifacts are classified against.
+    fn trust_root(&self) -> Result<std::borrow::Cow<'_, TrustRoot>> {
+        match &self.trust_root {
+            Some(root) => Ok(std::borrow::Cow::Borrowed(root)),
+            None => Ok(std::borrow::Cow::Owned(TrustRoot::discover()?)),
+        }
     }
 
     /// The org-internal registry for a workspace: `<repo_root>/.ah/org/extensions`.
@@ -554,9 +603,11 @@ impl Registry {
         Ok(())
     }
 
-    /// Establish (trust-on-first-use) or confirm the publisher's key in the
-    /// trust anchor. Rejects a later publish that presents a *different* key for
-    /// an already-recorded id.
+    /// Record the publisher's key in the registry's own `publishers.toml` on its
+    /// first publish, or confirm it. Rejects a later publish that presents a
+    /// *different* key for an already-recorded id. The record only lets the
+    /// registry offer the key to installers; it confers no trust (an installer
+    /// trusts the configured [`TrustRoot`], see the module documentation).
     fn register_publisher(&self, designation: &PublisherDesignation) -> Result<()> {
         let _lock = crate::payload::publisher_lock(&open_root(&self.root)?)?;
         let mut registry = self.load_publishers()?;
@@ -773,16 +824,18 @@ impl Registry {
     }
 
     /// Fetch `name@version` into `dst_dir` **after** verifying its Ed25519
-    /// signature against the registry's trust anchor. Recomputes the content
+    /// signature ([`Self::verify`]: the trusted key of a first-party or pinned
+    /// account, else the key the registry offers). Recomputes the content
     /// address from the artifact bytes (via [`crate::load_extension`]) and verifies the
     /// signature in its declared scheme, so a tampered payload
-    /// or manifest, or a signature from a non-authorized key, fails. On success
+    /// or manifest, or a signature from another key, fails. On success
     /// the manifest + payload are copied to `dst_dir` (a ready add-from-file
     /// source); the sidecar/signature metadata are not copied.
     ///
-    /// Returns the verified [`VersionIdentity`] together with the trust-anchored
-    /// publisher id (the id whose authorized key verified the signature), so the
-    /// install path can record known-publisher provenance in the local store.
+    /// Returns the verified evidence: the [`VersionIdentity`], the publisher
+    /// designation whose key verified the signature, and how the configured
+    /// trust root classifies that key ([`VerifiedArtifact::publisher_trust`]),
+    /// which is what the install path records as provenance.
     pub fn fetch_verified(
         &self,
         name: &str,
@@ -833,16 +886,30 @@ impl Registry {
             );
         }
 
-        // Verify against the AUTHORIZED publisher key from the trust anchor.
-        let publishers = self.load_publishers()?;
-        let designation = publishers.get(&sidecar.publisher_id).ok_or_else(|| {
-            anyhow::anyhow!(
-                "artifact '{name}@{version}' claims publisher '{}', which is not in the registry \
-                 trust anchor ({})",
-                sidecar.publisher_id,
-                self.publishers_path().display()
-            )
-        })?;
+        // The key comes from the configured trust root when it trusts the
+        // claimed account (first-party or pinned): a registry can neither re-key
+        // a trusted publisher nor vouch for one. Otherwise the registry's own
+        // record only OFFERS a key, which must still verify the signature, and
+        // the result is unpinned: a decision for a person, not trust.
+        let trust_root = self.trust_root()?;
+        let (designation, trust) = match trust_root.designation_for(&sidecar.publisher_id) {
+            Some((designation, trust)) => (designation.clone(), trust),
+            None => {
+                let publishers = self.load_publishers()?;
+                let offered = publishers.get(&sidecar.publisher_id).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "artifact '{name}@{version}' claims publisher '{}', which no configured \
+                         publisher trust root pins and the registry offers no key for ({}; not a \
+                         trust anchor)",
+                        sidecar.publisher_id,
+                        self.publishers_path().display()
+                    )
+                })?;
+                let decision = NeedsTrustDecision::for_designation(offered)?;
+                (offered.clone(), PublisherTrust::Unpinned(decision))
+            }
+        };
+        let designation = &designation;
         match sidecar.signature_scheme {
             ArtifactSignatureScheme::LegacyV1 => designation.verify(&identity, &signature)?,
             ArtifactSignatureScheme::AccountV2 => {
@@ -870,6 +937,7 @@ impl Registry {
             identity,
             publisher: designation.clone(),
             signature_scheme: sidecar.signature_scheme,
+            trust,
         })
     }
 

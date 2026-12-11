@@ -18,8 +18,8 @@ use ah_extensions::install::{FileFragmentStore, FragmentStore, InstallRequest};
 use ah_extensions::update_policy::{CheckStatus, HardCheck};
 use ah_extensions::{
     GrantLayer, PartGrant, PublisherIdentity, Registry, RepositoryNarrowing, RuntimeSupport,
-    TrustedGrants, TrustedScope, forget_installed, install_verified_extension, load_extension,
-    ui_plugin_link,
+    TrustRoot, TrustRootScope, TrustedGrants, TrustedScope, forget_installed,
+    install_verified_extension, load_extension, ui_plugin_link,
 };
 
 /// Write an Extension named `name` whose UI plugins are `(path, id)` pairs.
@@ -60,8 +60,11 @@ fn the_install_record_links_each_ui_plugin_by_its_manifest_id() {
                 "ci",
                 &[("ci-status", "ci-status-panel"), ("ci-log", "ci-log")],
             );
-            let registry = Registry::new(tmp.path().join("registry"));
             let publisher = PublisherIdentity::from_seed("acme", [3; 32]);
+            let registry = Registry::with_trust_root(
+                tmp.path().join("registry"),
+                TrustRoot::empty().with_pinned(publisher.designation(), TrustRootScope::User)?,
+            );
             registry
                 .publish(&load_extension(&source).unwrap(), &source, &publisher)
                 .unwrap();

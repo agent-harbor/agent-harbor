@@ -29,8 +29,11 @@ use ah_extensions::manage::{
     ExtensionsScope, TrustPolicy, UnsignedDisposition, install_extra, store_dir_for,
 };
 use ah_extensions::site_pack::{SitePackSource, find_site_pack};
-use ah_extensions::{PublisherIdentity, Registry, extensions_store_roots, load_extension};
-use config_core::paths::Paths;
+use ah_extensions::{
+    PublisherIdentity, Registry, TrustRootScope, extensions_store_roots, load_extension,
+    pin_publisher,
+};
+use config_core::paths::{Paths, discover_paths};
 
 /// One test's log file; its path is printed when the test fails.
 struct Log {
@@ -271,9 +274,15 @@ fn marketplace_pack_is_signed_until_its_bytes_change() {
     write_pack_extension(&src, "shop-tools", PACK_BODY, "return 1;\n");
     let extension = load_extension(&src).unwrap();
     let market = tmp.path().join("market");
-    Registry::new(&market)
-        .publish(&extension, &src, &PublisherIdentity::generate("acme"))
-        .unwrap();
+    let acme = PublisherIdentity::generate("acme");
+    // A pack is Marketplace-signed only when its publisher's key is pinned in
+    // the configured trust root (SITE-AREQ3, `specs/Extensions.md` § "Publisher
+    // trust root"): pin it where the install reads it (`cfg`) and where the
+    // site-pack loader discovers it (beside `$AH_HOME/config.toml`).
+    for paths in [&cfg, &discover_paths(None)] {
+        pin_publisher(paths, TrustRootScope::User, &acme.designation()).unwrap();
+    }
+    Registry::new(&market).publish(&extension, &src, &acme).unwrap();
     install_extra(
         &cfg,
         "shop-tools",

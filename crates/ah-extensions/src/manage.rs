@@ -27,6 +27,7 @@ use crate::provenance::{ExtensionProvenance, InstallSource};
 use crate::revocation::RevocationList;
 use crate::schema::VersionIdentity;
 use crate::store::{DirExtensionStore, extensions_store_root, extensions_store_roots, ref_name};
+use crate::trust_root::{NeedsTrustDecision, PublisherTrust, TrustRoot};
 use crate::{Extension, ExtensionRef, load_extension};
 
 /// The grant that gates an outward Marketplace publish
@@ -240,10 +241,11 @@ pub enum UnsignedDisposition {
 /// the raw `[extensions.trust]` config (`ah-config-types`) so this crate carries no
 /// config dependency.
 ///
-/// A **signed** source (a Marketplace artifact whose Ed25519 signature verifies
-/// against the registry trust anchor — see [`crate::market::Registry`]) always
-/// installs cleanly; the policy governs only the **unsigned** path (a local
-/// `--from` directory, or an artifact lacking a valid trust-anchored signature).
+/// A source signed by a **trusted** key (the built-in first-party key, or a key
+/// pinned in the configured publisher trust root, [`crate::trust_root`]) always
+/// installs cleanly; the policy governs the **untrusted** paths: a local
+/// `--from` directory, and a registry artifact signed by a key only the
+/// registry offers (an unpinned publisher), which is treated as unsigned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrustPolicy {
     /// How to treat an unsigned/untrusted source.
@@ -296,7 +298,7 @@ impl TrustPolicy {
     }
 
     /// Enforce the policy for a source. `signed` is `true` when the source
-    /// carried a trust-anchored signature (a verified Marketplace fetch).
+    /// carried a signature by a trusted key (first-party or pinned).
     ///
     /// - Signed ⇒ `Ok(None)` (installs cleanly under any policy).
     /// - Unsigned + `allow` ⇒ `Ok(None)`.
@@ -321,6 +323,58 @@ impl TrustPolicy {
             ),
         }
     }
+
+    /// Enforce the policy for a registry artifact signed by a key no configured
+    /// trust root pins. Such a source is untrusted exactly like an unsigned
+    /// one: `refuse` (or `require-signature`) refuses it with the
+    /// [`InstallApprovalNeeded::NeedsTrustDecision`] a caller can put to a
+    /// person; `warn` installs it with a warning naming the key's fingerprint;
+    /// `allow` installs it silently. Nothing here pins the key.
+    pub fn enforce_unpinned(
+        &self,
+        name: &str,
+        decision: &NeedsTrustDecision,
+    ) -> Result<Option<String>> {
+        match self.unsigned_disposition() {
+            UnsignedDisposition::Allow => Ok(None),
+            UnsignedDisposition::Warn => Ok(Some(format!(
+                "Extension '{name}' is signed by publisher '{}' (key {}), which no configured \
+                 publisher trust root pins: the registry that offered the key cannot vouch for it, \
+                 so the Extension is installed as UNTRUSTED (third-party; its site packs need a \
+                 person's approval). Check the fingerprint with the publisher and pin the key \
+                 to trust it. (`[extensions.trust] unsigned = \"refuse\"` to fail closed.)",
+                decision.publisher, decision.fingerprint
+            ))),
+            UnsignedDisposition::Refuse => Err(InstallApprovalNeeded::NeedsTrustDecision {
+                name: name.to_string(),
+                decision: decision.clone(),
+            }
+            .into()),
+        }
+    }
+}
+
+/// An install a person can unblock: the caller shows the question (with the
+/// fingerprints it carries), and retries with the person's answer.
+///
+/// Returned inside the `anyhow` error of [`install_extra`]; find it with
+/// `error.downcast_ref::<InstallApprovalNeeded>()`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InstallApprovalNeeded {
+    /// The artifact is signed by a key no configured trust root pins, and the
+    /// trust policy refuses untrusted sources. "Trust this publisher key?":
+    /// a yes is [`crate::trust_root::pin_publisher`], then a retry.
+    #[error(
+        "refusing to install Extension '{name}': the trust policy is `refuse` (or \
+         `require-signature = true`) and {decision}. To trust it, pin the key in the publisher \
+         trust root (`[[publishers]]` in extension-publishers.toml beside your configuration file)"
+    )]
+    NeedsTrustDecision {
+        /// The Extension being installed.
+        name: String,
+        /// The publisher and the fingerprint of the offered key.
+        decision: NeedsTrustDecision,
+    },
 }
 
 /// Compose the floor-clamped effective layered default from the resolved
@@ -647,8 +701,11 @@ pub fn remove_extra(
 ///    same add-from-file primitive as `add --from`.
 /// 2. `marketplace` — a signed registry root (an outward Marketplace mirror or a
 ///    workspace's `.ah/org/extensions`): the artifact is fetched into a temp dir and
-///    its Ed25519 signature verified against the registry trust anchor *before*
-///    it reduces to add-from-file. No separate download-and-apply code.
+///    its Ed25519 signature verified *before* it reduces to add-from-file. The
+///    key is the configured trust root's for a first-party or pinned publisher
+///    (loaded for `paths`, never from the registry); a key only the registry
+///    offers is an unpinned publisher, governed by `policy` like an unsigned
+///    source. No separate download-and-apply code.
 /// 3. neither — an error explaining how to supply a source.
 pub fn install_extra(
     paths: &Paths,
@@ -672,13 +729,18 @@ pub fn install_extra(
         (staged, trust_warning)
     } else if let Some(market_root) = marketplace {
         // Fetch → verify → add-from-file. `fetch_verified` verifies the Ed25519
-        // signature against the registry trust anchor AND refuses a revoked
-        // artifact, so this is a SIGNED, trust-anchored source: the trust policy
-        // installs it cleanly (the always-verify Marketplace path is never
-        // weakened). The fetched artifact is staged into a temp dir, then
-        // materialized into the store over the exact same add-from-file path a
-        // local `--from` uses.
-        let registry = Registry::new(market_root);
+        // signature AND refuses a revoked artifact. Which key verifies is the
+        // configured trust root's business, loaded for `paths` and never from
+        // the registry: a first-party or pinned publisher is verified with its
+        // trusted key and installs cleanly under any policy (the always-verify
+        // path is never weakened); a key only the registry offers is an
+        // UNPINNED publisher, which the policy treats like an unsigned source.
+        // The fetched artifact is staged into a temp dir, then materialized
+        // into the store over the exact same add-from-file path a local
+        // `--from` uses.
+        let trust_root =
+            TrustRoot::load(paths).context("failed to load the publisher trust root")?;
+        let registry = Registry::with_trust_root(market_root, trust_root);
         let version = registry.resolve_version(&name, reference.version.as_deref())?;
         let temp = tempfile::tempdir().context("failed to create Marketplace staging dir")?;
         let verified =
@@ -688,21 +750,22 @@ pub fn install_extra(
                     market_root.display()
                 )
             })?;
-        let trust_warning = policy.enforce(true, &name)?;
+        let trust_warning = match verified.publisher_trust() {
+            PublisherTrust::FirstParty | PublisherTrust::Pinned(_) => {
+                policy.enforce(true, &name)?
+            }
+            PublisherTrust::Unpinned(decision) => policy.enforce_unpinned(&name, decision)?,
+        };
         let staged = add_from_file(&name, temp.path())?;
 
-        // D3: record KNOWN-PUBLISHER provenance — the artifact's Ed25519 signature
-        // verified against the registry trust anchor for `publisher_id`, binding
-        // the exact installed bytes. The launch trust tier reads this to keep a
-        // signature-verified Extension first-party even in a trusted scope, and to
-        // distinguish it from an unsigned local install.
+        // D3: record the publisher provenance — the account and key whose
+        // signature verified, binding the exact installed bytes, and how the
+        // trust root classified the key. The launch trust tier keeps only a
+        // first-party install first-party; the site-pack gate counts only a
+        // first-party or pinned install as signed.
         record_provenance(
             &name,
-            &ExtensionProvenance::known_publisher(
-                InstallSource::Marketplace,
-                verified.publisher_id().to_string(),
-                verified.identity().to_string(),
-            ),
+            &ExtensionProvenance::from_verified(InstallSource::Marketplace, &verified),
         )?;
 
         // D4: propagate the source registry's revocations FOR THIS EXTRA NAME
