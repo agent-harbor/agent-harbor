@@ -4028,7 +4028,7 @@ Every host that is not NixOS takes this flow ([Installation Method Selection](#i
 3. **Install the prerequisites** that are missing: `ca-certificates`; `curl` when neither `curl`
    nor `wget` is present; and `gnupg` for APT. They go through the same confirmation as step 4.
 
-4. **Add the repository and its key.** ☐ Proposed (BPP, 2026-12-11), replacing the
+4. **Add the repository and its key.** _Approved 2026-12-11 by ZK (delete SKIP_GPG_CHECK)._ ☐ Not implemented. It replaces the
    `SKIP_GPG_CHECK=true` test hook that skipped the key and marked the repository trusted: the
    script has no way to skip a key, in production or in a test. A test bundle is built by
    `scripts/bundle-install-script.sh` from a throwaway keys directory, so it pins the throwaway
@@ -4562,7 +4562,7 @@ This prevents redundant daemon installation and FSKit activation prompts for ins
 **Automated tests:**
 
 - `ci.yml` `verify-install-script` (`scripts/verify-install-script-e2e.sh`): the bundled script, piped
-  into `sh` as users run it, installs from test repositories built from the run's packages (☐ Proposed:
+  into `sh` as users run it, installs from test repositories built from the run's packages (approved 2026-12-11, ☐ not implemented:
   signed with throwaway keys that a test bundle pins, not unsigned), in
   the production layout, on Ubuntu, Debian, Fedora, Rocky Linux, Arch and Alpine. `ah --version`,
   `oq --version` and `ah --help` then work.
