@@ -340,6 +340,12 @@ fn tighten_rows() -> Vec<Row> {
             Some((json!({ "host-view": "system" }), json!("none"))),
         ),
         row(
+            "agent-harbor-ui",
+            Flag,
+            (json!({}), json!("allowed")),
+            Some((json!({ "agent-harbor-ui": "allowed" }), json!("refused"))),
+        ),
+        row(
             "mode",
             Section,
             (json!({ "mode": "static" }), json!("dynamic")),
@@ -516,6 +522,7 @@ fn test_tighten_only_profile_refuses_each_widening_override() {
     let spec_table: &[&[&str]] = &[
         &["network", "allow-network", "egress-allowlist"],
         &["host-view"],
+        &["agent-harbor-ui"],
         &["mode"],
         &["rw-paths", "overlay-paths"],
         &["blacklist-paths"],
@@ -1528,4 +1535,68 @@ fn a_commands_default_profile_applies_only_when_nothing_selects() {
     )
     .expect("configured");
     assert_eq!(configured.origin.profile.as_str(), "default-tight");
+}
+
+/// SBP-AREQ7 (milestone M9k): `agent-harbor-ui` is a profile field, refused by
+/// default and in every built-in; the user's own layer may allow it and the
+/// resolved spec carries it; a repository may not allow it; and a profile that
+/// refuses keeps the revision it had before the field existed.
+#[test]
+fn agent_harbor_ui_is_a_profile_permission_a_repository_cannot_grant() {
+    for builtin in BUILTIN_PROFILES {
+        let spec = resolve(&select(builtin), vec![]).expect("a built-in resolves");
+        assert_eq!(spec.agent_harbor_ui, AgentHarborUi::Refused, "{builtin}");
+        assert!(
+            spec.to_json_value().get("agent_harbor_ui").is_none(),
+            "{builtin}: a refusing spec's JSON form is unchanged"
+        );
+    }
+
+    let manager = resolve(
+        &select("manager"),
+        vec![user(json!({ "sandbox-profiles": { "manager": {
+            "extends": "local", "agent-harbor-ui": "allowed",
+        } } }))],
+    )
+    .expect("the user may allow it");
+    assert_eq!(manager.agent_harbor_ui, AgentHarborUi::Allowed);
+    assert_eq!(manager.to_json_value()["agent_harbor_ui"], json!("allowed"));
+    assert_eq!(
+        SandboxSpec::from_json_value(&manager.to_json_value()).expect("round trip"),
+        manager
+    );
+
+    let errors = resolve(
+        &select("manager"),
+        vec![repo(json!({ "sandbox-profiles": { "manager": {
+            "extends": "local", "agent-harbor-ui": "allowed",
+        } } }))],
+    )
+    .expect_err("a repository cannot allow it")
+    .errors;
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.key.as_deref() == Some("sandbox-profiles.manager.agent-harbor-ui")),
+        "{errors:?}"
+    );
+
+    let revision = |fields: Value| {
+        let config =
+            EffectiveConfig::new(vec![user(json!({ "sandbox-profiles": { "p": fields } }))]);
+        SandboxProfileCatalog::from_config(&config)
+            .normalize("p")
+            .expect("resolves")
+            .revision
+    };
+    assert_eq!(
+        revision(json!({ "extends": "local" })),
+        revision(json!({ "extends": "local", "agent-harbor-ui": "refused" })),
+        "refusing explicitly is the default, revision included"
+    );
+    assert_ne!(
+        revision(json!({ "extends": "local" })),
+        revision(json!({ "extends": "local", "agent-harbor-ui": "allowed" })),
+        "allowing is a different profile"
+    );
 }

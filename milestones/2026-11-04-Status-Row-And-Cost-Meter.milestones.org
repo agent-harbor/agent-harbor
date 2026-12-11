@@ -1519,6 +1519,12 @@
     - [ ] 3. The registries (=ah-server/src/dashboards.rs=, the viewer lease) admit a peer that is unsandboxed, or whose sandbox a launcher claimed with =allowed=; they refuse every other sandboxed peer =not-authorized=, as today.
     - [ ] 4. Windows: =OsProcessTable::start_time= reads the creation time (=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)=, =GetProcessTimes=); =PeerProcess= gets a Windows source for a named-pipe client (=GetNamedPipeClientProcessId=, the client token's user SID against the daemon's, its AppContainer, restricted and integrity marks, membership of a claimed =ah-sandbox-*= job, the interpose DLL), so an unsandboxed same-user peer is attested =Unsandboxed= and a sandboxed one is attributed to its launcher's claim. Unit tests are =cfg=-gated; the crate is checked for =x86_64-pc-windows-msvc= where the toolchain allows. Pushed to =status-bar-m9k= as READY-MOVE for the live check on eli-pc (M9j).
 
+    Notes (2026-12-11, the M16 driver; the operator's two default decisions are open, see below):
+    - Built, independent of them: the =agent-harbor-ui= profile field (=AgentHarborUi= in =SandboxSpec=, in its JSON and a profile's revision only when =allowed=; tighten-only order =allowed= → =refused=; refused from an untrusted layer); the =claim-sandbox= dashboard op (=SandboxClaim=, =SandboxIdentity=), the daemon's claim table released with the launcher's connection, and =DashboardService::caller= (a matching claim's permission decides, =refused= winning; otherwise the kernel attestation); the launchers' claims (Linux: =sandbox-core='s =exec_process_observed_started= and the child's =pid_for_children=; macOS: the stand-in's pid and start time; Windows: the session's job created as =ah-sandbox-<session>=, a taken name falling back to an anonymous, unclaimed job); Windows =OsProcessTable::start_time= (=GetProcessTimes=) and the named-pipe peer (=GetNamedPipeClientProcessId=, the token's user, AppContainer, restricted and integrity checks, =PeerProcess::in_job_named=).
+    - Waiting on the decisions: the policy-floor pin of =agent-harbor-ui= in =third_party_native_minimal_v1= and whether a built-in =manager= profile ships (decision 1). Unclaimed sandboxed peers stay refused, today's behaviour and the proposed decision 2.
+    - Open: the interpose-DLL corroboration on Windows (an unclaimed interpose sandbox carries the user's token and passes the token checks).
+    - Evidence on bare-003 (Linux): the workspace type-checks with tests; =ah-ipc= type-checks for =x86_64-pc-windows-gnu= with tests; tests pass: =ah-config-types= sandbox_profiles, =ah-domain-types= sandbox, =ah-ipc= lib, =ah-server= dashboards (the claim tests with a real nested user and PID namespace), =sandbox-core= lib, =ah-cli= sandbox_claim. =ah-sandbox-windows= cannot be type-checked from Linux (=detours-rs= needs MSVC): it and the cfg(windows) tests run on eli-pc (M9j).
+
 *** Verification
     - test_name: a profile decides whether its sandboxed viewer registers
       file: crates/ah-server tests (Linux, a real sandbox via sandbox-core)
@@ -1536,6 +1542,28 @@
       description: The creation time of this process and of a child is read and stays the same across reads; a child connecting to a named pipe is attested =Unsandboxed=, and one in a claimed =ah-sandbox-*= job is attributed to it. Run on eli-pc.
       status: pending
       allowed_mocks: none
+
+** M2i: The capture directories of a host are bounded in total (LRC-AREQ9)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2h M9k
+   :executor: the M16 driver
+   :END:
+
+   The operator's decision of 2026-12-11: a configurable host-wide total cap on request captures, evicting the oldest closed sessions' captures first, logged. LLM-Request-Capture.md LRC-AREQ9. After M9k (ah-status-row, 2026-12-11). The default is the operator's (DECISION NEEDED; proposed 10 GiB). Heavy builds and tests run on bare-003 while its load is under 40, otherwise gpu-server-001 or arch.
+
+*** Deliverables
+    - [ ] 1. =llm-proxy.capture-total-max-bytes= (integer at least 1, default per the decision), applied only from the operator's layers, exported as =AH_REQUEST_CAPTURE_TOTAL_MAX_BYTES= like the other capture keys, with an =ah config= test.
+    - [ ] 2. =llm_api_proxy::capture_dir::enforce_total_cap(root, max_bytes)=, run by each launch after =remove_expired_session_dirs= and before it creates its directory: measures every session directory under the root and, while the total is over the cap, removes whole closed (unheld) sessions' directories, oldest last write first; a held directory is never removed; each removal is logged with its size and the totals.
+    - [ ] 3. =Configuration.md=, =configuration-keys-inventory.md= and the regenerated config schema carry the key.
+
+*** Verification
+    - test_name: the oldest closed sessions are evicted to bring the total within the cap
+      file: crates/llm-api-proxy/src/capture_dir.rs
+      description: Several closed session directories of known sizes and ages, and a live one held by a launch, under a small cap: the oldest closed ones are removed until the total is within the cap, the newest closed and the live one are kept, and a cap the live session alone exceeds removes every closed one and keeps it.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: evicting the newest first, or evicting a held directory, fails it.
 
 ** M9h: Granted Extension intents reach the viewer, and M9d's end-to-end popup test
    :PROPERTIES:

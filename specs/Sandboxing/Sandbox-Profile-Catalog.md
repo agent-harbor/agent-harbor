@@ -144,6 +144,7 @@ of its order. The orders reuse the policy floor's `Monotonicity` machinery
 | -------------------------------------------------------- | ----------------------------------------- |
 | `network`                                                | to `none`; `egress-allowlist` to a subset |
 | `host-view`                                              | `full` → `system` → `none`                |
+| `agent-harbor-ui`                                        | `allowed` → `refused`                     |
 | `mode`                                                   | `dynamic` → `static` (the floor's ladder) |
 | `rw-paths`, `overlay-paths`                              | to a subset                               |
 | `blacklist-paths`                                        | to a superset                             |
@@ -178,7 +179,7 @@ example `rw-paths`) into a profile it defines and selects. The floor's
 third-party grant it pins the selection itself.
 
 **Untrusted layers cannot open what the floor does not cover.** The floor has
-no row for `kind`, the network allowlist or `host-view`. So that an
+no row for `kind`, the network allowlist, `host-view` or `agent-harbor-ui`. So that an
 untrusted-tier layer (`repo`, or a workspace file at an unenrolled revision)
 cannot use a profile to turn the sandbox off or open egress, the reduction
 refuses, with `sandbox_untrusted_layer_widens` naming the key, the layer and
@@ -187,7 +188,7 @@ the profile, when:
 - an untrusted-tier `sandbox.profile` selects a profile whose `kind` is
   `disabled`; or
 - in the selected profile, a value set by an untrusted-tier layer makes `kind`,
-  `network` (with `egress-allowlist`) or `host-view` wider, by the tighten-only
+  `network` (with `egress-allowlist`), `host-view` or `agent-harbor-ui` wider, by the tighten-only
   orders above, than the same profile merged without that layer's
   contributions (for a profile the layer defines, its parent or the defaults);
   `kind = "disabled"` is wider than every other kind. A value inherited

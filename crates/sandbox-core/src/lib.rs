@@ -545,6 +545,23 @@ impl Sandbox {
             process::workload_observation::WorkloadObserver,
         )>,
     ) -> Result<()> {
+        self.exec_process_observed_started(observation, &mut |_| {}).await
+    }
+
+    /// [`Self::exec_process_observed`], telling `started` the host PID of the
+    /// sandbox's first child as soon as it runs. That child creates the
+    /// sandbox's PID namespace for its own children, so a launcher can read the
+    /// namespace (`/proc/<pid>/ns/pid_for_children`) and name it when it claims
+    /// the sandbox with the user's daemon (`specs/Sandbox-Profiles.md`
+    /// SBP-AREQ7).
+    pub async fn exec_process_observed_started(
+        &mut self,
+        observation: Option<(
+            (String, String),
+            process::workload_observation::WorkloadObserver,
+        )>,
+        started: &mut (dyn FnMut(u32) + Send),
+    ) -> Result<()> {
         info!("Executing process in sandbox: {:?}", self.process_config);
 
         // NOTE: We do NOT call enter_namespaces() here because we're in a tokio runtime
@@ -561,7 +578,13 @@ impl Sandbox {
         if let Some((marker, observer)) = observation {
             manager = manager.with_workload_observer(marker, observer);
         }
-        manager.exec_as_pid1()
+        let status = manager.exec_as_pid1_status_observed(started)?;
+        if status.success() {
+            return Ok(());
+        }
+        Err(error::Error::Execution(process::describe_child_exit(
+            status,
+        )))
     }
 
     /// [`exec_process`](Self::exec_process), but reporting the command's own

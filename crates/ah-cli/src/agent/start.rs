@@ -11962,9 +11962,14 @@ impl AgentStartArgs {
                 // registry's handler in place; it keeps the launcher alive
                 // and passes the signals to the agent.
                 self.release_launch_stop_signals(false).await;
-                let status = crate::sandbox::run_seatbelt_stand_in(launcher_config, &inherited_fds)
-                    .await
-                    .context("Failed to launch agent in sandbox");
+                let claim = self.session_id.as_deref().map(|s| (s, self.agent_harbor_ui()));
+                let status = crate::sandbox::run_seatbelt_stand_in_claimed(
+                    launcher_config,
+                    &inherited_fds,
+                    claim,
+                )
+                .await
+                .context("Failed to launch agent in sandbox");
                 drop(inherited_fds);
                 drop(wrapper_listener);
                 // Both live exactly as long as the agent: nothing reaches
@@ -12843,7 +12848,13 @@ impl AgentStartArgs {
                 // without that handling (the default action, or the arm's own forwarder).
                 self.release_launch_stop_signals(true).await;
                 launch_preparation.handoff();
-                let exec_result = sandbox.exec_process_observed(observed_execution).await;
+                let (mut started, claim) = crate::sandbox_claim::claim_on_started(
+                    self.session_id.clone(),
+                    self.agent_harbor_ui(),
+                );
+                let exec_result =
+                    sandbox.exec_process_observed_started(observed_execution, &mut started).await;
+                crate::sandbox_claim::end_claim(&claim);
                 if exec_result.is_err() {
                     if let Some(((_, started), id)) =
                         observation.as_ref().zip(self.session_id.as_ref())
@@ -13134,6 +13145,11 @@ impl AgentStartArgs {
                 // without that handling (the default action, or the arm's own forwarder).
                 self.release_launch_stop_signals(true).await;
                 launch_preparation.handoff();
+                let _claim = crate::sandbox_claim::claim_session_job(
+                    self.session_id.as_deref(),
+                    self.agent_harbor_ui(),
+                )
+                .await;
                 let exit_code = ah_sandbox_windows::run_in_job_object_with_dlls(
                     &full_cmd,
                     &config.working_dir,

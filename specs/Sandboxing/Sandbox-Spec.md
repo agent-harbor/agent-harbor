@@ -36,6 +36,10 @@ pub struct SandboxSpec {
     pub escape: EscapePolicy,             // Allowed | Denied
     pub limits: ResourceLimits,
     pub confinement: Option<ConfinementProfile>,
+    /// Whether the sandbox's processes may register with the user's daemon as
+    /// session viewers or dashboards (`agent-harbor-ui`; Sandbox-Profiles.md
+    /// SBP-AREQ7). In the JSON form (`agent_harbor_ui`) only when `allowed`.
+    pub agent_harbor_ui: AgentHarborUi,   // Allowed | Refused (default)
 }
 
 pub enum SandboxBackend {
@@ -204,6 +208,11 @@ capability.
 | `confinement`                                | ✓ (gated)                                           | refused       | refused         | refused        | refused |
 
 ¹ The Linux `local` launch paths, below.
+
+`agent_harbor_ui` is not in the table: no backend enforces it. The user's
+daemon does, when a process of the sandbox asks to register as a session
+viewer or a dashboard (Sandbox-Profiles.md SBP-AREQ7), so every backend admits
+either value.
 
 A ✓ cell is backed by an end-to-end test that observes the enforcement from
 inside the sandbox against an unconfined control. A "refused" or

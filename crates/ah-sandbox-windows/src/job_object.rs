@@ -165,6 +165,45 @@ mod windows_impl {
             Ok(container)
         }
 
+        /// Create a Job Object that the kernel knows by `name`, so the user's
+        /// daemon can recognize the sandbox's processes by membership when the
+        /// launcher claims the sandbox (`specs/Sandbox-Profiles.md` SBP-AREQ7;
+        /// the launcher names it `ah-sandbox-<session>`). The name lives in
+        /// the creating session's namespace (`Local\`).
+        ///
+        /// A job of that name that already exists is refused rather than
+        /// joined: `CreateJobObjectW` would otherwise return the existing
+        /// object, and a process that created it first would then own the
+        /// sandbox's container.
+        /// <https://learn.microsoft.com/windows/win32/api/jobapi2/nf-jobapi2-createjobobjectw>
+        pub fn create_named(name: &str, config: &JobObjectConfig) -> Result<Self, ContainError> {
+            use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            // SAFETY: `wide` is NUL-terminated and outlives the call.
+            let handle = unsafe { CreateJobObjectW(std::ptr::null(), wide.as_ptr()) };
+            if handle.is_null() {
+                return Err(ContainError::spawn_failed(format!(
+                    "CreateJobObjectW({name}) failed: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            // SAFETY: plain call, read right after the creating call.
+            if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+                // SAFETY: the handle this call returned; not kept.
+                unsafe { CloseHandle(handle) };
+                return Err(ContainError::spawn_failed(format!(
+                    "a job object named {name} already exists; refusing to join it"
+                )));
+            }
+            let container = Self {
+                handle,
+                id: name.to_string(),
+                destroyed: AtomicBool::new(false),
+            };
+            container.configure_limits(config)?;
+            Ok(container)
+        }
+
         fn configure_limits(&self, config: &JobObjectConfig) -> Result<(), ContainError> {
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
 

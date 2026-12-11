@@ -513,6 +513,21 @@ pub fn run_in_job_object(
 /// error from `DetourCreateProcessWithDllsW`.
 ///
 /// On non-Windows platforms, returns an error.
+/// The name of a session's sandbox job object, `ah-sandbox-<session>`, which
+/// the launcher names when it claims the sandbox (SBP-AREQ7), or `None` for a
+/// session id outside the alphabet the daemon accepts in a claim
+/// (`ah_core::dashboard_wire::valid_id`: an ASCII letter or digit, then
+/// letters, digits, `.`, `_`, `-` and `:`, at most 128 bytes).
+pub fn session_job_name(session_id: &str) -> Option<String> {
+    let valid = !session_id.is_empty()
+        && session_id.len() <= 128
+        && session_id.as_bytes()[0].is_ascii_alphanumeric()
+        && session_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'));
+    valid.then(|| format!("ah-sandbox-{session_id}"))
+}
+
 pub fn run_in_job_object_with_dlls(
     command: &[String],
     working_dir: &std::path::Path,
@@ -641,11 +656,35 @@ fn run_in_job_object_with_dlls_and_device_map(
             TerminateProcess, WaitForSingleObject,
         };
 
-        // Create Job Object
+        // Create Job Object. A session's run names it `ah-sandbox-<session>`
+        // so the user's daemon recognizes the sandbox's processes by
+        // membership when the launcher claims the sandbox
+        // (`specs/Sandbox-Profiles.md` SBP-AREQ7). A name already taken
+        // falls back to an anonymous job: the sandbox then runs unclaimed,
+        // and its processes are refused the viewer and dashboard surfaces.
         let job_config = job_object::JobObjectConfig::default();
-        let job_name = format!("ah-sandbox-run-{}", std::process::id());
-        let job = job_object::JobObjectContainer::create(&job_name, &job_config)
-            .map_err(|e| format!("Failed to create Job Object: {e}"))?;
+        let session_job = env_vars
+            .iter()
+            .find(|(key, _)| key == "AH_SESSION_ID")
+            .and_then(|(_, id)| session_job_name(id));
+        let job = match session_job.as_deref() {
+            Some(name) => match job_object::JobObjectContainer::create_named(name, &job_config) {
+                Ok(job) => job,
+                Err(error) => {
+                    tracing::warn!(%error, job = %name, "running in an anonymous job instead");
+                    job_object::JobObjectContainer::create(
+                        &format!("ah-sandbox-run-{}", std::process::id()),
+                        &job_config,
+                    )
+                    .map_err(|e| format!("Failed to create Job Object: {e}"))?
+                }
+            },
+            None => job_object::JobObjectContainer::create(
+                &format!("ah-sandbox-run-{}", std::process::id()),
+                &job_config,
+            )
+            .map_err(|e| format!("Failed to create Job Object: {e}"))?,
+        };
 
         // Build command line string
         let mut cmd_line = String::new();
@@ -1153,8 +1192,8 @@ impl SandboxProvider for WindowsSandboxProvider {
             let interpose_dll = self.find_interpose_dll();
 
             let job_config = job_object::JobObjectConfig::default();
-            let job =
-                job_object::JobObjectContainer::create(&job_name, &job_config).map_err(|e| {
+            let job = job_object::JobObjectContainer::create_named(&job_name, &job_config)
+                .map_err(|e| {
                     ah_sandbox::Error::setup(format!("Failed to create Job Object: {e}"))
                 })?;
 

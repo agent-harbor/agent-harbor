@@ -57,6 +57,14 @@ pub fn live_at(
 pub trait ProcessTable {
     /// The start time of the process `pid`, or `None` when it has exited.
     fn start_time(&self, pid: u32) -> Option<u64>;
+
+    /// The parent of the process `pid`, where the platform's sandbox claims
+    /// are recognized by descent (macOS; `specs/Sandbox-Profiles.md`
+    /// SBP-AREQ7). `None` when unknown or not read on this platform.
+    fn parent(&self, pid: u32) -> Option<u32> {
+        let _ = pid;
+        None
+    }
 }
 
 /// Whether a dashboard has a window on this machine.

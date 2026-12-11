@@ -6471,6 +6471,20 @@ pub(crate) async fn run_seatbelt_stand_in(
     config: ah_macos_launcher::LauncherConfig,
     inherited_fds: &[(std::os::fd::BorrowedFd<'_>, i32)],
 ) -> Result<std::process::ExitStatus> {
+    run_seatbelt_stand_in_claimed(config, inherited_fds, None).await
+}
+
+/// [`run_seatbelt_stand_in`], claiming the sandbox with the user's daemon
+/// once its command is spawned (`specs/Sandbox-Profiles.md` SBP-AREQ7): the
+/// command and its descendants are the sandbox's processes, recognized by the
+/// command's pid and start time. `claim` is the session and the resolved
+/// profile's `agent-harbor-ui`; the claim is held until the command exits.
+#[cfg(target_os = "macos")]
+pub(crate) async fn run_seatbelt_stand_in_claimed(
+    config: ah_macos_launcher::LauncherConfig,
+    inherited_fds: &[(std::os::fd::BorrowedFd<'_>, i32)],
+    claim: Option<(&str, ah_domain_types::sandbox::AgentHarborUi)>,
+) -> Result<std::process::ExitStatus> {
     use std::os::fd::AsRawFd as _;
     use std::os::unix::process::CommandExt as _;
     let mut command = ah_macos_launcher::stand_in_command(config)
@@ -6534,6 +6548,24 @@ pub(crate) async fn run_seatbelt_stand_in(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .spawned(pid as libc::pid_t);
+    }
+    let mut _claim = None;
+    if let (Some((session, ui)), Some(pid)) = (claim, child.id()) {
+        let started = ah_proc_inspect::macos::libproc::start_time_of(pid)
+            .ok()
+            .and_then(|started| started.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|since| u64::try_from(since.as_micros()).ok());
+        if let Some(root_start_time) = started {
+            _claim = crate::sandbox_claim::claim_or_log(
+                session,
+                ui,
+                ah_core::dashboard_wire::SandboxIdentity::MacosProcessTree {
+                    root_pid: pid,
+                    root_start_time,
+                },
+            )
+            .await;
+        }
     }
     child.wait().await.context("failed to wait for the sandboxed command")
 }

@@ -81,6 +81,83 @@ pub enum DashboardOp {
         session_id: String,
         intent: ViewerIntent,
     },
+    /// The launcher of a sandbox tells the daemon the profile permission its
+    /// processes run under and how to recognize them
+    /// (`specs/Sandbox-Profiles.md` SBP-AREQ7). Only an attested,
+    /// unsandboxed client of the daemon's user may claim; the claim lasts
+    /// until this connection closes. The reply is a [`Claimed`].
+    ClaimSandbox { claim: SandboxClaim },
+}
+
+/// What a launcher claims about a sandbox it started (SBP-AREQ7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxClaim {
+    /// The session the sandbox runs.
+    pub session_id: String,
+    /// The resolved profile's `agent-harbor-ui`: `allowed` lets the
+    /// sandbox's processes register as session viewers and dashboards.
+    pub agent_harbor_ui: ClaimedUi,
+    /// How the daemon recognizes the sandbox's processes.
+    pub identity: SandboxIdentity,
+}
+
+/// The resolved `agent-harbor-ui` of a claimed sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClaimedUi {
+    /// Its processes may register.
+    Allowed,
+    /// Its processes are refused, as an unclaimed sandbox's are.
+    Refused,
+}
+
+/// How the daemon recognizes the processes of a claimed sandbox, per
+/// platform (SBP-AREQ7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum SandboxIdentity {
+    /// Linux: the sandbox's PID namespace, by the inode of
+    /// `/proc/<pid>/ns/pid`. A process can never leave its PID namespace.
+    LinuxPidNamespace { inode: u64 },
+    /// macOS: the sandbox's first process and its start time (microseconds
+    /// since the epoch); its descendants are the sandbox's.
+    MacosProcessTree { root_pid: u32, root_start_time: u64 },
+    /// Windows: the job object the launcher created for the sandbox, named
+    /// `ah-sandbox-<session>`.
+    WindowsJob { name: String },
+}
+
+/// The prefix of a sandbox's job object name on Windows.
+pub const SANDBOX_JOB_PREFIX: &str = "ah-sandbox-";
+
+impl SandboxClaim {
+    /// Checks the session id against its alphabet and a job name against
+    /// `ah-sandbox-<id>`, so a claim cannot name an arbitrary kernel object.
+    pub fn validate(&self) -> Result<(), String> {
+        if !valid_id(&self.session_id) {
+            return Err("the session id is not a valid id".to_string());
+        }
+        match &self.identity {
+            SandboxIdentity::LinuxPidNamespace { inode } if *inode == 0 => {
+                Err("a PID namespace inode is never 0".to_string())
+            }
+            SandboxIdentity::MacosProcessTree { root_pid, .. } if *root_pid <= 1 => {
+                Err("the sandbox's root process cannot be launchd or the kernel".to_string())
+            }
+            SandboxIdentity::WindowsJob { name } => match name.strip_prefix(SANDBOX_JOB_PREFIX) {
+                Some(rest) if valid_id(rest) => Ok(()),
+                _ => Err(format!("a sandbox job is named {SANDBOX_JOB_PREFIX}<id>")),
+            },
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The reply to [`DashboardOp::ClaimSandbox`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Claimed {
+    /// The id the daemon gave the claim.
+    pub id: String,
 }
 
 /// Refused: the target does not validate.

@@ -28,6 +28,11 @@ libc = { workspace = true }
 windows-sys = { version = "0.60", features = [
   "Win32_Foundation",
   "Win32_System_Threading",
-  # required by CreateEventW's SECURITY_ATTRIBUTES arg
+  # required by CreateEventW's SECURITY_ATTRIBUTES arg; also the peer token
+  # checks (GetTokenInformation, EqualSid, IsTokenRestricted; SBP-AREQ7)
   "Win32_Security",
+  # GetNamedPipeClientProcessId: which process connected to a pipe
+  "Win32_System_Pipes",
+  # OpenJobObjectW / IsProcessInJob: membership of a launcher's sandbox job
+  "Win32_System_JobObjects",
 ] }

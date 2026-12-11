@@ -13,6 +13,17 @@ use std::path::PathBuf;
 use super::AgentStartArgs;
 
 impl AgentStartArgs {
+    /// The resolved profile's `agent-harbor-ui`, which the launch claims for
+    /// its sandbox with the user's daemon (`specs/Sandbox-Profiles.md`
+    /// SBP-AREQ7; `crate::sandbox_claim`). Refused when nothing resolved.
+    pub(super) fn agent_harbor_ui(&self) -> ah_domain_types::sandbox::AgentHarborUi {
+        self.resolved_sandbox
+            .as_ref()
+            .map_or(ah_domain_types::sandbox::AgentHarborUi::Refused, |r| {
+                r.spec.agent_harbor_ui
+            })
+    }
+
     /// The backend kind this launch runs under: the resolved spec's, or
     /// `disabled` before [`Self::resolve_sandbox`] ran.
     pub(crate) fn sandbox_kind(&self) -> ah_domain_types::sandbox::SandboxKind {

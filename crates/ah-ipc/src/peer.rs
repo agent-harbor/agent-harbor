@@ -29,7 +29,15 @@
 //!   process stays in the parent PID namespace), and no launcher uses it.
 //! * **macOS.** The peer is unsandboxed when it runs as this user and the
 //!   kernel reports no Seatbelt profile for it (`sandbox_check`).
-//! * **Windows** and unknown peers: [`SandboxAttestation::Unknown`].
+//! * **Windows.** The pipe server names the client process
+//!   (`GetNamedPipeClientProcessId`) and reads its token: it is unsandboxed
+//!   when it runs as this user, not in an AppContainer, not with a restricted
+//!   token and not below this process's integrity level (the `windows`
+//!   module). Membership of a launcher's job object
+//!   ([`PeerProcess::in_job_named`]) attributes a peer whose token is clean to
+//!   the sandbox that launcher claimed (`specs/Sandbox-Profiles.md`
+//!   SBP-AREQ7).
+//! * Unknown peers: [`SandboxAttestation::Unknown`].
 //!
 //! The same account answers the converse question for a client:
 //! [`PeerProcess::trusted_listener`] — may this process trust the *listener*
@@ -45,6 +53,8 @@ pub struct PeerProcess {
 
 enum Inner {
     Unknown,
+    #[cfg(windows)]
+    Windows(windows::WindowsPeer),
     #[cfg(unix)]
     Unix {
         uid: u32,
@@ -107,6 +117,12 @@ impl std::fmt::Debug for PeerProcess {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.inner {
             Inner::Unknown => f.write_str("PeerProcess(unknown)"),
+            #[cfg(windows)]
+            Inner::Windows(peer) => f
+                .debug_struct("PeerProcess")
+                .field("pid", &peer.pid)
+                .field("token", &peer.facts)
+                .finish(),
             #[cfg(unix)]
             Inner::Unix { uid, pid, .. } => {
                 f.debug_struct("PeerProcess").field("uid", uid).field("pid", pid).finish()
@@ -122,6 +138,48 @@ impl PeerProcess {
     pub fn unknown() -> Self {
         Self {
             inner: Inner::Unknown,
+        }
+    }
+
+    /// The client of a connected named-pipe server instance (Windows). A
+    /// client whose process or token cannot be read is unknown.
+    #[cfg(windows)]
+    pub fn of_named_pipe_server(server: &tokio::net::windows::named_pipe::NamedPipeServer) -> Self {
+        use std::os::windows::io::AsRawHandle as _;
+        match windows::WindowsPeer::of_pipe(server.as_raw_handle()) {
+            Some(peer) => Self {
+                inner: Inner::Windows(peer),
+            },
+            None => Self::unknown(),
+        }
+    }
+
+    /// Whether the peer's process is in the job object named `name`, which a
+    /// launcher created for a sandbox it claimed (`ah-sandbox-<session>` on
+    /// Windows; SBP-AREQ7). `None` when the platform has no job objects, the
+    /// peer is unknown, or no such job can be opened.
+    pub fn in_job_named(&self, name: &str) -> Option<bool> {
+        match &self.inner {
+            #[cfg(windows)]
+            Inner::Windows(peer) => peer.in_job_named(name),
+            _ => {
+                let _ = name;
+                None
+            }
+        }
+    }
+
+    /// Linux: the inode of the peer's PID namespace (`/proc/<pid>/ns/pid`),
+    /// which a launcher names when it claims a sandbox (SBP-AREQ7). Read
+    /// through the pid the kernel reported and kept only if the pidfd taken
+    /// at accept still names a live process afterwards, so the pid cannot
+    /// have been handed to another process in between. `None` elsewhere, or
+    /// when it cannot be read.
+    pub fn pid_namespace_inode(&self) -> Option<u64> {
+        match &self.inner {
+            #[cfg(target_os = "linux")]
+            Inner::Unix { pid, pidfd, .. } => linux::pid_namespace_inode((*pid)?, pidfd.as_ref()?),
+            _ => None,
         }
     }
 
@@ -198,6 +256,8 @@ impl PeerProcess {
                     CodeSignatureAttestation::NotApplicable
                 }
             }
+            #[cfg(windows)]
+            Inner::Windows(_) => CodeSignatureAttestation::NotApplicable,
             #[cfg(target_os = "macos")]
             Inner::Unix { audit_token, .. } => crate::codesign::macos::attest(audit_token.as_ref()),
             #[cfg(all(unix, not(target_os = "macos")))]
@@ -224,10 +284,14 @@ impl PeerProcess {
     /// The user id the kernel reports for the peer, when it reports one.
     ///
     /// GA7's desktop authorization refuses a peer whose uid is not this
-    /// process's own, and a peer with no uid at all.
+    /// process's own, and a peer with no uid at all. Windows has no uid: a
+    /// pipe client whose token user is this process's reads as
+    /// [`Self::effective_uid`], and another user's as `None`.
     pub fn uid(&self) -> Option<u32> {
         match &self.inner {
             Inner::Unknown => None,
+            #[cfg(windows)]
+            Inner::Windows(peer) => peer.facts.same_user.then(Self::effective_uid),
             #[cfg(unix)]
             Inner::Unix { uid, .. } => Some(*uid),
         }
@@ -237,6 +301,8 @@ impl PeerProcess {
     pub fn pid(&self) -> Option<i32> {
         match &self.inner {
             Inner::Unknown => None,
+            #[cfg(windows)]
+            Inner::Windows(peer) => i32::try_from(peer.pid).ok(),
             #[cfg(unix)]
             Inner::Unix { pid, .. } => *pid,
         }
@@ -258,7 +324,7 @@ impl PeerProcess {
     pub fn trusted_listener(&self) -> Result<(), String> {
         match &self.inner {
             #[cfg(windows)]
-            Inner::Unknown => Ok(()),
+            Inner::Unknown | Inner::Windows(_) => Ok(()),
             #[cfg(not(windows))]
             Inner::Unknown => Err("the connection carries no kernel peer credentials".to_string()),
             #[cfg(target_os = "linux")]
@@ -298,6 +364,8 @@ impl PeerProcess {
             Inner::Unknown => SandboxAttestation::Unknown(
                 "the connection carries no kernel peer credentials".to_string(),
             ),
+            #[cfg(windows)]
+            Inner::Windows(peer) => peer.facts.attestation(),
             #[cfg(target_os = "linux")]
             Inner::Unix { uid, pid, pidfd } => linux::attest(*uid, *pid, pidfd.as_ref()),
             #[cfg(target_os = "macos")]
@@ -375,6 +443,9 @@ fn peer_pid(fd: std::os::fd::RawFd) -> Option<i32> {
     }
 }
 
+#[cfg(windows)]
+mod windows;
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::SandboxAttestation;
@@ -422,6 +493,17 @@ mod linux {
     /// pid now.
     pub(super) fn may_fall_back_to_pidfd_open(errno: Option<i32>) -> bool {
         errno == Some(libc::ENOPROTOOPT)
+    }
+
+    /// The inode of `pid`'s PID namespace, if `pidfd` (the same process)
+    /// is still alive once it has been read.
+    pub(super) fn pid_namespace_inode(pid: i32, pidfd: &OwnedFd) -> Option<u64> {
+        use std::os::unix::fs::MetadataExt as _;
+        if pid <= 0 {
+            return None;
+        }
+        let inode = std::fs::metadata(format!("/proc/{pid}/ns/pid")).ok()?.ino();
+        pidfd_alive(pidfd).then_some(inode)
     }
 
     fn pidfd_alive(pidfd: &OwnedFd) -> bool {

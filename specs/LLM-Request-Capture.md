@@ -3121,6 +3121,45 @@ keeps its newest bodies within the cap and logs the evicted ones; a closed
 session's directory older than the retention period is gone after the next
 launch.
 
+<a id="lrc-areq9"></a>
+
+#### LRC-AREQ9: The capture directories of a host are bounded in total `[status:proposed]`
+
+The operator's decision of 2026-12-11 (relayed by ah-status-row): a
+configurable host-wide total cap on request captures; when the total across all
+sessions exceeds it, the oldest closed sessions' captures are evicted first,
+logged. ☐ Planned: milestone M2i of the status-row plan. The value marked
+_decision needed_ is the operator's.
+
+LRC-AREQ8 bounds one session (its recovery bodies at 2 GiB) and removes a
+closed session's directory after 30 days. Many sessions can still add up: a
+host that runs a hundred sessions with fixtures asked for could hold a hundred
+times the per-session cap within the retention period.
+
+- **A total cap.** The capture directories under the root
+  (`<root>/<agent>/<session>/`, LRC-AREQ8) are capped in total,
+  `llm-proxy.capture-total-max-bytes` (_decision needed_: the default; proposed
+  10 GiB), taken from the operator's layers like the other capture keys.
+- **Who enforces it, and when.** Each launch that opens a capture directory,
+  after the retention sweep and before it creates its own directory, measures
+  every session directory under the root. While the total is over the cap it
+  removes whole closed sessions' directories, oldest last write first.
+- **Live sessions are never evicted.** A session whose launch holds its
+  directory (the BSD lock of LRC-AREQ8's retention) is skipped. When live
+  sessions alone exceed the cap, nothing more is removed and the launch logs
+  it; each live session stays bounded by its own cap.
+- **Logged.** Each eviction is logged with the directory, its size, its last
+  write and the totals before and after.
+
+**Rationale.** The per-session cap and the retention period bound each
+session, not the host; the disk a host gives captures should be one number the
+operator sets.
+
+**Observation.** With a small total cap and several closed sessions, the next
+launch removes the oldest closed sessions until the total is within the cap,
+logs each removal, and leaves a live session in place even when it alone
+exceeds the cap.
+
 <a id="lrc-areq2"></a>
 
 #### LRC-AREQ2: The session cost counts every request once, across resets

@@ -121,7 +121,10 @@ impl IpcListener {
             self.pending.connect().await?;
             let next = ServerOptions::new().create(&self.pipe_name)?;
             let connected = std::mem::replace(&mut self.pending, next);
-            Ok((Box::new(connected), PeerProcess::unknown()))
+            // SBP-AREQ7: the client the kernel names, and what its token
+            // says (`PeerProcess::of_named_pipe_server`).
+            let peer = PeerProcess::of_named_pipe_server(&connected);
+            Ok((Box::new(connected), peer))
         }
     }
 }

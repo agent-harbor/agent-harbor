@@ -969,6 +969,20 @@ spelled_enum! {
 }
 
 spelled_enum! {
+    /// Whether a process of the sandbox may register with the user's daemon
+    /// as a session viewer or a dashboard, and so receive the popups, account
+    /// switches and intents delivered to them (`agent-harbor-ui`;
+    /// `specs/Sandbox-Profiles.md` SBP-AREQ7). `refused` is the default and
+    /// the stricter value.
+    pub enum AgentHarborUi {
+        /// Its processes may register.
+        Allowed => "allowed",
+        /// Its processes are refused `not-authorized`.
+        Refused => "refused",
+    }
+}
+
+spelled_enum! {
     /// The network policy's mode, without its allowlist.
     pub enum NetworkMode {
         /// Loopback only.
@@ -1246,6 +1260,10 @@ pub struct SandboxSpec {
     pub limits: ResourceLimits,
     /// A named confinement profile, when one applies.
     pub confinement: Option<ConfinementProfile>,
+    /// Whether its processes may use Agent Harbor's viewer and dashboard
+    /// surfaces (SBP-AREQ7). In the JSON form only when `allowed`, so the
+    /// digest of every spec that refuses, as all did before, is unchanged.
+    pub agent_harbor_ui: AgentHarborUi,
 }
 
 impl SandboxSpec {
@@ -1376,6 +1394,12 @@ impl SandboxSpec {
             document.insert(
                 "confinement".into(),
                 json!({ "name": THIRD_PARTY_NATIVE_MINIMAL, "version": version.0 }),
+            );
+        }
+        if self.agent_harbor_ui == AgentHarborUi::Allowed {
+            document.insert(
+                "agent_harbor_ui".into(),
+                json!(self.agent_harbor_ui.as_str()),
             );
         }
         Value::Object(document)
@@ -1611,6 +1635,7 @@ mod parse {
                 "escape",
                 "limits",
                 "confinement",
+                "agent_harbor_ui",
             ],
             errors,
         )?;
@@ -1638,6 +1663,12 @@ mod parse {
             None => Some(None),
             Some(v) => confinement(v, errors).map(Some),
         };
+        // SBP-AREQ7: absent means refused, the value of every spec written
+        // before the field existed.
+        let agent_harbor_ui = match optional(map, "agent_harbor_ui") {
+            None => Some(AgentHarborUi::Refused),
+            Some(_) => enumerated(map, "", "agent_harbor_ui", AgentHarborUi::parse, errors),
+        };
         Some(SandboxSpec {
             origin: origin?,
             backend: backend?,
@@ -1648,6 +1679,7 @@ mod parse {
             escape: escape?,
             limits: limits?,
             confinement: confinement?,
+            agent_harbor_ui: agent_harbor_ui?,
         })
     }
 

@@ -41,7 +41,7 @@ use std::sync::OnceLock;
 
 use ah_domain_types::canonical_json;
 use ah_domain_types::sandbox::{
-    ByteSize, ConfinementProfile, CpuQuota, Digest, EgressAllowlist, EscapePolicy,
+    AgentHarborUi, ByteSize, ConfinementProfile, CpuQuota, Digest, EgressAllowlist, EscapePolicy,
     FilesystemPolicy, FsAccessMode, GuestOs, HostPath, HostView, ImageRef, IoThrottle,
     MAX_BYTE_SIZE, MmapExec, MmapExecPolicy, NestingPolicy, NetworkMode, NetworkPolicy,
     ProcessPolicy, ProfileName, ProfileVersion, ResourceLimits, SandboxBackend, SandboxKind,
@@ -135,6 +135,18 @@ pub enum HostViewSetting {
     None,
 }
 
+/// Whether the profile's processes may register as session viewers or
+/// dashboards and receive popups and intents (`agent-harbor-ui`;
+/// `specs/Sandbox-Profiles.md` SBP-AREQ7).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentHarborUiSetting {
+    /// They may.
+    Allowed,
+    /// They are refused (the default).
+    Refused,
+}
+
 /// The fields of one `[sandbox-profiles.<name>]` table: the profile-only
 /// fields plus every key of the `[sandbox]` section ([`SandboxConfig`],
 /// flattened), so one type describes both. The configuration schema uses
@@ -172,6 +184,10 @@ pub struct SandboxProfileFields {
     /// The VM guest OS (`vm` kind), as `ah agent start --vm-guest-os`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vm_guest_os: Option<String>,
+    /// Whether the sandbox's processes may use Agent Harbor's viewer and
+    /// dashboard surfaces (SBP-AREQ7); `refused` by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_harbor_ui: Option<AgentHarborUiSetting>,
     /// The `[sandbox]` key set.
     #[serde(flatten)]
     pub settings: SandboxConfig,
@@ -219,6 +235,7 @@ pub const PROFILE_ONLY_KEYS: &[&str] = &[
     "image",
     "vm-orchestrator",
     "vm-guest-os",
+    "agent-harbor-ui",
 ];
 
 /// `[sandbox]` keys that are not accepted inside a profile.
@@ -519,6 +536,7 @@ enum Setting {
     Cpu(CpuQuota),
     Io(Vec<IoThrottle>),
     Confinement(ConfinementProfile),
+    AgentHarborUi(AgentHarborUi),
 }
 
 /// A parse failure of one field: the reason and, when the domain type named
@@ -629,6 +647,7 @@ fn parse_setting(key: &str, value: &Value) -> Result<Setting, FieldError> {
         "image" => Setting::Image(ImageRef::parse(as_text(value)?)?),
         "vm-orchestrator" => Setting::VmOrchestrator(VmOrchestrator::parse(as_text(value)?)?),
         "vm-guest-os" => Setting::VmGuestOs(GuestOs::parse(as_text(value)?)?),
+        "agent-harbor-ui" => Setting::AgentHarborUi(AgentHarborUi::parse(as_text(value)?)?),
         "mode" => Setting::Mode(FsAccessMode::parse(as_text(value)?)?),
         "rw-paths" | "overlay-paths" | "blacklist-paths" | "mmap-exec-allowlist" => {
             Setting::Paths(paths(value)?)
@@ -726,6 +745,7 @@ struct Settings {
     cpu_max: Option<CpuQuota>,
     io_max: Vec<IoThrottle>,
     confinement: Option<ConfinementProfile>,
+    agent_harbor_ui: AgentHarborUi,
     /// Field key → where it was set. Unset fields hold their default.
     origins: BTreeMap<String, SettingOrigin>,
 }
@@ -783,6 +803,7 @@ impl Settings {
                 .map(|c| CpuQuota::parse(c).expect("the default cpu-max parses")),
             io_max: Vec::new(),
             confinement: None,
+            agent_harbor_ui: AgentHarborUi::Refused,
             origins: BTreeMap::new(),
         }
     }
@@ -825,6 +846,7 @@ impl Settings {
             (_, Setting::Cpu(c)) => self.cpu_max = Some(c),
             (_, Setting::Io(io)) => self.io_max = io,
             (_, Setting::Confinement(c)) => self.confinement = Some(c),
+            (_, Setting::AgentHarborUi(ui)) => self.agent_harbor_ui = ui,
             (other, setting) => unreachable!("{other} cannot hold {setting:?}"),
         }
         if key != "allow-network" {
@@ -912,6 +934,14 @@ impl Settings {
             doc.insert(
                 "confinement".into(),
                 json!({ "name": THIRD_PARTY_SANDBOX_PROFILE, "version": version.as_str() }),
+            );
+        }
+        // Only when allowed: the revision of every profile that refuses, as
+        // every profile did before the field existed, is unchanged.
+        if self.agent_harbor_ui == AgentHarborUi::Allowed {
+            doc.insert(
+                "agent-harbor-ui".into(),
+                json!(self.agent_harbor_ui.as_str()),
             );
         }
         Value::Object(doc)
@@ -1632,6 +1662,10 @@ pub const TIGHTEN_ORDERS: &[(&str, TightenOrder)] = &[
         "mmap-exec-allowlist",
         TightenOrder::Lattice(Monotonicity::GrowIsRelaxing),
     ),
+    (
+        "agent-harbor-ui",
+        TightenOrder::Lattice(Monotonicity::Ladder(&["allowed", "refused"])),
+    ),
     ("kind", TightenOrder::NotOverridable),
     ("image", TightenOrder::NotOverridable),
     ("vm-orchestrator", TightenOrder::NotOverridable),
@@ -1667,6 +1701,7 @@ fn is_not_wider(key: &str, order: TightenOrder, candidate: &Settings, base: &Set
             "vm" => SecurityValue::Bool(s.vm),
             "allow-kvm" => SecurityValue::Bool(s.allow_kvm),
             "allow-escape" => SecurityValue::Bool(s.allow_escape),
+            "agent-harbor-ui" => SecurityValue::text(s.agent_harbor_ui.as_str()),
             other => unreachable!("{other} has no lattice value"),
         }
     };
@@ -2241,6 +2276,16 @@ fn check_untrusted_widening(
             ),
         );
     }
+    // SBP-AREQ7: a repository cannot let a sandbox's processes use Agent
+    // Harbor's surfaces.
+    let ui = TightenOrder::Lattice(Monotonicity::Ladder(&["allowed", "refused"]));
+    if untrusted("agent-harbor-ui") && !is_not_wider("agent-harbor-ui", ui, full, trusted) {
+        refuse(
+            format!("{PROFILES_KEY}.{name}.agent-harbor-ui"),
+            full.origins.get("agent-harbor-ui").cloned(),
+            "an untrusted layer cannot set agent-harbor-ui = \"allowed\"".into(),
+        );
+    }
 }
 
 /// The floor's keys, how each reads from [`Settings`], and the profile field
@@ -2448,6 +2493,7 @@ fn build_spec(
         },
         limits,
         confinement: settings.confinement.clone(),
+        agent_harbor_ui: settings.agent_harbor_ui,
     })
 }
 

@@ -137,6 +137,22 @@ system should remain flexible through the configurable sandbox profiles."
   as corroboration; a peer the evidence shows sandboxed but no launcher
   claimed is treated as running under a profile whose `agent-harbor-ui` is
   `refused`.
+- **How the claim is made.** The launcher sends the dashboard operation
+  `claim-sandbox` (`ah_core::dashboard_wire::SandboxClaim`: the session, the
+  resolved `agent-harbor-ui`, the identity) on a control connection of its
+  own and holds it open while the sandbox runs; the claim ends when that
+  connection closes. Only a client the daemon would admit as a dashboard
+  (attested, unsandboxed, the user's) may claim. When a claim matches a peer,
+  the claim's `agent-harbor-ui` decides, `refused` winning when two claims
+  match; otherwise the kernel's attestation does. A launcher that cannot claim
+  runs the sandbox unclaimed. On Linux the claim names the PID namespace the
+  sandbox's first child creates (`/proc/<pid>/ns/pid_for_children`); on
+  Windows a session's run creates its job as `ah-sandbox-<session>` and
+  refuses to join a job of that name that already exists, running in an
+  anonymous, unclaimed job instead.
+- ☐ Open (Windows): the default interpose sandbox runs with the user's own
+  token, so an **unclaimed** one is not seen as sandboxed by the token checks;
+  the interpose-DLL corroboration that would refuse it is not built yet.
 - **Defaults.** Agent Harbor's built-in profiles keep today's refusal:
   `agent-harbor-ui = "refused"` in `local`, `devcontainer`, `vm`,
   `default-tight` and `third_party_native_minimal_v1` (the policy floor pins it

@@ -243,6 +243,13 @@ mod schema {
         Deny,
     }
 
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum AgentHarborUiSetting {
+        Allowed,
+        Refused,
+    }
+
     /// `[sandbox.limits]` (mirrors `ah_config_types::sandbox::SandboxLimits`).
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
     #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -270,6 +277,9 @@ mod schema {
         pub image: Option<String>,
         pub vm_orchestrator: Option<String>,
         pub vm_guest_os: Option<String>,
+        /// Whether the sandbox's processes may register as session viewers or
+        /// dashboards (SBP-AREQ7; default refused).
+        pub agent_harbor_ui: Option<AgentHarborUiSetting>,
         pub mode: Option<SandboxMode>,
         pub debug: Option<bool>,
         pub allow_network: Option<bool>,

@@ -1228,7 +1228,9 @@ fn answer_dashboard(
             )));
         }
     };
-    let peer = crate::dashboards::caller_of(&control_peer.peer, control_peer.attested);
+    // SBP-AREQ7: the kernel's account of the peer, with the sandbox claims
+    // of the launchers applied.
+    let peer = service.caller(&control_peer.peer, control_peer.attested);
     let handled = service.handle(&peer, connection, op);
     // The first registration on this connection made its outbox: from now on
     // the targets of its dashboards and the intents of its session viewers are

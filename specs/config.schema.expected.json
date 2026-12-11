@@ -7027,6 +7027,17 @@
         "additionalProperties": false,
         "description": "One `[sandbox-profiles.<name>]` table (mirrors `ah_config_types::sandbox_profiles::SandboxProfileBody`: the profile-only fields plus the `[sandbox]` key set without `profile` and `sudo`).",
         "properties": {
+          "agent-harbor-ui": {
+            "description": "Whether the sandbox's processes may register as session viewers or dashboards (SBP-AREQ7; default refused).",
+            "enum": [
+              "allowed",
+              "refused"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "allow-escape": {
             "type": [
               "boolean",

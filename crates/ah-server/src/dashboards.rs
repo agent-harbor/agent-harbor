@@ -34,8 +34,9 @@ use std::time::Instant;
 
 use ah_core::dashboard_wire::{
     CODE_BAD_INTENT, CODE_BAD_REQUEST, CODE_BAD_TARGET, CODE_BUSY, CODE_NOT_AUTHORIZED,
-    CODE_NOT_LIVE, CODE_NOT_REGISTERED, CODE_PROCESS_UNKNOWN, DashboardOp, DashboardSessionKind,
-    DeliverOutcome, OpenOutcome, OpenTarget, PrimaryDashboard, Registered, ViewerIntent, valid_id,
+    CODE_NOT_LIVE, CODE_NOT_REGISTERED, CODE_PROCESS_UNKNOWN, Claimed, ClaimedUi, DashboardOp,
+    DashboardSessionKind, DeliverOutcome, OpenOutcome, OpenTarget, PrimaryDashboard, Registered,
+    SandboxClaim, SandboxIdentity, ViewerIntent, valid_id,
 };
 use ah_desktop_focus::dashboard_registry::{
     Caller, DashboardRegistry, ProcessTable, Refusal, Registration, SessionKind, admit_user,
@@ -102,7 +103,11 @@ impl From<Refusal> for DashboardRefusal {
 /// boot; `proc(5)`). macOS: `pbi_start_tvsec`/`pbi_start_tvusec` of
 /// `PROC_PIDTBSDINFO`, as microseconds since the epoch. Either changes when the
 /// kernel gives the pid to a new process, which is all the registries need.
-/// Elsewhere (Windows) there is no reader yet, every pid is unknown, and
+/// Windows: the process's creation time from `GetProcessTimes`, in 100 ns
+/// units since 1601 (a `FILETIME`), read through a handle opened for limited
+/// query, which a same-user process grants at any integrity level
+/// (<https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes>;
+/// SBP-AREQ7, milestone M9k). Elsewhere every pid is unknown, and
 /// registration is refused with [`CODE_PROCESS_UNKNOWN`] rather than admitting
 /// a process whose liveness could not be checked.
 #[derive(Debug, Default, Clone, Copy)]
@@ -123,10 +128,66 @@ impl ProcessTable for OsProcessTable {
         u64::try_from(since_epoch.as_micros()).ok()
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "macos")]
+    fn parent(&self, pid: u32) -> Option<u32> {
+        ah_proc_inspect::macos::libproc::task_snapshot(pid)
+            .ok()
+            .map(|snapshot| snapshot.ppid)
+            .filter(|ppid| *ppid > 0)
+    }
+
+    #[cfg(windows)]
+    fn start_time(&self, pid: u32) -> Option<u64> {
+        windows_start_time(pid)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     fn start_time(&self, _pid: u32) -> Option<u64> {
         None
     }
+}
+
+/// The creation time of process `pid` (see [`OsProcessTable`]), or `None`
+/// when it cannot be opened or has exited: a process that has exited keeps
+/// its creation time while a handle to it is open, so an exit time after the
+/// creation time means the pid no longer names a live process.
+#[cfg(windows)]
+fn windows_start_time(pid: u32) -> Option<u64> {
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+    use windows_sys::Win32::Foundation::{FALSE, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: plain call; a null return is checked.
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) };
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: a process handle this function just opened and owns.
+    let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: an open handle and four valid out pointers.
+    let ok = unsafe {
+        GetProcessTimes(
+            process.as_raw_handle(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok == FALSE {
+        return None;
+    }
+    let as_u64 =
+        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    let created = as_u64(created);
+    // A live process reports no exit time (zero).
+    (created != 0 && as_u64(exited) == 0).then_some(created)
 }
 
 /// What the registries need to know about the peer of a control connection.
@@ -175,6 +236,9 @@ pub struct DashboardService {
     registry: Mutex<DashboardRegistry>,
     /// The session viewers. See the lock order in the module docs.
     viewers: Mutex<ViewerRegistry>,
+    /// The sandboxes their launchers claimed (SBP-AREQ7), by claim id. Locked
+    /// on its own, never while another lock of this service is held.
+    claims: Mutex<HashMap<String, SandboxClaim>>,
     /// Where each registration's payloads go: the outbox of the connection
     /// that registered it ([`ConnectionDashboards`]). Locked last.
     outboxes: Mutex<HashMap<String, Outbox>>,
@@ -219,6 +283,7 @@ impl DashboardService {
             owner_uid,
             registry: Mutex::new(DashboardRegistry::new(owner_uid)),
             viewers: Mutex::new(ViewerRegistry::new(owner_uid)),
+            claims: Mutex::new(HashMap::new()),
             outboxes: Mutex::new(HashMap::new()),
             procs,
             epoch: Instant::now(),
@@ -238,6 +303,80 @@ impl DashboardService {
 
     fn viewers(&self) -> std::sync::MutexGuard<'_, ViewerRegistry> {
         self.viewers.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn claims(&self) -> std::sync::MutexGuard<'_, HashMap<String, SandboxClaim>> {
+        self.claims.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The registries' view of `peer` ([`caller_of`]), with the sandbox
+    /// claims applied (SBP-AREQ7): when the peer is a process of a sandbox a
+    /// launcher claimed, the claim's `agent-harbor-ui` decides whether it is
+    /// treated as sandboxed; otherwise the kernel's attestation does. A
+    /// claimed `refused` therefore refuses even a peer whose token looks like
+    /// the user's own (the Windows interpose sandbox).
+    pub fn caller(&self, peer: &ah_ipc::PeerProcess, attested: bool) -> PeerIdentity {
+        let mut identity = caller_of(peer, attested);
+        if let Some(ui) = self.claimed_ui_of(peer, identity.pid) {
+            identity.caller.sandboxed = ui == ClaimedUi::Refused;
+        }
+        identity
+    }
+
+    /// The `agent-harbor-ui` of the claim `peer` belongs to, if any. When
+    /// claims of both kinds match (nested sandboxes), `refused` wins.
+    fn claimed_ui_of(&self, peer: &ah_ipc::PeerProcess, pid: Option<u32>) -> Option<ClaimedUi> {
+        let claims: Vec<SandboxClaim> = self.claims().values().cloned().collect();
+        let mut matched = None;
+        for claim in &claims {
+            if self.claim_matches(&claim.identity, peer, pid) {
+                if claim.agent_harbor_ui == ClaimedUi::Refused {
+                    return Some(ClaimedUi::Refused);
+                }
+                matched = Some(ClaimedUi::Allowed);
+            }
+        }
+        matched
+    }
+
+    /// Whether `peer` is a process of the sandbox `identity` names.
+    fn claim_matches(
+        &self,
+        identity: &SandboxIdentity,
+        peer: &ah_ipc::PeerProcess,
+        pid: Option<u32>,
+    ) -> bool {
+        match identity {
+            SandboxIdentity::LinuxPidNamespace { inode } => {
+                peer.pid_namespace_inode() == Some(*inode)
+            }
+            SandboxIdentity::WindowsJob { name } => peer.in_job_named(name) == Some(true),
+            SandboxIdentity::MacosProcessTree {
+                root_pid,
+                root_start_time,
+            } => {
+                // The root must still be the process the launcher claimed;
+                // then the peer is it or one of its descendants.
+                if self.procs.start_time(*root_pid) != Some(*root_start_time) {
+                    return false;
+                }
+                let Some(mut current) = pid else {
+                    return false;
+                };
+                // A bounded walk: no real process tree is this deep, and a
+                // cycle in a racing table cannot loop forever.
+                for _ in 0..256 {
+                    if current == *root_pid {
+                        return true;
+                    }
+                    match self.procs.parent(current) {
+                        Some(parent) if parent != current => current = parent,
+                        _ => return false,
+                    }
+                }
+                false
+            }
+        }
     }
 
     fn outboxes(&self) -> std::sync::MutexGuard<'_, HashMap<String, Outbox>> {
@@ -373,6 +512,24 @@ impl DashboardService {
                     .map_err(|reason| DashboardRefusal::new(CODE_BAD_INTENT, reason))?;
                 self.deliver_to_viewer(&mut viewers, now, &session_id, &intent)
                     .map(|outcome| Some(json(&outcome)))
+            }
+            DashboardOp::ClaimSandbox { claim } => {
+                // Only a launcher the registry would admit as a dashboard
+                // (attested, unsandboxed, the owner's) may say what a sandbox
+                // is allowed; a sandboxed process cannot claim for itself.
+                registry.admit(&peer.caller)?;
+                claim.validate().map_err(DashboardRefusal::bad_request)?;
+                let id = new_registration_id();
+                tracing::info!(
+                    claim = %id,
+                    session = %claim.session_id,
+                    ui = ?claim.agent_harbor_ui,
+                    identity = ?claim.identity,
+                    "sandbox claimed by its launcher"
+                );
+                self.claims().insert(id.clone(), claim);
+                connection.ids.push(id.clone());
+                Ok(Some(json(&Claimed { id })))
             }
         }
     }
@@ -524,8 +681,17 @@ impl DashboardService {
         }
     }
 
-    /// Removes a connection's registrations when it closes.
+    /// Removes a connection's registrations, and the sandbox claims it made,
+    /// when it closes.
     fn release(&self, ids: &[String]) {
+        {
+            let mut claims = self.claims();
+            for id in ids {
+                if claims.remove(id).is_some() {
+                    tracing::info!(claim = %id, "claiming launcher's connection closed; claim dropped");
+                }
+            }
+        }
         let mut registry = self.registry();
         let mut viewers = self.viewers();
         let mut outboxes = self.outboxes();
@@ -1000,5 +1166,207 @@ mod tests {
             },
         );
         assert_eq!(bad_session.unwrap_err().code, CODE_BAD_REQUEST);
+    }
+}
+
+/// SBP-AREQ7 / M9k: the Windows process table reads a creation time that
+/// stays the same across reads, for this process and for a child, and none
+/// for a child that has exited.
+#[cfg(all(test, windows))]
+mod windows_process_table_tests {
+    use super::*;
+
+    #[test]
+    fn the_creation_time_of_a_live_process_is_stable_and_an_exited_one_has_none() {
+        let table = OsProcessTable;
+        let own = table.start_time(std::process::id()).expect("this process");
+        assert_eq!(table.start_time(std::process::id()), Some(own));
+
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "ping -n 30 127.0.0.1 >NUL"])
+            .spawn()
+            .expect("a child");
+        let started = table.start_time(child.id()).expect("the child");
+        assert!(started >= own, "the child started after this process");
+        assert_eq!(table.start_time(child.id()), Some(started));
+        let pid = child.id();
+        child.kill().expect("kill");
+        child.wait().expect("reaped");
+        assert_eq!(
+            table.start_time(pid),
+            None,
+            "an exited process has no start time"
+        );
+    }
+}
+
+/// SBP-AREQ7 / M9k on Linux, with real processes: the claims of a launcher
+/// decide whether a process of a sandbox it started is treated as sandboxed.
+/// The sandboxed peer is a real process in a new user and PID namespace (the
+/// shape of every Agent Harbor Linux sandbox) connected to a real socket; the
+/// launcher is this test process, which is attested and unsandboxed.
+#[cfg(all(test, target_os = "linux"))]
+mod sandbox_claim_tests {
+    use super::*;
+    use ah_core::dashboard_wire::{ClaimedUi, SandboxClaim, SandboxIdentity};
+
+    /// Accepts one connection on a fresh socket from a nested-namespace peer
+    /// and returns the kernel's account of it, with the peer kept alive.
+    async fn nested_peer() -> (
+        ah_ipc::PeerProcess,
+        ah_ipc::peer::nested_namespace_peer::NestedNamespacePeer,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        let child = ah_ipc::peer::nested_namespace_peer::spawn(&path, b"hello").expect("fork");
+        let (stream, _) = listener.accept().await.expect("accept");
+        let peer = ah_ipc::PeerProcess::of_unix_stream(&stream);
+        // The stream stays open in the peer's process until it is killed.
+        std::mem::forget(stream);
+        (peer, child, dir)
+    }
+
+    /// This test process as a peer of a socket pair: attested, unsandboxed,
+    /// the owner's.
+    fn launcher_peer() -> ah_ipc::PeerProcess {
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        a.set_nonblocking(true).expect("nonblocking");
+        let stream = tokio::net::UnixStream::from_std(a).expect("tokio stream");
+        ah_ipc::PeerProcess::of_unix_stream(&stream)
+    }
+
+    fn claim(inode: u64, ui: ClaimedUi) -> DashboardOp {
+        DashboardOp::ClaimSandbox {
+            claim: SandboxClaim {
+                session_id: "sess-m9k".to_string(),
+                agent_harbor_ui: ui,
+                identity: SandboxIdentity::LinuxPidNamespace { inode },
+            },
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_launchers_claim_decides_whether_its_sandboxed_process_registers() {
+        let service = DashboardService::for_this_daemon();
+        let (peer, _child, _dir) = nested_peer().await;
+        let inode = peer.pid_namespace_inode().expect("the peer's PID namespace");
+        assert_ne!(
+            Some(inode),
+            launcher_peer().pid_namespace_inode(),
+            "the peer runs in its own PID namespace"
+        );
+
+        // Unclaimed: the kernel's attestation stands, and it is sandboxed.
+        assert!(
+            service.caller(&peer, true).caller.sandboxed,
+            "unclaimed is refused"
+        );
+
+        // A sandboxed process cannot claim for itself.
+        let mut own = ConnectionDashboards::new(Some(service.clone()));
+        let refused = service
+            .handle(
+                &service.caller(&peer, true),
+                &mut own,
+                claim(inode, ClaimedUi::Allowed),
+            )
+            .expect_err("a sandboxed claimer is refused");
+        assert_eq!(refused.code, CODE_NOT_AUTHORIZED);
+        assert!(service.caller(&peer, true).caller.sandboxed);
+
+        // The launcher claims the sandbox with `allowed`: its process is
+        // admitted as unsandboxed.
+        let mut launcher = ConnectionDashboards::new(Some(service.clone()));
+        service
+            .handle(
+                &service.caller(&launcher_peer(), true),
+                &mut launcher,
+                claim(inode, ClaimedUi::Allowed),
+            )
+            .expect("the launcher may claim");
+        assert!(
+            !service.caller(&peer, true).caller.sandboxed,
+            "allowed by its profile"
+        );
+
+        // A claim of the same sandbox with `refused` wins over `allowed`.
+        let mut second = ConnectionDashboards::new(Some(service.clone()));
+        service
+            .handle(
+                &service.caller(&launcher_peer(), true),
+                &mut second,
+                claim(inode, ClaimedUi::Refused),
+            )
+            .expect("the launcher may claim");
+        assert!(service.caller(&peer, true).caller.sandboxed, "refused wins");
+
+        // Closing the launchers' connections drops their claims.
+        drop(second);
+        assert!(!service.caller(&peer, true).caller.sandboxed);
+        drop(launcher);
+        assert!(
+            service.caller(&peer, true).caller.sandboxed,
+            "back to unclaimed"
+        );
+    }
+
+    /// A claimed `refused` also refuses a peer the kernel attests unsandboxed
+    /// (the case of the Windows interpose sandbox, whose processes carry the
+    /// user's own token): here this very process's namespace is claimed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_claimed_refusal_overrides_an_unsandboxed_attestation() {
+        let service = DashboardService::for_this_daemon();
+        let me = launcher_peer();
+        let inode = me.pid_namespace_inode().expect("own namespace");
+        assert!(
+            !service.caller(&me, true).caller.sandboxed,
+            "control: unsandboxed"
+        );
+        let mut launcher = ConnectionDashboards::new(Some(service.clone()));
+        service
+            .handle(
+                &service.caller(&me, true),
+                &mut launcher,
+                claim(inode, ClaimedUi::Refused),
+            )
+            .expect("claim");
+        assert!(service.caller(&me, true).caller.sandboxed);
+    }
+
+    /// A claim's fields are checked: the session id's alphabet, a non-zero
+    /// inode, and a Windows job named `ah-sandbox-<id>`.
+    #[test]
+    fn a_claim_is_validated() {
+        let ok = SandboxClaim {
+            session_id: "sess-m9k".to_string(),
+            agent_harbor_ui: ClaimedUi::Allowed,
+            identity: SandboxIdentity::WindowsJob {
+                name: "ah-sandbox-sess-m9k".to_string(),
+            },
+        };
+        assert_eq!(ok.validate(), Ok(()));
+        for bad in [
+            SandboxIdentity::WindowsJob {
+                name: "Global\\anything".to_string(),
+            },
+            SandboxIdentity::LinuxPidNamespace { inode: 0 },
+            SandboxIdentity::MacosProcessTree {
+                root_pid: 1,
+                root_start_time: 5,
+            },
+        ] {
+            let claim = SandboxClaim {
+                identity: bad.clone(),
+                ..ok.clone()
+            };
+            assert!(claim.validate().is_err(), "{bad:?}");
+        }
+        let claim = SandboxClaim {
+            session_id: "../etc".to_string(),
+            ..ok
+        };
+        assert!(claim.validate().is_err());
     }
 }

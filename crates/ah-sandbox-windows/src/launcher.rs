@@ -122,7 +122,7 @@ impl SandboxSession {
 
         // Create Job Object
         let job_name = format!("ah-sandbox-{}", config.session_id);
-        let job = match JobObjectContainer::create(&job_name, &config.job_config) {
+        let job = match JobObjectContainer::create_named(&job_name, &config.job_config) {
             Ok(job) => job,
             Err(e) => {
                 // Cleanup drive substitution on failure
@@ -161,7 +161,7 @@ impl SandboxSession {
             crate::device_map_per_process::sandbox_device_map_directory(&config.session_id)?;
 
         let job_name = format!("ah-sandbox-{}", config.session_id);
-        let job = JobObjectContainer::create(&job_name, &config.job_config)?;
+        let job = JobObjectContainer::create_named(&job_name, &config.job_config)?;
 
         Ok(Self {
             job,
