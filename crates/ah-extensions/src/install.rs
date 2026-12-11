@@ -446,8 +446,34 @@ impl InstallOutcome {
 /// Every validation that can refuse the whole artifact happens before a single
 /// byte is written. After that the commit is a rename sequence with a journal;
 /// see the module documentation for the exact failure behaviour.
+///
+/// Installing over a copy the fragment records keeps it on its publisher and
+/// its release line (#419): another publisher's artifact of the name, or an
+/// earlier release, is refused with [`InstallError::NeedsApproval`]. A caller
+/// holding a person's answer passes it to [`install_verified_extension_with`].
 pub fn install_verified_extension(
     request: InstallRequest<'_>,
+) -> Result<InstallOutcome, InstallError> {
+    install_verified(request, Some(&crate::manage::InstallApprovals::default()))
+}
+
+/// [`install_verified_extension`] with a person's answers to the questions an
+/// install over the recorded copy raises: a publisher change approved for
+/// exactly the new key, or a downgrade.
+pub fn install_verified_extension_with(
+    request: InstallRequest<'_>,
+    approvals: &crate::manage::InstallApprovals,
+) -> Result<InstallOutcome, InstallError> {
+    install_verified(request, Some(approvals))
+}
+
+/// The transaction. `continuity` is `None` only for an update
+/// ([`crate::update::apply_update`]), whose plan already applied the package's
+/// update policy to the publisher and the release order of exactly this
+/// candidate against exactly this record.
+pub(crate) fn install_verified(
+    request: InstallRequest<'_>,
+    continuity: Option<&crate::manage::InstallApprovals>,
 ) -> Result<InstallOutcome, InstallError> {
     let artifact = request.artifact;
     let name = artifact.identity().name.clone();
@@ -535,6 +561,9 @@ pub fn install_verified_extension(
         generation,
         fragment: mut next,
     } = request.fragment.load()?;
+    if let Some(approvals) = continuity {
+        require_recorded_continuity(&next.document, &name, artifact, approvals)?;
+    }
     let mut pruned = request.owner.clone();
     pruned.retain_installed(&installed);
     pruned.write_into(&mut next.document, &mut next.enforced, &name);
@@ -1213,6 +1242,12 @@ pub enum InstallError {
         /// The publisher and the fingerprint of the offered key.
         decision: crate::trust_root::NeedsTrustDecision,
     },
+    /// Installing over the recorded copy would change its publisher or move
+    /// it to an earlier release, and the request approves neither (#419).
+    /// Nothing was installed; the question names exactly what to approve
+    /// ([`install_verified_extension_with`]).
+    #[error(transparent)]
+    NeedsApproval(Box<crate::manage::InstallApprovalNeeded>),
     /// A required activation check did not pass at install time.
     #[error("activation check {check:?} is {status:?}; installation is refused")]
     HardCheck {
@@ -1351,6 +1386,48 @@ pub struct RegrantRequest<'a> {
     pub admin: &'a TrustedGrants,
     /// What each runtime declares it can confine.
     pub runtime: &'a RuntimeSupport,
+}
+
+/// Refuse to replace the copy `document` records for `extra` with another
+/// publisher's artifact or an earlier release, unless `approvals` approves
+/// exactly that ([`crate::manage::require_continuity`], the rule the CLI's
+/// install applies to the store's provenance record). Nothing recorded means
+/// a first install, which continues nothing.
+fn require_recorded_continuity(
+    document: &J,
+    extra: &str,
+    artifact: &VerifiedArtifact,
+    approvals: &crate::manage::InstallApprovals,
+) -> Result<(), InstallError> {
+    let Some(installed) = document
+        .get("extensions")
+        .and_then(|e| e.get(extra))
+        .and_then(|e| e.get(crate::grants::INSTALLED_KEY))
+    else {
+        return Ok(());
+    };
+    let text = |key: &str| installed.get(key).and_then(J::as_str);
+    let copy = crate::manage::InstalledCopy {
+        publisher_id: text("publisher"),
+        publisher_key: text("publisher-key"),
+        version: text("version").map(str::to_string),
+    };
+    crate::manage::require_continuity(
+        extra,
+        &copy,
+        artifact.publisher_id(),
+        artifact.publisher_key(),
+        &artifact.identity().version,
+        approvals,
+    )
+    .map_err(
+        |error| match error.downcast::<crate::manage::InstallApprovalNeeded>() {
+            Ok(needed) => InstallError::NeedsApproval(Box::new(needed)),
+            Err(error) => InstallError::Fragment(format!(
+                "the install record of '{extra}' cannot be compared with the candidate: {error:#}"
+            )),
+        },
+    )
 }
 
 /// The signed request envelope of each capability-bearing part of the

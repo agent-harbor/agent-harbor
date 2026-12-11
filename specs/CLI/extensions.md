@@ -119,10 +119,14 @@ ah extensions install <NAME[@VERSION]> [OPTIONS]
 DESCRIPTION
   Fetch a signed Extension from the Marketplace registry, verify its signature against
   the configured publisher trust root, and add it to the local cache. A key no trust
-  root pins, and a candidate from another publisher than the installed copy's, are
-  put to the person at the terminal with the key's fingerprint; without a terminal
-  they are refused. An older release than the installed one is refused unless
-  --allow-downgrade is given (Extensions.md, "Install continuity and release order").
+  root pins (for an Extension requesting privileged access, under every trust
+  policy), a candidate from another publisher than the installed copy's, and a local
+  --from tree replacing a signed install are put to the person at the terminal with
+  the key's fingerprint; without a terminal they are refused. An older release than
+  the installed one is refused unless --allow-downgrade is given (Extensions.md,
+  "Publisher trust root" and "Install continuity and release order"). The install
+  engine refuses with these typed questions today; the terminal questions and
+  --allow-downgrade are pending in ah-cli.
 
 OPTIONS
   --from <PATH>                Install from a local source package or directory

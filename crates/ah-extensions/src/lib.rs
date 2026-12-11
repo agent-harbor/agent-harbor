@@ -99,8 +99,9 @@ pub use install::{
     FileFragmentStore, FragmentDocument, FragmentGeneration, FragmentStore, InstallError,
     InstallOutcome, InstallRequest, JournalRead, LoadedFragment, PendingEntry, PendingInstall,
     RecoveryReport, RegrantRequest, UI_PLUGINS_KEY, UiPluginLink, UnresolvedJournal,
-    forget_installed, install_verified_extension, installed_part_envelopes, pending_installs,
-    recover_interrupted_installs, regrant_installed, ui_plugin_link,
+    forget_installed, install_verified_extension, install_verified_extension_with,
+    installed_part_envelopes, pending_installs, recover_interrupted_installs, regrant_installed,
+    ui_plugin_link,
 };
 pub use manage::{
     ExtensionCredentialSummary, ExtensionInfoData, ExtensionMcpSummary, ExtensionsScope,

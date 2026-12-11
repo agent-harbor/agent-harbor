@@ -2045,11 +2045,17 @@ record; the launcher's reading of it through `load_verified` is pending in
 upgrade an existing install; reinstalling it does. An update to a version from
 an unpinned publisher is blocked on its signature check.
 
-Server installs have no person to ask. The install endpoints refuse an
-unpinned publisher, carrying the decision in the error, and accept a
-`marketplace` path only when it is one of the `[[registries]]` a trust-root
-file configures (compared after resolving symlinks); a path the request names
-is otherwise refused before anything in it is read.
+Server installs have no person to ask. The install transaction refuses an
+unpinned publisher, carrying the decision in the error, and, like the CLI's,
+keeps an install over the recorded copy on its publisher and its release line:
+another publisher's artifact of the name, or an earlier release, is refused
+with `NeedsApproval` unless the request approves exactly that
+(`install_verified_extension_with`). Pending in `ah-rest-server`: the request
+fields carrying those approvals, the error mapping (403 for an untrusted
+publisher, 409 for a question), and accepting a `marketplace` path only when
+it is one of the `[[registries]]` a trust-root file configures (compared after
+resolving symlinks), so that a path the request names is otherwise refused
+before anything in it is read.
 
 ### Immutable verified payload boundary
 

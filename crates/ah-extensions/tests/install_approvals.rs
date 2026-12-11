@@ -14,7 +14,7 @@ use std::io::Write as _;
 
 use ah_extensions::manage::{
     ExtensionsScope, InstallApprovalNeeded, InstallApprovals, TrustPolicy, UnsignedDisposition,
-    add_extra, install_extra_with,
+    add_extra, install_extra, install_extra_with,
 };
 use ah_extensions::{PublisherIdentity, key_fingerprint};
 use continuity::{World, strict, write_extension};
@@ -153,6 +153,73 @@ fn a_local_install_is_not_replaced_silently() {
                 new_publisher: "acme".to_string(),
                 new_fingerprint: fingerprint(&world.acme),
             }
+        );
+        Ok(())
+    });
+}
+
+/// #419, the other direction: a local, unsigned `--from` tree does not
+/// silently replace an install a publisher signed (even where the policy lets
+/// unsigned sources in); it installs when the person approves dropping the
+/// signed copy.
+#[test]
+fn a_signed_install_is_not_replaced_by_a_local_tree_silently() {
+    logged("signed-install-not-replaced-by-local", |log| {
+        let tmp = tempfile::tempdir()?;
+        let world = World::new(tmp.path());
+        world.publish("a", "ci", "1.0.0", &world.acme)?;
+        world.install("ci", "a")?;
+        let local = tmp.path().join("local-ci");
+        write_extension(&local, "ci", "2.0.0");
+        let allow = TrustPolicy {
+            unsigned: UnsignedDisposition::Allow,
+            require_signature: false,
+        };
+        let error = install_extra(
+            &world.cfg,
+            "ci",
+            Some(&local),
+            ExtensionsScope::User,
+            None,
+            &allow,
+        )
+        .expect_err("an unsigned tree does not silently replace a signed install");
+        writeln!(log, "local over signed: {error:#}")?;
+        assert_eq!(
+            approval_needed(&error),
+            InstallApprovalNeeded::NeedsUnsignedReplacementApproval {
+                name: "ci".to_string(),
+                old_publisher: Some("acme".to_string()),
+                old_fingerprint: Some(fingerprint(&world.acme)),
+            }
+        );
+        assert_eq!(
+            world.installed("ci"),
+            (Some("acme".to_string()), Some("1.0.0".to_string()))
+        );
+
+        let approved = InstallApprovals {
+            unsigned_replacement: true,
+            ..InstallApprovals::default()
+        };
+        install_extra_with(
+            &world.cfg,
+            "ci",
+            Some(&local),
+            ExtensionsScope::User,
+            None,
+            &allow,
+            &approved,
+        )?;
+        assert_eq!(
+            world.installed("ci").0,
+            None,
+            "the local copy records no publisher"
+        );
+        let dir = ah_extensions::manage::store_dir_for("ci").expect("ci is installed");
+        assert_eq!(
+            ah_extensions::load_extension(&dir)?.version_identity().version,
+            "2.0.0"
         );
         Ok(())
     });
