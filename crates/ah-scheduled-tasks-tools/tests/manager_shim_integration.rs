@@ -338,6 +338,42 @@ async fn manager_trigger_tool_under_replace_cancels_the_replaced_runs_task() {
     assert_eq!(replaced.state, RunState::Replaced);
 }
 
+/// Tools registered without a task-cancel hook ([`register_all`]) cannot
+/// stop a replaced run's task, so their trigger refuses a `Replace` over a
+/// run whose task is running. The refusal reaches the manager as an
+/// internal error (the server's wiring, not the LLM's input), and the run
+/// keeps running.
+#[tokio::test]
+#[file_serial(scheduled_tasks_tools)]
+async fn manager_trigger_tool_without_a_task_canceller_refuses_a_replace_over_a_running_task() {
+    let mut log = FailureLog::new(
+        "manager_shim_integration",
+        "manager_trigger_tool_without_a_task_canceller_refuses_a_replace_over_a_running_task",
+    );
+    let (db, _dir) = fresh_db().await;
+    let reg = registry();
+    let tenant: TenantId = TENANT.into();
+    let ctx = ToolContext::new(&tenant, db.pool());
+    let (id, previous_run_id) =
+        replace_task_with_running_previous_fire(&reg, &ctx, "downstream-task-unwired").await;
+
+    let refused = reg.dispatch("manager.scheduled_task.trigger", json!({ "id": &id }), &ctx).await;
+    log.record(format_args!("the replacing trigger answered {refused:?}"));
+
+    match refused {
+        Err(MaToolError::Internal { detail }) => {
+            assert!(detail.starts_with("unsupported: "), "{detail}");
+            assert!(detail.contains("downstream-task-unwired"), "{detail}");
+        }
+        other => panic!("a Replace trigger that cannot stop the replaced task: {other:?}"),
+    }
+    let store = ScheduledTasksStore::new(db.pool());
+    let runs = store.list_runs(TENANT, &id, 10).await.unwrap();
+    assert_eq!(runs.len(), 1, "the refused trigger must not queue a run");
+    assert_eq!(runs[0].id, previous_run_id);
+    assert_eq!(runs[0].state, RunState::Running);
+}
+
 #[tokio::test]
 #[file_serial(scheduled_tasks_tools)]
 async fn manager_delete_tool_soft_deletes() {

@@ -56,6 +56,15 @@
 //! | `InvalidInput(detail)`                   | `InvalidInput { detail }`       |
 //! | `Schedule(_)` / `NaturalLanguage(_)`     | `InvalidInput { detail }`       |
 //! | `Storage(_)`                             | `Internal { detail }`           |
+//! | `Unsupported(_)`                         | `Internal { detail }`           |
+//!
+//! # Task-cancel hook
+//!
+//! Under `Replace`, `manager.scheduled_task.trigger` stops the downstream
+//! task of every run it replaces through the server's [`TaskCanceller`].
+//! A server registers the tools with [`register_all_with_task_canceller`];
+//! tools registered with [`register_all`] have no canceller and refuse
+//! such a trigger rather than leave the replaced task running.
 
 use crate::{
     CreateInput, ListInput, ParsedScheduleOutput, ScheduledTaskTools, ShowOutput, TaskCanceller,
@@ -88,6 +97,11 @@ fn map_err(err: ToolError) -> MaToolError {
         },
         ToolError::Storage(detail) => MaToolError::Internal {
             detail: format!("storage error: {detail}"),
+        },
+        // Not the LLM's input but the server's wiring: the surface lacks a
+        // capability the call needs.
+        ToolError::Unsupported(detail) => MaToolError::Internal {
+            detail: format!("unsupported: {detail}"),
         },
     }
 }
@@ -418,7 +432,8 @@ impl Tool for ScheduledTaskResumeTool {
 ///
 /// Carries the server's [`TaskCanceller`], when the tools were registered
 /// with one ([`register_all_with_task_canceller`]), to the
-/// [`ScheduledTaskTools`] each call builds.
+/// [`ScheduledTaskTools`] each call builds, which stops through it the
+/// downstream task of every run a `Replace` trigger replaces.
 #[derive(Default)]
 pub struct ScheduledTaskTriggerTool {
     task_canceller: Option<Arc<dyn TaskCanceller>>,
@@ -441,7 +456,8 @@ impl Tool for ScheduledTaskTriggerTool {
     fn description(&self) -> &str {
         "Fire a scheduled task immediately by inserting a Pending run at fire_at=now. Honours the \
          configured ConcurrencyPolicy: Allow always inserts; Forbid records a Skipped row when an \
-         in-flight run exists; Replace flips every in-flight run to Replaced before inserting."
+         in-flight run exists; Replace flips every in-flight run to Replaced and cancels its \
+         downstream task before inserting."
     }
     fn input_schema(&self) -> serde_json::Value {
         json!({
@@ -612,8 +628,11 @@ impl Tool for ScheduledTaskParseNaturalTool {
 // =====================================================================
 
 /// Register every `manager.scheduled_task.*` tool against the supplied
-/// registry.  Production wiring calls this once at startup from the
-/// manager-agent runtime's bootstrap.
+/// registry, without a [`TaskCanceller`]: the registered
+/// `manager.scheduled_task.trigger` refuses a `Replace` that would have to
+/// stop a replaced run's downstream task. Production wiring registers the
+/// tools once at startup from the manager-agent runtime's bootstrap, with
+/// [`register_all_with_task_canceller`].
 ///
 /// Registration order matches the spec's "Manager-Agent tool surface"
 /// table so deterministic prompts are achievable.
@@ -621,8 +640,9 @@ pub fn register_all(registry: &mut ManagerAgentToolRegistry) {
     register_with_trigger(registry, ScheduledTaskTriggerTool::default());
 }
 
-/// [`register_all`], with the server's [`TaskCanceller`]: the route through
-/// which the tools can stop a run's downstream task.
+/// [`register_all`], with the server's [`TaskCanceller`], through which
+/// `manager.scheduled_task.trigger` stops the downstream task of every run
+/// it replaces under `Replace`. This is the registration a server uses.
 pub fn register_all_with_task_canceller(
     registry: &mut ManagerAgentToolRegistry,
     canceller: Arc<dyn TaskCanceller>,

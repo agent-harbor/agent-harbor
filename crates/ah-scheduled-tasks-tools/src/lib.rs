@@ -103,6 +103,13 @@ pub enum ToolError {
     /// Wraps any underlying [`ScheduledTasksDbError`].
     #[error("storage error: {0}")]
     Storage(String),
+
+    /// The call needs a capability the server did not give this tool
+    /// surface, and nothing was changed: a `Replace` trigger that would
+    /// have to stop a replaced run's downstream task, on a surface built
+    /// without a [`TaskCanceller`].
+    #[error("unsupported: {0}")]
+    Unsupported(String),
 }
 
 impl From<ScheduledTasksDbError> for ToolError {
@@ -132,12 +139,20 @@ impl TaskCancelError {
     }
 }
 
-/// The task-cancel route through which the tools can stop a run's
-/// downstream workspace task.
+/// The task-cancel route through which the tools stop a run's downstream
+/// workspace task.
 ///
-/// A `task` fire's run stays in flight while its downstream task runs. The
-/// tools hold only a pool and a tenant, so the server that registers them
-/// supplies this hook ([`ScheduledTaskTools::with_task_canceller`],
+/// A `task` fire's run stays in flight while its downstream task runs.
+/// Under [`ConcurrencyPolicy::Replace`], [`ScheduledTaskTools::trigger`]
+/// replaces every in-flight run and cancels its task through this hook, as
+/// the REST trigger and the Runner's own `Replace` do
+/// (`specs/Scheduled-Tasks.md` § "Concurrency policy": a `Replace`
+/// cancellation "goes through the normal task-cancel endpoint"). Once a run
+/// is `Replaced` nothing else stops its task: the Runner follows only
+/// `Running` runs, and its timeout watcher only in-flight ones.
+///
+/// The tools hold only a pool and a tenant, so the server that registers
+/// them supplies this hook ([`ScheduledTaskTools::with_task_canceller`],
 /// [`manager_shim::register_all_with_task_canceller`]). A server implements
 /// it as its fire dispatcher's `cancel` does for the Runner's own fires: in
 /// process, through the body of the task-cancel route
@@ -271,7 +286,8 @@ pub struct ShowOutput {
 pub struct TriggerOutput {
     pub run: ScheduledTaskRun,
     /// Set only when the configured concurrency policy is `Replace`
-    /// AND at least one in-flight run was flipped to `Replaced`.
+    /// AND at least one in-flight run was flipped to `Replaced` (and its
+    /// downstream task, if it had one, cancelled).
     pub replaced_run_ids: Vec<String>,
     /// `true` when the run was recorded as `Skipped` instead of
     /// `Pending` because the configured concurrency policy is `Forbid`
@@ -327,7 +343,11 @@ impl<'a> ScheduledTaskTools<'a> {
     }
 
     /// Attach the server's [`TaskCanceller`], the route through which the
-    /// tools can stop a run's downstream task.
+    /// tools stop a run's downstream task: [`Self::trigger`] cancels through
+    /// it the task of every run it replaces under
+    /// [`ConcurrencyPolicy::Replace`]. Without one, such a trigger is
+    /// refused ([`ToolError::Unsupported`]) when a run it would replace has
+    /// a downstream task.
     pub fn with_task_canceller(mut self, canceller: Arc<dyn TaskCanceller>) -> Self {
         self.task_canceller = Some(canceller);
         self
@@ -345,6 +365,66 @@ impl<'a> ScheduledTaskTools<'a> {
     fn wake_runner(&self) {
         if let Some(tx) = self.wakeup_tx.as_ref() {
             let _ = tx.send(());
+        }
+    }
+
+    /// Refuse a `Replace` trigger whose `in_flight` runs (as
+    /// [`ScheduledTasksStore::list_in_flight_run_ids`] lists them) include
+    /// one with a downstream task, when this surface has no
+    /// [`TaskCanceller`]. Replacing that run would leave its task running
+    /// with nothing to stop it, so the trigger fails before it changes
+    /// anything. A `Pending` run has no task yet and needs no canceller.
+    fn refuse_uncancellable_replace(
+        &self,
+        in_flight: &[(String, Option<String>)],
+    ) -> Result<(), ToolError> {
+        if self.task_canceller.is_some() {
+            return Ok(());
+        }
+        let with_task = in_flight
+            .iter()
+            .find_map(|(run_id, task_id)| task_id.as_deref().map(|task_id| (run_id, task_id)));
+        match with_task {
+            Some((run_id, task_id)) => Err(ToolError::Unsupported(format!(
+                "the trigger would replace run {run_id}, whose downstream task {task_id} may \
+                 still be running, and this tool surface has no task canceller to stop it; \
+                 nothing was changed"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// Cancel the downstream task `task_id` of the run `run_id`, which a
+    /// `Replace` trigger has just flipped to `Replaced`, through the
+    /// [`TaskCanceller`]. Best effort, as in the REST trigger and the
+    /// Runner's own `Replace`: a failure is logged, and the run's `Replaced`
+    /// state stands as the authoritative record.
+    async fn cancel_replaced_task(&self, run_id: &str, task_id: &str) {
+        let Some(canceller) = self.task_canceller.as_ref() else {
+            // `trigger` refuses a replacement it cannot cancel before it
+            // flips any run, so this is not reached; were it, say so.
+            tracing::warn!(
+                org_id = %self.org_id,
+                run_id,
+                task_id,
+                "no task canceller: the replaced run's downstream task was left running"
+            );
+            return;
+        };
+        match canceller.cancel_task(&self.org_id, task_id).await {
+            Ok(()) => tracing::info!(
+                org_id = %self.org_id,
+                run_id,
+                task_id,
+                "the replaced run's downstream task was cancelled"
+            ),
+            Err(error) => tracing::warn!(
+                org_id = %self.org_id,
+                run_id,
+                task_id,
+                %error,
+                "the replaced run's downstream task could not be cancelled"
+            ),
         }
     }
 
@@ -533,7 +613,13 @@ impl<'a> ScheduledTaskTools<'a> {
     /// * `Forbid`  → when an in-flight run exists, insert a `Skipped`
     ///   row with `skipped_reason = "ConcurrencyForbid"` and return it
     ///   with `skipped = true`.
-    /// * `Replace` → flip every in-flight run to `Replaced` first.
+    /// * `Replace` → flip every in-flight run to `Replaced` first, and
+    ///   cancel each one's downstream task through the [`TaskCanceller`],
+    ///   as the REST trigger and the Runner's own `Replace` do. A cancel
+    ///   that fails is logged and the run stays `Replaced`. Without a
+    ///   canceller, a trigger that would replace a run with a downstream
+    ///   task is refused ([`ToolError::Unsupported`]) before anything
+    ///   changes, since nothing else would stop that task.
     pub async fn trigger(
         &self,
         id: &str,
@@ -574,8 +660,14 @@ impl<'a> ScheduledTaskTools<'a> {
             }
             ConcurrencyPolicy::Replace => {
                 let in_flight = self.store.list_in_flight_run_ids(&self.org_id, &task.id).await?;
-                for (old_run_id, _target_task_id) in &in_flight {
+                self.refuse_uncancellable_replace(&in_flight)?;
+                for (old_run_id, target_task_id) in &in_flight {
                     self.store.mark_run_replaced(&self.org_id, old_run_id, now).await?;
+                    // Cancel right after the flip, run by run: a storage
+                    // error on a later run leaves no replaced task running.
+                    if let Some(task_id) = target_task_id.as_deref() {
+                        self.cancel_replaced_task(old_run_id, task_id).await;
+                    }
                     replaced_run_ids.push(old_run_id.clone());
                 }
             }

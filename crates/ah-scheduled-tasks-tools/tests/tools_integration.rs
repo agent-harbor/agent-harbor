@@ -568,6 +568,78 @@ async fn tool_trigger_replace_cancels_the_replaced_runs_running_task() {
     );
 }
 
+/// Without a task-cancel hook the tools cannot stop a replaced run's task,
+/// and once the run is `Replaced` nothing else would. A `Replace` trigger
+/// that would replace a run whose task is running is refused, and leaves
+/// the run, its task and the run history as they were.
+#[tokio::test]
+#[file_serial(scheduled_tasks_tools)]
+async fn tool_trigger_replace_without_a_task_canceller_refuses_and_changes_nothing() {
+    let mut log = FailureLog::new(
+        "tools_integration",
+        "tool_trigger_replace_without_a_task_canceller_refuses_and_changes_nothing",
+    );
+    let (db, _dir) = fresh_db().await;
+    let tasks = WorkspaceTasks::new();
+    let tools = ScheduledTaskTools::new(db.pool(), TENANT.into());
+    let previous =
+        replace_task_with_running_previous_fire(db.pool(), &tools, &tasks, "downstream-task-2")
+            .await;
+
+    let refused = tools.trigger(&previous.task_id, TriggerInput::default()).await;
+    log.record(format_args!("the replacing trigger answered {refused:?}"));
+
+    match refused {
+        Err(ToolError::Unsupported(detail)) => {
+            assert!(detail.contains(&previous.run_id), "{detail}");
+            assert!(detail.contains("downstream-task-2"), "{detail}");
+        }
+        other => panic!("a Replace trigger that cannot stop the replaced task: {other:?}"),
+    }
+    let runs = tools.show_runs(&previous.task_id, 10).await.expect("show_runs");
+    log.record(format_args!("runs after the refusal: {runs:?}"));
+    assert_eq!(runs.len(), 1, "the refused trigger must not queue a run");
+    assert_eq!(runs[0].id, previous.run_id);
+    assert_eq!(runs[0].state, RunState::Running);
+    assert_eq!(runs[0].target_task_id.as_deref(), Some("downstream-task-2"));
+    assert!(previous.downstream.is_running());
+}
+
+/// A cancel the task-cancel route refuses does not undo the replacement:
+/// the run stays `Replaced` and the new run is queued, as in the REST
+/// trigger and the Runner's own `Replace`, which log the refusal.
+#[tokio::test]
+#[file_serial(scheduled_tasks_tools)]
+async fn tool_trigger_replace_keeps_the_replacement_when_the_task_cancel_fails() {
+    let mut log = FailureLog::new(
+        "tools_integration",
+        "tool_trigger_replace_keeps_the_replacement_when_the_task_cancel_fails",
+    );
+    let (db, _dir) = fresh_db().await;
+    let tasks = WorkspaceTasks::refusing("the task surface is unavailable");
+    let tools =
+        ScheduledTaskTools::new(db.pool(), TENANT.into()).with_task_canceller(tasks.clone());
+    let previous =
+        replace_task_with_running_previous_fire(db.pool(), &tools, &tasks, "downstream-task-3")
+            .await;
+
+    let replacing = tools
+        .trigger(&previous.task_id, TriggerInput::default())
+        .await
+        .expect("a refused cancel must not fail the trigger");
+    log.record(format_args!("the replacing trigger answered {replacing:?}"));
+
+    assert_eq!(
+        tasks.requests(),
+        vec![(TENANT.to_string(), "downstream-task-3".to_string())]
+    );
+    assert_eq!(replacing.replaced_run_ids, vec![previous.run_id.clone()]);
+    assert_eq!(replacing.run.state, RunState::Pending);
+    let store = ScheduledTasksStore::new(db.pool());
+    let replaced = store.get_run(TENANT, &previous.run_id).await.unwrap().expect("previous run");
+    assert_eq!(replaced.state, RunState::Replaced);
+}
+
 #[tokio::test]
 #[file_serial(scheduled_tasks_tools)]
 async fn tool_update_schedule_recomputes_next_fire_at() {
