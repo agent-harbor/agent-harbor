@@ -111,10 +111,17 @@ impl PublisherIdentity {
     /// Load a persisted publisher seed from `<dir>/publisher.seed`, or generate
     /// and persist a fresh one — so a host publishes under a stable key across
     /// invocations. Shared by the CLI and REST publish paths.
+    ///
+    /// The seed is the publisher's private signing key. A new seed is written
+    /// readable and writable by its owner only (0600 on Unix), and an existing
+    /// seed its group or others can access is refused: anyone who can read it
+    /// can publish as this publisher, and anyone who can write it can swap the
+    /// key the host signs with.
     pub fn load_or_create(dir: &Path, publisher_id: impl Into<String>) -> Result<Self> {
         let publisher_id = publisher_id.into();
         let seed_path = dir.join("publisher.seed");
         if seed_path.is_file() {
+            ensure_private_seed(&seed_path)?;
             let bytes = std::fs::read(&seed_path)
                 .with_context(|| format!("failed to read {}", seed_path.display()))?;
             let seed: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
@@ -125,7 +132,7 @@ impl PublisherIdentity {
             let identity = Self::generate(publisher_id);
             std::fs::create_dir_all(dir)
                 .with_context(|| format!("failed to create {}", dir.display()))?;
-            std::fs::write(&seed_path, identity.seed())
+            write_private_seed(&seed_path, &identity.seed())
                 .with_context(|| format!("failed to write {}", seed_path.display()))?;
             Ok(identity)
         }
@@ -293,6 +300,55 @@ impl PublisherRegistry {
         }
         Ok(())
     }
+}
+
+/// Refuse a publisher seed its group or others can access (Unix mode bits
+/// `0o077`): a signing key must be private to its owner.
+#[cfg(unix)]
+fn ensure_private_seed(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = std::fs::metadata(path)
+        .with_context(|| format!("failed to inspect {}", path.display()))?
+        .permissions()
+        .mode();
+    ensure!(
+        mode & 0o077 == 0,
+        "publisher seed {} is accessible to its group or others (mode {:o}); a signing key \
+         must be private to its owner: `chmod 600 {}`",
+        path.display(),
+        mode & 0o7777,
+        path.display()
+    );
+    Ok(())
+}
+
+/// Windows has no mode bits to check here; the file's ACL is the host's.
+#[cfg(not(unix))]
+fn ensure_private_seed(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// Write a new publisher seed readable and writable by its owner only. The
+/// file must not exist yet, so a planted file or symlink is never written
+/// through.
+#[cfg(unix)]
+fn write_private_seed(path: &Path, seed: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(seed)?;
+    file.sync_all()
+}
+
+/// Windows: the file inherits its directory's ACL.
+#[cfg(not(unix))]
+fn write_private_seed(path: &Path, seed: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(seed)?;
+    file.sync_all()
 }
 
 /// An absent selector means only the historical v1 format, not autodetection.
