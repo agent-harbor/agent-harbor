@@ -1184,3 +1184,137 @@ async fn a_counter_walk_is_bounded_per_pass() {
     let (version, hex) = relay.get(&object()).expect("stored");
     assert_eq!((version, relay_copy(&hex).bound_version), (5, Some(5)));
 }
+
+/// **A walk step the relay acknowledges at another version stops the walk.**
+/// After an accepted loss of an object the ledger acknowledged at 3, a relay
+/// that answers the walk's first put with another version gets a relay
+/// integrity alert; the walk stops there, records no floor the relay did not
+/// acknowledge, and leaves the ledger at 3. Once the relay answers honestly,
+/// the next pass walks on from the version it stored and uploads the object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_misacknowledged_walk_step_stops_the_walk() {
+    let log = TestLog::new("a_misacknowledged_walk_step_stops_the_walk");
+    let (url, relay) = start_relay().await;
+    let mut device = migrated_device(&url, "1");
+    ok(device.sync(SyncDirection::Push).await);
+    for token in ["2", "3"] {
+        device.seal(&object(), token);
+        ok(device.sync(SyncDirection::Push).await);
+    }
+    assert_eq!(device.local(&object()), ("3".to_string(), 3, Some(3)));
+    relay.remove(&object());
+    alerted(device.sync(SyncDirection::Both).await);
+    device
+        .client
+        .accept_relay_loss(&device.vault, &[object()])
+        .expect("accept the loss");
+
+    relay.acknowledge_puts_as(Some(7));
+    let report = alerted(device.sync(SyncDirection::Both).await);
+    log.line(format!("misacknowledged pass: {report:?}"));
+    assert_eq!(report.relay_integrity, vec![misacknowledged(1, 7)]);
+    assert_eq!(report.walk_puts, 1, "the walk stops at the alert");
+    assert!(report.pushed.is_empty(), "{report:?}");
+    assert_eq!(device.floor(&object()), None, "no floor from a lie");
+    assert_eq!(device.local(&object()), ("3".to_string(), 3, Some(3)));
+
+    relay.acknowledge_puts_as(None);
+    let report = ok(device.sync(SyncDirection::Both).await);
+    log.line(format!("honest pass: {report:?}"));
+    assert!(report.relay_integrity.is_empty(), "{report:?}");
+    assert_eq!(report.pushed, vec![object()]);
+    assert_eq!(device.floor(&object()), Some(3));
+    assert_eq!(device.local(&object()), ("3".to_string(), 3, Some(3)));
+    let (version, hex) = relay.get(&object()).expect("stored");
+    assert_eq!((version, relay_copy(&hex).bound_version), (3, Some(3)));
+}
+
+/// **A remote copy that vanishes during a conflict is a relay deletion.** A
+/// push the relay refuses as stale, whose remote copy the relay then no
+/// longer serves, is refused with a relay integrity alert: the device's copy
+/// is not uploaded over it at version 1, its floor and ledger stay, and the
+/// device keeps its own content.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_remote_copy_that_vanishes_during_a_conflict_is_refused() {
+    let log = TestLog::new("a_remote_copy_that_vanishes_during_a_conflict_is_refused");
+    let (url, relay) = start_relay().await;
+    let mut device = migrated_device(&url, "1");
+    ok(device.sync(SyncDirection::Push).await);
+    let (_, first) = relay.get(&object()).expect("stored");
+    relay.set(&object(), 2, &first);
+    relay.serve(&object(), None);
+    device.seal(&object(), "2");
+    let puts = relay.puts();
+    let report = alerted(device.sync(SyncDirection::Push).await);
+    log.line(format!("conflict pass: {report:?}"));
+    assert_eq!(report.relay_integrity, vec![missing(1)]);
+    assert_eq!(report.conflicts, vec![object()]);
+    assert!(report.pushed.is_empty(), "{report:?}");
+    assert_eq!(relay.puts(), puts + 1, "only the refused put");
+    assert_eq!(device.floor(&object()), Some(1));
+    assert_eq!(device.local(&object()), ("2".to_string(), 2, Some(1)));
+}
+
+/// **A format-2 remote copy below the ledger that wins is taken as relay
+/// content, above the acknowledged version.** After an accepted loss, the
+/// relay holds a copy another device of the vault stored below the version
+/// this device's ledger acknowledged (3), bound at the version it is stored
+/// at, with content fresher than this device's. The conflict takes the
+/// copy's content as a local
+/// write, stored above 3, so the relay's version never becomes the
+/// device's; and the vault records the object as relay content, so a
+/// migration step would not certify it as the device's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_format_2_remote_copy_below_the_ledger_that_wins_is_relay_content() {
+    let log = TestLog::new("a_format_2_remote_copy_below_the_ledger_that_wins_is_relay_content");
+    let (url, relay) = start_relay().await;
+    let mut device = Device::new(&url);
+    device.seal_refreshed(&object(), "first", "2026-01-01T00:00:00Z");
+    device.vault.migrate_to_format_2().expect("the migration step");
+    ok(device.sync(SyncDirection::Push).await);
+    let mut other = device.copy(&url);
+    for (token, at) in [
+        ("second", "2026-02-01T00:00:00Z"),
+        ("third", "2026-03-01T00:00:00Z"),
+    ] {
+        device.seal_refreshed(&object(), token, at);
+        ok(device.sync(SyncDirection::Push).await);
+    }
+    assert_eq!(device.local(&object()), ("third".to_string(), 3, Some(3)));
+
+    relay.remove(&object());
+    alerted(device.sync(SyncDirection::Both).await);
+    device
+        .client
+        .accept_relay_loss(&device.vault, &[object()])
+        .expect("accept the loss");
+    other.client = client(&url).with_walk_budget(1);
+    other
+        .client
+        .accept_relay_loss(&other.vault, &[object()])
+        .expect("the other device accepts the loss");
+    other.seal_refreshed(&object(), "fresh", "2026-05-01T00:00:00Z");
+    let report = ok(other.sync(SyncDirection::Push).await);
+    log.line(format!("the other device's pass: {report:?}"));
+    let (below, hex) = relay.get(&object()).expect("stored");
+    assert!(below < 3, "stored below the acknowledged version: {below}");
+    assert_eq!(relay_copy(&hex).bound_version, Some(below as u64));
+
+    let report = ok(device.sync(SyncDirection::Both).await);
+    log.line(format!("conflict pass: {report:?}"));
+    assert!(report.relay_integrity.is_empty(), "{report:?}");
+    assert_eq!(report.conflicts, vec![object()]);
+    assert_eq!(report.pulled, vec![object()], "the remote content won");
+    assert_eq!(
+        device.local(&object()),
+        ("fresh".to_string(), 4, Some(4)),
+        "stored above the acknowledged version"
+    );
+    assert_eq!(device.floor(&object()), Some(4));
+    let (version, hex) = relay.get(&object()).expect("stored");
+    assert_eq!((version, relay_copy(&hex).bound_version), (4, Some(4)));
+    assert!(
+        device.vault.relay_content().expect("record").contains(&object()),
+        "the content came from the relay"
+    );
+}

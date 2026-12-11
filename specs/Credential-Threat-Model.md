@@ -167,6 +167,13 @@ rotating it everywhere.
      wins only on its content, taken as a local write and stored above it. So
      the older genuine copies a relay kept or restored end below the new
      floor ([which version is bound](Platform-Login-and-Credential-Sync.md#object-binding)).
+     Residual: with the floors dropped, the relay picks which of the genuine
+     copies it holds a conflict compares with the device's own (any version,
+     in format 2 only one that opens under the version it is served at), and
+     that copy wins if its content is the fresher by the freshness rules (its
+     own timestamps, which a device with a skewed clock may have set ahead):
+     such an older genuine copy comes back once, as a local write above the
+     acknowledged version.
      A pass spends a bounded number of puts on such walks; an object whose
      walk the budget cuts short is reported as pending and goes on in the
      next pass, so a ledger a format-1 relay inflated keeps one object from
