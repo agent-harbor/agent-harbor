@@ -254,7 +254,7 @@ as `ah sandbox` documents them.
   - `dynamic` (default): Interactive read allow-list where unapproved filesystem accesses block until approved via the supervisor prompt.
   - `static`: Non-interactive read-only access to host tools and dependencies, blocking access to sensitive credential locations via blacklist.
 - `--allow-network <BOOL>`:
-  Allow network egress (default: `no` / `false`). On Linux, unprivileged NAT egress is provided via `slirp4netns` or network namespaces.
+  Allow network egress (default: `no` / `false`). On Linux, unprivileged NAT egress is provided via `slirp4netns` or network namespaces. The launch runs slirp4netns confined ([Local-Sandboxing-on-Linux.md](../Sandboxing/Local-Sandboxing-on-Linux.md) §7): by absolute path, with its own sandbox and seccomp filter, under the launch's socket filter, and only over libslirp 4.6.0 or newer. It refuses `--allow-network` when it cannot run slirp4netns that way.
 - `--allow-containers <BOOL>`:
   Enable rootless container runtime device access inside the sandbox (`/dev/fuse`, container storage directories). Host Docker sockets are never exposed. Defaults to the profile's `containers` (`true` for the built-in `local`). On Linux `local`, `no` is refused with exit code `2` (`sandbox_field_not_enforced`): it does not stop the workload from creating user namespaces.
 - `--allow-vms <BOOL>`:
