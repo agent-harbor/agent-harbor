@@ -58,16 +58,18 @@
 //! | `Storage(_)`                             | `Internal { detail }`           |
 //! | `Unsupported(_)`                         | `Internal { detail }`           |
 //!
-//! # Task-cancel hook
+//! # Server hooks
 //!
-//! Under `Replace`, `manager.scheduled_task.trigger` stops the downstream
-//! task of every run it replaces through the server's [`TaskCanceller`].
-//! A server registers the tools with [`register_all_with_task_canceller`];
-//! tools registered with [`register_all`] have no canceller and refuse
-//! such a trigger rather than leave the replaced task running.
+//! Under `Replace`, `manager.scheduled_task.trigger` asks the server's
+//! [`ServerHooks`] whether a practice-owned task's owner is still effective
+//! before it replaces anything, and has them cancel the downstream task of
+//! every run it replaces. A server must register the tools with
+//! [`register_all_with_server_hooks`]; tools registered with
+//! [`register_all`] have no hooks and refuse such a trigger rather than
+//! leave the replaced task running.
 
 use crate::{
-    CreateInput, ListInput, ParsedScheduleOutput, ScheduledTaskTools, ShowOutput, TaskCanceller,
+    CreateInput, ListInput, ParsedScheduleOutput, ScheduledTaskTools, ServerHooks, ShowOutput,
     ToolError, TriggerInput, TriggerOutput, UpdateInput,
 };
 use ah_domain_types::scheduled_task::{ScheduledTask, ScheduledTaskRun};
@@ -430,20 +432,24 @@ impl Tool for ScheduledTaskResumeTool {
 
 /// `manager.scheduled_task.trigger`
 ///
-/// Carries the server's [`TaskCanceller`], when the tools were registered
-/// with one ([`register_all_with_task_canceller`]), to the
-/// [`ScheduledTaskTools`] each call builds, which stops through it the
-/// downstream task of every run a `Replace` trigger replaces.
+/// Carries the server's [`ServerHooks`], when the tools were registered
+/// with them ([`register_all_with_server_hooks`]), to the
+/// [`ScheduledTaskTools`] each call builds: a `Replace` trigger checks a
+/// practice-owned task's owner and cancels the downstream task of every run
+/// it replaces through them. The hooks are server wiring, the same for
+/// every tenant (each call names its tenant), so the registered tool still
+/// serves any tenant, and per-call context still comes in through the
+/// [`ToolContext`], as the [`Tool`] contract asks.
 #[derive(Default)]
 pub struct ScheduledTaskTriggerTool {
-    task_canceller: Option<Arc<dyn TaskCanceller>>,
+    server_hooks: Option<Arc<dyn ServerHooks>>,
 }
 
 impl ScheduledTaskTriggerTool {
-    /// A trigger tool whose calls stop downstream tasks through `canceller`.
-    pub fn with_task_canceller(canceller: Arc<dyn TaskCanceller>) -> Self {
+    /// A trigger tool whose calls act on in-flight runs through `hooks`.
+    pub fn with_server_hooks(hooks: Arc<dyn ServerHooks>) -> Self {
         Self {
-            task_canceller: Some(canceller),
+            server_hooks: Some(hooks),
         }
     }
 }
@@ -456,8 +462,10 @@ impl Tool for ScheduledTaskTriggerTool {
     fn description(&self) -> &str {
         "Fire a scheduled task immediately by inserting a Pending run at fire_at=now. Honours the \
          configured ConcurrencyPolicy: Allow always inserts; Forbid records a Skipped row when an \
-         in-flight run exists; Replace flips every in-flight run to Replaced and cancels its \
-         downstream task before inserting."
+         in-flight run exists; Replace records a Skipped row for a practice-owned task whose owner \
+         is not effective, and otherwise flips every in-flight run to Replaced and requests a \
+         cancel of its downstream task before inserting (refused, with nothing changed, when \
+         the server provides no way to cancel that task)."
     }
     fn input_schema(&self) -> serde_json::Value {
         json!({
@@ -483,8 +491,8 @@ impl Tool for ScheduledTaskTriggerTool {
         let env: TriggerEnvelope = parse_input(input)?;
         let (id, payload) = env.into_payload();
         let mut tools = build_tools(ctx);
-        if let Some(canceller) = &self.task_canceller {
-            tools = tools.with_task_canceller(Arc::clone(canceller));
+        if let Some(hooks) = &self.server_hooks {
+            tools = tools.with_server_hooks(Arc::clone(hooks));
         }
         let out: TriggerOutput = tools.trigger(&id, payload).await.map_err(map_err)?;
         to_value(&out)
@@ -628,37 +636,36 @@ impl Tool for ScheduledTaskParseNaturalTool {
 // =====================================================================
 
 /// Register every `manager.scheduled_task.*` tool against the supplied
-/// registry, without a [`TaskCanceller`]: the registered
+/// registry, without [`ServerHooks`]: the registered
 /// `manager.scheduled_task.trigger` refuses a `Replace` that would have to
-/// stop a replaced run's downstream task. Production wiring registers the
-/// tools once at startup from the manager-agent runtime's bootstrap, with
-/// [`register_all_with_task_canceller`].
+/// stop a replaced run's downstream task, and checks only a retired owner.
+/// A server that registers the tools must use
+/// [`register_all_with_server_hooks`] instead; nothing registers them yet.
 ///
 /// Registration order matches the spec's "Manager-Agent tool surface"
 /// table so deterministic prompts are achievable.
 pub fn register_all(registry: &mut ManagerAgentToolRegistry) {
-    register_with_trigger(registry, ScheduledTaskTriggerTool::default());
+    register_tools(registry, None);
 }
 
-/// [`register_all`], with the server's [`TaskCanceller`], through which
-/// `manager.scheduled_task.trigger` stops the downstream task of every run
-/// it replaces under `Replace`. This is the registration a server uses.
-pub fn register_all_with_task_canceller(
+/// [`register_all`], with the server's [`ServerHooks`], through which
+/// `manager.scheduled_task.trigger` checks a practice-owned task's owner
+/// and cancels the downstream task of every run it replaces under
+/// `Replace`. This is the registration a server must use.
+pub fn register_all_with_server_hooks(
     registry: &mut ManagerAgentToolRegistry,
-    canceller: Arc<dyn TaskCanceller>,
+    hooks: Arc<dyn ServerHooks>,
 ) {
-    register_with_trigger(
-        registry,
-        ScheduledTaskTriggerTool::with_task_canceller(canceller),
-    );
+    register_tools(registry, Some(hooks));
 }
 
-/// Register every tool, in [`ALL_TOOL_NAMES`] order, with `trigger` as the
-/// `manager.scheduled_task.trigger` tool.
-fn register_with_trigger(
-    registry: &mut ManagerAgentToolRegistry,
-    trigger: ScheduledTaskTriggerTool,
-) {
+/// Register every tool, in [`ALL_TOOL_NAMES`] order, handing `hooks` to the
+/// tools that act on in-flight runs.
+fn register_tools(registry: &mut ManagerAgentToolRegistry, hooks: Option<Arc<dyn ServerHooks>>) {
+    let trigger = match hooks {
+        Some(hooks) => ScheduledTaskTriggerTool::with_server_hooks(hooks),
+        None => ScheduledTaskTriggerTool::default(),
+    };
     registry.register(Box::new(ScheduledTaskCreateTool));
     registry.register(Box::new(ScheduledTaskListTool));
     registry.register(Box::new(ScheduledTaskShowTool));

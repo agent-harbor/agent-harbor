@@ -107,7 +107,7 @@ pub enum ToolError {
     /// The call needs a capability the server did not give this tool
     /// surface, and nothing was changed: a `Replace` trigger that would
     /// have to stop a replaced run's downstream task, on a surface built
-    /// without a [`TaskCanceller`].
+    /// without [`ServerHooks`].
     #[error("unsupported: {0}")]
     Unsupported(String),
 }
@@ -119,18 +119,18 @@ impl From<ScheduledTasksDbError> for ToolError {
 }
 
 // ---------------------------------------------------------------------
-// Task-cancel hook
+// Server hooks
 // ---------------------------------------------------------------------
 
-/// Why a [`TaskCanceller`] could not cancel a downstream task.
+/// Why a [`ServerHooks`] call failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{detail}")]
-pub struct TaskCancelError {
+pub struct ServerHookError {
     /// What went wrong, for the log.
     pub detail: String,
 }
 
-impl TaskCancelError {
+impl ServerHookError {
     /// Wrap any displayable cause.
     pub fn new(detail: impl std::fmt::Display) -> Self {
         Self {
@@ -139,31 +139,43 @@ impl TaskCancelError {
     }
 }
 
-/// The task-cancel route through which the tools stop a run's downstream
-/// workspace task.
+/// What the tools need from the server that registers them to act on a
+/// scheduled task's in-flight runs, as the REST trigger and the Runner do.
 ///
 /// A `task` fire's run stays in flight while its downstream task runs.
 /// Under [`ConcurrencyPolicy::Replace`], [`ScheduledTaskTools::trigger`]
-/// replaces every in-flight run and cancels its task through this hook, as
-/// the REST trigger and the Runner's own `Replace` do
-/// (`specs/Scheduled-Tasks.md` § "Concurrency policy": a `Replace`
-/// cancellation "goes through the normal task-cancel endpoint"). Once a run
-/// is `Replaced` nothing else stops its task: the Runner follows only
-/// `Running` runs, and its timeout watcher only in-flight ones.
+/// replaces every in-flight run, and the REST trigger and the Runner's own
+/// `Replace` show the two things that takes:
 ///
-/// The tools hold only a pool and a tenant, so the server that registers
-/// them supplies this hook ([`ScheduledTaskTools::with_task_canceller`],
-/// [`manager_shim::register_all_with_task_canceller`]). A server implements
-/// it as its fire dispatcher's `cancel` does for the Runner's own fires: in
-/// process, through the body of the task-cancel route
-/// (`DELETE /api/v1/tasks/{id}`).
+/// * The fire-time check of a practice-owned task, made before the policy
+///   acts ([`Self::owner_is_effective`]). A task whose owner is no longer
+///   effective is skipped, and its in-flight run, which its `on_retire` may
+///   let finish, is neither replaced nor cancelled.
+/// * The cancel of each replaced run's task ([`Self::cancel_task`]), which
+///   `specs/Scheduled-Tasks.md` § "Concurrency policy" sends "through the
+///   normal task-cancel endpoint". Once a run is `Replaced` nothing else
+///   stops its task: the Runner follows only `Running` runs, and its
+///   timeout watcher only in-flight ones.
 ///
-/// An implementation answers `Ok(())` for a task that no longer exists: the
-/// task may have ended between the tools' read of the run and the cancel.
+/// The tools hold only a pool and a tenant, so the server supplies these
+/// ([`ScheduledTaskTools::with_server_hooks`],
+/// [`manager_shim::register_all_with_server_hooks`]). A server implements
+/// them as its fire dispatcher does for the Runner's own fires.
 #[async_trait::async_trait]
-pub trait TaskCanceller: Send + Sync {
-    /// Cancel the workspace task `task_id` of organization `org_id`.
-    async fn cancel_task(&self, org_id: &str, task_id: &str) -> Result<(), TaskCancelError>;
+pub trait ServerHooks: Send + Sync {
+    /// The fire-time check of a practice-owned task
+    /// (`specs/Scheduled-Tasks.md` § "Planned Changes: Extension-Owned
+    /// Schedules", item 4): whether `task`'s owner, its Extension in its
+    /// instantiation scope, is still effective. Asked only for a task that
+    /// has an owner and is not retired.
+    async fn owner_is_effective(&self, task: &ScheduledTask) -> Result<bool, ServerHookError>;
+
+    /// Cancel the workspace task `task_id` of organization `org_id`, in
+    /// process, through the body of the task-cancel route
+    /// (`DELETE /api/v1/tasks/{id}`). Answer `Ok(())` for a task that no
+    /// longer exists: it may have ended between the tools' read of the run
+    /// and the cancel.
+    async fn cancel_task(&self, org_id: &str, task_id: &str) -> Result<(), ServerHookError>;
 }
 
 // ---------------------------------------------------------------------
@@ -286,12 +298,15 @@ pub struct ShowOutput {
 pub struct TriggerOutput {
     pub run: ScheduledTaskRun,
     /// Set only when the configured concurrency policy is `Replace`
-    /// AND at least one in-flight run was flipped to `Replaced` (and its
-    /// downstream task, if it had one, cancelled).
+    /// AND at least one in-flight run was flipped to `Replaced`. For each
+    /// one that had a downstream task, a cancel of that task was asked of
+    /// the [`ServerHooks`]; a cancel that fails is logged, not reported
+    /// here, and the run stays `Replaced`.
     pub replaced_run_ids: Vec<String>,
     /// `true` when the run was recorded as `Skipped` instead of
-    /// `Pending` because the configured concurrency policy is `Forbid`
-    /// and an in-flight run already existed.
+    /// `Pending` (its `skipped_reason` says why): under `Forbid` because
+    /// an in-flight run already existed, or under `Replace` because the
+    /// task is practice-owned and its owner is not effective.
     pub skipped: bool,
 }
 
@@ -327,8 +342,8 @@ pub struct ScheduledTaskTools<'a> {
     store: ScheduledTasksStore<'a>,
     org_id: TenantId,
     wakeup_tx: Option<UnboundedSender<()>>,
-    /// The route that stops a run's downstream task; see [`TaskCanceller`].
-    task_canceller: Option<Arc<dyn TaskCanceller>>,
+    /// The server's owner check and task cancel; see [`ServerHooks`].
+    server_hooks: Option<Arc<dyn ServerHooks>>,
 }
 
 impl<'a> ScheduledTaskTools<'a> {
@@ -338,18 +353,19 @@ impl<'a> ScheduledTaskTools<'a> {
             store: ScheduledTasksStore::new(pool),
             org_id,
             wakeup_tx: None,
-            task_canceller: None,
+            server_hooks: None,
         }
     }
 
-    /// Attach the server's [`TaskCanceller`], the route through which the
-    /// tools stop a run's downstream task: [`Self::trigger`] cancels through
-    /// it the task of every run it replaces under
-    /// [`ConcurrencyPolicy::Replace`]. Without one, such a trigger is
-    /// refused ([`ToolError::Unsupported`]) when a run it would replace has
-    /// a downstream task.
-    pub fn with_task_canceller(mut self, canceller: Arc<dyn TaskCanceller>) -> Self {
-        self.task_canceller = Some(canceller);
+    /// Attach the server's [`ServerHooks`]. Under
+    /// [`ConcurrencyPolicy::Replace`], [`Self::trigger`] asks them whether a
+    /// practice-owned task's owner is effective before it replaces anything,
+    /// and has them cancel the downstream task of every run it replaces.
+    /// Without them, such a trigger is refused ([`ToolError::Unsupported`])
+    /// when a run it would replace has a downstream task, and only a retired
+    /// owner is noticed.
+    pub fn with_server_hooks(mut self, hooks: Arc<dyn ServerHooks>) -> Self {
+        self.server_hooks = Some(hooks);
         self
     }
 
@@ -368,17 +384,81 @@ impl<'a> ScheduledTaskTools<'a> {
         }
     }
 
+    /// The fire-time check of a practice-owned task, which a `Replace`
+    /// trigger makes before it replaces anything, as the REST trigger does:
+    /// why the trigger must be skipped, or `None` when it may proceed
+    /// (always for a manual task). A retired task is skipped
+    /// (`OwnerNotEffective`) without asking. Otherwise the server is asked
+    /// ([`ServerHooks::owner_is_effective`]), and a check that cannot be
+    /// made skips the trigger too (`OwnerCheckFailed`): a trigger of a task
+    /// whose practice may be off must not cancel the in-flight run its
+    /// `on_retire` may let finish. Without server hooks only the retirement
+    /// is checked; the Runner checks the owner of the new run again when it
+    /// dispatches it.
+    async fn owner_skip_reason(&self, task: &ScheduledTask) -> Option<&'static str> {
+        task.owner.as_ref()?;
+        if task.retired_at.is_some() {
+            return Some("OwnerNotEffective");
+        }
+        let hooks = self.server_hooks.as_ref()?;
+        match hooks.owner_is_effective(task).await {
+            Ok(true) => None,
+            Ok(false) => Some("OwnerNotEffective"),
+            Err(error) => {
+                tracing::warn!(
+                    org_id = %self.org_id,
+                    task_id = %task.id,
+                    %error,
+                    "the owner fire-time check of a trigger failed; skipping it"
+                );
+                Some("OwnerCheckFailed")
+            }
+        }
+    }
+
+    /// Record a trigger of `task` that is not fired as a `Skipped` run
+    /// carrying `reason`, and answer it with that run and `skipped = true`.
+    async fn record_skipped_trigger(
+        &self,
+        task: &ScheduledTask,
+        now: DateTime<Utc>,
+        reason: &str,
+    ) -> Result<TriggerOutput, ToolError> {
+        let skipped = ScheduledTaskRun {
+            id: Uuid::now_v7().to_string(),
+            scheduled_task_id: task.id.clone(),
+            org_id: self.org_id.clone(),
+            fire_at: now,
+            started_at: None,
+            ended_at: Some(now),
+            state: RunState::Skipped,
+            target_session_id: None,
+            target_task_id: None,
+            error: None,
+            skipped_reason: Some(reason.to_string()),
+            failure_reason: None,
+            metadata_json: Some(serde_json::json!({ "trigger_origin": "manager_tool" })),
+            created_at: now,
+        };
+        self.store.create_run(&skipped).await?;
+        Ok(TriggerOutput {
+            run: skipped,
+            replaced_run_ids: Vec::new(),
+            skipped: true,
+        })
+    }
+
     /// Refuse a `Replace` trigger whose `in_flight` runs (as
     /// [`ScheduledTasksStore::list_in_flight_run_ids`] lists them) include
     /// one with a downstream task, when this surface has no
-    /// [`TaskCanceller`]. Replacing that run would leave its task running
+    /// [`ServerHooks`]. Replacing that run would leave its task running
     /// with nothing to stop it, so the trigger fails before it changes
-    /// anything. A `Pending` run has no task yet and needs no canceller.
+    /// anything. A `Pending` run has no task yet and needs no cancel.
     fn refuse_uncancellable_replace(
         &self,
         in_flight: &[(String, Option<String>)],
     ) -> Result<(), ToolError> {
-        if self.task_canceller.is_some() {
+        if self.server_hooks.is_some() {
             return Ok(());
         }
         let with_task = in_flight
@@ -387,7 +467,7 @@ impl<'a> ScheduledTaskTools<'a> {
         match with_task {
             Some((run_id, task_id)) => Err(ToolError::Unsupported(format!(
                 "the trigger would replace run {run_id}, whose downstream task {task_id} may \
-                 still be running, and this tool surface has no task canceller to stop it; \
+                 still be running, and this tool surface has no server hooks to stop it; \
                  nothing was changed"
             ))),
             None => Ok(()),
@@ -396,22 +476,22 @@ impl<'a> ScheduledTaskTools<'a> {
 
     /// Cancel the downstream task `task_id` of the run `run_id`, which a
     /// `Replace` trigger has just flipped to `Replaced`, through the
-    /// [`TaskCanceller`]. Best effort, as in the REST trigger and the
+    /// [`ServerHooks`]. Best effort, as in the REST trigger and the
     /// Runner's own `Replace`: a failure is logged, and the run's `Replaced`
     /// state stands as the authoritative record.
     async fn cancel_replaced_task(&self, run_id: &str, task_id: &str) {
-        let Some(canceller) = self.task_canceller.as_ref() else {
+        let Some(hooks) = self.server_hooks.as_ref() else {
             // `trigger` refuses a replacement it cannot cancel before it
             // flips any run, so this is not reached; were it, say so.
             tracing::warn!(
                 org_id = %self.org_id,
                 run_id,
                 task_id,
-                "no task canceller: the replaced run's downstream task was left running"
+                "no server hooks: the replaced run's downstream task was left running"
             );
             return;
         };
-        match canceller.cancel_task(&self.org_id, task_id).await {
+        match hooks.cancel_task(&self.org_id, task_id).await {
             Ok(()) => tracing::info!(
                 org_id = %self.org_id,
                 run_id,
@@ -613,13 +693,19 @@ impl<'a> ScheduledTaskTools<'a> {
     /// * `Forbid`  → when an in-flight run exists, insert a `Skipped`
     ///   row with `skipped_reason = "ConcurrencyForbid"` and return it
     ///   with `skipped = true`.
-    /// * `Replace` → flip every in-flight run to `Replaced` first, and
-    ///   cancel each one's downstream task through the [`TaskCanceller`],
-    ///   as the REST trigger and the Runner's own `Replace` do. A cancel
-    ///   that fails is logged and the run stays `Replaced`. Without a
-    ///   canceller, a trigger that would replace a run with a downstream
-    ///   task is refused ([`ToolError::Unsupported`]) before anything
-    ///   changes, since nothing else would stop that task.
+    /// * `Replace` → first, for a practice-owned task, the fire-time owner
+    ///   check, as in the REST trigger: a task that is retired, or whose
+    ///   owner the [`ServerHooks`] report not effective (or cannot check),
+    ///   is not fired and its in-flight runs are left alone; a `Skipped`
+    ///   row with `skipped_reason = "OwnerNotEffective"` (or
+    ///   `"OwnerCheckFailed"`) is returned with `skipped = true`. Otherwise
+    ///   every in-flight run is flipped to `Replaced`, and the
+    ///   [`ServerHooks`] are asked to cancel each one's downstream task, as
+    ///   the REST trigger and the Runner's own `Replace` do. A cancel that
+    ///   fails is logged and the run stays `Replaced`. Without server
+    ///   hooks, a trigger that would replace a run with a downstream task
+    ///   is refused ([`ToolError::Unsupported`]) before anything changes,
+    ///   since nothing else would stop that task.
     pub async fn trigger(
         &self,
         id: &str,
@@ -632,33 +718,19 @@ impl<'a> ScheduledTaskTools<'a> {
             ConcurrencyPolicy::Allow => {}
             ConcurrencyPolicy::Forbid => {
                 if self.store.has_in_flight_run(&self.org_id, &task.id).await? {
-                    let skipped = ScheduledTaskRun {
-                        id: Uuid::now_v7().to_string(),
-                        scheduled_task_id: task.id.clone(),
-                        org_id: self.org_id.clone(),
-                        fire_at: now,
-                        started_at: None,
-                        ended_at: Some(now),
-                        state: RunState::Skipped,
-                        target_session_id: None,
-                        target_task_id: None,
-                        error: None,
-                        skipped_reason: Some("ConcurrencyForbid".to_string()),
-                        failure_reason: None,
-                        metadata_json: Some(serde_json::json!({
-                            "trigger_origin": "manager_tool"
-                        })),
-                        created_at: now,
-                    };
-                    self.store.create_run(&skipped).await?;
-                    return Ok(TriggerOutput {
-                        run: skipped,
-                        replaced_run_ids: Vec::new(),
-                        skipped: true,
-                    });
+                    return self.record_skipped_trigger(&task, now, "ConcurrencyForbid").await;
                 }
             }
             ConcurrencyPolicy::Replace => {
+                // The owner check comes before the policy acts: a trigger
+                // of a task whose owner is retired or no longer effective
+                // must not replace, and so cancel, the in-flight run its
+                // `on_retire` may let finish. Under `Allow` and `Forbid` no
+                // in-flight run is touched, and the Runner checks the owner
+                // of the new run when it dispatches it.
+                if let Some(reason) = self.owner_skip_reason(&task).await {
+                    return self.record_skipped_trigger(&task, now, reason).await;
+                }
                 let in_flight = self.store.list_in_flight_run_ids(&self.org_id, &task.id).await?;
                 self.refuse_uncancellable_replace(&in_flight)?;
                 for (old_run_id, target_task_id) in &in_flight {

@@ -14,9 +14,9 @@ use ah_domain_types::scheduled_task::{RunState, ScheduledTaskStatus, TenantId};
 use ah_local_db::{Database, PoolConfig, ScheduledTasksStore};
 use ah_manager_agent::{ManagerAgentToolRegistry, ToolContext, ToolError as MaToolError};
 use ah_scheduled_tasks_tools::manager_shim::{
-    ALL_TOOL_NAMES, register_all, register_all_with_task_canceller,
+    ALL_TOOL_NAMES, register_all, register_all_with_server_hooks,
 };
-use common::{FailureLog, WorkspaceTasks, mark_running_with_task};
+use common::{FailureLog, FakeServer, mark_running_with_task};
 use serde_json::json;
 use serial_test::file_serial;
 use tempfile::TempDir;
@@ -294,8 +294,8 @@ async fn replace_task_with_running_previous_fire(
 
 /// Regression (issue 2026-11-08, "A manager-tool trigger under Replace leaves
 /// the replaced run's task running"): the `manager.scheduled_task.trigger`
-/// tool, registered with the server's task-cancel hook, cancels the
-/// downstream task of the run it replaces under `Replace`.
+/// tool, registered with the server's hooks, cancels the downstream task of
+/// the run it replaces under `Replace`.
 #[tokio::test]
 #[file_serial(scheduled_tasks_tools)]
 async fn manager_trigger_tool_under_replace_cancels_the_replaced_runs_task() {
@@ -304,12 +304,12 @@ async fn manager_trigger_tool_under_replace_cancels_the_replaced_runs_task() {
         "manager_trigger_tool_under_replace_cancels_the_replaced_runs_task",
     );
     let (db, _dir) = fresh_db().await;
-    let tasks = WorkspaceTasks::new();
+    let server = FakeServer::new();
     let mut reg = ManagerAgentToolRegistry::new();
-    register_all_with_task_canceller(&mut reg, tasks.clone());
+    register_all_with_server_hooks(&mut reg, server.clone());
     let tenant: TenantId = TENANT.into();
     let ctx = ToolContext::new(&tenant, db.pool());
-    let downstream = tasks.start("downstream-task-shim");
+    let downstream = server.start("downstream-task-shim");
     let (id, previous_run_id) =
         replace_task_with_running_previous_fire(&reg, &ctx, "downstream-task-shim").await;
     log.record(format_args!(
@@ -321,14 +321,14 @@ async fn manager_trigger_tool_under_replace_cancels_the_replaced_runs_task() {
         .await
         .expect("replacing trigger");
     log.record(format_args!("the replacing trigger answered {resp}"));
-    log.record(format_args!("cancel requests: {:?}", tasks.requests()));
+    log.record(format_args!("cancels: {:?}", server.cancels()));
 
     assert!(
         downstream.stops().await,
         "the replaced run's downstream task is still running after the Replace trigger returned"
     );
     assert_eq!(
-        tasks.requests(),
+        server.cancels(),
         vec![(TENANT.to_string(), "downstream-task-shim".to_string())]
     );
     assert_eq!(resp["replaced_run_ids"], json!([previous_run_id]));
@@ -338,17 +338,17 @@ async fn manager_trigger_tool_under_replace_cancels_the_replaced_runs_task() {
     assert_eq!(replaced.state, RunState::Replaced);
 }
 
-/// Tools registered without a task-cancel hook ([`register_all`]) cannot
-/// stop a replaced run's task, so their trigger refuses a `Replace` over a
-/// run whose task is running. The refusal reaches the manager as an
+/// Tools registered without server hooks ([`register_all`]) cannot stop a
+/// replaced run's task, so their trigger refuses a `Replace` over a run
+/// whose task is running. The refusal reaches the manager as an
 /// internal error (the server's wiring, not the LLM's input), and the run
 /// keeps running.
 #[tokio::test]
 #[file_serial(scheduled_tasks_tools)]
-async fn manager_trigger_tool_without_a_task_canceller_refuses_a_replace_over_a_running_task() {
+async fn manager_trigger_tool_without_server_hooks_refuses_a_replace_over_a_running_task() {
     let mut log = FailureLog::new(
         "manager_shim_integration",
-        "manager_trigger_tool_without_a_task_canceller_refuses_a_replace_over_a_running_task",
+        "manager_trigger_tool_without_server_hooks_refuses_a_replace_over_a_running_task",
     );
     let (db, _dir) = fresh_db().await;
     let reg = registry();

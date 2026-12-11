@@ -9,20 +9,25 @@
 
 mod common;
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use ah_domain_types::practice_owner::{InstantiationScope, PracticeOwnerKey};
 use ah_domain_types::scheduled_task::{
-    ConcurrencyPolicy, HistoryRetention, MisfirePolicy, RunState, ScheduleSpec, ScheduleTrigger,
-    ScheduledTaskSpec, ScheduledTaskStatus,
+    ConcurrencyPolicy, HistoryRetention, MisfirePolicy, OnRetire, RunState, ScheduleSpec,
+    ScheduleTrigger, ScheduledTask, ScheduledTaskOwner, ScheduledTaskSpec, ScheduledTaskStatus,
 };
 use ah_local_db::{Database, PoolConfig, ScheduledTasksStore};
 use ah_scheduled_tasks_tools::{
     CreateInput, ListInput, ScheduledTaskTools, ToolError, TriggerInput, UpdateInput,
 };
 use chrono::{Duration as ChronoDuration, Timelike, Utc};
-use common::{DownstreamTask, FailureLog, WorkspaceTasks, mark_running_with_task};
+use common::{DownstreamTask, FailureLog, FakeServer, mark_running_with_task};
 use serde_json::json;
 use serial_test::file_serial;
 use sqlx::AnyPool;
 use tempfile::TempDir;
+use uuid::Uuid;
 
 const TENANT: &str = "00000000-0000-0000-0000-00000000000a";
 
@@ -485,8 +490,7 @@ async fn tool_trigger_replace_flips_in_flight_runs() {
     assert_eq!(prev.skipped_reason.as_deref(), Some("ConcurrencyReplace"));
 }
 
-/// A `Replace` task whose previous fire was dispatched and whose
-/// downstream task runs.
+/// A task whose previous fire was dispatched and whose downstream task runs.
 struct RunningPreviousFire {
     task_id: String,
     /// The previous fire's run: `Running`, with the downstream task's id.
@@ -494,32 +498,49 @@ struct RunningPreviousFire {
     downstream: DownstreamTask,
 }
 
-/// Create a `Replace` task through `tools` and fire it once; leave that run
-/// as the Runner leaves a dispatched `task` fire's run while its downstream
-/// task `downstream_task_id` (started in `tasks`) runs.
-async fn replace_task_with_running_previous_fire(
+/// Fire task `task_id` once, as an earlier trigger did, and leave that run as
+/// the Runner leaves a dispatched `task` fire's run while its downstream task
+/// `downstream_task_id` (started in `server`) runs. The fire is made through
+/// tools of its own, without server hooks, so it does not depend on the hooks
+/// a test then triggers with.
+async fn fire_and_leave_running(
     pool: &AnyPool,
-    tools: &ScheduledTaskTools<'_>,
-    tasks: &WorkspaceTasks,
+    server: &FakeServer,
+    task_id: &str,
     downstream_task_id: &str,
 ) -> RunningPreviousFire {
-    let mut input = simple_task_input("replace-running", "0 * * * *");
-    input.concurrency_policy = ConcurrencyPolicy::Replace;
-    let task = tools.create(input).await.expect("create");
-    let previous = tools.trigger(&task.id, TriggerInput::default()).await.expect("first trigger");
-    let downstream = tasks.start(downstream_task_id);
+    let tools = ScheduledTaskTools::new(pool, TENANT.into());
+    let previous = tools.trigger(task_id, TriggerInput::default()).await.expect("first trigger");
+    assert_eq!(previous.run.state, RunState::Pending, "{previous:?}");
+    let downstream = server.start(downstream_task_id);
     mark_running_with_task(pool, TENANT, &previous.run.id, downstream_task_id).await;
     RunningPreviousFire {
-        task_id: task.id,
+        task_id: task_id.to_string(),
         run_id: previous.run.id,
         downstream,
     }
 }
 
+/// Create a manual `Replace` task and leave its previous fire running, with
+/// its downstream task `downstream_task_id` (see [`fire_and_leave_running`]).
+async fn replace_task_with_running_previous_fire(
+    pool: &AnyPool,
+    server: &FakeServer,
+    downstream_task_id: &str,
+) -> RunningPreviousFire {
+    let mut input = simple_task_input("replace-running", "0 * * * *");
+    input.concurrency_policy = ConcurrencyPolicy::Replace;
+    let task = ScheduledTaskTools::new(pool, TENANT.into())
+        .create(input)
+        .await
+        .expect("create");
+    fire_and_leave_running(pool, server, &task.id, downstream_task_id).await
+}
+
 /// Regression (issue 2026-11-08, "A manager-tool trigger under Replace leaves
 /// the replaced run's task running"): under `Replace`, a trigger whose
 /// previous run's downstream task is running cancels that task, through the
-/// task-cancel hook, as the REST trigger and the Runner's own `Replace` do
+/// server hooks, as the REST trigger and the Runner's own `Replace` do
 /// (`specs/Scheduled-Tasks.md` § "Concurrency policy", verification point 14).
 #[tokio::test]
 #[file_serial(scheduled_tasks_tools)]
@@ -529,12 +550,10 @@ async fn tool_trigger_replace_cancels_the_replaced_runs_running_task() {
         "tool_trigger_replace_cancels_the_replaced_runs_running_task",
     );
     let (db, _dir) = fresh_db().await;
-    let tasks = WorkspaceTasks::new();
-    let tools =
-        ScheduledTaskTools::new(db.pool(), TENANT.into()).with_task_canceller(tasks.clone());
+    let server = FakeServer::new();
+    let tools = ScheduledTaskTools::new(db.pool(), TENANT.into()).with_server_hooks(server.clone());
     let previous =
-        replace_task_with_running_previous_fire(db.pool(), &tools, &tasks, "downstream-task-1")
-            .await;
+        replace_task_with_running_previous_fire(db.pool(), &server, "downstream-task-1").await;
     log.record(format_args!(
         "task {}: previous run {} Running with downstream-task-1",
         previous.task_id, previous.run_id
@@ -545,14 +564,14 @@ async fn tool_trigger_replace_cancels_the_replaced_runs_running_task() {
         .await
         .expect("trigger");
     log.record(format_args!("the replacing trigger answered {replacing:?}"));
-    log.record(format_args!("cancel requests: {:?}", tasks.requests()));
+    log.record(format_args!("cancels: {:?}", server.cancels()));
 
     assert!(
         previous.downstream.stops().await,
         "the replaced run's downstream task is still running after the Replace trigger returned"
     );
     assert_eq!(
-        tasks.requests(),
+        server.cancels(),
         vec![(TENANT.to_string(), "downstream-task-1".to_string())],
         "the trigger must cancel the replaced run's task, once, in the task's organization"
     );
@@ -568,23 +587,77 @@ async fn tool_trigger_replace_cancels_the_replaced_runs_running_task() {
     );
 }
 
-/// Without a task-cancel hook the tools cannot stop a replaced run's task,
-/// and once the run is `Replaced` nothing else would. A `Replace` trigger
-/// that would replace a run whose task is running is refused, and leaves
-/// the run, its task and the run history as they were.
+/// Under `Replace` every in-flight run is replaced, but only a dispatched one
+/// has a downstream task to cancel: a still-`Pending` run is replaced without
+/// a cancel, and the dispatched run's task is cancelled once.
 #[tokio::test]
 #[file_serial(scheduled_tasks_tools)]
-async fn tool_trigger_replace_without_a_task_canceller_refuses_and_changes_nothing() {
+async fn tool_trigger_replace_replaces_pending_and_running_runs_and_cancels_the_running_task() {
     let mut log = FailureLog::new(
         "tools_integration",
-        "tool_trigger_replace_without_a_task_canceller_refuses_and_changes_nothing",
+        "tool_trigger_replace_replaces_pending_and_running_runs_and_cancels_the_running_task",
     );
     let (db, _dir) = fresh_db().await;
-    let tasks = WorkspaceTasks::new();
+    let server = FakeServer::new();
+    let tools = ScheduledTaskTools::new(db.pool(), TENANT.into()).with_server_hooks(server.clone());
+    // Under `Allow` two fires are in flight at once: the first dispatched,
+    // with its task running, the second still `Pending`.
+    let task = tools
+        .create(simple_task_input("replace-mixed", "0 * * * *"))
+        .await
+        .expect("create");
+    let running = fire_and_leave_running(db.pool(), &server, &task.id, "downstream-task-4").await;
+    let pending = tools.trigger(&task.id, TriggerInput::default()).await.expect("second trigger");
+    assert_eq!(pending.run.state, RunState::Pending);
+    let switched = UpdateInput {
+        concurrency_policy: Some(ConcurrencyPolicy::Replace),
+        ..UpdateInput::default()
+    };
+    tools.update(&task.id, switched).await.expect("switch to Replace");
+
+    let replacing = tools.trigger(&task.id, TriggerInput::default()).await.expect("trigger");
+    log.record(format_args!("the replacing trigger answered {replacing:?}"));
+    log.record(format_args!("cancels: {:?}", server.cancels()));
+
+    assert!(
+        running.downstream.stops().await,
+        "the replaced dispatched run's downstream task is still running"
+    );
+    assert_eq!(
+        server.cancels(),
+        vec![(TENANT.to_string(), "downstream-task-4".to_string())],
+        "only the dispatched run has a task to cancel"
+    );
+    let mut replaced_run_ids = replacing.replaced_run_ids.clone();
+    replaced_run_ids.sort();
+    let mut in_flight = vec![running.run_id.clone(), pending.run.id.clone()];
+    in_flight.sort();
+    assert_eq!(replaced_run_ids, in_flight);
+    let store = ScheduledTasksStore::new(db.pool());
+    for run_id in &in_flight {
+        let run = store.get_run(TENANT, run_id).await.unwrap().expect("in-flight run");
+        assert_eq!(run.state, RunState::Replaced, "{run:?}");
+    }
+    assert_eq!(replacing.run.state, RunState::Pending);
+}
+
+/// Without server hooks the tools cannot stop a replaced run's task, and
+/// once the run is `Replaced` nothing else would. A `Replace` trigger that
+/// would replace a run whose task is running is refused, and leaves the run
+/// and the run history as they were.
+#[tokio::test]
+#[file_serial(scheduled_tasks_tools)]
+async fn tool_trigger_replace_without_server_hooks_refuses_and_changes_nothing() {
+    let mut log = FailureLog::new(
+        "tools_integration",
+        "tool_trigger_replace_without_server_hooks_refuses_and_changes_nothing",
+    );
+    let (db, _dir) = fresh_db().await;
+    // Only starts the downstream task: the tools under test have no hooks.
+    let server = FakeServer::new();
     let tools = ScheduledTaskTools::new(db.pool(), TENANT.into());
     let previous =
-        replace_task_with_running_previous_fire(db.pool(), &tools, &tasks, "downstream-task-2")
-            .await;
+        replace_task_with_running_previous_fire(db.pool(), &server, "downstream-task-2").await;
 
     let refused = tools.trigger(&previous.task_id, TriggerInput::default()).await;
     log.record(format_args!("the replacing trigger answered {refused:?}"));
@@ -602,12 +675,11 @@ async fn tool_trigger_replace_without_a_task_canceller_refuses_and_changes_nothi
     assert_eq!(runs[0].id, previous.run_id);
     assert_eq!(runs[0].state, RunState::Running);
     assert_eq!(runs[0].target_task_id.as_deref(), Some("downstream-task-2"));
-    assert!(previous.downstream.is_running());
 }
 
-/// A cancel the task-cancel route refuses does not undo the replacement:
-/// the run stays `Replaced` and the new run is queued, as in the REST
-/// trigger and the Runner's own `Replace`, which log the refusal.
+/// A cancel the server refuses does not undo the replacement: the run stays
+/// `Replaced` and the new run is queued, as in the REST trigger and the
+/// Runner's own `Replace`, which log the refusal.
 #[tokio::test]
 #[file_serial(scheduled_tasks_tools)]
 async fn tool_trigger_replace_keeps_the_replacement_when_the_task_cancel_fails() {
@@ -616,12 +688,10 @@ async fn tool_trigger_replace_keeps_the_replacement_when_the_task_cancel_fails()
         "tool_trigger_replace_keeps_the_replacement_when_the_task_cancel_fails",
     );
     let (db, _dir) = fresh_db().await;
-    let tasks = WorkspaceTasks::refusing("the task surface is unavailable");
-    let tools =
-        ScheduledTaskTools::new(db.pool(), TENANT.into()).with_task_canceller(tasks.clone());
+    let server = FakeServer::refusing_cancels("the task surface is unavailable");
+    let tools = ScheduledTaskTools::new(db.pool(), TENANT.into()).with_server_hooks(server.clone());
     let previous =
-        replace_task_with_running_previous_fire(db.pool(), &tools, &tasks, "downstream-task-3")
-            .await;
+        replace_task_with_running_previous_fire(db.pool(), &server, "downstream-task-3").await;
 
     let replacing = tools
         .trigger(&previous.task_id, TriggerInput::default())
@@ -630,7 +700,7 @@ async fn tool_trigger_replace_keeps_the_replacement_when_the_task_cancel_fails()
     log.record(format_args!("the replacing trigger answered {replacing:?}"));
 
     assert_eq!(
-        tasks.requests(),
+        server.cancels(),
         vec![(TENANT.to_string(), "downstream-task-3".to_string())]
     );
     assert_eq!(replacing.replaced_run_ids, vec![previous.run_id.clone()]);
@@ -638,6 +708,224 @@ async fn tool_trigger_replace_keeps_the_replacement_when_the_task_cancel_fails()
     let store = ScheduledTasksStore::new(db.pool());
     let replaced = store.get_run(TENANT, &previous.run_id).await.unwrap().expect("previous run");
     assert_eq!(replaced.state, RunState::Replaced);
+}
+
+/// Insert a practice-owned `Replace` task, as reconciliation materializes the
+/// `[[schedules]]` part `nightly` of the Extension `test-practice` for the
+/// workspace `ws_test` (`specs/Scheduled-Tasks.md` § "Planned Changes:
+/// Extension-Owned Schedules"), with the default `on_retire = "finish"`; its
+/// id.
+async fn create_owned_replace_task(pool: &AnyPool) -> String {
+    let key = PracticeOwnerKey {
+        extension: "test-practice".to_string(),
+        part_kind: "schedule".to_string(),
+        part_id: "nightly".to_string(),
+        scope: InstantiationScope::Workspace {
+            workspace_id: "ws_test".to_string(),
+        },
+    };
+    let shape = simple_task_input("owned-shape", "0 * * * *");
+    let now = Utc::now();
+    let task = ScheduledTask {
+        id: Uuid::now_v7().to_string(),
+        org_id: TENANT.to_string(),
+        name: key.reserved_name(),
+        description: None,
+        status: ScheduledTaskStatus::Enabled,
+        paused_until: None,
+        schedule: shape.schedule,
+        target: shape.target,
+        concurrency_policy: ConcurrencyPolicy::Replace,
+        misfire_policy: MisfirePolicy::RunOnce,
+        history_retention: HistoryRetention::default(),
+        next_fire_at: None,
+        last_fire_at: None,
+        last_run_state: None,
+        consecutive_failure_count: 0,
+        timeout_secs: None,
+        notify_on_failure: false,
+        created_at: now,
+        updated_at: now,
+        workspace_uid: Some("ws_test".to_string()),
+        repository_id: None,
+        owner: Some(ScheduledTaskOwner {
+            key,
+            extension_title: None,
+            on_retire: OnRetire::Finish,
+            controls: BTreeMap::new(),
+            error: None,
+        }),
+        retired_at: None,
+    };
+    ScheduledTasksStore::new(pool)
+        .create_task(&task)
+        .await
+        .expect("insert the owned task");
+    task.id
+}
+
+/// The skipped `Replace` trigger of a practice-owned task whose previous
+/// fire's downstream task runs: the owner check comes first, as in the REST
+/// trigger, so the trigger is recorded `Skipped` with `reason` and the
+/// previous run, which `on_retire = "finish"` lets finish, is neither
+/// replaced nor cancelled. The owner was retired first when `retire`; the
+/// tools carry `server` as their hooks when `with_hooks`, and ask it about
+/// the owner only then and only for a task that is not retired.
+async fn assert_owned_replace_trigger_is_skipped(
+    test_name: &str,
+    server: Arc<FakeServer>,
+    with_hooks: bool,
+    retire: bool,
+    reason: &str,
+) {
+    let mut log = FailureLog::new("tools_integration", test_name);
+    let (db, _dir) = fresh_db().await;
+    let task_id = create_owned_replace_task(db.pool()).await;
+    let previous = fire_and_leave_running(db.pool(), &server, &task_id, "downstream-owned").await;
+    let store = ScheduledTasksStore::new(db.pool());
+    if retire {
+        assert!(store.retire_task(TENANT, &task_id, Utc::now()).await.expect("retire"));
+    }
+    let mut tools = ScheduledTaskTools::new(db.pool(), TENANT.into());
+    if with_hooks {
+        tools = tools.with_server_hooks(server.clone());
+    }
+
+    let answer = tools.trigger(&task_id, TriggerInput::default()).await;
+    log.record(format_args!("the trigger answered {answer:?}"));
+    log.record(format_args!(
+        "owner checks: {:?}; cancels: {:?}",
+        server.owner_checks(),
+        server.cancels()
+    ));
+
+    let skipped = answer.expect("a skipped trigger is answered with its Skipped run");
+    assert!(skipped.skipped);
+    assert_eq!(skipped.run.state, RunState::Skipped);
+    assert_eq!(skipped.run.skipped_reason.as_deref(), Some(reason));
+    assert_eq!(
+        skipped.run.metadata_json,
+        Some(json!({ "trigger_origin": "manager_tool" }))
+    );
+    assert!(skipped.replaced_run_ids.is_empty(), "{skipped:?}");
+    assert!(
+        server.cancels().is_empty(),
+        "a skipped trigger must not cancel the previous run's task"
+    );
+    let expected_checks = if with_hooks && !retire {
+        vec![task_id.clone()]
+    } else {
+        Vec::new()
+    };
+    assert_eq!(server.owner_checks(), expected_checks);
+    let left = store.get_run(TENANT, &previous.run_id).await.unwrap().expect("previous run");
+    assert_eq!(left.state, RunState::Running, "{left:?}");
+    assert_eq!(left.target_task_id.as_deref(), Some("downstream-owned"));
+    let runs = tools.show_runs(&task_id, 10).await.expect("show_runs");
+    log.record(format_args!("runs: {runs:?}"));
+    assert_eq!(runs.len(), 2, "the previous run and the skipped trigger");
+}
+
+/// A retired practice-owned task is not fired: a `Replace` trigger of it is
+/// skipped (`OwnerNotEffective`) without asking the server about its owner,
+/// and leaves its in-flight run to finish.
+#[tokio::test]
+#[file_serial(scheduled_tasks_tools)]
+async fn tool_trigger_replace_skips_a_retired_owned_task_and_leaves_its_run() {
+    assert_owned_replace_trigger_is_skipped(
+        "tool_trigger_replace_skips_a_retired_owned_task_and_leaves_its_run",
+        FakeServer::new(),
+        true,
+        true,
+        "OwnerNotEffective",
+    )
+    .await;
+}
+
+/// The retirement needs no server hooks: without them, a `Replace` trigger
+/// of a retired owned task is skipped too, rather than refused for the task
+/// it cannot cancel.
+#[tokio::test]
+#[file_serial(scheduled_tasks_tools)]
+async fn tool_trigger_replace_without_server_hooks_skips_a_retired_owned_task() {
+    assert_owned_replace_trigger_is_skipped(
+        "tool_trigger_replace_without_server_hooks_skips_a_retired_owned_task",
+        FakeServer::new(),
+        false,
+        true,
+        "OwnerNotEffective",
+    )
+    .await;
+}
+
+/// An owned task not yet retired, whose owner the server no longer finds
+/// effective (its practice was just disabled), is skipped
+/// (`OwnerNotEffective`) and its in-flight run left to finish.
+#[tokio::test]
+#[file_serial(scheduled_tasks_tools)]
+async fn tool_trigger_replace_skips_an_owned_task_whose_owner_is_not_effective() {
+    assert_owned_replace_trigger_is_skipped(
+        "tool_trigger_replace_skips_an_owned_task_whose_owner_is_not_effective",
+        FakeServer::with_owner_not_effective(),
+        true,
+        false,
+        "OwnerNotEffective",
+    )
+    .await;
+}
+
+/// An owner check the server cannot make skips the trigger
+/// (`OwnerCheckFailed`): a trigger of a task whose practice may be off must
+/// not cancel its in-flight run.
+#[tokio::test]
+#[file_serial(scheduled_tasks_tools)]
+async fn tool_trigger_replace_skips_an_owned_task_whose_owner_check_fails() {
+    assert_owned_replace_trigger_is_skipped(
+        "tool_trigger_replace_skips_an_owned_task_whose_owner_check_fails",
+        FakeServer::with_failing_owner_check("the practice catalog is unavailable"),
+        true,
+        false,
+        "OwnerCheckFailed",
+    )
+    .await;
+}
+
+/// An owned task whose owner is effective is replaced like a manual one:
+/// the server is asked about the owner once, and the replaced run's task is
+/// cancelled.
+#[tokio::test]
+#[file_serial(scheduled_tasks_tools)]
+async fn tool_trigger_replace_of_an_owned_task_whose_owner_is_effective_cancels_its_task() {
+    let mut log = FailureLog::new(
+        "tools_integration",
+        "tool_trigger_replace_of_an_owned_task_whose_owner_is_effective_cancels_its_task",
+    );
+    let (db, _dir) = fresh_db().await;
+    let server = FakeServer::new();
+    let tools = ScheduledTaskTools::new(db.pool(), TENANT.into()).with_server_hooks(server.clone());
+    let task_id = create_owned_replace_task(db.pool()).await;
+    let previous = fire_and_leave_running(db.pool(), &server, &task_id, "downstream-task-6").await;
+
+    let replacing = tools.trigger(&task_id, TriggerInput::default()).await.expect("trigger");
+    log.record(format_args!("the replacing trigger answered {replacing:?}"));
+    log.record(format_args!(
+        "owner checks: {:?}; cancels: {:?}",
+        server.owner_checks(),
+        server.cancels()
+    ));
+
+    assert_eq!(server.owner_checks(), vec![task_id.clone()]);
+    assert!(
+        previous.downstream.stops().await,
+        "the replaced run's downstream task is still running after the Replace trigger returned"
+    );
+    assert_eq!(
+        server.cancels(),
+        vec![(TENANT.to_string(), "downstream-task-6".to_string())]
+    );
+    assert!(!replacing.skipped);
+    assert_eq!(replacing.replaced_run_ids, vec![previous.run_id.clone()]);
+    assert_eq!(replacing.run.state, RunState::Pending);
 }
 
 #[tokio::test]
