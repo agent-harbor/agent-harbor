@@ -233,32 +233,85 @@ fn a_lazily_rotated_object_is_rewrapped_once() {
 /// A shared object pulled from the platform is installed as it came, with
 /// the platform's version recorded as in step (so the next push leaves it
 /// alone) and the epoch of the Team Key that wraps it.
+///
+/// The copy is one a member's sync pass installs: its refresher signed it at
+/// the version the platform serves it under (its seventh write, version 7),
+/// and the receiver is a member of the team that verifies that signature
+/// against the team's authorized refresher before installing it, as
+/// `Vault::write_shared_object_with_version` asks of its caller. The test
+/// used to install, on a vault outside the team, a copy signed at version 1
+/// under the platform's version 7: an install nobody could verify, of the
+/// relabelling the version binding refuses
+/// (specs/Platform-Login-and-Credential-Sync.md § "Object binding").
 #[test]
 fn a_pulled_shared_object_is_installed_at_the_platforms_version() {
     let log = log_file("a_pulled_shared_object_is_installed_at_the_platforms_version");
     let dir = tempfile::tempdir().expect("tempdir");
     let mut vault = new_vault(&dir);
+    let other = tempfile::tempdir().expect("tempdir");
+    let mut receiver = new_vault(&other);
     let me = vault.identity_x25519_public().expect("identity");
+    let bob = receiver.identity_x25519_public().expect("identity");
     let signer = vault.identity_ed25519_public().expect("identity");
-    let team_key = vault.create_team("platform", &[("alice".into(), me)]).expect("team");
+    let team_key = vault
+        .create_team("platform", &[("alice".into(), me), ("bob".into(), bob)])
+        .expect("team");
     vault
         .set_team_default_refresher("platform", "alice", signer)
         .expect("refresher");
-    let id = vault
-        .seal_shared_credential_signed("platform", &team_key, "work", "claude", SECRET, "alice")
-        .expect("seal signed");
-    let pulled = vault.read_shared_object(&id).expect("read").expect("a shared object");
+    // Each refresh signs the object's next version: the seventh is signed at 7.
+    let mut ids = Vec::new();
+    for _ in 0..7 {
+        ids.push(
+            vault
+                .seal_shared_credential_signed(
+                    "platform", &team_key, "work", "claude", SECRET, "alice",
+                )
+                .expect("seal signed"),
+        );
+    }
+    ids.dedup();
+    let [id] = ids.as_slice() else {
+        panic!("each refresh writes the same object: {ids:?}");
+    };
+    let pulled = vault.read_shared_object(id).expect("read").expect("a shared object");
+    assert_eq!(
+        pulled.provenance.as_ref().map(|signed| signed.version),
+        Some(7),
+        "the copy the platform serves at version 7 is the one signed at 7"
+    );
 
-    let other = tempfile::tempdir().expect("tempdir");
-    let mut receiver = new_vault(&other);
+    // The team reaches the member out of band, as in the sync client's tests:
+    // its state, holding the Team Key wrapped to each member.
+    std::fs::create_dir_all(receiver.paths().team_dir("platform")).expect("team dir");
+    std::fs::copy(
+        vault.paths().team_state_file("platform"),
+        receiver.paths().team_state_file("platform"),
+    )
+    .expect("team state");
+    let team = receiver.read_team("platform").expect("the member knows the team");
+    let member_key = receiver
+        .unwrap_team_key_as_identity("platform")
+        .expect("the member unwraps the Team Key");
+    assert_eq!(
+        pulled.open_verified(&team, &member_key).expect("verified before installing"),
+        SECRET
+    );
+
     receiver.write_shared_object_with_version(&pulled, 7).expect("install");
-    let installed = receiver.read_shared_object(&id).expect("read").expect("installed");
+    let installed = receiver.read_shared_object(id).expect("read").expect("installed");
     assert_eq!(
         serde_json::to_value(&installed).expect("json"),
         serde_json::to_value(&pulled).expect("json"),
         "installed as it came"
     );
-    let state = receiver.read_sync_state().expect("ledger").objects[&id].clone();
+    assert_eq!(
+        receiver
+            .open_shared_object_verified("platform", id, &member_key)
+            .expect("the installed copy opens verified"),
+        SECRET
+    );
+    let state = receiver.read_sync_state().expect("ledger").objects[id].clone();
     assert_eq!((state.version, state.synced_version), (7, Some(7)));
     assert_eq!(state.epoch, pulled.team_key_epoch);
     assert!(
