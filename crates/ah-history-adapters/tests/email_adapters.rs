@@ -27,6 +27,7 @@ use ah_history_adapters::doubles::gmail::{GmailCall, MockGmailApi};
 use ah_history_adapters::doubles::imap::{ImapCall, MockImapApi};
 use ah_history_adapters::email::gmail::{GmailAdapter, RealGmailApi, access_token};
 use ah_history_adapters::email::imap::{ImapAdapter, RealImapApi};
+use ah_history_adapters::email::parse_mail;
 use ah_history_adapters::{AdapterError, RecordingSleeper, Secret};
 use ah_local_db::history::{HistoryAdapter as _, HistoryStore as _, sync_adapter};
 use base64::Engine as _;
@@ -743,4 +744,24 @@ async fn an_unreadable_message_is_skipped_not_fatal() {
             "{partition_name}"
         );
     }
+}
+
+/// A message's body is kept whole up to its bound (`MAX_BODY_CHARS`,
+/// 262,144 characters: the spec's "256 KiB of body"); only a longer one is
+/// cut, and the cut is marked.
+#[test]
+fn a_long_body_is_kept_whole_up_to_the_bound() {
+    let from = "Fixture Ada <ada@mail.example>";
+    let date = "Tue, 20 Oct 2026 08:00:00 +0000";
+    let body = "The heron budget is approved for the spring. ".repeat(500);
+    let raw = mail("long@mail.example", None, from, date, body.trim());
+    let parsed = parse_mail("gmail", raw.as_bytes(), "m-long", None).expect("parse");
+    assert_eq!(parsed.body, body.trim());
+
+    let huge = "kestrel ".repeat(40_000);
+    let raw = mail("huge@mail.example", None, from, date, huge.trim());
+    let parsed = parse_mail("gmail", raw.as_bytes(), "m-huge", None).expect("parse");
+    assert!(parsed.body.ends_with("[…]"), "{}", parsed.body.len());
+    assert!(parsed.body.chars().count() < huge.trim().chars().count());
+    assert!(huge.starts_with(parsed.body.trim_end_matches("\n\n[…]")));
 }
