@@ -1,0 +1,50 @@
+#+TITLE: A session without a sources declaration reports its own session-events source as empty, which claims the source was in use and read
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-llm-traffic/src/sources.rs= (=SourceTally::report=, =OwnCapture::Unknown=)
+  :severity: low
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =SourceTally::report= (crates/ah-llm-traffic/src/sources.rs:296-311@455b516656)
+  maps =(false, OwnCapture::Unknown)= to =state(SourceState::Empty)=, with the
+  comment "Nothing settles it: the overall state says so". The overall state is
+  correctly =unknown= / =sources_not_declared=. The per-source row is still
+  ="empty"=, and the traffic page and =--list --json= consumers read it as "the
+  session's own capture was in use, was read and held nothing". The code does
+  not know that capture was in use.
+
+* Expected
+
+  specs/LLM-Traffic-Sources.md:375@0abed1535a (source states): "=empty= | the
+  source was in use and read, and held nothing". :456-458 (§ Surfaces, Traffic
+  page): the page lists "each source that is not =read=, with its state and
+  reason". LTS-AREQ1 (:61-64) forbids inferring "none" from a source nobody
+  knows was in use. The state table has no row for "use unknown". Proposed: give
+  the row a reason (=sources_not_declared=) and a state that does not claim use,
+  or add such a state to the table.
+
+* Evidence
+
+  Code reading at 0abed1535a, re-checked at 455b516656, unchanged (code read, not run).
+  =llm_traffic_availability_reason_codes= (crates/ah-llm-traffic/tests/sources.rs:176)
+  checks the overall code only.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a test in crates/ah-llm-traffic/tests/sources.rs
+  that feeds events with only a monitoring record ={enabled: true}= and no declaration, and
+  asserts that =sources[0].state= is not ="empty"= and carries a reason
+  (=sources_not_declared=). Today the same events give =sources[0].state == "empty"= with no
+  reason. Control: a session with a declaration whose own source was read and held nothing
+  reports ="empty"=, which passes today.

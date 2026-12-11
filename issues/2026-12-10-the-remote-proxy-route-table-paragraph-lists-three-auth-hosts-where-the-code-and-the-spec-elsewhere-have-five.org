@@ -1,0 +1,54 @@
+#+TITLE: The remote proxy's route-table paragraph lists three token endpoint hosts where the code, and the same section elsewhere, have five
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/LLM-Request-Capture.md= (§ Remote proxy service), =crates/ah-domain-types/src/agent.rs= (=REMOTE_PROXY_AUTH_HOSTS=)
+  :severity: low
+  :classification: CONTRADICTS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =REMOTE_PROXY_AUTH_HOSTS= (crates/ah-domain-types/src/agent.rs:1804-1810@455b516656)
+  has five hosts: =auth.openai.com=, =auth.x.ai=, =oauth2.googleapis.com=,
+  =REMOTE_PROXY_AMP_AUTH_HOST= (=authapi.ampcode.com=) and
+  =REMOTE_PROXY_CLAUDE_AUTH_HOST= (=platform.claude.com=). The test at
+  crates/llm-api-proxy/src/remote/injection.rs:5684-5691 asserts that none of
+  them has an injection rule.
+
+* Expected
+
+  The spec disagrees with itself in § Remote proxy service:
+  - specs/LLM-Request-Capture.md:1680-1683@0abed1535a: "The hosts without a
+    rule are the token endpoints the proxy answers itself (=auth.openai.com=,
+    =auth.x.ai=, =authapi.ampcode.com=, =oauth2.googleapis.com=,
+    =platform.claude.com=)." This matches the code.
+  - :1927-1930@0abed1535a: "The route table is exactly the intercepted host
+    set ...: the provider hosts plus the token endpoint hosts of the logins the
+    proxy refreshes (=auth.openai.com=, =auth.x.ai=, =oauth2.googleapis.com=)".
+  - :1951-1953@0abed1535a: "It intercepts the agents' token endpoint hosts
+    (=auth.openai.com=, =auth.x.ai=, which are in the route table and the CA's
+    name constraints)".
+  The two later lists should name all five hosts.
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged at 455b516656 (these spec lines and both
+  files are unchanged); re-checked at 455b516656, code read, not run. Tests:
+  injection.rs:5684 and the ah-domain-types test near agent.rs:3309 pin the five-host
+  set; nothing checks the spec text.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. By reading: the cited lines at 0abed1535a show
+  specs/LLM-Request-Capture.md:1927-1930 and :1951-1953 naming three and two token
+  endpoint hosts, while :1680-1683 and =REMOTE_PROXY_AUTH_HOSTS= name five; expected: all
+  three passages name the same five hosts. A cheap lint could compare each host list in
+  the section with =REMOTE_PROXY_AUTH_HOSTS=.
