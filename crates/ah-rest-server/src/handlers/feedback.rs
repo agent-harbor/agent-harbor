@@ -1388,7 +1388,10 @@ pub async fn respond_to_feedback(
         .map_err(|error| ServerError::Internal(format!("failed to serialize response: {error}")))?;
     let message = compose_feedback_message(&response_payload, comment.as_deref());
     let response_event = feedback_response_event(&existing, &response_payload, comment.as_deref());
-    let delivery = crate::session_delivery::deliver_feedback_response(
+    // Boxed for the same reason as the guarded respond route's `send`
+    // (`crate::manager_consent::guarded::respond_to_feedback`): session
+    // delivery's future is large in an unoptimized build.
+    let delivery = Box::pin(crate::session_delivery::deliver_feedback_response(
         state.session_store.clone(),
         state.task_controller.clone(),
         crate::session_delivery::FeedbackResponseRequest {
@@ -1401,7 +1404,7 @@ pub async fn respond_to_feedback(
             response_comment: comment.clone(),
             responder_user_id: responder_user_id.clone(),
         },
-    )
+    ))
     .await;
     let operation_id = ah_local_db::stable_session_delivery_operation_id(
         tenant_ctx.org_id().as_str(),

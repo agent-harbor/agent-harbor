@@ -1341,14 +1341,20 @@ pub mod guarded {
                 }
             }
         }
-        let send = feedback::respond_to_feedback(
+        // Boxed: answering delivers to the session, and that future is large
+        // in an unoptimized build. Held inline it was laid out in this frame,
+        // in `sent`'s and in axum's handler frame, about 500 KB of a 2 MiB
+        // test-thread or worker stack, which overflowed once every request
+        // names a session (measured in gdb at the overflow;
+        // issues/2026-11-17-session-lifecycle-feed-and-dormant-feedback-tests-overflow-their-test-thread-stack.org).
+        let send = Box::pin(feedback::respond_to_feedback(
             Extension(tenant_ctx),
             Extension(principal),
             Extension(authenticated),
             State(state.clone()),
             Path((task_id, feedback_id)),
             Json(request),
-        );
+        ));
         // A request that names a session is an answer to it: the user's
         // wins over a Manager composing one.
         match session_id {
