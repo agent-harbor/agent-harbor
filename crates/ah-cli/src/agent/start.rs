@@ -4889,6 +4889,9 @@ const SANDBOX_RUNTIME_PARENT_ENV_VARS: &[&str] = &[
     // The same declaration for the capture's absorbed-hold reason frames
     // (`ah_core::expected_events_client::NOTIFICATION_HOLD_REASON_ENV`).
     "AH_NOTIFICATION_HOLD_REASON",
+    // The same declaration for the capture's login refusals (NI-AREQ3,
+    // `ah_core::expected_events_client::NOTIFICATION_LOGIN_REJECTED_ENV`).
+    "AH_NOTIFICATION_LOGIN_REJECTED",
     // The organization the session was bootstrapped for. Not a control-plane
     // secret — it names the session's own tenant — and the in-session readers
     // of the notification queue (`ah agent notifications`, the notification hook)
@@ -9112,6 +9115,12 @@ impl AgentStartArgs {
         tier: ah_agents::notification_capability::NotificationTier,
     ) -> anyhow::Result<()> {
         use super::notification_prompt::{SectionDelivery, deliver_section, load_section};
+        // A provider-session adapter's agent cannot reach Agent Harbor's
+        // notification readers: no section (Claude-Code-Web.md § "Prompts
+        // and the sandbox").
+        if self.provider_session_adapter() {
+            return Ok(());
+        }
         let Some(section) = load_section(&self.ah_lib, tier)? else {
             tracing::info!(
                 component = "ah-cli",
@@ -15532,10 +15541,17 @@ impl AgentStartArgs {
                     self.agent,
                     &self.passthrough_args,
                 );
+                // ABG-M1: a fork child's row names its parent; the proxy
+                // starts it on the account the parent holds now, which the
+                // inherited hint does not follow after a runtime switch.
+                let forked_from = session_record
+                    .as_ref()
+                    .and_then(|record| record.forked_from_session_id.clone());
                 let opened = super::remote_llm_proxy::open_capture_session(
                     launch
                         .with_session_context(llm_policy, hint)
                         .with_continued_native_session(continued)
+                        .with_forked_from(forked_from)
                         .with_manager_feed(self.manager_feed.clone())
                         // ASTR-AREQ1: the proxy host chooses the account, so
                         // the strategy of the launch travels to it.

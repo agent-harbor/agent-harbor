@@ -2328,6 +2328,34 @@ with `ah <agent>` (`ah acp client` for `acp`, `ah agent start` for the
 internal types), which runs the selection, remote or local, before the agent
 process starts and binds the choice to the task's session.
 
+#### Create Task / Session: a one-off provider key
+
+A key no registered account owns (`llmProvider.apiKey`, or a provider key in
+the launching environment) is held in the vault for the session's recovery
+([Agent-Session-Supervision.md §3.1 rule 3](../Agent-Session-Supervision.md#31-what-a-launch-records-and-when-it-becomes-live)).
+
+_Manager decision 2026-12-10, pending the operator's review._ When the vault
+is locked, task creation is refused with `423 Locked`. The vault is checked
+before the task row is written, so a refused creation leaves no task,
+session, obligation, workspace or process:
+
+```json
+{
+  "type": "https://docs.agent-harbor.com/errors/vault-locked",
+  "title": "Vault locked",
+  "status": 423,
+  "code": "vault-locked",
+  "detail": "The vault is locked, so the launch's one-off key cannot be held for recovery. Unlock the vault and retry; nothing was started."
+}
+```
+
+_Operator decision 2026-12-10._ On a device with no vault, or with
+`supervision.retain-one-off-keys` off, the task is created without retaining
+the key, and the `201 Created` response carries a warning that the session
+cannot recover unattended. The warning's shape (proposed: a `warnings` array
+of `{ "code": "one-off-key-not-retained", "message" }`) is pending the
+operator's review.
+
 #### Create Task / Session: the Manager's baseline conversation
 
 ☐ Proposed (2026-11-15), for the operator; it implements the operator's decision of
@@ -7918,6 +7946,8 @@ Body (optional): `{ "reason"?: string }`. `200 AreqEntry` with
   "waiting": { "proposedAreqs": 2, "feedbackRequests": 0 },  // badge; feedbackRequests is 0 until forks link to the inbox
   "summary": null,                      // written on expiry (FM-AREQ48), Markdown
   "currentSessionId": "s_01JD...",      // the session that answered the latest Manager turn, which takes the next message within conversation-stickiness-secs; null before one
+  "sessionId": "s_conv_01JD...",        // ☐ Proposed 2026-12-10: the conversation's own session id, whose event stream is the fused stream
+  "main": false,                        // ☐ Proposed 2026-12-10: the Manager's main conversation (one per Manager; never settled or hidden; listed first)
 }
 ```
 
@@ -8000,25 +8030,50 @@ still reports 0). An unknown `status` is `400`.
 `200 { "items": [Turn, ...] }`, oldest first. `afterSeq` is for polling a
 live conversation.
 
+###### `GET /api/v1/manager/conversations/{id}/events` (SSE)
+
+_☐ Proposed 2026-12-10, approval pending._ The conversation's fused stream
+([Manager-Agent.md → A conversation is a session](../Manager-Agent.md#a-conversation-is-a-session)).
+It replays from the start, or from after `Last-Event-ID` or `from`, and then
+follows the conversation live. It has three frame types:
+
+- `turn`: a `Turn`. An operator turn is the session's user message. A Manager
+  turn marks that reply as final; its text is the last message the serving
+  session already streamed.
+- `lineage`: `{ "sessionId", "role": "reply" | "distill", "forTurn": <seq>,
+"reused": bool }`, one per routing decision, in the order the decisions were
+  made. A session's first lineage frame comes before its first event. `reused`
+  is true when the turn router kept the conversation's live session
+  (stickiness), and false for a fresh fork.
+- `session`: `{ "sessionId", "event": SessionEvent }`. An event of a serving
+  session, in the shape `GET /sessions/{id}/events` sends it. The prompts the
+  server gave that session (its seed and its kick-off) are left out.
+
+A frame's id resumes the stream after it: a reconnect gets every frame not yet
+delivered, and none twice. The same stream is served at
+`GET /api/v1/sessions/{sessionId}/events` for the conversation's `sessionId`.
+`404` for another tenant's conversation.
+
 ###### `POST /api/v1/manager/conversations/{id}/turns`
 
 Body: `{ "text": string, "author"?: "operator"|"manager", "forkSessionId"?: string }`.
 The WebUI sends only `text` (an operator turn). The Manager's
 `ah agent conversation` sends `author: "manager"` and its fork's session id. `201 Turn`. A turn in a settled or hidden conversation
-makes it `active` again (FM-AREQ46). Where an operator turn goes
-(FM-AREQ27, FM-AREQ47): while the conversation is live, within
-`conversation-stickiness-secs`, to the conversation's own session (stickiness,
-independent of the event-fork knobs); once it has gone quiet, to a fresh fork
-from the latest journal whose kick-off prompt names the conversation and its
-history. Implemented: the fresh-fork path, for every operator turn (the
-kick-off template is `ah-lib/agents/manager/Conversation-Kickoff.md`); ☐ TODO
-(ux-ledger): the sticky path. When the server runs no Manager, or the fork
-fails, a `system` turn says so. In every case the answer arrives as a later turn,
-so poll `turns?afterSeq=`.
+makes it `active` again (FM-AREQ46). The turn router decides where an
+operator turn goes
+([Manager-Agent.md → The turn router](../Manager-Agent.md#the-turn-router);
+FM-AREQ27, FM-AREQ47). Within `conversation-stickiness-secs` it goes to the
+conversation's own session. Once the conversation has gone quiet, it goes to a
+fresh fork from the latest journal, whose kick-off prompt names the conversation
+and its history (the template is
+`ah-lib/agents/manager/Conversation-Kickoff.md`). When the server runs no
+Manager, or the fork fails, a `system` turn says so. The answer arrives as a
+later turn and streams on the conversation's events (☐ Proposed 2026-12-10).
 
 ###### `POST /api/v1/manager/conversations/{id}/settle`
 
-Body: `{ "note"?: string }`. `200 ConversationSummary`. `409 Conflict` while a
+Body: `{ "note"?: string }`. `200 ConversationSummary`. `409 Conflict` for the
+main conversation (☐ Proposed 2026-12-10), and while a
 proposed AREQ belongs to it; its `detail` names their keys (FM-AREQ46). An open feedback request of the
 conversation refuses it too (FM-AREQ46). ☐ Later (ux-ledger): the conversation's
 forks are not linked to the inbox yet, so v1 checks proposed AREQs only.
