@@ -1,0 +1,20 @@
+# GitHub REST API: Get a user using their ID (GET /user/{account_id}), read when no source recorded the account's login; no credential needed.
+# https://docs.github.com/en/rest/users/users#get-a-user-using-their-id
+# https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#checking-the-status-of-your-rate-limit
+# Hand-written from the public API documentation cited above, for the VCS
+# activity metrics forge import test (crates/ah-vcs-activity/tests/forge_import.rs).
+# Not recorded from a live API: no request was ever sent to a forge. Only the
+# fields the import reads are given, with the documented types; the forge sends
+# more, which the import ignores. `{reset}` is replaced by the test's reset time.
+HTTP/1.1 200 OK
+content-type: application/json; charset=utf-8
+x-ratelimit-limit: 5000
+x-ratelimit-remaining: 4981
+x-ratelimit-reset: {reset}
+
+{
+  "login": "carol-dev",
+  "id": 583231,
+  "type": "User",
+  "name": "Carol"
+}
