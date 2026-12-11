@@ -987,4 +987,216 @@ mod tests {
         ));
         assert_eq!(five_hour.limiting_window(), Some(&LimitWindow::FiveHour));
     }
+
+    /// `body_names_overload` is true exactly when the body names a capacity
+    /// overload (`overloaded_error`, "Overloaded", the "Server is temporarily
+    /// limiting requests" fleet throttle), compared case-insensitively, and
+    /// false for a rate-limit or usage-limit body: the proxy counts that one
+    /// as an absorbed rate limit, not an overload.
+    #[test]
+    fn body_names_overload_only_for_overload_bodies() {
+        let log = crate::test_utils::TestLog::new("body_names_overload_only_for_overload_bodies");
+        let overloads = [
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+            "OVERLOADED",
+            "Server Is Temporarily Limiting Requests",
+        ];
+        for body in overloads {
+            log.append(format!("overload body {body:?}"));
+            assert!(
+                body_names_overload(body),
+                "{body:?} names an overload; log: {}",
+                log.path().display()
+            );
+        }
+        let limits = [
+            r#"{"type":"error","error":{"type":"rate_limit_error","message":"Rate limited"}}"#,
+            r#"{"error":{"type":"usage_limit_reached","message":"Usage limit reached"}}"#,
+            "",
+        ];
+        for body in limits {
+            log.append(format!("limit body {body:?}"));
+            assert!(
+                !body_names_overload(body),
+                "{body:?} names no overload; log: {}",
+                log.path().display()
+            );
+        }
+    }
+
+    /// A bare 429 (no exhausted window, no body reset, no usage-limit or
+    /// overload marker) without `Retry-After` is a limit, not a capacity
+    /// overload: only an overload-shaped 429, or a bare one *with*
+    /// `Retry-After`, is the fleet throttle (`specs/Credentials-Management.md`,
+    /// RAR5: "an overload-shaped or bare `Retry-After` 429"). Its reset is
+    /// unknown unless the account's cached telemetry holds one still ahead.
+    #[test]
+    fn a_bare_429_without_retry_after_is_a_limit() {
+        let log = crate::test_utils::TestLog::new("a_bare_429_without_retry_after_is_a_limit");
+        let bare = classify_upstream_fault(429, &headers(&[]), "{}", NOW_MS, None);
+        log.append(format!("bare 429, nothing cached: {bare:?}"));
+        assert_eq!(
+            bare,
+            UpstreamFault::LimitWithoutReset,
+            "log: {}",
+            log.path().display()
+        );
+
+        let cached = RateLimitInfo {
+            reset_at: DateTime::<Utc>::from_timestamp_millis((NOW_MS + 1_200_000) as i64),
+            ..RateLimitInfo::default()
+        };
+        let held = classify_upstream_fault(429, &headers(&[]), "{}", NOW_MS, Some(&cached));
+        log.append(format!("bare 429, cached reset 20 min ahead: {held:?}"));
+        assert_eq!(
+            held,
+            UpstreamFault::TimeBoundedLimit(LimitReset {
+                reset_at_ms: NOW_MS + 1_200_000,
+                exhausted: Vec::new(),
+                source: ResetSource::CachedTelemetry,
+            }),
+            "log: {}",
+            log.path().display()
+        );
+    }
+
+    /// AL-INVALID-FIX, the other side: a rejected overage is skipped only
+    /// beside a *spent* plan window (`limited`, with a reset). A plan window
+    /// that is `allowed` and merely states its next reset, as the unified
+    /// headers normally do, is not spent, so the overage's reset is still the
+    /// one the response names.
+    #[test]
+    fn an_allowed_plan_window_keeps_the_overage_reset() {
+        let log = crate::test_utils::TestLog::new("an_allowed_plan_window_keeps_the_overage_reset");
+        let fault = classify_upstream_fault(
+            429,
+            &headers(&[
+                ("anthropic-ratelimit-unified-5h-status", "allowed"),
+                ("anthropic-ratelimit-unified-5h-reset", &secs(100)),
+                ("anthropic-ratelimit-unified-overage-status", "rejected"),
+                ("anthropic-ratelimit-unified-overage-reset", &secs(9_000)),
+            ]),
+            "",
+            NOW_MS,
+            None,
+        );
+        log.append(format!(
+            "5h allowed with a reset, overage rejected: {fault:?}"
+        ));
+        let overage_reset_ms = NOW_MS + 9_000 * 1000;
+        assert_eq!(
+            fault,
+            UpstreamFault::TimeBoundedLimit(LimitReset {
+                reset_at_ms: overage_reset_ms,
+                exhausted: vec![ExhaustedWindow {
+                    window: LimitWindow::Other("overage".to_string()),
+                    reset_at_ms: overage_reset_ms,
+                }],
+                source: ResetSource::WindowHeaders,
+            }),
+            "log: {}",
+            log.path().display()
+        );
+    }
+
+    /// A negative relative reset in the body (`resets_in_seconds: -30`) names
+    /// no reset to wait for, as the header table refuses negative resets
+    /// (`parse_reset_time_ms`: "Negative or malformed values are `None`"), so
+    /// it does not mask the next source: the usage-limit 429's `Retry-After`,
+    /// and without one the limit's reset is unknown.
+    #[test]
+    fn a_negative_body_reset_is_not_a_reset() {
+        let log = crate::test_utils::TestLog::new("a_negative_body_reset_is_not_a_reset");
+        let body = r#"{"error":{"type":"usage_limit_reached","resets_in_seconds":-30}}"#;
+        let retry_after_120 = headers(&[("retry-after", "120")]);
+        let fault = classify_upstream_fault(429, &retry_after_120, body, NOW_MS, None);
+        log.append(format!(
+            "negative resets_in_seconds, Retry-After 120: {fault:?}"
+        ));
+        assert_eq!(
+            fault,
+            UpstreamFault::TimeBoundedLimit(LimitReset {
+                reset_at_ms: NOW_MS + 120_000,
+                exhausted: Vec::new(),
+                source: ResetSource::RetryAfter,
+            }),
+            "log: {}",
+            log.path().display()
+        );
+        let alone = classify_upstream_fault(429, &headers(&[]), body, NOW_MS, None);
+        log.append(format!("negative resets_in_seconds alone: {alone:?}"));
+        assert_eq!(
+            alone,
+            UpstreamFault::LimitWithoutReset,
+            "log: {}",
+            log.path().display()
+        );
+    }
+
+    /// The cached-telemetry fallback takes a reset only while it is still
+    /// ahead of `now_ms` ("a reset still ahead", `specs/Credentials-Management.md`
+    /// § "Extracting the Limit Reset Timestamp Across Session and Weekly
+    /// Windows"): a reset one millisecond ahead is waited for, one at `now_ms`
+    /// has come and says nothing about this fault. Both fallbacks read it so:
+    /// a usage-limit body without `Retry-After`, and a bare 429.
+    #[test]
+    fn a_cached_reset_counts_only_while_ahead() {
+        let log = crate::test_utils::TestLog::new("a_cached_reset_counts_only_while_ahead");
+        let cached_at = |reset_ms: u64| RateLimitInfo {
+            reset_at: DateTime::<Utc>::from_timestamp_millis(reset_ms as i64),
+            ..RateLimitInfo::default()
+        };
+        let (at_now, ahead_1ms) = (cached_at(NOW_MS), cached_at(NOW_MS + 1));
+        for body in ["quota exceeded", "{}"] {
+            let reached = classify_upstream_fault(429, &headers(&[]), body, NOW_MS, Some(&at_now));
+            log.append(format!("body {body:?}, cached reset at now: {reached:?}"));
+            assert_eq!(
+                reached,
+                UpstreamFault::LimitWithoutReset,
+                "body {body:?}; log: {}",
+                log.path().display()
+            );
+            let ahead = classify_upstream_fault(429, &headers(&[]), body, NOW_MS, Some(&ahead_1ms));
+            log.append(format!("body {body:?}, cached reset 1 ms ahead: {ahead:?}"));
+            assert_eq!(
+                ahead,
+                UpstreamFault::TimeBoundedLimit(LimitReset {
+                    reset_at_ms: NOW_MS + 1,
+                    exhausted: Vec::new(),
+                    source: ResetSource::CachedTelemetry,
+                }),
+                "body {body:?}; log: {}",
+                log.path().display()
+            );
+        }
+    }
+
+    /// A body `resets_at` given as a JSON string is read like a numeric one:
+    /// an RFC 3339 timestamp or quoted Unix seconds, through the header
+    /// table's parser ("Unix seconds (integer or fractional), Unix
+    /// milliseconds (13+ digits) or an RFC 3339 timestamp").
+    #[test]
+    fn a_string_resets_at_in_the_body_is_read() {
+        let log = crate::test_utils::TestLog::new("a_string_resets_at_in_the_body_is_read");
+        let rfc3339 = DateTime::<Utc>::from_timestamp_millis((NOW_MS + 600_000) as i64)
+            .expect("timestamp")
+            .to_rfc3339();
+        for resets_at in [rfc3339, secs(600)] {
+            let body = format!(
+                r#"{{"error":{{"type":"usage_limit_reached","resets_at":"{resets_at}"}}}}"#
+            );
+            let fault = classify_upstream_fault(429, &headers(&[]), &body, NOW_MS, None);
+            log.append(format!("resets_at {resets_at:?}: {fault:?}"));
+            assert_eq!(
+                fault,
+                UpstreamFault::TimeBoundedLimit(LimitReset {
+                    reset_at_ms: NOW_MS + 600_000,
+                    exhausted: Vec::new(),
+                    source: ResetSource::Body,
+                }),
+                "resets_at {resets_at:?}; log: {}",
+                log.path().display()
+            );
+        }
+    }
 }
