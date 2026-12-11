@@ -497,10 +497,12 @@ get no credential in a confined fetch.
   paths and commits, the plan's dependency links, `git-head` evidence for each;
   and on disk every planned repository is a real directory (no symlink on the
   way) that is the top level of its own Git repository at the pinned commit with
-  the reported tree, its working files match that tree in content and mode (no
-  modified, deleted or untracked file inside it, and no repository-local Git
-  configuration, hook or alternate the plan did not produce), and nothing else
-  exists outside the repositories. Prepared assets and a dirty delta are
+  the reported tree, and nothing else exists outside the repositories. ☐ Planned
+  (WA9): its working files match that tree in content and mode (no modified,
+  deleted or untracked file inside it, and no repository-local Git
+  configuration, hook or alternate the plan did not produce). Not built: the
+  check does not yet look inside a repository beyond its top level, `HEAD` and
+  tree. Prepared assets and a dirty delta are
   published only through their own verified manifests, never as differences the
   adapter left behind.
 
@@ -529,11 +531,14 @@ server, once WA9 restricts executable keys): registration (above) is the gate, a
 `materialize` to its staging directory with a read-only view of the cache),
 network only with `network.fetch`, and only the scoped repository credentials the
 admitted contract releases for the plan ("Isolation of each operation" above).
-On top of that, nothing is _published_ unless it is exactly the plan:
+On top of that, nothing is _published_ unless its layout, commits and trees
+match the plan:
 `materialize` is pointed at the staging directory, which is inspected before it
 is renamed onto the destination. Remaining limits: the broker serves HTTP(S)
 credentials only, the interactive `ah workspace materialize` runs fetches
-unconfined with its user's own rights, which it reports, and on a multi-tenant
+unconfined with its user's own rights, which it reports, the inspection does
+not yet look inside a repository beyond its `HEAD` and tree (☐ WA9, "Checks
+shared by every adapter" above), and on a multi-tenant
 server the three multi-tenant safeguards marked ☐ (WA9) above are not built: the egress
 proxy, executable keys from the deployment's layers only, and snapshot index
 keys per workspace and configuration.
@@ -1037,7 +1042,8 @@ contract, and would launch unprepared and without the grant re-check.
   stop or cancel (a session that ended on its own keeps its workspace for
   inspection until then, as a provisioned one does). The release removes exactly
   `<project-materializer-dir>/sessions/<org-id>/<session-id>/` (a real directory,
-  never followed through a symbolic link). Every session that works inside it
+  never followed through a symbolic link). ☐ Planned (WA9): every session that
+  works inside it
   (the one it was prepared for, and each continuation that inherited it) holds a
   durable claim on it in the organization's records, taken in the transaction
   that makes the session runnable and dropped only when that session's own
@@ -1045,7 +1051,15 @@ contract, and would launch unprepared and without the grant re-check.
   §6): a session that ended but keeps its workspace for inspection or resume
   (`finished`, `stopped`, `interrupted`) still holds it. The directory is
   removed only by the release that drops the last claim, decided in one
-  transaction, whichever server replica runs each session. The materializer's cache, its state
+  transaction, whichever server replica runs each session. Not built: there is
+  no claim record. The release lists the organization's sessions and keeps the
+  directory only while another session whose status is not terminal works
+  inside it (`release_prepared_workspace` and `active_session_in`,
+  `crates/ah-rest-server/src/executor.rs`); `finished`, `stopped` and
+  `interrupted` count as terminal, so the owner's stop or cancel of the session
+  a directory was prepared for removes it under a continuation that ended but
+  keeps it, and the listing and the removal are separate steps outside any
+  transaction. The materializer's cache, its state
   (snapshot and invocation records) and the credential store are never removed,
   and a prepared clone is self-contained, so no shared object store is reached.
 
