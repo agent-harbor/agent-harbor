@@ -29,6 +29,14 @@
 //!   A clip whose transcription failed stays only for a bounded retry window
 //!   ([`FAILED_TRANSCRIPTION_RETRY_WINDOW`] unless the policy keeps clips
 //!   longer); the next sweep past that deletes it.
+//! - **A grace period on upgrading.** The first sweep of a directory dates a
+//!   marker file in it. Clips older than that were left by a build without
+//!   this store; they are kept for the keep window from then
+//!   ([`VoiceCaptureStore::with_upgrade_grace_days`]), not deleted on the
+//!   first start.
+//!
+//! The retention values (the retry window, the default keep window and the
+//! sweep interval) are the constants of this module.
 //!
 //! POSIX semantics relied on: `open(2)` with `O_CREAT | O_EXCL` fails with
 //! `EEXIST` rather than following a symlink or reusing a file
@@ -62,8 +70,19 @@ pub const VOICE_CAPTURE_FILE_MODE: u32 = 0o600;
 pub const FAILED_TRANSCRIPTION_RETRY_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Days a clip is kept when keeping recordings is switched on without a
-/// number of days.
+/// number of days. Also the default grace period for the clips found on the
+/// first start after upgrading.
 pub const DEFAULT_VOICE_CAPTURE_KEEP_DAYS: u16 = 30;
+
+/// How often a long-running owner of the store (the desktop's audio loop)
+/// sweeps it, by the wall clock: a failed clip outlives its retry window by
+/// about this much at most.
+pub const VOICE_CAPTURE_SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// The file in the capture directory whose modification time records when
+/// the store first swept it: the first start after upgrading from a build
+/// that kept every clip. Clips older than that get the upgrade grace period.
+pub const VOICE_CAPTURE_FIRST_SWEEP_MARKER: &str = ".first-sweep";
 
 /// Attempts at a fresh clip name before `write` gives up. Names carry a
 /// process-wide sequence number, so a clash needs a leftover file from an
@@ -134,8 +153,12 @@ pub enum VoiceCaptureOutcome {
 pub struct VoiceCaptureSweepReport {
     /// The directory or clips whose permissions were reset to owner-only.
     pub tightened: Vec<PathBuf>,
-    /// Clips deleted because they outlived the retention policy.
+    /// Clips deleted because they outlived the retention policy, or the
+    /// upgrade grace period.
     pub deleted: Vec<PathBuf>,
+    /// Set only by the first sweep of a directory (the first start after
+    /// upgrading): the older clips it kept for the upgrade grace period.
+    pub kept_for_upgrade_grace: Vec<PathBuf>,
     /// Clips the sweep could not tighten or delete, with the reason. The
     /// sweep goes on past them so that one stuck file does not leave the
     /// others readable.
@@ -148,22 +171,39 @@ pub struct VoiceCaptureStore {
     dir: PathBuf,
     retention: VoiceCaptureRetention,
     retry_window: Duration,
+    upgrade_grace: Duration,
 }
 
 impl VoiceCaptureStore {
-    /// A store over `dir` with the given retention policy and the default
-    /// retry window for failed transcriptions.
+    /// A store over `dir` with the given retention policy, the default retry
+    /// window for failed transcriptions, and an upgrade grace period of the
+    /// policy's keep window ([`DEFAULT_VOICE_CAPTURE_KEEP_DAYS`] when it
+    /// keeps nothing).
     pub fn new(dir: impl Into<PathBuf>, retention: VoiceCaptureRetention) -> Self {
+        let grace_days = match retention {
+            VoiceCaptureRetention::KeepDays(days) => days,
+            VoiceCaptureRetention::DeleteAfterTranscription => default_voice_capture_keep_days(),
+        };
         Self {
             dir: dir.into(),
             retention,
             retry_window: FAILED_TRANSCRIPTION_RETRY_WINDOW,
+            upgrade_grace: days_duration(grace_days),
         }
     }
 
     /// Override how long a clip whose transcription failed is kept.
     pub fn with_retry_window(mut self, retry_window: Duration) -> Self {
         self.retry_window = retry_window;
+        self
+    }
+
+    /// How long the clips found by the first sweep of the directory (left by
+    /// a build without this store) are kept from then: the user's keep
+    /// window, so that the first start after upgrading deletes nothing they
+    /// might still want.
+    pub fn with_upgrade_grace_days(mut self, days: NonZeroU16) -> Self {
+        self.upgrade_grace = days_duration(days);
         self
     }
 
@@ -202,6 +242,11 @@ impl VoiceCaptureStore {
         self.retry_window
     }
 
+    /// How long the clips found by the first sweep are kept from then.
+    pub fn upgrade_grace(&self) -> Duration {
+        self.upgrade_grace
+    }
+
     /// The startup pass: create the directory owner-only or tighten an
     /// existing one, tighten every clip in it, and delete the clips that
     /// outlived the retention policy.
@@ -221,6 +266,10 @@ impl VoiceCaptureStore {
         if self.ensure_private_dir()? {
             report.tightened.push(self.dir.clone());
         }
+        let (first_sweep, first_sweep_now) = self.first_sweep(now, &mut report);
+        let grace_over = now
+            .duration_since(first_sweep)
+            .is_ok_and(|elapsed| elapsed >= self.upgrade_grace);
         let max_age = self.retention.max_age(self.retry_window);
         for entry in fs::read_dir(&self.dir)? {
             let path = match entry {
@@ -244,7 +293,19 @@ impl VoiceCaptureStore {
             if !metadata.is_file() {
                 continue;
             }
-            if is_clip(&path) && outlived(&metadata, now, max_age) {
+            let expired = if !is_clip(&path) {
+                false
+            } else if recorded_before(&metadata, first_sweep) {
+                // Left by a build without this store: kept for the upgrade
+                // grace period from the first sweep, whatever its age.
+                if !grace_over && first_sweep_now {
+                    report.kept_for_upgrade_grace.push(path.clone());
+                }
+                grace_over
+            } else {
+                outlived(&metadata, now, max_age)
+            };
+            if expired {
                 match fs::remove_file(&path) {
                     Ok(()) => report.deleted.push(path),
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -332,6 +393,45 @@ impl VoiceCaptureStore {
             Ok(()) => Ok(true),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(err) => Err(err),
+        }
+    }
+
+    /// When the directory was first swept, and whether that is this sweep.
+    ///
+    /// The time is the marker file's modification time; the first sweep
+    /// creates the marker owner-only, like a clip, and dates it `now`. When
+    /// the marker cannot be read or created, the error is reported and every
+    /// clip is held to the retention policy: no grace, rather than no bound.
+    fn first_sweep(
+        &self,
+        now: SystemTime,
+        report: &mut VoiceCaptureSweepReport,
+    ) -> (SystemTime, bool) {
+        let marker = self.dir.join(VOICE_CAPTURE_FIRST_SWEEP_MARKER);
+        match fs::symlink_metadata(&marker) {
+            Ok(metadata) if metadata.is_file() => {
+                if let Ok(modified) = metadata.modified() {
+                    return (modified, false);
+                }
+                report.errors.push((marker, "unreadable modification time".to_owned()));
+                return (UNIX_EPOCH, false);
+            }
+            Ok(_) => {
+                report.errors.push((marker, "not a regular file".to_owned()));
+                return (UNIX_EPOCH, false);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                report.errors.push((marker, err.to_string()));
+                return (UNIX_EPOCH, false);
+            }
+        }
+        match create_private_file(&marker).and_then(|file| file.set_modified(now)) {
+            Ok(()) => (now, true),
+            Err(err) => {
+                report.errors.push((marker, err.to_string()));
+                (UNIX_EPOCH, false)
+            }
         }
     }
 
@@ -459,6 +559,12 @@ fn is_clip(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension == "wav")
 }
 
+/// Whether a clip was last written before `time`; a clip whose time cannot
+/// be read is not.
+fn recorded_before(metadata: &fs::Metadata, time: SystemTime) -> bool {
+    metadata.modified().is_ok_and(|modified| modified < time)
+}
+
 fn outlived(metadata: &fs::Metadata, now: SystemTime, max_age: Duration) -> bool {
     // A clip whose time cannot be read is treated as just written: the next
     // sweep that can read it bounds it.
@@ -564,8 +670,28 @@ mod tests {
 
     /// Age a clip by moving its modification time into the past.
     fn age(path: &Path, by: Duration) {
-        let file = File::options().write(true).open(path).expect("open clip to age it");
-        file.set_modified(SystemTime::now() - by).expect("set clip mtime");
+        date(path, SystemTime::now() - by);
+    }
+
+    /// Set a file's modification time.
+    fn date(path: &Path, time: SystemTime) {
+        let file = File::options().write(true).open(path).expect("open file to date it");
+        file.set_modified(time).expect("set mtime");
+    }
+
+    /// A store whose first sweep (the upgrade) was an hour ago, so that the
+    /// clips a test writes now are held to the retention policy, not to the
+    /// upgrade grace period. (A file's time comes from the kernel's coarse
+    /// clock, which can trail `SystemTime::now()` by a tick.)
+    fn swept_store_in(
+        root: &tempfile::TempDir,
+        retention: VoiceCaptureRetention,
+    ) -> VoiceCaptureStore {
+        let store = store_in(root, retention);
+        store
+            .sweep_at(SystemTime::now() - Duration::from_secs(3_600))
+            .expect("first sweep");
+        store
     }
 
     // ---- 1. Created owner-only, whatever the umask --------------------------
@@ -776,11 +902,15 @@ mod tests {
     }
 
     #[test]
-    fn voice_capture_startup_deletes_legacy_clips_past_the_retention_window() {
+    fn voice_capture_startup_deletes_clips_past_the_retention_window() {
         let root = tempfile::tempdir().expect("tempdir");
         let store = store_in(&root, VoiceCaptureRetention::default());
-        fs::create_dir_all(store.dir()).expect("create legacy dir");
-        let stale = store.dir().join("hold-to-talk-123-1700000000000.wav");
+        // The store has run for a week; a clip whose transcription failed
+        // was left past the retry window.
+        store
+            .sweep_at(SystemTime::now() - Duration::from_secs(7 * 86_400))
+            .expect("first sweep");
+        let stale = store.dir().join("hold-to-talk-123-1700000000000-0.wav");
         fs::write(&stale, wav()).expect("write stale clip");
         age(
             &stale,
@@ -789,11 +919,48 @@ mod tests {
 
         let report = store.prepare().expect("startup pass");
 
-        assert!(
-            !stale.exists(),
-            "a clip kept forever by an older build is deleted"
-        );
+        assert!(!stale.exists(), "a clip past the retry window is deleted");
         assert_eq!(report.deleted, vec![stale]);
+    }
+
+    #[test]
+    fn voice_capture_first_sweep_keeps_older_clips_for_the_upgrade_grace() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let day = Duration::from_secs(86_400);
+        let store = store_in(&root, VoiceCaptureRetention::default())
+            .with_upgrade_grace_days(NonZeroU16::new(30).expect("non-zero"));
+        // An older build kept this clip forever; it was recorded a year ago.
+        fs::create_dir_all(store.dir()).expect("create legacy dir");
+        let legacy = store.dir().join("hold-to-talk-1-1600000000000.wav");
+        fs::write(&legacy, wav()).expect("write legacy clip");
+        age(&legacy, 365 * day);
+        // The first start after upgrading, 40 days ago (in the past, so that
+        // files can be dated after it).
+        let upgraded = SystemTime::now() - 40 * day;
+
+        let first = store.sweep_at(upgraded).expect("first sweep");
+        assert!(legacy.exists(), "not deleted on the first start: {first:?}");
+        assert_eq!(first.kept_for_upgrade_grace, vec![legacy.clone()]);
+        assert!(first.deleted.is_empty(), "{first:?}");
+
+        // A clip of this build whose transcription failed an hour after the
+        // upgrade is held to the retry window, not to the grace period.
+        let failed = store.write("hold-to-talk", &wav()).expect("write clip");
+        date(&failed, upgraded + Duration::from_secs(3_600));
+        let later = store.sweep_at(upgraded + 2 * day).expect("sweep two days later");
+        assert_eq!(later.deleted, vec![failed], "the retry window applies");
+        assert!(legacy.exists(), "the older clip is inside its grace period");
+        assert!(
+            later.kept_for_upgrade_grace.is_empty(),
+            "listed by the first sweep only: {later:?}"
+        );
+
+        let before_end =
+            store.sweep_at(upgraded + 30 * day - Duration::from_secs(60)).expect("sweep");
+        assert!(legacy.exists(), "{before_end:?}");
+        let at_end = store.sweep_at(upgraded + 30 * day).expect("sweep at the end of the grace");
+        assert_eq!(at_end.deleted, vec![legacy.clone()]);
+        assert!(!legacy.exists(), "deleted once the grace period is over");
     }
 
     #[cfg(unix)]
@@ -872,7 +1039,7 @@ mod tests {
     #[test]
     fn voice_capture_keep_days_keeps_transcribed_clips_until_they_expire() {
         let root = tempfile::tempdir().expect("tempdir");
-        let store = store_in(&root, keep_days(3));
+        let store = swept_store_in(&root, keep_days(3));
         let clip = store.write("hold-to-talk", &wav()).expect("write clip");
 
         let deleted = store.finish(&clip, VoiceCaptureOutcome::Transcribed).expect("finish");
@@ -920,7 +1087,8 @@ mod tests {
     fn voice_capture_failed_transcription_is_kept_only_for_the_retry_window() {
         let root = tempfile::tempdir().expect("tempdir");
         let window = Duration::from_secs(3_600);
-        let store = store_in(&root, VoiceCaptureRetention::default()).with_retry_window(window);
+        let store =
+            swept_store_in(&root, VoiceCaptureRetention::default()).with_retry_window(window);
         let clip = store.write("hold-to-talk", &wav()).expect("write clip");
 
         let deleted =

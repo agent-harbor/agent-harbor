@@ -28,6 +28,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use ah_voice::voice_captures::VOICE_CAPTURE_SWEEP_INTERVAL;
 use ah_voice::{
     AudioDeviceSelection, VadOptions, VoiceCaptureOutcome, VoiceCaptureRetention, VoiceCaptureStore,
 };
@@ -49,12 +50,6 @@ pub const VOICE_KEEP_AUDIO_DAYS_ENV_VAR: &str = "AH_BACKGROUND_VOICE_KEEP_AUDIO_
 
 const DEFAULT_SILENCE_TIMEOUT: Duration = Duration::from_millis(1_500);
 const DEFAULT_MAX_CAPTURE_DURATION: Duration = Duration::from_secs(120);
-
-/// How often the resident audio loop re-runs the capture sweep, by the wall
-/// clock (see [`SweepSchedule`]), so a clip whose transcription failed
-/// outlives the retry window by about this much at most, even when the
-/// launcher runs for weeks.
-const VOICE_CAPTURE_SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoiceDesktopConfig {
@@ -79,7 +74,8 @@ pub struct VoiceDesktopConfig {
     /// directory.
     pub capture_dir: Option<PathBuf>,
     /// How often the resident audio loop sweeps the capture directory
-    /// while it runs (an hour). Tests shorten it.
+    /// while it runs, by the wall clock (see [`SweepSchedule`]):
+    /// [`VOICE_CAPTURE_SWEEP_INTERVAL`]. Tests shorten it.
     pub capture_sweep_interval: Duration,
 }
 
@@ -155,6 +151,7 @@ impl VoiceDesktopConfig {
     pub fn capture_store(&self) -> VoiceCaptureStore {
         let dir = self.capture_dir.clone().unwrap_or_else(VoiceCaptureStore::default_dir);
         VoiceCaptureStore::new(dir, self.capture_retention())
+            .with_upgrade_grace_days(self.keep_audio_days)
     }
 
     pub fn set_leader(&mut self, value: &str) -> anyhow::Result<()> {
@@ -720,6 +717,20 @@ impl SweepSchedule {
 fn sweep_voice_captures(store: &VoiceCaptureStore, event_tx: &mpsc::Sender<AudioEntryEvent>) {
     match store.prepare() {
         Ok(report) => {
+            for path in &report.deleted {
+                diagnostic(&format!(
+                    "ah-background audio: deleted voice capture {} (expired under the retention policy)",
+                    path.display()
+                ));
+            }
+            if !report.kept_for_upgrade_grace.is_empty() {
+                diagnostic(&format!(
+                    "ah-background audio: keeping {} voice capture(s) recorded before this version in {} for {} days, then deleting them",
+                    report.kept_for_upgrade_grace.len(),
+                    store.dir().display(),
+                    store.upgrade_grace().as_secs() / (24 * 60 * 60)
+                ));
+            }
             for (path, error) in report.errors {
                 let _ = event_tx.send(AudioEntryEvent::Error(format!(
                     "voice capture sweep: {}: {error}",
@@ -754,12 +765,39 @@ fn finish_capture(
     outcome: VoiceCaptureOutcome,
     event_tx: &mpsc::Sender<AudioEntryEvent>,
 ) {
-    if let Err(err) = store.finish(wav_path, outcome) {
-        let _ = event_tx.send(AudioEntryEvent::Error(format!(
-            "discarding voice capture {}: {err}",
-            wav_path.display()
-        )));
+    match store.finish(wav_path, outcome) {
+        Ok(true) => {
+            let why = match outcome {
+                VoiceCaptureOutcome::Transcribed => "transcribed",
+                VoiceCaptureOutcome::Discarded => "discarded",
+                VoiceCaptureOutcome::TranscriptionFailed => "transcription failed",
+            };
+            diagnostic(&format!(
+                "ah-background audio: deleted voice capture {} ({why})",
+                wav_path.display()
+            ));
+        }
+        Ok(false) => {}
+        Err(err) => {
+            let _ = event_tx.send(AudioEntryEvent::Error(format!(
+                "discarding voice capture {}: {err}",
+                wav_path.display()
+            )));
+        }
     }
+}
+
+/// Write one line to the background process's diagnostics (its stderr,
+/// where every audio event is logged). Tests record the lines instead, to
+/// check what was logged.
+#[cfg(not(test))]
+fn diagnostic(line: &str) {
+    crate::write_diagnostic(format_args!("{line}"));
+}
+
+#[cfg(test)]
+fn diagnostic(line: &str) {
+    tests::record_diagnostic(line);
 }
 
 #[cfg(test)]
@@ -1459,6 +1497,28 @@ mod tests {
         ah_voice::AudioRecorder::encode_wav(&[], 16_000).expect("empty wav")
     }
 
+    /// The diagnostics lines the code under test wrote (see `diagnostic`).
+    static DIAGNOSTICS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    pub(super) fn record_diagnostic(line: &str) {
+        DIAGNOSTICS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(line.to_owned());
+    }
+
+    /// The recorded diagnostics lines that name `path`.
+    fn diagnostics_naming(path: &Path) -> Vec<String> {
+        let name = path.display().to_string();
+        DIAGNOSTICS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|line| line.contains(&name))
+            .cloned()
+            .collect()
+    }
+
     fn test_voice_config(always_on_enabled: bool) -> VoiceDesktopConfig {
         VoiceDesktopConfig {
             always_on_enabled,
@@ -1969,9 +2029,17 @@ mod tests {
             Arc::new(RecordingCommandRunner::default()),
             Arc::new(RecordingAudioCapture::new(audible_wav())),
         );
-        // The startup sweep creates the directory; a clip whose
-        // transcription failed two days ago appears after it.
-        wait_until("the startup sweep", || dir.is_dir());
+        // After the startup sweep, the store is dated as first swept a week
+        // ago, and a clip whose transcription failed two days ago appears.
+        let marker = dir.join(ah_voice::voice_captures::VOICE_CAPTURE_FIRST_SWEEP_MARKER);
+        wait_until("the startup sweep", || marker.is_file());
+        File::options()
+            .write(true)
+            .open(&marker)
+            .and_then(|file| {
+                file.set_modified(SystemTime::now() - Duration::from_secs(7 * 24 * 60 * 60))
+            })
+            .expect("date the first sweep");
         let expired = dir.join("hold-to-talk-1-1700000000000-0.wav");
         fs::write(&expired, audible_wav()).expect("write expired clip");
         File::options()
@@ -1983,6 +2051,66 @@ mod tests {
             .expect("age the clip");
 
         wait_until("a periodic sweep of the expired clip", || !expired.exists());
+    }
+
+    #[test]
+    fn voice_every_deleted_capture_is_logged() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (event_tx, _event_rx) = mpsc::channel();
+
+        // A clip deleted once transcribed.
+        let runner = Arc::new(PermissionProbeRunner::default());
+        let config = VoiceDesktopConfig {
+            max_capture_duration: Duration::from_secs(1),
+            capture_dir: Some(root.path().join("transcribed")),
+            ..VoiceDesktopConfig::default()
+        };
+        spawn_hold_to_talk_capture_with_capture(
+            config,
+            Arc::new(AtomicBool::new(false)),
+            event_tx.clone(),
+            runner.clone(),
+            Arc::new(RecordingAudioCapture::new(audible_wav())),
+        )
+        .join()
+        .expect("hold-to-talk worker joins");
+        let transcribed = runner.probes()[0].path.clone();
+        assert!(!transcribed.exists());
+        assert_eq!(diagnostics_naming(&transcribed).len(), 1, "{transcribed:?}");
+
+        // A clip the sweep deleted: its transcription failed two days ago,
+        // in a store first swept a week ago.
+        let store =
+            VoiceCaptureStore::new(root.path().join("swept"), VoiceCaptureRetention::default());
+        store
+            .sweep_at(SystemTime::now() - Duration::from_secs(7 * 24 * 60 * 60))
+            .expect("first sweep");
+        let expired = store.write("hold-to-talk", &audible_wav()).expect("write clip");
+        File::options()
+            .write(true)
+            .open(&expired)
+            .and_then(|file| {
+                file.set_modified(SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60))
+            })
+            .expect("age the clip");
+        sweep_voice_captures(&store, &event_tx);
+        assert!(!expired.exists());
+        assert_eq!(diagnostics_naming(&expired).len(), 1, "{expired:?}");
+
+        // The first start after upgrading keeps an older build's clips, and
+        // says so.
+        let legacy_dir = root.path().join("legacy");
+        fs::create_dir(&legacy_dir).expect("create legacy dir");
+        let legacy = legacy_dir.join("hold-to-talk-1-1600000000000.wav");
+        fs::write(&legacy, audible_wav()).expect("write legacy clip");
+        let store = VoiceCaptureStore::new(&legacy_dir, VoiceCaptureRetention::default());
+        sweep_voice_captures(&store, &event_tx);
+        assert!(legacy.exists(), "kept for the upgrade grace period");
+        let grace = diagnostics_naming(&legacy_dir);
+        assert!(
+            grace.iter().any(|line| line.contains("keeping 1 voice capture(s)")),
+            "{grace:?}"
+        );
     }
 
     #[test]

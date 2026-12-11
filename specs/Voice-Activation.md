@@ -145,7 +145,12 @@ on Windows, whose temp directory is already per-user).
   inherited owner-only ACL applies.
 - At startup, and hourly while it runs, Tier-1 tightens the directory and every file in it to
   owner-only (what older builds left at `0755`/`0644`) and deletes the clips past the retention
-  policy.
+  policy. Every deletion is logged to the background process's diagnostics (stderr), one line per
+  clip.
+- **Upgrading.** The first sweep of the directory dates a `.first-sweep` marker in it. Clips older
+  than the marker, which an older build kept forever, stay for the keep window (`keep_audio_days`,
+  30 days by default) from then, and are deleted after it; the first start deletes none of them,
+  and logs how many it kept.
 - **Retention.** A clip is deleted once it has been transcribed. `save_audio = true` keeps clips
   for debugging, for `keep_audio_days` (30 by default) after they were recorded. A clip whose
   transcription failed stays for a 24-hour retry window (or the keep window, if longer), then is
