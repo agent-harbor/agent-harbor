@@ -663,12 +663,15 @@ model configuration "minimax_api/MiniMax-M3" is unavailable`, so the
   ACP alike, including custom-provider launches. `MCODE_REGION` does not
   select it. The account's region reaches the adapter
   (`crates/ah-agents/src/minimax_code.rs`, `MinimaxRegion`) as
-  `AH_MINIMAX_REGION` in the launch's variables or the launcher's own
-  environment, the launch's winning; the adapter sets `MAVIS_REGION` after
-  the launch's own variables, so neither they nor the operator's environment
-  choose another region, and refuses a launch whose region is neither
-  `global` nor `cn`. `MinimaxCodeAgent::prepare_login` builds the two login
-  commands with `--region`.
+  `AH_MINIMAX_REGION` in the launch's own variables, never from the
+  launcher's environment (a daemon serves several accounts). With it, the
+  adapter sets `MAVIS_REGION` after the launch's own variables, so neither
+  they nor the operator's environment choose another region, and refuses a
+  launch whose region is neither `global` nor `cn`. Until every launch path
+  names its account's region, a launch that names none keeps a launch-level
+  `MAVIS_REGION`, then an inherited one, and gets `en` only when neither
+  exists. `MinimaxCodeAgent::prepare_login` builds the two login commands
+  with `--region`; the region-explicit login (M18) does not call it yet.
 - Headless runs fail (interaction error) on a pending `ask_user` or permission
   request instead of waiting; AH automation must answer through the TUI or ACP.
 - A run's outcome comes from its lifecycle events, not its exit status,
