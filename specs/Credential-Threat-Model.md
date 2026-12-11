@@ -211,24 +211,27 @@ rotating it everywhere.
        No device compares its floors with another device's; consistency
        across devices, and an enrollment that hands the joining device the
        approving device's marker, are open design decisions for the operator.
-     - _Versions are not authenticated in format 1._ A personal object in
-       format 2 binds its vault, object id, version and tombstone flag
+     - _Versions are not authenticated in format 1, and no vault is in
+       format 2 yet._ A personal object in format 2 binds its vault, object
+       id, version and tombstone flag
        ([object binding](Platform-Login-and-Credential-Sync.md#object-binding)):
        the sync client installs a pulled copy only once it opened under the
        version the listing named, and refuses one that does not as a relay
-       integrity alert, so with the floors a relay can no longer present an
-       older copy of it as a current one. On a device whose user has not run
-       the migration step, and for shared and handover objects, which are
-       still format 1, the AEAD binds neither the object id nor the version: a
-       relay can present an old ciphertext under a version at or above the
-       floor, or under another object id, and no floor detects it. The readers
-       of relay objects in `ah-cli` do not go through the client's checked
-       readers yet.
+       integrity alert. But no `ah` command runs the migration step yet, so
+       every vault is in format 1, and shared and handover objects stay in
+       format 1 after the step. In format 1 the AEAD binds neither the
+       object id nor the version: a relay can present an old ciphertext
+       under a version at or above the floor, or under another object id,
+       and no floor detects it. The readers of relay objects in `ah-cli` do
+       not go through the client's checked readers yet. Rollback, relabel
+       and replay stay open until an `ah` command runs the step and shared
+       and handover objects are in format 2.
      - _Pulling back._ A pull installs a copy listed above the local ledger
-       version without comparing freshness, and the ledger version follows the
-       relay the vault last synced with. Back on a relay after syncing with
-       another, a pull can therefore replace a fresher local copy with that
-       relay's copy; the fresher one stays on the other relay.
+       version without comparing freshness. The ledger version never goes
+       back, but in format 1 a relay labels its copies as it likes, so back
+       on a relay after syncing with another, a pull can still replace a
+       fresher local copy with that relay's copy listed above it; the
+       fresher one stays on the other relay.
      - _The CLI._ `ah credentials sync` and the daemon report an identity
        refusal as the error it is, but do not yet list the alerts of a pass,
        fail closed on them, or offer the two acceptances, so an object refused

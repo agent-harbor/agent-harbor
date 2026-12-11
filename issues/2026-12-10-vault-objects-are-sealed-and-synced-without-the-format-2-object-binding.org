@@ -66,10 +66,58 @@
   - Checked readers for relay copies that are not installed:
     =VaultSyncClient::read_object= and =read_listed_objects=.
 
+  Rework after the landing review (2026-12-11), in =ah-vault= and
+  =ah-vault-sync-client=:
+  - =21e41f3bcb=: the relay's =kind= tag never changes the kind a device
+    holds an object as (pull, push conflict, readers); a shared copy installs
+    only once its provenance verifies, also on a locked vault, and one naming
+    an unknown team is deferred.
+  - =91f5565e7e=: a resumed migration step records the writes an
+    interrupted run left (the file bound above the ledger's version).
+  - =df76a62bd3=: on a device that saw the vault migrated elsewhere, the step
+    certifies none of the format-1 objects in sync with a relay
+    (=FormatMigration::left_for_relay=); the pull fetches each again until
+    the relay's format-2 copy opens.
+  - =8a1b7be893=: the ledger never goes back. After an accepted relay loss
+    or on a new relay vault the push walks the relay's counter from the
+    floor + 1 up to the acknowledged version (one put per version, each
+    copy re-bound), and a conflict below the acknowledged version is decided
+    on content only, a remote win taken as a local write above it.
+  - =a306eb107d=: a pull pass computes the objects awaiting a format-2 copy
+    once (the verdict reads every object at rest), not once per object.
+  - =684672afcd=: a write that only re-wrapped (a UMK rotation), re-sealed
+    unchanged or merged content a relay served is not the device's own: the
+    vault records relay content (=vault/relay-content.json=,
+    =Vault::relay_content=, =seal_relay_content_with_id=), and the step
+    leaves such objects for the relay too.
+  - =e42fff1516=: a shared copy whose team designated no refresher is
+    rejected instead of ending the pass.
+  - =a174d6e331=: client-level tests that a format-1 copy fails closed on
+    every read path, and for an id swap and a tombstone replay.
+
   Not done (this issue stays open):
-  - =SharedObject= (team vaults, =team:<id>=): still format 1; the sync
-    client still installs a shared object unverified when the vault is
-    locked or the team is unknown. The refresher's provenance signs the
+  - Nothing in the product runs the migration step, so no vault is in
+    format 2 and the relay can still relabel, move and replay every object.
+    The binding protects nothing for real users until the FLEET half below
+    adds the command.
+  - The enrollment-grant marker (open decision 4, pending with the
+    operator): a device never served a format-2 copy that opens still
+    certifies what it holds if its user runs the step. =EnrollmentGrant= is
+    built only in =ah-vault= (=approve_enrollment_grant=), so the marker can
+    be added there: a field always present in a new grant, sealed under the
+    UMK with the vault id and the joining device's id in its associated data
+    (a relay can neither forge nor move it), which the joiner opens after
+    unwrapping the UMK and, when it says "migrated", writes the completed
+    marker before its first pass; one switch decides whether a grant without
+    it (an older approver, or a relay that stripped it) is refused. Not
+    implemented in this branch.
+  - Adoption (=envelope::adopt_object=) has no vault or =ah= command. It is
+    the only way out of the rollout race the spec now describes (a format-1
+    copy acknowledged before a migrated device's step push lands), in which
+    both devices report a downgrade on every pass.
+  - =SharedObject= (team vaults, =team:<id>=): still format 1 (a shared
+    copy is now verified before it is installed, and deferred while its team
+    is unknown, =21e41f3bcb=). The refresher's provenance signs the
     ledger's version + 1, and nothing compares it with the version the relay
     serves the copy under: the shared wiring has to sign (or bind) the
     relay's own version at the push, as the personal push re-binds.
@@ -206,9 +254,10 @@
   For a fleet host, once this branch has landed: =ah-cli= is not built in the
   session that wired the vault half. The change is
   [[file:2026-12-10-vault-objects-are-sealed-and-synced-without-the-format-2-object-binding.ah-cli.patch][the =ah-cli= patch]]
-  next to this file: a =git format-patch= whose =base-commit= is
-  =c7d7747802= (apply it with =git am=; formatted with =rustfmt=, not
-  compiled).
+  next to this file: a diff with no mail header and no author, to apply with
+  =git apply= and commit under the lander's identity. It applies at
+  =a174d6e331= and at =agents= =775840c356= (=git apply --cached --check= on
+  a scratch index); formatted with =rustfmt=, not compiled.
 
   Both readers open the relay's copy with =Vault::open_sealed_object=, which
   trusts the served object's own =id= and =bound_version= and checks no
@@ -262,12 +311,26 @@
   timeout 120m just test-rust-package ah-cli -E 'binary(=vault_account_credentials_e2e)'
   #+end_src
 
-  Open points for the fleet: no =ah= command runs the migration step
-  (=Vault::migrate_to_format_2=) or =accept_relay_loss= yet; =print_report=
-  does not print a pass's own =relay_integrity=, and the claim's
-  =push_objects= (=vault_accounts.rs:1432=) drops its alerts; adoption's
-  =newer_on_relay= (=adoption.rs:389-410=) and =without_stored_handovers=
-  (=sync.rs:761=) read the listing without the floors.
+  Open points for the fleet:
+  - No =ah= command runs the migration step (=Vault::migrate_to_format_2=)
+    or =accept_relay_loss= yet. The step's command should run a pull pass
+    first, ask the confirmation the spec requires (every device upgraded),
+    print =FormatMigration= (=resealed=, =left_for_relay=, =left=,
+    =refused=), and warn that a device never shown a migrated copy
+    certifies what it holds. Whether the step runs on its own at unlock is
+    the owner's decision.
+  - =print_report= does not print a pass's own =relay_integrity=,
+    =format_downgrades=, =migration_required= or =deferred=, and the claim's
+    =push_objects= (=vault_accounts.rs:1432=) drops its alerts.
+  - =publish= writes back what =overlay_relay= took from the relay through
+    =seal_personal_with_id=, as the device's own content. With
+    =684672afcd= an entry written back unchanged stays recorded as relay
+    content; an entry the overlay took from the relay and the publish
+    changes is the device's own. =publish= should seal the entries it took
+    from the relay with =Vault::seal_relay_content_with_id=.
+  - Adoption's =newer_on_relay= (=adoption.rs:389-410=) and
+    =without_stored_handovers= (=sync.rs:761=) read the listing without
+    the floors.
 
 * Dependencies
 
@@ -305,12 +368,24 @@
   4. A relay can withhold every format-2 object from a new device's first
      pass, which then starts in format 1 until it is served one and pauses.
      Whether an enrollment grant should carry the approving device's marker,
-     which closes that.
-  5. Whether a shared object stays installed unverified while the vault is
-     locked or the team is unknown, or is deferred like a personal one.
+     which closes that (pending with the operator, item 170; the design is
+     under "Not done" above).
+  5. Resolved by =21e41f3bcb=: a shared object is verified before it is
+     installed, also while the vault is locked, and deferred while its team
+     is unknown.
   6. Whether a reader that only reads (the =ah-cli= readers) records the
      format-2 copy it met, which pauses the vault's next sync pass until the
      migration step, as it does now.
+
+  Added by the rework (=8a1b7be893=):
+
+  7. The ledger never goes back: after an accepted relay loss, or on a new
+     relay vault, the push walks the relay's counter up to the version this
+     device acknowledged, one put per version. That costs as many puts as
+     the acknowledged version, once per object. The alternative the review
+     named, a relay-generation id bound into each copy and changed by an
+     accepted loss or a new relay vault, avoids the walk but changes the
+     binding's encoding. Which one the vault keeps.
 
   Proposed by the landing review (fleet-review-1, 2026-12-10) and adopted in
   this branch; for the operator to confirm: a device starts writing format 2

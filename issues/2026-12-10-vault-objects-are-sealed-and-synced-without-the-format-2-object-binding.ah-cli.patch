@@ -1,7 +1,7 @@
-From 249192ab6b934004f3948e741f507a6ff2eee16d Mon Sep 17 00:00:00 2001
-From: Claude <noreply@anthropic.com>
-Date: Fri, 11 Dec 2026 21:03:25 +0000
-Subject: [PATCH] fix(ah-cli): hold the vault relay readers to the floors and
+# A diff for `git apply` (no mail header and no author): the lander applies
+# it with `git apply` and commits it under the lander's own identity.
+
+fix(ah-cli): hold the vault relay readers to the floors and
  the format-2 binding
 
 overlay_relay (vault_accounts.rs) and fetch_vault_copy (chat_history_staleness.rs)
