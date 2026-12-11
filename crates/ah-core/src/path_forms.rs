@@ -477,4 +477,36 @@ mod tests {
             );
         }
     }
+
+    /// A lone separator read as a Windows path is the current drive's root ("`\dir` [is
+    /// relative] to the current drive's root"), so it keeps its separator in the comparison
+    /// key, as the POSIX root keeps its `/`, and is never the same directory as the empty path.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_current_drive_root_keeps_its_separator_in_the_comparison_key() {
+        assert_eq!(cwd_comparison_key(r"\", false), r"\");
+        assert_eq!(cwd_comparison_key("/", true), r"\");
+        assert!(!same_cwd(r"\", ""));
+        assert!(!same_cwd("", r"\"));
+    }
+
+    /// A URI's first segment names a drive only when it is a letter and a colon
+    /// ("`file:///c:/w/p` ... is the Windows drive path `c:\w\p`"); any other first segment,
+    /// two characters that are not a letter and a colon or a drive letter with more of the
+    /// name after it, starts a POSIX path ("anything else is a POSIX path").
+    #[test]
+    #[serial_test::parallel(env)]
+    fn only_a_letter_and_a_colon_make_a_uri_segment_a_drive() {
+        for (uri, path) in [
+            ("file:///ab/c", "/ab/c"),
+            ("file:///1:/w", "/1:/w"),
+            ("file:///c:x/w", "/c:x/w"),
+        ] {
+            assert_eq!(
+                file_uri_to_path_any_form(uri),
+                Some(std::path::PathBuf::from(path)),
+                "{uri}"
+            );
+        }
+    }
 }
