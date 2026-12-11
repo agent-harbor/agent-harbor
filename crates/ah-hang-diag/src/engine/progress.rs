@@ -280,4 +280,72 @@ mod tests {
         assert!(progress.is_progressing(), "{:?}", progress.decision());
         assert_eq!(progress.evidence().map(|e| e.output_bytes), Some(40_000));
     }
+
+    /// The CPU time in the evidence is what the tree used between the first
+    /// sample and the last, summed over its processes.
+    #[test]
+    fn the_evidence_reports_the_cpu_the_tree_used_over_the_window() {
+        let cpu = |micros: u64| ProgressSample::builder().cpu_time_us(micros).build();
+        let sampler = Scripted(Mutex::new(HashMap::from([
+            (1, vec![cpu(100_000), cpu(350_000)]),
+            (2, vec![cpu(40_000), cpu(90_000)]),
+        ])));
+        let mut progress = TreeProgress::new(ScoringConfig::default(), None);
+        progress.sample(&sampler, &[1, 2]);
+        progress.sample(&sampler, &[1, 2]);
+        let evidence = progress.evidence().expect("evidence");
+        assert_eq!(evidence.cpu_time_ms, 300, "{evidence:?}");
+    }
+
+    /// Files the tree changes are a progress signal (the heaviest one in the
+    /// default scoring): a tree whose only activity is changing files scores
+    /// above zero.
+    #[test]
+    fn file_changes_alone_score_as_forward_progress() {
+        let changes = |count: u64| ProgressSample::builder().file_changes_count(count).build();
+        let sampler = Scripted(Mutex::new(HashMap::from([(
+            1,
+            vec![changes(0), changes(25), changes(50)],
+        )])));
+        let mut progress = TreeProgress::new(ScoringConfig::default(), None);
+        for _ in 0..3 {
+            progress.sample(&sampler, &[1]);
+        }
+        let evidence = progress.evidence().expect("evidence");
+        assert!(evidence.score > 0.0, "{evidence:?}");
+    }
+
+    /// System calls first reported by a later sample are counted from zero:
+    /// the evidence still says how many the tree made, rather than nothing.
+    #[test]
+    fn system_calls_first_seen_in_a_later_sample_are_counted() {
+        let sampler = Scripted(Mutex::new(HashMap::from([(
+            1,
+            vec![
+                ProgressSample::builder().syscall_count(None).build(),
+                ProgressSample::builder().syscall_count(Some(42)).build(),
+            ],
+        )])));
+        let mut progress = TreeProgress::new(ScoringConfig::default(), None);
+        progress.sample(&sampler, &[1]);
+        progress.sample(&sampler, &[1]);
+        let evidence = progress.evidence().expect("evidence");
+        assert_eq!(evidence.syscalls, Some(42), "{evidence:?}");
+    }
+
+    /// How long the tree has been observed starts at its first sample:
+    /// nothing before it, and at least the time that has passed since.
+    #[test]
+    fn observation_time_runs_from_the_first_sample() {
+        let sampler = Scripted(Mutex::new(HashMap::from([(1, vec![io(0)])])));
+        let mut progress = TreeProgress::new(ScoringConfig::default(), None);
+        assert_eq!(progress.observed_for(), None);
+        progress.sample(&sampler, &[1]);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let observed = progress.observed_for().expect("observed since the first sample");
+        assert!(
+            observed >= std::time::Duration::from_millis(20),
+            "{observed:?}"
+        );
+    }
 }

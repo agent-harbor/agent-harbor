@@ -280,3 +280,56 @@ impl LevelSession for LinuxSession {
         Ok(findings)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// L2's CPU figure is the share of one CPU the process used over the
+    /// sampling window, in percent: 500 ms of CPU over 2 s is 25%. Without
+    /// both samples, or over no time at all, it claims nothing.
+    #[test]
+    fn cpu_percent_is_the_share_of_one_cpu_over_the_window() {
+        let percent = cpu_percent(Some(1_000_000), Some(1_500_000), Duration::from_secs(2));
+        assert!((percent - 25.0).abs() < 1e-3, "{percent}");
+        assert!(cpu_percent(None, Some(1_500_000), Duration::from_secs(2)).abs() < f32::EPSILON);
+        assert!(cpu_percent(Some(1), Some(2), Duration::ZERO).abs() < f32::EPSILON);
+    }
+
+    /// L2 on a live process comes back with its threads' kernel stacks, or
+    /// says it is unavailable and why: never empty-handed, as if it had
+    /// sampled and found nothing (`specs/Agent-Anti-Halting.md` §
+    /// "Diagnostic Escalation Ladder", L2 ≤ 3 s: stack sampling). Which of
+    /// the two depends on whether this host lets the caller read
+    /// `/proc/<pid>/task/*/stack`; both are checked.
+    #[test]
+    fn l2_on_a_live_process_reports_stacks_or_why_it_has_none() {
+        let pid = std::process::id();
+        let plan = StackPlan {
+            samples: 2,
+            interval: Duration::from_millis(1),
+            stable_samples: 2,
+        };
+        let findings = LinuxBackend::new()
+            .session()
+            .level2(
+                pid,
+                &plan,
+                &DiagnosticBudget::new(Duration::from_secs(2)),
+                &AtomicBool::new(false),
+            )
+            .expect("L2 on this test process");
+        let unavailable =
+            findings.degraded.iter().any(|reason| reason.starts_with("L2 unavailable"));
+        if unavailable {
+            assert!(findings.stacks.is_none(), "{findings:?}");
+        } else {
+            let stacks = findings
+                .stacks
+                .as_ref()
+                .unwrap_or_else(|| panic!("an available L2 returns stacks: {findings:?}"));
+            assert_eq!(stacks.pid, pid, "{findings:?}");
+            assert!(!stacks.threads.is_empty(), "{findings:?}");
+        }
+    }
+}
