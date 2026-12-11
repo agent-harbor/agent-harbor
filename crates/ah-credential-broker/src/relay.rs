@@ -319,10 +319,14 @@ pub fn brokered_request_from_relay(
 //
 //   1. find every placeholder (anywhere a sandbox could put one);
 //   2. refuse a placeholder in a position that is not a header value;
-//   3. refuse a placeholder naming no binding;
+//   3. refuse a placeholder naming no binding, one in any header but its
+//      binding's auth header, and one that appears more than once (#393);
 //   4. validate the destination for **every** binding named;
 //   5. only then refresh (a network call that carries the refresh token) and
-//      read the secret.
+//      read the secret;
+//   6. the answer is scanned for exactly the secrets read in step 5, and every
+//      occurrence replaced, before the sandbox sees it
+//      ([`SubstitutedRequest::response_redactor`], #393).
 //
 // Steps 1-4 touch no secret; the lend and refresh counters are asserted zero on
 // every refusal, so a relay that read the credential and then refused would not
@@ -330,6 +334,15 @@ pub fn brokered_request_from_relay(
 // refresh token is sent to the issuer, and a sandbox that could trigger a
 // refresh by sending a placeholder anywhere would have a request-amplification
 // and timing oracle on a credential it must not be able to touch.
+//
+// # Why one header, and why the answer is scanned too (#393)
+//
+// A secret substituted into whatever header carried the placeholder could be
+// steered into a header the upstream reflects (an echo endpoint, an error
+// quoting the request, a request log the API exposes), and the upstream's
+// answer used to be returned verbatim: the sandbox read the raw token back.
+// Step 3 confines the secret to the one header its vendor reads it from; step 6
+// covers the upstream that reflects that header itself.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -338,8 +351,9 @@ use zeroize::Zeroizing;
 
 use crate::destination::{
     ConnectorDestination, ConnectorEgressPolicy, ConnectorRefusal, MAX_HEADERS, ObservedEgress,
-    is_valid_ref_component, url_authority, validate_connector_destination,
+    is_valid_ref_component, truncated, url_authority, validate_connector_destination,
 };
+use crate::redaction::ResponseRedactor;
 use crate::vault::REDACTED;
 
 /// The prefix of a broker placeholder. The only text the sandbox ever holds in
@@ -488,6 +502,25 @@ pub enum SubstitutionRefusal {
         /// `target`, `header_name` or `body`.
         location: &'static str,
     },
+    /// A placeholder in a header other than the one its binding's credential
+    /// is bound to ([`ConnectorEgressPolicy::auth_header`], #393). A header
+    /// the upstream reflects (`X-Echo`, `User-Agent`, `Referer`, a cookie)
+    /// would hand the substituted secret back.
+    PlaceholderOutsideAuthHeader {
+        /// `<svc>:<cred>`.
+        reference: String,
+        /// The header it was found in, lowercased (truncated).
+        header: String,
+        /// The header it is bound to.
+        bound: String,
+    },
+    /// The same placeholder more than once in one request: twice in its auth
+    /// header's value, or in two copies of that header. A credential is
+    /// substituted once per request (#393).
+    RepeatedPlaceholder {
+        /// `<svc>:<cred>`.
+        reference: String,
+    },
     /// A well-formed placeholder with no binding. Not forwarded: it names a
     /// credential this session was never given.
     UnknownPlaceholder {
@@ -528,6 +561,8 @@ impl SubstitutionRefusal {
             Self::TooManyPlaceholders => "broker_ref_too_many_placeholders",
             Self::TooManyHeaders { .. } => "broker_ref_too_many_headers",
             Self::PlaceholderOutsideHeaderValues { .. } => "broker_ref_outside_header_values",
+            Self::PlaceholderOutsideAuthHeader { .. } => "broker_ref_outside_auth_header",
+            Self::RepeatedPlaceholder { .. } => "broker_ref_repeated_placeholder",
             Self::UnknownPlaceholder { .. } => "broker_ref_unknown_placeholder",
             Self::Destination { .. } => "broker_ref_destination_refused",
             Self::TokenExpiredNoRefresh { .. } => "broker_ref_token_expired_no_refresh",
@@ -562,6 +597,20 @@ impl std::fmt::Display for SubstitutionRefusal {
                     "{id}: a placeholder in the request {location} is never substituted"
                 )
             }
+            Self::PlaceholderOutsideAuthHeader {
+                reference,
+                header,
+                bound,
+            } => write!(
+                f,
+                "{id}: {reference} is bound to the {bound:?} header; a placeholder in \
+                 {header:?} is never substituted"
+            ),
+            Self::RepeatedPlaceholder { reference } => write!(
+                f,
+                "{id}: {reference} appears more than once; a credential is substituted once \
+                 per request, into its auth header"
+            ),
             Self::UnknownPlaceholder { reference } => {
                 write!(f, "{id}: no credential is bound to {reference}")
             }
@@ -878,9 +927,28 @@ pub struct SubstitutedRequest {
     headers: Vec<(String, Zeroizing<String>, bool)>,
     refreshed: Vec<BrokerRef>,
     persist_failures: Vec<BrokerRef>,
+    /// Each secret lent to this request, with the placeholder it replaced: what
+    /// [`Self::response_redactor`] scans the answer for. Never rendered.
+    lent: Vec<(String, Zeroizing<String>)>,
 }
 
 impl SubstitutedRequest {
+    /// The scanner the upstream's answer to this request must pass through
+    /// before any of it reaches the sandbox (#393): it replaces every
+    /// occurrence of the secrets this request was lent, in the forms
+    /// [`crate::redaction`] lists, with their placeholders.
+    ///
+    /// Take it **before** dropping the request (the broker drops the request,
+    /// and its secrets, as soon as the headers are on the wire). Empty for a
+    /// request that carried no placeholder.
+    pub fn response_redactor(&self) -> ResponseRedactor {
+        ResponseRedactor::new(
+            self.lent
+                .iter()
+                .map(|(placeholder, secret)| (placeholder.as_str(), secret.as_str())),
+        )
+    }
+
     /// The headers to put on the wire, in order. Values may carry a secret:
     /// send them, never log them.
     pub fn headers(&self) -> impl Iterator<Item = (&str, &str)> {
@@ -1097,10 +1165,12 @@ impl ConnectorRelay {
                     .collect(),
                 refreshed: Vec::new(),
                 persist_failures: Vec::new(),
+                lent: Vec::new(),
             });
         }
 
-        // 3-4. Every placeholder names a binding, and the destination is
+        // 3-4. Every placeholder names a binding, sits in that binding's auth
+        // header and nowhere else, exactly once, and the destination is
         // releasable for every one of them. No secret has been touched.
         let mut destination: Option<ConnectorDestination> = None;
         for reference in &distinct {
@@ -1109,6 +1179,27 @@ impl ConnectorRelay {
                     reference: reference.to_string(),
                 }
             })?;
+            let bound = binding.policy.auth_header();
+            let mut occurrences = 0usize;
+            for ((name, _), refs) in request.headers.iter().zip(&per_header) {
+                let here = refs.iter().filter(|(_, found)| found == reference).count();
+                if here == 0 {
+                    continue;
+                }
+                if !name.eq_ignore_ascii_case(bound) {
+                    return Err(SubstitutionRefusal::PlaceholderOutsideAuthHeader {
+                        reference: reference.to_string(),
+                        header: truncated(&name.to_ascii_lowercase()),
+                        bound: bound.to_string(),
+                    });
+                }
+                occurrences += here;
+            }
+            if occurrences > 1 {
+                return Err(SubstitutionRefusal::RepeatedPlaceholder {
+                    reference: reference.to_string(),
+                });
+            }
             let validated = validate_connector_destination(&binding.policy, request.observed)
                 .map_err(|refusal| SubstitutionRefusal::Destination {
                     reference: reference.to_string(),
@@ -1130,6 +1221,7 @@ impl ConnectorRelay {
             }
         }
         let mut headers = Vec::with_capacity(request.headers.len());
+        let mut lent: Vec<(String, Zeroizing<String>)> = Vec::with_capacity(distinct.len());
         for ((name, value), refs) in request.headers.iter().zip(&per_header) {
             if refs.is_empty() {
                 headers.push((
@@ -1150,6 +1242,9 @@ impl ConnectorRelay {
                     });
                 }
                 out.push_str(secret);
+                // Step 3 admitted each reference once, so this records each
+                // lent secret once.
+                lent.push((reference.placeholder(), Zeroizing::new(secret.to_string())));
                 cursor = range.end;
             }
             out.push_str(&value[cursor..]);
@@ -1160,6 +1255,7 @@ impl ConnectorRelay {
             headers,
             refreshed,
             persist_failures,
+            lent,
         })
     }
 
@@ -2117,7 +2213,7 @@ mod connector_tests {
     }
 
     #[test]
-    fn a_placeholder_is_substituted_in_header_values_and_nowhere_else() {
+    fn a_placeholder_is_substituted_in_its_auth_header_and_nowhere_else() {
         let (mut relay, placeholder) =
             qbo_relay(tokens(ACCESS_OLD, Some(REFRESH_OLD), Some(NOW + 9999)));
         let issuer = RecordingIssuer::default();
@@ -2185,12 +2281,15 @@ mod connector_tests {
             );
         }
         assert_eq!(relay.lend_count(), 0);
-        // Header-value substitution works anywhere in the value, several per header.
+        // #393: a header value is not enough. A header other than the binding's
+        // auth header is refused like the positions above, however its value is
+        // shaped: an API that reflects `X-Pair` (an echo, an error quoting the
+        // request) would hand the secret straight back to the sandbox.
         let headers = vec![(
             "X-Pair".to_string(),
             format!("a={placeholder};b={placeholder}"),
         )];
-        let served = relay
+        let refused = relay
             .substitute(
                 &EgressRequest {
                     observed: &observed,
@@ -2201,13 +2300,36 @@ mod connector_tests {
                 &issuer,
                 NOW,
             )
+            .unwrap_err();
+        assert_eq!(refused.id(), "broker_ref_outside_auth_header");
+        let rendered = refused.to_string();
+        assert!(
+            rendered.contains("quickbooks:qbo-oauth") && rendered.contains("\"x-pair\""),
+            "the refusal names the binding and the header: {rendered}"
+        );
+        assert_eq!(relay.lend_count(), 0);
+        // The control: the binding's auth header carries it, once.
+        let served = relay
+            .substitute(
+                &EgressRequest {
+                    observed: &observed,
+                    target: "/q",
+                    headers: &good,
+                    body: b"",
+                },
+                &issuer,
+                NOW,
+            )
             .unwrap();
         let wire: Vec<_> = served.headers().collect();
         assert_eq!(
             wire,
-            vec![("x-pair", format!("a={ACCESS_OLD};b={ACCESS_OLD}").as_str())]
+            vec![
+                ("accept", "application/json"),
+                ("authorization", format!("Bearer {ACCESS_OLD}").as_str())
+            ]
         );
-        assert_eq!(relay.lend_count(), 2);
+        assert_eq!(relay.lend_count(), 1);
     }
 
     #[test]
@@ -2344,6 +2466,14 @@ mod connector_tests {
             SubstitutionRefusal::TooManyPlaceholders,
             SubstitutionRefusal::TooManyHeaders { count: 0 },
             SubstitutionRefusal::PlaceholderOutsideHeaderValues { location: "body" },
+            SubstitutionRefusal::PlaceholderOutsideAuthHeader {
+                reference: String::new(),
+                header: String::new(),
+                bound: String::new(),
+            },
+            SubstitutionRefusal::RepeatedPlaceholder {
+                reference: String::new(),
+            },
             SubstitutionRefusal::UnknownPlaceholder {
                 reference: String::new(),
             },

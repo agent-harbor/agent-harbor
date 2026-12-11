@@ -42,6 +42,7 @@ pub mod destination;
 pub mod egress;
 pub mod escape;
 pub mod isolation;
+pub mod redaction;
 pub mod redirect;
 pub mod relay;
 pub mod uid_isolation;
@@ -50,14 +51,16 @@ pub mod vault;
 pub use admin::{BrokerOperation, DEBUG_OPERATION_NAMES};
 pub use destination::{
     AuthScheme, BrokeredMethod, BrokeredRequest, ConnectorDestination, ConnectorEgressPolicy,
-    ConnectorPolicyError, ConnectorRefusal, DestinationRefusal, ObservedEgress, ProviderEndpoint,
-    ValidatedDestination, validate_connector_destination, validate_destination,
+    ConnectorPolicyError, ConnectorRefusal, DEFAULT_CONNECTOR_AUTH_HEADER, DestinationRefusal,
+    ObservedEgress, ProviderEndpoint, ValidatedDestination, validate_connector_destination,
+    validate_destination,
 };
 pub use egress::{AuthorizedRequest, authorize, dispatch};
 pub use escape::{DEFAULT_SENTINEL, EscapeMechanism, EscapeStage, contains_sentinel};
 pub use isolation::{
     CredentialIsolationProfile, IsolatedBrokerWitness, IsolationRefusal, Pid, Uid,
 };
+pub use redaction::{RedactedResponse, ResponseRedactor, ResponseRefusal};
 pub use redirect::{MAX_REDIRECT_HOPS, RedirectHop, follow_redirects};
 pub use relay::{
     BROKER_ADMIN_SOCKET_FILE, BROKER_ENDPOINT_FILE, BROKER_PID_FILE, BROKER_REF_PREFIX,

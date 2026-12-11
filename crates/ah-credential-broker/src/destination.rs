@@ -794,6 +794,15 @@ pub enum ConnectorPolicyError {
         /// Which rule it broke.
         reason: String,
     },
+    /// The auth header a credential was to be bound to is not a plain request
+    /// header a credential can travel in (see
+    /// [`ConnectorEgressPolicy::with_auth_header`]).
+    InvalidAuthHeader {
+        /// The name as given (truncated).
+        header: String,
+        /// Which rule it broke.
+        reason: &'static str,
+    },
 }
 
 impl ConnectorPolicyError {
@@ -804,6 +813,7 @@ impl ConnectorPolicyError {
             Self::NoHosts => "connector_policy_no_hosts",
             Self::TooManyHosts { .. } => "connector_policy_too_many_hosts",
             Self::InvalidHost { .. } => "connector_policy_invalid_host",
+            Self::InvalidAuthHeader { .. } => "connector_policy_invalid_auth_header",
         }
     }
 }
@@ -825,6 +835,12 @@ impl fmt::Display for ConnectorPolicyError {
             Self::InvalidHost { host, reason } => {
                 write!(f, "{id}: {host:?} is not an allowed egress host: {reason}")
             }
+            Self::InvalidAuthHeader { header, reason } => {
+                write!(
+                    f,
+                    "{id}: {header:?} cannot carry a connector credential: {reason}"
+                )
+            }
         }
     }
 }
@@ -842,16 +858,49 @@ pub fn validate_allowed_host(host: &str) -> Result<(), String> {
     ah_domain_types::egress_host::validate_egress_host(host)
 }
 
-/// Where one connector's credential may be sent, and where its token endpoint
-/// lives.
+/// The header a connector credential is bound to when its connector names no
+/// other: `Authorization` (RFC 9110 §11.6.2,
+/// <https://www.rfc-editor.org/rfc/rfc9110#section-11.6.2>), lowercased as the
+/// relay compares names. Every first-party connector sends its credential there
+/// in bearer form (`ah-mcp-connector`'s `RequestBuilder::bearer_auth`).
+pub const DEFAULT_CONNECTOR_AUTH_HEADER: &str = "authorization";
+
+/// The longest header name a credential may be bound to.
+pub const MAX_AUTH_HEADER_NAME_LEN: usize = 64;
+
+/// Header names no credential is bound to: framing, routing and hop-by-hop
+/// fields (RFC 9110 §7.6.1, RFC 9112 §6-7), which an intermediary rewrites,
+/// drops or interprets, and `Proxy-Authorization`, which is the broker's own
+/// listener secret and never reaches the upstream.
+const UNBINDABLE_HEADER_NAMES: &[&str] = &[
+    "host",
+    "content-length",
+    "content-encoding",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "proxy-authorization",
+    "proxy-authenticate",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "upgrade",
+    "expect",
+];
+
+/// Where one connector's credential may be sent, the one request header it may
+/// be sent in, and where its token endpoint lives.
 ///
 /// Built only by [`Self::new`], which re-validates every host, so a policy that
-/// exists is a policy that obeys the manifest's host rule.
+/// exists is a policy that obeys the manifest's host rule; the header binding
+/// is [`DEFAULT_CONNECTOR_AUTH_HEADER`] unless [`Self::with_auth_header`]
+/// names the vendor's own (issue #393).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConnectorEgressPolicy {
     service: String,
     hosts: Vec<String>,
     token_hosts: Vec<String>,
+    auth_header: String,
 }
 
 impl ConnectorEgressPolicy {
@@ -900,7 +949,49 @@ impl ConnectorEgressPolicy {
             service: service.to_string(),
             hosts: dedup(hosts),
             token_hosts: dedup(token_hosts),
+            auth_header: DEFAULT_CONNECTOR_AUTH_HEADER.to_string(),
         })
+    }
+
+    /// The policy with its credential bound to `header` instead of
+    /// `Authorization`: for a vendor that reads its key from a header of its own
+    /// (`x-api-key`, `X-Shopify-Access-Token`).
+    ///
+    /// The relay substitutes the credential into this header and **only** this
+    /// one, once per request (issue #393): a placeholder anywhere else is
+    /// refused, because a header the upstream reflects would hand the secret
+    /// back. The name must be an RFC 9110 field-name token
+    /// (<https://www.rfc-editor.org/rfc/rfc9110#section-5.1>) of at most
+    /// [`MAX_AUTH_HEADER_NAME_LEN`] characters, not a framing, routing or
+    /// hop-by-hop field, not a broker relay header, and not shaped like a
+    /// placeholder. It is stored lowercased.
+    pub fn with_auth_header(mut self, header: &str) -> Result<Self, ConnectorPolicyError> {
+        let refuse = |reason: &'static str| ConnectorPolicyError::InvalidAuthHeader {
+            header: truncated(header),
+            reason,
+        };
+        if header.is_empty() || header.len() > MAX_AUTH_HEADER_NAME_LEN {
+            return Err(refuse("empty or longer than the cap"));
+        }
+        if !header.bytes().all(is_field_name_byte) {
+            return Err(refuse("not an RFC 9110 field-name token"));
+        }
+        let lowered = header.to_ascii_lowercase();
+        if UNBINDABLE_HEADER_NAMES.contains(&lowered.as_str()) {
+            return Err(refuse("a framing, routing or hop-by-hop field"));
+        }
+        if lowered.starts_with(crate::relay::RELAY_HEADER_PREFIX)
+            || lowered.contains(crate::relay::BROKER_REF_PREFIX.trim_end_matches(':'))
+        {
+            return Err(refuse("a broker relay header or placeholder marker"));
+        }
+        self.auth_header = lowered;
+        Ok(self)
+    }
+
+    /// The (lowercased) request header the credential is bound to.
+    pub fn auth_header(&self) -> &str {
+        &self.auth_header
     }
 
     /// The service name.
@@ -924,12 +1015,21 @@ impl ConnectorEgressPolicy {
     /// one both parties agreed to. Fails when nothing is left.
     pub fn intersect_hosts(&self, other: &[String]) -> Result<Self, ConnectorPolicyError> {
         let hosts: Vec<String> = self.hosts.iter().filter(|h| other.contains(h)).cloned().collect();
-        Self::new(&self.service, &hosts, &self.token_hosts)
+        // Narrowing the hosts must not quietly reset the header binding.
+        Self::new(&self.service, &hosts, &self.token_hosts).map(|narrowed| Self {
+            auth_header: self.auth_header.clone(),
+            ..narrowed
+        })
     }
 }
 
+/// An RFC 9110 `tchar` (§5.6.2): the bytes a field name is made of.
+fn is_field_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+}
+
 /// Cap an attacker-controlled string echoed into a diagnostic.
-fn truncated(text: &str) -> String {
+pub(crate) fn truncated(text: &str) -> String {
     const MAX: usize = 64;
     let mut out: String = text.chars().take(MAX).collect();
     if text.chars().count() > MAX {
