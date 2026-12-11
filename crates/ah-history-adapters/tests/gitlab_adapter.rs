@@ -312,3 +312,47 @@ async fn discussion_pages_that_never_end_are_cut_at_the_bound() {
     .expect("discussions");
     assert_eq!(discussions.len(), MAX_THREAD_PAGES);
 }
+
+/// A description's or a note's text is kept whole up to its bound
+/// (`MAX_NOTE_CHARS`, 131,072 characters), and only the votes someone cast
+/// are reactions: a vote count of zero is no reaction.
+#[tokio::test]
+async fn long_notes_are_kept_whole_and_only_cast_votes_are_reactions() {
+    let long = "The heron feeder needs a second perch. ".repeat(600);
+    let mut heron = item(5, "Heron feeder", 1);
+    heron.description = Some(long.clone());
+    heron.upvotes = 0;
+    heron.downvotes = 3;
+    let api = MockGitlabApi::new(4242, "fixture-self").with_discussions(
+        PROJECT,
+        GitlabKind::Issues,
+        5,
+        vec![GitlabDiscussion {
+            id: "d1".to_string(),
+            notes: vec![note(11, user(7, "fixture-ada"), &long, 1)],
+        }],
+    );
+    let adapter = GitlabAdapter::connect(api, vec![PROJECT.to_string()], None)
+        .await
+        .expect("connect");
+    let votes = |thread: &ah_domain_types::conversation::ConversationTranscript| {
+        thread.messages[0]
+            .reactions
+            .iter()
+            .map(|reaction| (reaction.label.clone(), reaction.count))
+            .collect::<Vec<_>>()
+    };
+
+    let thread = adapter.fetch_thread(PROJECT, GitlabKind::Issues, &heron).await.expect("thread");
+    assert_eq!(thread.messages.len(), 2);
+    assert_eq!(thread.messages[0].message.body, long.trim());
+    assert_eq!(thread.messages[1].message.body, long.trim());
+    assert_eq!(votes(&thread), [("thumbsdown".to_string(), 3)]);
+
+    // `item` casts two upvotes and no downvote.
+    let thread = adapter
+        .fetch_thread(PROJECT, GitlabKind::Issues, &item(6, "Kestrel nest", 2))
+        .await
+        .expect("thread");
+    assert_eq!(votes(&thread), [("thumbsup".to_string(), 2)]);
+}

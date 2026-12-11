@@ -509,3 +509,82 @@ async fn a_thread_whose_pages_never_end_is_cut_at_the_bound() {
     .expect("comments");
     assert_eq!(comments.len(), MAX_THREAD_PAGES);
 }
+
+/// A comment's text is kept whole up to its bound (`MAX_COMMENT_CHARS`,
+/// 131,072 characters): a comment of a few thousand words is not cut.
+#[tokio::test]
+async fn a_long_comment_is_kept_whole() {
+    let long = "The heron feeder needs a second perch. ".repeat(600);
+    let heron = issue(12, "Heron migration", person(7, "fixture-ada"), 1, false);
+    let api = MockGithubApi::new(4242, "fixture-self")
+        .with_issue("fixture/repo", heron.clone())
+        .with_comments(
+            "fixture/repo",
+            12,
+            vec![GithubComment {
+                id: 501,
+                body: Some(long.clone()),
+                user: Some(person(7, "fixture-ada")),
+                created_at: at(1),
+                ..GithubComment::default()
+            }],
+        );
+    let adapter = GithubAdapter::connect(api, vec!["fixture/repo".to_string()], None)
+        .await
+        .expect("connect");
+    let thread = adapter.fetch_thread("fixture/repo", &heron).await.expect("thread");
+    assert_eq!(thread.messages.len(), 2);
+    assert_eq!(thread.messages[1].message.body, long.trim());
+}
+
+/// A bot's or an integration's comment is `bot`
+/// (`specs/Sensitive-Data-Sources.md` § "History adapters as implemented
+/// (SDS9)", roles): an account GitHub types `Bot`, and a GitHub App's
+/// `…[bot]` login whatever its type; a person's comment stays
+/// `other-human`.
+#[tokio::test]
+async fn a_bot_s_comment_is_bot() {
+    let heron = issue(14, "Heron feeder", person(7, "fixture-ada"), 1, false);
+    let typed_bot = GithubUser {
+        id: 98,
+        login: "fixture-helper".to_string(),
+        kind: Some("Bot".to_string()),
+    };
+    let app = GithubUser {
+        id: 99,
+        login: "fixture-ci[bot]".to_string(),
+        kind: None,
+    };
+    let comment = |id: u64, user: GithubUser, hours: i64| GithubComment {
+        id,
+        body: Some(format!("Comment {id}")),
+        user: Some(user),
+        created_at: at(hours),
+        ..GithubComment::default()
+    };
+    let api = MockGithubApi::new(4242, "fixture-self")
+        .with_issue("fixture/repo", heron.clone())
+        .with_comments(
+            "fixture/repo",
+            14,
+            vec![
+                comment(601, typed_bot, 1),
+                comment(602, app, 2),
+                comment(603, person(8, "fixture-bea"), 3),
+            ],
+        );
+    let adapter = GithubAdapter::connect(api, vec!["fixture/repo".to_string()], None)
+        .await
+        .expect("connect");
+    let thread = adapter.fetch_thread("fixture/repo", &heron).await.expect("thread");
+    let roles: Vec<HistoryAuthorRole> = thread.messages.iter().map(|m| m.role).collect();
+    assert_eq!(
+        roles,
+        [
+            HistoryAuthorRole::OtherHuman,
+            HistoryAuthorRole::Bot,
+            HistoryAuthorRole::Bot,
+            HistoryAuthorRole::OtherHuman,
+        ]
+    );
+}
