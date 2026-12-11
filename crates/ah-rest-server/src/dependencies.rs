@@ -126,6 +126,10 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// The people's passkeys (APR-AREQ6, the hosted passkey) are registered, read
 /// and given a new counter or disabled by the person-passkey routes; nothing
 /// deletes one (no DELETE, no sequence).
+/// The Fleet Balance remedies (FBAL-M4) are inserted, read and advanced,
+/// never deleted (no DELETE); their snoozes are upserted (no DELETE) and
+/// their standing rules recorded and removed, never rewritten (no UPDATE).
+/// None has a sequence.
 /// The chat history's sync state ([`ah_local_db::SYNC_STATE_TABLES`], FSA12)
 /// is read, written, rewritten and removed by its member alone, in a
 /// transaction signed for the organization and the member: all four
@@ -136,7 +140,7 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// the owner policy that also admits the tenant's coding sessions
 /// (`owner_user_id = '' OR owner_user_id = current_user_id()`,
 /// [`ah_local_db::hosted_history_owner_predicate_of`]).
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 34] = [
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 37] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_accounts", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_backfill_cursors", "DELETE,INSERT,SELECT,UPDATE", ""),
@@ -161,6 +165,9 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 34] = [
     ("execution_profile_binding_revisions", "INSERT,SELECT", ""),
     ("execution_profile_bindings", "INSERT,SELECT", ""),
     ("execution_profile_revisions", "INSERT,SELECT", ""),
+    ("fleet_remedies", "INSERT,SELECT,UPDATE", ""),
+    ("fleet_remedy_rules", "DELETE,INSERT,SELECT", ""),
+    ("fleet_remedy_snoozes", "INSERT,SELECT,UPDATE", ""),
     ("fs_snapshots", "DELETE,INSERT,SELECT", "USAGE"),
     ("history_index_segments", "DELETE,INSERT,SELECT", ""),
     ("history_index_words", "DELETE,INSERT,SELECT", ""),
@@ -6506,6 +6513,7 @@ impl DefaultServerDependencies {
             ahr_event_writers,
             tray_metrics: None,
             fleet_balance: None,
+            fleet_remedy_events: Default::default(),
             multi_server_tray: None,
             servers_catalog_observer: None,
             task_context_files: Arc::new(crate::state::TaskContextFileRegistry::new()),
