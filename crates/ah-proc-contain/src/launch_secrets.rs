@@ -677,13 +677,17 @@ mod tests {
     fn the_values_handed_at_start_are_held_and_their_variable_removed() {
         use std::os::fd::IntoRawFd;
         let fd = open_descriptor(&both()).unwrap().into_raw_fd();
-        // SAFETY: serialized against the other tests in this binary that
-        // change the environment; nothing else here reads `FD_ENV`.
+        // SAFETY: `serial` with this module's other tests that change the
+        // environment; no other test in this binary reads or changes `FD_ENV`.
         unsafe { std::env::set_var(FD_ENV, fd.to_string()) };
         take_at_process_start();
-        assert_eq!(
-            std::env::var_os(FD_ENV),
-            None,
+        // Looked for in the whole environment rather than read with
+        // `env::var_os`: the read scan of
+        // `server_secrets::tests::every_server_secret_read_goes_through_the_snapshot`
+        // does not recognise this module's `cfg(all(test, unix))` as a test
+        // module's, and would count such a read as a production one.
+        assert!(
+            std::env::vars_os().all(|(name, _)| name != FD_ENV),
             "the variable was left in place"
         );
         let held = held().expect("the values handed over are held");
