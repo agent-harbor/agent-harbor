@@ -2314,46 +2314,68 @@ AD-AREQ5):
    errors. While the connection is down it holds the records, and it
    resumes from the server's last acknowledged offset when the
    connection is back. One server's outage never delays another's
-   uploads. A server's `403` and `404`, which a hub answers for a while
-   after a cutover that has not yet brought over the session (FHA-M5), are
-   retried with the session's backoff for `[hub] cutover-buffer`
-   ([Configuration.md](Configuration.md) § `[hub]` Section), the first of a
-   run logged at `warn` and its retries at `debug`; a `404` to an append or
-   a finalize also registers the session again and resends its whole
-   recording, as often as that window lets it but spaced by a backoff of
-   its own, doubling from 1 s up to 5 minutes (and from 1 s again for a
-   loss more than the window after the last one), because a cutover would
-   otherwise have every daemon resend every recording to the new hub every
-   few seconds.
-   A run of these answers longer than the window, and any other `4xx`
-   (except a `409` to an append, which means the server already holds the
-   finished recording, and a deleted session's `410`), stop the session's
-   upload to that server visibly: an `error` log and the
-   `<events.ahr>.upload-stopped` marker naming the status, the reason, the
-   server and the last acknowledged record. The records stay in
-   `events.ahr`, and the upload state keeps what the server acknowledged.
-   The stop lasts until the daemon starts again; the marker survives the
-   restart, and the restarted daemon tries the session again from the
-   acknowledged record, removing the marker only once the server accepts
-   it (refused again, the session stops again past a fresh window). So once
-   the hub is right again, restarting the device's daemon sends what the
-   stopped upload owed. How many sessions' uploads to a server are stopped
-   now is in that server's entry of `ah servers status --json`
-   (`stopped_uploads`, [Remote-Mode.md](Remote-Mode.md) §3.1). A `401` is this device's own credential for the
-   server (expired or rotated), not a cutover's symptom, and fixing it may
-   take an operator longer than the window: it is retried without a limit,
-   logged at `warn` at most every ten minutes per server (with how many
-   sessions it refuses), and at `debug` otherwise, as are network
-   errors, `5xx` and a credential that cannot be had. (The uploader of a
-   daemon started with `--remote-server` stops on a `401` past the window,
-   as on `403` and `404`: its credential is a recording-upload token the hub
-   issues and renews, so a `401` that renewal does not cure is the hub's
-   answer, Self-Hosted-Fleet.md §3.5.)
+   uploads. A request's timeouts and refusals (`4xx`) are handled as
+   "A server's slow answers and refusals" below says, with these rules
+   for a hub's cutover (FHA-M5):
+   - A hub in a cutover window ([Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md)
+     § 10, FHA-AREQ5, "The cutover window") answers `503` with the code
+     `hub_cutover` and a `Retry-After` where the session's state has not
+     been brought over yet. The uploader retries it like any other `5xx`:
+     that session alone is deferred, after the wait `Retry-After` names plus
+     a random 0 to 20 % of it (so a fleet's daemons do not return to the new
+     hub at the same second), capped at the uploader's longest backoff, and
+     never stopped for it.
+     The window's required end bounds it; after the window, the hub's own
+     `403` or `404` applies.
+   - A `404` to an append or a finalize means the server lost the
+     session: the daemon registers it again and resends its whole
+     recording. Both are paced like any other: the registration goes
+     through the same bulk chunking (halved after a timeout) as every
+     registration, and the resend through the same cap on requests in
+     flight as every upload, so resends after a cutover do not arrive at
+     the new hub at once. The
+     re-registrations of a session are spaced by a backoff
+     of its own, doubling from 1 s up to 5 minutes, and back to 1 s for a
+     loss more than `[hub] cutover-buffer`
+     ([Configuration.md](Configuration.md) § `[hub]` Section) after the
+     last one, because a cutover would otherwise have every daemon resend
+     every recording to the new hub every few seconds. They are not
+     counted: a run of losses longer than `[hub] cutover-buffer`, timed
+     from its first, stops the session's upload with the reason `cutover`.
+   - A `403` is _Permanent_ at once, whichever hub answers it: only an
+     older hub build answers a cutover with a plain `403`, and the
+     cutover moves to a newer one.
+
+   Every give-up and stop of a session's upload to a server is visible: an
+   `error` log and the `<events.ahr>.upload-stopped` marker naming the
+   status, the reason (`cutover`, `permanent` or `bounded`, the class
+   below), the server and the last acknowledged record. The records stay
+   in `events.ahr`, and the upload state keeps what the server
+   acknowledged. How many sessions' uploads to a server are stopped now is
+   in that server's entry of `ah servers status --json`
+   (`stopped_uploads`, [Remote-Mode.md](Remote-Mode.md) §3.1). A stop with
+   the reason `cutover` lasts until the daemon starts again: the restarted
+   daemon tries the session again from the acknowledged record, through
+   the same pacing as any other pass (one session's deferral, the halved
+   bulk chunk, the cap on requests in flight), so a restart sends no burst
+   to the new hub; it removes the marker once the server accepts the
+   session, and refused again, the session stops again past a fresh
+   window. A give-up with the reason `permanent` or `bounded` is not
+   retried at a daemon start, so no restart loops on it; its marker stays
+   until the server accepts the session again (a finalize taken up again
+   once, below). A `401` is this device's own credential for the server
+   (expired or rotated), not a cutover's symptom, and fixing it may take an
+   operator longer than the window: it is retried without a limit, logged
+   at `warn` at most every ten minutes per server (with how many sessions
+   it refuses), and at `debug` otherwise, as are network errors, `5xx` and
+   a credential that cannot be had.
+
    Records are sent as recorded, numbered by their position in
    the session's recording, except that the launch's metadata event
    (`session_metadata`) keeps only the agent and the kind of workspace:
    its working directory, prompt, starting point and LLM proxy stay on
    this machine.
+
 3. Upon remote acknowledgement, records are marked uploaded (per
    server); the local file is kept until session finalization for
    diff-recovery. After finalization + ack by every connected server,
@@ -2384,10 +2406,11 @@ that session alone, like a request that timed out, so no session's local
 state can hold back another's registration (issue
 `2026-12-08-the-daemons-upload-worker-stops-registering-owed-sessions-without-a-log-line`).
 An uploader that ended while its server is still configured is started again,
-and that is logged at WARN. A refusal (`4xx`) is one of three classes:
+and that is logged at WARN. A refusal (`4xx`) is one of three classes,
+the same for this upload path and for the `--remote-server` uploader below:
 
 - _Permanent_: the upload of the session to that server is given up, and the
-  reason is kept with it. A `403` to any request (the server does not take
+  reason is kept with it (the marker's reason `permanent`, step 2). A `403` to any request (the server does not take
   this machine's upload of the session); a `410` with the code
   `session_deleted` (the session was deleted there); a registration's `409`
   (the session is another device's); a registration's `400` whose detail is
@@ -2401,7 +2424,7 @@ and that is logged at WARN. A refusal (`4xx`) is one of three classes:
 - _Bounded_: every other refusal (a `400` with another detail, such as a
   proxy's or a body-parser's rejection or a server of another version's
   wording): retried up to 3 times per session and connection, then given up
-  with its reason.
+  with its reason (the marker's reason `bounded`, step 2).
 
 A `401` is no refusal of the session: the uploader stops the pass and backs
 off while the credential is renewed. A finalize the server refuses for
@@ -2437,10 +2460,20 @@ queued.
    during its write fails its length or checksum: it is dropped with what
    follows it in that segment, and the producer, which never saw it
    acknowledged, sends it again.
-4. A refusal that stops the session's upload (step 2's rules, with this
-   uploader's own: a `401` past the window stops it too) keeps the spool,
-   and the `<events.ahr>.upload-stopped` marker names it; the next daemon
-   start sends what it holds.
+4. Its refusals are classed as the other uploader's are (one classifier
+   for both): a `503` `hub_cutover` and a _Transient_ refusal defer that
+   session alone, after the wait the answer names (`Retry-After`, a `429`'s
+   `retryAfterSeconds`), capped at its longest backoff, and never stop it;
+   a _Bounded_ one is retried up to 3 times per session and connection; a
+   _Permanent_ one, a `403` included, stops it at once. It registers no
+   session (the hub places them), so a `404` is retried with the session's
+   backoff and stops it, with the reason `cutover`, once a run of them
+   outlasts `[hub] cutover-buffer`; so does a `401` that renewing its
+   credential does not cure, since that credential is a recording-upload
+   token the hub issues and renews (Self-Hosted-Fleet.md §3.5). A stopped
+   upload keeps the spool, the `<events.ahr>.upload-stopped` marker names
+   it, and as in step 2, only a stop with the reason `cutover` is sent
+   again at the next daemon start, paced like any other upload.
 5. A spool that cannot be written (a full disk) is logged at `error` once,
    and the session's upload goes on from memory, so nothing is lost while
    the daemon runs, but a restart before the hub acknowledges the rest loses

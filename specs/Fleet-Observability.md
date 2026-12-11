@@ -617,6 +617,12 @@ another machine's host name, or any free text**; per-session state is the
 introspection's. `server` is the catalog name (bounded by the catalog), and
 `reason` and `outcome` are the closed sets of
 [§3](#3-key-events-each-process-logs).
+`route` is the route template the request matched, never its path, so a
+session id never reaches it. `ah_hub_cutover_refusals_total` counts the
+`503` `hub_cutover` answers a hub in a cutover window gives
+([Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md)
+§ 10, FHA-AREQ5, "The cutover window"); the access log line of each carries
+the code.
 
 | Metric                                         | Type        | Labels                                                                                    | Process   |
 | ---------------------------------------------- | ----------- | ----------------------------------------------------------------------------------------- | --------- |
@@ -636,6 +642,7 @@ introspection's. `server` is the catalog name (bounded by the catalog), and
 | `ah_hub_recording_appends_total`               | counter     | `outcome`, `reason`                                                                       | hub       |
 | `ah_hub_recording_seq_gaps_total`              | counter     | —                                                                                         | hub       |
 | `ah_hub_recording_seq_gap_frames_total`        | counter     | —                                                                                         | hub       |
+| `ah_hub_cutover_refusals_total`                | counter     | `route` (the matched route template)                                                      | hub       |
 | `ah_hub_daemon_channels`                       | gauge       | —                                                                                         | hub       |
 | `ah_hub_daemon_channel_late_replies_total`     | counter     | `kind` (the request kind: `prompt`, `files`, `logs`, …)                                   | hub       |
 | `ah_hub_executors`                             | gauge       | `presence`                                                                                | hub       |

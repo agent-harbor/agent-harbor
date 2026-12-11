@@ -1180,6 +1180,37 @@ OPTIONS
 - `--batch-rows <N>`: The most rows one write carries (default 500).
 - `--json`: Print the report as JSON.
 
+### ah server cutover `[status:approved]` (FHA-M5; approved by the operator (relayed by agent-upgrades), 2026-12-11)
+
+```text
+ah server cutover open --until <TIME|DURATION> --server <NAME|URL>
+ah server cutover close --server <NAME|URL>
+ah server cutover status --server <NAME|URL> [--json]
+```
+
+DESCRIPTION
+
+Opens, closes or shows a hub's cutover window
+([Durable-Execution-State-and-HA.md](../Durable-Execution-State-and-HA.md)
+§ 10, FHA-AREQ5, "The cutover window"): while it is open, the hub answers a
+device's upload whose session it has not brought over yet `503`
+`hub_cutover`, which the device retries, instead of a final `403` or a lost
+session's `404`. It acts over the hub's admin API
+(`PUT`, `DELETE` and `GET /api/v1/admin/cutover-window`) with the catalog
+entry's credential, which must be an owner's or an admin's, as
+`ah server set-password --server` does. The window is a row in the hub's
+database, so every replica applies it within 5 seconds. `ah server db
+migrate` opens and closes it itself; the command is for a cutover done by
+hand and for checking one.
+
+OPTIONS
+
+- `--until <TIME|DURATION>`: required for `open`; an RFC 3339 time or a
+  duration from now (`45m`, `2h`), at most 24 hours ahead. Opening a window
+  while one is open moves its end.
+- `--server <NAME|URL>`: the hub.
+- `--json` (`status`): `{"open", "openedAt", "endsAt", "openedBy"}`.
+
 ### ah server healthcheck (hidden; M7, approved 2026-11-29 by operator (relayed by fm-mgr))
 
 ```text

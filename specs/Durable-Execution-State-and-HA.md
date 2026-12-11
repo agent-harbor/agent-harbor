@@ -2197,7 +2197,9 @@ and fenced external effects. The plan, with the gap analysis against M1-M11,
 is
 [2026-12-01-Hub-HA-On-PostgreSQL.milestones.org](../milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org).
 How a particular deployment places these pieces on hosts (hosts, names,
-cutover window, backups) belongs to that deployment, not to this spec.
+when its cutover is scheduled, backups) belongs to that deployment, not to
+this spec; the hub's own cutover window (FHA-AREQ5, "The cutover window") is
+product behaviour and is specified here.
 
 The requirements below were proposed and approved by the operator on
 2026-12-01. Their ids (`FHA-AREQ<n>`) are kept from the first draft, which
@@ -2279,6 +2281,76 @@ must be predictable.
 Observation: a fixture with every table populated round-trips SQLite →
 PostgreSQL → SQLite with equal hashes, and a table without a delta rule
 makes the tool refuse.
+
+#### The cutover window `[status:approved]` (FHA-M5, hub-ha-history; approved by the operator (relayed by agent-upgrades), 2026-12-11)
+
+While a cutover copies a hub's state, a device's upload can reach the new
+hub before the session's state has arrived there: its row, its origin, or
+its placement on an executor. The hub would answer that with its ordinary
+`403` or `404`, which a device must take as final (`403`) or as a lost
+session (`404`). So the hub can be told it is in a **cutover window**, and
+while it is, it answers those few refusals as a retryable `503` instead.
+
+- **State.** One row in the hub's PostgreSQL database (`hub_cutover_window`):
+  `opened_at`, `ends_at` (required, so a window nobody closes ends by
+  itself) and `opened_by` (the admin who opened it). No row, or `ends_at`
+  past, means no window. Each replica keeps the window in memory and
+  refreshes it from the row at most every 5 seconds, so all replicas see a
+  window opened or closed within 5 seconds, without a restart. A request
+  reads that in-memory value, and only where the hub is about to answer one
+  of the three refusals below: no request queries the database for it, and
+  a request that is not refused never looks at it, since appends are the
+  hub's hottest route.
+- **Command.** `ah server cutover open --until <TIME|DURATION>`,
+  `ah server cutover close` and `ah server cutover status`
+  (`ah hub cutover …` once `ah hub` exists, [CLI/server.md](CLI/server.md)),
+  over the hub's admin API with an owner's or admin's credential, as
+  `ah server set-password --server` does: `PUT /api/v1/admin/cutover-window`
+  `{"endsAt"}`, `DELETE` to close it, `GET` to read it. `--until` is
+  required and is at most 24 hours ahead; opening a window while one is open
+  moves its end. Each open and close is audited. The copy and cutover tool
+  (`ah server db migrate`) writes the window into the new hub's database
+  itself, before the new hub serves any device, so the row is there before
+  the first upload arrives, with `ends_at` at its own estimate of the
+  cutover (from the rehearsal's measured stop) plus a margin; it closes the
+  window once its verification passes. A migrate that dies leaves the
+  window to end at its `ends_at`.
+- **What the window changes.** On a request that has already
+  authenticated, and only on these three answers, the hub answers `503`
+  `{"code": "hub_cutover"}` with `Retry-After` (the seconds left in the
+  window, at most 60):
+  - a recording upload's `403` "the session is not placed on the executor
+    this token was issued to" (the placement has not arrived);
+  - a direct session's upload `403` "this session's recording is uploaded
+    only by the machine that registered it" (its origin has not arrived);
+  - a `404` for a session the hub does not hold, on a recording append or
+    finalize and on a direct session's registration-dependent routes.
+
+  Nothing else changes: a `401`, and every other `403` (another
+  organization, a revoked or wrongly scoped token), answer exactly as
+  outside the window. Outside the window nothing changes at all. A device
+  retries the `503` like any other `5xx`
+  ([Auto-Daemonization.md § AHR streaming upstream](Auto-Daemonization.md#ahr-streaming-upstream),
+  step 2), so the window's end bounds how long it waits; after the window
+  the hub's real answer applies. Each such `503` is counted on `/metrics`
+  as `ah_hub_cutover_refusals_total{route}` (`route` the matched route
+  template, [Fleet-Observability.md](Fleet-Observability.md) § 5), and the
+  access log line carries the code `hub_cutover`.
+
+Rationale: only the hub knows a refusal is a cutover's, so it says so; a
+device keeps treating a plain `403` as final, and an older hub build, which
+never opens a window, still gives its plain `403`.
+Observation: with a window open, an upload whose placement or origin is
+missing, and one for an unknown session, are answered `503` `hub_cutover`
+with `Retry-After`; a `401`, a wrong organization's `403` and a revoked
+token's `403` are answered as without the window; with the window closed or
+past its end, all of them are answered as before; a second replica sees a
+window opened through the first within the cache's 5 seconds; each `503`
+`hub_cutover` adds one to `ah_hub_cutover_refusals_total` for its route, and
+the access log names the code; a request answered as without the window
+reads no window state from the database; a window that ends while devices
+are deferred on its `503` hands each of them, at its next retry, the hub's
+real `403` or `404`.
 
 ### FHA-AREQ6: Encryption at rest: SQLCipher on single-host setups; unencrypted PostgreSQL on dedicated hosts is recommended for HA `[status:approved]` (operator, 2026-12-01)
 

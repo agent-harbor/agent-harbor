@@ -1,0 +1,38 @@
+#+TITLE: The QUIC recording ingest, once wired in, must answer a cutover window's refusals as the HTTP routes do
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor, hub-ha-replay-wip (FHA-M5, the hub's cutover window)
+  :area: =crates/ah-rest-server/src/quic_recording_ingest.rs= (=ingest_recording_stream=)
+  :kind: gap
+  :severity: low
+  :owner: whoever wires the QUIC recording ingest to the enrollment connection
+  :milestone: FHA-M5 (found by)
+  :source: hub-ha's review of the cutover-window spec, 2026-12-10 (hub-perf-lead's change 4)
+  :related: [[file:../specs/Durable-Execution-State-and-HA.md][Durable-Execution-State-and-HA.md]] § 10, FHA-AREQ5, "The cutover window"; [[file:../specs/REST-Service/API.md][REST-Service/API.md]], recording append
+  :END:
+
+* Observed
+
+  A hub in a cutover window answers an authenticated recording append or
+  finalize whose session, placement or origin it does not hold yet =503=
+  =hub_cutover= with =Retry-After=, in place of a final =403= or a lost
+  session's =404=, so a device retries instead of giving the upload up.
+
+  The QUIC recording ingest (=quic_recording_ingest::ingest_recording_stream=)
+  refuses no session for a missing row, placement or origin: it creates the
+  session's row (=ensure_row=), and its peer is the executor the enrollment
+  connection authenticated. So the window has nothing to replace there
+  today. Nothing in production opens such a stream yet: its only callers
+  are tests.
+
+* Needed
+
+  When the QUIC ingest is wired to the enrollment connection, and if it then
+  checks a session's placement or origin (as the HTTP routes do,
+  =recording_upload_auth.rs= =placed_on= and the direct session's origin
+  check), a refusal of that check during a cutover window gives the same
+  signal on its stream as the HTTP routes' =503= =hub_cutover=, counted in
+  =ah_hub_cutover_refusals_total=, and the executor retries it.
