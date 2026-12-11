@@ -155,6 +155,16 @@ fn ah(home: &Path, args: &[&str]) -> std::process::Output {
         .args(args)
         .env("AH_HOME", home)
         .env("HOME", &scratch)
+        // `stop-all` also ends the desktop sessions that drive the login
+        // session (#498): never the developer's own registry.
+        .env(
+            "AH_AUTOMATION_SESSIONS_DIR",
+            home.join("automation-sessions"),
+        )
+        .env(
+            "AH_DESKTOP_REMOTE_VIEW_REGISTRY_DIR",
+            home.join("remote-view-registry"),
+        )
         .env("AH_DAEMON_INPROC", "1")
         .env("AH_DESKTOP_INPUT_VIA_DAEMON", "1")
         .env("AH_DESKTOP_SUBSTRATE", "native")
@@ -382,6 +392,104 @@ async fn stop_all_and_resume_are_the_kill_switch_over_the_daemon() {
     .await;
     assert!(again.status.success(), "stderr: {}", stderr(&again));
     assert_eq!(backend.calls().len(), 1);
+}
+
+/// A process standing in for a desktop session's lifecycle host, detached so
+/// it is not this test's child (killing it leaves no zombie of ours answering
+/// signal 0).
+fn detached_stand_in_host() -> u32 {
+    let out = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("sleep 300 </dev/null >/dev/null 2>&1 & echo $!")
+        .reliable_output()
+        .expect("spawn a stand-in lifecycle host");
+    String::from_utf8_lossy(&out.stdout).trim().parse().expect("its pid")
+}
+
+fn pid_alive(pid: u32) -> bool {
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+/// Register desktop session `id` in `home`'s registry, hosted by `pid`, with
+/// the registry tag of `backend` (`local`, `mock`).
+fn register_stand_in_session(home: &Path, id: &str, backend: &str, pid: u32) {
+    let start = ah_automation_sessions::read_process_info(pid)
+        .expect("read the stand-in's process info")
+        .expect("the stand-in is alive")
+        .start_time;
+    // SAFETY: the registry reads this variable; the test process sets it
+    // before any registry use and every caller of this helper uses one value.
+    unsafe {
+        std::env::set_var(
+            "AH_AUTOMATION_SESSIONS_DIR",
+            home.join("automation-sessions"),
+        )
+    };
+    ah_automation_sessions::Registry::open(ah_automation_sessions::EntityKind::Desktop)
+        .expect("open the test's desktop registry")
+        .register(ah_automation_sessions::NewEntity {
+            id: id.to_string(),
+            name: None,
+            profile: "local".to_string(),
+            pid,
+            pid_start_time: start,
+            owner_pid: pid,
+            owner_pid_start_time: start,
+            rpc_endpoint: Some(format!("{backend}:http://127.0.0.1:47230")),
+            idle_timeout: Duration::from_secs(1800),
+        })
+        .expect("register the stand-in session");
+}
+
+/// #498: the kill switch also ends every desktop session that drives the
+/// operator's own login session. At the base `stop-all` only revoked input at
+/// the daemon, and such a session's automation server (on macOS an
+/// unauthenticated Appium in the operator's login session) kept serving.
+/// Control: an isolated-backend session drives no operator desktop and is left
+/// running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_all_also_ends_the_sessions_that_drive_the_login_session() {
+    require_an_attestable_hosted_daemon!();
+    let backend = FakeBackend::granted();
+    let daemon = HostedDaemon::start(backend.clone()).await;
+    let real_session_host = detached_stand_in_host();
+    let mock_session_host = detached_stand_in_host();
+    register_stand_in_session(&daemon.home, "d-realsession1", "local", real_session_host);
+    register_stand_in_session(&daemon.home, "d-mocksession1", "mock", mock_session_host);
+
+    let stop = ah_async(
+        daemon.home.clone(),
+        vec!["desktop".into(), "stop-all".into()],
+    )
+    .await;
+
+    let mut real_gone = false;
+    for _ in 0..100 {
+        if !pid_alive(real_session_host) {
+            real_gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mock_alive = pid_alive(mock_session_host);
+    for pid in [real_session_host, mock_session_host] {
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    }
+
+    assert!(stop.status.success(), "stderr: {}", stderr(&stop));
+    assert!(
+        daemon.service.is_killed(),
+        "the daemon half of the switch still happens"
+    );
+    assert!(
+        real_gone,
+        "`ah desktop stop-all` left a session driving the login session running; stdout: {}",
+        stdout(&stop)
+    );
+    assert!(
+        mock_alive,
+        "control: stop-all ended a session that drives no operator desktop"
+    );
 }
 
 // ---------------------------------------------------------------------------

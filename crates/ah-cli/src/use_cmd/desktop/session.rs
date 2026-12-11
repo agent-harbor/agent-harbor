@@ -1230,8 +1230,17 @@ impl RestartAppiumArgs {
 
             let previous = super::macos_appium::load_record(&session_id);
             let log_path = macos_appium_log_path(&session_id);
-            let record =
-                super::macos_appium::restart_server(&session_id, &endpoint, &log_path).await?;
+            // The replacement is bounded by the session's lifecycle host, like
+            // the server it replaces (#498).
+            let record = super::macos_appium::restart_server(
+                &session_id,
+                &endpoint,
+                &log_path,
+                target.entity.pid,
+            )
+            .await?;
+            let endpoint = record.endpoint.clone();
+            let shown = super::appium_server::redacted_endpoint(&endpoint);
 
             // The session identity is what recovery must preserve; assert it
             // here rather than trusting the call above, so a regression that
@@ -1250,7 +1259,7 @@ impl RestartAppiumArgs {
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "sessionId": session_id,
-                        "endpoint": endpoint,
+                        "endpoint": shown,
                         "previousPid": previous.as_ref().map(|r| r.pid),
                         "pid": record.pid,
                         "restartCount": record.restart_count,
@@ -1259,7 +1268,7 @@ impl RestartAppiumArgs {
                 );
             } else {
                 println!(
-                    "Restarted Appium for desktop session {session_id} at {endpoint} \
+                    "Restarted Appium for desktop session {session_id} at {shown} \
                      (pid {} -> {}, restart #{})",
                     previous
                         .as_ref()
@@ -1276,8 +1285,11 @@ impl RestartAppiumArgs {
 
 /// Where a macOS session's Appium server writes its log.
 #[cfg(target_os = "macos")]
+///
+/// It is in a directory of its own that only the operator can enter, beside
+/// the server's config file: both carry the server's secret base path (#498).
 pub(crate) fn macos_appium_log_path(session_id: &str) -> PathBuf {
-    desktop_session_artifacts_dir(session_id).join("appium.log")
+    desktop_session_artifacts_dir(session_id).join("appium").join("appium.log")
 }
 
 impl SessionShowArgs {
@@ -1372,6 +1384,11 @@ impl InternalSessionHostArgs {
             );
             substrate = Some(super::linux_substrate::LinuxSubstrate::attach_local()?);
         }
+        // The endpoint this session is registered with. On macOS it gains the
+        // Appium server's secret base path once the server is up (#498).
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        let mut session_endpoint = self.endpoint.clone();
+
         #[cfg(not(target_os = "linux"))]
         if backend == DesktopSessionBackend::Real {
             bail!(
@@ -1400,13 +1417,17 @@ impl InternalSessionHostArgs {
             std::fs::create_dir_all(&artifacts_dir).with_context(|| {
                 format!("create desktop artifacts dir {}", artifacts_dir.display())
             })?;
-            super::macos_appium::start_server(
+            // Bounded by this host: if it dies without its teardown, the
+            // server stops too (#498).
+            let record = super::macos_appium::start_server(
                 &self.id,
                 &self.endpoint,
                 0,
                 &macos_appium_log_path(&self.id),
+                std::process::id(),
             )
             .await?;
+            session_endpoint = record.endpoint;
 
             let metadata = DesktopSession {
                 session_id: self.id.clone(),
@@ -1417,7 +1438,7 @@ impl InternalSessionHostArgs {
                 owner_account: std::env::var("USER").unwrap_or_else(|_| "agent".to_string()),
                 display_handle: MACOS_DISPLAY.to_string(),
                 accessibility_handle: "macos-axuielement".to_string(),
-                appium_endpoint: self.endpoint.clone(),
+                appium_endpoint: session_endpoint.clone(),
                 remote_view: RemoteView {
                     provider: "rustdesk".to_string(),
                     state: RemoteViewState::Stopped,
@@ -1501,7 +1522,7 @@ impl InternalSessionHostArgs {
             pid_start_time: self_ref.start_time,
             owner_pid: self.owner_pid,
             owner_pid_start_time: self.owner_pid_start_time,
-            rpc_endpoint: Some(rpc_endpoint_for_backend(backend, &self.endpoint)),
+            rpc_endpoint: Some(rpc_endpoint_for_backend(backend, &session_endpoint)),
             idle_timeout: Duration::from_secs(self.idle_timeout),
         }) {
             Ok(entity) => entity,
@@ -1589,6 +1610,12 @@ fn resolve_session_endpoint(requested: &str) -> Result<String> {
         backend == DesktopSessionBackend::Real || (cfg!(target_os = "macos") && backend.is_local());
     if !needs_private_port {
         return Ok(requested.to_string());
+    }
+    // A macOS server drives the operator's login session: it takes a port from
+    // the range the sandbox denies to agents (#498).
+    #[cfg(target_os = "macos")]
+    if backend.is_local() {
+        return super::appium_server::allocate_reserved_endpoint();
     }
     allocate_loopback_endpoint()
 }
@@ -1888,6 +1915,7 @@ pub(crate) async fn resolve_or_create_target_session(
         match resolve_target_session(&registry, explicit)? {
             Some(entity) => (entity, false),
             None => {
+                refuse_implicit_real_session(DesktopSessionBackend::from_env())?;
                 let entity = create_desktop_session(CreateDesktopSessionOptions {
                     name: None,
                     idle_timeout: Duration::from_secs(default_idle_timeout_secs()?),
@@ -1908,6 +1936,31 @@ pub(crate) async fn resolve_or_create_target_session(
         backend,
         endpoint,
     })
+}
+
+/// Refuse to create a desktop session implicitly — as a side effect of a
+/// verb that found none — when it would drive the operator's own login session
+/// (#498).
+///
+/// Such a session starts an automation server that types into and reads the
+/// operator's real desktop, Terminal included, for as long as the session
+/// lives. Starting one is the operator's decision, so it takes an explicit
+/// request: `ah desktop session new`, or `--new` on the verb. An isolated
+/// (`real` on Linux) or `mock` session is still created on demand.
+pub(crate) fn refuse_implicit_real_session(backend: DesktopSessionBackend) -> Result<()> {
+    if backend.is_local() {
+        bail!(
+            "no desktop session is running, and one would drive your own login session \
+             (backend `local`{}), so it is not started implicitly. Start it explicitly with \
+             `ah desktop session new` (or pass `--new`), then run the command again",
+            if cfg!(target_os = "macos") {
+                ", the only backend on macOS"
+            } else {
+                ""
+            }
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn resolve_existing_target_session(
@@ -2395,6 +2448,48 @@ pub(crate) fn teardown_session_remote_view(session_id: &str) {
         eprintln!(
             "Warning: failed to tear down the remote view for desktop session {session_id}: {error}"
         );
+    }
+}
+
+/// The kill switch's local half (`ah desktop stop-all`, #498): end every
+/// desktop session that drives the operator's own login session, returning
+/// their ids.
+///
+/// Such a session runs an automation server in the operator's real desktop;
+/// revoking desktop input at the daemon leaves that server up, so the switch
+/// ends the session itself — its lifecycle host's teardown stops the server,
+/// and the server's host-death guard stops it if the host is killed outright
+/// (`appium_server::spawn_guarded`). Isolated and mock sessions drive no
+/// operator desktop and are left running. Every session is tried even if one
+/// fails; the first failure is returned after all were tried.
+pub(crate) fn stop_real_session_desktops() -> Result<Vec<String>> {
+    // No runtime dir means no session could ever have registered here.
+    if matches!(
+        ah_automation_sessions::runtime_dir(),
+        Err(ah_automation_sessions::Error::NoRuntimeDir)
+    ) {
+        return Ok(Vec::new());
+    }
+    let registry = Registry::open(EntityKind::Desktop)?;
+    let mut stopped = Vec::new();
+    let mut first_error = None;
+    for entity in registry.list()? {
+        if !backend_from_entity_kind(&entity).is_local() {
+            continue;
+        }
+        match kill_one(&registry, &entity.id) {
+            Ok(()) => stopped.push(entity.id),
+            Err(error) => {
+                first_error.get_or_insert(error.context(format!(
+                    "stop desktop session {} (it drives your login session)",
+                    entity.id
+                )));
+            }
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(stopped),
     }
 }
 

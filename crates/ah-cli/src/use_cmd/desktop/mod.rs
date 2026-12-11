@@ -5,6 +5,8 @@
 
 pub mod actions;
 pub mod appium_manager;
+#[cfg(unix)]
+pub mod appium_server;
 pub mod browser_profile;
 pub mod capture;
 // SDS15: `ah desktop snapshot`, `detect-changes`, `detect-windows`.

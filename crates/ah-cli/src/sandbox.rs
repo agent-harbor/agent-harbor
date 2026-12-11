@@ -5951,6 +5951,22 @@ pub fn configure_macos_launcher(
         // agent cannot set raw mode, and its terminal echoes what is typed.
         .allow_inherited_terminal();
 
+    // #498: a desktop session's Appium server, and the WebDriverAgent the Mac2
+    // driver starts, drive the operator's login session. Appium admits only
+    // callers that know its secret base path, but a workload of the same uid
+    // may be able to read that from the session registry, and WebDriverAgent
+    // has no secret at all. With the network allowed, Seatbelt would let the
+    // workload reach every loopback port, so their ports — a fixed range,
+    // denied whole, so a session started after this launch is covered too —
+    // are denied here, for every profile this function builds (`ah sandbox`
+    // and `ah <agent>` alike). With the network denied they were never
+    // reachable.
+    if allow_network {
+        for port in crate::use_cmd::desktop::appium_server::sandbox_denied_loopback_ports() {
+            config = config.deny_loopback_tcp_port(port);
+        }
+    }
+
     if let Some(root) = root {
         let root_string = root.to_string_lossy().to_string();
         // Scope read/write to the chroot root rather than "/".
@@ -11361,6 +11377,39 @@ mod tests {
         /// its command: a `SIGHUP` this process receives afterwards no
         /// longer reaches the command.
         ///
+        /// #498: with the network allowed, the profile denies every port a
+        /// desktop session's Appium server can listen on and the Mac2
+        /// WebDriverAgent port; with the network denied nothing is added
+        /// (nothing on loopback is reachable anyway).
+        ///
+        /// @tag sandbox
+        /// @spec specs/Sandboxing/Local-Sandboxing-on-macOS.md
+        #[test]
+        fn a_network_allowed_profile_denies_the_desktop_automation_ports() {
+            let build = |allow_network: bool| {
+                configure_macos_launcher(
+                    vec!["/usr/bin/true".to_owned()],
+                    allow_network,
+                    None,
+                    None,
+                    &[],
+                    ah_macos_launcher::MmapExecPolicy::Allow,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                )
+            };
+            let allowed = build(true);
+            for port in crate::use_cmd::desktop::appium_server::sandbox_denied_loopback_ports() {
+                assert!(
+                    allowed.deny_loopback_tcp_ports.contains(&port),
+                    "port {port} is reachable from a network-allowed sandbox"
+                );
+            }
+            assert!(build(false).deny_loopback_tcp_ports.is_empty());
+        }
+
         /// Ablation: hold the forwarder without a guard (the thread and
         /// handle closed only after `child.wait()` returns, as before), and
         /// the `SIGHUP` is passed on and ends the command.

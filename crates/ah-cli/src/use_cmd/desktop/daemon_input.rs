@@ -162,8 +162,22 @@ pub struct KillSwitchArgs {
 impl KillSwitchArgs {
     /// `ah desktop stop-all`: revoke every desktop capability and refuse input
     /// until `ah desktop resume`.
+    ///
+    /// It first ends every desktop session that drives the operator's own
+    /// login session (#498): their automation servers would otherwise keep
+    /// accepting input that the daemon no longer performs. That half needs no
+    /// daemon, so it happens even when the daemon cannot be reached.
     pub async fn stop(self) -> Result<()> {
-        let message = perform(DesktopOp::StopAll).await?;
+        let local = super::session::stop_real_session_desktops();
+        let daemon = perform(DesktopOp::StopAll).await;
+        let stopped = local?;
+        let mut message = daemon?;
+        if !stopped.is_empty() {
+            message.push_str(&format!(
+                "; stopped desktop session(s) driving your login session: {}",
+                stopped.join(", ")
+            ));
+        }
         super::pointer::report_local_pointer_ok("desktop_stop_all", self.json, &message)
     }
 

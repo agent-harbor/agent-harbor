@@ -122,6 +122,7 @@ The default-resolution algorithm (process-tree ancestor walk → env var → uni
 | Cost-to-create     | 10–60 s (compositor spin-up on Linux, account login on macOS/Windows).                                                                                                                                                                             |
 | Cost-to-keep-alive | Whole desktop session (compositor + driver + any apps the agent launches).                                                                                                                                                                         |
 | Idle default       | **30 min**, matching `ah browser` for consistency. Heavyweight sessions that an agent owns should be created with `--idle-timeout 0` to opt out — see below.                                                                                       |
+| Auto-create        | Isolated (`real`) and `mock` sessions only. A session on the operator's own login session (`local`; every macOS session) starts only on an explicit `ah desktop session new` or `--new`; a verb that finds none fails and says so.                 |
 
 ```bash
 # Create a session
@@ -150,6 +151,8 @@ ah desktop screenshot --output two.png
 # Or jump into a subshell with the env var set
 ah desktop session new --start-shell
 ```
+
+**No implicit login-session desktop.** A verb that resolves no session creates one only when that session is isolated (or a mock). A `local` session drives the operator's real desktop — on macOS it runs an Appium server in the login session, which can type into Terminal — so starting one is the operator's decision: `ah desktop session new`, or `--new` on the verb. Without one, the verb fails with a message naming `ah desktop session new`, and nothing is spawned.
 
 **Idle reaper trade-off.** Desktop sessions are expensive to spawn (10–60 s) and to retain (whole compositor or RDP session), so the 30-min reaper is a meaningful default. Agent-owned sessions should opt out by passing `--idle-timeout 0` to `session new` — and `ah agent start --with-desktop` does this automatically: any session it allocates is created with the reaper disabled because the agent's lifetime is the right bound there. Manual users running long interactive workflows should also pass `--idle-timeout 0` (or extend the window) when 30 min is too short.
 
@@ -810,6 +813,16 @@ Appium is session-scoped, supervised by a host-level session manager:
 - On Linux, this means each Appium instance is bound to a specific `WAYLAND_DISPLAY` and AT-SPI bus instance.
 - On macOS and Windows, the session manager ensures Appium targets the correct user session.
 - The session manager handles crash recovery: if Appium dies, it is restarted and re-bound to the same session without changing `sessionId`.
+
+**Only Agent Harbor drives a session's Appium.** Appium authenticates no caller, and on macOS its server runs in the operator's login session, so whoever can send it `POST /session` can drive Terminal. A session's server is therefore closed to everyone but Agent Harbor:
+
+- **A secret base path.** Each server serves WebDriver only under its own base path, `/ah-` and 64 hex digits (256 random bits); every other path answers 404. The endpoint a session records (`appiumEndpoint`, the registry entry, the server record) is the origin plus that path; messages and `restart-appium` print it redacted. The path reaches Appium in a `0600` config file (`appium server --config`), never in argv, and the config file and the server's log (which also names the path) live in a `0700` directory of the session's artifacts. A restart keeps the path, so clients that resolved the session keep working.
+- **Reserved ports, denied to sandboxed agents.** The server listens on 127.0.0.1, on a port from the reserved range 47230–47245. A sandboxed agent allowed the network could otherwise read the secret from the session registry (same uid); the macOS sandbox profile denies that whole range, and the Mac2 driver's WebDriverAgent port (10100), which has no secret at all ([Local-Sandboxing-on-macOS.md](../Sandboxing/Local-Sandboxing-on-macOS.md)).
+- **Bounded by its host.** The server is detached so another `ah` process can restart it, but a watcher beside it stops it once the session's lifecycle host is gone (compared by pid and start time), so a host that dies without its teardown — SIGKILL, a crash — does not leave the login session drivable.
+- **The kill switch ends it.** `ah desktop stop-all` ends every session that drives the operator's own login session, whose teardown stops its server, before it revokes input at the daemon; isolated and mock sessions are left running. That half needs no daemon, so it works when the daemon cannot be reached.
+
+Not covered: WebDriverAgentMac itself listens unauthenticated (port 10100 by default) while a Mac2 session is open; only sandboxed agents are kept off it, and whether it binds loopback only is unverified.
+
 - This architecture is established as shared infrastructure before platform feature work, not discovered mid-track.
 
 ### Isolated Agent Desktop Sessions
