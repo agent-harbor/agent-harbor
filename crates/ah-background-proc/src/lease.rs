@@ -2622,4 +2622,42 @@ mod tests {
                 .is_some()
         );
     }
+
+    /// Only the recorded process is confirmed running: this process is, and
+    /// the same pid with another start time (the pid recycled for an
+    /// unrelated process) is not, so it is never signalled.
+    #[test]
+    fn only_the_recorded_process_is_confirmed_running() {
+        let own = ProcessIdentity::current().expect("own identity");
+        assert!(own.is_confirmed_running());
+        let recycled = ProcessIdentity {
+            pid: own.pid,
+            start_time: own.start_time + 1,
+        };
+        assert!(!recycled.is_confirmed_running());
+        assert!(!recycled.is_alive());
+    }
+
+    /// On Linux the boot id is the kernel's per-boot UUID
+    /// (`/proc/sys/kernel/random/boot_id`, `proc(5)`), as read now.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_boot_id_is_the_kernel_s_per_boot_uuid() {
+        let id = current_boot_id().expect("Linux has a boot id");
+        let kernel = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .expect("the kernel's boot id");
+        assert_eq!(id, kernel.trim());
+        assert_eq!(id.len(), 36, "a UUID: {id:?}");
+    }
+
+    /// A long session id that can still name a file has a lease, and one
+    /// past what a file name can hold (`NAME_MAX`, 255 bytes) has none.
+    #[test]
+    fn a_long_session_id_has_a_lease_only_while_it_can_name_a_file() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let long = "s".repeat(128);
+        let journal = LeaseJournal::in_dir(dir.path(), &long).expect("a 128-character id");
+        assert_eq!(journal.session_id(), long);
+        assert!(LeaseJournal::in_dir(dir.path(), &"s".repeat(300)).is_none());
+    }
 }
