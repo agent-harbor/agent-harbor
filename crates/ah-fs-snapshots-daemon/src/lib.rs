@@ -11,6 +11,8 @@ pub mod client;
 #[cfg(unix)]
 pub mod containment;
 #[cfg(unix)]
+mod elevation;
+#[cfg(unix)]
 pub mod fuse_manager;
 #[cfg(unix)]
 mod helper_bin;

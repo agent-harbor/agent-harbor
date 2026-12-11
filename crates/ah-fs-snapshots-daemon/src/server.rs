@@ -359,6 +359,10 @@ pub(crate) struct ElevationCapability {
     pub canonical_command: Vec<u8>,
     pub run_as_uid: u32,
     pub run_as_gid: u32,
+    /// The kernel-reported uid of the peer that registered the token. A
+    /// token is redeemed only if this is root or the daemon's own user
+    /// (`elevation::registrant_may_arm`).
+    pub registered_by_uid: u32,
 }
 
 /// In-memory, single-use capability table mapping a `decision_token` to the
@@ -424,6 +428,13 @@ impl DecisionTokenTable {
                 if cap.run_as_uid != run_as_uid || cap.run_as_gid != run_as_gid {
                     return Err(
                         "RunElevated refused: decision_token does not authorize this identity"
+                            .to_string(),
+                    );
+                }
+                if !crate::elevation::registrant_may_arm(cap.registered_by_uid) {
+                    return Err(
+                        "RunElevated refused: decision_token was not registered by root or the \
+                         daemon's own user"
                             .to_string(),
                     );
                 }
@@ -2537,9 +2548,21 @@ impl DaemonState {
             Request::RegisterDecisionToken(reg) => {
                 // SECURITY: only a peer that is the daemon's own euid (the
                 // broker runs in-process as the same user the daemon serves) or
-                // a root peer may register elevation capabilities. A stray
-                // unprivileged client must not be able to mint a token for an
-                // identity it does not already control.
+                // a root peer may register elevation capabilities
+                // (`elevation::authorize_elevation_peer`). Any other peer, a
+                // sandboxed agent holding the socket among them, would
+                // otherwise arm an unsandboxed run of its own command.
+                if let Err(msg) =
+                    crate::elevation::authorize_elevation_peer("RegisterDecisionToken", peer_cred)
+                {
+                    warn!(
+                        operation = "register_decision_token_denied",
+                        peer_uid = ?peer_cred.map(|c| c.uid),
+                        reason = %msg,
+                        "Rejected RegisterDecisionToken from a peer that may not arm an elevation"
+                    );
+                    return Response::error(msg);
+                }
                 if let Some(refusal) = refuse_unauthorized_identity(
                     "RegisterDecisionToken",
                     reg.run_as_uid,
@@ -2554,11 +2577,29 @@ impl DaemonState {
                         canonical_command: reg.canonical_command,
                         run_as_uid: reg.run_as_uid,
                         run_as_gid: reg.run_as_gid,
+                        // `peer_cred` is `Some` here: the check above refuses
+                        // an unverified peer.
+                        registered_by_uid: peer_cred.map_or(u32::MAX, |c| c.uid),
                     },
                 );
                 Response::success()
             }
             Request::RunElevated(req) => {
+                // SECURITY: only root or the daemon's own user may redeem an
+                // elevation, so a token that leaks into a sandbox is useless
+                // there (`elevation::authorize_elevation_peer`).
+                if let Err(msg) =
+                    crate::elevation::authorize_elevation_peer("RunElevated", peer_cred)
+                {
+                    warn!(
+                        operation = "run_elevated_denied",
+                        requested_uid = req.run_as_uid,
+                        peer_uid = ?peer_cred.map(|c| c.uid),
+                        reason = %msg,
+                        "Rejected RunElevated from a peer that may not run an elevation"
+                    );
+                    return Response::error(msg);
+                }
                 // Authorize by the broker-minted single-use decision_token, not
                 // the raw peer uid: the broker owns sudo policy. The token must
                 // already be registered (RegisterDecisionToken) and bound to
@@ -3984,8 +4025,24 @@ impl DaemonState {
                 true
             }
         });
-
-        let workdir = String::from_utf8(request.workdir).unwrap_or_else(|_| "/".to_string());
+        // SECURITY: the child runs outside any sandbox, so nothing that steers
+        // it comes from the request: its argv[0] may only name the authorised
+        // program, its environment is the daemon's (`elevated_child_env`) and
+        // its working directory is `/`. The request's `workdir` is ignored.
+        let arg0_override = match crate::elevation::bound_arg0(&argv[0], arg0_override.as_deref()) {
+            Ok(arg0) => arg0,
+            Err(msg) => {
+                warn!(
+                    operation = "run_elevated_denied",
+                    requested_uid = request.run_as_uid,
+                    reason = %msg,
+                    "Rejected RunElevated: argv[0] override does not name the program"
+                );
+                return Response::error(msg);
+            }
+        };
+        let env = crate::elevation::elevated_child_env(request.run_as_uid, &env);
+        let workdir = crate::elevation::ELEVATED_CHILD_CWD.to_string();
         let uid = request.run_as_uid;
         let gid = request.run_as_gid;
         let stdio_mode = request.stdio_mode;
@@ -6602,6 +6659,7 @@ mod idle_exit_tests {
                 canonical_command: b"true".to_vec(),
                 run_as_uid: 0,
                 run_as_gid: 0,
+                registered_by_uid: 0,
             },
         );
         let (mut server, _socket, _kept) = socket_activated(temp.path(), state);
@@ -6772,6 +6830,7 @@ mod idle_reexec_tests {
                 canonical_command: b"true".to_vec(),
                 run_as_uid: 0,
                 run_as_gid: 0,
+                registered_by_uid: 0,
             },
         );
         let (server, _socket, request) = self_bound(temp.path(), state.clone());

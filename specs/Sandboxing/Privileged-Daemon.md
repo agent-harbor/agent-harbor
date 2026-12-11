@@ -84,12 +84,12 @@ The rule applies to these requests, which are every `Request` variant whose payl
 | Request                                | Identity fields            | What the daemon does as that identity                                                                                       |
 | -------------------------------------- | -------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
 | `LaunchAgentHarborFsSandbox`           | `uid`, `gid`               | Executes the sandboxed child after `setgid`/`setuid` (macOS).                                                               |
-| `RegisterDecisionToken`                | `run_as_uid`, `run_as_gid` | Binds a single-use elevation capability to the identity.                                                                    |
+| `RegisterDecisionToken`                | `run_as_uid`, `run_as_gid` | Binds a single-use elevation capability to the identity (root and the daemon's own user only, below).                       |
 | `MountAgentHarborFsFuse`               | `uid`, `gid`               | Chowns the runtime directory, tmpfs backstore and mount point, and runs the FUSE host (privileges dropped to the identity). |
 | `MountAgentHarborFsInterpose`          | `uid`, `gid`               | Chowns the runtime directory and runs `agentharborfs-daemon` as the identity.                                               |
 | `MountAgentHarborFsInterposeWithHints` | `uid`, `gid`               | As `MountAgentHarborFsInterpose`.                                                                                           |
 
-`RunElevated` also carries `run_as_uid`/`run_as_gid`. It is authorised by its single-use decision token, which must bind exactly that identity; the token's registration is the request that passes the rule above, so `RunElevated` cannot reach an identity its registrant could not name. The other requests carry no caller-chosen identity: the owned ZFS requests (`CreateZfsOwned`, `SnapshotZfsOwned`, `CloneZfsOwned`, …) carry a `ZfsResourceIdentity` of ownership labels, not a uid or gid, and the requests that chown a result back to the caller (`CreateZfsOwned`, `CloneBtrfs`, `SnapshotBtrfs`) use the peer credentials themselves.
+`RunElevated` also carries `run_as_uid`/`run_as_gid`. It is authorised by its single-use decision token, which must bind exactly that identity; the token's registration is the request that passes the rule above, so `RunElevated` cannot reach an identity its registrant could not name. Both requests are further limited to root and the daemon's own user ([Elevation is armed only by the daemon's own user or root](#elevation-is-armed-only-by-the-daemons-own-user-or-root)). The other requests carry no caller-chosen identity: the owned ZFS requests (`CreateZfsOwned`, `SnapshotZfsOwned`, `CloneZfsOwned`, …) carry a `ZfsResourceIdentity` of ownership labels, not a uid or gid, and the requests that chown a result back to the caller (`CreateZfsOwned`, `CloneBtrfs`, `SnapshotBtrfs`) use the peer credentials themselves.
 
 This is the rule the daemon has always stated for sandbox launches. Before 2026-12-01 it was applied only to `LaunchAgentHarborFsSandbox` and (uid only) `RegisterDecisionToken`; the FUSE and interpose mounts used the requested identity unchecked, so a peer able to open the socket could have the root daemon run a FUSE host as root or an interpose daemon as another user (`issues/2026-12-01-the-snapshot-daemon-runs-fuse-and-interpose-hosts-as-whatever-uid-the-request-names.org`).
 
@@ -97,6 +97,20 @@ Clients therefore name an identity they hold. A non-root AgentHarborFS client na
 
 Per-principal scoping of the ZFS dataset allowlist by socket credentials is
 planned in [Per-principal ZFS dataset scoping](#per-principal-zfs-dataset-scoping).
+
+### Elevation is armed only by the daemon's own user or root
+
+`RegisterDecisionToken` arms a single-use elevation and `RunElevated` redeems it. The child of `RunElevated` runs outside any sandbox, in the daemon's namespaces, so the identity rule above is not enough: it lets every peer name its own uid, and a sandboxed agent holds the daemon socket as its user. Both requests are therefore served only to a peer whose kernel-reported uid is **0** or **the daemon's own effective uid**. Any other peer, and a peer whose credentials could not be read, gets `<request> refused: only root or the daemon's own user may arm or run an elevation`, and nothing is registered or spawned. For a root daemon this means root only; a daemon running as a user (development, tests) also serves that user.
+
+A registered token records the uid of the peer that registered it, and `RunElevated` redeems it only if that uid is root or the daemon's own user.
+
+The elevated child inherits nothing from the request that could steer it:
+
+- **Environment**: exactly `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`; `HOME`, `USER`, `LOGNAME` and `SHELL` from the password database entry of the target uid (only `HOME=/` when it has none); and the request's `TERM` when it is a plain terminal type (at most 64 letters, digits, `.`, `_`, `+` or `-`). The request's other `env` entries are discarded.
+- **Working directory**: `/`. The request's `workdir` is ignored.
+- **`argv[0]`**: the program, or the request's `AH_RUN_ELEVATED_ARG0` override when its file name is the program's file name (`ls` or `./ls` for `/usr/bin/ls`). Any other override is refused, since a multi-call binary chooses what it runs by that name and the token authorizes the program.
+
+A broker that runs as an ordinary user therefore cannot use a root daemon to run commands and must use its `sudo -n` backend (`Sudo-Broker.md` § "Privileged execution & the terminal illusion"). The broker does not yet choose that backend by itself when a root daemon's socket is present: `issues/2026-12-10-the-sudo-brokers-daemon-backend-asks-for-uid-0-which-the-daemon-refuses-so-approved-commands-fail-where-a-daemon-runs.org`. Tests: `crates/ah-fs-snapshots-daemon/tests/elevation_authority.rs`.
 
 ---
 

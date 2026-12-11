@@ -31,6 +31,15 @@
   which is what the e2e test does (=e2e_broker_routes_approved_command_through_daemon=
   runs =echo= as the current user).
 
+  Since the elevation-authority fix (audit #362; Privileged-Daemon.md §
+  "Elevation is armed only by the daemon's own user or root"), a root
+  daemon refuses =RegisterDecisionToken= and =RunElevated= from every
+  non-root peer, so =sudo -u <self>= through a root daemon fails the same
+  way. The e2e test still passes: its daemon runs as the test user, whom
+  it serves. The fix this record needs is now only the broker's side:
+  =Backend::select= must not pick the daemon backend for a broker that is
+  neither root nor the daemon's user.
+
 * Expected
 
   Sudo-Broker.md:296-302: with the privileged daemon available, "the
