@@ -1,0 +1,42 @@
+#+TITLE: The SC15 harness has no free-disk check before it boots the cluster
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: tests/sc15-incus/run.sh (main)
+  :spec: =specs/SC15-NixOS-Incus-E2E.md= "Failure modes"
+  :severity: low
+  :kind: gap
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =main= (=tests/sc15-incus/run.sh:325-377@421bab188b=) probes Incus, runs
+  =host_prep=, and calls =bring_up_cluster=. Nothing in =run.sh=,
+  =cleanup.sh=, =substrate-readiness.sh=, =scenarios/*.sh= or =scripts/*.sh=
+  runs =df= or checks free space under =/var/lib/incus=.
+
+* Expected
+  specs/SC15-NixOS-Incus-E2E.md:162-164@421bab188b: "The harness checks
+  =df -h /var/lib/incus= and aborts with a clear message if there's not 20 GB
+  free."
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading. =grep -rn 'df ' tests/sc15-incus= finds
+  nothing. On a host with under 20 GB free in =/var/lib/incus=, =run.sh=
+  starts nine instances and fails later in an image pull or k3s start, not
+  with the promised message.
+
+* Related
+  None found. Searched issues/ for "sc15", "incus", "disk".
+
+* Confirmation
+  Not yet confirmed. A harness test that puts a stub =df= on =PATH=
+  reporting under 20 GB free for =/var/lib/incus= and asserts that =run.sh=
+  aborts with a clear message before =bring_up_cluster=; today it goes on to
+  start the instances. Control: the stub reporting more than 20 GB lets
+  =run.sh= proceed to =bring_up_cluster=, as it does today.

@@ -1,0 +1,42 @@
+#+TITLE: The in-VM fallback session id is one fixed id per VM, not the specified vm-<vm_id>-<ulid>
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-cli/src/server/in_vm_local_services.rs (InVmLocalServices::execute_agent)
+  :spec: =specs/SC8-In-VM-Recording.md= "Session-id linkage"
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  When =ExecuteAgentRequest.session_id= is absent,
+  =in_vm_local_services.rs:5635-5638@421bab188b= uses
+  =format!("vm-session-{vm_id}")=. The id has no unique part. Every such
+  launch on one VM gets the same id, so the same recordings directory
+  (=pick_recordings_dir(session_id)=) and the same upload session. The doc
+  comments at lines 233 and 432 describe this =vm-session-<vm_id>= form.
+
+* Expected
+  specs/SC8-In-VM-Recording.md:87-101@421bab188b: "The in-VM service uses a
+  session id of =vm-{vm_id}-{ulid}=" and falls back "to =vm-{vm_id}-{ulid}=
+  when unset for older clients".
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading. Either the code adds the ULID or the spec
+  documents the fixed id.
+
+* Related
+  None found. Searched issues/ for "vm-session-", "fallback session id".
+
+* Confirmation
+  Not yet confirmed. Send two =ExecuteAgent= requests without
+  =session_id= to one enrolled VM. Expected: two distinct ids, two
+  recordings. Actual (inferred): both use =vm-session-<vm_id>= and write to
+  one =events.ahr=. Control: two requests that carry distinct
+  =session_id= values get distinct recordings directories today.

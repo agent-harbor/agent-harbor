@@ -867,6 +867,8 @@ impl MitmInterceptor {
         let plaintext_recorder = match config.plaintext_artifacts.as_ref() {
             Some(resolved) => Some(Arc::new(PlaintextRecorder::new(
                 resolved.dir().to_path_buf(),
+                resolved.max_bytes(),
+                resolved.removes_recorded_exchanges(),
             )?)),
             None => None,
         };
@@ -956,6 +958,8 @@ impl MitmInterceptor {
         let plaintext_recorder = match config.plaintext_artifacts.as_ref() {
             Some(resolved) => Some(Arc::new(PlaintextRecorder::new(
                 resolved.dir().to_path_buf(),
+                resolved.max_bytes(),
+                resolved.removes_recorded_exchanges(),
             )?)),
             None => None,
         };
@@ -2058,7 +2062,10 @@ pub(crate) trait UpstreamRequestHooks: Send + Sync {
     /// Observe one finished exchange (for per-capture-session logs). `detour`
     /// is the account its last attempt was sent on when that was a detour
     /// ([`ReplayDecision::Detour`]), not the connection's own account.
-    fn record_exchange(&self, capture: &MitmCapture, detour: Option<&str>);
+    /// `login_rejected` is whether the answer passed on to the agent was the
+    /// provider refusing its login
+    /// ([`crate::notification_socket::passes_on_login_rejection`], NI-AREQ3).
+    fn record_exchange(&self, capture: &MitmCapture, detour: Option<&str>, login_rejected: bool);
 
     /// Observe one finished inference exchange with its bodies, for its usage
     /// record (`specs/LLM-Request-Capture.md` LRC-AREQ1): the remote proxy
@@ -3115,6 +3122,42 @@ fn mitm_probe_template(
     )
 }
 
+/// Publish the provider refusing the agent's login (NI-AREQ3,
+/// `specs/Session-Activity-States.md` § An expired login): `capture` is an
+/// answer the MITM passed on, and `body` as much of its body as it kept.
+/// Nothing is sent for any other answer
+/// ([`crate::notification_socket::passes_on_login_rejection`]: the
+/// provider's own `401`, not a local answer, not the organization refusal)
+/// or without a listener. Returns whether the answer was one, for the
+/// capture session's log (remote mode, [`publish_capture`]).
+fn emit_login_rejected(context: &MitmProxyContext, capture: &MitmCapture, body: &[u8]) -> bool {
+    if !crate::notification_socket::passes_on_login_rejection(
+        capture.status,
+        capture.local_answer,
+        body,
+    ) {
+        return false;
+    }
+    let Some(tx) = context.event_tx.as_ref() else {
+        return true;
+    };
+    let session_id = context.cost_capture.attribution.ah_session_id.clone().unwrap_or_default();
+    let event = crate::notification_socket::LoginRejectedData {
+        session_id: session_id.into_bytes(),
+        upstream_request_id: format!(
+            "{}{}@{}",
+            capture.origin_host, capture.path, capture.timing.request_started_at_ns
+        )
+        .into_bytes(),
+        provider_host: capture.origin_host.clone().into_bytes(),
+        received_at_ns: now_unix_nanos(),
+    };
+    if let Err(error) = crate::notification_socket::send_login_rejected_event(tx, event) {
+        tracing::warn!(%error, "Could not publish the login-rejected notification");
+    }
+    true
+}
+
 /// Publish one request's (or WebSocket turn's) absorbed-overload episode:
 /// `attempts` overloads absorbed, `waited` spent retrying. Nothing is sent
 /// for an episode without absorbed overloads or without a listener.
@@ -3380,12 +3423,17 @@ fn traffic_response_head(
 /// Hand a finished exchange to the capture channel and to the connection's
 /// upstream hooks; `detour` is the account a detoured last attempt was
 /// sent on ([`ReplayDecision::Detour`]), which the hooks log it against.
-fn publish_capture(context: &MitmProxyContext, capture: &MitmCapture, detour: Option<&str>) {
+fn publish_capture(
+    context: &MitmProxyContext,
+    capture: &MitmCapture,
+    detour: Option<&str>,
+    login_rejected: bool,
+) {
     if let Some(tx) = &context.capture_tx {
         let _ = tx.send(capture.clone());
     }
     if let Some(hooks) = &context.upstream_hooks {
-        hooks.record_exchange(capture, detour);
+        hooks.record_exchange(capture, detour, login_rejected);
     }
 }
 
@@ -4041,6 +4089,7 @@ where
     );
     emit_overload_absorbed(&context, &capture, &overload);
     emit_overload_hold(&context, &capture, &overload);
+    let login_rejected = emit_login_rejected(&context, &capture, &response_summary);
     // Account Limits Dashboard AL8: an agent's own usage call.
     record_account_usage_body(
         &context,
@@ -4049,7 +4098,7 @@ where
         &headers,
         &response_summary,
     );
-    publish_capture(&context, &capture, detour.as_deref());
+    publish_capture(&context, &capture, detour.as_deref(), login_rejected);
     publish_usage(
         &context,
         inference_endpoint,
@@ -4114,6 +4163,7 @@ where
         &capture.origin_host,
         &request_body,
     );
+    release_plaintext_exchange(&context, plaintext_exchange.as_ref()).await;
     // A cut stream was published above as the exchange it was; its traffic
     // capture is left to publish itself incomplete, and the error ends the
     // connection as it always did.
@@ -4527,6 +4577,7 @@ async fn handle_h2_request(
     );
     emit_overload_absorbed(&context, &capture, &overload);
     emit_overload_hold(&context, &capture, &overload);
+    let login_rejected = emit_login_rejected(&context, &capture, &response_summary);
     // Account Limits Dashboard AL8: an agent's own usage call.
     record_account_usage_body(
         &context,
@@ -4535,7 +4586,7 @@ async fn handle_h2_request(
         &headers,
         &response_summary,
     );
-    publish_capture(&context, &capture, detour.as_deref());
+    publish_capture(&context, &capture, detour.as_deref(), login_rejected);
     publish_usage(
         &context,
         inference_endpoint,
@@ -4601,6 +4652,7 @@ async fn handle_h2_request(
         &capture.origin_host,
         &request_body,
     );
+    release_plaintext_exchange(&context, plaintext_exchange.as_ref()).await;
     // A cut stream was published above as the exchange it was; its traffic
     // capture is left to publish itself incomplete, and the error ends the
     // connection as it always did.
@@ -5481,7 +5533,10 @@ where
         usage_headers: UsageHeaders::default(),
         local_answer: false,
     };
-    publish_capture(&context, &capture, None);
+    publish_capture(&context, &capture, None, false);
+    drop(plaintext_request_body);
+    drop(plaintext_response_body);
+    release_plaintext_exchange(&context, plaintext_exchange.as_ref()).await;
     Ok(())
 }
 
@@ -7091,24 +7146,69 @@ fn emit_rehydration_events(context: &MitmProxyContext, session_id: &str, outcome
     );
 }
 
+/// The per-exchange plaintext writer (`plaintext/<seq>.request.txt`,
+/// `.request.body`, `.response.txt`, `.response.body`).
+///
+/// Its bodies exist for one reader, the recorder's fallback, which rebuilds a
+/// session's `LlmRequest` events from them when none of its live events
+/// reached the recording (`specs/LLM-Request-Capture.md` LRC-AREQ8). So an
+/// exchange's files are removed once its events went to a connected recorder
+/// ([`release_plaintext_exchange`]), and what is left is capped
+/// ([`PlaintextCap`]): past the cap the oldest exchanges are evicted first,
+/// each eviction appended to `body-evictions.ndjson` beside `plaintext/`.
 struct PlaintextRecorder {
     dir: PathBuf,
     next_id: AtomicU64,
+    cap: Option<PlaintextCap>,
+    /// [`release_plaintext_exchange`] removes the files of an exchange whose
+    /// events went to a connected recorder.
+    remove_recorded: bool,
 }
 
+/// LRC-AREQ8's per-session cap on the bodies [`PlaintextRecorder`] keeps.
+///
+/// The directory is measured by listing it, so the files the release removed
+/// and the responses written since are counted as they are on disk. A listing
+/// per request would cost a directory scan per request, so the writer lists
+/// it each time another thirty-second of the cap has been written: the
+/// directory exceeds the cap by at most that much, plus the responses
+/// written since the last listing.
+struct PlaintextCap {
+    max_bytes: u64,
+    /// Bytes written since the directory was last measured.
+    unmeasured: std::sync::Mutex<u64>,
+    /// `body-evictions.ndjson`: one line per evicted exchange.
+    eviction_log: PathBuf,
+}
+
+/// The file name of [`PlaintextCap::eviction_log`], beside `plaintext/`.
+pub const BODY_EVICTIONS_FILE: &str = "body-evictions.ndjson";
+
 struct PlaintextExchange {
+    id: u64,
+    request_head_path: PathBuf,
     request_body_path: PathBuf,
     response_head_path: PathBuf,
     response_body_path: PathBuf,
 }
 
 impl PlaintextRecorder {
-    fn new(dir: PathBuf) -> Result<Self> {
+    fn new(dir: PathBuf, max_bytes: Option<u64>, remove_recorded: bool) -> Result<Self> {
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("create plaintext capture directory {}", dir.display()))?;
+        let eviction_log = dir
+            .parent()
+            .map(|parent| parent.join(BODY_EVICTIONS_FILE))
+            .unwrap_or_else(|| dir.join(BODY_EVICTIONS_FILE));
         Ok(Self {
             dir,
             next_id: AtomicU64::new(1),
+            cap: max_bytes.map(|max_bytes| PlaintextCap {
+                max_bytes,
+                unmeasured: std::sync::Mutex::new(0),
+                eviction_log,
+            }),
+            remove_recorded,
         })
     }
 
@@ -7140,6 +7240,7 @@ impl PlaintextRecorder {
             request_head.push_str("\r\n");
         }
         request_head.push_str("\r\n");
+        let written = (request_head.len() + body.len()) as u64;
 
         tokio::fs::write(&request_head_path, request_head).await.with_context(|| {
             format!(
@@ -7153,16 +7254,178 @@ impl PlaintextRecorder {
                 request_body_path.display()
             )
         })?;
+        self.enforce_cap(id, written).await;
 
         Ok(PlaintextExchange {
+            id,
+            request_head_path,
             request_body_path,
             response_head_path,
             response_body_path,
         })
     }
+
+    /// Count `written` bytes of exchange `current` and, each time another
+    /// thirty-second of the cap has been written, measure the directory and
+    /// evict the oldest exchanges before `current` until it is within the cap
+    /// ([`PlaintextCap`]). Failures are logged: the cap never fails a request.
+    async fn enforce_cap(&self, current: u64, written: u64) {
+        let Some(cap) = self.cap.as_ref() else {
+            return;
+        };
+        {
+            let mut unmeasured = cap.unmeasured.lock().unwrap_or_else(|p| p.into_inner());
+            *unmeasured = unmeasured.saturating_add(written);
+            if *unmeasured < (cap.max_bytes / 32).max(1) {
+                return;
+            }
+            *unmeasured = 0;
+        }
+        let dir = self.dir.clone();
+        let log = cap.eviction_log.clone();
+        let max_bytes = cap.max_bytes;
+        let measured = tokio::task::spawn_blocking(move || {
+            evict_oldest_exchanges(&dir, max_bytes, current, &log)
+        })
+        .await;
+        if let Err(error) = measured {
+            tracing::warn!(%error, "the plaintext capture cap could not be enforced");
+        }
+    }
+}
+
+/// The exchange id a `plaintext/` file belongs to: the leading digits of
+/// `<seq>.request.body` and its siblings.
+fn plaintext_exchange_id(name: &str) -> Option<u64> {
+    let (seq, rest) = name.split_once('.')?;
+    if rest.is_empty() || seq.is_empty() || !seq.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    seq.parse().ok()
+}
+
+/// LRC-AREQ8: measure `dir` and, while it holds more than `max_bytes`, remove
+/// the oldest exchange before `current`, appending
+/// `{"outcome":"body_evicted","seq":N,"bytes":B,"at_ms":T}` to `log` for each.
+/// Returns the evicted ids.
+fn evict_oldest_exchanges(dir: &Path, max_bytes: u64, current: u64, log: &Path) -> Vec<u64> {
+    let mut sizes: std::collections::BTreeMap<u64, (u64, Vec<PathBuf>)> =
+        std::collections::BTreeMap::new();
+    let mut total = 0u64;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::warn!(dir = %dir.display(), %error, "cannot measure the plaintext capture");
+            return Vec::new();
+        }
+    };
+    for entry in entries.flatten() {
+        let Some(id) = entry.file_name().to_str().and_then(plaintext_exchange_id) else {
+            continue;
+        };
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        total = total.saturating_add(meta.len());
+        let slot = sizes.entry(id).or_default();
+        slot.0 = slot.0.saturating_add(meta.len());
+        slot.1.push(entry.path());
+    }
+    let mut evicted = Vec::new();
+    let mut lines = String::new();
+    for (id, (bytes, files)) in sizes {
+        if total <= max_bytes || id >= current {
+            break;
+        }
+        for file in &files {
+            if let Err(error) = std::fs::remove_file(file) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(file = %file.display(), %error, "cannot evict a plaintext body");
+                }
+            }
+        }
+        total = total.saturating_sub(bytes);
+        evicted.push(id);
+        lines.push_str(&format!(
+            "{{\"outcome\":\"body_evicted\",\"seq\":{id},\"bytes\":{bytes},\"at_ms\":{}}}\n",
+            Utc::now().timestamp_millis()
+        ));
+    }
+    if !evicted.is_empty() {
+        tracing::info!(
+            dir = %dir.display(),
+            count = evicted.len(),
+            first = evicted.first().copied().unwrap_or_default(),
+            last = evicted.last().copied().unwrap_or_default(),
+            max_bytes,
+            "evicted the oldest plaintext capture bodies past the session's cap"
+        );
+        let appended = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, lines.as_bytes()));
+        if let Err(error) = appended {
+            tracing::warn!(log = %log.display(), %error, "cannot log the evicted plaintext bodies");
+        }
+    }
+    evicted
+}
+
+/// LRC-AREQ8: remove an exchange's `plaintext/` files once its events went to
+/// a connected recorder, when the writer was asked to
+/// (`PlaintextArtifactDir::removing_recorded_exchanges`, which the capture
+/// wrapper does). A connected recorder is a subscriber of the notification
+/// channel: each recorder connection, inbound or to its sink, subscribes. The recorder's fallback reads these files only for a
+/// session none of whose live events reached the recording, so a session
+/// whose recorder is attached never needs them; a session without one keeps
+/// them, within the cap, for the fallback.
+async fn release_plaintext_exchange(
+    context: &MitmProxyContext,
+    exchange: Option<&PlaintextExchange>,
+) {
+    let Some(exchange) = exchange else {
+        return;
+    };
+    if !context
+        .plaintext_recorder
+        .as_ref()
+        .is_some_and(|recorder| recorder.remove_recorded)
+    {
+        return;
+    }
+    if context.event_tx.as_ref().is_none_or(|tx| tx.receiver_count() == 0) {
+        return;
+    }
+    exchange.remove().await;
 }
 
 impl PlaintextExchange {
+    /// Remove the exchange's files. One that is missing (never written, or
+    /// already evicted) is not an error; another failure is logged.
+    async fn remove(&self) {
+        for path in [
+            &self.request_head_path,
+            &self.request_body_path,
+            &self.response_head_path,
+            &self.response_body_path,
+        ] {
+            if let Err(error) = tokio::fs::remove_file(path).await {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        seq = self.id,
+                        file = %path.display(),
+                        %error,
+                        "cannot remove a recorded plaintext body"
+                    );
+                }
+            }
+        }
+    }
+
     async fn begin_request_body_append(&self) -> Result<tokio::fs::File> {
         tokio::fs::OpenOptions::new()
             .create(true)
@@ -8238,7 +8501,9 @@ async fn warm_feed_turn(
         usage_headers: UsageHeaders::keep(&agent_headers, &owned_header_pairs(&answer_headers)),
         local_answer: false,
     };
-    publish_capture(context, &capture, detour.as_deref());
+    // A refused WebSocket upgrade reaches the agent as the MITM's own `502`,
+    // never as the provider's `401`.
+    publish_capture(context, &capture, detour.as_deref(), false);
     publish_usage(context, true, &capture, &body, &answer, detour.as_deref());
     if let Some(gate) = context.spend_gate.as_ref() {
         let dialect = ah_llm_cost::UsageDialect::from_path(&capture.path);
@@ -12827,7 +13092,13 @@ mod tests {
             Box::pin(async {})
         }
 
-        fn record_exchange(&self, _capture: &MitmCapture, _detour: Option<&str>) {}
+        fn record_exchange(
+            &self,
+            _capture: &MitmCapture,
+            _detour: Option<&str>,
+            _login_rejected: bool,
+        ) {
+        }
 
         fn record_usage(
             &self,

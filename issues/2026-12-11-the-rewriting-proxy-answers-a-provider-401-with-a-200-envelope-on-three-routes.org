@@ -1,0 +1,40 @@
+#+TITLE: The rewriting proxy answers a provider 401 with a 200 envelope on three routes
+#+DATE: 2026-12-11
+#+STATUS: open
+
+* Observed
+
+The request-rewriting proxy (=llm-api-proxy proxy=) answers every error of
+=LlmApiProxy::proxy_request= on three routes with HTTP =200= and its own JSON
+envelope, =internal_error= "Proxy error: …":
+
+- Anthropic messages, =handle_anthropic_messages= (crates/llm-api-proxy/src/main.rs);
+- OpenAI chat completions (the handler around the =/v1/chat/completions= route);
+- Gemini, =handle_gemini=.
+
+That includes =Error::Provider= with the provider's own status, such as a
+=401= for an expired login. The Responses handlers instead pass a provider
+error on unchanged (=provider_error_passthrough=,
+=wrapped_websocket_error_event=), as specs/Halt-Discovery.md § "Provider
+overload absorption" requires for the code the agent classifies the answer by.
+
+* Why it matters
+
+An agent behind these three routes never reads the provider's =401=: Claude
+Code, for one, writes no =authentication_failed= line, so the transcript half
+of the expired-login detector (specs/Session-Activity-States.md § An expired
+login) cannot see the expiry, and the agent cannot react to it (=/login=).
+Since the login_expired slice 3a the proxy also sends the recorder a
+=LoginRejected= notice for these routes, so the session still parks as
+=login_expired=; what is lost is the agent's own handling of the status.
+
+* Expected
+
+The provider's own error status and body reach the agent on every route, as on
+the Responses routes. Not specified: whether the three routes' envelope was
+deliberate for some client; to be decided by the proxy's owner.
+
+* Found by
+
+needs-input@agent-upgrades, mapping the provider-401 pass-on points for
+NI-AREQ3 (asked by fm-mgr, 2026-12-10).

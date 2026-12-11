@@ -1,0 +1,44 @@
+#+TITLE: An abandoned ah ask login request is never withdrawn and, having no expiry, stays Pending forever
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-rest-server/src/handlers/login.rs=, =crates/ah-cli/src/login_acquisition/gateway.rs=
+  :severity: medium
+  :classification: MISSING
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  The server keeps no record of when the requester last polled
+  (=get_login_request=, handlers/login.rs:1013-1028@0abed1535a, is a plain read), and no
+  sweep withdraws on a lapse (=rg -n 'requester.*(lapse|death|died|heartbeat)' crates/ah-rest-server/src crates/ah-cli/src=
+  → no hits; the only sweeps are the idle-surface reap :699-722 and =expires_at=
+  expiry :752-800). The =ah ask= gateway raises without =expiresAt=
+  (gateway.rs:54-60) and does not withdraw on Ctrl-C or exit.
+
+* Expected
+
+  specs/Interactive-Login-Requests.md:171 (=Withdrawn=: the requester died) and
+  decision 8 (:354-358): the request transitions to =Withdrawn= on requester death,
+  i.e. when the long-poll/heartbeat lapses, or on explicit cancel.
+
+* Evidence
+
+  Code reading at 0abed1535a, re-checked at 455b516656, unchanged (code read, not run).
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: run =ah ask --service gemini= with an
+  expired profile and press Ctrl-C, then, after the long-poll lapse,
+  =GET /api/v1/login-requests?status=pending= should no longer list the request and its
+  status should be =Withdrawn=. Today it is still listed hours later. As a test in
+  =crates/ah-rest-server/tests=: raise a request, stop polling it, advance the clock past
+  the lapse and assert =Withdrawn=. Control: a request raised with an =expiresAt= is moved
+  out of =Pending= by the existing =expires_at= sweep.

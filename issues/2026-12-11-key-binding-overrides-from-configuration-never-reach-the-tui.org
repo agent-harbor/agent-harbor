@@ -1,0 +1,113 @@
+#+TITLE: Key binding overrides from configuration never reach the TUI: no section is read, and the shortcuts the Settings dialog saves are lost at the next start
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 56b0a9b1b
+  :area: crates/ah-tui/src/settings.rs (=Settings::from_config=, =KeymapConfig=), crates/ah-tui/src/tui_config.rs (=TuiKeymapConfig=), crates/ah-tui/src/view_model/settings_dialog.rs (Keyboard Shortcuts tab), specs/TUI-Keyboard-Shortcuts.md, specs/Configuration.md
+  :spec: specs/TUI-Keyboard-Shortcuts.md § Text Area Shortcuts; specs/ah-agent-record.md LRK-AREQ2, LRK-AREQ9; specs/Configuration.md § "[general] / TUI keys and [keymap]"
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  Every view takes its keys from =Settings::keymap()=, and every =Settings= a
+  TUI process builds carries the built-in defaults only:
+
+  - =Settings::default()= sets =keymap: Some(KeymapConfig::default())=
+    (=crates/ah-tui/src/settings.rs:3022@56b0a9b1b=). =Settings::from_config()=
+    (=settings.rs:3062-3274@56b0a9b1b=), which =ah tui=, the viewer, the replay
+    viewer and the inline prompt call, reads =default-agents=, =agents=,
+    =default-split-mode=, the autocomplete keys, =[session-viewer]=,
+    =[editor]=, =[agent]=, =output-format=, =agent-ui-style=, =sandbox=,
+    =record-output= and =[tui.status-bar]=. It reads no key binding from any
+    section. =KeymapConfig= has no =Deserialize=; its only producers are
+    =KeymapConfig::default()= and the Settings dialog's in-memory edit.
+  - The CLI's =Config= flattens =TuiConfig= at the root
+    (=crates/ah-cli/src/config.rs:45-47@56b0a9b1b=), so a root =[keymap]= table
+    deserializes into =TuiConfig::keymap: Option<TuiKeymapConfig>=
+    (=crates/ah-tui/src/tui_config.rs:37=, =:66-170=). Nothing reads that field:
+    =rg 'TuiKeymapConfig|tui_config\.keymap|\.tui\.keymap' crates= finds only
+    its declaration.
+  - The Settings dialog's Keyboard Shortcuts tab (five operations,
+    =keyboard_operations_for_tab=, =settings_dialog.rs:989-1001=) applies an
+    edit to the running process (=settings_dialog.rs:1381-1430=) and saves it
+    as =keyboard.<operation>= (=settings_dialog.rs:1705-1712@56b0a9b1b=; the doc
+    comment at =:1003-1007= says "in the =[keyboard]= TOML section"). Nothing
+    reads =keyboard= at start, so a shortcut changed there works until the TUI
+    exits and is gone after the next start.
+
+  Three code comments describe the overrides as honoured: =replay.rs:280=
+  ("the user's =tui.status-bar= settings and =[tui.keymap]=, the leader's
+  binding among them"), =viewer.rs:765-766= and =viewer.rs:1258=.
+
+  The specs also disagree on the section: TUI-Keyboard-Shortcuts.md and
+  ah-agent-record.md name =[tui.keymap]= (which the schema rejects, see the
+  related issue), Configuration.md names a root =[keymap]=, and the dialog
+  writes =[keyboard]=.
+
+* Expected
+
+  =specs/TUI-Keyboard-Shortcuts.md:31-32@56b0a9b1b=: "The user can override any
+  of the default key bindings through configuration variables listed below. All
+  such variables are in under the "[tui.keymap]" section."
+
+  =specs/ah-agent-record.md:742@56b0a9b1b= (LRK-AREQ2): =keys:ah-leader= is a
+  "config variable =ah-leader= under =[tui.keymap]=, like every other =keys:*=
+  binding"; =:977= (LRK-AREQ9): the replay viewer reads "=keys:ah-leader=, with
+  the user's =[tui.keymap]= overrides".
+
+  =specs/Agent-Activity-TUI-PRD.md:550@56b0a9b1b=: "Key labels are sourced from
+  the live keymap so user overrides are reflected."
+
+  =specs/Configuration.md:4864-4870@56b0a9b1b=: "=[keymap]= is a table of
+  editor/TUI action → key-chord bindings (=TuiKeymapConfig=, =tui_config.rs=),
+  plus =keymap.meta-key=."
+
+* Evidence
+
+  Found by reading code at 56b0a9b1b; nothing was run. Inferred from code, not
+  measured.
+
+  - Read =Settings::from_config= end to end and =KeymapConfig= (=settings.rs=).
+  - =rg -n 'keymap' crates/ah-cli/src/tui.rs crates/ah-tui/src/dashboard_loop.rs
+    crates/ah-tui/src/viewer.rs crates/ah-tui/src/replay.rs= finds only the
+    doc comments quoted above and =settings.keymap()= reads.
+  - =rg -n '"keyboard' crates/ah-tui/src crates/ah-cli/src crates/ah-config-types/src=
+    finds the dialog's writer and its test only.
+  - Searched for the place this might be done under another name
+    (=KeyMatcher= parsing callers, =get("keymap")=, =get("keyboard")=,
+    =Settings { keymap: ...}= constructions): none outside the dialog.
+
+* Suggested direction
+
+  Pick one section in the specs (=[tui.keymap]= or =[keymap]=), admit it in the
+  schema, parse it in =Settings::from_config= into =KeymapConfig= (the dialog's
+  =KeyBinding::to_matcher= already converts a chord string), and make the
+  dialog write the same section. Until then the comments in =replay.rs= and
+  =viewer.rs= overstate what is read.
+
+* Related
+
+  - issues/2026-12-11-a-tui-keymap-table-fails-the-configuration-schema-so-the-whole-file-it-is-in-is-not-loaded.org (the spec's section drops the whole file)
+  - specs/Configuration.md § "[general] / TUI keys and [keymap]"
+  - specs/TUI-Keyboard-Shortcuts.md § Configuration Variable Mapping (=tui.keymap.meta-key=)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  What would demonstrate it: an =ah-tui= integration test (under
+  =crates/ah-tui/tests/=) that points the configuration discovery at a
+  temporary user file binding =draft-new-task= to =Ctrl+T=, once under a root
+  =[keymap]= table and once under =[keyboard]= (the dialog's output), calls
+  =Settings::from_config()=, and asserts that
+  =settings.keymap().matches(KeyboardOperation::DraftNewTask, Ctrl+T)= is true.
+  Today both cases are false and =Ctrl+N= still matches. A second assertion
+  saves the same edit through =SettingsDialogState::save_to_scope=, reloads
+  with =Settings::from_config()=, and expects the edit to survive. Control: the
+  same test with no user file asserts that =Ctrl+N= matches =DraftNewTask=, so
+  the probe reads the keymap =Settings= builds. Platform independent.

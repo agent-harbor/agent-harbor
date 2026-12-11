@@ -1,0 +1,61 @@
+#+TITLE: A drive link's max_drivers cap is filled by approved suggesters and by drivers of other links
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/handlers/sharing.rs (enforce_max_drivers)
+  :spec: =specs/Session-Sharing.md= "Token record", "Concurrency and turn-taking"
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  =enforce_max_drivers= counts every roster entry that is a =Collaborator=,
+  not =Left=, =Trusted=, and not the joiner
+  (=crates/ah-rest-server/src/handlers/sharing.rs:960-985@56b0a9b1b7=).
+  It does not look at which grant the entry came through or whether it is a
+  driver:
+  - An approved suggester is such an entry. A share-token suggester is
+    recorded with =kind: ParticipantKind::Collaborator=
+    (=crates/ah-rest-server/src/handlers/suggestions.rs:353-357@56b0a9b1b7=);
+    on approval it is rebuilt with =elevated= trust =Trusted=
+    (=suggester_participant=, =suggestions.rs:160-178@56b0a9b1b7=) and
+    written to the roster as =Joined= (=deliver_approved=,
+    =suggestions.rs:848-861@56b0a9b1b7=).
+  - Drivers who joined through another drive link of the session count too.
+  - The roster has no presence, so a driver who joined once counts until the
+    owner removes or downgrades them, connected or not.
+
+  With =max_drivers = 1= on a drive link, one approved suggestion from a
+  suggest link is enough to refuse the first real driver with "drive link is
+  at its concurrency cap (max_drivers = 1)".
+
+* Expected
+  =specs/Session-Sharing.md:336@56b0a9b1b7= ("Token record"): =max_drivers
+  int? // concurrency cap for drive links=, a field of one grant.
+  =specs/Session-Sharing.md:475-476@56b0a9b1b7= ("Concurrency and
+  turn-taking"): "The share carries an optional =max_drivers= cap." The cap
+  bounds the drivers of that share.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  - Searched =issues/= for =max_drivers=, "concurrency cap" and the
+    cross-session ledger; no record.
+
+* Confirmation
+  Not yet confirmed. Test idea, as an =ah-rest-server= integration test:
+  mint a =suggest= link and a =drive=
+  link with =maxDrivers: 1=. Carol submits a suggestion through the suggest
+  link and the owner approves it. Bob then calls =POST
+  /api/v1/shared/{id}/join?st=<drive token>=. Expected: Bob joins (no driver
+  of that link yet). Actual: =403= "drive link is at its concurrency cap".
+  Control: without Carol's approved suggestion Bob joins, and a second driver
+  through the same drive link is then refused, so the cap itself works and the
+  test fails only because of the entries from outside the link.

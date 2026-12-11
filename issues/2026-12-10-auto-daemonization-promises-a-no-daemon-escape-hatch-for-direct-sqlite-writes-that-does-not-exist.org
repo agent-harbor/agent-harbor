@@ -1,0 +1,46 @@
+#+TITLE: Auto-Daemonization promises a --no-daemon escape hatch for writing SQLite directly; no such flag exists
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Auto-Daemonization.md, crates/ah-cli/src
+  :kind: stale
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Auto-Daemonization.md § Compatibility and migration vs ah-cli
+  :END:
+
+* Observed
+  specs/Auto-Daemonization.md § Compatibility and migration, lines 3399–3405@0abed1535a: "commands that previously
+  made direct SQLite writes now route through the daemon. … for tests and tooling that opened the SQLite file
+  directly, an explicit `--no-daemon` escape hatch is provided (errors loudly and writes to SQLite directly, in a
+  single-writer guard mode)."
+
+  =rg -n 'no_daemon' crates/ah-cli/src= finds only two flags. Neither is this escape hatch:
+  - =ah exec --no-daemon= (crates/ah-cli/src/exec_cmd.rs line 114@0abed1535a): "Run without a REST daemon" for a
+    workflow =--dry-run=.
+  - =ah agent sudo='s =--no-sudo-daemon= (crates/ah-cli/src/agent/sudo.rs line 49@0abed1535a).
+  No global flag exists, and nothing provides a "single-writer guard mode". What was built instead is an automatic
+  fallback. The same spec, § Work that runs once per host (lines 3249–3252@0abed1535a), says wrappers and proxies
+  "write the file themselves only when no daemon answers, or when an older daemon declines as version skew".
+
+* Expected
+  Either the flag as specified, or a Compatibility bullet that describes the automatic fallback.
+
+* Evidence
+  Searched =rg -n -- '--no-daemon|no_daemon' crates/ah-cli/src specs/CLI= at 0abed1535a. The spec mentions it only at
+  line 3403. Nothing was run.
+
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Replace the bullet with the fallback rule of RA-M1b (no daemon answering, or an older one declining). Unless the
+  operator wants a forced-direct mode for tooling, the flag is unneeded.
+
+* Related
+  milestones/2026-11-25-Single-Instance-Work.milestones.org RA-M1b.
+
+* Confirmation
+  Not yet confirmed. Test idea: =ah --no-daemon session list= (or any command) in crates/ah-cli/tests/cli_doc_flag_parity.rs
+  style. Today clap rejects the flag (exit 2, "unexpected argument"). The spec expects it to be accepted. Exact exit
+  status comparison; all platforms.

@@ -1,0 +1,121 @@
+#+TITLE: WebUI-PRD still describes an SSR server that proxies the API and works without JavaScript, where the daemon serves a client-rendered bundle
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b7b7b366b
+  :area: specs/WebUI-PRD.md (§ Tech Notes, § Local Mode (--local)), crates/ah-cli/src/webui.rs, crates/ah-rest-server/src/webui_assets.rs
+  :spec: specs/WebUI-PRD.md § Tech Notes (non-binding), § Progressive Enhancement and Server-Side Rendering, § Local Mode (--local)
+  :kind: stale
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  =specs/WebUI-PRD.md= describes an architecture with a separate SSR server:
+
+  - =:4252@b7b7b366b= (Tech Notes): "*Proxy-Based Architecture*: The SSR
+    server acts as the single entry point for all requests (HTML, CSS, JS,
+    and API calls). The SSR server proxies all =/api/v1/*= requests to the
+    API server (server). This architecture enables the SSR server to
+    implement user access policies and security controls before forwarding
+    requests to the underlying API."
+  - =:4253=: "The =ah webui= command starts both the SSR server and the
+    server in-process."
+  - =:4257=: "*CRITICAL REQUIREMENT: The WebUI MUST function completely
+    without JavaScript enabled.*", and =:4281=: "Test suite MUST verify that
+    SSR HTML contains all expected content before any JavaScript executes".
+  - =:4650-4661= (Local Mode (--local)): the SSR server listens on
+    =127.0.0.1:3002=, the server runs on a separate port (=3001=), "The SSR
+    server proxies all =/api/v1/*= requests to this server", and "When
+    =--remote-server= is provided, the SSR server proxies to that external
+    server instead of starting a local one."
+
+  The shipped product has no such server:
+
+  - =ah webui= is a "Thin discover-or-spawn-then-print-URL alias. The
+    unified daemon (=ah daemon serve=) hosts the REST/SSE server; this command
+    only ensures the daemon is running"
+    (=crates/ah-cli/src/webui.rs:4-19@b7b7b366b=). Its flags are =--host=,
+    =--port=, =--open=, =--login-url= and the hidden =--gui-token=
+    (=webui.rs:35-60=); there is no =--remote-server=.
+  - The daemon serves the WebUI itself, on the API's port, as the fallback
+    of its router (=crates/ah-rest-server/src/server.rs:1400-1418=,
+    =enable_webui: true= in =crates/ah-cli/src/daemon/runtime.rs:2438=):
+    "Embeds the CSR (Client-Side Rendered) webui static files into the
+    binary ... served by the Axum router as a fallback after the =/api/v1/=
+    routes" (=crates/ah-rest-server/src/webui_assets.rs:4-9@b7b7b366b=). The
+    bundle is built by =webui/app/scripts/build-csr.sh=; its pages render in
+    the browser, so they show nothing without JavaScript.
+  - Access control is the REST server's own (tenant and data-auth
+    middleware); no layer in front of the API applies "user access policies".
+  - The SSR build lives on as a development and preview tool: the SolidStart
+    app builds server-rendered by default (=webui/app/app.config.ts:135=),
+    its dev server proxies =/api/v1= (=app.config.ts:238-258=) for the e2e
+    suites, and Pages previews use that build, while the production WebUI
+    deploy builds the CSR bundle (=just webui-build-csr=,
+    =.github/workflows/deploy-sites.yml:721-722=).
+
+  The section's heading says "Tech Notes (non-binding)"
+  (=specs/WebUI-PRD.md:4248=), but it is where the "CRITICAL REQUIREMENT"
+  and the two test "MUST"s sit, and the Local Mode section, which repeats the
+  architecture, carries no such qualifier.
+
+  The same spec states the shipped architecture elsewhere:
+  =specs/WebUI-PRD.md:2951@b7b7b366b= ("The WebUI is served at the root of the
+  daemon's or hub's address ... A path outside the reserved prefixes that
+  names no WebUI file is answered with the application"), and so does
+  =specs/Local-Mode.md= (one daemon that every client, the WebUI included,
+  talks to).
+
+* Expected
+
+  One description of how the WebUI is served. The sign-in section (=:2951=),
+  =specs/Local-Mode.md= and the code agree: the daemon (or hub) serves the
+  client-rendered bundle and the API on one port, and =ah webui= only starts
+  or finds the daemon. The Tech Notes' SSR proxy, its "MUST function
+  completely without JavaScript" and the Local Mode section's two ports and
+  =--remote-server= describe a design the project has moved past.
+
+* Evidence
+
+  Found by reading the spec and the code at b7b7b366b; nothing was run.
+
+  - =rg -n 'remote.server' crates/ah-cli/src/webui.rs= finds nothing.
+  - =webui/app/app.config.ts:134-154= keeps an SSR build mode (commented
+    adapter settings that mention the proxy), and =webui/app/README.md= still
+    lists "SSR + Client Hydration"; the bundle the daemon embeds is the CSR
+    one (=build-csr.sh=, =AH_WEBUI_DIR= in =webui_assets.rs:21-36=).
+  - =rg -il 'without javascript|ssr server|remote-server' issues/= finds no
+    record of this.
+  - An independent reader re-checked the quotes at b7b7b366b and upheld the
+    finding; its corrections (the dev and preview SSR build, the
+    "non-binding" heading) are applied here.
+
+* Suggested direction
+
+  Replace the Tech Notes' proxy and SSR bullets and the Local Mode section
+  with the daemon-served bundle as it is, or mark them as a retired design;
+  if a no-JavaScript mode is still wanted, record it as a planned
+  requirement with an owner rather than a "CRITICAL REQUIREMENT".
+
+* Related
+
+  - specs/Platform-Login-and-Credential-Sync.md § WebUI Door Gate and App-Brokered Access (the access control the proxy was to provide, planned as a server-side gate)
+  - issues/2026-11-02-two-webui-suites-fail-on-agents-since-shf-m14-the-ssr-draft-mock-lacks-fleet-launches-and-the-local-mode-nav-test-expects-hosted-only-items.org (the SSR test path)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A document defect. Expected: the PRD's Tech Notes and Local Mode describe
+  one daemon port that serves the client-rendered bundle and the API. What
+  shows the drift: run =ah webui= on a workstation and list the listening
+  ports of the processes it starts: expected from the code, one daemon port
+  that answers both =/= (the WebUI) and =/api/v1/...=, and no second
+  server. Then load =/= with JavaScript disabled: expected, an empty
+  application shell. Control: the same page with JavaScript enabled renders
+  the dashboard, so the empty shell is the missing server rendering and not
+  a failed load.

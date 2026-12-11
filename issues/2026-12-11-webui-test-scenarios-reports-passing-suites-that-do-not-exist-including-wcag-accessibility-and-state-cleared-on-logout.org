@@ -1,0 +1,115 @@
+#+TITLE: WebUI-Test-Scenarios.md reports six e2e suites as passing that do not exist, among them WCAG AA accessibility and "state cleared on logout"
+# cspell:ignore tablist
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b7b7b366b
+  :area: specs/WebUI-Test-Scenarios.md, webui/e2e-tests/tests/, webui/app/src/lib/webui-session.ts (=signOut=)
+  :spec: specs/WebUI-Test-Scenarios.md § Test Categories 3, 7-11, § Test File Organization, § Success Criteria
+  :kind: stale
+  :severity: medium
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  The document lists eleven suites under =webui/e2e-tests/tests/=
+  (=specs/WebUI-Test-Scenarios.md:365-378@b7b7b366b=) and marks most of
+  their checks ✅. Six of the files do not exist:
+
+  | Suite in the spec | Its ✅ claims | At b7b7b366b |
+  | =example.spec.ts= (SSR) | "Server fetches data from API during SSR" (=:57-58=) | absent |
+  | =task-creation.spec.ts= | "Successful submission creates session via API" (=:165-173=) | absent |
+  | =session-management.spec.ts= | "Session list displays 5 sessions (3 completed, 2 active)" (=:181-186=) | absent |
+  | =real-time-features.spec.ts= | "Automatic reconnection with exponential backoff" (=:192-200=) | only =tests/archive/real-time-features.spec.ts= (archived 2026-01-27, =12e01638bc=) |
+  | =accessibility.spec.ts= | "Validates WCAG AA compliance: ✅ ... Color contrast meets standards ✅ Focus indicators visible" (=:204-213=) | absent |
+  | =localstorage-persistence.spec.ts= | "✅ Draft tasks persist across page reloads ... ✅ State cleared on logout" (=:218-225=) | absent; =localstorage-integration.spec.ts= has no sign-out case |
+
+  § Success Criteria repeats them as met: "✅ Accessibility tests (WCAG AA
+  compliance)", "✅ LocalStorage persistence tests (draft recovery)" and
+  "✅ API contract tests (14/14 passing)" (=:389-403=), the gate "All tests
+  must pass before any milestone is considered complete" (=:391=).
+
+  The Playwright configuration still names three of them, so their projects
+  run and match nothing: =infrastructure-tests= is =testMatch:
+  '**/example.spec.ts'= (=webui/e2e-tests/playwright.config.ts:166@b7b7b366b=),
+  and =browser-tests= lists ='**/accessibility.spec.ts'= and
+  ='**/localstorage-persistence.spec.ts'= (=:184-185=).
+
+  What exists instead:
+  - No e2e test runs axe: =@axe-core/playwright= is a dependency
+    (=webui/e2e-tests/package.json:28=) and =rg -l 'AxeBuilder|checkA11y'
+    webui/e2e-tests= finds no test. The one axe run is Storybook's a11y
+    addon (=webui/app/.storybook/main.ts:49=), which reports violations
+    without failing a story (see Related).
+  - Sign-out clears nothing in the browser: =signOut= only =POST=s the hub's
+    sign-out route (=webui/app/src/lib/webui-session.ts:77-89@b7b7b366b=),
+    and the page then leaves for the sign-in page
+    (=webui/app/src/pages/sign-out/live-services.ts=). The WebUI's
+    =localStorage= and =sessionStorage= entries stay.
+  - =api-contract.spec.ts= has 15 tests and asserts no session count.
+
+  The rest of the document is behind the code too: the keyboard and
+  TOM Select checks are all "[ ]" (=:79-159=) while
+  =tom-select-components.spec.ts= (909 lines) exists, the model selector
+  is "the shared ModelsDropdown, not a Tom Select" (that file's header),
+  the footer it expects reads "Ctrl+N New Task" (=:90=, =:105=) where the
+  status bar now reads "New conversation" (TDP-AREQ21,
+  =webui/app/src/components/layout/Footer.tsx:142-143=), and Next Steps
+  still has "[ ] Implement SSR server-side data fetching" (=:410=) beside
+  a ✅ for it. The file was last changed before 2026-11-01.
+
+* Expected
+
+  =specs/WebUI-Test-Scenarios.md:9@b7b7b366b= (Testing Principles): "Every
+  requirement in the PRD must have corresponding automated test coverage";
+  =:391=: "All tests must pass before any milestone is considered
+  complete". A ✅ in this document means a test that exists and passes; a
+  suite that does not exist is "[ ]" or is removed from the list, and the
+  Success Criteria name only suites that can run.
+
+* Evidence
+
+  Found by reading the document and listing =webui/e2e-tests/tests/= at
+  b7b7b366b; nothing was run.
+
+  - =for f in ...; do test -e webui/e2e-tests/tests/$f.spec.ts; done= for the
+    eleven names of § Test File Organization: five present
+    (=build-tooling=, =api-contract=, =layout-navigation=,
+    =tom-select-components=, and =real-time-features= only under =archive/=).
+  - =rg -n -i 'logout|sign.?out' webui/e2e-tests/tests/localstorage-integration.spec.ts=:
+    no match.
+  - =rg -n 'localStorage\.(clear|removeItem)' webui/app/src webui/shared/src=:
+    no call on the sign-out path.
+
+* Suggested direction
+
+  Rewrite the document from the suites that exist (or retire it in favour
+  of =WebUI-Testing-Architecture.md= and the e2e README), and turn the
+  claims it can no longer back into open items: an axe-based accessibility
+  suite, and a decision on what sign-out removes from the browser, with its
+  test.
+
+* Related
+
+  - issues/2026-11-25-the-center-view-tablist-holds-a-menu-button-that-axe-reports-as-invalid-aria.org
+    (the a11y addon reports and the stories still pass)
+  - issues/2026-12-10-e2e-test-remaining-work-describes-test-infrastructure-that-does-not-exist.org
+    (the same kind of drift in another test plan)
+  - specs/WebUI-Task-Details-Page.md TDP-AREQ21 (the footer it describes)
+  - issues/2026-12-11-sign-out-from-the-hub-webui-over-plain-http-is-refused-and-the-session-stays-live.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  What would demonstrate it: a spec-lint check that every =*.spec.ts= named
+  in § Test File Organization exists under =webui/e2e-tests/tests/=; today it
+  reports six missing. For the logout claim, a Playwright case that sets a
+  =localStorage= key, signs out through =/auth/sign-out=, and asserts the key
+  is gone: it fails today. Platform independent.
+
+  Control: the lint passes for the five suites that exist, and in the
+  Playwright case the key survives a reload without a sign-out.

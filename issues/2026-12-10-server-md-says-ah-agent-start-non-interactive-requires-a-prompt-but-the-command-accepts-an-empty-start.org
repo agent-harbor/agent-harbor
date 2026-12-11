@@ -1,0 +1,58 @@
+#+TITLE: server.md says =ah agent start --non-interactive= requires =--prompt=, but the command accepts an empty start without one
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =crates/ah-cli/src/agent/start.rs= (=AgentStartArgs::run= prompt check), =crates/ah-cli/src/common_agent_flags.rs= (=empty_start_refusal=)
+  :spec: =specs/CLI/server.md= § ah agent start, OPTIONS line 2511, Agent Execution line 2760, Error Handling line 3020 @0abed1535a
+  :kind: stale
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =AgentStartArgs::run= (=crates/ah-cli/src/agent/start.rs:14128-14151@0abed1535a=)
+  no longer refuses =--non-interactive= without =--prompt=. It calls
+  =crate::common_agent_flags::empty_start_refusal=
+  (=crates/ah-cli/src/common_agent_flags.rs:1584-1630=), which refuses only a
+  remote (REST base URL) launch, =--no-monitoring=, or an agent with no ACP
+  flavour; otherwise the launch is an "empty start": a live session that ran
+  no turn and waits for =ah session prompt=. The code comment says the rule
+  "used to be refused outright here" and was changed on purpose, and the
+  =--non-interactive= doc comment (=start.rs:3845-3855=) documents the empty start.
+
+* Expected
+
+  =specs/CLI/server.md@0abed1535a=, § ah agent start:
+  - line 2511: "=--prompt <TEXT>= Prompt text to pass to the agent (required with --non-interactive)";
+  - line 2760: "When =--non-interactive= is specified ... The =--prompt= parameter is required in this mode.";
+  - line 3020 (Error Handling): "Validates that =--prompt= is provided when =--non-interactive= is specified".
+
+  =specs/CLI/direct-launchers.md:780-800@0abed1535a= specifies the empty start
+  for the launchers, and the code applies the same rule to =ah agent start=
+  ("so =ah agent start= and the fourteen per-agent launchers cannot come to
+  disagree"). server.md should describe the empty start and its refusals
+  instead of a required prompt.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run. First seen at
+  0abed1535a; the cited paths are unchanged since.
+
+  Inferred from code reading of =start.rs:14128-14151= and
+  =common_agent_flags.rs:1584-1630=.
+
+* Related
+
+  - =issues/2026-10-12-an-empty-start-is-specified-as-an-acp-launch-which-contradicts-unified-delivery.org= (open question about how an empty start is delivered; not this spec drift).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah agent start --agent claude --non-interactive= (no prompt) starts a
+  session that waits for =ah session prompt= instead of failing; with =--agent gemini= it is
+  refused with the "no ACP flavour" message, not "prompt required".

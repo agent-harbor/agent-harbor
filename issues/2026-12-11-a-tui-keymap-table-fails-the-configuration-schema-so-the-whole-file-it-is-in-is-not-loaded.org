@@ -1,0 +1,119 @@
+#+TITLE: A =[tui.keymap]= table, where the keyboard-shortcuts spec puts every key binding, fails the configuration schema, so the whole file it is in is not loaded
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 56b0a9b1b
+  :area: crates/ah-config-types/src/ui.rs (=TuiSection=), crates/config-core/build.rs (its mirror), crates/config-core/src/schema.rs (=SchemaRoot::tui=), crates/config-core/src/loader.rs (=parse_layer=), specs/TUI-Keyboard-Shortcuts.md
+  :spec: specs/TUI-Keyboard-Shortcuts.md § Text Area Shortcuts, § Configuration Variable Mapping (note on =tui.keymap.meta-key=), § Emacs Key Binding Conflicts; specs/ah-agent-record.md LRK-AREQ2
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  The configuration schema's =[tui]= table is closed and has one key,
+  =status-bar=. =TuiSection= (=crates/ah-config-types/src/ui.rs:108-114@56b0a9b1b=):
+
+  #+begin_example
+  #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+  pub struct TuiSection {
+      /// `[tui.status-bar]`: the session viewer's status row.
+      pub status_bar: Option<StatusBarConfig>,
+  }
+  #+end_example
+
+  =SchemaRoot= takes it as =pub tui: Option<ah_config_types::ui::TuiSection>=
+  (=crates/config-core/src/schema.rs:141@56b0a9b1b=), and the build script
+  mirrors the same closed struct (=crates/config-core/build.rs:429-438=). The
+  rendered schema agrees: =properties.tui= in
+  =specs/config.schema.expected.json= has ="additionalProperties": false= and
+  the single property =status-bar=.
+
+  A layer with a schema fault is not loaded at all. =parse_layer=
+  (=crates/config-core/src/loader.rs:183-220@56b0a9b1b=) returns =Err(faults)=
+  when =schema_faults= finds anything, and =load_file_layer= under the default
+  lenient policy records a =LayerLoadError= and returns =Ok(None)= for the file
+  (=crates/config-core/src/lib.rs:601-619@56b0a9b1b=). The strict policy
+  refuses it.
+
+  So a user file holding
+
+  #+begin_example
+  [tui.keymap]
+  draft-new-task = "Ctrl+N"
+  #+end_example
+
+  fails the =tui= schema (=keymap= is not an admitted key; the nullable
+  =[tui]= table reports the fault at its enclosing path =tui=), and every
+  other key of that file (agents, servers, credentials settings, the status-bar template)
+  stops applying with it. No schema, reader or test anywhere in =crates/=
+  knows a =tui.keymap= key (=rg 'tui\.keymap|"keymap"' crates= finds only doc
+  comments and the agent-config pass-through of Codex's own =tui.keymap=).
+
+* Expected
+
+  =specs/TUI-Keyboard-Shortcuts.md:31-32@56b0a9b1b= (§ Text Area Shortcuts):
+  "The user can override any of the default key bindings through configuration
+  variables listed below. All such variables are in under the "[tui.keymap]"
+  section."
+
+  =specs/TUI-Keyboard-Shortcuts.md:168@56b0a9b1b=: the Meta key "can be
+  overridden with the configuration option =tui.keymap.meta-key=", and
+  =:200=: "Users who prefer full Emacs-style navigation can configure custom
+  key bindings using the =tui.keymap= configuration section."
+
+  =specs/ah-agent-record.md:742@56b0a9b1b= (LRK-AREQ2): "=keys:ah-leader=
+  (config variable =ah-leader= under =[tui.keymap]=, like every other =keys:*=
+  binding)".
+
+  At the least, a documented section must not make the file it is in fail to
+  load.
+
+* Evidence
+
+  Found by reading code at 56b0a9b1b; nothing was run. Inferred from code, not
+  measured.
+
+  - Read =TuiSection= and =StatusBarConfig= (=crates/ah-config-types/src/ui.rs=),
+    =SchemaRoot= (=crates/config-core/src/schema.rs=), =parse_layer= and
+    =schema_faults= (=crates/config-core/src/loader.rs=), =load_file_layer=
+    (=crates/config-core/src/lib.rs=).
+  - Read =properties.tui= of =specs/config.schema.expected.json= with a JSON
+    parser: =additionalProperties= false, =type= =["object", "null"]=,
+    properties =["status-bar"]=.
+  - The same mechanism (an unknown key in a closed section drops the layer) is
+    what =crates/config-core/tests/status_bar_template_layer.rs= exercises for
+    =[tui.status-bar]= keys, which supports the reading.
+
+* Suggested direction
+
+  Either add =keymap= to =TuiSection= (an open table of action to chord
+  strings, plus =meta-key=) together with a reader (see the related issue on
+  overrides that never reach the TUI), or move the spec to a section the schema
+  admits. Configuration.md names a root =[keymap]= instead, so the two specs
+  have to agree first.
+
+* Related
+
+  - issues/2026-12-11-key-binding-overrides-from-configuration-never-reach-the-tui.org (nothing reads key bindings from any section)
+  - issues/2026-12-10-the-tui-credentials-default-credentials-setting-is-not-implemented-and-the-tui-schema-rejects-it.org (the same closed =[tui]= table rejects =[tui.credentials]=)
+  - issues/2026-12-10-an-invalid-agent-config-value-drops-the-whole-configuration-layer-not-just-its-agent-config-section.org (one bad key drops the whole layer)
+  - specs/Configuration.md § "[general] / TUI keys and [keymap]"
+
+* Confirmation
+
+  Not yet confirmed.
+
+  What would demonstrate it: a =config-core= integration test beside
+  =crates/config-core/tests/status_bar_template_layer.rs= that writes a user
+  file holding =editor = "vim"= and a =[tui.keymap]= table with one binding,
+  loads it with =load_all=, and asserts the spec's outcome: no entry in
+  =layer_errors= and =editor= resolved. Today it would fail with one
+  =LayerLoadError= of kind =Invalid= whose fault names =tui=, and
+  =resolved.json.get("editor")= being =None=. The same test under
+  =FileLayerPolicy::RejectInvalid= should load rather than refuse. Control: the
+  same file without the =[tui.keymap]= table loads with no layer error and
+  resolves =editor=, so the table alone drops the file. Platform independent.

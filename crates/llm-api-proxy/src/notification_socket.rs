@@ -193,6 +193,49 @@ pub enum ExpectedEventRequest {
     /// Appended last so the SSZ union indices of the earlier variants are
     /// unchanged; the recorder's copy of this enum carries the same layout.
     OverloadProbeResult(OverloadProbeResultData),
+    /// The provider refused the agent's login: the proxy passed a provider
+    /// `401` on to the agent ([`passes_on_login_rejection`];
+    /// `specs/Session-Activity-States.md` § An expired login, NI-AREQ3). The
+    /// recorder applies it to the session's activity as
+    /// `Signal::LoginRejected`, so a turn that ends after it waits on the
+    /// operator as an expired login. Sent only on a connection whose reader
+    /// declared it reads it ([`NOTIFICATION_LOGIN_REJECTED_ENV`]), because a
+    /// reader that predates it ends its connection on a frame it cannot
+    /// decode. Appended last so the SSZ union indices of the earlier variants
+    /// are unchanged; the recorder's copy of this enum carries the same
+    /// layout.
+    LoginRejected(LoginRejectedData),
+}
+
+/// A provider `401` the proxy passed on to the agent
+/// ([`ExpectedEventRequest::LoginRejected`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct LoginRejectedData {
+    /// The Agent Harbor session (UTF-8) when the proxy knows it; empty
+    /// otherwise (the recorder applies it to its own session).
+    pub session_id: Vec<u8>,
+    /// The proxy's id of the refused request (UTF-8).
+    pub upstream_request_id: Vec<u8>,
+    /// The provider host that refused the login (UTF-8).
+    pub provider_host: Vec<u8>,
+    /// When the proxy passed the refusal on (proxy clock, epoch ns).
+    pub received_at_ns: u64,
+}
+
+/// Whether an answer the proxy sends the agent is the provider refusing the
+/// agent's login (NI-AREQ3, `specs/Session-Activity-States.md` § An expired
+/// login): a `401` the provider sent (`local_answer` false: not the proxy's
+/// own `401`/`407`, nor the `401` a switch coordinator sends to make the
+/// agent re-read its login), that is not the organization refusal, which
+/// keeps its own handling (`specs/Remote-LLM-Proxy-Account-Selection.md`
+/// § The organization refusal). A request the proxy detoured to another
+/// account reaches the agent with the detour's answer, so a detour that
+/// succeeded is never one. `body` is the answer's body, or as much of it as
+/// the proxy holds.
+pub fn passes_on_login_rejection(status: u16, local_answer: bool, body: &[u8]) -> bool {
+    status == 401
+        && !local_answer
+        && !ah_credentials::account_health::is_organization_refusal(status, body)
 }
 
 /// A recorder's request to probe the provider of a held sequence
@@ -403,6 +446,14 @@ pub const NOTIFICATION_OVERLOAD_HOLD_ENV: &str = "AH_NOTIFICATION_OVERLOAD_HOLD"
 /// name.
 pub const NOTIFICATION_HOLD_REASON_ENV: &str = "AH_NOTIFICATION_HOLD_REASON";
 
+/// The environment variable a recorder exports to the command it records to
+/// declare that it reads [`ExpectedEventRequest::LoginRejected`] (NI-AREQ3):
+/// the notification endpoints it reads, as a platform path list, with the
+/// semantics of [`NOTIFICATION_USAGE_TIMING_ENV`]. The recorder's
+/// `ah_core::expected_events_client::NOTIFICATION_LOGIN_REJECTED_ENV` is the
+/// same name.
+pub const NOTIFICATION_LOGIN_REJECTED_ENV: &str = "AH_NOTIFICATION_LOGIN_REJECTED";
+
 /// Whether the reader of `endpoint` declared, in `declared` (the value of
 /// [`NOTIFICATION_USAGE_TIMING_ENV`], [`NOTIFICATION_OVERLOAD_HOLD_ENV`] or
 /// [`NOTIFICATION_HOLD_REASON_ENV`]), that it reads the frame that variable
@@ -435,6 +486,8 @@ struct ReaderDeclarations {
     overload_hold: Option<std::ffi::OsString>,
     /// [`NOTIFICATION_HOLD_REASON_ENV`].
     hold_reason: Option<std::ffi::OsString>,
+    /// [`NOTIFICATION_LOGIN_REJECTED_ENV`].
+    login_rejected: Option<std::ffi::OsString>,
 }
 
 impl ReaderDeclarations {
@@ -444,6 +497,7 @@ impl ReaderDeclarations {
             usage_timing: std::env::var_os(NOTIFICATION_USAGE_TIMING_ENV),
             overload_hold: std::env::var_os(NOTIFICATION_OVERLOAD_HOLD_ENV),
             hold_reason: std::env::var_os(NOTIFICATION_HOLD_REASON_ENV),
+            login_rejected: std::env::var_os(NOTIFICATION_LOGIN_REJECTED_ENV),
         }
     }
 
@@ -453,6 +507,7 @@ impl ReaderDeclarations {
             usage_timing: reads_usage_timing(self.usage_timing.as_deref(), endpoint),
             overload_hold: reader_declared(self.overload_hold.as_deref(), endpoint),
             hold_reason: reads_hold_reason(self.hold_reason.as_deref(), endpoint),
+            login_rejected: reader_declared(self.login_rejected.as_deref(), endpoint),
         }
     }
 }
@@ -468,6 +523,8 @@ pub(crate) struct ReaderFrames {
     /// [`ExpectedEventRequest::RateLimitAbsorbedReason`]
     /// ([`reads_hold_reason`]).
     pub(crate) hold_reason: bool,
+    /// [`ExpectedEventRequest::LoginRejected`].
+    pub(crate) login_rejected: bool,
 }
 
 /// The frames that deliver `request` to a reader: the request alone, or,
@@ -479,6 +536,9 @@ pub(crate) struct ReaderFrames {
 /// it reads it; any other gets nothing for it.
 fn frames_for(request: ExpectedEventRequest, reads: ReaderFrames) -> Vec<ExpectedEventRequest> {
     if matches!(request, ExpectedEventRequest::OverloadHold(_)) && !reads.overload_hold {
+        return Vec::new();
+    }
+    if matches!(request, ExpectedEventRequest::LoginRejected(_)) && !reads.login_rejected {
         return Vec::new();
     }
     if reads.hold_reason {
@@ -1948,6 +2008,25 @@ pub fn send_rate_limit_absorbed_event(
 ) -> Result<(), ExpectedEventSendError> {
     let request = ExpectedEventRequest::RateLimitAbsorbed(event);
     match tx.send(request) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            if tx.receiver_count() == 0 {
+                Ok(())
+            } else {
+                Err(Box::new(e))
+            }
+        }
+    }
+}
+
+/// Send one login refusal ([`ExpectedEventRequest::LoginRejected`]) through
+/// the broadcast channel. No subscriber is success, as for every
+/// notification.
+pub fn send_login_rejected_event(
+    tx: &broadcast::Sender<ExpectedEventRequest>,
+    event: LoginRejectedData,
+) -> Result<(), ExpectedEventSendError> {
+    match tx.send(ExpectedEventRequest::LoginRejected(event)) {
         Ok(_) => Ok(()),
         Err(e) => {
             if tx.receiver_count() == 0 {
@@ -3639,6 +3718,7 @@ mod usage_timing_tests {
         usage_timing: true,
         overload_hold: false,
         hold_reason: false,
+        login_rejected: false,
     };
 
     /// HD-AREQ6: an overload notice reaches only a reader that declared it
@@ -3713,6 +3793,7 @@ mod usage_timing_tests {
             usage_timing: true,
             overload_hold: false,
             hold_reason: false,
+            login_rejected: false,
         }
     }
 
@@ -3737,6 +3818,7 @@ mod usage_timing_tests {
             usage_timing: true,
             overload_hold: false,
             hold_reason: true,
+            login_rejected: false,
         };
         let frames = frames_for(overload.clone(), reads);
         assert_eq!(
@@ -3771,5 +3853,94 @@ mod usage_timing_tests {
             hold_reason_code(ah_rest_api_contract::ProxyHoldReason::Overload),
             hold_reasons::OVERLOAD
         );
+    }
+}
+
+#[cfg(test)]
+mod login_rejected_tests {
+    use super::*;
+    use ssz::{Decode, Encode};
+
+    /// NI-AREQ3: the provider refusing the agent's login is a `401` the
+    /// provider sent, passed on to the agent. Not counted: a detour that
+    /// succeeded (the agent sees its `200`), the proxy's own `401`/`407` and
+    /// the switch coordinator's `401` (local answers), the organization
+    /// refusal (on a `401` as on a `403`), and any other status.
+    #[test]
+    fn only_a_provider_401_passed_on_is_a_login_rejection() {
+        let expired = br#"{"type":"error","error":{"type":"authentication_error","message":"OAuth token has expired."}}"#;
+        assert!(passes_on_login_rejection(401, false, expired));
+        assert!(
+            passes_on_login_rejection(401, false, b""),
+            "a body the proxy did not keep"
+        );
+        assert!(
+            !passes_on_login_rejection(200, false, b"{}"),
+            "a detour that succeeded"
+        );
+        assert!(
+            !passes_on_login_rejection(401, true, expired),
+            "the proxy's own or M1' 401"
+        );
+        assert!(
+            !passes_on_login_rejection(407, true, b""),
+            "the proxy's own 407"
+        );
+        assert!(!passes_on_login_rejection(407, false, b""));
+        let refused = br#"{"type":"error","error":{"type":"permission_error","message":"Your organization has disabled Claude subscription access for Claude Code"}}"#;
+        let phrase_refused = format!(
+            r#"{{"type":"error","error":{{"type":"authentication_error","message":"{}"}}}}"#,
+            ah_credentials::account_health::ORGANIZATION_REFUSAL_PHRASE
+        );
+        assert!(
+            !passes_on_login_rejection(403, false, refused),
+            "the 403 organization refusal"
+        );
+        assert!(
+            !passes_on_login_rejection(401, false, phrase_refused.as_bytes()),
+            "the organization refusal's 401 form"
+        );
+        assert!(!passes_on_login_rejection(429, false, b""));
+        assert!(!passes_on_login_rejection(403, false, b"forbidden"));
+    }
+
+    /// The frame is appended after `OverloadProbeResult` (selector 16), and
+    /// reaches only a reader that declared it reads it.
+    #[test]
+    fn a_login_rejection_is_appended_and_reaches_only_its_readers() {
+        let data = LoginRejectedData {
+            session_id: b"sess-1".to_vec(),
+            upstream_request_id: b"req-1".to_vec(),
+            provider_host: b"api.anthropic.com".to_vec(),
+            received_at_ns: 1_796_751_856_213_000_000,
+        };
+        let request = ExpectedEventRequest::LoginRejected(data.clone());
+        let encoded = request.as_ssz_bytes();
+        let probe = ExpectedEventRequest::OverloadProbeResult(OverloadProbeResultData::default())
+            .as_ssz_bytes();
+        assert_eq!(
+            encoded[0],
+            probe[0] + 1,
+            "union selector after OverloadProbeResult"
+        );
+        assert_eq!(encoded[0], 16);
+        assert_eq!(
+            ExpectedEventRequest::from_ssz_bytes(&encoded).expect("decode"),
+            ExpectedEventRequest::LoginRejected(data)
+        );
+        let reader = ReaderFrames {
+            login_rejected: true,
+            ..ReaderFrames::default()
+        };
+        assert_eq!(frames_for(request.clone(), reader), vec![request.clone()]);
+        assert!(frames_for(request, ReaderFrames::default()).is_empty());
+
+        let endpoint = Path::new("/run/ah/notify.sock");
+        let declarations = ReaderDeclarations {
+            login_rejected: Some(std::ffi::OsString::from("/run/ah/notify.sock")),
+            ..ReaderDeclarations::default()
+        };
+        assert!(declarations.of(endpoint).login_rejected);
+        assert!(!ReaderDeclarations::default().of(endpoint).login_rejected);
     }
 }

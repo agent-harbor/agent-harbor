@@ -1,0 +1,71 @@
+#+TITLE: Packaging.md names docs/macOS-Daemon-Installation.md as the user-facing LaunchDaemon documentation, but the file has never existed
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 421bab188b
+  :area: =docs/= (missing =macOS-Daemon-Installation.md=), =electron-app/build-resources/daemons/README.md=, =electron-app/src/main/daemon-installer.ts= (="Learn More"=)
+  :spec: =specs/Packaging.md= § LaunchDaemon Installation → Implementation Files
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-7, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =docs/macOS-Daemon-Installation.md= does not exist at the tip, and
+  =git log --all -- docs/macOS-Daemon-Installation.md= finds no commit that
+  ever added it. The closest material is
+  =electron-app/build-resources/daemons/README.md= (a developer note) and
+  =docs/Installing-And-Upgrading.md= § "macOS App from the Nix Flake".
+
+  The installer prompt's "Learn More" button has nothing to open
+  (electron-app/src/main/daemon-installer.ts:240-246@421bab188:
+  =// TODO: Replace with actual documentation URL=). It only shows the dialog
+  again.
+
+* Expected
+
+  specs/Packaging.md:3496-3503@421bab188:
+
+  #+begin_example
+  | `docs/macOS-Daemon-Installation.md` | User-facing documentation |
+  #+end_example
+
+  The dialog in the same section offers =[Learn More]=.
+
+* Evidence
+
+  Inferred from reading the specifications and the code at =agents=
+  421bab188; nothing was built or run.
+
+  =git cat-file -e origin/agents:docs/macOS-Daemon-Installation.md= fails.
+
+* Suggested direction
+
+  Write the page (install, status, manual uninstall, logs, the verification
+  the installer does), and point "Learn More" at it. Otherwise drop the row
+  and name the document that covers this.
+
+* Related
+
+  - 2026-12-10-the-desktop-wizards-system-setup-step-cannot-install-the-snapshot-daemon-or-the-cli-symlink.org
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it:
+
+  - A documentation check (for example in the docs link checker,
+    =just md-links=, or a test over =specs/Packaging.md=
+    § Implementation Files) that every path in the Implementation Files
+    table exists in the tree. It fails today on
+    =docs/macOS-Daemon-Installation.md=. Control: the table's
+    =electron-app/src/main/daemon-installer.ts= row passes before and
+    after the fix.
+  - A unit test of =electron-app/src/main/daemon-installer.ts= with the
+    dialog and =shell.openExternal= mocked: choosing "Learn More" opens the
+    user-facing documentation, as the dialog in specs/Packaging.md
+    § LaunchDaemon Installation offers. Today it only shows the dialog
+    again (daemon-installer.ts:240-246). Control: choosing "Install" calls
+    the installer, before and after the fix.

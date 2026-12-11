@@ -1,0 +1,89 @@
+#+TITLE: The ACP server advertises Harbor's snapshot, branching and timeline-seek extensions, but serves none of their methods or notifications, and nothing plans them
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/ACP.extensions.md, crates/ah-rest-server/src/acp/translator.rs, crates/ah-rest-server/src/acp/transport.rs, milestones/ACP.server.status.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/ACP.extensions.md vs crates/ah-rest-server/src/acp
+  :END:
+
+* Observed
+  Spec, =specs/ACP.extensions.md= (no status marker) presents itself as "the
+  custom ACP surface we expose so IDEs can drive Harbor-specific features
+  (filesystem snapshots, time-travel branching, multi-agent orchestration,
+  timeline playback, and pipeline introspection)" (line 3@0abed1535a).
+  § "Capability Advertisement" (lines 13-48): Harbor advertises
+  =_meta["agent.harbor"].snapshots= with =supportsTimelineSeek=,
+  =supportsBranching=, =supportsFollowPlayback=, and "Clients that do
+  recognize it can call the `_ah/*` methods below". The methods include
+  =_ah/session/new= (multi-agent launch, line 197), =_ah/snapshot_create=
+  (286), =_ah/snapshot_list= (307), =_ah/branch_create= (311),
+  =harbor/branch_list=/=branch_delete= (357), =harbor/session_seek= (361), and
+  the notifications =harbor/snapshot_created=, =branch_created=,
+  =branch_updated=, =branch_deleted=, =timeline_checkpoint= (lines 473-477).
+
+  Code:
+  - =crates/ah-rest-server/src/acp/translator.rs=, =harbor_meta_caps=
+    (lines 134-153@0abed1535a), sent in the =initialize= answer (line 62),
+    advertises exactly those =snapshots= flags (plus =workspace.supportsDiffs=
+    and =pipelineIntrospection.supportsStepStreaming=), unconditionally.
+  - The gateway accepts as extension methods only =_ah/terminal/follow=,
+    =_ah/terminal/write=, =_ah/terminal/detach= (and legacy session forms)
+    (=crates/ah-rest-server/src/acp/transport.rs= lines 209-219). There is no
+    handler for any snapshot, branch, seek or =_ah/session/new= method under
+    either spelling (=rg -n '_ah/(snapshot|branch|session/new)|harbor/(snapshot|branch|session_seek)' crates --glob '*.rs'=
+    finds only the client calls in =crates/loop-driver-poc/src/acp_extensions.rs=),
+    and nothing emits the =harbor/snapshot_*=, =branch_*= or
+    =timeline_checkpoint= notifications (=rg -n 'snapshot_created|timeline_checkpoint' crates=
+    finds only the unrelated =OrchestrationKind::SnapshotCreated= in
+    =ah-domain-types= and an AgentHarborFS test, nothing in the ACP server).
+  - Planning: =milestones/ACP.server.status.md= plans the =_ah/workspace/*=
+    methods (line 598), the =_ah/tool_pipeline_*= methods (line 571) and
+    "ensuring capability negotiation gates each extension" (line 602). No
+    milestone plans the snapshot, branch, seek or multi-agent
+    =_ah/session/new= methods or their notifications
+    (=rg -n -i 'snapshot_create|branch_create|session_seek|timeline_checkpoint|_ah/session' milestones=
+    finds nothing about ACP).
+
+  An IDE that trusts the advertisement and calls =_ah/branch_create= gets a
+  method-not-found error, and waits in vain for =harbor/snapshot_created=.
+
+* Expected
+  § "Capability Advertisement": advertised extension bundles are served; or
+  the advertisement lists only what is served, and the spec marks the
+  snapshot/branch/seek surface as not built with a plan.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read
+  =specs/ACP.extensions.md=, =translator.rs= (=harbor_meta_caps= and its
+  use), =transport.rs= (extension dispatch), and the ACP status/plan files
+  (=ACP.server.status.md=, =ACP.client.status.md=, =ACP-Gaps.plan.org=,
+  =ACP-Sandbox-Integration-Gaps.plan.org=). Unchanged at the GitHub tip
+  f358c1fb7f. Searched issues (live and deleted names) for ACP capability
+  advertisement: =2026-10-11-the-acp-client-advertises-agent-capabilities-as-client-capabilities.org=
+  is a different defect (client side, wrong capability set).
+
+* Suggested direction
+  Short term: build =harbor_meta_caps= from what the gateway serves (today
+  only the terminal follow/write/detach extensions), which also delivers
+  ACP.server.status.md line 602. Then either plan the snapshot/branch
+  surface (the REST and CLI already have snapshot and branch operations to
+  mirror) or move it to a "Future" section of the spec.
+
+* Related
+  - [[file:../specs/ACP.extensions.md][ACP.extensions.md]] § "Capability Advertisement", § "Custom Methods", § "Notifications".
+  - [[file:../milestones/ACP.server.status.md][ACP.server.status.md]] (workspace and pipeline extensions planned).
+  - =2026-12-10-acp-extensions-gives-the-snapshot-and-branch-methods-two-names-ah-and-harbor.org= (this audit).
+
+* Confirmation
+  Not yet confirmed. An ACP gateway test beside
+  =crates/ah-rest-server/tests/acp_initialize.rs=: send =initialize=; if the
+  answer advertises =_meta["agent.harbor"].snapshots.supportsBranching=, call
+  =_ah/snapshot_list= and =_ah/branch_create= with a valid session and assert
+  neither answers =method_not_found= (-32601). Today the flag is advertised
+  and both answer -32601. (The same check for =workspace= and
+  =pipelineIntrospection= belongs to the planned ACP.server.status.md items.)
+  Exact error-code check; platform independent.
