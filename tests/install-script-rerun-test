@@ -104,7 +104,7 @@ expect_contains "answer n" "$out" "$prompt"
 ish_run_tty "$apt_bin" "$ubuntu" y,y dash "$bundle"
 expect_rc "answer y" 0
 expect_contains "answer y" "$out" "$prompt"
-expect_contains "answer y" "$(changes)" "sudo apt-get install -y agent-harbor tmux"
+expect_contains "answer y" "$(changes)" "sudo apt-get install -y agent-harbor-archive-keyring agent-harbor tmux"
 rm -f "${apt_bin:?}/ah" "${apt_bin:?}/oq" "${apt_bin:?}/agentharborfs-fuse"
 
 # --- installed, --yes: upgraded without asking ------------------------------
@@ -113,7 +113,7 @@ expect_rc "apt --yes" 0
 expect_lacks "apt --yes" "$out" "[y/N]"
 expect_contains "apt --yes" "$out" "Agent Harbor 0.6.16-1 is installed"
 expect_contains "apt --yes" "$(changes)" "sudo apt-get update"
-expect_contains "apt --yes" "$(changes)" "sudo apt-get install -y agent-harbor tmux"
+expect_contains "apt --yes" "$(changes)" "sudo apt-get install -y agent-harbor-archive-keyring agent-harbor tmux"
 expect_contains "apt --yes" "$calls" "RUN ah --version"
 rm -f "${apt_bin:?}/ah" "${apt_bin:?}/oq" "${apt_bin:?}/agentharborfs-fuse"
 
@@ -123,7 +123,7 @@ expect_rc "installed --dry-run" 0
 expect_no_changes "installed --dry-run"
 expect_lacks "installed --dry-run" "$out" "[y/N]"
 expect_contains "installed --dry-run" "$out" "Agent Harbor 0.6.16-1 is installed"
-expect_contains "installed --dry-run" "$out" "sudo apt-get install -y agent-harbor tmux"
+expect_contains "installed --dry-run" "$out" "sudo apt-get install -y agent-harbor-archive-keyring agent-harbor tmux"
 ISH_ENV=()
 
 # --- agent-harbor-fs alone is not an installation ----------------------------
@@ -152,8 +152,8 @@ no_removal() {
   ISH_ENV=()
   rm -f "${2:?}/ah" "${2:?}/oq" "${2:?}/agentharborfs-fuse"
 }
-no_removal "apt fs only" "$apt_bin" "$ubuntu" agent-harbor-fs "sudo apt-get install -y agent-harbor tmux"
-no_removal "dnf fs only" "$sw_dnf" "$fedora" agent-harbor-fs "sudo dnf install -y agent-harbor tmux"
+no_removal "apt fs only" "$apt_bin" "$ubuntu" agent-harbor-fs "sudo apt-get install -y agent-harbor-archive-keyring agent-harbor tmux"
+no_removal "dnf fs only" "$sw_dnf" "$fedora" agent-harbor-fs "sudo dnf install -y agent-harbor-archive-keyring agent-harbor tmux"
 no_removal "pacman fs only" "$sw_pacman" "$arch" agent-harbor-fs "sudo pacman -Syu --needed --noconfirm agent-harbor tmux"
 no_removal "apk fs only" "$sw_apk" "$alpine" agent-harbor-fs "sudo apk add --upgrade agent-harbor tmux"
 no_removal "pacman nothing installed" "$sw_pacman" "$arch" "" "sudo pacman -Syu --needed --noconfirm agent-harbor tmux"
@@ -163,11 +163,11 @@ no_removal "pacman nothing installed" "$sw_pacman" "$arch" "" "sudo pacman -Syu 
 # the old package, which ran its final-removal script. agent-harbor-cli had no
 # users (operator decision 2026-11-21), so the script neither names nor
 # removes it on any family; the package manager's conflict applies.
-for spec in "dnf|${sw_dnf}|${fedora}|sudo dnf install -y agent-harbor tmux" \
-  "yum|${sw_yum}|$(osr centos ID=centos ID_LIKE="rhel fedora")|sudo yum install -y agent-harbor tmux" \
+for spec in "dnf|${sw_dnf}|${fedora}|sudo dnf install -y agent-harbor-archive-keyring agent-harbor tmux" \
+  "yum|${sw_yum}|$(osr centos ID=centos ID_LIKE="rhel fedora")|sudo yum install -y agent-harbor-archive-keyring agent-harbor tmux" \
   "pacman|${sw_pacman}|${arch}|sudo pacman -Syu --needed --noconfirm agent-harbor tmux" \
   "apk|${sw_apk}|${alpine}|sudo apk add --upgrade agent-harbor tmux" \
-  "apt|${apt_bin}|${ubuntu}|sudo apt-get install -y agent-harbor tmux"; do
+  "apt|${apt_bin}|${ubuntu}|sudo apt-get install -y agent-harbor-archive-keyring agent-harbor tmux"; do
   IFS='|' read -r pm bin f want <<<"$spec"
   no_removal "${pm} with agent-harbor-cli" "$bin" "$f" "agent-harbor-cli agent-harbor-fs" "$want"
 done
@@ -188,14 +188,14 @@ rerun_family() { # rerun_family NAME BIN OSR QUERY
 
 dnf_bin="$(bin_for dnf dnf rpm)"
 rerun_family dnf "$dnf_bin" "$(osr fedora ID=fedora)" "Q rpm -q"
-expect_contains "dnf --yes" "$(changes)" "sudo dnf install -y agent-harbor tmux"
+expect_contains "dnf --yes" "$(changes)" "sudo dnf install -y agent-harbor-archive-keyring agent-harbor tmux"
 expect_contains "dnf --yes" "$(changes)" "sudo dnf upgrade -y agent-harbor"
-expect_order "dnf --yes" "sudo dnf install -y agent-harbor tmux" "sudo dnf upgrade -y agent-harbor"
+expect_order "dnf --yes" "sudo dnf install -y agent-harbor-archive-keyring agent-harbor tmux" "sudo dnf upgrade -y agent-harbor"
 rm -f "${dnf_bin:?}/ah" "${dnf_bin:?}/oq" "${dnf_bin:?}/agentharborfs-fuse"
 
 yum_bin="$(bin_for yum yum rpm)"
 rerun_family yum "$yum_bin" "$(osr centos ID=centos ID_LIKE="rhel fedora")" "Q rpm -q"
-expect_contains "yum --yes" "$(changes)" "sudo yum install -y agent-harbor tmux"
+expect_contains "yum --yes" "$(changes)" "sudo yum install -y agent-harbor-archive-keyring agent-harbor tmux"
 expect_contains "yum --yes" "$(changes)" "sudo yum upgrade -y agent-harbor"
 rm -f "${yum_bin:?}/ah" "${yum_bin:?}/oq" "${yum_bin:?}/agentharborfs-fuse"
 

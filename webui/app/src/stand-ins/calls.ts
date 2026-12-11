@@ -11,17 +11,21 @@
  * Never imported by production code (architecture/stand-in-imports.test.ts).
  */
 
-import type {
-  CallsServices,
-  RespondResult,
-  Ring,
-  RingEvent,
-  RingResponse,
-  Surface,
+import {
+  createRingsVM,
+  type AnsweredCall,
+  type CallsServices,
+  type RespondResult,
+  type Ring,
+  type RingEvent,
+  type RingResponse,
+  type Surface,
 } from '~/lib/voice/calls/rings';
 import type { CallEvent, CallServices, CallVerdict } from '~/lib/voice/calls/call';
 import type { VoiceCallRecord, VoiceUrgentMark } from '@agent-harbor/rest-client';
 import type { CallsPageServices } from '~/pages/calls/calls-page-vm';
+import type { CallPageServices } from '~/pages/calls/call-page-vm';
+import { createCallVM } from '~/lib/voice/calls/call';
 import { createFixtureHomeApi } from './home';
 import { createStandInWorkspaceSidebarServices } from './sidebar';
 
@@ -344,8 +348,20 @@ export const STORY_CALL_RECORDS: VoiceCallRecord[] = [
     answeredOn: 'Firefox on Linux',
     endReason: 'user_requested',
     decisions: [{ option: 'promote agents' }, { option: 'hold stable' }],
-    verdicts: [{ n: 1, state: 'to_confirm' }],
-    transcript: [],
+    verdicts: [
+      {
+        n: 1,
+        state: 'to_confirm',
+        text: '# Verdict\n\nPromote agents to dev today; hold stable until the soak ends.\n\n## Conditions and follow-ups\n\n- The release manager reruns the soak on Friday.\n',
+        confidence: { level: 'high', turns: [1] },
+      },
+    ],
+    transcript: [
+      { role: 'assistant', turn: 0, text: 'Two branches are ready. Which should I promote?' },
+      { role: 'user', turn: 1, text: 'Agents to dev today. Stable waits for the soak.' },
+      { role: 'assistant', turn: 2, text: 'Agents today, stable after the soak. Anything else?' },
+      { role: 'user', turn: 3, text: 'No, that is all.' },
+    ],
     rangAt: '2026-12-10T07:30:00Z',
     answeredAt: '2026-12-10T07:31:00Z',
     endedAt: '2026-12-10T07:43:20Z',
@@ -395,5 +411,66 @@ export function createStandInCallsPageServices(
       navigate: path => navigate(path),
       pollMs: 0,
     }),
+  };
+}
+
+/**
+ * The `/calls/{id}` page's services over the stand-ins, for stories and tests:
+ * the shell's calls (the rings that ring, and the call this tab answered, if
+ * any) and the hub's records, which `records` may change between reads. A
+ * verdict answered through them reads back decided, as the hub keeps it;
+ * `answers` collects each answer as `<callId> <n> <action>[ edited]`.
+ */
+export function createStandInCallPageServices(
+  options: {
+    rings?: Ring[];
+    /** This tab answered this ring: the shell holds its call. */
+    answered?: Ring;
+    records?: () => VoiceCallRecord[];
+    listFails?: boolean;
+    pollMs?: number;
+    answers?: string[];
+    /** Each answer is refused, as for a call the hub forgot. */
+    answerFails?: boolean;
+  } = {},
+): CallPageServices {
+  // The verdicts answered so far, by `<callId>/<n>`: their state now.
+  const decided = new Map<string, string>();
+  const withDecided = (records: VoiceCallRecord[]): VoiceCallRecord[] =>
+    records.map(record => ({
+      ...record,
+      verdicts: record.verdicts.map(verdict => {
+        const state = decided.get(`${record.callId}/${verdict.n}`);
+        return state ? { ...verdict, state } : verdict;
+      }),
+    }));
+  const rings = createRingsVM(createStandInCalls({ rings: options.rings ?? [] }).services);
+  const answered: AnsweredCall | undefined = options.answered
+    ? { ring: options.answered, callId: 'call-1', releaseMicrophone: () => undefined }
+    : undefined;
+  const call = answered
+    ? createCallVM(createStandInCall().services, {
+        callId: answered.callId,
+        title: answered.ring.title,
+        answeredAt: STORY_ANSWERED_AT,
+      })
+    : undefined;
+  return {
+    shell: { rings, answered: () => answered, call: () => call },
+    records: {
+      list: () =>
+        options.listFails
+          ? Promise.reject(new Error('the hub is unreachable'))
+          : Promise.resolve(withDecided(options.records ? options.records() : STORY_CALL_RECORDS)),
+    },
+    verdicts: {
+      answer: (callId, n, action, text) => {
+        options.answers?.push(`${callId} ${n} ${action}${text === undefined ? '' : ' edited'}`);
+        if (options.answerFails) return Promise.reject(new Error('no such call'));
+        decided.set(`${callId}/${n}`, action === 'confirm' ? 'confirmed' : 'discarded');
+        return Promise.resolve();
+      },
+    },
+    pollMs: options.pollMs ?? 3_600_000,
   };
 }

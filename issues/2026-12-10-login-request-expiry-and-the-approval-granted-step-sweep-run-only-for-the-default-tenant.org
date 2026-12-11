@@ -1,0 +1,45 @@
+#+TITLE: The login-request expiry sweep and the approval granted-step sweep run only for the default tenant, so hosted tenants' requests never expire on the timer
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-rest-server/src/handlers/login.rs= (=run_login_request_expiry_sweep_at=), =crates/ah-rest-server/src/handlers/approvals.rs= (=run_granted_step_sweep_at=)
+  :severity: medium
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =run_login_request_expiry_sweep_at= (handlers/login.rs:752-754@0abed1535a) runs under
+  =TenantContext::default()=; its doc (:748-750) says "a cross-tenant global variant is
+  a follow-up for the hosted multi-tenant deployment". =run_granted_step_sweep_at=
+  (approvals.rs:1753) also uses =TenantContext::default()=. In hosted mode (forced RLS)
+  another org's pending requests past =expires_at= are never expired or reaped by the
+  ticker.
+
+* Expected
+
+  specs/Interactive-Login-Requests.md:409-416: every =LoginRequestStore= operation,
+  expire included, runs in a transaction signed for the request's org on both
+  backends; :170 and :357-358: =Expired= after the outer bound; APR-AREQ9 (:843-852)
+  cancel windows end on time.
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged when re-checked at 455b516656 (code read, not run).
+  No issue or milestone records the follow-up the code comment names.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. Test idea, as the run that would show the expected behaviour: on PG with
+  RLS, create a login request in org B with =expiresAt= in the past and run the sweep; the
+  request is expected to become =Expired=. Today it stays =pending=. The same shape applies to
+  a granted approval step in org B and =run_granted_step_sweep_at=. A test of this kind belongs
+  in =crates/ah-rest-server/tests= on the PostgreSQL backend. Control: the same request created
+  in the default tenant is expired by the sweep, which passes today.

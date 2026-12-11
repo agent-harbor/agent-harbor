@@ -1,0 +1,130 @@
+#+TITLE: The browser automation host runs without Chromium's sandbox on every headless or GPU-less Linux host
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ b52caa772a
+  :area: crates/ah-cli/src/display_session.rs (=electron_automation_flags_for_environment= and =has_usable_gpu=), crates/ah-cli/src/cloud_coding.rs (=automation_host_command=)
+  :kind: divergence
+  :severity: medium
+  :class: security
+  :source: tm-ah-browser, threat-model audit, 2026-12-10
+  :spec: specs/Browser-Automation/Browser-Command.md § Sandboxing and safety; § From inside a sandbox
+  :END:
+
+* Observed
+
+  - =DisplaySession::electron_automation_flags=
+    (=crates/ah-cli/src/display_session.rs:424-435@b52caa772a=) calls
+    =electron_automation_flags_for_environment(self.is_nested() || !has_usable_gpu())=,
+    which pushes =--no-zygote= and =--no-sandbox= (=:438-445=). =has_usable_gpu=
+    (=:783-791=) is "any =/dev/dri/renderD*=". =is_nested= (=:357-361=) is true
+    whenever =ah= started its own compositor, that is, on every host with no
+    display.
+  - =automation_host_command= (=crates/ah-cli/src/cloud_coding.rs:2317-2319@b52caa772a=)
+    applies these flags to every Electron automation host: =ah browser=
+    per-command runs, durable instances, the daemon-hosted =internal-run=
+    (=browser.rs:2956=, =4532=; =browser_host.rs:539=), =ah ask=, and
+    login-session.
+  - Chromium's =--no-sandbox= disables the OS sandbox (namespaces, seccomp)
+    for every child process. Electron's =webPreferences.sandbox: true=
+    (=electron-app/src/main/browser-automation/script-sandbox.ts:713=) then
+    only keeps Node.js out of the renderer. It does not confine the process.
+  - The function contradicts its own neighbour's comment
+    (=display_session.rs:392-394=): "Keep Chromium sandboxed: software
+    rendering is not a valid reason to disable the renderer sandbox for
+    untrusted login/OAuth pages."
+
+  What a listed actor gains: on servers, VMs, containers and CI runners (no
+  render node), and wherever =ah= starts the nested compositor, three kinds
+  of renderer run as the operator with no OS confinement:
+  - the run-script sandbox window, running an agent's or a site pack's
+    JavaScript;
+  - every page of every visited site;
+  - for daemon-hosted runs, these renderers run outside the agent session's
+    own sandbox as well.
+
+  A malicious page, script or pack needs one renderer bug in the pinned
+  Electron (41.x, already past upstream support per
+  =issues/2026-11-18-the-app-pins-electron-41-which-upstream-no-longer-supports.org=)
+  to execute code as the operator, with every logged-in profile, the vault
+  environment and the user's files. With the sandbox on, a second,
+  sandbox-escape bug would be needed. Live on the fleet's headless Linux
+  hosts. Not on a GPU desktop with a display, and never on macOS (the flag
+  list is empty there).
+
+* Expected
+
+  - specs/Browser-Automation/Browser-Command.md:1504-1511@b52caa772a: a script
+    "runs in a **sandboxed renderer process of its own** … the host opens a
+    fresh hidden window with Chromium's sandbox on".
+  - Browser-Command.md:1541@b52caa772a: =browser.evaluate= runs code in the page,
+    "itself a sandboxed renderer with no Node.js".
+  - Browser-Command.md:1570-1573@b52caa772a: "A sandboxed renderer is a process
+    boundary that Chromium's sandbox confines". This is the stated reason the
+    script runs there and not in =node:vm=.
+  - Browser-Command.md:550@b52caa772a: the daemon's host runs "the script sandbox
+    (Chromium's own sandbox on)".
+  - =script-sandbox.ts:22=: "Chromium's OS-level sandbox confines the process
+    itself".
+
+* Evidence
+
+  Found by reading code at b52caa772a; nothing was run. Electron's behaviour
+  under =--no-sandbox= is reasoned from its documentation. Confirmed by a
+  second, independent reader at the same sha.
+
+  Read:
+  - crates/ah-cli/src/display_session.rs:357-445, 783-791.
+  - crates/ah-cli/src/cloud_coding.rs:2295-2350.
+  - electron-app/src/main/browser-automation/script-sandbox.ts:1-30, 700-720.
+  - Not covered by issues/2026-11-16-the-voice-browser-runs-provider-pages-without-chromiums-sandbox-because-its-fake-microphone-reads-nothing-inside-it.org,
+    which concerns the Playwright real-Chromium launches (=chromiumSandbox=
+    unset), not the Electron host's own switches.
+
+  At the current origin/agents (021fbcf905) no commit after b52caa772a
+  touches =display_session.rs=; the bypass is unchanged
+  (=display_session.rs:428-429@021fbcf905= and =:438-445@021fbcf905=), and
+  the unit test =electron_automation_flags_pair_no_zygote_with_no_sandbox=
+  (=:862-867@021fbcf905=) asserts that =--no-sandbox= is present.
+
+* Suggested direction
+
+  Find out why the zygote bypass was needed (the 2026-07-15 commit
+  36dc244c1f9 says Electron's startup hangs before =app.whenReady()=). Fix
+  that cause instead of dropping the sandbox. Candidates: a usable
+  =chrome-sandbox= (setuid helper, or user namespaces enabled), or
+  =--disable-gpu-sandbox= only for the GPU process. If a host truly cannot
+  sandbox, refuse to drive a profile there (or require an explicit,
+  operator-set opt-in that =ah browser doctor= reports), rather than
+  silently running untrusted pages unconfined.
+
+* Related
+
+  - =issues/2026-11-18-the-app-pins-electron-41-which-upstream-no-longer-supports.org=
+    (the renderer this exposure rests on).
+  - =issues/2026-11-16-the-voice-browser-runs-provider-pages-without-chromiums-sandbox-because-its-fake-microphone-reads-nothing-inside-it.org=
+    (the same class in the real-Chromium launches).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - A unit test in =crates/ah-cli/src/display_session.rs= asserts that
+    =electron_automation_flags_for_environment(true)= (no render node, or a
+    nested compositor) contains neither =--no-sandbox= nor =--no-zygote=.
+    Today it contains both, and the existing test
+    =electron_automation_flags_pair_no_zygote_with_no_sandbox= asserts that
+    they are there; it is replaced by this one.
+  - An integration test in =crates/ah-cli/tests/= (beside
+    =browser_script_sandbox.rs=), run on Linux without =/dev/dri/renderD*=,
+    starts an automation host (=ah browser instance new= on a fixture
+    profile) and asserts that no Electron process carries =--no-sandbox= and
+    that a renderer's =/proc/<pid>/status= shows =Seccomp: 2= and that the
+    renderer is in its own user and PID namespaces. Today the processes carry
+    =--no-sandbox= and the renderer shows =Seccomp: 0=.
+
+  Control: on a host with a render node and a display, the flags and the
+  renderer's confinement are the same as today. Exact comparison of the
+  flags. Linux only; macOS has an empty flag list.

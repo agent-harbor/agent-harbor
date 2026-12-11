@@ -1,0 +1,49 @@
+#+TITLE: ah browser instance info does not report the time remaining before the idle reap, and ah desktop session info reports it only in --json
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-cli/src/browser.rs, crates/ah-cli/src/use_cmd/desktop/session.rs
+  :kind: divergence
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Automation-Session-Lifecycle.md vs ah browser / ah desktop info
+  :END:
+
+* Observed
+  =specs/Automation-Session-Lifecycle.md= § "Defaults and overrides" (line 99@0abed1535a):
+  "=<kind> <entity> info <ID>= returns the configured timeout and the time remaining before the
+  next reap-check fires."
+
+  =InfoInstanceArgs::run= (=crates/ah-cli/src/browser.rs:944-979@0abed1535a=) prints
+  =Idle: <idle_timeout_seconds>s= in text mode and, with =--json=, the =Entity= fields plus
+  =current_url=, =loaded_state=, =cookies_count=, =mode=, =headed= (=entity_json_with_url=,
+  =browser.rs:4202-4229=): no remaining time in either form.
+
+  =InfoSessionArgs::run= (=crates/ah-cli/src/use_cmd/desktop/session.rs:1092-1121@0abed1535a=)
+  includes =idle_seconds_remaining= in =--json= (=entity_json=, =session.rs:2195-2218=) but its
+  text output prints only =Idle: <n>s=.
+
+* Expected
+  Both =info= commands report the configured timeout and the time remaining before reaping, in
+  text and JSON alike (=null= / "disabled" when the timeout is 0).
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read both =info= handlers and their JSON
+  builders.
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Move =seconds_until_reap= (=session.rs=) next to =IdleClock= in =ah-automation-sessions= and use
+  it from both commands; note a paused entity (idle-pause marker held) reports no countdown.
+
+* Related
+  None.
+
+* Confirmation
+  Not yet confirmed. Test idea (=crates/ah-cli/tests/browser_instance.rs=, Linux, local script
+  backend): create an instance with =--idle-timeout 600=, run =ah browser instance info <id>
+  --json=, assert an =idle_seconds_remaining= field exists and is in (0, 600] (range comparison);
+  run the text form and assert a "remaining" line is present. Same for
+  =ah desktop session info= text output in =crates/ah-cli/tests/desktop_session.rs=. Expected to
+  fail at 0abed1535a for the browser JSON and both text forms.

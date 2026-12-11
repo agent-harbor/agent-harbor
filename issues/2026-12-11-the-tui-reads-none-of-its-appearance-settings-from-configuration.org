@@ -1,0 +1,112 @@
+#+TITLE: The TUI reads none of its appearance settings from configuration: font style, activity rows and dialog style stay at their defaults, and what the Settings dialog saves for them is lost at the next start
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 56b0a9b1b
+  :area: crates/ah-tui/src/settings.rs (=Settings=, =Settings::from_config=), crates/ah-tui/src/tui_config.rs (=TuiConfig=), crates/ah-tui/src/view_model/settings_dialog.rs (=owned_edits=, =load_from_settings=), crates/ah-tui/src/view_model/agents_selector_model.rs (delivery indicators)
+  :spec: specs/TUI-PRD.md § Task States and Card Layouts, § Activity Display for Active Tasks, § Settings Dialog, § Configuration Option (selection dialog style), § Symbol selection logic
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  The values the views use come from =Settings=, and three of them never come
+  from configuration:
+
+  - =Settings::default()= sets =active_sessions_activity_rows: Some(3)=,
+    =font_style: Some(FontStyle::Unicode)= and
+    =selection_dialog_style: Some(SelectionDialogStyle::Default)=
+    (=crates/ah-tui/src/settings.rs:3016-3018@56b0a9b1b=), and
+    =Settings::from_config()= (=settings.rs:3062-3274=) assigns none of them.
+    The accessors =activity_rows()=, =font_style()= and
+    =selection_dialog_style()= (=settings.rs:3296-3308=) therefore always
+    return 3, Unicode and =Default=.
+  - =TuiConfig= has =tui-font-style=, =active-sessions-activity-rows=,
+    =selection-dialog-style= and =activity-lines-count=
+    (=crates/ah-tui/src/tui_config.rs:21-28=, =:43=), and the CLI parses them
+    into =Config::tui= (=crates/ah-cli/src/config.rs:45-47=), but nothing copies
+    them into =Settings=: =rg 'tui_font_style|active_sessions_activity_rows|selection_dialog_style|activity_lines_count'=
+    finds only the declarations, the =Settings= accessors and the dialog.
+  - The Settings dialog's General tab saves =general.font-style= (as
+    =nerd-font=), =general.activity-lines=, =general.card-height= and
+    =general.dialog-style= (=settings_dialog.rs:1603-1648@56b0a9b1b=), which load
+    as the root keys =font-style=, =activity-lines=, =card-height= and
+    =dialog-style=. No code reads those keys. The dialog's loader says so:
+    "they do not yet have direct representations in Settings"
+    (=settings_dialog.rs:813-817=). A change made there applies to the
+    running TUI and is back to the default after a restart.
+  - =font_style()= has no caller outside the dialog, so no symbol ever follows
+    the font style. The delivery indicators are always the Unicode glyphs,
+    joined and drawn in the card's text colour
+    (=agents_selector_model.rs:13220-13229=, =dashboard_view.rs:1335-1336=).
+  - The default dialog style is =Default= where the spec gives =modal=.
+
+* Expected
+
+  - =specs/TUI-PRD.md:765@56b0a9b1b=: "The number of activity rows is fixed
+    through the configuration variable =tui.active-sessions-activity-rows=
+    (defaults to 3)".
+  - =specs/TUI-PRD.md:1500-1504=: "The dialog style preference can be
+    configured via =tui.selection-dialog-style=: =modal= (default) [...]
+    =inline= [...] =default=".
+  - =specs/TUI-PRD.md:369=: "Status indicators: Color-coded icons with symbols
+    controlled by =tui-font-style= config"; =:395-408=: delivery indicators in
+    Unicode, Nerd Font or ASCII by =tui-font-style=, in =color:branch=,
+    =color:pr= and =color:success=; =:782=: "Users can override with
+    =tui-font-style= config option".
+  - =specs/TUI-PRD.md:518=: "Changes are written to the user-home configuration
+    file and take effect immediately"; =:682=: "Reload: Automatic reload of
+    configuration without restart". The dialog is marked "✅ IMPLEMENTED"
+    (=:516=).
+
+* Evidence
+
+  Found by reading code at 56b0a9b1b; nothing was run. Inferred from code, not
+  measured.
+
+  - Read =Settings::from_config= end to end, =TuiConfig=, the dialog's
+    =owned_edits= and =load_from_settings=.
+  - =rg -n '"font-style"|"activity-lines"|"card-height"|"dialog-style"' crates=
+    finds only the dialog's writer; =rg -n 'font_style\(\)' crates/ah-tui/src=
+    finds only the dialog.
+  - Keys the TUI does read back for comparison: =word-wrap= and
+    =high-contrast= through =TuiConfig= (=agents_selector_model.rs:5947=,
+    =theme.rs:351=), =workspace-terms-menu= through =Settings::from_config=.
+  - Writing these keys as a =[tui]= table, as the =tui.= prefix suggests,
+    fails the closed =[tui]= schema and drops the whole file (see Related).
+
+* Suggested direction
+
+  Read the three keys in =Settings::from_config= under the names
+  Configuration.md lists (=tui-font-style=, =active-sessions-activity-rows=,
+  =selection-dialog-style=), make the dialog write those names, apply the font
+  style where symbols are chosen, and fix the spec's =tui.= prefix or admit
+  the keys under =[tui]=.
+
+* Related
+
+  - issues/2026-12-11-key-binding-overrides-from-configuration-never-reach-the-tui.org (the Keyboard Shortcuts tab, same pattern)
+  - issues/2026-12-11-a-tui-keymap-table-fails-the-configuration-schema-so-the-whole-file-it-is-in-is-not-loaded.org (a =[tui]= table the schema does not know drops the file)
+  - The dialog's =theme= value is claimed by another audit (ah-ds-b,
+    2026-12-10); its record has not landed.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  What would demonstrate it: an =ah-tui= integration test in
+  =crates/ah-tui/tests/= that points configuration discovery at a temporary
+  user file holding =tui-font-style = "ascii"=,
+  =active-sessions-activity-rows = 5= and =selection-dialog-style = "inline"=,
+  calls =Settings::from_config()=, and asserts =font_style() == Ascii=,
+  =activity_rows() == 5= and =selection_dialog_style() == Inline=; today they
+  are Unicode, 3 and =Default=. A second case saves the dialog with the
+  General tab changed through =SettingsDialogState::save_to_scope=, reloads,
+  and expects the same three values back. A render test of a completed card
+  with a branch delivery under the ASCII style expects =br=, not =⎇=. Control:
+  =word-wrap = false= in the same file is read back through =TuiConfig=, so the
+  file reaches the TUI and only these keys are lost. Platform independent.

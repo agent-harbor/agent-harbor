@@ -1,0 +1,66 @@
+#+TITLE: =ah remote agents|runtimes|executors= are specified, but =ah= has no =remote= command
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/lib.rs= (=Commands=), =crates/ah-rest-client/src/client.rs= (=list_agents=, =list_runtimes=, =list_executors=)
+  :spec: =specs/CLI/runtime.md= § 6 "Runtimes, Agents, Hosts (capabilities)", lines 9-29 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The top-level clap enum =Commands= (=crates/ah-cli/src/lib.rs:466-843@0abed1535a=)
+  has no =Remote= variant and no =Runtime= variant, and no other subcommand
+  group calls the REST client's capability readers.
+  =RestClient::list_agents= (=client.rs:3431=, =GET /api/v1/agents=) and
+  =RestClient::list_runtimes= (=client.rs:3441=, =GET /api/v1/runtimes=) exist,
+  and the server serves both routes (=crates/ah-rest-server/src/server.rs:3048-3049=),
+  but nothing in =crates/ah-cli= calls them. =ah remote agents= therefore fails
+  with clap's "unrecognized subcommand 'remote'". Executors are listable through
+  =ah executor list= instead.
+
+* Expected
+
+  =specs/CLI/runtime.md:9-29@0abed1535a=:
+
+  #+begin_example
+  ah remote agents
+  ah remote runtimes
+  ah remote executors
+  REST-backed: proxies to /api/v1/agents, /api/v1/runtimes and /api/v1/executors
+  #+end_example
+
+  =specs/REST-Service/API.md= (CLI mapping, around line 11892) repeats the
+  mapping: "=ah remote agents|runtimes|executors= → =GET /api/v1/agents=,
+  =GET /api/v1/runtimes=, =GET /api/v1/executors=". The spec has no planned
+  or status marker.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading:
+  - =git grep -n "list_runtimes()\|\.list_agents()\|list_executors()" origin/agents -- crates/ah-cli crates/ah-tui= finds no caller.
+  - =git show origin/agents:crates/ah-cli/src/lib.rs= lines 466-843: no =Remote= / =Runtime= variant;
+    =crates/ah-cli/src/remote.rs= is the =ah task --remote= flag set, not a command.
+  - The README index row for this spec names a third spelling, =ah runtime=
+    (=specs/CLI/README.md:113=), which does not exist either (filed separately).
+
+* Related
+
+  - =specs/CLI/README.md:113= (index row =ah runtime=), =specs/CLI.md:21= (same row).
+  - =ah executor list= (=specs/CLI/executor.md=) covers the executors listing.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah remote agents --help= and =ah remote runtimes --help= exit non-zero with
+  "unrecognized subcommand". A test: add =### ah remote agents= headings to
+  runtime.md and =crates/ah-cli/tests/cli_doc_flag_parity.rs= (command test)
+  fails on them.

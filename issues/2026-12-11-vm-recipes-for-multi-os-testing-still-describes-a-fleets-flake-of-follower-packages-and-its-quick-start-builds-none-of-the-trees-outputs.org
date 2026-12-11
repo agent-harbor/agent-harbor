@@ -1,0 +1,126 @@
+#+TITLE: VM-Recipes-for-Multi-OS-Testing.md still describes a fleets flake of *-follower packages, and its quick start builds none of the tree's outputs
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b7b7b366b
+  :area: specs/VM-Recipes-for-Multi-OS-Testing.md, nix/vm-recipes/default.nix
+  :spec: specs/VM-Recipes-for-Multi-OS-Testing.md § 2026-05-31 Update, § Architecture Overview, § 1.1 Create Nix Flake Module Structure, § 5.1 VM Harness Crate, § Local Development Workflow
+  :kind: stale
+  :severity: low
+  :class: security
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  The spec's 2026-05-31 update keeps its recipes as current: "What stays
+  valid in this file: the Ubuntu/Linux recipes (Audience 2 + 3), the
+  Windows recipes [...], and the macOS-on-Linux-host recipes"
+  (=specs/VM-Recipes-for-Multi-OS-Testing.md:23@b7b7b366b=). The module that
+  implements them sends readers here: "See
+  specs/VM-Recipes-for-Multi-OS-Testing.md for architecture details"
+  (=nix/vm-recipes/default.nix:14@b7b7b366b=). What the spec describes is
+  not what the tree has:
+
+  - Location and layout. The spec places the flake at
+    =fleets/nix/vm-recipes/= with =lib/=, =builders/{darwin,windows,linux}/=
+    and =profiles/= (=:94-95=, =:276-310=, =:312=). The tree has no
+    =fleets/= directory (=git ls-tree b7b7b366b fleets= is empty).
+    =nix/vm-recipes/= holds =default.nix=, =ah-test-guest/=,
+    =macos-executor/= and =normalize-fuse-conf.sh=. =default.nix= imports
+    every builder and fetcher from nixos-modules
+    (=import (inputs.nixos-modules + /vm-images)=, =:60-64=).
+  - Outputs. The spec's flake exports =lib.make{Darwin,Windows,Linux}VM=,
+    the packages =macos-ventura-follower=, =windows-11-follower=,
+    =ubuntu-lts-follower= and =alpine-nix-follower=,
+    =nixosModules.vm-fleet-manager=, and the checks =macos-boots=,
+    =windows-ssh= and =cross-os-fleet= (=:314-340=). The tree exports none
+    of them. Its packages are =ubuntu-2404-vm=, =ubuntu-2404-vm-with-nix=,
+    =ubuntu-2404-vm-with-followerd=, =ubuntu-2404-vm-with-nix-ci=,
+    =macos-{sonoma,sequoia,tahoe}-{basesystem,installassistant,vm,vm-test}=,
+    =run-darwin-vm=, =run-windows-vm=, =virtio-win-drivers= and the cloud
+    images (=default.nix:909-940=). No Alpine and no Windows image is built.
+  - Quick start (=:1448-1466=): =cd fleets=, =nix build .#ubuntu-lts-follower=,
+    =nix run .#ubuntu-lts-follower=, =nix build .#macos-ventura-follower=,
+    =nix build .#windows-11-follower=, then
+    =cargo test --package ah-harness-vm --test cross_os_fleet -- --ignored=.
+    Each of these fails: there is no such directory, no such package, and
+    no =crates/ah-harness-vm/tests/cross_os_fleet.rs= (the status file plans
+    =cross_os_fleet_with_deployment= as M22, not started). § Incremental
+    Development (=:1471-1477=) passes a script to =--override-input=, which
+    takes a flake input, not a file.
+  - Credentials. The spec's macOS profile disables password login and
+    installs a fleet key (=:571-580=). Its Windows recipe sets key-only SSH
+    (=:812-815=). The tree's macOS and Windows VMs log in with a fixed
+    password (=default.nix:226-227= and the other macOS and Windows
+    entries). The harness drives them with =sshpass=
+    (=crates/ah-harness-vm/src/darwin.rs:642=, =windows.rs:639=).
+  - Harness. § 5.1 starts the VM with =run-vm -daemonize= and enrolls it
+    with =ah-followerd enroll --access-point <url>= (=:1116-1118=,
+    =:1180=). =VMInstance= runs =run-vm= as a tracked foreground child
+    (commit d327fe8cd9 removed daemonization on purpose).
+    =enroll_follower= runs =ah-followerd --fleet <f> --name <n> --os <os>
+    --mock-exec=true --non-interactive=true=
+    (=crates/ah-harness-vm/src/lib.rs:962-985@b7b7b366b=), because
+    =ah-followerd= has no =enroll= subcommand.
+
+  =milestones/VM-Recipes-for-Multi-OS-Testing.status.md@b7b7b366b= records
+  the real names (M0-M16, "COMPLETED"). The spec was never brought in line
+  with it.
+
+* Expected
+
+  Normative text describes the tree it governs. The update at =:11-25= is
+  the place to say which sections are history. It should also say that the
+  builders live in nixos-modules, and give the packages and commands that
+  exist. =specs/AGENTS.md= calls specifications "living documents that
+  reflect current production reality and approved future capabilities".
+
+* Evidence
+
+  Inferred from reading at b7b7b366b; nothing was run.
+
+  - Read: the spec end to end; =nix/vm-recipes/default.nix=;
+    =crates/ah-harness-vm/src/lib.rs= (=start=, =enroll_follower=); the
+    status file's summary table.
+  - Searches: =git grep -n -E 'cross-os-fleet|macos-boots|windows-ssh|vm-fleet-manager|ubuntu-lts-follower|alpine-nix-follower|cross_os_fleet|macos-ventura-follower|windows-11-follower' b7b7b366b=
+    outside this spec (only the status file's planned M22 test and an
+    unrelated test name); =git ls-tree b7b7b366b fleets= (empty).
+  - De-duplication: issues/2026-12-10-the-internal-vm-docs-describe-a-fleets-repository-layout-and-future-windows-and-macos-phases-the-tree-has-moved-past.org
+    records the same drift for the four documents under =specs/Internal/=,
+    not for this one.
+
+* Suggested direction
+
+  Add a "Current implementation" section after the 2026-05-31 update. It
+  maps each phase to what shipped (nixos-modules =vm-images= builders, the
+  =nix/vm-recipes/default.nix= packages, the =ah-harness-vm= modules) and
+  to what remains planned (status file M17-M25). Replace the quick start
+  with the =just= recipes and package names that exist. Mark the
+  =fleets/= layout, the =*-follower= names and the Phase 5 sketch as the
+  original plan.
+
+* Related
+
+  - issues/2026-12-10-the-internal-vm-docs-describe-a-fleets-repository-layout-and-future-windows-and-macos-phases-the-tree-has-moved-past.org
+  - issues/2026-12-11-just-build-windows-vm-builds-a-flake-output-no-module-defines-so-no-windows-test-vm-can-be-built-from-the-tree.org
+  - issues/2026-12-10-vm-provisioning-fleet-enrollment-runs-ah-followerd-subcommands-that-do-not-exist.org
+    (the same nonexistent =enroll= subcommand, in =ah-vm-provision=)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On an x86_64 Linux host in this checkout:
+  =nix build .#ubuntu-lts-follower= and =nix build .#windows-11-follower=
+  fail with "does not provide attribute"; =cd fleets= fails;
+  =cargo test --package ah-harness-vm --test cross_os_fleet= reports no
+  such test target. A docs check that extracts the spec's =nix build .#<x>=
+  lines and evaluates each attribute would keep it honest.
+
+  Expected after the fix: every =nix build .#<name>= of the spec's quick
+  start evaluates in this checkout. Control:
+  =nix eval .#packages.x86_64-linux.ubuntu-2404-vm.drvPath= evaluates today,
+  so the docs check reads attributes correctly.

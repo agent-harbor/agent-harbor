@@ -266,6 +266,14 @@ pub struct CaptureSessionRequest {
     /// it in its canonical spelling ([`native_conversation_id`]).
     #[serde(default)]
     pub continues_native_session: Option<String>,
+    /// The parent's AH session id when the session is a fork child (a
+    /// process fork, an in-place `--btw` fork, an ACP `session/fork`): the
+    /// proxy answers the opening from the parent's affinity record, so the
+    /// child starts on the account the parent holds now, after any runtime
+    /// switch (`specs/Remote-LLM-Proxy-Account-Selection.md` step 2, ABG-M1).
+    /// Validated like `ah_session_id`.
+    #[serde(default)]
+    pub forked_from: Option<String>,
     /// The Manager proxy-fed baseline's feed stage for this session
     /// (`specs/Active-Proxy.md` § "Journal-feed turns (Manager proxy-fed
     /// baseline)"): in fleet mode this proxy's interception answers the
@@ -516,6 +524,11 @@ pub struct CaptureLogEntry {
     pub latency_ms: u64,
     /// The proxy-host account the request was presented as.
     pub account: String,
+    /// The answer passed on to the agent was the provider refusing its login
+    /// (NI-AREQ3, `specs/Session-Activity-States.md` § An expired login).
+    /// Absent (false) on every other line, and on lines written before it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub login_rejected: bool,
 }
 
 /// The account a session is bound to, and why.
@@ -732,7 +745,7 @@ impl CaptureSession {
             binding.account = Some(account.to_string());
             binding.reason = Some(reason);
         }
-        if self.is_closed() {
+        if self.is_closed() || !simulated_crash::binding_write_survives() {
             return;
         }
         if let Err(error) = self.persist() {
@@ -927,8 +940,10 @@ impl CaptureSession {
     }
 
     /// Append one finished exchange, presented as `account`, to the session
-    /// log. A write failure is logged and does not affect the exchange.
-    pub fn record_exchange(&self, capture: &MitmCapture, account: &str) {
+    /// log; `login_rejected` when its answer was the provider refusing the
+    /// agent's login. A write failure is logged and does not affect the
+    /// exchange.
+    pub fn record_exchange(&self, capture: &MitmCapture, account: &str, login_rejected: bool) {
         let path = capture.path.split(['?', '#']).next().unwrap_or("").to_string();
         self.append_entry(&CaptureLogEntry {
             at: Utc::now(),
@@ -940,6 +955,7 @@ impl CaptureSession {
             response_bytes: capture.response_body_bytes,
             latency_ms: capture.timing.latency_ms,
             account: account.to_string(),
+            login_rejected,
         });
     }
 
@@ -966,6 +982,8 @@ impl CaptureSession {
             response_bytes,
             latency_ms: 0,
             account: account.to_string(),
+            // The proxy's own answer is never the provider's refusal.
+            login_rejected: false,
         });
     }
 
@@ -1092,6 +1110,7 @@ fn read_request_records(
                 response_bytes: entry.response_bytes as u64,
                 latency_ms: entry.latency_ms,
                 account: entry.account,
+                login_rejected: entry.login_rejected,
             },
         );
     }
@@ -1359,6 +1378,18 @@ impl CaptureSessions {
         })
     }
 
+    /// Re-bind `session` to `account` durably, the affinity record first:
+    /// the AH session's affinity record is the binding's authority and
+    /// `session.json` follows it (`specs/Remote-LLM-Proxy-Account-Selection.md`
+    /// § Affinity, ABG-M1). A crash between the two writes leaves the affinity
+    /// record on the new account, and the reload ([`Self::bind`]) follows it;
+    /// the other order would reload the capture session on the new account
+    /// while a reopening of its AH session got the old one.
+    pub fn rebind_session(&self, session: &CaptureSession, account: &str, reason: SelectionReason) {
+        self.record_affinity(session.agent(), session.ah_session_id(), account);
+        session.rebind(account, reason);
+    }
+
     /// The account the proxy last bound `agent`'s AH session `ah_session_id`
     /// to, across its capture sessions and devices (decision Q34).
     pub fn affinity(&self, agent: AgentSoftware, ah_session_id: &str) -> Option<String> {
@@ -1382,6 +1413,9 @@ impl CaptureSessions {
             account: account.to_string(),
             updated_at: Utc::now(),
         };
+        if !simulated_crash::binding_write_survives() {
+            return;
+        }
         if let Err(error) =
             write_record_atomically(&self.affinity_path(agent, ah_session_id), &record)
         {
@@ -1503,6 +1537,14 @@ impl CaptureSessions {
             CaptureSessionError::InvalidRequest("body is not a capture-session request")
         })?;
         check_ah_session_id(&request.ah_session_id)?;
+        if let Some(parent) = &request.forked_from {
+            check_ah_session_id(parent).map_err(|_| {
+                CaptureSessionError::InvalidRequest(
+                    "forked_from must be the parent's AH session id: 1-128 characters of \
+                     [A-Za-z0-9-_.:]",
+                )
+            })?;
+        }
         if request.agent.parse::<AgentSoftware>().is_err() {
             return Err(CaptureSessionError::InvalidRequest("unknown agent"));
         }
@@ -1807,6 +1849,7 @@ impl CaptureSessions {
                     },
                 ));
                 session.touch_at(now)?;
+                self.follow_affinity_record(&session);
                 self.make_room(&mut sessions, &device.identity.device_id, now);
                 sessions.insert(id, session.clone());
                 Ok(session)
@@ -1939,6 +1982,39 @@ impl CaptureSessions {
         }
     }
 
+    /// A reloaded capture session whose `session.json` names another account
+    /// than its AH session's affinity record is bound to the record's
+    /// account, and `session.json` is rewritten to it: the record is the
+    /// binding's authority, written first by every switch, so a difference
+    /// is a switch interrupted between its two writes
+    /// (`specs/Remote-LLM-Proxy-Account-Selection.md` § Affinity, ABG-M1).
+    /// A named session (`--account`) is never switched (decision Q37), and a
+    /// record from before proxy-side selection, bound to no account yet, is
+    /// bound on its next use; both keep what `session.json` says.
+    fn follow_affinity_record(&self, session: &CaptureSession) {
+        let binding = session.binding();
+        let Some(bound) = binding.account.as_deref() else {
+            return;
+        };
+        if binding.reason == Some(SelectionReason::Named) {
+            return;
+        }
+        let Some(authority) = self.affinity(session.agent(), session.ah_session_id()) else {
+            return;
+        };
+        if authority != bound {
+            tracing::info!(
+                capture_session_id = %session.id(),
+                ah_session_id = %session.ah_session_id(),
+                account = %authority,
+                from_account = %bound,
+                "a reloaded capture session follows its AH session's affinity record: a switch \
+                 was interrupted before it rewrote session.json"
+            );
+            session.rebind(&authority, SelectionReason::Switched);
+        }
+    }
+
     /// What the state directory holds for `id`.
     fn load(&self, id: &str) -> StoredSession {
         let dir = self.root.join(id);
@@ -2050,6 +2126,51 @@ fn open_private(path: &Path, mode: OpenMode) -> std::io::Result<std::fs::File> {
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
     options.open(path)
+}
+
+/// A crash of the proxy between the durable writes of one binding change,
+/// for the tests of their order (`specs/Remote-LLM-Proxy-Account-Selection.md`
+/// § Affinity): once armed, the binding writes after the allowed number are
+/// lost, as they are when the process dies. Per thread, so a test on the
+/// current-thread runtime arms only its own writes. Outside tests every
+/// write is made.
+#[cfg(test)]
+pub(crate) mod simulated_crash {
+    use std::cell::Cell;
+
+    thread_local! {
+        static WRITES_LEFT: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    /// Let `writes` more binding writes through, and lose every one after.
+    pub(crate) fn after_binding_writes(writes: usize) {
+        WRITES_LEFT.with(|left| left.set(Some(writes)));
+    }
+
+    /// Make every binding write again (the restarted process).
+    pub(crate) fn restart() {
+        WRITES_LEFT.with(|left| left.set(None));
+    }
+
+    /// Whether the next binding write reaches the disk.
+    pub(super) fn binding_write_survives() -> bool {
+        WRITES_LEFT.with(|left| match left.get() {
+            None => true,
+            Some(0) => false,
+            Some(n) => {
+                left.set(Some(n - 1));
+                true
+            }
+        })
+    }
+}
+
+#[cfg(not(test))]
+mod simulated_crash {
+    #[inline(always)]
+    pub(super) fn binding_write_survives() -> bool {
+        true
+    }
 }
 
 /// Write `record` as pretty JSON to `path` (`0600`): to a fresh temporary
@@ -2552,6 +2673,8 @@ mod tests {
             r#"{"ah_session_id": "a/b", "agent": "claude"}"#,
             r#"{"ah_session_id": "s", "agent": "no-such-agent"}"#,
             r#"{"ah_session_id": "s", "agent": "claude", "account": "../x"}"#,
+            r#"{"ah_session_id": "s", "agent": "claude", "forked_from": "../parent"}"#,
+            r#"{"ah_session_id": "s", "agent": "claude", "forked_from": ""}"#,
             r#"{"ah_session_id": "s", "agent": "claude", "extra": 1}"#,
             "not json",
         ] {
@@ -2636,6 +2759,59 @@ mod tests {
         }
     }
 
+    /// NI-AREQ3: an exchange whose answer was the provider refusing the
+    /// agent's login is logged with `login_rejected`, and served with it;
+    /// every other line, and a line an older proxy wrote, is served without.
+    #[test]
+    fn a_login_refusal_is_logged_and_served_with_its_record() {
+        let state = tempfile::tempdir().expect("tempdir");
+        let sessions =
+            CaptureSessions::open(state.path(), CaptureSessionLimits::default()).expect("open");
+        let owner = device("device-a", "aa");
+        let session = sessions
+            .issue(
+                &owner,
+                &request(Some("work")),
+                "work",
+                SelectionReason::Named,
+            )
+            .expect("issue");
+        let id = session.id().to_string();
+        let capture = |status: u16| MitmCapture {
+            origin_host: "api.anthropic.com".to_string(),
+            upstream_url: "https://api.anthropic.com/v1/messages".to_string(),
+            method: "POST".to_string(),
+            path: "/v1/messages".to_string(),
+            status,
+            request_body_bytes: 10,
+            response_body_bytes: 20,
+            timing: crate::mitm::RequestTiming::default(),
+            usage_headers: crate::mitm::UsageHeaders::default(),
+            local_answer: false,
+        };
+        session.record_exchange(&capture(200), "work", false);
+        session.record_exchange(&capture(401), "work", true);
+        let log = std::fs::read_to_string(sessions.root().join(&id).join(REQUESTS_FILE))
+            .expect("the log");
+        let lines: Vec<&str> = log.lines().collect();
+        assert!(
+            !lines[0].contains("login_rejected"),
+            "omitted when false: {}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains(r#""login_rejected":true"#),
+            "{}",
+            lines[1]
+        );
+
+        let served = sessions.read_requests(&id, &owner, 0, 10).expect("read");
+        assert_eq!(
+            served.records.iter().map(|r| (r.status, r.login_rejected)).collect::<Vec<_>>(),
+            [(200, false), (401, true)]
+        );
+    }
+
     /// `specs/LLM-Traffic-Sources.md` § "Proxy capture records": the owner
     /// pages through its records with `after`; another device or token gets
     /// the use refusal; a closed session is still served to its owner; and a
@@ -2674,6 +2850,7 @@ mod tests {
             response_bytes: 20,
             latency_ms: 30,
             account: "work".to_string(),
+            login_rejected: status == 401,
         };
         session.append_entry(&entry("/v1/messages", 200));
         // As an older proxy could have written it.

@@ -414,6 +414,14 @@ pub struct CaptureSessionParams {
     /// a request without it is the one a proxy older than Q119 accepts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub continues_native_session: Option<String>,
+    /// The parent's AH session id when the session is a fork child: the
+    /// proxy binds the child to the account the parent's affinity record
+    /// holds now, after any runtime switch the device's row does not follow
+    /// (`specs/Remote-LLM-Proxy-Account-Selection.md` step 2, ABG-M1). Never
+    /// sent when `None`, so a request without it is the one a proxy older
+    /// than ABG-M1 accepts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<String>,
     /// The Manager's proxy-fed baseline feed stage for this session
     /// (`specs/Manager-Agent.md` FM-AREQ36): the proxy answers the baseline's
     /// journal-feed turns itself. Never sent when `None`; a proxy that does
@@ -1612,6 +1620,145 @@ pub fn server_llm_proxy_section(
     server
 }
 
+/// The variables the local capture keys are exported to
+/// (`specs/LLM-Request-Capture.md` LRC-AREQ8): set for one launch they win
+/// over the configuration, and `ah` exports the configured values to them at
+/// startup ([`export_local_capture_settings`]) so every process it starts,
+/// the capture wrapper's launcher and the recorder among them, reads one
+/// answer.
+pub const CAPTURE_MAX_BYTES_ENV: &str = "AH_REQUEST_CAPTURE_MAX_BYTES";
+/// See [`CAPTURE_MAX_BYTES_ENV`].
+pub const CAPTURE_RETENTION_DAYS_ENV: &str = "AH_REQUEST_CAPTURE_RETENTION_DAYS";
+/// See [`CAPTURE_MAX_BYTES_ENV`].
+pub const REQUEST_FIXTURES_ENV: &str = "AH_REQUEST_FIXTURES";
+
+/// The local capture keys of `[llm-proxy]` (LRC-AREQ8) as `ah` applies them:
+/// each only when the layer that set it is one the operator controls
+/// ([`server_llm_proxy_scope_is_operators`]), so a repository cannot move the
+/// capture directory, lift its cap or turn request bodies on. A key from
+/// another layer is ignored with a warning and its default applies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalCaptureSettings {
+    /// `llm-proxy.capture-dir`, when set.
+    pub root: Option<std::path::PathBuf>,
+    /// `llm-proxy.capture-max-bytes`, 2 GiB by default.
+    pub max_bytes: u64,
+    /// `llm-proxy.capture-retention-days`, 30 by default.
+    pub retention_days: u32,
+    /// `llm-proxy.request-fixtures`, off by default.
+    pub request_fixtures: bool,
+}
+
+impl Default for LocalCaptureSettings {
+    fn default() -> Self {
+        Self {
+            root: None,
+            max_bytes: ah_domain_types::capture_dir::DEFAULT_CAPTURE_MAX_BYTES,
+            retention_days: ah_domain_types::capture_dir::DEFAULT_CAPTURE_RETENTION_DAYS,
+            request_fixtures: false,
+        }
+    }
+}
+
+/// [`LocalCaptureSettings`] of the merged configuration.
+pub fn local_capture_settings(config: &crate::config::ConfigResult) -> LocalCaptureSettings {
+    let mut settings = LocalCaptureSettings::default();
+    let Some(section) = config.config.llm_proxy() else {
+        return settings;
+    };
+    let from_operator = |key: &str| {
+        let operators = config
+            .provenance
+            .winner
+            .get(&format!("llm-proxy.{key}"))
+            .or_else(|| config.provenance.winner.get("llm-proxy"))
+            .copied()
+            .is_some_and(server_llm_proxy_scope_is_operators);
+        if !operators {
+            tracing::warn!(
+                key = %format!("llm-proxy.{key}"),
+                "ignoring this [llm-proxy] key: it comes from a layer the local capture does \
+                 not take it from (only the system and user configuration files, the \
+                 environment and the command line); its default applies"
+            );
+        }
+        operators
+    };
+    if let Some(dir) = section.capture_dir.as_deref() {
+        let dir = std::path::PathBuf::from(dir);
+        if dir.is_absolute() && from_operator("capture-dir") {
+            settings.root = Some(dir);
+        }
+    }
+    if let Some(max) = section.capture_max_bytes {
+        if from_operator("capture-max-bytes") {
+            settings.max_bytes = max.get();
+        }
+    }
+    if let Some(days) = section.capture_retention_days {
+        if from_operator("capture-retention-days") {
+            settings.retention_days = days.get();
+        }
+    }
+    if section.request_fixtures && from_operator("request-fixtures") {
+        settings.request_fixtures = true;
+    }
+    settings
+}
+
+/// Export [`local_capture_settings`] to this process's environment, each
+/// variable only when it is not set already (a variable set for one launch
+/// wins). Called once at `ah`'s startup, while it is the only thread.
+///
+/// # Safety
+///
+/// Changes the process environment: the caller must be single-threaded.
+pub unsafe fn export_local_capture_settings(config: &crate::config::ConfigResult) {
+    let settings = local_capture_settings(config);
+    let export = |name: &str, value: String| {
+        if std::env::var_os(name).is_none() {
+            // SAFETY: the caller guarantees a single thread.
+            unsafe { std::env::set_var(name, value) };
+        }
+    };
+    if let Some(root) = settings.root {
+        export(
+            ah_domain_types::capture_dir::CAPTURE_ROOT_ENV,
+            root.to_string_lossy().into_owned(),
+        );
+    }
+    export(CAPTURE_MAX_BYTES_ENV, settings.max_bytes.to_string());
+    export(
+        CAPTURE_RETENTION_DAYS_ENV,
+        settings.retention_days.to_string(),
+    );
+    if settings.request_fixtures {
+        export(REQUEST_FIXTURES_ENV, "1".to_string());
+    }
+}
+
+/// The local capture settings a launch applies, from the variables
+/// [`export_local_capture_settings`] sets (or the operator set for this
+/// launch), each falling back to its default when absent or malformed.
+pub fn local_capture_settings_from_env() -> LocalCaptureSettings {
+    let defaults = LocalCaptureSettings::default();
+    let number = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|n| *n > 0)
+    };
+    LocalCaptureSettings {
+        root: None,
+        max_bytes: number(CAPTURE_MAX_BYTES_ENV).unwrap_or(defaults.max_bytes),
+        retention_days: number(CAPTURE_RETENTION_DAYS_ENV)
+            .and_then(|days| u32::try_from(days).ok())
+            .unwrap_or(defaults.retention_days),
+        request_fixtures: std::env::var(REQUEST_FIXTURES_ENV)
+            .is_ok_and(|value| matches!(value.trim(), "1" | "true" | "yes" | "on")),
+    }
+}
+
 /// [`server_llm_proxy_section`] of the configuration loaded now, for a server
 /// started without one (`ah daemon serve`, `ah agent access-point`). A
 /// configuration that does not load leaves the refusal on.
@@ -1840,6 +1987,46 @@ mod tests {
         applied.apply_llm_proxy_section(&unset);
         assert!(!applied.llm_proxy_persist_usage, "off by default");
         assert_eq!(applied.llm_proxy_usage_retention_days.get(), 30);
+    }
+
+    /// LRC-AREQ8: the local capture keys apply from the operator's layers,
+    /// with their defaults (2 GiB, 30 days, no bodies, the platform root)
+    /// when unset; a repository that sets them changes nothing.
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_local_capture_keys_apply_only_from_the_operators_layers() {
+        let keys = "[llm-proxy]\ncapture-dir = \"/srv/ah-capture\"\ncapture-max-bytes = 4096\n\
+                    capture-retention-days = 3\nrequest-fixtures = true\n";
+        let dir = tempfile::tempdir().unwrap();
+        let user = local_capture_settings(&config_from_files(dir.path(), keys, None));
+        assert_eq!(
+            user,
+            LocalCaptureSettings {
+                root: Some(std::path::PathBuf::from("/srv/ah-capture")),
+                max_bytes: 4096,
+                retention_days: 3,
+                request_fixtures: true,
+            },
+            "the user file is the operator's"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let merged = config_from_files(dir.path(), "", Some(keys));
+        // Vacuity guard: the repository's values reached the merged
+        // configuration; the capture is what refuses them.
+        assert!(merged.config.llm_proxy().is_some_and(|section| section.request_fixtures));
+        assert_eq!(
+            local_capture_settings(&merged),
+            LocalCaptureSettings::default()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let unset = local_capture_settings(&config_from_files(dir.path(), "", None));
+        assert_eq!(unset, LocalCaptureSettings::default());
+        assert_eq!(unset.max_bytes, 2 * 1024 * 1024 * 1024);
+        assert_eq!(unset.retention_days, 30);
+        assert!(!unset.request_fixtures);
+        assert_eq!(unset.root, None);
     }
 
     #[test]

@@ -1,0 +1,65 @@
+#+TITLE: The new runner of an agent upgrade does not hold input until the resume is confirmed and the draft restored, so viewer keystrokes can reach a resuming agent or land before the draft
+# cspell:ignore abcxyz xyzabc
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-tui/src/record/upgrade_stop.rs= (=confirm_resume= and its caller), =crates/ah-recorder/src/input_gate.rs=, =crates/ah-recorder/src/passthrough_recorder.rs= (follower input)
+  :severity: medium
+  :classification: MISSING
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  After a hand-over the new runner types the kept draft back when its resume
+  confirmer reports the resume confirmed: the driver tick in
+  crates/ah-tui/src/record/upgrade_stop.rs:203-215@0abed1535a calls
+  =confirm_resume= (:222) with a closure that sends the draft's bytes through
+  =driver.resume_input= (the recorder's =input_sender()=, record.rs:10527).
+  Followers' keystrokes reach the agent through the same recorder input path
+  (=input_sender= returns the same =inject_tx= followers use, passthrough_recorder.rs:2134-2138@0abed1535a) from the moment they
+  connect. Nothing buffers them until the confirmation:
+  crates/ah-recorder/src/input_gate.rs only counts writes, and
+  =git grep -n -i 'held\b\|hold_input\|until the resume\|pending_input\|input_hold\|buffered_input' origin/agents -- crates/ah-recorder/src crates/ah-tui/src/record crates/ah-tui/src/record.rs crates/ah-tui/src/runner_adopt.rs crates/ah-tui/src/runner_handover.rs=
+  finds no input hold.
+
+  Viewers flush the keys they buffered during the fence on the new runner's
+  first frame (session_attach_terminal.rs, LU-M6 viewer gap), which comes
+  before the resume is confirmed. Those keys therefore reach the agent while
+  it is still resuming, and ahead of the draft.
+
+* Expected
+
+  specs/Live-Upgrades.md:2097-2104@0abed1535a, § Stop and resume, step 6:
+  "Viewers drop the placeholder and flush the keystrokes they buffered on the
+  new runner's first frame […]. The new runner does not write that input to
+  the agent yet: input that reaches it by any path (a follower's keystrokes,
+  the daemon's injected input) before the resume is confirmed and the draft
+  restored is held, and written after the draft, in the order received.
+  Input therefore never reaches an agent that is still resuming, and never
+  lands before or inside the restored draft." Neither the spec's "Not built
+  in this slice" list (:2416-2424) nor the LU-M6 milestone defers it.
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged at 455b516656; re-checked at 455b516656, code
+  read, not run. No test covers input that arrives between the new runner's first frame
+  and the resume confirmation.
+
+* Related
+
+  issues/2026-12-10-an-eager-agent-upgrade-runs-no-version-probe-and-moves-a-session-to-an-agent-version-outside-tested-versions.org
+  (same transition, a different missing gate).
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a hand-over test in crates/ah-tui (next to
+  the existing upgrade-stop tests) that runs a hand-over with a kept draft =abc=, has a
+  viewer send =xyz= on the new runner's first frame, and reads the agent's input line
+  after the confirmation. It asserts =abcxyz=, as the spec requires, and that nothing
+  reached the agent before the resume was confirmed; today the agent receives =xyz= first
+  (=xyzabc=), while it is still resuming. Linux and macOS runners both. Control: the same
+  hand-over with the viewer sending =xyz= only after the confirmation yields =abcxyz=
+  today.

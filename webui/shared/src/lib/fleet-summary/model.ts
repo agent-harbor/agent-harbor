@@ -372,8 +372,12 @@ export interface RemedySummary {
   summary: string;
   /** Whether the action runs from the summary (no money, no decision). */
   runs_inline: boolean;
-  /** Where the remedy's page is (the WebUI path). */
-  href: string;
+  /**
+   * Where the remedy's page is (the WebUI path); `null` while the server has
+   * no page for it (FBAL-M4: the remedy page is not specified yet), which
+   * renders no link.
+   */
+  href: string | null;
 }
 
 /** One balance history sample (Balance-Model.md § Balance history). */

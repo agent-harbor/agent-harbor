@@ -1,0 +1,35 @@
+#+TITLE: The supervision AHR-import tests run the host's installed opencode, so a host shell configuration fails them
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor =e2ada56d40= (=sup-recover-m5a=), Linux (host =arch=), clean and with the M5a step 2 change alike
+  :area: =ah-cli= =tests/session_supervision_ahr_import.rs=, the opencode store-schema template
+  :END:
+
+* Expected
+
+  Not specified. Proposed: the AHR-import supervision tests
+  (=test_session_supervision_ahr_continuation_checkpoint_round_trip=,
+  =test_session_supervision_ahr_import_capability_registry=) prove the
+  production import against a pinned agent version and pass on any
+  provisioned development host.
+
+* Observed
+
+  Both fail on =arch= in the =resume-ahr-opencode= cell, before any
+  assertion about the import, the same on the base commit and with the M5a
+  step 2 change (2026-12-11):
+
+  #+begin_example
+  Error: reading the store schema of the installed opencode (~/.local/bin/opencode)
+  Caused by:
+      `~/.local/bin/opencode session list` failed (exit status: 1) while building the schema template: mise ERROR error parsing config file: ~/.config/mise/config.toml
+      mise ERROR Config files in ~/.config/mise/config.toml are not trusted.
+  #+end_example
+
+  The cell resolves =opencode= from the user's =PATH= (a =mise= shim in
+  =~/.local/bin=) rather than the dev shell's pinned build, so the result
+  depends on the host's shell configuration and on whichever opencode it
+  has.

@@ -1,0 +1,76 @@
+#+TITLE: The static-binary spec calls grok-native green, but its acceptance cell is skipped on every platform
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-cli/tests/remote_agent_matrix.rs (real_agent_launch_is_hermetic, assert_native_real_agent_lands_marker_on_remote_mode, remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs{,_hybrid})
+  :spec: =specs/Static-Binary-Command-Interception.md= "Acceptance", "Milestones"; contradicts =specs/SSH-Remote-Sessions.md= "SRS-AREQ1"
+  :severity: low
+  :kind: contradiction
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  - =crates/ah-cli/tests/remote_agent_matrix.rs:2331-2342@56b0a9b1b7=
+    (=real_agent_launch_is_hermetic=) admits only ACP launches: cursor, goose
+    and codex on Linux and macOS, claude and qwen on Linux, grok on macOS.
+    Every other =(agent, launch)= pair, including
+    =(AgentType::Grok, RealAgentLaunch::NativeTui)=, is =false=.
+  - =remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs= (line 6883)
+    calls =assert_native_real_agent_lands_marker_on_remote(AgentType::Grok)=,
+    which returns at line 6797 through =skip_unless_hermetic_real_agent(agent,
+    RealAgentLaunch::NativeTui)= after recording a tracked skip naming
+    =issues/2026-11-03-remote-agent-matrix-real-agent-cells-fail-on-macos-....org=.
+  - =remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs_hybrid=
+    (line 6914) returns at line 6916 through the same gate.
+
+  So neither the supervisor nor the hybrid grok-native cell runs on Linux or
+  macOS. Nothing else in the tree drives the real static grok through
+  =ah agent static-supervise= or =static-hybrid=.
+
+* Expected
+  =specs/Static-Binary-Command-Interception.md@56b0a9b1b7=:
+  - front matter, line 3: "status: Implemented (Linux x86_64) — grok-native
+    GREEN";
+  - § Milestones, lines 307-309: the supervisor and the hybrid "are implemented
+    and green on x86_64-Linux — grok-native routes under both";
+  - § Acceptance, lines 315-318:
+    "=remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs= is green on
+    Linux (marker on the real remote FS, loopback-only sockets, no local leak)".
+
+  =specs/SSH-Remote-Sessions.md:91-93@56b0a9b1b7= (SRS-AREQ1) says the
+  opposite: "Not yet done: the refusal for processes outside both shims (the
+  static grok, which stays gated on Linux, ...)", and real-agent cells "stay
+  gated by =real_agent_launch_is_hermetic= and record a tracked skip that names
+  the issue" (lines 120-122).
+
+  One of the two documents is wrong for today. Since SRS-AREQ1 (2026-11-11)
+  gated the real-agent cells, the static-binary acceptance has had no run, so
+  "GREEN" is a July result, not a checked property.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  - =issues/2026-11-03-remote-agent-matrix-real-agent-cells-fail-on-macos-each-for-a-missing-agent-credential-or-provider-setting.org=
+    (the gate's tracking issue).
+  - =issues/2026-12-10-qwen-recording-notes-claims-green-on-both-ssh-paths-with-no-known-limitations.org=
+    (the same pattern for qwen's native-TUI cell, 3p-c).
+  - =issues/2026-12-10-grok-recording-notes-say-static-grok-fs-interposition-is-not-wired.org=
+    (Grok-Recording-Notes, a different claim).
+  - Searched =issues/= for "grok" with "native"; and the audit ledger for
+    "grok". No record of this one.
+
+* Confirmation
+  Not yet confirmed. Check: run
+  =cargo nextest run -p ah-cli --test remote_agent_matrix -E 'test(grok_native_tui)'=
+  on a Linux host with grok installed; both cells pass by returning early, and
+  the CI skip tracker records the hermeticity skip for each. Expected per the
+  SBI spec: the marker lands on the remote FS through the supervisor (and the
+  hybrid). A doc check that the spec's "GREEN" claim names a cell that ran,
+  not one that skipped, fails today. Control: a cell the gate admits (an ACP
+  launch such as codex on Linux) runs its body rather than returning early.

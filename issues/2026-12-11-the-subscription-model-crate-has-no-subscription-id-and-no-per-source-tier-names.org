@@ -1,0 +1,63 @@
+#+TITLE: The subscription model crate has no subscription id and no per-source tier names
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-subscriptions/src/model.rs (Subscription, TierRef)
+  :spec: =specs/Subscription-Model.md= "Data model" (milestone SM1)
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  - =Subscription= (=crates/ah-subscriptions/src/model.rs:283-303@56b0a9b1b7=)
+    has =family=, =provider_user_id=, =tier=, =billing=, =status=,
+    =current_period_end=, =surfaces=, =observations= and =reported_at=. It has
+    no =id= field. =reported_at= is =Option<DateTime<Utc>>= (line 302).
+  - =TierRef= (=model.rs:200-206@56b0a9b1b7=) is
+    ={ tier: Classified<KnownTier>, aliases: Vec<String> }=. The aliases are
+    "Every non-blank name reported, in report order, deduplicated" (line 204).
+    Which alias is the display name, the SKU or the enum is not kept.
+  - The crate's only consumer outside itself, =account_plan::plan_view=
+    (=crates/ah-subscriptions/src/account_plan.rs:70-77@56b0a9b1b7=), does not
+    build a =Subscription=.
+
+* Expected
+  =specs/Subscription-Model.md:63-75@56b0a9b1b7= (§ Data model):
+  "=id= AH-generated, stable across re-reads" and
+  "=tier= Option<TierRef> { raw display name, raw sku, raw enum, known: Option<KnownTier> }",
+  and "=reported_at= DateTime when the provider last answered this
+  subscription". Lines 52-54: "AH stores all of them that are present".
+  Line 19 says the draft "fixes the shape of the model". SM1 (line 227)
+  delivers =Subscription= in the crate.
+
+  Without an id, rule 7's merge of two accounts into one =Subscription=
+  (lines 130-132) and the Credentials-Management row "Replaced by a reference
+  to the account's =Subscription=" (line 37) have nothing stable to point at.
+  Without labelled names, the UI cannot show the provider's display name for
+  an unknown tier (line 99-100) when the first reported name is a SKU.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+  =TierRef::from_names(["sku_123", "SuperGrok Lite"])= yields
+  =Unknown("sku_123")= with no way to recover that =SuperGrok Lite= was the
+  display name.
+
+* Related
+  - Milestone SM3 (de-dup by =provider_user_id=) and SM4 (=plan_tier=
+    replacement) in =specs/Subscription-Model.md:229-230=; no milestone file
+    plans them.
+  - None found. Searched =issues/= for =ah-subscriptions=, =TierRef=,
+    =Subscription-Model=; the audit claim ledger.
+
+* Confirmation
+  Not yet confirmed. Compile-level check: a test in =crates/ah-subscriptions=
+  that reads =sub.id= or =tier.display_name= / =tier.sku= / =tier.known= does
+  not build. Control: the same test reading the existing
+  =sub.provider_user_id= and =tier.aliases= builds and passes, so the failure
+  is the missing fields and not the fixture.

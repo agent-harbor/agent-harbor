@@ -131,6 +131,7 @@ pub fn act_for_item(kind: ah_inbox::InboxItemKind, has_question: bool) -> Option
         }
         InboxItemKind::EndedTurn => Some(ActKind::Prompt),
         InboxItemKind::LoginRequest
+        | InboxItemKind::LoginExpired
         | InboxItemKind::ApprovalRequest
         | InboxItemKind::BudgetApprovalRequired
         | InboxItemKind::AsyncFeedback
@@ -1355,6 +1356,12 @@ pub mod guarded {
                 }
             }
         }
+        // Boxed: answering delivers to the session, and that future is large
+        // in an unoptimized build. Held inline it was laid out in this frame,
+        // in `sent`'s and in axum's handler frame, about 500 KB of a 2 MiB
+        // test-thread or worker stack, which overflowed once every request
+        // names a session (measured in gdb at the overflow;
+        // issues/2026-11-17-session-lifecycle-feed-and-dormant-feedback-tests-overflow-their-test-thread-stack.org).
         let send = Box::pin(feedback::respond_to_feedback(
             Extension(tenant_ctx),
             Extension(principal),

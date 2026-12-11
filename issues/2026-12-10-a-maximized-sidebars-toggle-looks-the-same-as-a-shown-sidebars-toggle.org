@@ -1,0 +1,57 @@
+#+TITLE: A maximized sidebar's toggle looks the same as a shown sidebar's toggle
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/shared/src/components/task-details/TaskDetailsShell.tsx= (=TaskDetailsSidebarToggleButton=)
+  :spec: =specs/Design-System/WebUI/top-bar.md= TOP-5 (§ 2.2 Sidebar toggles); =specs/Design-System/WebUI-Design-Brief.md= WUI-SH-6
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  The toggle button (=webui/shared/src/components/task-details/TaskDetailsShell.tsx:258-281@70a2eb2cae=)
+  uses =barIconButtonClass({ on: props.active && !props.disabledReason })= (=:265=) for both the
+  shown and the maximized state. Its glyph is one fixed SVG, a frame with a guide line at
+  =guideX()= (=:276-279=, =:177=). The button sets =data-maximized= (=:273=), but no style reads
+  it: =grep -rn maximized webui/app/src/app.css= finds nothing, and the only other uses are in
+  tests. So a maximized sidebar's toggle is drawn exactly like a shown one.
+
+  Severity: medium. The operator cannot see that a sidebar is maximized, nor
+  that the toggle's next click restores it.
+
+* Expected
+
+  =specs/Design-System/WebUI/top-bar.md:144-147@70a2eb2cae= (TOP-5): "States: hidden (rest), shown
+  (pressed: brand glyph), maximized (pressed + a distinct glyph or indicator, e.g. the panel icon
+  filled), other-maximized (rest)."
+
+  =specs/Design-System/WebUI-Design-Brief.md= WUI-SH-6 makes the maximized state visually
+  distinct from the shown one.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =grep -rn 'data-maximized' webui/app/src webui/shared/src= outside tests finds only
+    =TaskDetailsShell.tsx:273=.
+  - Inferred from source, not measured.
+  - Repro: in Storybook, compare the left toggle in =pages-home--left-sidebar-maximized= with the
+    one in =pages-home--with-changes-sidebar=; the pixels should be the same.
+
+* Related
+
+  - =issues/2026-12-10-dragged-sidebar-widths-and-a-maximized-sidebar-are-lost-on-next-in-inbox.org=
+    (the maximized state's persistence, a different defect).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea: render the toggle with =maximized= true and false (both =active=) and expect a
+    difference in the glyph (for example a filled panel rect) or a class keyed to
+    =data-maximized=.

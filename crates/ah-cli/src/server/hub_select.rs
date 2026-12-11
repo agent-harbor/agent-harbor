@@ -239,6 +239,11 @@ impl HubSelectArgs {
             postgres_min_memory_mib: self.postgres_min_memory_mib,
             owner,
             postgres_url: self.postgres_url.clone(),
+            // G7: the server's own selector of replica coordination, read
+            // the way the server reads it.
+            coordination_db_claimed: ah_domain_types::replica_ids::is_db_claimed(|name| {
+                std::env::var(name).ok()
+            }),
             now: now.to_string(),
         })
     }

@@ -1,0 +1,131 @@
+#+TITLE: The workspace index page differs from workspace-index.md in 10 small visual details
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx= (=AreqCard=, =AreqContents=, sort =<select>=); =webui/app/src/components/browse-page/CardList.tsx= (=cardClass=); =webui/app/src/lib/org-to-markdown.ts=; =webui/shared/src/components/markdown/markdown.css=; =webui/app/src/app.css= (=.chip=, =.tab=)
+  :spec: =specs/Design-System/WebUI/workspace-index.md= WSI-8, WSI-14, WSI-18, WSI-20, WSI-21, WSI-25, WSI-28, WSI-31, WSI-32, WSI-33, WSI-37, WSI-61
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  Each item can be fixed and ticked off on its own. All citations are at =70a2eb2cae=.
+
+  - [ ] *1. Milestone chips print identifiers and never collapse (WSI-21).*
+    =AreqCard= renders ={m.id} · {m.status}= for every citing milestone
+    (=WorkspaceIndexPageView.tsx:137-143=), with the raw status, so a chip reads
+    =M5 · PARTIALLY_COMPLETED=. There is no =+N=.
+
+  - [ ] *2. The contents' milestone status is raw and pushed to the far edge (WSI-33).*
+    =<span class="ml-auto flex-none font-mono text-muted">{m.status}</span>=
+    (=WorkspaceIndexPageView.tsx:231=).
+
+  - [ ] *3. Sort is a bare native =<select>= (WSI-14).*
+    =SORT_CLASS= (=:85-86=) on two native =<select>= elements (=:365-384=):
+    border and fill, no =appearance-none=, no menu button, so the platform
+    arrow and popup remain.
+
+  - [ ] *4. The =* Issue= drawer is a bullet list, not a key/value table (WSI-31, WSI-32).*
+    =org-to-markdown.ts:57-63= emits =- **key:** value= per property
+    (bold, proportional, no fixed key column). The comment says this avoids
+    clipping, which it does.
+
+  - [ ] *5. Issue section headings are as large as the contents title (WSI-61).*
+    =orgToMarkdown= maps =* Observed= to =##= (=org-to-markdown.ts:121-124=,
+    level = stars + 1). =.ah-markdown h2= is =1rem= (16 px) and =h3= =0.9375rem=
+    (15 px) (=markdown.css:55-61=). The contents title is =text-base= (16 px,
+    =WorkspaceIndexPageView.tsx:176=).
+
+  - [ ] *6. No prose measure cap in the contents sidebar (WSI-37).*
+    The contents =<section class="h-full min-h-0 overflow-y-auto px-4 py-3">=
+    (=WorkspaceIndexPageView.tsx:494-498=) and =.ah-markdown= set no
+    =max-width=.
+
+  - [ ] *7. The card's =spec:line= truncates from the end (WSI-20).*
+    =<span class="min-w-0 truncate …">{props.areq.specPath}:{props.areq.line}</span>=
+    (=:134-136=): the end ellipsis cuts the line number first.
+
+  - [ ] *8. Pills and milestone chips are 18 px tall (WSI-18, WSI-21, WSI-25).*
+    =.chip { … height: 1.125rem; … font-size: 11px; }= (=app.css:2713-2732=,
+    height at =:2721=); the page uses =.chip= for both (=StatusPill=, =:139=).
+    The shared =.chip= comment (=app.css:2700-2711=) fixes one chip size for the
+    whole app.
+
+  - [ ] *9. The selected card's border is 1 px (WSI-28, hard gate).*
+    =cardClass(true)= is =rounded-md border … border-brand-primary bg-surface-hover=
+    (=CardList.tsx:36-41=): Tailwind =border= is 1 px.
+
+  - [ ] *10. The selected tab has no fill step (WSI-8).*
+    =.tab[aria-selected='true']= sets only =border-bottom-color=, =color=
+    and =font-weight: 500= (=app.css:2690-2695=); no background. (=.tab= is
+    shared, so this also touches other tab rows; settings.md SET-34 covers the
+    same shared =.tab=.)
+
+  Severity: low. Each item is a visual delta; WSI-28 is listed among the
+  brief's hard gates, so item 9 blocks the review exit.
+
+* Expected
+
+  The brief is =specs/Design-System/WebUI/workspace-index.md= at =70a2eb2cae=.
+
+  1. *WSI-21* (=workspace-index.md:251-256=): chips "use words, not identifiers
+     (=partially_completed= → =partially completed=) … more than three chips
+     collapse to =+N=."
+  2. *WSI-33* (=:318-322=): "*Milestones* (id, title, status in words; one line
+     each, status next to the title, not pushed to the far edge of a wide sidebar)".
+  3. *WSI-14* (=:214-217=): "in the shared input style (not a bare native
+     =<select>= with the platform's arrow and popup)". Also
+     =baseline-review.md:3424= (finding 13).
+  4. *WSI-31, WSI-32* (=:309-317=): "the =* Issue= drawer as a key/value table …
+     keys are mono, muted at ≥ 4.5:1, in a fixed column; values wrap inside the
+     sidebar". A =grid-template-columns: max-content 1fr= list meets both.
+  5. *WSI-61* (=:487-492=): top-level sections "at one level (14 px), smaller than
+     the contents title (16 px); the spec section's headings inside the
+     disclosure are one step smaller again".
+  6. *WSI-37* (=:338-340=): "measure ≤ 75 ch in the sidebar. The sidebar is ≈ 800 px
+     wide at 1920 today, so its prose runs ≈ 110 ch: cap the prose column there too."
+  7. *WSI-20* (=:248-249=): "the file part truncating from the left so the name and
+     line stay visible".
+  8. *WSI-18, WSI-21, WSI-25*: pill "≥ 20 px tall" (=:269-270=), chips "≥ 20 px
+     tall" (=:254-255=), "pill row 20 px" (=:238-239=). Either the brief accepts
+     18 px or the shared chip grows; a page-local exception would break the
+     one-chip rule.
+  9. *WSI-28* (=:289-290=): "brand border 1.5–2 px all round … plus a fill step".
+     WSI-28 is in the hard gates (=:617-619=). =baseline-review.md:3419=
+     (finding 8) proposed 2 px.
+  10. *WSI-8* (=:178-180=): "the selected one marked by a fill step *and* a ≥ 3:1
+      cue (brand underline or border)".
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Reads of the cited files at =70a2eb2cae=.
+  - Inferred from source, not measured; sizes are from the CSS values, not captures.
+  - Story ids for checking: =pages-workspace-index--areqs=,
+    =--areq-planned=, =--issues= (1600 and 1920, both themes).
+
+* Related
+
+  - =specs/Design-System/WebUI/baseline-review.md:3410-3430= (the 2026-11
+    review's findings 8, 11 and 13 cover items 2, 4, 5, 6, 9 and 3).
+  - =issues/2026-12-10-settings-md-asks-for-40px-tabs-where-portal-and-admin-md-and-the-shared-tab-are-32px.org=
+    (the shared =.tab=).
+
+* Confirmation
+
+  Not yet confirmed. Story checks on =pages-workspace-index--areqs=,
+  =--areq-planned= and =--issues= at 1600 and 1920 px in both themes, one
+  assertion per item: a milestone chip reads words, not =PARTIALLY_COMPLETED=,
+  and a fourth chip collapses to =+N= (1); the contents' milestone status sits
+  next to the title (2); sort is not a native =select= (3); the drawer renders
+  as a two-column key/value list (4); a section heading's computed font-size
+  is 14 px, under the 16 px title (5); the contents prose has a =max-width= of
+  at most 75 ch (6); a long =spec:line= keeps its line number visible (7);
+  pills and chips are at least 20 px tall (8); the selected card's border is
+  1.5–2 px (9); the selected tab has a background fill step (10).

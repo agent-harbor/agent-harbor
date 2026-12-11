@@ -1,0 +1,56 @@
+#+TITLE: =ah search= run from a subdirectory treats that directory as the repository: it scans nothing, finds nothing and leaves a stray =.ah/semantic-index.db= there
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-cli/src/main.rs (Commands::Search), crates/ah-cli/src/search.rs (SearchScope::of, members)
+  :spec: =specs/Semantic-Index.md= "Workspace Search"
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  =main= passes =--repo= or else the current directory as the repository root
+  (crates/ah-cli/src/main.rs:1450-1455@56b0a9b1b7):
+  =cli.repo ... .unwrap_or_else(|| std::env::current_dir() ...)=. No repository
+  root is looked up.
+
+  =SearchScope::of= uses that directory as the repository when no
+  =repro-workspace.toml= is above it (crates/ah-cli/src/search.rs:277-280).
+  =members= puts the index at =root.join(&settings.db_path)= and scans from the
+  same root (:413-416). The scanner reads =<root>/specs= and =<root>/.ah/memory=
+  only (crates/ah-semantic-index/src/scanner.rs:83-91).
+
+  So =ah search foo= in =<repo>/crates= prints "Index not found. Building
+  index..." (search.rs:527-529), scans =<repo>/crates/specs= (absent), writes
+  =<repo>/crates/.ah/semantic-index.db= with no documents, and prints "No
+  results found". The configuration is still the repository's, because the
+  configuration loader walks up to the repository root
+  (=discover_repo_root=, crates/config-core/src/paths.rs:95-107@56b0a9b1b7);
+  =ah search= does not use that root.
+
+* Expected
+  specs/Semantic-Index.md:343@56b0a9b1b7 ("Workspace Search"): "Outside a
+  workspace it searches the one repository, as before." :345: "Each repository
+  keeps its own index, scanned from its own root". specs/Configuration.md:4432:
+  =db-path= is "The index database, relative to the repository root".
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading; not run.
+
+* Related
+  - Searched issues/ for "ah search", "semantic-index.db", "repository root":
+    nothing on this.
+
+* Confirmation
+  Not yet confirmed. In a repository outside any Reprobuild
+  workspace, run =ah search reindex= at the root, then =cd crates && ah search
+  "sandbox profile"=. Expected: the root index's results. Actual, from the code:
+  a new empty index under =crates/.ah/=, an untracked file in the checkout, and
+  no results. Control: the same query run at the root returns those results,
+  so the test fails only because of the working directory.

@@ -1,0 +1,84 @@
+#+TITLE: No =ah spec refine= review prompt asks for the adversarial and scale lenses the spec requires, and the default flow's native prompt does not ask for an open-ended review at all
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-cli/src/spec.rs (EXTERNAL_DESIGN_REVIEW_PROMPT, render_review_prompt), ah-lib/workflows/spec-refinement/external-design-review.md, ah-lib/workflows/refinement-domains/spec/review.md
+  :spec: =specs/Spec-Writing.md= "Open-ended review, not a checklist"; "External Design Review Prompt"
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  Two review prompts are in use, and neither carries the required lenses.
+
+  1. The native =--review-only= tool, which the default agentic supervisor
+     dispatches every round, sends =EXTERNAL_DESIGN_REVIEW_PROMPT=
+     (crates/ah-cli/src/spec.rs:3526-3539@56b0a9b1b7) in full:
+     #+begin_example
+     You are a rigorous, skeptical {{REVIEWER_PERSONA}} reviewing ONE subsystem of a larger system.
+     Review ONLY this bundle; ignore any prior conversation.
+
+     For each finding: SEVERITY, exact location, precise problem, concrete failure scenario, and a
+     specific recommended fix.
+
+     MANDATORY closing section — "External dependencies I could not verify".
+     #+end_example
+     =render_review_prompt= (:4079-4123) adds only domain, web-research and
+     guidance lines for the spec domain. Nothing says the review is open-ended or
+     asks the reviewer to challenge the design.
+  2. The TypeScript round (=--loop rigid|smart=) renders
+     ah-lib/workflows/spec-refinement/external-design-review.md@56b0a9b1b7. It
+     says "This is an OPEN-ENDED design review, not a checklist" (:8-9), and its
+     spec-domain framing (ah-lib/workflows/refinement-domains/spec/review.md:6-7)
+     asks for "unspecified behaviour, contradictory requirements, boundaries nobody
+     drew, failure modes nobody named, and interfaces whose two sides disagree".
+
+  Both loops also send a separate frame-challenge lens (spec.rs:3575-3607;
+  ah-lib/workflows/spec-refinement/frame-challenge.md:3-13), which covers the
+  frame challenge and "Is there a simpler design". No prompt asks for the
+  adversarial / red-team lens or the scale lens, and none asks the reviewer to
+  report a means recorded as if it were the outcome.
+
+* Expected
+  specs/Spec-Writing.md:691-702@56b0a9b1b7 ("Open-ended review, not a
+  checklist", normative for refinement per :638-639): "*External design review*
+  must be *open-ended*. ... Every external-review prompt must additionally direct
+  the reviewer to challenge the design itself. Required lenses (in addition to
+  gap-finding): *Frame challenge* ... *Is-this-the-right-design* ...
+  *Adversarial / red-team* — what does a malicious actor, a partial failure, or a
+  race do here? *Scale* — what breaks at 10×–100× tenants/load/data?"
+
+  :104-110 (the loop's Review step) names the "open-ended External Design Review
+  Prompt", whose text (:2137-2180) lists the six lenses in priority order and
+  asks the reviewer to "report any requirement or design element that records a
+  means as if it were the outcome". The section says the prompts are "the exact
+  prompts used at each stage" (:1495).
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  - The authoritative-requirements paragraph of the spec's prompt (:2160-2162)
+    belongs to the =REQUIREMENT_CHANGE= work the spec marks unimplemented
+    (:846-850); not part of this issue.
+  - Searched issues/ for "review prompt", "red-team", "lens", "open-ended": none
+    for =ah spec refine=.
+
+* Confirmation
+  Not yet confirmed. Check: =ah spec refine --project-name P --dry-run=
+  prints the native per-reviewer review prompt (=render_dispatch_dry_run=,
+  spec.rs:3094, renders =render_review_prompt=); it contains none of "red-team",
+  "adversarial", "malicious", "10×" or "scale", and no "open-ended". The
+  TypeScript template =external-design-review.md= with =spec/review.md= as its
+  framing has none of the first five either. A test in =crates/ah-cli= would
+  assert that the rendered native prompt and the rendered TypeScript template
+  each name the adversarial/red-team and scale lenses and ask for an
+  open-ended review. Control: the same assertion for the frame-challenge lens
+  ("Is there a simpler design", =frame-challenge.md=) passes today, and the
+  TypeScript template already passes the "OPEN-ENDED" check.

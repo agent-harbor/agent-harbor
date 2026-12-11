@@ -1,0 +1,51 @@
+#+TITLE: =ah health --supported-agents all= probes an unknown agent named "all", and the =supported-agents= setting is not read
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/health/agents/mod.rs= (=get_agents_to_check=), =crates/ah-cli/src/health/mod.rs= (=HealthArgs::run=)
+  :spec: =specs/CLI/repo.md= § "ah health", lines 538-539 and 573 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =get_agents_to_check= (=crates/ah-cli/src/health/agents/mod.rs:85-106@0abed1535a=)
+  special-cases only =none=. Any explicit list is used verbatim, so
+  =--supported-agents all= checks one agent named =all=, reported as
+  ="all (unknown)"= with error "Unknown agent type", and none of the real
+  agents. =HealthArgs::run= passes only the flag
+  (=crates/ah-cli/src/health/mod.rs:319=); the configured
+  =supported-agents= (=crates/ah-cli/src/config.rs:325=, documented value
+  ="all"=) is never consulted, so a config that narrows the set has no
+  effect.
+
+* Expected
+
+  =specs/CLI/repo.md:538-539@0abed1535a=: "=--supported-agents
+  <all|codex|claude|...>= Supported agent types (default: all)"; line 573:
+  "Honors =supported-agents= from config/flags; default is =all=."
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading; the unit tests cover =none= and the default
+  list only (=agents/mod.rs:108-147=).
+
+* Related
+
+  None found.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah health --supported-agents all --json --skip-fs= returns one agent key
+  =all_(unknown)= and no =claude=/=codex= entries. With
+  =supported-agents = "claude"= in the config, =ah health= still probes
+  every agent.

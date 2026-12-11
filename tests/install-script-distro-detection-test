@@ -60,9 +60,9 @@ ish_make_bin "$apt_only_bin" dnf yum rpm pacman apk
 # shellcheck disable=SC2016 # $arch is pacman's, written literally
 route_marker() {
   case "$1" in
-  apt) echo "sudo apt-get install -y agent-harbor tmux" ;;
-  dnf) echo "sudo dnf install -y agent-harbor tmux" ;;
-  yum) echo "sudo yum install -y agent-harbor tmux" ;;
+  apt) echo "sudo apt-get install -y agent-harbor-archive-keyring agent-harbor tmux" ;;
+  dnf) echo "sudo dnf install -y agent-harbor-archive-keyring agent-harbor tmux" ;;
+  yum) echo "sudo yum install -y agent-harbor-archive-keyring agent-harbor tmux" ;;
   pacman) echo 'Server = https://arch.agent-harbor.com/$arch' ;;
   apk) echo "https://apk.agent-harbor.com/v3.19/main" ;;
   nixos) echo "services.agent-harbor.enable = true;" ;;
