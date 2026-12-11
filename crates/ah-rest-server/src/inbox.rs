@@ -1152,6 +1152,13 @@ pub struct InboxTracker {
     /// The inbox cursors' moves, announced on the inbox streams of each
     /// cursor's owner (FES-M13, [`crate::inbox_cursors`]).
     cursor_moves: crate::inbox_cursors::CursorMoves,
+    /// What credential rotation did about each `login_expired` item, by item
+    /// id ([`crate::login_rotation`]). Kept in memory: a restarted server
+    /// rotates an item again, which moves nothing a refused switch did not.
+    rotations: Arc<std::sync::Mutex<HashMap<String, ah_rest_api_contract::InboxLoginRotation>>>,
+    /// The login requests credential rotation raised, by request id: the
+    /// session and the item each renews ([`crate::login_rotation`]).
+    rotation_logins: Arc<std::sync::Mutex<HashMap<String, (String, String)>>>,
 }
 
 /// A session's budget trip as the store published it.
@@ -1247,6 +1254,52 @@ impl SessionEventObserver for InboxTracker {
 }
 
 impl InboxTracker {
+    /// The rotation of the `login_expired` item `item_id`: what rotation
+    /// recorded, or `rotating` before it has an outcome.
+    pub fn rotation_of(&self, item_id: &str) -> ah_rest_api_contract::InboxLoginRotation {
+        self.rotations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(item_id)
+            .cloned()
+            .unwrap_or_else(|| ah_rest_api_contract::InboxLoginRotation {
+                outcome: "rotating".to_string(),
+                reason: None,
+                login_request_id: None,
+                actions: Vec::new(),
+            })
+    }
+
+    /// Remember that rotation raised login request `request_id` to renew the
+    /// login of `session_id`, whose wait is `item_id`.
+    pub fn expect_rotation_login(&self, request_id: &str, session_id: &str, item_id: &str) {
+        self.rotation_logins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                request_id.to_string(),
+                (session_id.to_string(), item_id.to_string()),
+            );
+    }
+
+    /// The session and item of the rotation login request `request_id`,
+    /// forgotten as they are returned; `None` for any other request.
+    pub fn take_rotation_login(&self, request_id: &str) -> Option<(String, String)> {
+        self.rotation_logins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(request_id)
+    }
+
+    /// Record what rotation did about `item_id`, and wake the inbox's readers.
+    pub fn set_rotation(&self, item_id: &str, rotation: ah_rest_api_contract::InboxLoginRotation) {
+        self.rotations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(item_id.to_string(), rotation);
+        self.changed.notify_waiters();
+    }
+
     /// A tracker with `settings`.
     pub fn new(settings: InboxSettings) -> Self {
         Self {
@@ -1498,6 +1551,8 @@ struct ItemContext {
     /// The session's Manager role, when it is one of the Manager's own
     /// ([`crate::manager_session::MANAGER_ROLE_LABEL`]).
     manager_role: Option<String>,
+    /// The credential rotation of a `login_expired` item.
+    rotation: Option<ah_rest_api_contract::InboxLoginRotation>,
     /// The session's `manager` block, when the read holds it.
     manager: Option<ah_rest_api_contract::ManagerRequest>,
     /// The budget approval of a `budget_approval_required` item.
@@ -1842,6 +1897,7 @@ fn note_item(note: crate::voice_notes::NoteRecord) -> (InboxCandidate, ItemConte
             surface: note.surface,
         }),
         call: None,
+        rotation: None,
     };
     (candidate, context)
 }
@@ -1990,6 +2046,7 @@ fn caller_call_verdicts(
                     n: verdict.n,
                     title,
                 }),
+                rotation: None,
             };
             (candidate, context)
         })
@@ -2593,6 +2650,10 @@ async fn rank_waiting_sessions(
             crate::roster::manager_of(&topics, &session.id).map(|manager| (*manager).clone())
         });
         let id = waiting.item_id(&session.id);
+        // An expired login goes to credential rotation (NI-AREQ3), whose
+        // outcome the item carries.
+        let rotation = (waiting.kind == ah_inbox::InboxItemKind::LoginExpired)
+            .then(|| state.inbox.rotation_of(&id));
         candidates.push(InboxCandidate {
             id: id.clone(),
             session_id: Some(session.id.clone()),
@@ -2624,6 +2685,7 @@ async fn rank_waiting_sessions(
                     .flatten(),
                 note: None,
                 call: None,
+                rotation,
             },
         );
     }
@@ -2690,6 +2752,7 @@ async fn rank_waiting_sessions(
                 last_message: None,
                 note: None,
                 call: None,
+                rotation: None,
             },
         );
     }
@@ -2791,6 +2854,7 @@ fn budget_item(
             cache_expires_in_secs,
             spend,
         }),
+        rotation: None,
     };
     (candidate, context)
 }
@@ -2959,6 +3023,7 @@ fn wire_item(item: RankedItem, context: ItemContext) -> InboxItem {
         note: context.note,
         last_message: context.last_message,
         manager_disposition: None,
+        rotation: context.rotation,
     }
 }
 

@@ -75,6 +75,9 @@ pub struct SeedAssembly {
     /// (`ah manager tui --account`, or the selection policy's choice).
     /// `None`: no account is pinned.
     pub account: Option<String>,
+    /// The model the baseline and every fork run (`manager.model`, as the
+    /// workspace's configuration resolves it). `None`: the agent's default.
+    pub model: Option<String>,
 }
 
 /// Where the launch is. Not `Debug`: it borrows the launching environment as
@@ -365,6 +368,7 @@ pub fn assemble(config: &ManagerAgentConfig, ctx: &LaunchContext<'_>) -> Result<
         operator_env,
         sandbox,
         account: None,
+        model: None,
     })
 }
 
