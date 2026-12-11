@@ -100,6 +100,11 @@ mod windows_metadata;
 
 /// The defaults and names `config` hands the hosts that build an `FsConfig`.
 mod config_contract;
+/// The mode predicates of `platform`: what an `st_mode` says an object is.
+mod platform_modes;
+/// The conversions `types` promises at its edges (rename flags, link kinds,
+/// `MetadataOnlyFd`).
+mod types_contract;
 /// Which directory `workspace::detect_workspace_root` calls a workspace.
 mod workspace_detection;
 
