@@ -1974,3 +1974,60 @@ async fn a_copy_from_a_shallow_checkout_is_completed_from_the_upstream_or_not_ke
     assert!(!fx.pool.join("shallow").exists(), "the pool stays complete");
     before.assert_unchanged(&fx);
 }
+
+/// Retention leaves alone a remote the set keeps whose mirror is the pool
+/// it was recorded at (§ "Reprobuild clone-cache mode", rule 8, "Leaving a
+/// pool": only a remote that left the set, or whose fetcher stopped using
+/// the pool, loses its refs): with a retention of zero, run twice in a row
+/// with no round in between, nothing is answered as retired, and the
+/// remote's refs in the pool (its branch and its kept commit) and its model
+/// are as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn retention_never_retires_a_kept_remote_in_its_pool_however_often_it_runs() {
+    let mut log = TestLog::new("retention_never_retires_a_kept_remote_in_its_pool");
+    let fx = Fixture::new();
+    let db = database(&fx.root).await;
+    let fetcher = fx.fetcher(Arc::clone(&db), Duration::from_secs(30));
+    let main = fx.upstream.tip("main");
+    let id = fetcher
+        .register_checkout(ORG, &fx.leaf, "origin", None, None)
+        .await
+        .expect("register")
+        .remote_id;
+    let round = recorded(fetcher.run_round(ORG, &id).await.expect("round"));
+    log.record(format_args!("round: {round:?}"));
+    assert_eq!(round.record.state, RemoteState::Ok, "{round:?}");
+    assert_eq!(round.record.mirror_kind, MirrorKind::ReprobuildPool);
+    assert_eq!(
+        fetcher.keep(ORG, &id, "badges", &main, "pr-1", None).await.expect("keep"),
+        KeepOutcome::Pinned
+    );
+    let mirror = fetcher.mirror(ORG, &id).expect("mirror");
+    assert_eq!(mirror.path, fx.pool);
+    let ours = || {
+        fx.forge.git(
+            &fx.pool,
+            &[
+                "for-each-ref",
+                "--format=%(objectname) %(refname)",
+                &mirror.namespace,
+            ],
+        )
+    };
+    let before = ours();
+    log.record(format_args!("our refs:\n{before}"));
+    assert!(
+        before.contains(&format!("{main} {}/heads/main", mirror.namespace))
+            && before.contains(&format!("{main} {}/keep/badges/{main}", mirror.namespace)),
+        "{before}"
+    );
+
+    let keep = BTreeSet::from([id.clone()]);
+    for pass in ["first", "second"] {
+        let retired = fetcher.retire_unused(ORG, &keep, Duration::ZERO).await.expect("retire");
+        log.record(format_args!("{pass} retention: {retired:?}"));
+        assert!(retired.is_empty(), "{pass}: {retired:?}");
+        assert_eq!(ours(), before, "{pass}: the kept remote's refs");
+    }
+    assert!(fetcher.remote(ORG, &id).await.expect("remote").is_some());
+}
