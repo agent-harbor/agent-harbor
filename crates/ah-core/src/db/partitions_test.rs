@@ -3,11 +3,12 @@
 
 //! Integration tests for PostgreSQL partition management.
 //!
-//! These tests require a running PostgreSQL instance and are only executed
-//! when the test suite is run with the proper database configuration.
-
-// Test code is allowed to use println!/eprintln! per Logging Guidelines
-#![allow(clippy::disallowed_methods)]
+//! The PostgreSQL tests need the server the canonical `just test-*` targets
+//! provide (`scripts/with-ephemeral-postgres.sh` exports a superuser
+//! `DATABASE_URL`). They follow the repo's panic-not-skip discipline: without
+//! a PostgreSQL `DATABASE_URL` they fail instead of passing vacuously. The
+//! tests that need no server (name generation, the non-UUID refusals) run
+//! everywhere.
 
 #[cfg(test)]
 mod tests {
@@ -38,26 +39,27 @@ mod tests {
     }
 
     impl ScratchDb {
-        /// Create a fresh database on the `TEST_DATABASE_URL` server, or
-        /// `None` when no PostgreSQL test server is configured.
-        async fn create() -> Option<Self> {
-            let admin = get_test_pool().await?;
+        /// Create a fresh database on the `DATABASE_URL` server. Panics
+        /// when no PostgreSQL test server is configured.
+        async fn create() -> Self {
+            let url = test_database_url();
+            let admin = PgPool::connect(&url)
+                .await
+                .unwrap_or_else(|e| panic!("connect to the DATABASE_URL PostgreSQL: {e}"));
             let name = format!("ah_partitions_{}", uuid::Uuid::new_v4().simple());
             // `name` is a fixed prefix plus 32 hex digits: a safe identifier.
             sqlx::query(&format!("CREATE DATABASE {name}"))
                 .execute(&admin)
                 .await
                 .expect("CREATE DATABASE for the partition test");
-            let url = std::env::var("TEST_DATABASE_URL").ok()?;
-            let options = PgConnectOptions::from_str(&url)
-                .expect("TEST_DATABASE_URL parses")
-                .database(&name);
+            let options =
+                PgConnectOptions::from_str(&url).expect("DATABASE_URL parses").database(&name);
             let pool = PgPoolOptions::new()
                 .max_connections(2)
                 .connect_with(options)
                 .await
                 .expect("connect to the scratch database");
-            Some(Self { admin, pool, name })
+            Self { admin, pool, name }
         }
 
         /// Create every parent table, partitioned by `LIST (tenant_id)`
@@ -96,6 +98,17 @@ mod tests {
             .expect("read pg_inherits")
         }
 
+        /// Whether a relation named `name` exists in `public`.
+        async fn relation_exists(&self, name: &str) -> bool {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT to_regclass(format('public.%I', $1::text)) IS NOT NULL",
+            )
+            .bind(name)
+            .fetch_one(&self.pool)
+            .await
+            .expect("read to_regclass")
+        }
+
         async fn drop(self) {
             self.pool.close().await;
             sqlx::query(&format!(
@@ -108,28 +121,26 @@ mod tests {
         }
     }
 
-    /// Helper to check if we're running in a PostgreSQL test environment.
-    fn is_postgres_test_env() -> bool {
-        std::env::var("TEST_DATABASE_URL")
-            .ok()
-            .and_then(|url| {
-                if url.starts_with("postgres://") || url.starts_with("postgresql://") {
-                    Some(true)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(false)
+    /// The PostgreSQL server the canonical `just test-*` targets provide
+    /// (`scripts/with-ephemeral-postgres.sh`). A missing or non-PostgreSQL
+    /// `DATABASE_URL` fails the test instead of passing it vacuously.
+    fn test_database_url() -> String {
+        let url = std::env::var("DATABASE_URL")
+            .expect("just test-rust-package must provide an ephemeral PostgreSQL DATABASE_URL");
+        assert!(
+            url.starts_with("postgres://") || url.starts_with("postgresql://"),
+            "partition test DATABASE_URL must target PostgreSQL"
+        );
+        url
     }
 
-    /// Get PostgreSQL connection pool for testing.
-    async fn get_test_pool() -> Option<PgPool> {
-        if !is_postgres_test_env() {
-            return None;
-        }
-
-        let url = std::env::var("TEST_DATABASE_URL").ok()?;
-        PgPool::connect(&url).await.ok()
+    /// A pool that points at a port nothing listens on and is lazy: any
+    /// attempt to run SQL surfaces as a connection error.
+    fn unreachable_pool() -> PgPool {
+        PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(2))
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .expect("lazy pool")
     }
 
     /// Regression: the tenant id used to be bound as `$1` of a `DO` block,
@@ -139,12 +150,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn test_create_tenant_partition_on_partitioned_parents() {
-        let Some(db) = ScratchDb::create().await else {
-            eprintln!(
-                "Skipping PostgreSQL partition test: TEST_DATABASE_URL not set or not PostgreSQL"
-            );
-            return;
-        };
+        let db = ScratchDb::create().await;
         db.create_parents(&[]).await;
 
         let uuid = uuid::Uuid::new_v4().hyphenated().to_string();
@@ -204,10 +210,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn test_create_tenant_partition_refuses_non_uuid_before_sql() {
-        let pool = PgPoolOptions::new()
-            .acquire_timeout(Duration::from_secs(2))
-            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
-            .expect("lazy pool");
+        let pool = unreachable_pool();
 
         for bad in ["x') ; DROP TABLE tasks; --", "not-a-uuid", ""] {
             let org_id: TenantId =
@@ -225,17 +228,43 @@ mod tests {
         assert_eq!(pool.size(), 0, "no connection may be opened");
     }
 
+    /// `drop_tenant_partition` refuses a tenant id that is not a UUID
+    /// (reachable through `Deserialize`) before any SQL runs. `x, tasks` is
+    /// the case that mattered: the old drop spliced the raw id into
+    /// `DROP TABLE IF EXISTS tasks_tenant_x, tasks CASCADE`, which drops the
+    /// parent `tasks` with every tenant's partition.
+    ///
+    /// Falsifying mutation: derive the names from the raw `org_id` instead of
+    /// `canonical_tenant_id(org_id)?` in `drop_tenant_partition` (or restore
+    /// the old body). The call then tries the unreachable pool and fails with
+    /// a connection error, not "not a UUID".
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_drop_tenant_partition_refuses_non_uuid_before_sql() {
+        let pool = unreachable_pool();
+
+        for bad in ["x, tasks", "x') ; DROP TABLE tasks; --", "not-a-uuid"] {
+            let org_id: TenantId =
+                serde_json::from_value(serde_json::Value::String(bad.to_string()))
+                    .expect("TenantId deserializes without validation");
+            let err = drop_tenant_partition(&pool, &org_id)
+                .await
+                .expect_err("a non-UUID tenant id must be refused");
+            let message = err.to_string();
+            assert!(
+                message.contains("not a UUID"),
+                "expected a validation error for {bad:?}, got: {message}"
+            );
+        }
+        assert_eq!(pool.size(), 0, "no connection may be opened");
+    }
+
     /// A parent that is missing or not partitioned fails the call, names the
     /// parent, and leaves no partition of any other parent behind.
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn test_create_tenant_partition_missing_or_unpartitioned_parent() {
-        let Some(db) = ScratchDb::create().await else {
-            eprintln!(
-                "Skipping PostgreSQL partition test: TEST_DATABASE_URL not set or not PostgreSQL"
-            );
-            return;
-        };
+        let db = ScratchDb::create().await;
         let org_id = TenantId::new("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap();
 
         // No parent exists: the first one is named.
@@ -263,12 +292,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn test_create_tenant_partition_same_named_ordinary_table() {
-        let Some(db) = ScratchDb::create().await else {
-            eprintln!(
-                "Skipping PostgreSQL partition test: TEST_DATABASE_URL not set or not PostgreSQL"
-            );
-            return;
-        };
+        let db = ScratchDb::create().await;
         db.create_parents(&[]).await;
         let org_id = TenantId::new("dddddddd-dddd-dddd-dddd-dddddddddddd").unwrap();
         let child = partition_name_for_tenant(&org_id, "events");
@@ -303,46 +327,94 @@ mod tests {
         );
     }
 
+    /// Dropping partitions that do not exist succeeds, with no parents and
+    /// with partitioned parents, and leaves the parents in place.
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn test_drop_tenant_partition_idempotent() {
-        // Skip if not in PostgreSQL test environment
-        let Some(pool) = get_test_pool().await else {
-            eprintln!(
-                "Skipping PostgreSQL partition test: TEST_DATABASE_URL not set or not PostgreSQL"
-            );
-            return;
-        };
-
+        let db = ScratchDb::create().await;
         let org_id = TenantId::new("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap();
 
-        // Dropping non-existent partitions should be idempotent (no error)
-        let result = drop_tenant_partition(&pool, &org_id).await;
+        // No parent exists: nothing to drop.
+        let result = drop_tenant_partition(&db.pool, &org_id).await;
         assert!(
             result.is_ok(),
             "drop_tenant_partition should be idempotent: {:?}",
             result
         );
 
-        // Dropping again should also succeed
-        let result = drop_tenant_partition(&pool, &org_id).await;
-        assert!(
-            result.is_ok(),
-            "drop_tenant_partition should be idempotent on second call: {:?}",
-            result
+        // The parents exist but the tenant has no partitions.
+        db.create_parents(&[]).await;
+        for _ in 0..2 {
+            let result = drop_tenant_partition(&db.pool, &org_id).await;
+            assert!(
+                result.is_ok(),
+                "drop_tenant_partition should be idempotent: {:?}",
+                result
+            );
+        }
+        for table in PARENTS {
+            assert!(db.relation_exists(table).await, "parent {table} kept");
+        }
+
+        db.drop().await;
+    }
+
+    /// A relation with a partition's name that is not the tenant's partition
+    /// of the parent is not dropped: the call fails, names it, and drops
+    /// nothing, not even the tenant's real partitions of the parents before it.
+    ///
+    /// Falsifying mutations: drop without the `pg_inherits` check (the
+    /// ordinary table is dropped and the call succeeds), or run each `DROP`
+    /// outside the transaction (the `tasks` partition, dropped before the
+    /// refusal, stays dropped).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_drop_tenant_partition_refuses_same_named_ordinary_table() {
+        let db = ScratchDb::create().await;
+        db.create_parents(&[]).await;
+        let uuid = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee";
+        let org_id = TenantId::new(uuid).unwrap();
+
+        // The tenant's real partition of `tasks`, the first parent visited.
+        let tasks_child = partition_name_for_tenant(&org_id, "tasks");
+        sqlx::query(&format!(
+            "CREATE TABLE {tasks_child} PARTITION OF tasks FOR VALUES IN ('{uuid}')"
+        ))
+        .execute(&db.pool)
+        .await
+        .expect("create the tenant's tasks partition");
+        // An ordinary table with the name of the tenant's `events` partition.
+        let impostor = partition_name_for_tenant(&org_id, "events");
+        sqlx::query(&format!(
+            "CREATE TABLE {impostor} (id bigint, tenant_id text)"
+        ))
+        .execute(&db.pool)
+        .await
+        .expect("create the impostor table");
+
+        let err = drop_tenant_partition(&db.pool, &org_id)
+            .await
+            .expect_err("an ordinary table must not be dropped as the partition");
+        assert!(err.to_string().contains(&impostor), "got: {err}");
+
+        assert!(db.relation_exists(&impostor).await, "{impostor} kept");
+        assert_eq!(
+            db.partition_bound("tasks", &tasks_child).await.as_deref(),
+            Some(format!("FOR VALUES IN ('{uuid}')").as_str()),
+            "the tasks partition dropped before the refusal was rolled back"
         );
+        for table in PARENTS {
+            assert!(db.relation_exists(table).await, "parent {table} kept");
+        }
+
+        db.drop().await;
     }
 
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn test_create_and_drop_partition_lifecycle() {
-        // Skip if not in PostgreSQL test environment
-        let Some(db) = ScratchDb::create().await else {
-            eprintln!(
-                "Skipping PostgreSQL partition test: TEST_DATABASE_URL not set or not PostgreSQL"
-            );
-            return;
-        };
+        let db = ScratchDb::create().await;
         db.create_parents(&[]).await;
 
         let org_id = TenantId::new("cccccccc-cccc-cccc-cccc-cccccccccccc").unwrap();

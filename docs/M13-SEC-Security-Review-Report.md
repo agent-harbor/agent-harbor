@@ -16,7 +16,11 @@
 > `create_tenant_partition` used to return success without creating anything on
 > that schema and could not create a partition on a partitioned one (it bound the
 > tenant id into a `DO` block, which takes no parameters); it now fails and names
-> the missing parent, and embeds the validated UUID with `format('%L', …)`. The
+> the missing parent, and embeds the validated UUID with `format('%L', …)`.
+> `drop_tenant_partition` used to splice the unvalidated id into
+> `DROP TABLE IF EXISTS … CASCADE`, so a deserialized id such as `x, tasks`
+> dropped a parent table; it now refuses a non-UUID before any SQL and drops,
+> in one transaction, only the tenant's partition of each parent. The
 > replication setup creates a passwordless role. Appendix B's "IMPLEMENTED" and the injection
 > and replication assessments below do not hold. The replica examples fail as
 > written: `replica-01` is not a slot name (lowercase letters, digits and

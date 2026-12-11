@@ -19,14 +19,20 @@
 //!
 //! # Security
 //!
-//! - The tenant ID is validated as a UUID before any SQL runs:
+//! - [`create_tenant_partition`] and [`drop_tenant_partition`] validate the
+//!   tenant ID as a UUID, and canonicalise it, before any SQL runs:
 //!   [`TenantId`]'s `Deserialize` does not validate, so a value read from
-//!   outside cannot be trusted to be one.
-//! - The partition DDL is built by PostgreSQL's `format()`: identifiers with
-//!   `%I`, the partition bound with `%L` of the UUID. The value never reaches
-//!   the DDL as a bind parameter, which neither a `DO` block nor a partition
-//!   bound accepts (`specs/Durable-Execution-State-and-HA.md`, production
-//!   database requirements).
+//!   outside cannot be trusted to be one. [`sanitize_tenant_id`] and
+//!   [`partition_name_for_tenant`] do not validate; their output is a safe
+//!   identifier only for a UUID.
+//! - The partition DDL of both is built by PostgreSQL's `format()`:
+//!   identifiers with `%I` under a fixed `public.` schema, the partition
+//!   bound with `%L` of the UUID. The value never reaches the DDL as a bind
+//!   parameter, which neither a `DO` block nor a partition bound accepts
+//!   (`specs/Durable-Execution-State-and-HA.md`, production database
+//!   requirements).
+//! - Both run in one transaction and act only on a relation that
+//!   `pg_inherits` shows to be the tenant's partition of the expected parent.
 //! - Cross-partition access is prevented at the database level
 //!
 //! # Usage
@@ -84,8 +90,11 @@ fn canonical_tenant_id(org_id: &TenantId) -> crate::Result<TenantId> {
 /// Sanitize a tenant ID for use in SQL partition names.
 ///
 /// This function removes hyphens from the UUID format to create a valid
-/// PostgreSQL identifier. The tenant ID is already validated by the TenantId
-/// type, so we only need to remove hyphens.
+/// PostgreSQL identifier. It does not validate: a [`TenantId`] built through
+/// `Deserialize` can hold any string, and this function returns it with only
+/// the hyphens removed. Code that puts the result into SQL must validate the
+/// tenant ID as a UUID first, as [`create_tenant_partition`] and
+/// [`drop_tenant_partition`] do.
 ///
 /// # Examples
 ///
@@ -97,7 +106,7 @@ fn canonical_tenant_id(org_id: &TenantId) -> crate::Result<TenantId> {
 /// assert_eq!(sanitized, "123e4567e89b12d3a456426614174000");
 /// ```
 pub fn sanitize_tenant_id(org_id: &TenantId) -> String {
-    // TenantId is already validated as a UUID, so we just need to remove hyphens
+    // No validation here (see above): the caller owns that.
     org_id.as_str().replace('-', "")
 }
 
@@ -260,8 +269,11 @@ pub async fn create_tenant_partition(pool: &PgPool, org_id: &TenantId) -> crate:
 
 /// Drop partitions for a tenant.
 ///
-/// This function drops all partitions associated with a tenant. This is typically
-/// used when a tenant is being deleted and all their data should be removed.
+/// This function drops the tenant's partition of each parent table the
+/// tenant can have one of (the same five as [`create_tenant_partition`]).
+/// This is typically used when a tenant is being deleted and all their data
+/// should be removed. All five are dropped in one transaction: the call
+/// either drops every one that exists or none.
 ///
 /// # Warning
 ///
@@ -270,10 +282,21 @@ pub async fn create_tenant_partition(pool: &PgPool, org_id: &TenantId) -> crate:
 ///
 /// # Errors
 ///
-/// Returns an error if:
-/// - The database connection fails
-/// - SQL execution fails
-/// - The tenant ID is invalid
+/// Returns an error, and drops nothing, if:
+/// - The tenant ID is not a UUID (checked before any SQL runs)
+/// - A relation with a partition's name exists in `public` that is not that
+///   tenant's partition of the parent (the error names it)
+/// - The database connection fails or SQL execution fails
+///
+/// A partition that does not exist is skipped, so the call is idempotent.
+///
+/// # Security
+///
+/// - The tenant ID is validated as a UUID and canonicalised before use
+/// - Only a relation that `pg_inherits` shows to be the tenant's partition of
+///   `public.{parent}` (bound `FOR VALUES IN ('<uuid>')`) is dropped
+/// - The DDL is built by PostgreSQL's `format()`: `public.%I` for the
+///   partition name; no value is spliced into the statement text by Rust
 ///
 /// # Example
 ///
@@ -289,29 +312,71 @@ pub async fn create_tenant_partition(pool: &PgPool, org_id: &TenantId) -> crate:
 /// # }
 /// ```
 pub async fn drop_tenant_partition(pool: &PgPool, org_id: &TenantId) -> crate::Result<()> {
-    let tables = vec![
-        "tasks",
-        "sessions",
-        "events",
-        "fs_snapshots",
-        "audit_events",
-    ];
+    // Refuse a non-UUID before touching the database: `TenantId`'s
+    // `Deserialize` does not validate, and an unchecked `x, tasks` would
+    // name a parent table among the relations to drop.
+    let tenant = canonical_tenant_id(org_id)?;
+    // The exact text `pg_get_expr` gives for the bound `create_tenant_partition`
+    // writes (see there).
+    let expected_bound = format!("FOR VALUES IN ('{}')", tenant.as_str());
 
-    for table in tables {
-        let partition_name = partition_name_for_tenant(org_id, table);
+    let mut tx = pool.begin().await.map_err(|e| {
+        crate::Error::generic(format!("Failed to begin the partition transaction: {e}"))
+    })?;
 
-        // Drop partition if it exists
-        // PostgreSQL will handle CASCADE automatically for dependent objects
-        let sql = format!("DROP TABLE IF EXISTS {} CASCADE", partition_name);
-
-        sqlx::query(&sql).execute(pool).await.map_err(|e| {
+    for table in PARTITIONED_TABLES {
+        let partition_name = partition_name_for_tenant(&tenant, table);
+        let failed = |e: sqlx::Error| {
             crate::Error::generic(format!(
-                "Failed to drop partition {}: {}",
-                partition_name, e
+                "Failed to drop partition public.{partition_name} of public.{table}: {e}"
             ))
-        })?;
+        };
+
+        // A row: a relation of the partition's name exists in `public`. Its
+        // value: that relation's partition bound if it is a partition of
+        // `public.{table}`, NULL if it is anything else.
+        let found: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT (SELECT pg_get_expr(c.relpartbound, c.oid)
+                       FROM pg_inherits i
+                       JOIN pg_class p ON p.oid = i.inhparent
+                       JOIN pg_namespace pn ON pn.oid = p.relnamespace
+                      WHERE i.inhrelid = c.oid
+                        AND pn.nspname = 'public' AND p.relname = $2)
+               FROM pg_class c
+               JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = 'public' AND c.relname = $1",
+        )
+        .bind(&partition_name)
+        .bind(table)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(failed)?;
+        match found {
+            // Nothing of that name: already dropped, or never created.
+            None => continue,
+            Some(bound) if bound.as_deref() == Some(expected_bound.as_str()) => {}
+            Some(_) => {
+                return Err(crate::Error::generic(format!(
+                    "Cannot drop tenant partitions: public.{partition_name} exists \
+                     but is not the tenant's partition of public.{table}"
+                )));
+            }
+        }
+
+        // PostgreSQL builds the DDL: `%I` quotes the partition name, and the
+        // schema is fixed, so `search_path` cannot redirect it.
+        let ddl: String =
+            sqlx::query_scalar("SELECT format('DROP TABLE public.%I CASCADE', $1::text)")
+                .bind(&partition_name)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(failed)?;
+        sqlx::query(&ddl).execute(&mut *tx).await.map_err(failed)?;
     }
 
+    tx.commit().await.map_err(|e| {
+        crate::Error::generic(format!("Failed to commit the partition transaction: {e}"))
+    })?;
     Ok(())
 }
 
