@@ -335,6 +335,11 @@ fn rust_plugin_host_process_isolation_prevents_head_of_line_blocking() {
 /// `(plugin, isolation scope)` — so one plugin serving two scopes is two
 /// processes — and `children` lists their keys once each, in key order,
 /// whatever order the plan gave them in.
+///
+/// This is the direct check of `PluginHost::children` ("every child key,
+/// ordered"). Its only other caller is the fixture's owner mode, which takes
+/// the first key of a one-child plan (`tree_containment`'s abrupt-owner-death
+/// tests), so neither the completeness nor the order of the list was checked.
 #[test]
 fn the_host_lists_every_planned_child_once_in_key_order() {
     run(
