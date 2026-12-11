@@ -69,7 +69,8 @@ use ah_extensions::{
     Credential, CredentialKind, Extension, InjectTarget, McpServer, Plugin, interpolate_options,
 };
 
-use crate::mcp_config::{McpServerConfig, McpTransportType, merge_and_write_mcp_config};
+use crate::agent_config::delivery::{Edit, PlantedLinks, Removal, confined};
+use crate::mcp_config::{McpServerConfig, McpTransportType, merge_mcp_servers};
 use crate::traits::{AgentLaunchConfig, SkillConfig};
 
 /// The env-var value prefix used to stand in for a not-yet-resolved Extension
@@ -541,19 +542,49 @@ pub fn translate_with_options(
 /// contributions (skill configs, MCP server configs, credential env mappings,
 /// Goose extension args) are applied to a launch config via
 /// [`apply_to_launch_config`], not written here.
+///
+/// The agent writes in `root` (the workspace, or its home), before this
+/// launch or, from another session, while it runs, and could have put a
+/// symbolic link where an artifact goes. So `root` is made by path when it is
+/// missing (above it nothing is the agent's), and below it each artifact is
+/// written as agent-config delivery writes a file
+/// (`agent_config::delivery::confined::update`): reached from `root` one
+/// component at a time without following a link, each missing directory made
+/// with `mkdirat` in the directory before it, and the file replaced by a new
+/// one renamed over its name, or created exclusively. A link on the way or
+/// at the name is refused: materialize returns an error naming it, and
+/// nothing is written through it. The MCP JSON file is merged into, keeping
+/// its other keys and servers ([`crate::mcp_config::merge_mcp_servers`]).
 pub fn materialize(
     outcome: &TranslationOutcome,
     root: &Path,
+) -> Result<Vec<MaterializedArtifact>, TranslationError> {
+    std::fs::create_dir_all(root).map_err(|e| TranslationError::Materialize {
+        path: root.to_path_buf(),
+        message: format!("failed to create directory: {e}"),
+    })?;
+    let mut links = PlantedLinks::default();
+    let written = write_artifacts(outcome, root, &mut links);
+    links.report();
+    written
+}
+
+/// [`materialize`]'s writes, each through `confined::update`; every
+/// symbolic link met goes into `links`.
+fn write_artifacts(
+    outcome: &TranslationOutcome,
+    root: &Path,
+    links: &mut PlantedLinks,
 ) -> Result<Vec<MaterializedArtifact>, TranslationError> {
     let mut artifacts = Vec::new();
 
     // Skills → the agent's skill directory.
     if let Some(skills_root) = skills_root_for(outcome.agent, root) {
         for skill in &outcome.skills {
-            let skill_dir = skills_root.join(&skill.name);
-            create_dir_all(&skill_dir)?;
-            let path = skill_dir.join("SKILL.md");
-            write_file(&path, skill.content.as_bytes())?;
+            let path = skills_root.join(&skill.name).join("SKILL.md");
+            write_confined(root, &path, links, |_| {
+                Ok(Edit::Replace(skill.content.as_bytes().to_vec()))
+            })?;
             artifacts.push(MaterializedArtifact {
                 path,
                 kind: ArtifactKind::Skill,
@@ -566,21 +597,17 @@ pub fn materialize(
     if !outcome.mcp_servers.is_empty() && outcome.mcp_delivery == McpDelivery::NativeFile {
         if let Some(mcp_target) = mcp_config_target(outcome.agent, root) {
             let McpConfigTarget { path, format } = mcp_target;
-            if let Some(parent) = path.parent() {
-                create_dir_all(parent)?;
-            }
             match format {
-                McpConfigFormat::Json => {
-                    merge_and_write_mcp_config(&outcome.mcp_servers, &path).map_err(|message| {
-                        TranslationError::Materialize {
-                            path: path.clone(),
-                            message,
-                        }
-                    })?;
-                }
+                McpConfigFormat::Json => write_confined(root, &path, links, |bytes| {
+                    merge_mcp_servers(bytes, &outcome.mcp_servers).map(Edit::Replace).map_err(
+                        |message| std::io::Error::new(std::io::ErrorKind::InvalidData, message),
+                    )
+                })?,
                 McpConfigFormat::CodexToml => {
                     let toml = codex_config_toml(&outcome.mcp_servers);
-                    write_file(&path, toml.as_bytes())?;
+                    write_confined(root, &path, links, |_| {
+                        Ok(Edit::Replace(toml.as_bytes().to_vec()))
+                    })?;
                 }
             }
             artifacts.push(MaterializedArtifact {
@@ -593,25 +620,77 @@ pub fn materialize(
     Ok(artifacts)
 }
 
+/// Write the artifact `path` under `root` with what `edit` makes of its
+/// current bytes, without following a link (`confined::update`). The
+/// directories made on the way are not recorded: [`teardown`] removes the
+/// artifacts it recomputes from the outcome, and each skill's own directory.
+fn write_confined(
+    root: &Path,
+    path: &Path,
+    links: &mut PlantedLinks,
+    edit: impl FnMut(Option<&[u8]>) -> std::io::Result<Edit>,
+) -> Result<(), TranslationError> {
+    confined::update(root, path, links, &mut Vec::new(), edit).map_err(|error| {
+        TranslationError::Materialize {
+            path: path.to_path_buf(),
+            message: format!("failed to write file: {error}"),
+        }
+    })
+}
+
 /// Remove exactly the artifacts [`materialize`] would write for this outcome,
 /// leaving a clean tree. Missing artifacts are ignored (teardown is safe to run
 /// without a preceding materialize, or twice). Returns the paths removed.
+///
+/// Teardown runs after the agent, outside its sandbox, in a root the agent
+/// could write while it ran (the workspace, or its home). Each artifact is
+/// therefore removed as agent-config teardown removes what it delivered
+/// (`agent_config::delivery::confined::remove`): reached from `root` one
+/// component at a time without following a symbolic link, and removed with
+/// `unlinkat` in the directory that holds it (on Windows, with every
+/// directory on the way held open, so none can be swapped for a link: the
+/// held walk, `agent_config::held_walk`). A link at an artifact's own
+/// name is removed itself, never its target. A link on the way to one (say
+/// `.claude/skills` replaced by a link to a directory of the user's) is
+/// reported and left, with whatever lies beyond it, and teardown then
+/// returns an error naming it, after removing the other artifacts.
 pub fn teardown(
     outcome: &TranslationOutcome,
     root: &Path,
 ) -> Result<Vec<PathBuf>, TranslationError> {
     let mut removed = Vec::new();
+    let mut links = PlantedLinks::default();
+    let result = remove_artifacts(outcome, root, &mut removed, &mut links);
+    links.report();
+    result?;
+    if let Some(link) = links.left().next() {
+        return Err(TranslationError::Materialize {
+            path: link.to_path_buf(),
+            message: "a symbolic link stands on the way to a materialized artifact; teardown \
+                      did not follow it and left the artifact beyond it in place"
+                .to_string(),
+        });
+    }
+    Ok(removed)
+}
 
+/// [`teardown`]'s removals: each one removed goes into `removed`, and each
+/// symbolic link met into `links`.
+fn remove_artifacts(
+    outcome: &TranslationOutcome,
+    root: &Path,
+    removed: &mut Vec<PathBuf>,
+    links: &mut PlantedLinks,
+) -> Result<(), TranslationError> {
     if let Some(skills_root) = skills_root_for(outcome.agent, root) {
         for skill in &outcome.skills {
             let skill_dir = skills_root.join(&skill.name);
             let skill_file = skill_dir.join("SKILL.md");
-            if skill_file.exists() {
-                remove_file(&skill_file)?;
+            if remove_confined(root, &skill_file, Removal::File, links)? {
                 removed.push(skill_file);
             }
             // Best-effort cleanup of the now-empty per-skill directory.
-            let _ = std::fs::remove_dir(&skill_dir);
+            let _ = confined::remove(root, &skill_dir, Removal::EmptyDirectory, links);
         }
     }
 
@@ -619,14 +698,31 @@ pub fn teardown(
     // path, if any, is not ours to remove (a repository's tracked `.mcp.json`).
     if !outcome.mcp_servers.is_empty() && outcome.mcp_delivery == McpDelivery::NativeFile {
         if let Some(McpConfigTarget { path, .. }) = mcp_config_target(outcome.agent, root) {
-            if path.exists() {
-                remove_file(&path)?;
+            if remove_confined(root, &path, Removal::File, links)? {
                 removed.push(path);
             }
         }
     }
+    Ok(())
+}
 
-    Ok(removed)
+/// Remove the artifact `path` under `root` without following a link
+/// (`confined::remove`): `true` once it is gone, `false` when it was missing
+/// or a link on the way kept it.
+fn remove_confined(
+    root: &Path,
+    path: &Path,
+    removal: Removal,
+    links: &mut PlantedLinks,
+) -> Result<bool, TranslationError> {
+    match confined::remove(root, path, removal, links) {
+        Ok(removed) => Ok(removed),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(TranslationError::Materialize {
+            path: path.to_path_buf(),
+            message: format!("failed to remove file: {error}"),
+        }),
+    }
 }
 
 /// Fold a translation outcome's non-file contributions into an
@@ -975,27 +1071,6 @@ fn codex_config_toml(servers: &[McpServerConfig]) -> String {
 
 fn toml_escape(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-pub(crate) fn create_dir_all(path: &Path) -> Result<(), TranslationError> {
-    std::fs::create_dir_all(path).map_err(|e| TranslationError::Materialize {
-        path: path.to_path_buf(),
-        message: format!("failed to create directory: {e}"),
-    })
-}
-
-pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> Result<(), TranslationError> {
-    std::fs::write(path, bytes).map_err(|e| TranslationError::Materialize {
-        path: path.to_path_buf(),
-        message: format!("failed to write file: {e}"),
-    })
-}
-
-pub(crate) fn remove_file(path: &Path) -> Result<(), TranslationError> {
-    std::fs::remove_file(path).map_err(|e| TranslationError::Materialize {
-        path: path.to_path_buf(),
-        message: format!("failed to remove file: {e}"),
-    })
 }
 
 #[cfg(test)]

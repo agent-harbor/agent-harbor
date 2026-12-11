@@ -1,0 +1,35 @@
+diff --git a/crates/ah-agents/src/agent_config/delivery.rs b/crates/ah-agents/src/agent_config/delivery.rs
+index 06d56cdf6f..95a0f0b18e 100644
+--- a/crates/ah-agents/src/agent_config/delivery.rs
++++ b/crates/ah-agents/src/agent_config/delivery.rs
+@@ -680,6 +680,7 @@ fn deliver_into(
+                 result?;
+             }
+         }
++        race_point(RacePoint::Replace, &file.path);
+         let mut handle = std::fs::OpenOptions::new()
+             .write(true)
+             .create_new(true)
+@@ -1696,6 +1697,7 @@ fn add_exclude_block(
+     if let Some(parent) = file.parent() {
+         create_dirs(parent, &mut Vec::new())?;
+     }
++    race_point(RacePoint::Replace, file);
+     let mut handle = std::fs::OpenOptions::new()
+         .append(true)
+         .create(true)
+diff --git a/crates/ah-agents/src/extensions_translate.rs b/crates/ah-agents/src/extensions_translate.rs
+index 0363f669ea..bd22bf7ebf 100644
+--- a/crates/ah-agents/src/extensions_translate.rs
++++ b/crates/ah-agents/src/extensions_translate.rs
+@@ -554,6 +554,10 @@ pub fn materialize(
+             let skill_dir = skills_root.join(&skill.name);
+             create_dir_all(&skill_dir)?;
+             let path = skill_dir.join("SKILL.md");
++            crate::agent_config::delivery::race_point(
++                crate::agent_config::delivery::RacePoint::Replace,
++                &path,
++            );
+             write_file(&path, skill.content.as_bytes())?;
+             artifacts.push(MaterializedArtifact {
+                 path,

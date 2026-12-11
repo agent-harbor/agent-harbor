@@ -26,12 +26,43 @@
 //! written: the item is `unsupported` with reason
 //! [`NO_SESSION_PRIVATE_LOCATION`].
 //!
+//! The planner checks those locations by path, which a link put there after
+//! it looked would get past. So [`deliver`] creates each file, and appends
+//! the session's block to `info/exclude`, through `confined::update` as
+//! well: the file is reached from its delivery root without following a
+//! link, each missing directory below the root is made with `mkdirat` in the
+//! directory before it, and the file is created with `O_CREAT | O_EXCL |
+//! O_NOFOLLOW` there. A link met on the way or at the name is refused (the
+//! delivery fails, and what it wrote is removed again), and so is a file
+//! found at a planned name, which is not the session's.
+//!
 //! [`DeliveryPlanner`] decides (reads only: it never creates a directory, so
 //! `ah agent-config preview` writes nothing); [`deliver`] writes what was
 //! planned; [`DeliveredAgentConfig::teardown`] removes exactly that.
+//!
+//! Teardown never follows a symbolic link either. The agent runs between
+//! delivery and teardown, in the managed home and the workspace, and can
+//! replace a directory delivery wrote through with a link to a place its
+//! sandbox keeps it out of, while teardown runs outside that sandbox. So
+//! teardown reaches each delivered entry from its delivery root (the managed
+//! home, the workspace, the session directory's parent) one component at a
+//! time, never resolving a path below the root again, and removes the entry
+//! with `unlinkat` in the directory that holds it (`confined`). A link met
+//! on the way is reported and left, with whatever lies beyond it; a link at
+//! a delivered file's name, or inside the session directory, is removed
+//! itself, never its target. A file teardown restores (a settings file the
+//! session's values were merged into, `info/exclude`) is reached the same
+//! way, read with `O_NOFOLLOW`, and replaced by a new file renamed over its
+//! name, never written through a link (`confined::update`). Delivery's own
+//! merge into such a settings file goes through `confined::update` as well:
+//! another session's agent sharing the managed home runs while it does.
+//!
+//! Windows has no `openat`. There `confined` is the held walk
+//! ([`super::held_walk`]): every directory on the way is held open without
+//! delete sharing, so nothing can take its place, and the last name is
+//! opened with `FILE_FLAG_OPEN_REPARSE_POINT`.
 
 use std::collections::BTreeSet;
-use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -125,6 +156,10 @@ pub struct NativeSites {
 pub struct PlannedFile {
     /// The absolute path it will be created at.
     pub path: PathBuf,
+    /// The delivery root the file lies under: the session directory
+    /// (rule 1), the managed home (rule 2) or the workspace (rule 3).
+    /// Teardown reaches the file from it without following a symbolic link.
+    pub root: PathBuf,
     /// Its contents.
     pub contents: Vec<u8>,
     /// The rule that placed it.
@@ -310,7 +345,8 @@ impl<'a> DeliveryPlanner<'a> {
                 if self.named_launch_dirs.insert(site.dir) {
                     self.launch_args.extend((site.args)(&dir));
                 }
-                return Ok(self.commit(path, contents, DeliveryRule::LaunchArgument));
+                let root = self.context.session_dir.clone();
+                return Ok(self.commit(root, path, contents, DeliveryRule::LaunchArgument));
             }
         }
 
@@ -318,7 +354,8 @@ impl<'a> DeliveryPlanner<'a> {
             let path = home.join(home_dir).join(relative);
             match check_new_file(home, &path) {
                 Ok(()) if !self.claimed(&path) => {
-                    return Ok(self.commit(path, contents, DeliveryRule::ManagedHome));
+                    let root = home.clone();
+                    return Ok(self.commit(root, path, contents, DeliveryRule::ManagedHome));
                 }
                 Ok(()) => occupied = Some(path),
                 Err(NotPlaced::Occupied(path)) => occupied = Some(path),
@@ -341,8 +378,20 @@ impl<'a> DeliveryPlanner<'a> {
                                 path.display()
                             )));
                         };
+                        // Delivery reaches `info/exclude` without following
+                        // a link and refuses one; a link there now (the
+                        // user's linked `.git`, or the agent's) rules rule 3
+                        // out rather than failing the delivery.
+                        let exclude = &git.exclude_file;
+                        let unsafe_at = super::keyed_files::unsafe_location(
+                            &exclude_root_from(Some(&workspace), exclude),
+                            exclude,
+                        );
+                        if let Some(at) = unsafe_at {
+                            return Err(NotPlaced::Unsafe(at));
+                        }
                         self.exclude_entries.insert(entry);
-                        return Ok(self.commit(path, contents, DeliveryRule::Workspace));
+                        return Ok(self.commit(workspace, path, contents, DeliveryRule::Workspace));
                     }
                     None => {
                         if occupied.is_none() {
@@ -424,9 +473,16 @@ impl<'a> DeliveryPlanner<'a> {
         self.files.iter().any(|file| file.path == path)
     }
 
-    fn commit(&mut self, path: PathBuf, contents: Vec<u8>, rule: DeliveryRule) -> Placement {
+    fn commit(
+        &mut self,
+        root: PathBuf,
+        path: PathBuf,
+        contents: Vec<u8>,
+        rule: DeliveryRule,
+    ) -> Placement {
         self.files.push(PlannedFile {
             path: path.clone(),
+            root,
             contents,
             rule,
         });
@@ -451,7 +507,8 @@ impl<'a> DeliveryPlanner<'a> {
             "{relative:?} must be a plain relative path"
         );
         let path = self.context.session_dir.join(relative);
-        self.commit(path.clone(), contents, DeliveryRule::LaunchArgument);
+        let root = self.context.session_dir.clone();
+        self.commit(root, path.clone(), contents, DeliveryRule::LaunchArgument);
         path
     }
 
@@ -573,15 +630,27 @@ fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> DeliveryError + '_ {
 #[derive(Debug, Default)]
 pub struct DeliveredAgentConfig {
     session_dir: Option<PathBuf>,
-    files: Vec<PathBuf>,
-    created_dirs: Vec<PathBuf>,
+    files: Vec<Anchored>,
+    created_dirs: Vec<Anchored>,
     exclude: Option<ExcludeBlock>,
     keyed: Vec<super::keyed_files::KeyedRestore>,
     torn_down: bool,
 }
 
+/// An entry delivery created, with the delivery root teardown reaches it
+/// from.
+#[derive(Debug)]
+struct Anchored {
+    /// The managed home or the workspace.
+    root: PathBuf,
+    /// The file, or a directory delivery created.
+    path: PathBuf,
+}
+
 #[derive(Debug)]
 struct ExcludeBlock {
+    /// Where teardown reaches `file` from (`exclude_root`).
+    root: PathBuf,
     file: PathBuf,
     block: String,
     created_file: bool,
@@ -605,12 +674,28 @@ fn deliver_into(
     delivered: &mut DeliveredAgentConfig,
 ) -> Result<(), DeliveryError> {
     for file in &plan.keyed_files {
-        let restore = file.deliver(&mut delivered.created_dirs)?;
-        delivered.keyed.push(restore);
+        let mut created = Vec::new();
+        let restore = file.deliver(&mut created);
+        // Recorded before the error returns, so teardown removes them too.
+        delivered.record_dirs(&file.home, created);
+        delivered.keyed.push(restore?);
     }
     if plan.is_empty() {
         return Ok(());
     }
+    let mut links = PlantedLinks::default();
+    let written = deliver_files(plan, delivered, &mut links);
+    links.report();
+    written
+}
+
+/// Create `plan`'s files and add its `info/exclude` block, each through
+/// `confined::update`; every symbolic link met goes into `links`.
+fn deliver_files(
+    plan: &DeliveryPlan,
+    delivered: &mut DeliveredAgentConfig,
+    links: &mut PlantedLinks,
+) -> Result<(), DeliveryError> {
     if plan.files.iter().any(|file| file.rule == DeliveryRule::LaunchArgument) {
         if let Some(parent) = plan.session_dir.parent() {
             create_dirs(parent, &mut Vec::new())?;
@@ -619,32 +704,66 @@ fn deliver_into(
         delivered.session_dir = Some(plan.session_dir.clone());
     }
     for file in &plan.files {
-        if let Some(parent) = file.path.parent() {
-            if file.rule == DeliveryRule::LaunchArgument {
-                create_dirs(parent, &mut Vec::new())?;
-            } else {
-                create_dirs(parent, &mut delivered.created_dirs)?;
-            }
-        }
-        let mut handle = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&file.path)
-            .map_err(io_error(&file.path))?;
+        let mut created = Vec::new();
+        let result = create_planned(file, &mut created, links);
+        // The session directory goes whole at teardown, with what delivery
+        // made in it; elsewhere each directory made is recorded, before the
+        // error returns, so teardown removes them too.
         if file.rule != DeliveryRule::LaunchArgument {
-            delivered.files.push(file.path.clone());
+            delivered.record_dirs(&file.root, created);
         }
-        handle.write_all(&file.contents).map_err(io_error(&file.path))?;
+        result?;
+        if file.rule != DeliveryRule::LaunchArgument {
+            delivered.files.push(Anchored {
+                root: file.root.clone(),
+                path: file.path.clone(),
+            });
+        }
     }
     if let Some(exclude_file) = &plan.exclude_file {
-        delivered.exclude = Some(add_exclude_block(exclude_file, &plan.exclude_entries)?);
+        let root = exclude_root(plan, exclude_file);
+        delivered.exclude = Some(add_exclude_block(
+            root,
+            exclude_file,
+            &plan.exclude_entries,
+            links,
+        )?);
     }
     Ok(())
 }
 
-/// Create `dir` and its missing ancestors, recording each one created
-/// (outermost first).
-fn create_dirs(dir: &Path, created: &mut Vec<PathBuf>) -> Result<(), DeliveryError> {
+/// Create the planned `file` with its contents, reached from its delivery
+/// root without following a link (`confined::update`). The root and its
+/// missing ancestors are made by path first, as the planner saw them: above
+/// the root lies nothing the agent writes. Below it each missing directory
+/// is made with `mkdirat` and goes into `created` (outermost first), and the
+/// file is created exclusively. A link on the way or at the name is refused,
+/// and so is anything found at the name since the planner looked: delivery
+/// creates a file, never replaces one.
+fn create_planned(
+    file: &PlannedFile,
+    created: &mut Vec<PathBuf>,
+    links: &mut PlantedLinks,
+) -> Result<(), DeliveryError> {
+    create_dirs(&file.root, created)?;
+    let create = |bytes: Option<&[u8]>| match bytes {
+        None => Ok(Edit::Replace(file.contents.clone())),
+        Some(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "{} appeared after delivery was planned; agent-config did not replace it",
+                file.path.display()
+            ),
+        )),
+    };
+    confined::update(&file.root, &file.path, links, created, create).map_err(io_error(&file.path))
+}
+
+/// Create `dir` and its missing ancestors by path, recording each one
+/// created (outermost first). Only for a delivery root and the directories
+/// above it, where nothing is the agent's; below a root, directories are
+/// made through `confined::update`.
+pub(super) fn create_dirs(dir: &Path, created: &mut Vec<PathBuf>) -> Result<(), DeliveryError> {
     let mut missing = Vec::new();
     let mut cursor = Some(dir);
     while let Some(path) = cursor {
@@ -665,17 +784,33 @@ fn create_dirs(dir: &Path, created: &mut Vec<PathBuf>) -> Result<(), DeliveryErr
 }
 
 impl DeliveredAgentConfig {
+    /// Record the directories delivery created on its way to an entry under
+    /// `root`.
+    fn record_dirs(&mut self, root: &Path, created: Vec<PathBuf>) {
+        self.created_dirs.extend(created.into_iter().map(|path| Anchored {
+            root: root.to_path_buf(),
+            path,
+        }));
+    }
+
     /// Remove what was delivered: the files, the directories delivery created
     /// (when empty), the session's exclude block, and the session directory.
     /// Idempotent; failures are logged, never raised, because teardown runs
     /// as the session ends.
+    ///
+    /// Nothing is removed through a symbolic link: each entry is reached
+    /// from its delivery root without following one (`confined`), and every
+    /// link met is reported (a warning naming it), so a link the agent
+    /// planted cannot aim teardown, which runs with the launcher's rights,
+    /// outside the root.
     pub fn teardown(&mut self) {
         if self.torn_down {
             return;
         }
         self.torn_down = true;
+        let mut links = PlantedLinks::default();
         for keyed in &self.keyed {
-            if let Err(error) = keyed.restore() {
+            if let Err(error) = keyed.restore_reporting(&mut links) {
                 tracing::warn!(
                     target: "ah::agent::agent_config",
                     path = %keyed.path().display(),
@@ -685,11 +820,12 @@ impl DeliveredAgentConfig {
             }
         }
         for file in &self.files {
-            if let Err(error) = std::fs::remove_file(file) {
+            if let Err(error) = confined::remove(&file.root, &file.path, Removal::File, &mut links)
+            {
                 if error.kind() != std::io::ErrorKind::NotFound {
                     tracing::warn!(
                         target: "ah::agent::agent_config",
-                        path = %file.display(),
+                        path = %file.path.display(),
                         %error,
                         "agent-config teardown could not remove a delivered file"
                     );
@@ -698,11 +834,11 @@ impl DeliveredAgentConfig {
         }
         for dir in self.created_dirs.iter().rev() {
             // Only an empty directory goes: something the agent or the user
-            // put there since is theirs.
-            let _ = std::fs::remove_dir(dir);
+            // put there since is theirs, a link in its place included.
+            let _ = confined::remove(&dir.root, &dir.path, Removal::EmptyDirectory, &mut links);
         }
         if let Some(exclude) = &self.exclude {
-            if let Err(error) = remove_exclude_block(exclude) {
+            if let Err(error) = remove_exclude_block(exclude, &mut links) {
                 tracing::warn!(
                     target: "ah::agent::agent_config",
                     path = %exclude.file.display(),
@@ -712,7 +848,10 @@ impl DeliveredAgentConfig {
             }
         }
         if let Some(dir) = &self.session_dir {
-            if let Err(error) = std::fs::remove_dir_all(dir) {
+            // The session directory is this session's alone and goes whole,
+            // reached from its parent.
+            let root = dir.parent().unwrap_or(dir);
+            if let Err(error) = confined::remove(root, dir, Removal::Tree, &mut links) {
                 if error.kind() != std::io::ErrorKind::NotFound {
                     tracing::warn!(
                         target: "ah::agent::agent_config",
@@ -723,6 +862,900 @@ impl DeliveredAgentConfig {
                 }
             }
         }
+        links.report();
+    }
+}
+
+/// A point between a check `confined` makes and the call that relies on it,
+/// where an agent racing delivery or teardown (a process it left behind, or
+/// another session's agent in a shared managed home) could change the file
+/// system. Tests act there through `race`; see `race_point`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) enum RacePoint {
+    /// A directory on the way to an entry was looked at; teardown is about
+    /// to open it.
+    Descend,
+    /// The entry was looked at; teardown is about to remove it.
+    Unlink,
+    /// A file was read (or found missing) and its new contents decided;
+    /// delivery or teardown is about to put them in place.
+    Replace,
+}
+
+/// Let a test act at `point`, on the entry at `path`, as a process racing
+/// delivery or teardown would. Does nothing outside tests.
+#[cfg_attr(not(unix), allow(dead_code))]
+#[inline]
+pub(crate) fn race_point(point: RacePoint, path: &Path) {
+    #[cfg(test)]
+    race::reach(point, path);
+    #[cfg(not(test))]
+    let _ = (point, path);
+}
+
+/// The hook tests set at the race points. It is per thread, so tests running
+/// in parallel do not see each other's.
+#[cfg(test)]
+pub(crate) mod race {
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    use super::RacePoint;
+
+    type Hook = Box<dyn FnMut(RacePoint, &Path)>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Call `hook` at each race point this thread reaches, until [`clear`].
+    pub(crate) fn set(hook: impl FnMut(RacePoint, &Path) + 'static) {
+        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    /// Remove the hook.
+    pub(crate) fn clear() {
+        HOOK.with(|slot| *slot.borrow_mut() = None);
+    }
+
+    pub(super) fn reach(point: RacePoint, path: &Path) {
+        // Taken out while it runs, so a hook that reaches a race point
+        // itself does not find the cell borrowed.
+        let hook = HOOK.with(|slot| slot.borrow_mut().take());
+        if let Some(mut hook) = hook {
+            hook(point, path);
+            HOOK.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(hook);
+                }
+            });
+        }
+    }
+}
+
+/// What [`confined::update`] does with a file it read.
+#[derive(Debug)]
+pub(crate) enum Edit {
+    /// Leave the file as it is.
+    Keep,
+    /// Put these bytes in its place.
+    Replace(Vec<u8>),
+    /// Remove it.
+    Remove,
+}
+
+/// Why a rewrite was refused: a symbolic link stands on its path.
+pub(super) fn through_a_link(path: &Path) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!(
+            "{} passes through a symbolic link; agent-config did not follow it",
+            path.display()
+        ),
+    )
+}
+
+/// How often [`confined::update`] reads a file again that changed between
+/// its read and its replacement, and [`confined::remove`] walks again to an
+/// entry whose directory moved since it was reached, before giving up.
+pub(super) const ATTEMPTS: usize = 3;
+
+/// Why [`confined::update`] gave up after [`ATTEMPTS`].
+pub(super) fn kept_changing(path: &Path) -> std::io::Error {
+    std::io::Error::other(format!(
+        "{} kept changing while agent-config rewrote it",
+        path.display()
+    ))
+}
+
+/// Why [`confined::remove`] gave up after [`ATTEMPTS`]. (The held walk
+/// does not walk again: the directories it holds cannot move.)
+#[cfg(unix)]
+pub(super) fn kept_moving(path: &Path) -> std::io::Error {
+    std::io::Error::other(format!(
+        "{} kept moving while teardown removed it",
+        path.display()
+    ))
+}
+
+/// The name of the new file [`confined::update`] writes next to `name`
+/// before renaming it over `name`. It is unpredictable (a random UUID), so
+/// nobody can plant a file or a link at it in advance; the file is created
+/// exclusively all the same, and one found there is refused, never followed
+/// or replaced.
+pub(super) fn temporary_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
+    let mut temporary = std::ffi::OsString::from(".");
+    temporary.push(name);
+    temporary.push(format!(
+        ".ah-agent-config-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    temporary
+}
+
+/// What teardown removes at a delivered path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Removal {
+    /// A file delivery created: whatever stands at its name now, unless it
+    /// is a directory. A link there is removed itself.
+    File,
+    /// A directory delivery created, only while it is empty. A link in its
+    /// place is the agent's and stays.
+    EmptyDirectory,
+    /// The session directory, whole, a link in its place or anywhere in it
+    /// removed itself.
+    Tree,
+}
+
+/// The symbolic links one teardown met in delivered paths, each once:
+/// `true` once teardown removed the link itself.
+#[derive(Debug, Default)]
+pub(crate) struct PlantedLinks(std::collections::BTreeMap<PathBuf, bool>);
+
+impl PlantedLinks {
+    pub(super) fn met(&mut self, link: PathBuf, removed: bool) {
+        *self.0.entry(link).or_default() |= removed;
+    }
+
+    /// The links met and left in place, with whatever lies beyond them.
+    pub(crate) fn left(&self) -> impl Iterator<Item = &Path> {
+        self.0.iter().filter(|(_, removed)| !**removed).map(|(link, _)| link.as_path())
+    }
+
+    /// Log each link. Delivery creates no link, so each was put there since,
+    /// most likely by the agent; one on the way to an entry is how an agent
+    /// would aim delivery or teardown outside the delivery root.
+    pub(crate) fn report(&self) {
+        for (link, &removed) in &self.0 {
+            if removed {
+                tracing::warn!(
+                    target: "ah::agent::agent_config",
+                    path = %link.display(),
+                    "agent-config teardown removed a symbolic link it found in a delivered \
+                     path; the link's target was not touched"
+                );
+            } else {
+                tracing::warn!(
+                    target: "ah::agent::agent_config",
+                    path = %link.display(),
+                    "agent-config did not follow a symbolic link it found in a delivered \
+                     path and left the link, and what lies beyond it, in place"
+                );
+            }
+        }
+    }
+}
+
+/// Where teardown starts to remove `path` and the names it walks from
+/// there. When `path` lies lexically under `root`
+/// ([`super::keyed_files::plain_relative`]): `root`, and `path`'s components
+/// below it. When `path` is `root` itself or one of its ancestors (delivery
+/// created it on its way to a root that did not exist yet, or it is the
+/// session directory): `path`'s parent, and its name. Any other path is not
+/// teardown's to remove.
+pub(super) fn anchor<'p>(
+    root: &'p Path,
+    path: &'p Path,
+) -> std::io::Result<(&'p Path, Vec<&'p std::ffi::OsStr>)> {
+    if let Some(relative) = super::keyed_files::plain_relative(root, path) {
+        return Ok((root, relative.iter().collect()));
+    }
+    if root.starts_with(path) {
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+            if !parent.as_os_str().is_empty() {
+                return Ok((parent, vec![name]));
+            }
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!(
+            "{} is not inside the delivery root {}",
+            path.display(),
+            root.display()
+        ),
+    ))
+}
+
+/// Teardown's removals, and the rewrites of a file delivery merges into and
+/// teardown restores, confined to a delivery root.
+///
+/// The root is opened by its path: delivery wrote through the same path, and
+/// the places the agent can write lie below it, not above it. Below the
+/// root no path is resolved again. Each component is examined with
+/// `fstatat(AT_SYMLINK_NOFOLLOW)` and opened with `O_NOFOLLOW | O_DIRECTORY`
+/// relative to the directory before it, and the entry is removed with
+/// `unlinkat` in the directory that holds it, which removes a name in a
+/// directory teardown holds open and never what a link names. A link
+/// planted before or during teardown therefore cannot move a removal outside
+/// the root.
+///
+/// POSIX: <https://pubs.opengroup.org/onlinepubs/9799919799/functions/openat.html>,
+/// <https://pubs.opengroup.org/onlinepubs/9799919799/functions/fstatat.html>,
+/// <https://pubs.opengroup.org/onlinepubs/9799919799/functions/unlinkat.html>,
+/// <https://pubs.opengroup.org/onlinepubs/9799919799/functions/mkdirat.html>,
+/// <https://pubs.opengroup.org/onlinepubs/9799919799/functions/fdopendir.html>.
+#[cfg(unix)]
+pub(crate) mod confined {
+    use std::ffi::{CStr, CString, OsStr};
+    use std::io::{self, Read as _, Write as _};
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, IntoRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::{Path, PathBuf};
+
+    use super::{ATTEMPTS, Edit, PlantedLinks, RacePoint, Removal, anchor};
+
+    /// How many directories deep teardown descends into the session
+    /// directory. Delivery nests a few; a tree nested deeper (built to
+    /// exhaust teardown's stack or descriptors) is left, and the failure to
+    /// remove it is reported.
+    const MAX_TREE_DEPTH: usize = 64;
+
+    /// What a name is, the link itself rather than its target.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Kind {
+        Link,
+        Directory,
+        Other,
+    }
+
+    /// The directory that holds a delivered entry, reached from its root.
+    struct Reached {
+        /// The directory, open.
+        dir: OwnedFd,
+        /// The entry's path, as teardown reports it.
+        at: PathBuf,
+        /// The entry's name in `dir`.
+        name: CString,
+    }
+
+    /// A regular file [`update`] read.
+    struct Read {
+        bytes: Vec<u8>,
+        /// Its status when it was read: its device and inode identify it.
+        stat: libc::stat,
+        permissions: std::fs::Permissions,
+        /// The file, open until the rewrite is done. While it is, its inode
+        /// stays allocated, so its number cannot pass to another file (a
+        /// link put at its name once it is gone) and `stat` identifies it.
+        _open: std::fs::File,
+    }
+
+    /// Walk from `root` to the directory that holds `path`, one component
+    /// at a time, without following a link. `None`: a link stands on the
+    /// way; it went into `links` and nothing beyond it is touched. A missing
+    /// directory on the way is `NotFound`, unless `make` is given: then it is
+    /// made with `mkdirat` in the directory before it, and goes into `make`.
+    fn walk(
+        root: &Path,
+        path: &Path,
+        links: &mut PlantedLinks,
+        mut make: Option<&mut Vec<PathBuf>>,
+    ) -> io::Result<Option<Reached>> {
+        let (start, names) = anchor(root, path)?;
+        let Some((last, parents)) = names.split_last() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "no entry to reach",
+            ));
+        };
+        let mut dir = open_directory(None, &c_name(start.as_os_str())?, false)?;
+        let mut at = start.to_path_buf();
+        for name in parents {
+            at.push(name);
+            let name = c_name(name)?;
+            let kind = match (kind_at(&dir, &name), make.as_mut()) {
+                (Err(error), Some(made)) if error.kind() == io::ErrorKind::NotFound => {
+                    match make_directory(&dir, &name) {
+                        Ok(()) => {
+                            made.push(at.clone());
+                            Kind::Directory
+                        }
+                        // Made by someone else since it was found missing:
+                        // look at what stands there.
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                            kind_at(&dir, &name)?
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                (kind, _) => kind?,
+            };
+            match kind {
+                Kind::Directory => {}
+                Kind::Link => {
+                    links.met(at, false);
+                    return Ok(None);
+                }
+                Kind::Other => return Err(io::Error::from_raw_os_error(libc::ENOTDIR)),
+            }
+            super::race_point(RacePoint::Descend, &at);
+            // `O_NOFOLLOW` again: a link put there since `kind_at` looked is
+            // refused (`ELOOP` or `ENOTDIR`), not followed.
+            dir = open_directory(Some(&dir), &name, true)?;
+        }
+        at.push(last);
+        Ok(Some(Reached {
+            dir,
+            at,
+            name: c_name(last)?,
+        }))
+    }
+
+    /// Whether `path` still leads, from `root`, to the directory `held`. A
+    /// walk holds the directory it reached, which can have been moved since,
+    /// with what it holds, and a link put in its place; acting on the name
+    /// in it would then act on an entry that is no longer at `path`.
+    /// `None`: a link stands on the way now (it went into `links`).
+    fn still_leads_to(
+        root: &Path,
+        path: &Path,
+        held: &OwnedFd,
+        links: &mut PlantedLinks,
+    ) -> io::Result<Option<bool>> {
+        match walk(root, path, links, None) {
+            Ok(Some(again)) => Ok(Some(same_file(&stat_fd(&again.dir)?, &stat_fd(held)?))),
+            Ok(None) => Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Some(false)),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn same_file(one: &libc::stat, other: &libc::stat) -> bool {
+        one.st_dev == other.st_dev && one.st_ino == other.st_ino
+    }
+
+    /// Remove `path`, an entry delivery created under `root`, as `removal`
+    /// says: `true` once something was removed at its name, `false` when a
+    /// link kept it in place (a link on the way, or one in place of a
+    /// directory delivery created). Every symbolic link met goes into
+    /// `links`. A missing entry, or a missing directory on the way to it, is
+    /// `NotFound`.
+    ///
+    /// Right before the removal, `path` must still lead to the directory the
+    /// walk holds (`still_leads_to`): when that directory was moved, the walk
+    /// starts again, up to `ATTEMPTS` times, so what goes is what stands at
+    /// `path`, and a link swapped in on the way is met there and left.
+    pub(crate) fn remove(
+        root: &Path,
+        path: &Path,
+        removal: Removal,
+        links: &mut PlantedLinks,
+    ) -> io::Result<bool> {
+        for _ in 0..ATTEMPTS {
+            let Some(Reached { dir, at, name }) = walk(root, path, links, None)? else {
+                return Ok(false);
+            };
+            let kind = kind_at(&dir, &name)?;
+            super::race_point(RacePoint::Unlink, &at);
+            match still_leads_to(root, path, &dir, links)? {
+                Some(true) => {}
+                Some(false) => continue,
+                None => return Ok(false),
+            }
+            return match (kind, removal) {
+                (Kind::Link, Removal::File | Removal::Tree) => {
+                    unlink_at(&dir, &name, false)?;
+                    links.met(at, true);
+                    Ok(true)
+                }
+                (Kind::Link, Removal::EmptyDirectory) => {
+                    links.met(at, false);
+                    Ok(false)
+                }
+                // A directory where delivery wrote a file: `unlinkat` without
+                // `AT_REMOVEDIR` refuses it (`EISDIR` or `EPERM`), and it stays.
+                (Kind::Directory | Kind::Other, Removal::File) => {
+                    unlink_at(&dir, &name, false).map(|()| true)
+                }
+                // Fails unless the directory is empty (`ENOTEMPTY` or `EEXIST`).
+                (Kind::Directory, Removal::EmptyDirectory) => {
+                    unlink_at(&dir, &name, true).map(|()| true)
+                }
+                (Kind::Directory, Removal::Tree) => {
+                    let tree = open_directory(Some(&dir), &name, true)?;
+                    remove_contents(&tree, &at, links, 1)?;
+                    drop(tree);
+                    unlink_at(&dir, &name, true).map(|()| true)
+                }
+                (Kind::Other, Removal::EmptyDirectory | Removal::Tree) => {
+                    Err(io::Error::from_raw_os_error(libc::ENOTDIR))
+                }
+            };
+        }
+        Err(super::kept_moving(path))
+    }
+
+    /// Rewrite the file `path` under `root`, reached as [`remove`] reaches
+    /// an entry, with what `edit` makes of its bytes: `None` when the file,
+    /// or a directory on the way to it, is missing.
+    ///
+    /// The file is opened with `O_NOFOLLOW` in the directory the walk holds
+    /// open, and must be a regular file. New contents go into a new file in
+    /// that directory, at an unpredictable name (`super::temporary_name`;
+    /// `O_CREAT | O_EXCL | O_NOFOLLOW`, synced), which `renameat` puts over
+    /// the name: the name always holds a whole file, and nothing is written
+    /// through a link. Just before that, the name must still hold the file
+    /// that was read (same device and inode: the file is kept open until
+    /// then, so its inode number is not reused), and `path` must still lead to
+    /// the directory the walk holds; otherwise the file is read again, up to
+    /// `ATTEMPTS` times. The new file gets the permission bits of the one it
+    /// replaces (`0o777` of its mode: never its set-user-ID, set-group-ID or
+    /// sticky bit).
+    ///
+    /// Contents for a missing file create it at its name with `O_CREAT |
+    /// O_EXCL | O_NOFOLLOW` (mode `0o666` less the umask, as
+    /// `std::fs::write` would), after the missing directories on the way
+    /// (each one made goes into `created`); a file found at the name by then
+    /// is read again. A link met on the way or at the name goes into `links`
+    /// and is refused (`InvalidInput`), the file left as it is.
+    ///
+    /// POSIX: <https://pubs.opengroup.org/onlinepubs/9799919799/functions/renameat.html>.
+    pub(crate) fn update(
+        root: &Path,
+        path: &Path,
+        links: &mut PlantedLinks,
+        created: &mut Vec<PathBuf>,
+        mut edit: impl FnMut(Option<&[u8]>) -> io::Result<Edit>,
+    ) -> io::Result<()> {
+        for _ in 0..ATTEMPTS {
+            let current = match walk(root, path, links, None) {
+                Ok(Some(reached)) => {
+                    read_regular(&reached, path, links)?.map(|read| (reached, read))
+                }
+                Ok(None) => return Err(super::through_a_link(path)),
+                // A directory on the way is missing, and so is the file.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            };
+            let change = edit(current.as_ref().map(|(_, read)| read.bytes.as_slice()))?;
+            super::race_point(RacePoint::Replace, path);
+            let contents = match change {
+                Edit::Keep => return Ok(()),
+                Edit::Remove => None,
+                Edit::Replace(contents) => Some(contents),
+            };
+            let Some((reached, read)) = current else {
+                // Removing a missing file leaves it missing.
+                let Some(contents) = contents else {
+                    return Ok(());
+                };
+                let Some(Reached { dir, name, .. }) = walk(root, path, links, Some(created))?
+                else {
+                    return Err(super::through_a_link(path));
+                };
+                match create_new(&dir, &name, &contents, None) {
+                    Ok(()) => {
+                        sync_directory(&dir);
+                        return Ok(());
+                    }
+                    // Something stands at the name since it was found
+                    // missing: read it again.
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => return Err(error),
+                }
+            };
+            // Replaced or removed since it was read: read it again.
+            match stat_at(&reached.dir, &reached.name) {
+                Ok(now) if same_file(&now, &read.stat) => {}
+                Ok(_) => continue,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            }
+            // Moved away with its directory: read what stands at `path` now.
+            match still_leads_to(root, path, &reached.dir, links)? {
+                Some(true) => {}
+                Some(false) => continue,
+                None => return Err(super::through_a_link(path)),
+            }
+            return match contents {
+                None => unlink_at(&reached.dir, &reached.name, false),
+                Some(contents) => replace(&reached.dir, &reached.name, &contents, read.permissions),
+            };
+        }
+        Err(super::kept_changing(path))
+    }
+
+    /// Read the regular file `reached` names: `None` when nothing stands at
+    /// its name. A link there goes into `links` and is refused.
+    fn read_regular(
+        reached: &Reached,
+        path: &Path,
+        links: &mut PlantedLinks,
+    ) -> io::Result<Option<Read>> {
+        match kind_at(&reached.dir, &reached.name) {
+            Ok(Kind::Link) => {
+                links.met(reached.at.clone(), false);
+                return Err(super::through_a_link(path));
+            }
+            Ok(Kind::Directory) => return Err(io::Error::from_raw_os_error(libc::EISDIR)),
+            Ok(Kind::Other) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        let file = match open_file(&reached.dir, &reached.name) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let stat = stat_fd(&file)?;
+        if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not a regular file", reached.at.display()),
+            ));
+        }
+        let mut file = std::fs::File::from(file);
+        // Only the permission bits pass to the replacement, never the
+        // set-user-ID, set-group-ID or sticky bit: the agent can set those on
+        // a file it owns, and the replacement is created by the process that
+        // rewrites the file, which need not be the agent's user (`chmod`:
+        // <https://pubs.opengroup.org/onlinepubs/9799919799/functions/chmod.html>).
+        let permissions =
+            std::fs::Permissions::from_mode(file.metadata()?.permissions().mode() & 0o777);
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(Some(Read {
+            bytes,
+            stat,
+            permissions,
+            _open: file,
+        }))
+    }
+
+    /// Put `contents` at `name` in `dir` atomically, with `permissions` (the
+    /// permission bits of the file it replaces, `0o777` at most): a new file
+    /// next to it at an unpredictable name
+    /// ([`create_new`]), renamed over the name. Something already standing
+    /// at that name is refused (`AlreadyExists`), never followed or
+    /// replaced.
+    fn replace(
+        dir: &OwnedFd,
+        name: &CStr,
+        contents: &[u8],
+        permissions: std::fs::Permissions,
+    ) -> io::Result<()> {
+        let temporary = c_name(&super::temporary_name(OsStr::from_bytes(name.to_bytes())))?;
+        create_new(dir, &temporary, contents, Some(permissions))?;
+        // SAFETY: both names are NUL-terminated and `dir` is open.
+        let renamed = unsafe {
+            libc::renameat(
+                dir.as_raw_fd(),
+                temporary.as_ptr(),
+                dir.as_raw_fd(),
+                name.as_ptr(),
+            )
+        };
+        if renamed != 0 {
+            let error = io::Error::last_os_error();
+            let _ = unlink_at(dir, &temporary, false);
+            return Err(error);
+        }
+        sync_directory(dir);
+        Ok(())
+    }
+
+    /// Create the file `name` in `dir` and write `contents` into it, synced
+    /// (`O_CREAT | O_EXCL | O_NOFOLLOW`): `AlreadyExists` when anything
+    /// stands at the name, a link included, which is not followed. With
+    /// `permissions` the file gets them (it is `0o600` until then);
+    /// without, its mode is `0o666` less the umask. A file left half
+    /// written is removed again.
+    fn create_new(
+        dir: &OwnedFd,
+        name: &CStr,
+        contents: &[u8],
+        permissions: Option<std::fs::Permissions>,
+    ) -> io::Result<()> {
+        let mode: libc::c_uint = if permissions.is_some() { 0o600 } else { 0o666 };
+        let flags =
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `name` is NUL-terminated and `dir` is open; with
+        // `O_CREAT`, `openat` reads the mode argument passed.
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, mode) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `openat` returned a new descriptor nothing else owns.
+        let mut file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        let written = (|| {
+            if let Some(permissions) = permissions {
+                file.set_permissions(permissions)?;
+            }
+            file.write_all(contents)?;
+            file.sync_all()
+        })();
+        if written.is_err() {
+            let _ = unlink_at(dir, name, false);
+        }
+        written
+    }
+
+    /// Best effort: a name created or renamed in `dir` reaches the disk with
+    /// the directory.
+    fn sync_directory(dir: &OwnedFd) {
+        // SAFETY: `dir` is open.
+        let _ = unsafe { libc::fsync(dir.as_raw_fd()) };
+    }
+
+    /// Open the file `name` in `dir` for reading, refusing a link and never
+    /// blocking on a FIFO.
+    fn open_file(dir: &OwnedFd, name: &CStr) -> io::Result<OwnedFd> {
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        // SAFETY: `name` is NUL-terminated and `dir` is open; without
+        // `O_CREAT`, `openat` reads no mode argument.
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `openat` returned a new descriptor nothing else owns.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// Make the directory `name` in `dir`, mode `0o777` less the umask (as
+    /// `std::fs::create_dir` would).
+    fn make_directory(dir: &OwnedFd, name: &CStr) -> io::Result<()> {
+        // SAFETY: `name` is NUL-terminated and `dir` is open.
+        if unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o777) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// Remove everything in the directory `dir` (at `at`), depth first,
+    /// without following a link: a link is removed itself.
+    fn remove_contents(
+        dir: &OwnedFd,
+        at: &Path,
+        links: &mut PlantedLinks,
+        depth: usize,
+    ) -> io::Result<()> {
+        if depth > MAX_TREE_DEPTH {
+            return Err(io::Error::other(format!(
+                "{} is nested more than {MAX_TREE_DEPTH} directories deep",
+                at.display()
+            )));
+        }
+        for name in names_in(dir)? {
+            let child = at.join(OsStr::from_bytes(name.to_bytes()));
+            match kind_at(dir, &name) {
+                Ok(Kind::Directory) => {
+                    let subdirectory = open_directory(Some(dir), &name, true)?;
+                    remove_contents(&subdirectory, &child, links, depth + 1)?;
+                    drop(subdirectory);
+                    unlink_at(dir, &name, true)?;
+                }
+                Ok(Kind::Link) => {
+                    unlink_at(dir, &name, false)?;
+                    links.met(child, true);
+                }
+                Ok(Kind::Other) => unlink_at(dir, &name, false)?,
+                // Gone since it was listed.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    /// The names in the directory `dir`, `.` and `..` left out.
+    fn names_in(dir: &OwnedFd) -> io::Result<Vec<CString>> {
+        // `fdopendir` takes the descriptor over (`closedir` closes it), so it
+        // gets a duplicate and `dir` stays open for the `*at` calls.
+        let duplicate = dir.try_clone()?.into_raw_fd();
+        // SAFETY: `duplicate` is an open directory descriptor this function
+        // owns; on success the stream owns it.
+        let stream = unsafe { libc::fdopendir(duplicate) };
+        if stream.is_null() {
+            let error = io::Error::last_os_error();
+            // SAFETY: `fdopendir` failed, so `duplicate` is still this
+            // function's to close.
+            unsafe { libc::close(duplicate) };
+            return Err(error);
+        }
+        let mut names = Vec::new();
+        loop {
+            // SAFETY: `stream` is an open directory stream.
+            let entry = unsafe { libc::readdir(stream) };
+            if entry.is_null() {
+                // The end, or a read error: then the names not read stay,
+                // removing the directory fails, and teardown reports that.
+                break;
+            }
+            // SAFETY: `entry` points to the stream's current entry, valid
+            // until the next `readdir` or `closedir`; its `d_name` is
+            // NUL-terminated, and is copied before either.
+            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            if name.to_bytes() != b"." && name.to_bytes() != b".." {
+                names.push(name.to_owned());
+            }
+        }
+        // SAFETY: `stream` is open and not used again.
+        unsafe { libc::closedir(stream) };
+        Ok(names)
+    }
+
+    /// Open the directory `name` (relative to `dir`, or to the working
+    /// directory when `dir` is `None`); with `no_follow`, a link there is
+    /// refused rather than followed.
+    fn open_directory(dir: Option<&OwnedFd>, name: &CStr, no_follow: bool) -> io::Result<OwnedFd> {
+        let mut flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+        if no_follow {
+            flags |= libc::O_NOFOLLOW;
+        }
+        let at = dir.map_or(libc::AT_FDCWD, |dir| dir.as_raw_fd());
+        // SAFETY: `name` is NUL-terminated and `at` is `AT_FDCWD` or an open
+        // descriptor; without `O_CREAT`, `openat` reads no mode argument.
+        let fd = unsafe { libc::openat(at, name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `openat` returned a new descriptor nothing else owns.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// What `name` in `dir` is, not following a link.
+    fn kind_at(dir: &OwnedFd, name: &CStr) -> io::Result<Kind> {
+        Ok(match stat_at(dir, name)?.st_mode & libc::S_IFMT {
+            libc::S_IFLNK => Kind::Link,
+            libc::S_IFDIR => Kind::Directory,
+            _ => Kind::Other,
+        })
+    }
+
+    /// The status of `name` in `dir`, the link itself rather than its target.
+    fn stat_at(dir: &OwnedFd, name: &CStr) -> io::Result<libc::stat> {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `name` is NUL-terminated, `dir` is open, and `stat` is a
+        // buffer of the type `fstatat` fills.
+        let status = unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if status != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fstatat` succeeded, so it filled `stat`.
+        Ok(unsafe { stat.assume_init() })
+    }
+
+    /// The status of the open file `fd`.
+    fn stat_fd(fd: &OwnedFd) -> io::Result<libc::stat> {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `fd` is open and `stat` is a buffer of the type `fstat`
+        // fills.
+        if unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fstat` succeeded, so it filled `stat`.
+        Ok(unsafe { stat.assume_init() })
+    }
+
+    /// Remove the name `name` from `dir` (an empty directory with
+    /// `directory`).
+    fn unlink_at(dir: &OwnedFd, name: &CStr, directory: bool) -> io::Result<()> {
+        let flags = if directory { libc::AT_REMOVEDIR } else { 0 };
+        // SAFETY: `name` is NUL-terminated and `dir` is open.
+        if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flags) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    fn c_name(name: &OsStr) -> io::Result<CString> {
+        CString::new(name.as_bytes()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a path component holds a NUL byte",
+            )
+        })
+    }
+}
+
+/// [`confined`] where there is no `openat` (Windows): the held walk
+/// ([`super::held_walk`]) over the Win32 calls. Every directory on the way is
+/// held open without delete sharing, so that nothing can take its place, the
+/// last name is opened with `FILE_FLAG_OPEN_REPARSE_POINT`, and a reparse
+/// point that names another place (a symbolic link, a junction) is refused
+/// as a link is on Unix.
+#[cfg(windows)]
+pub(crate) mod confined {
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    use super::super::held_walk::{self, Win32};
+    use super::{Edit, PlantedLinks, Removal};
+
+    /// The Unix `remove`'s contract, by the held walk.
+    pub(crate) fn remove(
+        root: &Path,
+        path: &Path,
+        removal: Removal,
+        links: &mut PlantedLinks,
+    ) -> io::Result<bool> {
+        held_walk::remove(&Win32, root, path, removal, links)
+    }
+
+    /// The Unix `update`'s contract, by the held walk.
+    pub(crate) fn update(
+        root: &Path,
+        path: &Path,
+        links: &mut PlantedLinks,
+        created: &mut Vec<PathBuf>,
+        edit: impl FnMut(Option<&[u8]>) -> io::Result<Edit>,
+    ) -> io::Result<()> {
+        held_walk::update(&Win32, root, path, links, created, edit)
+    }
+}
+
+/// [`confined`] on a platform that is neither Unix nor Windows: it has no
+/// `openat`, and not the Win32 calls the held walk makes, so every removal
+/// and rewrite is refused. A walk by path would follow a link.
+#[cfg(not(any(unix, windows)))]
+pub(crate) mod confined {
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    use super::{Edit, PlantedLinks, Removal};
+
+    fn unsupported(path: &Path) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "{}: agent-config cannot reach a file on this platform without following a link",
+                path.display()
+            ),
+        )
+    }
+
+    /// The Unix `remove`'s contract: always refused.
+    pub(crate) fn remove(
+        _root: &Path,
+        path: &Path,
+        _removal: Removal,
+        _links: &mut PlantedLinks,
+    ) -> io::Result<bool> {
+        Err(unsupported(path))
+    }
+
+    /// The Unix `update`'s contract: always refused.
+    pub(crate) fn update(
+        _root: &Path,
+        path: &Path,
+        _links: &mut PlantedLinks,
+        _created: &mut Vec<PathBuf>,
+        _edit: impl FnMut(Option<&[u8]>) -> io::Result<Edit>,
+    ) -> io::Result<()> {
+        Err(unsupported(path))
     }
 }
 
@@ -744,56 +1777,107 @@ fn exclude_block(entries: &[String]) -> String {
     block
 }
 
-fn add_exclude_block(file: &Path, entries: &[String]) -> Result<ExcludeBlock, DeliveryError> {
+/// Where delivery and teardown reach the `info/exclude` file from: the
+/// workspace when the file lies in it, below it by plain names (the agent can
+/// replace its `.git` there), otherwise the repository's git directory that
+/// holds `info/` (a worktree's common directory, or the `../.git` git names
+/// for a workspace below the repository's top level).
+fn exclude_root(plan: &DeliveryPlan, file: &Path) -> PathBuf {
+    let workspace = plan
+        .files
+        .iter()
+        .find(|planned| planned.rule == DeliveryRule::Workspace)
+        .map(|planned| planned.root.as_path());
+    exclude_root_from(workspace, file)
+}
+
+/// [`exclude_root`] for the workspace `workspace`, when rule 3 placed a file
+/// there.
+fn exclude_root_from(workspace: Option<&Path>, file: &Path) -> PathBuf {
+    workspace
+        .filter(|root| super::keyed_files::plain_relative(root, file).is_some())
+        .or_else(|| file.parent().and_then(Path::parent))
+        .unwrap_or(file)
+        .to_path_buf()
+}
+
+/// Append the session's block for `entries` to `info/exclude` (`file`,
+/// reached from `root`), creating the file when it is missing.
+///
+/// The file is rewritten through `confined::update`, as teardown rewrites
+/// it: reached without following a link, read with `O_NOFOLLOW`, and
+/// replaced by a new file renamed over its name (or created exclusively),
+/// never appended to through a link. A link on its path is refused (and goes
+/// into `links`); a missing `info/` is made with `mkdirat` and left in place,
+/// as git's own.
+fn add_exclude_block(
+    root: PathBuf,
+    file: &Path,
+    entries: &[String],
+    links: &mut PlantedLinks,
+) -> Result<ExcludeBlock, DeliveryError> {
     let block = exclude_block(entries);
-    let existing = match std::fs::read(file) {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(io_error(file)(error)),
+    // What the last read (the one written over) made of the file: the text
+    // added, and whether the file was missing.
+    let mut added = None;
+    confined::update(&root, file, links, &mut Vec::new(), |bytes| {
+        // Keep the user's last line intact when it has no newline.
+        let mut text = String::new();
+        if bytes.is_some_and(|bytes| !bytes.is_empty() && !bytes.ends_with(b"\n")) {
+            text.push('\n');
+        }
+        text.push_str(&block);
+        let mut contents = bytes.unwrap_or_default().to_vec();
+        contents.extend_from_slice(text.as_bytes());
+        added = Some((text, bytes.is_none()));
+        Ok(Edit::Replace(contents))
+    })
+    .map_err(io_error(file))?;
+    let Some((text, created_file)) = added else {
+        return Err(io_error(file)(std::io::Error::other(
+            "info/exclude was never read",
+        )));
     };
-    if let Some(parent) = file.parent() {
-        create_dirs(parent, &mut Vec::new())?;
-    }
-    let mut handle = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(file)
-        .map_err(io_error(file))?;
-    // Keep the user's last line intact when it has no newline.
-    let mut text = String::new();
-    if existing
-        .as_ref()
-        .is_some_and(|bytes| !bytes.is_empty() && !bytes.ends_with(b"\n"))
-    {
-        text.push('\n');
-    }
-    text.push_str(&block);
-    handle.write_all(text.as_bytes()).map_err(io_error(file))?;
     Ok(ExcludeBlock {
+        root,
         file: file.to_path_buf(),
         block: text,
-        created_file: existing.is_none(),
+        created_file,
     })
 }
 
-fn remove_exclude_block(exclude: &ExcludeBlock) -> std::io::Result<()> {
-    let current = match std::fs::read_to_string(&exclude.file) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let Some(at) = current.find(&exclude.block) else {
-        return Ok(());
-    };
-    let restored = format!("{}{}", &current[..at], &current[at + exclude.block.len()..]);
-    if restored.is_empty() && exclude.created_file {
-        return std::fs::remove_file(&exclude.file);
-    }
-    std::fs::write(&exclude.file, restored)
+/// Take the session's block out of `info/exclude`, and delete the file when
+/// delivery created it and the block was all it held. The file is reached
+/// from its root without following a link and replaced atomically
+/// (`confined::update`); a link on its path is reported and refused. A
+/// missing file is left missing.
+fn remove_exclude_block(exclude: &ExcludeBlock, links: &mut PlantedLinks) -> std::io::Result<()> {
+    // Teardown creates nothing: `created` stays empty.
+    confined::update(
+        &exclude.root,
+        &exclude.file,
+        links,
+        &mut Vec::new(),
+        |bytes| {
+            let Some(bytes) = bytes else {
+                return Ok(Edit::Keep);
+            };
+            let current = std::str::from_utf8(bytes)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            let Some(at) = current.find(&exclude.block) else {
+                return Ok(Edit::Keep);
+            };
+            let restored = format!("{}{}", &current[..at], &current[at + exclude.block.len()..]);
+            if restored.is_empty() && exclude.created_file {
+                return Ok(Edit::Remove);
+            }
+            Ok(Edit::Replace(restored.into_bytes()))
+        },
+    )
 }
 
 /// Whether `path` is relative with only normal components.
-fn is_plain_relative(path: &Path) -> bool {
+pub(super) fn is_plain_relative(path: &Path) -> bool {
     path.components().all(|component| matches!(component, Component::Normal(_)))
         && path.components().next().is_some()
 }

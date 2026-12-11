@@ -92,28 +92,19 @@ pub fn write_mcp_config_file(servers: &[McpServerConfig], path: &Path) -> Result
 
 /// Merge MCP servers into an existing config file (or create it if it doesn't exist)
 pub fn merge_and_write_mcp_config(servers: &[McpServerConfig], path: &Path) -> Result<(), String> {
-    let mut config = if path.exists() {
-        let content =
-            std::fs::read_to_string(path).map_err(|e| format!("Failed to read MCP config: {e}"))?;
-        serde_json::from_str::<McpServersConfig>(&content).unwrap_or_else(|_| McpServersConfig {
-            mcp_servers: HashMap::new(),
-        })
-    } else {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create parent directories: {e}"))?;
+    let existing = match std::fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create parent directories: {e}"))?;
+            }
+            None
         }
-        McpServersConfig {
-            mcp_servers: HashMap::new(),
-        }
+        Err(error) => return Err(format!("Failed to read MCP config: {error}")),
     };
-
-    for server in servers {
-        config.mcp_servers.insert(server.name.clone(), server.to_entry());
-    }
-
-    let content = serde_json::to_string_pretty(&config)
-        .map_err(|e| format!("Failed to serialize MCP config: {}", e))?;
+    let content = merge_mcp_servers(existing.as_deref(), servers)
+        .map_err(|message| format!("{message} ('{}')", path.display()))?;
 
     std::fs::write(path, content).map_err(|e| {
         format!(
@@ -124,6 +115,44 @@ pub fn merge_and_write_mcp_config(servers: &[McpServerConfig], path: &Path) -> R
     })?;
 
     Ok(())
+}
+
+/// The bytes of an MCP config file with `servers` merged into `existing`
+/// (the file's bytes, `None` when it is missing): each server goes into the
+/// `mcpServers` object under its name, replacing a server of that name, and
+/// every other key of the file, and every other server, stays as it was.
+/// A missing or blank file starts as an empty object.
+///
+/// A file that is not a JSON object, or whose `mcpServers` is not one, is an
+/// error rather than replaced: it may be the user's, and is not this merge's
+/// to discard.
+pub fn merge_mcp_servers(
+    existing: Option<&[u8]>,
+    servers: &[McpServerConfig],
+) -> Result<Vec<u8>, String> {
+    let mut document = match existing {
+        Some(bytes) if !bytes.iter().all(u8::is_ascii_whitespace) => {
+            serde_json::from_slice::<serde_json::Value>(bytes)
+                .map_err(|e| format!("Failed to parse the existing MCP config: {e}"))?
+        }
+        _ => serde_json::Value::Object(serde_json::Map::new()),
+    };
+    let Some(object) = document.as_object_mut() else {
+        return Err("The existing MCP config is not a JSON object".to_string());
+    };
+    let Some(mcp_servers) = object
+        .entry("mcpServers")
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+        .as_object_mut()
+    else {
+        return Err("The existing MCP config's mcpServers is not a JSON object".to_string());
+    };
+    for server in servers {
+        let entry = serde_json::to_value(server.to_entry())
+            .map_err(|e| format!("Failed to serialize MCP config: {e}"))?;
+        mcp_servers.insert(server.name.clone(), entry);
+    }
+    serde_json::to_vec_pretty(&document).map_err(|e| format!("Failed to serialize MCP config: {e}"))
 }
 
 #[cfg(test)]

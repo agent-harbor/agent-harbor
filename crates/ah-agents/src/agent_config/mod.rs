@@ -64,6 +64,14 @@ pub mod tools;
 pub mod tools_and_shell;
 pub mod ui_promoted;
 
+#[cfg(test)]
+mod confined_write_race_tests;
+// `delivery::confined` on Windows; its decisions are tested on every platform.
+#[cfg(any(windows, test))]
+pub(crate) mod held_walk;
+#[cfg(test)]
+mod teardown_race_tests;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 

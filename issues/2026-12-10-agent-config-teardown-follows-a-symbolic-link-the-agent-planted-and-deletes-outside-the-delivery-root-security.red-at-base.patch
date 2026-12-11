@@ -1,0 +1,213 @@
+diff --git a/crates/ah-agents/src/agent_config/delivery.rs b/crates/ah-agents/src/agent_config/delivery.rs
+index 344f20d880..720cbe9e31 100644
+--- a/crates/ah-agents/src/agent_config/delivery.rs
++++ b/crates/ah-agents/src/agent_config/delivery.rs
+@@ -883,7 +883,7 @@ pub(crate) enum Edit {
+ }
+ 
+ /// Why a restore was refused: a symbolic link stands on its path.
+-fn through_a_link(path: &Path) -> std::io::Error {
++pub(super) fn through_a_link(path: &Path) -> std::io::Error {
+     std::io::Error::new(
+         std::io::ErrorKind::InvalidInput,
+         format!(
+@@ -895,7 +895,7 @@ fn through_a_link(path: &Path) -> std::io::Error {
+ 
+ /// What teardown removes at a delivered path.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+-enum Removal {
++pub(crate) enum Removal {
+     /// A file delivery created: whatever stands at its name now, unless it
+     /// is a directory. A link there is removed itself.
+     File,
+@@ -913,7 +913,7 @@ enum Removal {
+ pub(crate) struct PlantedLinks(std::collections::BTreeMap<PathBuf, bool>);
+ 
+ impl PlantedLinks {
+-    fn met(&mut self, link: PathBuf, removed: bool) {
++    pub(super) fn met(&mut self, link: PathBuf, removed: bool) {
+         *self.0.entry(link).or_default() |= removed;
+     }
+ 
+@@ -948,7 +948,7 @@ impl PlantedLinks {
+ /// created it on its way to a root that did not exist yet, or it is the
+ /// session directory): `path`'s parent, and its name. Any other path is not
+ /// teardown's to remove.
+-fn anchor<'p>(
++pub(super) fn anchor<'p>(
+     root: &'p Path,
+     path: &'p Path,
+ ) -> std::io::Result<(&'p Path, Vec<&'p std::ffi::OsStr>)> {
+diff --git a/crates/ah-agents/src/agent_config/held_walk.rs b/crates/ah-agents/src/agent_config/held_walk.rs
+new file mode 100644
+index 0000000000..438bf2d51f
+--- /dev/null
++++ b/crates/ah-agents/src/agent_config/held_walk.rs
+@@ -0,0 +1,120 @@
++// Copyright 2026 Schelling Point Labs Inc
++// SPDX-License-Identifier: AGPL-3.0-only
++
++//! SCRATCH, for the red-at-base run only (never pushed): the base's Windows
++//! `confined` arm (`delivery.rs`, `cfg(not(unix))`, at 797c5dfd03), behind
++//! the test interface of the head's held walk, so the head's tests run
++//! against it unchanged. `update` and `remove` are the base's bodies; they
++//! act by path through `std::fs` and do not use the volume. The only
++//! additions are the race point between the edit and the write, where the
++//! head's walk has its own, and `edit` taking `Some(bytes)`.
++
++use std::ffi::{OsStr, OsString};
++use std::fs::Permissions;
++use std::io;
++use std::path::{Path, PathBuf};
++
++use super::delivery::{Edit, PlantedLinks, RacePoint, Removal, anchor, race_point, through_a_link};
++
++#[derive(Debug)]
++pub(crate) enum Entry<D, F> {
++    Missing,
++    Link,
++    Directory(D),
++    File(F),
++}
++
++pub(crate) type FileId = (u64, u64);
++
++#[derive(Debug)]
++pub(crate) struct Contents {
++    pub(crate) bytes: Vec<u8>,
++    pub(crate) id: FileId,
++    pub(crate) permissions: Permissions,
++}
++
++pub(crate) trait Volume {
++    type Held;
++    fn hold_root(&self, root: &Path) -> io::Result<Self::Held>;
++    fn hold(&self, path: &Path) -> io::Result<Entry<Self::Held, ()>>;
++    fn look(&self, path: &Path) -> io::Result<Entry<(), ()>>;
++    fn read(&self, path: &Path) -> io::Result<Entry<(), Contents>>;
++    fn identity(&self, path: &Path) -> io::Result<Option<FileId>>;
++    fn create_new(
++        &self,
++        path: &Path,
++        contents: &[u8],
++        permissions: Option<&Permissions>,
++    ) -> io::Result<()>;
++    fn replace(&self, from: &Path, to: &Path) -> io::Result<()>;
++    fn make_dir(&self, path: &Path) -> io::Result<()>;
++    fn remove_file(&self, path: &Path) -> io::Result<()>;
++    fn remove_link(&self, path: &Path) -> io::Result<()>;
++    fn remove_dir(&self, path: &Path) -> io::Result<()>;
++    fn remove_tree(&self, path: &Path) -> io::Result<()>;
++    fn temporary_name(&self, name: &OsStr) -> OsString {
++        name.to_os_string()
++    }
++}
++
++/// The base's `update` (Windows arm).
++pub(crate) fn update<V: Volume>(
++    _volume: &V,
++    root: &Path,
++    path: &Path,
++    links: &mut PlantedLinks,
++    _created: &mut Vec<PathBuf>,
++    mut edit: impl FnMut(Option<&[u8]>) -> io::Result<Edit>,
++) -> io::Result<()> {
++    let (start, _) = anchor(root, path)?;
++    if let Some(link) = super::keyed_files::unsafe_location(start, path) {
++        links.met(link, false);
++        return Err(through_a_link(path));
++    }
++    let bytes = match std::fs::read(path) {
++        Ok(bytes) => bytes,
++        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
++        Err(error) => return Err(error),
++    };
++    let change = edit(Some(&bytes))?;
++    race_point(RacePoint::Replace, path);
++    match change {
++        Edit::Keep => Ok(()),
++        Edit::Remove => std::fs::remove_file(path),
++        Edit::Replace(contents) => {
++            let mut temporary = path.as_os_str().to_owned();
++            temporary.push(format!(".ah-agent-config-{}", std::process::id()));
++            let temporary = std::path::PathBuf::from(temporary);
++            std::fs::write(&temporary, contents)?;
++            std::fs::rename(&temporary, path).inspect_err(|_| {
++                let _ = std::fs::remove_file(&temporary);
++            })
++        }
++    }
++}
++
++/// The base's `remove` (Windows arm); `true` where it removed.
++pub(crate) fn remove<V: Volume>(
++    _volume: &V,
++    root: &Path,
++    path: &Path,
++    removal: Removal,
++    links: &mut PlantedLinks,
++) -> io::Result<bool> {
++    let (start, _) = anchor(root, path)?;
++    if let Some(link) = super::keyed_files::unsafe_location(start, path) {
++        if link != path || removal == Removal::EmptyDirectory {
++            links.met(link, false);
++            return Ok(false);
++        }
++        std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path))?;
++        links.met(link, true);
++        return Ok(true);
++    }
++    match removal {
++        Removal::File => std::fs::remove_file(path),
++        Removal::EmptyDirectory => std::fs::remove_dir(path),
++        Removal::Tree => std::fs::remove_dir_all(path),
++    }
++    .map(|()| true)
++}
+diff --git a/crates/ah-agents/src/agent_config/keyed_files.rs b/crates/ah-agents/src/agent_config/keyed_files.rs
+index 5a054b9aa6..de145db19f 100644
+--- a/crates/ah-agents/src/agent_config/keyed_files.rs
++++ b/crates/ah-agents/src/agent_config/keyed_files.rs
+@@ -345,6 +345,8 @@ impl KeyedFile {
+                 }
+             }
+             merge_over(&mut document, self.values.clone());
++            // SCRATCH: the race point between the read and the write.
++            super::delivery::race_point(super::delivery::RacePoint::Replace, &self.path);
+             write(&self.path, &document, self.format)?;
+         }
+         created_parents.sort_by_key(Vec::len);
+diff --git a/crates/ah-agents/src/agent_config/mod.rs b/crates/ah-agents/src/agent_config/mod.rs
+index a806d51b28..ff55e144ec 100644
+--- a/crates/ah-agents/src/agent_config/mod.rs
++++ b/crates/ah-agents/src/agent_config/mod.rs
+@@ -64,8 +64,13 @@ pub mod tools;
+ pub mod tools_and_shell;
+ pub mod ui_promoted;
+ 
++// SCRATCH: the base's Windows arm, behind the head's test interface.
++#[cfg(test)]
++pub(crate) mod held_walk;
+ #[cfg(test)]
+ mod teardown_race_tests;
++#[cfg(test)]
++mod confined_write_race_tests;
+ 
+ use std::collections::BTreeMap;
+ use std::path::{Path, PathBuf};
+diff --git a/crates/ah-agents/src/extensions_translate.rs b/crates/ah-agents/src/extensions_translate.rs
+index 7f6167fb13..0ade0c01ab 100644
+--- a/crates/ah-agents/src/extensions_translate.rs
++++ b/crates/ah-agents/src/extensions_translate.rs
+@@ -607,6 +607,11 @@ pub fn teardown(
+             let skill_dir = skills_root.join(&skill.name);
+             let skill_file = skill_dir.join("SKILL.md");
+             if skill_file.exists() {
++                // SCRATCH: the race point between the check and the removal.
++                crate::agent_config::delivery::race_point(
++                    crate::agent_config::delivery::RacePoint::Unlink,
++                    &skill_file,
++                );
+                 remove_file(&skill_file)?;
+                 removed.push(skill_file);
+             }

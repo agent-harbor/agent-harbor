@@ -345,6 +345,53 @@ exist), a path that passes through a symbolic link is refused
 configuration or out of the workspace), and teardown removes only the files
 delivery created and the directories it created that are empty again.
 
+Teardown never follows a symbolic link either. The agent runs between
+delivery and teardown and can replace a directory on a delivered path with a
+link out of the delivery root, while teardown runs outside the agent's
+sandbox, with the launcher's rights. So teardown reaches each delivered entry
+from its root (the managed home, the workspace, the session directory's
+parent) one directory at a time without following a link, and removes it in
+the directory that holds it (`openat` with `O_NOFOLLOW`, then `unlinkat`, on
+Unix). It reports every link it meets, as a warning naming the link, and
+leaves the link in place together with what lies beyond it. Two kinds of link
+are removed instead, the link itself and never its target: a link standing at
+a delivered file's name, and a link in place of the session directory or
+anywhere in it. A link standing where delivery created a directory stays,
+because only an empty directory goes. A file rewritten rather than removed is
+reached the same way and read without following a link: the settings file the
+session's values are merged into (at delivery, and again at teardown, which
+puts the user's values back) and `info/exclude` (at delivery, which adds the
+session's block, and at teardown, which takes it out). Its new contents go
+into a new file at an unpredictable name, created exclusively next to it and
+renamed over its name, so nothing is written through a link, and a crash
+leaves either the old file or the new one. The new file gets the permission
+bits of the one it replaces, never its set-user-ID, set-group-ID or sticky
+bit. Just before the rename, the name must still hold the file that was read,
+or the file is read again. A missing file is created exclusively at its name,
+after the missing directories on the way, each made in the directory before
+it.
+
+Delivery creates its own files the same way, when it writes them rather than
+when it plans them: the planner's checks are by path, and the agent of
+another session sharing the managed home runs in between. A link on the path
+is reported and that write refused, and so is a file found at a planned name
+since the planner looked: delivery fails, and removes what it already wrote.
+A delivery root that does not exist yet (a managed home not made yet) is
+made, with its missing ancestors, by path, since above the root nothing is
+the agent's; teardown removes it again when it is empty.
+
+The Extensions translator's materialize writes its skill files and MCP file
+the same way, merging into an MCP JSON file that is already there and keeping
+its other keys and servers. Its teardown removes the skill files, and the
+whole MCP file, the same way.
+
+Windows has no `openat`. There the walk opens each directory on the way with
+`FILE_FLAG_OPEN_REPARSE_POINT` and holds it open without `FILE_SHARE_DELETE`,
+so nobody can rename or remove it while the walk relies on it. A reparse
+point that names another place (a symbolic link, a junction) counts as a
+link. The new contents go into a `CREATE_NEW` file, which `MoveFileExW` with
+`MOVEFILE_REPLACE_EXISTING` moves over the name.
+
 A remote executor (devcontainer, VM, cloud) delivers nothing yet: its launch
 report lists every item that would have been delivered as `unsupported`
 ("delivery inside the executor is not implemented yet"), so a `required`

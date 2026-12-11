@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
-use super::delivery::DeliveryError;
+use super::delivery::{DeliveryError, Edit, PlantedLinks, confined};
 
 /// The marker argument that hands a launcher the session's values for the
 /// settings file it rewrites. Launchers remove it (and its value) from the
@@ -79,22 +79,17 @@ pub struct KeyedRestore {
 /// Why `path` is not a safe place to merge into inside the managed home
 /// `home`, or `None` when it is: it must lie lexically under `home` with only
 /// ordinary components (no `..`, no root or prefix), and no component that
-/// exists may be a symbolic link. Checked when the merge is planned, again
-/// before delivery writes, and again before teardown writes: the agent runs
-/// in the managed home and could have replaced the file (or a directory on
-/// its way) with a link to a file outside it, which teardown, running outside
-/// the agent's sandbox, would otherwise rewrite.
+/// exists may be a symbolic link. Checked when the merge is planned and again
+/// before delivery writes: the agent runs in the managed home and could have
+/// replaced the file (or a directory on its way) with a link to a file
+/// outside it. This check is by path, so a link swapped in after it is not
+/// seen here; delivery's write and teardown's restore therefore reach the
+/// file through `delivery::confined::update`, which refuses such a link
+/// where it stands.
 pub fn unsafe_location(home: &Path, path: &Path) -> Option<PathBuf> {
-    let Ok(relative) = path.strip_prefix(home) else {
+    let Some(relative) = plain_relative(home, path) else {
         return Some(path.to_path_buf());
     };
-    if relative.as_os_str().is_empty()
-        || relative
-            .components()
-            .any(|component| !matches!(component, std::path::Component::Normal(_)))
-    {
-        return Some(path.to_path_buf());
-    }
     let mut cursor = home.to_path_buf();
     for component in relative.components() {
         cursor.push(component);
@@ -106,6 +101,16 @@ pub fn unsafe_location(home: &Path, path: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// `path` relative to `home`, when it lies lexically under `home` with only
+/// ordinary components (no `..`, no root or prefix) and is not `home`
+/// itself. The lexical half of [`unsafe_location`]; delivery's teardown
+/// walks the same relative path from its root without following a link.
+pub(crate) fn plain_relative<'p>(home: &Path, path: &'p Path) -> Option<&'p Path> {
+    path.strip_prefix(home)
+        .ok()
+        .filter(|relative| super::delivery::is_plain_relative(relative))
 }
 
 fn refuse_unsafe(home: &Path, path: &Path) -> Result<(), DeliveryError> {
@@ -279,71 +284,83 @@ pub fn merge_launcher_settings(document: &mut Value, agent_config_args: &[String
     rest
 }
 
-fn parse_error(path: &Path, problem: String) -> DeliveryError {
-    DeliveryError::Io {
-        path: path.to_path_buf(),
-        source: std::io::Error::new(std::io::ErrorKind::InvalidData, problem),
-    }
+/// The text of a settings file as a document of `format`.
+fn parse_bytes(bytes: &[u8], format: KeyedFormat) -> std::io::Result<Value> {
+    let invalid = |problem: String| std::io::Error::new(std::io::ErrorKind::InvalidData, problem);
+    let text = std::str::from_utf8(bytes).map_err(|error| invalid(error.to_string()))?;
+    parse(text, format).map_err(invalid)
 }
 
-fn read(path: &Path, format: KeyedFormat) -> Result<Option<Value>, DeliveryError> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => parse(&text, format).map(Some).map_err(|problem| parse_error(path, problem)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(DeliveryError::Io {
-            path: path.to_path_buf(),
-            source,
-        }),
-    }
+/// `document` as the text of a settings file of `format`.
+fn render_bytes(document: &Value, format: KeyedFormat) -> std::io::Result<Vec<u8>> {
+    render(document, format)
+        .map(String::into_bytes)
+        .map_err(|problem| std::io::Error::new(std::io::ErrorKind::InvalidData, problem))
 }
 
-fn write(path: &Path, value: &Value, format: KeyedFormat) -> Result<(), DeliveryError> {
-    let text = render(value, format).map_err(|problem| parse_error(path, problem))?;
-    std::fs::write(path, text).map_err(|source| DeliveryError::Io {
-        path: path.to_path_buf(),
-        source,
-    })
+/// What delivery recorded from the file it merged into, for teardown.
+struct Recorded {
+    /// Each session key and its value before the session (`None`: absent).
+    originals: Vec<(Vec<String>, Option<Value>)>,
+    /// The tables the session's keys would create.
+    created_parents: Vec<Vec<String>>,
+    /// Whether the file was there.
+    existed: bool,
 }
 
 impl KeyedFile {
     /// Record each session key's current value and, for a file no launcher
     /// writes, merge the values in (creating the file and its directory when
     /// absent; `created_dirs` gets each directory created).
+    ///
+    /// The file is read and written through `delivery::confined::update`:
+    /// reached from the home without following a symbolic link, read with
+    /// `O_NOFOLLOW`, and replaced by a new file renamed over its name (or,
+    /// when absent, created exclusively), never truncated or written through
+    /// a link. The agent of another session sharing the managed home runs
+    /// while delivery does; a link it swaps in on the way or at the name
+    /// after [`unsafe_location`] looked is refused there, not followed, and
+    /// a file it rewrote meanwhile is read again.
     pub fn deliver(&self, created_dirs: &mut Vec<PathBuf>) -> Result<KeyedRestore, DeliveryError> {
         refuse_unsafe(&self.home, &self.path)?;
-        let current = read(&self.path, self.format)?;
-        let existed = current.is_some();
-        let mut document = current.unwrap_or_else(|| Value::Object(Map::new()));
-        let mut originals = Vec::new();
-        let mut created_parents: Vec<Vec<String>> = Vec::new();
-        for leaf in leaves(&self.values) {
-            for depth in 1..leaf.len() {
-                let parent = leaf[..depth].to_vec();
-                if get(&document, &parent).is_none() && !created_parents.contains(&parent) {
-                    created_parents.push(parent);
-                }
-            }
-            originals.push((leaf.clone(), get(&document, &leaf).cloned()));
-        }
         if self.write {
-            if let Some(parent) = self.path.parent() {
-                let mut missing = Vec::new();
-                let mut cursor = Some(parent);
-                while let Some(dir) = cursor.filter(|dir| !dir.exists()) {
-                    missing.push(dir.to_path_buf());
-                    cursor = dir.parent();
-                }
-                for dir in missing.iter().rev() {
-                    std::fs::create_dir(dir).map_err(|source| DeliveryError::Io {
-                        path: dir.clone(),
-                        source,
-                    })?;
-                    created_dirs.push(dir.clone());
-                }
-            }
-            merge_over(&mut document, self.values.clone());
-            write(&self.path, &document, self.format)?;
+            // A managed home not made yet is made here, with its missing
+            // ancestors, by path: above the home nothing is the agent's.
+            // Below it the walk makes what is missing.
+            super::delivery::create_dirs(&self.home, created_dirs)?;
         }
+        let mut recorded = None;
+        let mut links = PlantedLinks::default();
+        let delivered =
+            confined::update(&self.home, &self.path, &mut links, created_dirs, |bytes| {
+                let existed = bytes.is_some();
+                let mut document = match bytes {
+                    Some(bytes) => parse_bytes(bytes, self.format)?,
+                    None => Value::Object(Map::new()),
+                };
+                recorded = Some(self.record(&document, existed));
+                if !self.write {
+                    return Ok(Edit::Keep);
+                }
+                merge_over(&mut document, self.values.clone());
+                render_bytes(&document, self.format).map(Edit::Replace)
+            });
+        links.report();
+        delivered.map_err(|source| DeliveryError::Io {
+            path: self.path.clone(),
+            source,
+        })?;
+        let Some(Recorded {
+            originals,
+            mut created_parents,
+            existed,
+        }) = recorded
+        else {
+            return Err(DeliveryError::Io {
+                path: self.path.clone(),
+                source: std::io::Error::other("the settings file was never read"),
+            });
+        };
         created_parents.sort_by_key(Vec::len);
         Ok(KeyedRestore {
             home: self.home.clone(),
@@ -354,6 +371,28 @@ impl KeyedFile {
             created_file: self.write && !existed,
         })
     }
+
+    /// What teardown needs from `document`, the file as delivery read it
+    /// (`existed`: whether it was there): each session key's value there,
+    /// and the tables the session's keys would create there.
+    fn record(&self, document: &Value, existed: bool) -> Recorded {
+        let mut originals = Vec::new();
+        let mut created_parents: Vec<Vec<String>> = Vec::new();
+        for leaf in leaves(&self.values) {
+            for depth in 1..leaf.len() {
+                let parent = leaf[..depth].to_vec();
+                if get(document, &parent).is_none() && !created_parents.contains(&parent) {
+                    created_parents.push(parent);
+                }
+            }
+            originals.push((leaf.clone(), get(document, &leaf).cloned()));
+        }
+        Recorded {
+            originals,
+            created_parents,
+            existed,
+        }
+    }
 }
 
 impl KeyedRestore {
@@ -361,31 +400,51 @@ impl KeyedRestore {
     /// it), drop the tables only the session created once they are empty,
     /// and keep every other key. A file delivery created and nothing else
     /// has written to is removed.
+    ///
+    /// The file is reached from the home without following a symbolic link
+    /// and replaced atomically, by a new file renamed over its name
+    /// (`delivery::confined::update`): a link on its path, put there before
+    /// teardown or while it runs, is refused (an error), never written
+    /// through.
     pub fn restore(&self) -> Result<(), DeliveryError> {
-        refuse_unsafe(&self.home, &self.path)?;
-        let Some(mut document) = read(&self.path, self.format)? else {
-            return Ok(());
-        };
-        for (path, original) in &self.originals {
-            match original {
-                Some(value) => set(&mut document, path, value.clone()),
-                None => remove(&mut document, path),
+        let mut links = PlantedLinks::default();
+        let restored = self.restore_reporting(&mut links);
+        links.report();
+        restored
+    }
+
+    /// [`Self::restore`], with each link met going into `links`, which
+    /// teardown reports together with the others it met.
+    pub(crate) fn restore_reporting(&self, links: &mut PlantedLinks) -> Result<(), DeliveryError> {
+        // Teardown creates nothing: `created` stays empty.
+        confined::update(&self.home, &self.path, links, &mut Vec::new(), |bytes| {
+            // A missing file is left missing.
+            let Some(bytes) = bytes else {
+                return Ok(Edit::Keep);
+            };
+            let mut document = parse_bytes(bytes, self.format)?;
+            for (path, original) in &self.originals {
+                match original {
+                    Some(value) => set(&mut document, path, value.clone()),
+                    None => remove(&mut document, path),
+                }
             }
-        }
-        for parent in self.created_parents.iter().rev() {
-            if get(&document, parent)
-                .is_some_and(|value| value.as_object().is_some_and(Map::is_empty))
-            {
-                remove(&mut document, parent);
+            for parent in self.created_parents.iter().rev() {
+                if get(&document, parent)
+                    .is_some_and(|value| value.as_object().is_some_and(Map::is_empty))
+                {
+                    remove(&mut document, parent);
+                }
             }
-        }
-        if self.created_file && document.as_object().is_some_and(Map::is_empty) {
-            return std::fs::remove_file(&self.path).map_err(|source| DeliveryError::Io {
-                path: self.path.clone(),
-                source,
-            });
-        }
-        write(&self.path, &document, self.format)
+            if self.created_file && document.as_object().is_some_and(Map::is_empty) {
+                return Ok(Edit::Remove);
+            }
+            render_bytes(&document, self.format).map(Edit::Replace)
+        })
+        .map_err(|source| DeliveryError::Io {
+            path: self.path.clone(),
+            source,
+        })
     }
 
     /// The file.
