@@ -32,7 +32,10 @@
 //! - `amp mcp add <name> -- <command>` (CLI)
 //! - Global settings at `~/.config/amp/settings.json`
 //! - Workspace settings at `.amp/settings.json`
-//! - Runtime override via `--mcp-config '<json>'`
+//! - Runtime override via `--mcp-config`, which takes the JSON itself or a file
+//!   path. Agent Harbor always passes an owner-only file, never the JSON: the
+//!   servers' `env` can carry the session's broker secret, and argv is public
+//!   to every local user (issue #394; see `AmpAgent::mcp_config_path`).
 //!
 //! # References
 //!
@@ -406,7 +409,40 @@ impl AmpAgent {
 
         serde_json::to_string(&serde_json::Value::Object(mcp_config)).ok()
     }
+
+    /// Where this launch's `--mcp-config` file goes (issue #394).
+    ///
+    /// An isolated session home is this session's own, so the file sits there.
+    /// A host-home launch must not write into the caller's real HOME, which
+    /// every concurrent session shares (the defect
+    /// `issues/2026-12-10-host-home-claude-launch-writes-mcp-config-and-skills-into-the-callers-real-home.org`
+    /// records for Claude Code): it gets a fresh owner-only (`0700`) directory
+    /// under the system temp directory, one per launch. That directory is not
+    /// removed when the session ends; nothing in `prepare_launch` outlives the
+    /// returned command to remove it.
+    fn mcp_config_path(config: &AgentLaunchConfig) -> AgentResult<PathBuf> {
+        if config.uses_isolated_home() {
+            return Ok(config.home_dir.join(AMP_MCP_CONFIG_FILE));
+        }
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("ah-amp-mcp-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder.tempdir().map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to create a private directory for the Amp MCP config: {e}"
+            ))
+        })?;
+        Ok(dir.keep().join(AMP_MCP_CONFIG_FILE))
+    }
 }
+
+/// The file an Amp launch's MCP servers are handed in (`--mcp-config <path>`),
+/// written owner-only by [`crate::mcp_config::write_private_file`].
+const AMP_MCP_CONFIG_FILE: &str = "amp-mcp-config.json";
 
 impl Default for AmpAgent {
     fn default() -> Self {
@@ -639,19 +675,31 @@ impl AgentExecutor for AmpAgent {
             cmd.arg("--dangerously-allow-all");
         }
 
-        // Configure MCP servers via --mcp-config if present
+        // Configure MCP servers via --mcp-config if present: a path to an
+        // owner-only file, never the JSON itself (issue #394). A connector
+        // server's `env` carries the session's broker secret in `HTTPS_PROXY`,
+        // and a process's argv is readable by every local user
+        // (`/proc/<pid>/cmdline`, `ps`) and lands in the launch log below.
         if !config.mcp_servers.is_empty() {
             if let Some(mcp_json) = Self::build_mcp_config_json(&config) {
+                let mcp_config_path = Self::mcp_config_path(&config)?;
+                crate::mcp_config::write_private_file(&mcp_config_path, mcp_json.as_bytes())
+                    .map_err(|e| {
+                        AgentError::ConfigCreationFailed(format!(
+                            "Failed to write the Amp MCP config {mcp_config_path:?}: {e}"
+                        ))
+                    })?;
                 cmd.arg("--mcp-config");
-                cmd.arg(&mcp_json);
+                cmd.arg(&mcp_config_path);
                 info!(
-                    "Amp CLI: Using MCP config with {} server{}",
+                    "Amp CLI: Using MCP config with {} server{} at {:?}",
                     config.mcp_servers.len(),
                     if config.mcp_servers.len() == 1 {
                         ""
                     } else {
                         "s"
-                    }
+                    },
+                    mcp_config_path
                 );
             }
         }
@@ -2034,12 +2082,19 @@ mod tests {
 
         assert!(args.contains(&"--mcp-config".to_string()));
 
-        // Find and validate the MCP config argument
+        // Find and validate the MCP config argument: the path of a file in
+        // the isolated session home, never the JSON itself (issue #394).
         if let Some(idx) = args.iter().position(|s| s == "--mcp-config") {
             assert!(idx + 1 < args.len(), "--mcp-config should have a value");
-            let config_arg = &args[idx + 1];
+            let config_path = std::path::Path::new(&args[idx + 1]);
+            assert!(
+                config_path.starts_with(temp_home.path()),
+                "the session home holds the MCP config: {config_path:?}"
+            );
+            let config_text =
+                std::fs::read_to_string(config_path).expect("the MCP config file exists");
             let config_json: serde_json::Value =
-                serde_json::from_str(config_arg).expect("MCP config should be valid JSON");
+                serde_json::from_str(&config_text).expect("MCP config should be valid JSON");
             assert!(config_json["test-server"].is_object());
             assert_eq!(config_json["test-server"]["command"], "node");
         } else {

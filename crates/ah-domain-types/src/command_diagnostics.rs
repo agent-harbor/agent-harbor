@@ -108,16 +108,74 @@ fn nested_shell_redaction(value: &str, remaining_depth: usize) -> Option<String>
     (redacted != parsed).then(|| shell_words::join(redacted.iter().map(String::as_str)))
 }
 
+/// The separators between a URL's scheme and its authority: `://` as written,
+/// and `:\/\/` as a JSON encoder that escapes `/` writes it.
+const URL_AUTHORITY_SEPARATORS: [&str; 2] = ["://", r":\/\/"];
+
+/// True for a character that ends a URL's authority: `/`, `?` and `#` (RFC 3986
+/// §3.2, <https://www.rfc-editor.org/rfc/rfc3986#section-3.2>), or one no URL
+/// carries unencoded at all (§2; the WHATWG URL Standard also reads `\` as a
+/// path separator), so a URL inside JSON or a shell string ends where its
+/// quoting does. `'` is not one: it is a sub-delim, legal in a userinfo.
+fn ends_url_authority(character: char) -> bool {
+    matches!(
+        character,
+        '/' | '?' | '#' | '\\' | '"' | '<' | '>' | '`' | '{' | '}' | '|' | '^'
+    ) || character.is_whitespace()
+}
+
+/// `value` with the userinfo of every URL in it masked, `None` when it has
+/// none: `http://ah-session:<secret>@127.0.0.1:8080` renders as
+/// `http://[REDACTED]@127.0.0.1:8080`.
+///
+/// A userinfo (RFC 3986 §3.2.1,
+/// <https://www.rfc-editor.org/rfc/rfc3986#section-3.2.1>) is a credential
+/// wherever it appears: the proxy secret in a connector server's `HTTPS_PROXY`
+/// (issue #394), a token as a git remote's user name. The whole userinfo is
+/// masked, user name included, up to the authority's **last** `@`, so a
+/// password with a stray `@` in it is masked whole. Host and port stay
+/// readable. The URL can sit anywhere in the argument: alone, as an option's or
+/// an environment assignment's value, inside JSON or inside a shell command.
+fn redact_url_userinfo(value: &str) -> Option<String> {
+    let mut rendered = String::with_capacity(value.len());
+    let mut rest = value;
+    let mut masked = false;
+    while let Some((at, separator_len)) = URL_AUTHORITY_SEPARATORS
+        .iter()
+        .filter_map(|separator| rest.find(separator).map(|at| (at, separator.len())))
+        .min()
+    {
+        let authority_start = at + separator_len;
+        rendered.push_str(&rest[..authority_start]);
+        let after = &rest[authority_start..];
+        let authority_len = after.find(ends_url_authority).unwrap_or(after.len());
+        let authority = &after[..authority_len];
+        match authority.rfind('@') {
+            Some(userinfo_len) if userinfo_len > 0 => {
+                rendered.push_str(REDACTED);
+                rendered.push_str(&authority[userinfo_len..]);
+                masked = true;
+            }
+            _ => rendered.push_str(authority),
+        }
+        rest = &after[authority_len..];
+    }
+    rendered.push_str(rest);
+    masked.then_some(rendered)
+}
+
 /// Render argv without credential values.
 ///
 /// Covers ordinary two-token options, `--name=value`, quoted values (the whole
 /// value is discarded before `Debug` can quote it), sensitive environment
-/// assignments, and a shell command embedded in one argv element. The returned
+/// assignments, a shell command embedded in one argv element, and the userinfo
+/// of any URL in any argument (see [`redact_url_userinfo`]). The returned
 /// vector is only for diagnostics; callers must launch with the original.
 pub fn redact_cli_args_for_diagnostics(args: &[String]) -> Vec<String> {
     redact_one_level(args)
         .into_iter()
         .map(|arg| nested_shell_redaction(&arg, 4).unwrap_or(arg))
+        .map(|arg| redact_url_userinfo(&arg).unwrap_or(arg))
         .collect()
 }
 
@@ -191,5 +249,71 @@ mod tests {
         assert_eq!(rendered[2], REDACTED);
         assert_eq!(rendered[3], "--shield-secret=[REDACTED]");
         assert_eq!(&rendered[5..], &args[5..]);
+    }
+
+    /// Issue #394: a connector server's `HTTPS_PROXY` carries the session's
+    /// broker secret as a URL userinfo, and a launcher that serialized the
+    /// server's env onto argv (Amp's `--mcp-config '<json>'`) logged it.
+    #[test]
+    fn cli_diagnostics_mask_url_userinfo_wherever_a_url_appears() {
+        let secret = "proxy-secret-that-must-never-be-logged";
+        let proxy = format!("http://ah-session:{secret}@127.0.0.1:43123");
+        let args = vec![
+            "amp".to_string(),
+            proxy.clone(),
+            format!("--proxy=https://user:{secret}@proxy.example:8443/path?q=1#f"),
+            format!("HTTPS_PROXY={proxy}"),
+            format!(r#"{{"svc":{{"env":{{"HTTPS_PROXY":"{proxy}","LOG":"a@b"}}}}}}"#),
+            format!(r#"{{"remote":"https:\/\/{secret}@git.example\/org\/repo.git"}}"#),
+            format!("https://{secret}@git.example/org/repo.git"),
+            format!("socks5://user:p@{secret}@10.0.0.1:1080"),
+            format!("sh -c \"curl -x '{proxy}' https://api.example/v1\""),
+        ];
+
+        let rendered = redact_cli_args_for_diagnostics(&args);
+        let display = rendered.join(" ");
+        assert!(
+            !display.contains(secret),
+            "Display rendering leaked: {display}"
+        );
+        assert!(!format!("{rendered:?}").contains(secret));
+        assert_eq!(rendered[1], "http://[REDACTED]@127.0.0.1:43123");
+        assert_eq!(
+            rendered[2],
+            "--proxy=https://[REDACTED]@proxy.example:8443/path?q=1#f"
+        );
+        assert_eq!(rendered[3], "HTTPS_PROXY=http://[REDACTED]@127.0.0.1:43123");
+        assert_eq!(
+            rendered[4],
+            r#"{"svc":{"env":{"HTTPS_PROXY":"http://[REDACTED]@127.0.0.1:43123","LOG":"a@b"}}}"#
+        );
+        assert_eq!(
+            rendered[5],
+            r#"{"remote":"https:\/\/[REDACTED]@git.example\/org\/repo.git"}"#
+        );
+        assert_eq!(rendered[6], "https://[REDACTED]@git.example/org/repo.git");
+        assert_eq!(rendered[7], "socks5://[REDACTED]@10.0.0.1:1080");
+        assert_eq!(
+            rendered[8],
+            "sh -c \"curl -x 'http://[REDACTED]@127.0.0.1:43123' https://api.example/v1\""
+        );
+        assert_eq!(
+            args[1], proxy,
+            "diagnostic projection must not mutate launch argv"
+        );
+    }
+
+    #[test]
+    fn cli_diagnostics_leave_urls_without_userinfo_readable() {
+        let args = vec![
+            "https://api.example/v1/items?owner=a@b".to_string(),
+            "https://registry.example/@scope/pkg".to_string(),
+            "--url=http://127.0.0.1:8080/path".to_string(),
+            "git@github.com:org/repo.git".to_string(),
+            "mailto:someone@example.org".to_string(),
+            r#"{"url":"http://host:1","email":"a@b"}"#.to_string(),
+            "see http://127.0.0.1:8080 then mail admin@example.org".to_string(),
+        ];
+        assert_eq!(redact_cli_args_for_diagnostics(&args), args);
     }
 }
