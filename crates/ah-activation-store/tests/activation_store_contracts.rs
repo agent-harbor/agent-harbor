@@ -21,6 +21,8 @@ use ah_activation_store::{
     CleanupBlocker, CleanupOutcome, LiveReference, LiveReferenceKind, PinnedPayloadReceipt,
     SessionObligationPayloadPinRequest, VersionId,
 };
+#[cfg(target_os = "linux")]
+use ah_activation_store::{ProcessFileReferenceKind, collect_process_file_references_under_root};
 use ah_domain_types::{
     ActivationPayloadIdentity, ActivationPayloadSource, DesiredProgress, ObservedExecution,
     SessionObligationState, session_obligation_payload_reference_id,
@@ -1347,6 +1349,54 @@ fn reference_ids(store: &ActivationStore) -> Vec<String> {
         .into_iter()
         .map(|reference| reference.reference_id)
         .collect()
+}
+
+// --- Process file references -------------------------------------------------
+
+/// Process file references name files. The kernel's pseudo-mappings
+/// (`[heap]`, `[stack]`, `[vdso]`) are not files and are not reported, even
+/// under the widest possible root, while the executable image is.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_activation_process_references_report_only_absolute_file_paths() {
+    let mut log =
+        TestLog::new("test_activation_process_references_report_only_absolute_file_paths");
+    let references = collect_process_file_references_under_root(std::process::id(), "/")
+        .unwrap_or_else(|error| panic!("collect: {error:?}; {}", log.failure_hint()));
+    for reference in &references {
+        writeln!(
+            log.file,
+            "{:?} {}",
+            reference.kind,
+            reference.path.display()
+        )
+        .expect("write log");
+    }
+    assert!(
+        references.iter().all(|reference| reference.path.is_absolute()),
+        "pseudo-mapping reported; {}",
+        log.failure_hint()
+    );
+    let executable = std::env::current_exe().expect("current executable");
+    assert!(
+        references.iter().any(|reference| {
+            reference.kind == ProcessFileReferenceKind::Executable && reference.path == executable
+        }),
+        "executable image missing; {}",
+        log.failure_hint()
+    );
+
+    // Nothing outside the root is reported, the executable image included.
+    let unrelated = TempDir::new().expect("tempdir");
+    let outside = collect_process_file_references_under_root(std::process::id(), unrelated.path())
+        .unwrap_or_else(|error| panic!("collect: {error:?}; {}", log.failure_hint()));
+    writeln!(
+        log.file,
+        "under {}: {outside:?}",
+        unrelated.path().display()
+    )
+    .expect("write log");
+    assert!(outside.is_empty(), "{outside:?}; {}", log.failure_hint());
 }
 
 // --- Shared fixtures ---------------------------------------------------------
