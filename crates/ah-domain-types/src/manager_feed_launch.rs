@@ -179,6 +179,19 @@ impl ManagerSandbox {
     }
 }
 
+/// Claude Code's switch that turns its model substitution off: a turn whose
+/// model is refused fails instead of continuing on another model
+/// (`manager.model-fallback = false`; `specs/Configuration.md` → `[manager]`
+/// Section).
+pub const NO_MODEL_FALLBACK_ENV: &str = "CLAUDE_CODE_NO_MODEL_FALLBACK";
+
+/// The agent setting an unseeded Manager session's task request carries when
+/// `manager.model-fallback` is `false` (`settings.modelFallback`); the
+/// executor honours it only on the Manager's own launches. A seeded
+/// baseline's forks carry the variable in their launch configuration's `env`
+/// instead.
+pub const MODEL_FALLBACK_SETTING: &str = "modelFallback";
+
 /// Whether `name` can be an environment variable's name.
 fn is_env_name(name: &str) -> bool {
     let mut bytes = name.bytes();
