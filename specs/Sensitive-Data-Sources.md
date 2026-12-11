@@ -560,8 +560,11 @@ network, what the source's LLM governance narrows. ☐ Not built (SDS29 in the
   them outside the sandbox, and a session gets an account only by projection.
   ✓ Delivered by SDS1 on Linux (sandbox-core masks each existing entry, and
   since 2026-11-27 each state root whole),
-  macOS (Seatbelt deny rules) and Windows (the AgentHarborFS blacklist), and in
-  every resolved `SandboxSpec` (`resolve_sandbox_spec` step 6). The set names
+  macOS (Seatbelt deny rules) and Windows (the AgentHarborFS blacklist, and on
+  the host's own paths access-control denies against the sandbox's restricted
+  token, each state root whole, since #699:
+  [Local-Sandboxing-on-Windows.md § 5.3.1](Sandboxing/Local-Sandboxing-on-Windows.md#531-agent-harbors-state-on-the-host-is-hidden-by-the-kernel)),
+  and in every resolved `SandboxSpec` (`resolve_sandbox_spec` step 6). The set names
   entries inside Agent Harbor's directories, not the directories, so the
   daemon socket under `$AH_HOME` stays reachable (until 2026-11-25, see the
   note below), and a session's own

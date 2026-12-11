@@ -1,0 +1,151 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# cspell:words LASTEXITCODE vswhere
+
+name: Windows sandbox state hiding
+
+# The Windows sandbox hides Agent Harbor's sensitive state from its workload
+# (specs/Sandboxing/Local-Sandboxing-on-Windows.md § 5.3.1), checked on a real
+# Windows host with real NTFS permissions and the real sandbox launcher:
+#
+#   * the hiding plan's unit tests (ah-domain-types, windows_state_hiding);
+#   * the derived SIDs' unit tests (ah-sandbox-windows, state_hiding);
+#   * crates/ah-sandbox-windows-e2e-tests/tests/state_hiding_tests.rs: a
+#     workload started under the restricted token tries to reach each hidden
+#     path, its own carve-outs and what is not hidden.
+#
+# The end-to-end tests run in a scratch profile (they point USERPROFILE,
+# LOCALAPPDATA, APPDATA and the XDG and AH_* overrides into a temporary
+# directory and refuse a plan reaching outside it), so they change no
+# permission of the runner's own profile.
+#
+# Like windows-update-tests.yml, this runs on a branch push or a pull request
+# into `dev` that touches the code it covers, never on `agents` or an
+# `agents-to-dev-*` branch (tests/agents_branch_ci_contract.py).
+
+on:
+  push:
+    branches-ignore:
+      - agents
+      - 'agents-to-dev-*'
+    paths:
+      - crates/ah-sandbox-windows/**
+      - crates/ah-sandbox-windows-e2e-tests/**
+      - crates/ah-domain-types/src/agent_harbor_state.rs
+      - crates/ah-domain-types/src/windows_state_hiding.rs
+      - crates/ah-domain-types/src/windows_state_hiding/**
+      - crates/ah-domain-types/src/client_stores.rs
+      - crates/ah-domain-types/src/browser_stores.rs
+      - crates/ah-cli/src/agent/start.rs
+      - crates/ah-cli/src/agent/windows_state_hiding.rs
+      - .github/workflows/windows-sandbox-state-hiding.yml
+  pull_request:
+    branches:
+      - dev
+    paths:
+      - crates/ah-sandbox-windows/**
+      - crates/ah-sandbox-windows-e2e-tests/**
+      - crates/ah-domain-types/src/agent_harbor_state.rs
+      - crates/ah-domain-types/src/windows_state_hiding.rs
+      - crates/ah-domain-types/src/windows_state_hiding/**
+      - crates/ah-domain-types/src/client_stores.rs
+      - crates/ah-domain-types/src/browser_stores.rs
+      - crates/ah-cli/src/agent/start.rs
+      - crates/ah-cli/src/agent/windows_state_hiding.rs
+      - .github/workflows/windows-sandbox-state-hiding.yml
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  state-hiding:
+    name: Windows sandbox | state hiding
+    runs-on: [self-hosted, windows, x64]
+    # Windows capacity is scarce; bound a hung run instead of holding a runner.
+    # The ah-cli type check is the long step (about an hour cold).
+    timeout-minutes: 150
+    steps:
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      # The `platform` submodule is required: cargo will not load the
+      # workspace manifest without it.
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
+
+      - name: Job identity
+        shell: pwsh
+        run: whoami /user /groups
+
+      # MSVC is host-provided (Detours is built from source with it); the
+      # step only checks, as windows-update-tests.yml's does.
+      - name: Check the required Visual Studio components
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)) 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $required = @(
+            'Microsoft.VisualStudio.Workload.VCTools',
+            'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+            'Microsoft.VisualStudio.Component.Windows11SDK.26100'
+          )
+          if (-not (Test-Path $vswhere)) {
+            Write-Host "::error::No Visual Studio installation on runner '$env:RUNNER_NAME'. This job needs VS Build Tools with $($required -join ', ') preinstalled."
+            exit 1
+          }
+          $requiresArgs = @('-products', '*') + ($required | ForEach-Object { @('-requires', $_) }) + @('-format', 'json')
+          $satisfied = & $vswhere @requiresArgs | ConvertFrom-Json
+          if (-not $satisfied) {
+            Write-Host "::error::Runner '$env:RUNNER_NAME' lacks VS components $($required -join ', '). Provision them in the runner image."
+            exit 1
+          }
+
+      - name: Install the Rust toolchain
+        shell: pwsh
+        run: |
+          if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+            $init = Join-Path $env:RUNNER_TEMP 'rustup-init.exe'
+            Invoke-WebRequest -Uri 'https://win.rustup.rs/x86_64' -OutFile $init
+            & $init -y --profile minimal --default-toolchain stable
+            if ($LASTEXITCODE -ne 0) { throw "rustup-init failed ($LASTEXITCODE)" }
+            "$env:USERPROFILE\.cargo\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
+
+      - name: Hiding plan and derived SIDs (unit tests)
+        shell: pwsh
+        run: |
+          cargo test --locked -p ah-domain-types --lib windows_state_hiding
+          if ($LASTEXITCODE -ne 0) { throw "ah-domain-types tests failed ($LASTEXITCODE)" }
+          cargo test --locked -p ah-sandbox-windows --lib state_hiding
+          if ($LASTEXITCODE -ne 0) { throw "ah-sandbox-windows tests failed ($LASTEXITCODE)" }
+
+      # One at a time: the tests point the process environment at their
+      # scratch profile (they are #[serial] as well).
+      - name: The real sandbox hides each path (end to end)
+        shell: pwsh
+        run: |
+          cargo test --locked -p ah-sandbox-windows-e2e-tests --test state_hiding_tests -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw "state_hiding_tests failed ($LASTEXITCODE)" }
+
+      # `ah agent start` launches through the hiding; the Windows test shards
+      # exclude ah-cli (ci.yml), so its Windows branch is type-checked here.
+      - name: ah agent start's Windows launch compiles (type check)
+        shell: pwsh
+        run: |
+          cargo check --locked -p ah-cli
+          if ($LASTEXITCODE -ne 0) { throw "ah-cli type check failed ($LASTEXITCODE)" }

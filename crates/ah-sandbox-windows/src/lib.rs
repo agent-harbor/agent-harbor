@@ -60,6 +60,7 @@ pub mod policy;
 pub mod process_security;
 #[cfg(windows)]
 pub mod session_registry;
+pub mod state_hiding;
 #[cfg(windows)]
 pub mod supervisor;
 #[cfg(windows)]
@@ -522,6 +523,32 @@ pub fn run_in_job_object_with_dlls(
     run_in_job_object_with_dlls_and_safety_net(command, working_dir, env_vars, inject_dlls, None)
 }
 
+/// Like [`run_in_job_object_with_dlls`], with the workload created under the
+/// restricted token of `hiding` ([`state_hiding::prepare`]), so the kernel
+/// denies it Agent Harbor's sensitive state
+/// (`specs/Sandboxing/Local-Sandboxing-on-Windows.md` § 5.3.1). Every process
+/// the workload creates inherits the token.
+pub fn run_in_job_object_with_dlls_hiding_state(
+    command: &[String],
+    working_dir: &std::path::Path,
+    env_vars: &[(String, String)],
+    inject_dlls: &[&std::path::Path],
+    hiding: &state_hiding::PreparedHiding,
+) -> Result<i32, String> {
+    #[cfg(windows)]
+    let device_maps: Vec<ResolvedDeviceMap<'_>> = Vec::new();
+    #[cfg(not(windows))]
+    let device_maps: Vec<()> = Vec::new();
+    run_in_job_object_with_dlls_and_device_map(
+        command,
+        working_dir,
+        env_vars,
+        inject_dlls,
+        &device_maps,
+        Some(hiding),
+    )
+}
+
 /// Like [`run_in_job_object_with_dlls`] but additionally installs a
 /// per-process device map on the suspended child (before
 /// `ResumeThread`) that redirects `safety_net.drive` to
@@ -557,6 +584,7 @@ pub fn run_in_job_object_with_dlls_and_safety_net(
         env_vars,
         inject_dlls,
         &device_maps,
+        None,
     )
 }
 
@@ -604,6 +632,7 @@ pub fn run_in_job_object_with_dlls_and_winfsp_overlay(
         env_vars,
         inject_dlls,
         &device_maps,
+        None,
     )
 }
 
@@ -622,6 +651,7 @@ fn run_in_job_object_with_dlls_and_device_map(
     env_vars: &[(String, String)],
     inject_dlls: &[&std::path::Path],
     device_maps: &[ResolvedDeviceMap<'_>],
+    hiding: Option<&state_hiding::PreparedHiding>,
 ) -> Result<i32, String> {
     if command.is_empty() {
         return Err("No command specified".to_string());
@@ -887,8 +917,34 @@ fn run_in_job_object_with_dlls_and_device_map(
             _dll_cstrings.push(cstr);
         }
 
+        // The workload's token: the restricted token of the state hiding
+        // (`state_hiding`, `Local-Sandboxing-on-Windows.md` § 5.3.1) when
+        // the launch carries one, else the launcher's own.
+        let primary_token = hiding.map(|h| h.primary_token());
+
         let api_name;
-        let result = if dll_ptrs.is_empty() {
+        let result = if dll_ptrs.is_empty() && primary_token.is_some() {
+            api_name = "CreateProcessAsUserW";
+            // SAFETY: as for `CreateProcessW` below; the token is a
+            // restricted copy of this process's primary token, which
+            // `CreateProcessAsUserW` accepts without
+            // `SeAssignPrimaryTokenPrivilege`.
+            unsafe {
+                windows_sys::Win32::System::Threading::CreateProcessAsUserW(
+                    primary_token.unwrap_or(std::ptr::null_mut()),
+                    std::ptr::null(),
+                    cmd_wide.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1, // bInheritHandles = TRUE
+                    create_flags,
+                    env_block.as_ptr() as *const c_void,
+                    cwd_wide.as_ptr(),
+                    &si,
+                    &mut pi,
+                )
+            }
+        } else if dll_ptrs.is_empty() {
             api_name = "CreateProcessW";
             unsafe {
                 CreateProcessW(
@@ -940,10 +996,19 @@ fn run_in_job_object_with_dlls_and_device_map(
                     &mut pi,
                     dll_ptrs.len() as u32,
                     dll_ptrs.as_mut_ptr(),
-                    std::ptr::null(),
+                    match primary_token {
+                        // Detours creates the process through this routine,
+                        // which reads the token set just above on this thread.
+                        Some(token) => {
+                            restricted_spawn::set_token(token);
+                            restricted_spawn::create_process_as_user as *const c_void
+                        }
+                        None => std::ptr::null(),
+                    },
                 )
             }
         };
+        restricted_spawn::set_token(std::ptr::null_mut());
 
         if result == 0 {
             return Err(format!(
@@ -1113,6 +1178,70 @@ const JOB_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10
 /// Non-Windows stub: matches the safety-net runner's prior behavior so
 /// the public callers compile on Linux/macOS while remaining a clear
 /// error.
+/// The `pfCreateProcessW` routine `DetourCreateProcessWithDllsW` creates a
+/// hidden-state workload with: `CreateProcessAsUserW` under the token the
+/// launching thread set. Detours calls it synchronously on that thread.
+#[cfg(windows)]
+mod restricted_spawn {
+    use std::cell::Cell;
+    use std::ffi::c_void;
+
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessAsUserW, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+    use windows_sys::core::{BOOL, PCWSTR, PWSTR};
+
+    thread_local! {
+        static TOKEN: Cell<HANDLE> = const { Cell::new(std::ptr::null_mut()) };
+    }
+
+    /// Set (or, with null, clear) the token of this thread's next creation.
+    pub(super) fn set_token(token: HANDLE) {
+        TOKEN.with(|cell| cell.set(token));
+    }
+
+    /// `CreateProcessW`'s signature, creating under this thread's token.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe extern "system" fn create_process_as_user(
+        application: PCWSTR,
+        command_line: PWSTR,
+        process_attributes: *const SECURITY_ATTRIBUTES,
+        thread_attributes: *const SECURITY_ATTRIBUTES,
+        inherit_handles: BOOL,
+        creation_flags: u32,
+        environment: *const c_void,
+        current_directory: PCWSTR,
+        startup_info: *const STARTUPINFOW,
+        process_information: *mut PROCESS_INFORMATION,
+    ) -> BOOL {
+        let token = TOKEN.with(Cell::get);
+        if token.is_null() {
+            // Never fall back to the launcher's own token.
+            return 0;
+        }
+        // SAFETY: the arguments are Detours' pass-through of the caller's
+        // `DetourCreateProcessWithDllsW` arguments; `token` is the restricted
+        // primary token the caller holds for the duration of the call.
+        unsafe {
+            CreateProcessAsUserW(
+                token,
+                application,
+                command_line,
+                process_attributes,
+                thread_attributes,
+                inherit_handles,
+                creation_flags,
+                environment,
+                current_directory,
+                startup_info,
+                process_information,
+            )
+        }
+    }
+}
+
 #[cfg(not(windows))]
 fn run_in_job_object_with_dlls_and_device_map(
     _command: &[String],
@@ -1120,8 +1249,9 @@ fn run_in_job_object_with_dlls_and_device_map(
     env_vars: &[(String, String)],
     inject_dlls: &[&std::path::Path],
     _device_maps: &[()],
+    hiding: Option<&state_hiding::PreparedHiding>,
 ) -> Result<i32, String> {
-    let _ = (working_dir, env_vars, inject_dlls);
+    let _ = (working_dir, env_vars, inject_dlls, hiding);
     Err("Job Objects are only available on Windows".to_string())
 }
 

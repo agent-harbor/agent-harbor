@@ -153,6 +153,15 @@ fn main() {
             cmd_check_access(&args[2])
         }
         "token-info" => cmd_token_info(),
+        "probe" => {
+            if args.len() < 4 {
+                eprintln!(
+                    "usage: sandbox_test_helper probe <read|write|list|set-dacl|child-read> <path>"
+                );
+                std::process::exit(1);
+            }
+            cmd_probe(&args[2], &args[3])
+        }
         "traverse-dotdot" => {
             if args.len() < 3 {
                 eprintln!("usage: sandbox_test_helper traverse-dotdot <base_path>");
@@ -833,6 +842,98 @@ fn cmd_check_access(path: &str) -> Result<(), String> {
             std::process::exit(1);
         }
     }
+}
+
+// ── State-hiding probe ───────────────────────────────────────────────────────
+
+/// Exit code of `probe` when the operation succeeded.
+const PROBE_ALLOWED: i32 = 0;
+/// Exit code of `probe` when the system refused it for lack of access.
+const PROBE_DENIED: i32 = 3;
+/// Exit code of `probe` for any other failure (the test treats it as an
+/// error, never as a denial).
+const PROBE_ERROR: i32 = 4;
+
+/// One filesystem operation on `path`, for the state-hiding tests
+/// (`state_hiding_tests.rs`): exits [`PROBE_ALLOWED`], [`PROBE_DENIED`] (the
+/// OS said access denied) or [`PROBE_ERROR`], printing the outcome.
+///
+/// - `read`: open and read the file.
+/// - `write`: open the file for appending and append a byte (creating it).
+/// - `list`: list the directory.
+/// - `set-dacl`: open with `WRITE_DAC`, what rewriting the permissions needs.
+/// - `child-read`: run `probe read <path>` in a child process (which inherits
+///   this process's token) and exit with its code.
+fn cmd_probe(op: &str, path: &str) -> Result<(), String> {
+    let outcome: std::io::Result<()> = match op {
+        "read" => std::fs::read(path).map(|_| ()),
+        "write" => {
+            use std::io::Write as _;
+            std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(path)
+                .and_then(|mut f| f.write_all(b"x"))
+        }
+        "list" => std::fs::read_dir(path).map(|_| ()),
+        "set-dacl" => open_for_write_dac(path),
+        "child-read" => {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let status = std::process::Command::new(exe)
+                .args(["probe", "read", path])
+                .status()
+                .map_err(|e| format!("spawn child: {e}"))?;
+            std::process::exit(status.code().unwrap_or(PROBE_ERROR));
+        }
+        other => return Err(format!("unknown probe {other}")),
+    };
+    match outcome {
+        Ok(()) => {
+            println!("PROBE:ALLOWED:{op}:{path}");
+            std::process::exit(PROBE_ALLOWED);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            println!("PROBE:DENIED:{op}:{path}: {e}");
+            std::process::exit(PROBE_DENIED);
+        }
+        Err(e) => {
+            println!("PROBE:ERROR:{op}:{path}: {e}");
+            std::process::exit(PROBE_ERROR);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn open_for_write_dac(path: &str) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING, WRITE_DAC,
+    };
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is NUL-terminated; the handle is closed below.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            WRITE_DAC,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a handle this function opened.
+    unsafe { CloseHandle(handle) };
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn open_for_write_dac(_path: &str) -> std::io::Result<()> {
+    Err(std::io::Error::other("set-dacl is Windows-only"))
 }
 
 // ── CPU and I/O test commands ────────────────────────────────────────────────

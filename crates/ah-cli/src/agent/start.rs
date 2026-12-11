@@ -13127,6 +13127,9 @@ impl AgentStartArgs {
                     ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV_VALUE.to_string(),
                 ));
 
+                // Local-Sandboxing-on-Windows.md § 5.3.1 (#699).
+                let hiding = super::windows_state_hiding::prepare(&self.sandbox_settings, &config)?;
+
                 // The agent runs from here: the stop-signal handling of a row this
                 // launch registered stops acting (no signal settles the row `stopped`
                 // or ends the launch before its cleanup; `Self::run` settles it from
@@ -13134,11 +13137,12 @@ impl AgentStartArgs {
                 // without that handling (the default action, or the arm's own forwarder).
                 self.release_launch_stop_signals(true).await;
                 launch_preparation.handoff();
-                let exit_code = ah_sandbox_windows::run_in_job_object_with_dlls(
+                let exit_code = ah_sandbox_windows::run_in_job_object_with_dlls_hiding_state(
                     &full_cmd,
                     &config.working_dir,
                     &env_vars,
                     &interpose_dll_refs,
+                    &hiding,
                 )
                 .map_err(|e| anyhow::anyhow!("Windows sandbox failed: {e}"))?;
 
