@@ -18033,6 +18033,7 @@ dependencies = [
  "ah-proc-contain",
  "ah-process-output",
  "ah-sudo-broker",
+ "ah-test-process-tree",
  "anyhow",
  "ci-skip-tracker",
  "nix 0.27.1",
