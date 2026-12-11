@@ -21,7 +21,7 @@ use std::path::Path;
 use ah_domain_types::conversation::{HistoryAuthorRole, MESSAGES_SOURCE};
 use ah_history_adapters::AdapterError;
 use ah_history_adapters::apple_messages::{
-    AppleMessagesAdapter, HelperCommand, StorePage, read_store_page,
+    AppleMessagesAdapter, HelperCommand, StoreMessage, StorePage, read_store_page,
 };
 use ah_local_db::history::{HistoryAdapter as _, sync_adapter};
 use support::{StoreFixture, find, partition, transcripts};
@@ -240,4 +240,46 @@ async fn the_daemon_runs_the_reader_as_a_helper() {
         );
     }
     let _: StorePage = page;
+}
+
+/// A page the reader prints is read whole up to its bound
+/// (`MAX_HELPER_OUTPUT`, 64 MiB): a page of more than 100 KB, as one long
+/// message makes, is not refused.
+#[tokio::test]
+async fn a_large_page_from_the_reader_is_read_whole() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let long = "the heron landed on the feeder ".repeat(4_000);
+    let page = StorePage {
+        messages: vec![StoreMessage {
+            rowid: 1,
+            guid: "G1".to_string(),
+            text: long.trim().to_string(),
+            at: 1_792_483_200,
+            from_me: false,
+            handle: Some("+15550100".to_string()),
+            chat: "iMessage;-;+15550100".to_string(),
+            chat_name: "+15550100".to_string(),
+            reply_to: None,
+            edited_at: None,
+            attachments: Vec::new(),
+            reactions: Default::default(),
+        }],
+        last_rowid: 1,
+        more: false,
+    };
+    let json = dir.path().join("page.json");
+    std::fs::write(&json, serde_json::to_string(&page).expect("json")).expect("write");
+    assert!(std::fs::metadata(&json).expect("size").len() > 100_000);
+    let helper = HelperCommand {
+        program: "sh".into(),
+        args: vec![
+            "-c".into(),
+            format!("cat '{}'", json.display()).into(),
+            "reader".into(),
+        ],
+    };
+    let adapter = AppleMessagesAdapter::new(helper, dir.path().join("chat.db"), "fixture-phone");
+    let read = adapter.page(None).await.expect("a page under the bound");
+    assert_eq!(read.conversations.len(), 1);
+    assert_eq!(read.conversations[0].messages[0].message.body, long.trim());
 }

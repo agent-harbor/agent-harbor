@@ -427,3 +427,98 @@ async fn a_directory_link_out_of_an_export_is_not_followed() {
         ),
     }
 }
+
+/// An export file of any size up to the spec's bound
+/// (`MAX_EXPORT_FILE_BYTES`, 512 MiB) is read: a chat file of most of a
+/// megabyte is not refused.
+#[tokio::test]
+async fn a_large_export_file_is_read() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut chat = String::from("20/10/2026, 08:00 - Fixture Bea: the heron list\n");
+    for line in 0..30_000 {
+        chat.push_str(&format!("heron {line} and kestrel nets\n"));
+    }
+    assert!(chat.len() > 800_000, "{}", chat.len());
+    write(
+        &dir.path().join("WhatsApp Chat with Fixture Bea.txt"),
+        &chat,
+    );
+    let adapter = ExportAdapter::new(
+        WhatsappExport,
+        dir.path().to_path_buf(),
+        "fixture-phone",
+        Vec::new(),
+    );
+    let page = adapter.page(None).expect("a file under the bound is read");
+    assert_eq!(page.conversations.len(), 1);
+    let messages = &page.conversations[0].messages;
+    assert_eq!(messages.len(), 1);
+    assert!(
+        messages[0]
+            .message
+            .body
+            .starts_with("the heron list\nheron 0 and kestrel nets\nheron 1 and kestrel nets\n"),
+        "{}",
+        &messages[0].message.body[..80]
+    );
+}
+
+/// A Slack channel whose name is a path component (`.` or `..`) has no
+/// directory of its own in the export: it is skipped, nothing outside the
+/// channel directories is listed for it, and the rest of the export reads.
+#[tokio::test]
+async fn a_slack_channel_named_like_a_path_component_is_skipped() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    slack_export(dir.path());
+    write(
+        &dir.path().join("channels.json"),
+        r#"[{"id": "C0UP", "name": ".."}, {"id": "C0HERE", "name": "."},
+            {"id": "C0GEN", "name": "general"}]"#,
+    );
+    let adapter = ExportAdapter::new(
+        SlackExport,
+        dir.path().to_path_buf(),
+        "T0FIX",
+        vec!["Fixture Self".to_string()],
+    );
+    let page = adapter.page(None).expect("the rest of the export reads");
+    let mut ids: Vec<&str> = page
+        .conversations
+        .iter()
+        .filter_map(|t| t.conversation.platform_conversation_id.as_deref())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["C0GEN/2026-10-20", "D0DM/2026-10-20"]);
+}
+
+/// A WhatsApp file's date order follows the module's documented rule: a
+/// first number above 12 means day first, a second one above 12 month
+/// first, and day first otherwise. Twelve is a month, so `05/12/2026` is the
+/// 5th of December, and `12/13/2026`, whose second number is above 12, the
+/// 13th of December.
+#[tokio::test]
+async fn an_ambiguous_whatsapp_date_is_read_day_first() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(
+        &dir.path().join("WhatsApp Chat with Fixture Bea.txt"),
+        "05/12/2026, 08:00 - Fixture Bea: the heron is back\n",
+    );
+    write(
+        &dir.path().join("WhatsApp Chat with Fixture Ada.txt"),
+        "12/13/2026, 08:00 - Fixture Ada: kestrel nets\n",
+    );
+    let adapter = ExportAdapter::new(
+        WhatsappExport,
+        dir.path().to_path_buf(),
+        "fixture-phone",
+        Vec::new(),
+    );
+    let page = adapter.page(None).expect("page");
+    let mut ids: Vec<&str> = page
+        .conversations
+        .iter()
+        .filter_map(|t| t.conversation.platform_conversation_id.as_deref())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["Fixture Ada/2026-12-13", "Fixture Bea/2026-12-05"]);
+}
