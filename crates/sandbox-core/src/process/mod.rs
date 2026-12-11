@@ -85,6 +85,7 @@ mod setup_log;
 /// What a launch adds to slirp4netns's own confinement: its socket filter,
 /// its inherited descriptors and the libslirp version floor.
 mod slirp4netns_confinement;
+mod slirp4netns_host_reach;
 pub use slirp4netns_confinement::{
     HOST_SLIRP4NETNS_POLICY_PATH, HostSlirpPolicy, LIBSLIRP_VERSION_FLOOR, LibslirpVersion,
 };
@@ -203,6 +204,10 @@ struct LaunchOptions {
     /// [`ProcessConfig::egress_allowlist_ips`] (see
     /// [`ProcessManager::with_egress_allowlist_networks`]).
     egress_allowlist_networks: Vec<EgressNetwork>,
+    /// Address ranges slirp4netns's host side may reach although its
+    /// host-reach policy refuses them, without admitting them through the
+    /// egress allowlist (see [`ProcessManager::with_host_reach_admissions`]).
+    host_reach_admissions: Vec<EgressNetwork>,
     /// The directory of the Agent Harbor daemon this launch belongs to (see
     /// [`ProcessManager::with_agent_harbor_daemon_dir`]); `None` resolves it
     /// from this process's environment.
@@ -615,6 +620,9 @@ fn prepare_slirp4netns_with_policy(
     )?;
     slirp4netns_confinement::check_libslirp(helper.path(), &version, load_policy)?;
     let socket_filter = slirp4netns_confinement::SocketFilter::new()?;
+    // The filter sends slirp4netns's connections to the host-reach broker;
+    // without the kernel support for it, refuse rather than run it unconfined.
+    slirp4netns_host_reach::check_kernel_support()?;
     Ok(Slirp4netns {
         helper: helper.clone(),
         socket_filter,
@@ -2046,6 +2054,22 @@ impl ProcessManager {
     /// fails the launch closed.
     pub fn with_egress_allowlist_networks(mut self, networks: Vec<EgressNetwork>) -> Self {
         self.launch_options.egress_allowlist_networks = networks;
+        self
+    }
+
+    /// Let slirp4netns's host side reach these address ranges (CIDR blocks,
+    /// RFC 4632) although its host-reach policy refuses them: the host's own
+    /// addresses, its LAN, link-local and metadata addresses (audit #464;
+    /// `slirp4netns_host_reach`). The host's loopback stays refused (only
+    /// [`Self::with_host_loopback_ports`] opens it, port by port).
+    ///
+    /// Unlike [`Self::with_egress_allowlist_networks`] (which this policy
+    /// admits too) this installs no egress allowlist: a launch with
+    /// unrestricted egress reaches the public internet and these ranges, and
+    /// a launch whose egress is restricted still reaches only what its
+    /// allowlist admits. Empty (the default) admits nothing.
+    pub fn with_host_reach_admissions(mut self, networks: Vec<EgressNetwork>) -> Self {
+        self.launch_options.host_reach_admissions = networks;
         self
     }
 
@@ -5007,6 +5031,33 @@ impl ProcessManager {
         }
     }
 
+    /// What slirp4netns may reach on the host's side for this launch (see
+    /// [`slirp4netns_host_reach::HostReachPolicy`]): its DNS servers and the
+    /// launch's DNS upstream, the host loopback ports the launch names, and
+    /// the addresses and ranges it admits its workload to by name, and the
+    /// ranges it admits slirp4netns alone to
+    /// ([`Self::with_host_reach_admissions`]).
+    fn host_reach_policy(&self) -> slirp4netns_host_reach::HostReachPolicy {
+        let admitted = self
+            .config
+            .egress_allowlist_ips
+            .iter()
+            .map(|ip| slirp4netns_host_reach::AdmittedRange::new(*ip, 128))
+            .chain(
+                self.launch_options
+                    .egress_allowlist_networks
+                    .iter()
+                    .chain(&self.launch_options.host_reach_admissions)
+                    .map(|n| slirp4netns_host_reach::AdmittedRange::new(n.addr(), n.prefix_len())),
+            )
+            .collect();
+        slirp4netns_host_reach::HostReachPolicy::for_launch(
+            &self.launch_options.host_loopback_ports,
+            admitted,
+            self.config.dns_upstream,
+        )
+    }
+
     /// Spawn slirp4netns to provide internet access for the sandboxed process.
     ///
     /// slirp4netns creates a user-mode TCP/IP stack that bridges the sandbox's
@@ -5065,9 +5116,12 @@ impl ProcessManager {
     /// its reach itself (#464): slirp4netns execs under the socket filter of
     /// [`slirp4netns_confinement::SocketFilter`] (Internet sockets only, no
     /// Unix sockets, path or abstract, no `io_uring`, no other ABI), and it
-    /// inherits only the descriptors it needs. TCP and UDP to the host's
-    /// loopback and link-local addresses stay within its reach: no rootless
-    /// filter can read a `connect` address
+    /// inherits only the descriptors it needs. Its `connect`, and its
+    /// `sendto` and `sendmsg` that name a destination, go to a broker thread
+    /// of this launcher ([`slirp4netns_host_reach::Broker`]), which refuses
+    /// the host's loopback, its own addresses, link-local and metadata
+    /// addresses and the LAN ranges, and makes every other call itself on
+    /// its own copy of the address
     /// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §7).
     ///
     /// Returns the spawned child process so the caller can manage its lifecycle.
@@ -5142,26 +5196,48 @@ impl ProcessManager {
                 });
             }
         }
+        // The broker that serves the filter's notifications (#464): what
+        // slirp4netns may reach on the host's side.
+        let mut broker = match slirp4netns_host_reach::Broker::start(self.host_reach_policy()) {
+            Ok(broker) => broker,
+            Err(e) => {
+                let _ = close(ready_read);
+                let _ = close(ready_write);
+                return Err(e);
+            }
+        };
         // Last, so it covers slirp4netns from its first instruction and
         // nothing above needs a call it refuses (see
-        // `slirp4netns_confinement::SocketFilter`).
+        // `slirp4netns_confinement::SocketFilter`). The listener goes to the
+        // broker, and slirp4netns execs without it.
         let socket_filter = slirp4netns.socket_filter.clone();
-        // SAFETY: `install` is async-signal-safe: two system calls on the
-        // program built before the fork.
+        let child_end = broker.child_end();
+        // SAFETY: `install_with_listener` and `hand_over` are
+        // async-signal-safe: system calls on the program built and the
+        // descriptors opened before the fork.
         unsafe {
-            command.pre_exec(move || socket_filter.install());
+            command.pre_exec(move || {
+                let listener = socket_filter.install_with_listener()?;
+                child_end.hand_over(listener)
+            });
         }
         let spawned = command.spawn();
         let _ = close(ready_write);
+        broker.close_child_end();
         let mut child = match spawned {
             Ok(child) => child,
             Err(e) => {
                 let _ = close(ready_read);
-                error!("Failed to spawn slirp4netns: {}", e);
+                let broker_failure = broker
+                    .setup_failure()
+                    .map(|reason| format!(" (its host-reach broker: {reason})"))
+                    .unwrap_or_default();
+                error!("Failed to spawn slirp4netns: {}{}", e, broker_failure);
                 return Err(Error::Execution(format!(
-                    "Failed to spawn slirp4netns ({}) for internet access: {}",
+                    "Failed to spawn slirp4netns ({}) for internet access: {}{}",
                     slirp4netns.program().display(),
-                    e
+                    e,
+                    broker_failure
                 )));
             }
         };
@@ -6091,8 +6167,8 @@ mod slirp4netns_tests {
         for (old, reported) in [("4.5.0", Some("4.5.0")), ("unreported", None)] {
             let (_dir, helper) = fake_helper_with_libslirp(&help(true, true), 0, reported);
             let err = prepare_slirp4netns_with_policy(&helper, &HostSlirpPolicy::default)
-            .expect_err(&format!("libslirp {old} must be refused"))
-            .to_string();
+                .expect_err(&format!("libslirp {old} must be refused"))
+                .to_string();
             assert!(
                 err.contains("refusing") && err.contains("4.6.0"),
                 "{old}: {err}"
@@ -6117,8 +6193,7 @@ mod slirp4netns_tests {
         let load = || HostSlirpPolicy::load(&policy_file, owner);
         let (_accepted_dir, accepted) =
             fake_helper_with_libslirp(&help(true, true), 0, Some("4.4.0"));
-        prepare_slirp4netns_with_policy(&accepted, &load)
-            .expect("the host accepts libslirp 4.4.0");
+        prepare_slirp4netns_with_policy(&accepted, &load).expect("the host accepts libslirp 4.4.0");
         let (_other_dir, other) = fake_helper_with_libslirp(&help(true, true), 0, Some("4.3.1"));
         prepare_slirp4netns_with_policy(&other, &load).expect_err("the host accepts 4.4.0 only");
     }
@@ -6226,5 +6301,72 @@ mod egress_port_restriction_tests {
             ruleset,
             "table inet ah_egress_ports {\n  chain output {\n    type filter hook output priority -10; policy accept;\n    ip daddr 192.0.2.10 tcp dport { 18443, 18444 } accept\n    ip daddr 192.0.2.10 drop\n    ip daddr 198.51.100.7 tcp dport { 443 } accept\n    ip daddr 198.51.100.7 drop\n    ip6 daddr 2001:db8::10 tcp dport { 443 } accept\n    ip6 daddr 2001:db8::10 drop\n  }\n}\n"
         );
+    }
+}
+
+#[cfg(test)]
+mod host_reach_admission_tests {
+    //! What a launch lets slirp4netns's host side reach (audit #464; see
+    //! `slirp4netns_host_reach`).
+    use super::slirp4netns_host_reach::{Refusal, Transport};
+    use super::{EgressNetwork, ProcessManager};
+    use std::net::SocketAddr;
+
+    fn range(cidr: &str) -> EgressNetwork {
+        let (addr, prefix) = cidr.split_once('/').expect("a CIDR block");
+        EgressNetwork::new(
+            addr.parse().expect("an address"),
+            prefix.parse().expect("a prefix"),
+        )
+        .expect("a valid range")
+    }
+
+    fn at(destination: &str) -> SocketAddr {
+        destination.parse().expect("a socket address")
+    }
+
+    /// The ranges `with_host_reach_admissions` names reach the host-reach
+    /// policy, and nothing else: no egress allowlist is installed for them,
+    /// the rest of the LAN stays refused, and so does the host's loopback
+    /// (only named host loopback ports open it). The egress allowlist's own
+    /// ranges reach the policy too.
+    #[test]
+    fn slirp_host_reach_admissions_reach_the_policy_and_not_the_allowlist() {
+        let plain = ProcessManager::new().host_reach_policy();
+        assert_eq!(
+            plain.check(at("10.9.8.7:80"), Transport::Tcp),
+            Err(Refusal::Private),
+            "without an admission the LAN is refused"
+        );
+
+        let admitting = ProcessManager::new()
+            .with_host_reach_admissions(vec![range("10.9.8.0/24"), range("127.0.0.0/8")]);
+        assert!(
+            !admitting.has_static_egress_allowlist() && admitting.egress_admitted().is_empty(),
+            "a host-reach admission installs no egress allowlist"
+        );
+        let policy = admitting.host_reach_policy();
+        for transport in [Transport::Tcp, Transport::Udp] {
+            assert_eq!(
+                policy.check(at("10.9.8.7:80"), transport),
+                Ok(()),
+                "{transport:?}"
+            );
+        }
+        assert_eq!(
+            policy.check(at("10.9.9.7:80"), Transport::Tcp),
+            Err(Refusal::Private),
+            "outside the admitted range"
+        );
+        assert_eq!(
+            policy.check(at("127.0.0.1:80"), Transport::Tcp),
+            Err(Refusal::Loopback),
+            "an admission never opens the host's loopback"
+        );
+
+        let allowlisted = ProcessManager::new()
+            .with_egress_allowlist_networks(vec![range("10.9.8.0/24")])
+            .host_reach_policy();
+        assert_eq!(allowlisted.check(at("10.9.8.7:80"), Transport::Tcp), Ok(()));
     }
 }

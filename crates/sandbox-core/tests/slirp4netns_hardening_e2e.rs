@@ -28,18 +28,25 @@
 //!   of the host (by path or abstract) cannot be reached, and a socket the
 //!   launcher left inheritable is not inherited, while Internet sockets work
 //!   (audit #464);
+//! - from inside that confinement, TCP and UDP to the host's loopback, to the
+//!   cloud metadata service and to the host's LAN fail and arrive nowhere,
+//!   while a public address is reached (audit #464, the host-reach broker);
 //! - with the real slirp4netns, the running process has its own mount
 //!   namespace and two stacked seccomp filters (the launch's and its own),
-//!   the sandbox has its `tap0` uplink, and the workload's TCP connection to
-//!   the host reaches it through slirp4netns (the control of #464).
+//!   the sandbox has its `tap0` uplink, the workload's TCP connection to a
+//!   public address arrives through slirp4netns (the control of #464), and
+//!   its connection to another host of the LAN does not.
 //!
 //! All but the last use a fake `slirp4netns`, a shell script that records how
 //! it was run and reports ready on `--ready-fd` when given one. A launch runs
 //! only helpers it reaches through root-controlled entries, so these skip
 //! unless the fixtures are root's (run as root). The last needs the real
-//! slirp4netns (with both options), `/dev/net/tun` and an address of the host
-//! other than loopback, and skips without them. All need `ip` (the sandbox's
-//! loopback) and user namespaces.
+//! slirp4netns (with both options) and `/dev/net/tun`, and skips without
+//! them. The two that reach other hosts run in a test network of their own
+//! ([`in_test_network`], `support/test_network.rs`: two network namespaces
+//! joined by a veth pair), which
+//! needs root; they skip without it, and leave out its IPv6 half on a kernel
+//! without IPv6. All need `ip` (the sandbox's loopback) and user namespaces.
 //!
 //! `PATH` and the working directory are process-wide, so every test holds
 //! [`ENV_LOCK`] while it changes them and launches.
@@ -48,10 +55,13 @@
 
 #[path = "support/scratch_user_env.rs"]
 mod scratch_user_env;
+#[path = "support/test_network.rs"]
+mod test_network;
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{Read as _, Write as _};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -110,8 +120,9 @@ fn version_text(libslirp: Option<&str>) -> String {
 /// (libslirp 4.9.8 unless [`Self::with_version`] changes it). Any other run
 /// appends `run <arguments>`, runs the `probe` script beside it if a test put
 /// one there, writes `1` to the descriptor `--ready-fd` names (when it names
-/// one), and sleeps until the launch stops it, like a slirp4netns serving the
-/// sandbox.
+/// one; through `/proc/self/fd`, as `dash` redirects single-digit descriptors
+/// only), and sleeps until the launch stops it, like a slirp4netns serving
+/// the sandbox.
 struct FakeSlirp4netns {
     dir: PathBuf,
 }
@@ -146,7 +157,7 @@ echo "run $*" >> "$here/invocations.log"
 if [ -x "$here/probe" ]; then "$here/probe"; fi
 prev=
 for arg in "$@"; do
-    if [ "$prev" = "--ready-fd" ]; then eval "printf 1 >&$arg"; fi
+    if [ "$prev" = "--ready-fd" ]; then printf 1 > "/proc/self/fd/$arg"; fi
     prev=$arg
 done
 exec sleep 60
@@ -170,13 +181,27 @@ exec sleep 60
     /// before it reports ready, against the given host sockets; it writes its
     /// report to `report`.
     fn with_reach_probe(self, report: &Path, unix_path: &Path, abstract_name: &str) -> Self {
+        self.with_reach_probe_of(report, unix_path, abstract_name, "")
+    }
+
+    /// [`Self::with_reach_probe`], and the probe also tries `inet_targets`
+    /// (see [`REACH_PROBE_INET`]).
+    fn with_reach_probe_of(
+        self,
+        report: &Path,
+        unix_path: &Path,
+        abstract_name: &str,
+        inet_targets: &str,
+    ) -> Self {
         let exe = std::env::current_exe().expect("this test binary");
+        assert!(!inet_targets.contains('\''), "{inet_targets}");
         ah_test_process_tree::write_executable(
             self.dir.join("probe"),
             format!(
                 "#!/bin/sh\nexec env {REACH_PROBE_REPORT}='{}' {REACH_PROBE_UNIX}='{}' \
-                 {REACH_PROBE_ABSTRACT}='{abstract_name}' '{}' --exact slirp4netns_reach_probe \
-                 --nocapture --test-threads=1 >/dev/null 2>&1\n",
+                 {REACH_PROBE_ABSTRACT}='{abstract_name}' {REACH_PROBE_INET}='{inet_targets}' \
+                 '{}' --exact slirp4netns_reach_probe --nocapture --test-threads=1 \
+                 >/dev/null 2>&1\n",
                 report.display(),
                 unix_path.display(),
                 exe.display()
@@ -595,6 +620,46 @@ fn slirp4netns_with_an_old_libslirp_refuses_the_launch() {
 const REACH_PROBE_REPORT: &str = "AH_SLIRP_REACH_PROBE_REPORT";
 const REACH_PROBE_UNIX: &str = "AH_SLIRP_REACH_PROBE_UNIX";
 const REACH_PROBE_ABSTRACT: &str = "AH_SLIRP_REACH_PROBE_ABSTRACT";
+/// `name=kind:address` targets separated by `;`, each reported as
+/// `inet_<name>=`: `tcp` connects, `udp` sends a datagram to the address,
+/// `udpc` connects a datagram socket to it and sends one.
+const REACH_PROBE_INET: &str = "AH_SLIRP_REACH_PROBE_INET";
+
+/// How long the probe waits for a TCP connection to a target.
+const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A datagram socket of `address`'s family, bound to any port.
+fn udp_socket_for(address: SocketAddr) -> std::io::Result<UdpSocket> {
+    match address {
+        SocketAddr::V4(_) => UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)),
+        SocketAddr::V6(_) => UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)),
+    }
+}
+
+/// The probe's attempts on [`REACH_PROBE_INET`]'s targets, as report lines.
+fn inet_attempts(targets: &str) -> Vec<String> {
+    targets
+        .split(';')
+        .filter(|target| !target.is_empty())
+        .map(|target| {
+            let (name, rest) = target.split_once('=').expect("name=kind:address");
+            let (kind, address) = rest.split_once(':').expect("kind:address");
+            let address: SocketAddr = address.parse().expect("a socket address");
+            let outcome = match kind {
+                "tcp" => attempt(TcpStream::connect_timeout(&address, PROBE_CONNECT_TIMEOUT)),
+                "udp" => {
+                    attempt(udp_socket_for(address).and_then(|s| s.send_to(b"probe\n", address)))
+                }
+                "udpc" => attempt(udp_socket_for(address).and_then(|s| {
+                    s.connect(address)?;
+                    s.send(b"probe\n")
+                })),
+                other => panic!("unknown probe kind {other}"),
+            };
+            format!("inet_{name}={outcome}")
+        })
+        .collect()
+}
 
 /// How an attempt ended, as the probe reports it.
 fn attempt<T>(result: std::io::Result<T>) -> String {
@@ -636,7 +701,7 @@ fn slirp4netns_reach_probe() {
                 .find_map(|l| l.strip_prefix("Seccomp:").map(|v| v.trim().to_string()))
         })
         .unwrap_or_default();
-    let lines = [
+    let mut lines = vec![
         format!("inherited_sockets={inherited_sockets}"),
         format!("unix_path={}", attempt(UnixStream::connect(&unix_path))),
         format!(
@@ -647,6 +712,9 @@ fn slirp4netns_reach_probe() {
         format!("inet={}", attempt(std::net::UdpSocket::bind("0.0.0.0:0"))),
         format!("seccomp={seccomp}"),
     ];
+    lines.extend(inet_attempts(
+        &std::env::var(REACH_PROBE_INET).unwrap_or_default(),
+    ));
     std::fs::write(report, lines.join("\n") + "\n").expect("reach probe report");
 }
 
@@ -731,6 +799,209 @@ fn slirp4netns_cannot_reach_the_hosts_unix_sockets() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// The test network (audit #464)
+// ---------------------------------------------------------------------------
+
+/// A destination of the test network: a TCP and a UDP listener on the same
+/// address and port, non-blocking.
+struct Destination {
+    name: &'static str,
+    tcp: TcpListener,
+    udp: UdpSocket,
+}
+
+impl Destination {
+    fn bind(name: &'static str, ip: IpAddr) -> Result<Self, String> {
+        let tcp = TcpListener::bind((ip, 0)).map_err(|e| format!("bind TCP {ip}: {e}"))?;
+        let port = tcp.local_addr().map_err(|e| e.to_string())?.port();
+        let udp = UdpSocket::bind((ip, port)).map_err(|e| format!("bind UDP {ip}:{port}: {e}"))?;
+        tcp.set_nonblocking(true).map_err(|e| e.to_string())?;
+        udp.set_nonblocking(true).map_err(|e| e.to_string())?;
+        Ok(Self { name, tcp, udp })
+    }
+
+    fn address(&self) -> SocketAddr {
+        self.tcp.local_addr().expect("listener address")
+    }
+
+    /// The connections accepted and datagrams received within `wait`.
+    fn arrivals(&self, wait: Duration) -> (usize, usize) {
+        let deadline = std::time::Instant::now() + wait;
+        let (mut connections, mut datagrams) = (0, 0);
+        let mut buf = [0u8; 64];
+        loop {
+            let mut idle = true;
+            if self.tcp.accept().is_ok() {
+                connections += 1;
+                idle = false;
+            }
+            if self.udp.recv_from(&mut buf).is_ok() {
+                datagrams += 1;
+                idle = false;
+            }
+            if idle {
+                if std::time::Instant::now() >= deadline {
+                    return (connections, datagrams);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    /// The probe targets for this destination: TCP, UDP and connected UDP.
+    fn probe_targets(&self) -> String {
+        let address = self.address();
+        format!(
+            "{name}_tcp=tcp:{address};{name}_udp=udp:{address};{name}_udpc=udpc:{address};",
+            name = self.name
+        )
+    }
+}
+
+/// Run `run` on a thread of its own in the host of a test network
+/// (`support/test_network.rs`), where the launch it makes runs slirp4netns's
+/// host side, with a [`Destination`] on the host's loopback and on each of
+/// the router's addresses that stand for what a sandbox's slirp4netns must
+/// not reach (another host of the LAN; the cloud metadata service, IPv4 and,
+/// on a kernel with IPv6, IPv6) or must reach (a public address).
+fn in_test_network<R: Send>(run: impl FnOnce(&[Destination]) -> R + Send) -> Result<R, String> {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(move || -> Result<R, String> {
+                let network = test_network::TestNetwork::enter()?;
+                let ipv6 = network.ipv6();
+                let mut destinations = network.in_router(move || -> Result<_, String> {
+                    let mut destinations = vec![
+                        Destination::bind("lan", IpAddr::V4(test_network::LAN_PEER_V4))?,
+                        Destination::bind("metadata", IpAddr::V4(test_network::METADATA_V4))?,
+                        Destination::bind("public", IpAddr::V4(test_network::PUBLIC_V4))?,
+                    ];
+                    if ipv6 {
+                        destinations.push(Destination::bind(
+                            "metadata6",
+                            IpAddr::V6(test_network::METADATA_V6),
+                        )?);
+                    }
+                    Ok(destinations)
+                })??;
+                destinations.push(Destination::bind(
+                    "loopback",
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                )?);
+                // The control: from the host, unconfined, every destination
+                // answers both TCP and UDP.
+                for destination in &destinations {
+                    let address = destination.address();
+                    TcpStream::connect_timeout(&address, PROBE_CONNECT_TIMEOUT)
+                        .map_err(|e| format!("the test network: TCP to {address}: {e}"))?;
+                    udp_socket_for(address)
+                        .and_then(|s| s.send_to(b"control\n", address))
+                        .map_err(|e| format!("the test network: UDP to {address}: {e}"))?;
+                    let arrived = destination.arrivals(Duration::from_secs(2));
+                    if arrived != (1, 1) {
+                        return Err(format!(
+                            "the test network: {address} received {arrived:?}, not one \
+                             connection and one datagram"
+                        ));
+                    }
+                }
+                Ok(run(&destinations))
+            })
+            .join()
+            .map_err(|_| "the test network's host thread panicked".to_string())?
+    })
+}
+
+/// From inside the confinement a launch gives slirp4netns (a fake that execs
+/// this binary's reach probe, standing for a slirp4netns a libslirp bug
+/// turned against its host), TCP, UDP and connected UDP to the host's
+/// loopback, to the cloud metadata service (`169.254.169.254` and
+/// `fd00:ec2::254`) and to another host of its LAN all fail with `EACCES`,
+/// and nothing arrives there; to a public address all three work and arrive
+/// (the control) (audit #464).
+#[test]
+fn slirp4netns_cannot_reach_the_hosts_loopback_metadata_or_lan() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
+    if !ip_available() {
+        skip_void!("ip (iproute2) not on PATH: a network namespace launch needs it");
+    }
+    if !fixtures_root_controlled() {
+        skip_void!(
+            "the fixtures are not root-controlled, so a launch would not run a fake \
+             slirp4netns from them (run as root, in a tree root controls)"
+        );
+    }
+    if !test_network::can_make_network_namespaces() {
+        skip_void!("this process cannot make the test network's namespaces (run as root)");
+    }
+    let fixture = fixture("inet-reach");
+    let unix_path = fixture.path().join("host.sock");
+    let report = fixture.path().join("reach.report");
+    let (text, arrivals) = in_test_network(|destinations| {
+        let targets: String = destinations.iter().map(Destination::probe_targets).collect();
+        let fake = FakeSlirp4netns::new(&fixture.path().join("bin"), &help_text(true, true))
+            .with_reach_probe_of(&report, &unix_path, "ah-slirp-inet-reach", &targets);
+        let outcome = {
+            let _env = ProcessEnv::set(&path_with(&[&fake.dir]), None);
+            launch_with_internet(&["true"])
+        };
+        outcome.expect("a launch with a slirp4netns that supports both options runs");
+        let text = std::fs::read_to_string(&report).unwrap_or_else(|e| {
+            panic!(
+                "the reach probe wrote no report ({e}): {:?}",
+                fake.invocations()
+            )
+        });
+        let arrivals: BTreeMap<&'static str, (usize, usize)> = destinations
+            .iter()
+            .map(|d| (d.name, d.arrivals(Duration::from_millis(500))))
+            .collect();
+        (text, arrivals)
+    })
+    .expect("the test network");
+    let found: BTreeMap<&str, &str> = text.lines().filter_map(|l| l.split_once('=')).collect();
+    let refused = format!("errno {}", nix::libc::EACCES);
+    let mut blocked = vec!["loopback", "metadata", "lan"];
+    if test_network::ipv6_available() {
+        blocked.push("metadata6");
+    } else {
+        // Named, not silent: the skip record lists this half as not run.
+        ci_skip_tracker::record_skipped_test(
+            &format!("{}::fd00:ec2::254", ci_skip_tracker::current_test_name()),
+            "this kernel has no IPv6 (ipv6.disable=1), so nothing here can reach an IPv6 \
+             address; the policy's unit tests cover fd00:ec2::254",
+        );
+    }
+    for name in blocked {
+        for kind in ["tcp", "udp", "udpc"] {
+            assert_eq!(
+                found.get(format!("inet_{name}_{kind}").as_str()),
+                Some(&refused.as_str()),
+                "{kind} to the {name} destination must be refused: {text}"
+            );
+        }
+        assert_eq!(
+            arrivals.get(name),
+            Some(&(0, 0)),
+            "nothing may arrive at the {name} destination: {arrivals:?}\n{text}"
+        );
+    }
+    for kind in ["tcp", "udp", "udpc"] {
+        assert_eq!(
+            found.get(format!("inet_public_{kind}").as_str()),
+            Some(&"reached"),
+            "{kind} to the public destination still works: {text}"
+        );
+    }
+    assert_eq!(
+        arrivals.get("public"),
+        Some(&(1, 2)),
+        "the public destination gets the connection and both datagrams: {arrivals:?}\n{text}"
+    );
+}
+
 /// The variable through which the real-launch test asks this binary, as the
 /// sandbox's workload, to connect to the host (see
 /// [`slirp4netns_guest_client`]).
@@ -749,16 +1020,6 @@ fn slirp4netns_guest_client() {
     let mut stream = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(10))
         .expect("connect to the host through slirp4netns");
     stream.write_all(b"guest\n").expect("send to the host");
-}
-
-/// An address of this host other than loopback, which the sandbox reaches
-/// through slirp4netns (`--disable-host-loopback` refuses only loopback): the
-/// source address of the default route, if there is one.
-fn host_address() -> Option<std::net::IpAddr> {
-    let probe = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    probe.connect("198.51.100.1:9").ok()?;
-    let address = probe.local_addr().ok()?.ip();
-    (!address.is_loopback() && !address.is_unspecified()).then_some(address)
 }
 
 /// What `/proc/<pid>/status` and `/proc/<pid>/mountinfo` say about a process.
@@ -813,9 +1074,10 @@ fn slirp4netns_children() -> Vec<(u32, Confinement)> {
 /// With the real slirp4netns: the sandbox gets its `tap0` uplink (the
 /// launch works), the running slirp4netns has two stacked seccomp filters
 /// (the launch's socket filter and its own) and a mount namespace of its
-/// own, holding `/etc`, and the workload's TCP connection to the host, which
-/// slirp4netns opens for it under the socket filter, arrives (the control of
-/// audit #464).
+/// own, holding `/etc`. The workload's TCP connection to a public address,
+/// which slirp4netns opens for it through the host-reach broker, arrives (the
+/// control of audit #464); its connection to another host of the LAN fails,
+/// and nothing arrives there.
 #[test]
 fn slirp4netns_real_launch_runs_confined() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -837,72 +1099,91 @@ fn slirp4netns_real_launch_runs_confined() {
     if std::fs::OpenOptions::new().read(true).write(true).open("/dev/net/tun").is_err() {
         skip_void!("/dev/net/tun cannot be opened: slirp4netns cannot create tap0");
     }
-    let Some(host) = host_address() else {
-        skip_void!("this host has no address other than loopback for the sandbox to reach");
-    };
-    let listener = std::net::TcpListener::bind((host, 0)).expect("host listener");
-    let target = listener.local_addr().expect("listener address");
-    listener.set_nonblocking(true).expect("non-blocking listener");
+    if !test_network::can_make_network_namespaces() {
+        skip_void!("this process cannot make the test network's namespaces (run as root)");
+    }
     let exe = std::env::current_exe().expect("this test binary");
-
-    // Watch this process's slirp4netns children while the launch runs; the
-    // last sighting is taken while the command holds the sandbox open, after
-    // slirp4netns reported its network ready.
-    let done = AtomicBool::new(false);
-    let (outcome, sighting, received) = std::thread::scope(|scope| {
-        let receiver = scope.spawn(|| {
-            let deadline = std::time::Instant::now() + Duration::from_secs(30);
-            while std::time::Instant::now() < deadline {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-                        let mut text = String::new();
-                        let _ = stream.read_to_string(&mut text);
-                        return Some(text);
+    let (outcome, sighting, received, lan_arrivals) = in_test_network(|destinations| {
+        let find = |name: &str| {
+            destinations
+                .iter()
+                .find(|d| d.name == name)
+                .expect("a test network destination")
+        };
+        let (public, lan) = (find("public"), find("lan"));
+        // Watch this process's slirp4netns children while the launch runs;
+        // the last sighting is taken while the command holds the sandbox
+        // open, after slirp4netns reported its network ready.
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let receiver = scope.spawn(|| {
+                let deadline = std::time::Instant::now() + Duration::from_secs(60);
+                while std::time::Instant::now() < deadline {
+                    match public.tcp.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                            let mut text = String::new();
+                            let _ = stream.read_to_string(&mut text);
+                            return Some(text);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(_) => return None,
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(20));
+                }
+                None
+            });
+            let watcher = scope.spawn(|| {
+                let mut last = None;
+                while !done.load(Ordering::SeqCst) {
+                    if let Some(seen) = slirp4netns_children().into_iter().next() {
+                        last = Some(seen);
                     }
-                    Err(_) => return None,
+                    std::thread::sleep(Duration::from_millis(50));
                 }
-            }
-            None
-        });
-        let watcher = scope.spawn(|| {
-            let mut last = None;
-            while !done.load(Ordering::SeqCst) {
-                if let Some(seen) = slirp4netns_children().into_iter().next() {
-                    last = Some(seen);
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            last
-        });
-        let workload = format!(
-            "for i in $(seq 1 50); do \
-               if ip -4 addr show tap0 2>/dev/null | grep -q 'inet 10.0.2.100/'; then \
-                 {GUEST_CONNECT}='{target}' '{}' --exact slirp4netns_guest_client \
-                   --nocapture --test-threads=1 >/dev/null 2>&1 || exit 8; \
-                 sleep 2; exit 0; fi; sleep 0.1; done; exit 7",
-            exe.display()
-        );
-        let outcome = launch_with_internet(&["sh", "-c", &workload]);
-        done.store(true, Ordering::SeqCst);
-        (
-            outcome,
-            watcher.join().expect("watcher"),
-            receiver.join().expect("receiver"),
-        )
-    });
+                last
+            });
+            let client = |target: SocketAddr| {
+                format!(
+                    "{GUEST_CONNECT}='{target}' '{}' --exact slirp4netns_guest_client \
+                     --nocapture --test-threads=1 >/dev/null 2>&1",
+                    exe.display()
+                )
+            };
+            let workload = format!(
+                "for i in $(seq 1 50); do \
+                   if ip -4 addr show tap0 2>/dev/null | grep -q 'inet 10.0.2.100/'; then \
+                     {} || exit 8; {} && exit 9; sleep 2; exit 0; fi; sleep 0.1; done; exit 7",
+                client(public.address()),
+                client(lan.address()),
+            );
+            let outcome = launch_with_internet(&["sh", "-c", &workload]);
+            done.store(true, Ordering::SeqCst);
+            (
+                outcome,
+                watcher.join().expect("watcher"),
+                receiver.join().expect("receiver"),
+                lan.arrivals(Duration::from_millis(500)),
+            )
+        })
+    })
+    .expect("the test network");
     outcome.expect(
         "the sandbox gets its tap0 uplink (10.0.2.100) from slirp4netns, and its workload \
-         connects to the host through it (exit 8: the connection failed)",
+         connects to the public address through it (exit 8: that connection failed; exit 9: \
+         its connection to the LAN went through)",
     );
     assert_eq!(
         received.as_deref(),
         Some("guest\n"),
-        "the workload's connection to {target} arrives through slirp4netns"
+        "the workload's connection to the public address arrives through slirp4netns"
+    );
+    assert_eq!(
+        lan_arrivals,
+        (0, 0),
+        "nothing of the workload's reaches the LAN through slirp4netns"
     );
     let (pid, confinement) = sighting.expect("slirp4netns ran as a child of the launcher");
     assert_eq!(

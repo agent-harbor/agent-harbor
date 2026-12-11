@@ -34,12 +34,19 @@
 //!   [`HOST_SLIRP4NETNS_POLICY_PATH`] accepts that exact version (a
 //!   distribution that backports fixes without changing the version).
 //!
-//! What this does NOT stop: TCP and UDP to the host's loopback, link-local
-//! and metadata addresses. A seccomp filter cannot read the address
-//! `connect(2)`, `sendto(2)` and `sendmsg(2)` take (it is behind a pointer,
-//! <https://man7.org/linux/man-pages/man2/seccomp.2.html>), and Landlock's
-//! network rules match ports, not addresses; no rootless barrier exists for
-//! them (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §7).
+//! - the host-reach broker ([`super::slirp4netns_host_reach`]): the filter
+//!   sends `connect(2)`, `sendto(2)` with an address and `sendmsg(2)` to a
+//!   thread of the launcher, which refuses the host's loopback, link-local,
+//!   metadata and LAN addresses and performs every other call itself, on its
+//!   own copy of the address; `setsockopt(2)` may set only the options
+//!   libslirp sets (no source routes, no `SO_BINDTODEVICE`), and `socket(2)`
+//!   may create stream and datagram sockets of the TCP, UDP and ICMP echo
+//!   protocols only.
+//!
+//! What this does NOT stop: slirp4netns can still `bind(2)` and `listen(2)`
+//! on the host's ports, signal processes of the launcher's uid, and reach the
+//! host's public address through a router that hairpins it; see
+//! `specs/Sandboxing/Local-Sandboxing-on-Linux.md` §7.
 
 use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
@@ -67,6 +74,12 @@ const SECCOMP_DATA_ARCH: u32 = 4;
 /// setting an upper bit (CVE-2019-10063 for Flatpak's filter).
 const fn seccomp_data_arg_low(n: u32) -> u32 {
     16 + 8 * n + if cfg!(target_endian = "big") { 4 } else { 0 }
+}
+
+/// The offset of the high 32 bits of `args[n]`, for the one argument the
+/// filter reads whole: `sendto(2)`'s destination pointer.
+const fn seccomp_data_arg_high(n: u32) -> u32 {
+    16 + 8 * n + if cfg!(target_endian = "big") { 0 } else { 4 }
 }
 
 /// The `AUDIT_ARCH_*` value of the architecture this launcher runs as
@@ -105,6 +118,42 @@ const DENIED_SYSCALLS: [libc::c_long; 6] = [
     libc::SYS_request_key,
 ];
 
+/// The options libslirp sets (`slirp_socket_set_*` in its `util.h`,
+/// `tcp_fconnect`, `udp_output`, `icmp_send`), by level: every other
+/// `setsockopt(2)` fails with `EPERM`. Among those refused: `IP_OPTIONS` and
+/// `IPV6_RTHDR` (a source route sends a connection to the host through its
+/// first hop, whatever the checked destination), `SO_BINDTODEVICE` and
+/// `SO_MARK` (another route), and the SCTP and MPTCP options that connect
+/// through `setsockopt(2)`.
+const SETSOCKOPT_ALLOWED: [(libc::c_int, &[libc::c_int]); 4] = [
+    (libc::SOL_SOCKET, &[libc::SO_REUSEADDR, libc::SO_OOBINLINE]),
+    (libc::IPPROTO_TCP, &[libc::TCP_NODELAY]),
+    (
+        libc::IPPROTO_IP,
+        &[libc::IP_TTL, libc::IP_RECVERR, libc::IP_RECVTTL],
+    ),
+    (
+        libc::IPPROTO_IPV6,
+        &[
+            libc::IPV6_V6ONLY,
+            libc::IPV6_UNICAST_HOPS,
+            libc::IPV6_RECVERR,
+        ],
+    ),
+];
+
+/// The `socket(2)` protocols slirp4netns and libslirp ask for: the family's
+/// default (0), TCP, UDP and the ICMP echo ("ping") sockets. Every other
+/// fails with `EPROTONOSUPPORT`: SCTP and MPTCP connect through
+/// `setsockopt(2)`, out of the broker's sight.
+const SOCKET_PROTOCOLS: [libc::c_int; 5] = [
+    0,
+    libc::IPPROTO_TCP,
+    libc::IPPROTO_UDP,
+    libc::IPPROTO_ICMP,
+    libc::IPPROTO_ICMPV6,
+];
+
 /// Where a jump of [`Insn`] lands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Label {
@@ -113,7 +162,15 @@ enum Label {
     NoFamily,
     NoSocketType,
     Denied,
+    Notify,
     Socketpair,
+    Socket,
+    SocketType,
+    SocketProtocol,
+    SendTo,
+    SetSockOpt,
+    /// The option checks of [`SETSOCKOPT_ALLOWED`]'s level at this index.
+    Level(usize),
 }
 
 /// A jump target: the next instruction, or a label.
@@ -213,11 +270,54 @@ fn socket_filter_insns(arch: u32) -> Vec<Insn> {
     }
     insns.extend([
         Insn::JumpEq(libc::SYS_socketpair as u32, To(Label::Socketpair), Next),
-        Insn::JumpEq(libc::SYS_socket as u32, Next, To(Label::Allow)),
-        // socket(2): the family, `args[0]`.
+        Insn::JumpEq(libc::SYS_socket as u32, To(Label::Socket), Next),
+        // The calls that name a destination go to the host-reach broker
+        // (`slirp4netns_host_reach`); `sendmmsg(2)`, which neither
+        // slirp4netns nor libslirp calls, fails.
+        Insn::JumpEq(libc::SYS_connect as u32, To(Label::Notify), Next),
+        Insn::JumpEq(libc::SYS_sendto as u32, To(Label::SendTo), Next),
+        Insn::JumpEq(libc::SYS_sendmsg as u32, To(Label::Notify), Next),
+        Insn::JumpEq(libc::SYS_sendmmsg as u32, To(Label::Denied), Next),
+        Insn::JumpEq(
+            libc::SYS_setsockopt as u32,
+            To(Label::SetSockOpt),
+            To(Label::Allow),
+        ),
+        // sendto(2): to the broker when it names a destination (`args[4]`, a
+        // pointer, all 64 bits of it); without one it sends on the
+        // connection the broker made.
+        Insn::Mark(Label::SendTo),
+        Insn::Load(seccomp_data_arg_low(4)),
+        Insn::JumpEq(0, Next, To(Label::Notify)),
+        Insn::Load(seccomp_data_arg_high(4)),
+        Insn::JumpEq(0, To(Label::Allow), To(Label::Notify)),
+        // socket(2): the family, `args[0]`, then the type (flags aside) and
+        // the protocol.
+        Insn::Mark(Label::Socket),
         Insn::Load(seccomp_data_arg_low(0)),
-        Insn::JumpEq(libc::AF_INET as u32, To(Label::Allow), Next),
-        Insn::JumpEq(libc::AF_INET6 as u32, To(Label::Allow), To(Label::NoFamily)),
+        Insn::JumpEq(libc::AF_INET as u32, To(Label::SocketType), Next),
+        Insn::JumpEq(
+            libc::AF_INET6 as u32,
+            To(Label::SocketType),
+            To(Label::NoFamily),
+        ),
+        Insn::Mark(Label::SocketType),
+        Insn::Load(seccomp_data_arg_low(1)),
+        Insn::And(SOCK_TYPE_MASK),
+        Insn::JumpEq(libc::SOCK_STREAM as u32, To(Label::SocketProtocol), Next),
+        Insn::JumpEq(
+            libc::SOCK_DGRAM as u32,
+            To(Label::SocketProtocol),
+            To(Label::NoSocketType),
+        ),
+        Insn::Mark(Label::SocketProtocol),
+        Insn::Load(seccomp_data_arg_low(2)),
+    ]);
+    for protocol in SOCKET_PROTOCOLS {
+        insns.push(Insn::JumpEq(protocol as u32, To(Label::Allow), Next));
+    }
+    insns.extend([
+        Insn::Return(ret_errno(libc::EPROTONOSUPPORT)),
         // socketpair(2): `AF_UNIX`, `SOCK_STREAM` (flags aside).
         Insn::Mark(Label::Socketpair),
         Insn::Load(seccomp_data_arg_low(0)),
@@ -229,6 +329,23 @@ fn socket_filter_insns(arch: u32) -> Vec<Insn> {
             To(Label::Allow),
             To(Label::NoSocketType),
         ),
+        // setsockopt(2): the level, `args[1]`, then the option, `args[2]`.
+        Insn::Mark(Label::SetSockOpt),
+        Insn::Load(seccomp_data_arg_low(1)),
+    ]);
+    for (index, (level, _)) in SETSOCKOPT_ALLOWED.iter().enumerate() {
+        insns.push(Insn::JumpEq(*level as u32, To(Label::Level(index)), Next));
+    }
+    insns.push(Insn::Return(ret_errno(libc::EPERM)));
+    for (index, (_, options)) in SETSOCKOPT_ALLOWED.iter().enumerate() {
+        insns.push(Insn::Mark(Label::Level(index)));
+        insns.push(Insn::Load(seccomp_data_arg_low(2)));
+        for option in options.iter() {
+            insns.push(Insn::JumpEq(*option as u32, To(Label::Allow), Next));
+        }
+        insns.push(Insn::Return(ret_errno(libc::EPERM)));
+    }
+    insns.extend([
         Insn::Mark(Label::Allow),
         Insn::Return(libc::SECCOMP_RET_ALLOW),
         Insn::Mark(Label::Kill),
@@ -242,6 +359,10 @@ fn socket_filter_insns(arch: u32) -> Vec<Insn> {
         Insn::Return(ret_errno(libc::ESOCKTNOSUPPORT)),
         Insn::Mark(Label::Denied),
         Insn::Return(ret_errno(libc::EPERM)),
+        // Without a listener (the broker is gone) the kernel fails the call
+        // with ENOSYS: closed, not open.
+        Insn::Mark(Label::Notify),
+        Insn::Return(libc::SECCOMP_RET_USER_NOTIF),
     ]);
     insns
 }
@@ -296,16 +417,63 @@ impl SocketFilter {
         Ok(Self { program })
     }
 
-    /// Install the filter on the calling thread, after `PR_SET_NO_NEW_PRIVS`,
-    /// which an unprivileged process needs for it. Async-signal-safe (a
-    /// `pre_exec` closure calls it): two system calls on the program built
-    /// before the fork, and OS errors only.
+    /// Install the filter on the calling thread without a listener, after
+    /// `PR_SET_NO_NEW_PRIVS`: the calls it sends to the broker then fail with
+    /// `ENOSYS`. For the tests of the other rules.
+    #[cfg(test)]
     pub fn install(&self) -> std::io::Result<()> {
         // SAFETY: integer arguments only.
         if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
         super::install_syscall_filter(&self.program)
+    }
+
+    /// Install the filter on the calling thread, after `PR_SET_NO_NEW_PRIVS`
+    /// (which an unprivileged process needs for it), and return the listener
+    /// of its notifications (`SECCOMP_FILTER_FLAG_NEW_LISTENER`,
+    /// <https://man7.org/linux/man-pages/man2/seccomp_unotify.2.html>), which
+    /// the caller hands to the host-reach broker
+    /// ([`super::slirp4netns_host_reach::ChildEnd::hand_over`]).
+    ///
+    /// It asks for `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV` (Linux 5.19), so
+    /// that once the broker has read a call, only a fatal signal interrupts
+    /// its wait: without it a signal restarts a call the broker already
+    /// made. An older kernel refuses the flag (`EINVAL`) and gets the filter
+    /// without it. Async-signal-safe (a `pre_exec` closure calls it): system
+    /// calls on the program built before the fork, and OS errors only.
+    pub fn install_with_listener(&self) -> std::io::Result<RawFd> {
+        // SAFETY: integer arguments only.
+        if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let len = u16::try_from(self.program.len())
+            .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+        let fprog = libc::sock_fprog {
+            len,
+            filter: self.program.as_ptr().cast_mut(),
+        };
+        let install = |flags: libc::c_ulong| {
+            // SAFETY: `fprog` points at the program, which outlives the call.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_seccomp,
+                    libc::SECCOMP_SET_MODE_FILTER,
+                    flags,
+                    &fprog as *const libc::sock_fprog,
+                )
+            }
+        };
+        let mut listener = install(
+            libc::SECCOMP_FILTER_FLAG_NEW_LISTENER | libc::SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV,
+        );
+        if listener < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+            listener = install(libc::SECCOMP_FILTER_FLAG_NEW_LISTENER);
+        }
+        if listener < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        RawFd::try_from(listener).map_err(|_| std::io::Error::from_raw_os_error(libc::EBADF))
     }
 }
 
@@ -606,16 +774,19 @@ pub fn check_libslirp(
 /// prints a few lines at once); one that takes longer is stopped and refused.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Run `program arg` with no input and return what it printed (standard
-/// output, then standard error), refusing one that cannot run, fails, or
-/// does not finish within `timeout`.
+/// [`probe_command_output`] for a plain `Command` of `program`, for the
+/// tests.
+#[cfg(test)]
 pub fn probe_output(program: &Path, arg: &str, timeout: Duration) -> Result<String> {
     probe_command_output(std::process::Command::new(program), program, arg, timeout)
 }
 
-/// [`probe_output`] for a `command` already built to run `program` (a
-/// launch's resolved helper runs with its fixed environment and `argv[0]`;
-/// see `network_helpers::helper_command`): `arg` is appended to it.
+/// Run `program arg` with no input and return what it printed (standard
+/// output, then standard error), refusing one that cannot run, fails, or
+/// does not finish within `timeout`. `command` is already built to run
+/// `program` (a launch's resolved helper runs with its fixed environment and
+/// `argv[0]`; see `network_helpers::helper_command`): `arg` is appended to
+/// it.
 pub(crate) fn probe_command_output(
     mut command: std::process::Command,
     program: &Path,
@@ -954,6 +1125,138 @@ mod tests {
                 "an i386 system call (no IA-32 emulation here)"
             );
         }
+    }
+
+    /// `setsockopt(2)` on a datagram socket of `family`, of `level` and
+    /// `option`, to the integer 1.
+    fn set_option(family: libc::c_int, level: libc::c_int, option: libc::c_int) -> libc::c_long {
+        let one: libc::c_int = 1;
+        // SAFETY: plain system calls on stack data.
+        raw(unsafe {
+            let fd = libc::socket(family, libc::SOCK_DGRAM, 0);
+            libc::setsockopt(
+                fd,
+                level,
+                option,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        }
+        .into())
+    }
+
+    /// The options libslirp sets go through unchanged; a source route, a
+    /// bound device, a mark and a Nagle-free cork do not (audit #464).
+    #[test]
+    fn socket_filter_lets_through_only_the_options_libslirp_sets() {
+        let allowed: [(&str, Op); 5] = [
+            ("SO_REUSEADDR", || {
+                set_option(libc::AF_INET, libc::SOL_SOCKET, libc::SO_REUSEADDR)
+            }),
+            ("IP_TTL", || {
+                set_option(libc::AF_INET, libc::IPPROTO_IP, libc::IP_TTL)
+            }),
+            ("IP_RECVERR", || {
+                set_option(libc::AF_INET, libc::IPPROTO_IP, libc::IP_RECVERR)
+            }),
+            ("IPV6_V6ONLY", || {
+                set_option(libc::AF_INET6, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY)
+            }),
+            ("IPV6_UNICAST_HOPS", || {
+                set_option(libc::AF_INET6, libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS)
+            }),
+        ];
+        for (name, op) in allowed {
+            let (baseline, filtered) = baseline_and_filtered(op);
+            assert_eq!(filtered, baseline, "{name}: the filter must not change it");
+        }
+        let refused: [(&str, Op); 5] = [
+            ("IP_OPTIONS", || {
+                set_option(libc::AF_INET, libc::IPPROTO_IP, libc::IP_OPTIONS)
+            }),
+            ("SO_BINDTODEVICE", || {
+                set_option(libc::AF_INET, libc::SOL_SOCKET, libc::SO_BINDTODEVICE)
+            }),
+            ("SO_MARK", || {
+                set_option(libc::AF_INET, libc::SOL_SOCKET, libc::SO_MARK)
+            }),
+            ("IPV6_RTHDR", || {
+                set_option(libc::AF_INET6, libc::IPPROTO_IPV6, libc::IPV6_RTHDR)
+            }),
+            ("SOL_SCTP", || set_option(libc::AF_INET, 132, 1)),
+        ];
+        for (name, op) in refused {
+            let (_, filtered) = baseline_and_filtered(op);
+            assert_eq!(filtered, Outcome::Errno(libc::EPERM), "{name}");
+        }
+    }
+
+    /// `socket(2)` creates stream and datagram sockets of the protocols
+    /// libslirp asks for only: no raw socket (whose header slirp4netns would
+    /// write), no SCTP or MPTCP (which connect through `setsockopt(2)`).
+    #[test]
+    fn socket_filter_refuses_other_socket_types_and_protocols() {
+        let (_, filtered) = baseline_and_filtered(|| {
+            // SAFETY: plain system call.
+            raw(unsafe { libc::socket(libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_UDP) }.into())
+        });
+        assert_eq!(filtered, Outcome::Errno(libc::ESOCKTNOSUPPORT), "SOCK_RAW");
+        let (_, filtered) = baseline_and_filtered(|| {
+            // SAFETY: plain system call.
+            raw(unsafe { libc::socket(libc::AF_INET6, libc::SOCK_SEQPACKET, 0) }.into())
+        });
+        assert_eq!(
+            filtered,
+            Outcome::Errno(libc::ESOCKTNOSUPPORT),
+            "SOCK_SEQPACKET"
+        );
+        let (_, filtered) = baseline_and_filtered(|| {
+            // SAFETY: plain system call (IPPROTO_SCTP).
+            raw(unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 132) }.into())
+        });
+        assert_eq!(filtered, Outcome::Errno(libc::EPROTONOSUPPORT), "SCTP");
+        let (_, filtered) = baseline_and_filtered(|| {
+            // SAFETY: plain system call (IPPROTO_MPTCP).
+            raw(unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 262) }.into())
+        });
+        assert_eq!(filtered, Outcome::Errno(libc::EPROTONOSUPPORT), "MPTCP");
+        let (baseline, filtered) = baseline_and_filtered(|| {
+            // SAFETY: plain system call.
+            raw(unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, libc::IPPROTO_TCP) }.into())
+        });
+        assert_eq!((baseline, filtered), (Outcome::Ok, Outcome::Ok), "TCP");
+    }
+
+    /// Without its broker (no listener), a call the filter sends there fails
+    /// with `ENOSYS`: closed, not open (audit #464).
+    #[test]
+    fn socket_filter_fails_closed_without_its_broker() {
+        let (baseline, filtered) = baseline_and_filtered(|| {
+            let addr = libc::sockaddr_in {
+                sin_family: libc::AF_INET as libc::sa_family_t,
+                sin_port: 9u16.to_be(),
+                sin_addr: libc::in_addr {
+                    s_addr: u32::from(std::net::Ipv4Addr::LOCALHOST).to_be(),
+                },
+                sin_zero: [0; 8],
+            };
+            // SAFETY: plain system calls on stack data.
+            raw(unsafe {
+                let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+                libc::connect(
+                    fd,
+                    (&addr as *const libc::sockaddr_in).cast(),
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                )
+            }
+            .into())
+        });
+        assert_eq!(
+            baseline,
+            Outcome::Ok,
+            "a datagram socket connects to the host's loopback"
+        );
+        assert_eq!(filtered, Outcome::Errno(libc::ENOSYS));
     }
 
     /// The program assembles, and every label it jumps to is marked.

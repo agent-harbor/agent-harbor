@@ -19,7 +19,10 @@
 //! backend listeners bind to two DISTINCT non-loopback host IP addresses
 //! discovered at runtime (e.g. `docker0` / bridge addresses). One IP is
 //! allowlisted (A), the other is not (B); the sandbox then proves A reachable
-//! and B blocked.
+//! and B blocked. slirp4netns itself refuses the host's own addresses (audit
+//! #464), so each launch admits both backends to slirp4netns's host side
+//! (`ProcessManager::with_host_reach_admissions`, which installs no allowlist):
+//! the nftables allowlist alone decides what gets through.
 //!
 //! # Self-gating
 //!
@@ -36,7 +39,7 @@ mod scratch_user_env;
 
 use ah_process_output::ReliableOutput;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, UdpSocket};
 use std::os::unix::io::IntoRawFd;
 use std::os::unix::net::UnixStream;
 use std::process::Command as StdCommand;
@@ -47,7 +50,7 @@ use std::time::{Duration, Instant};
 
 use ci_skip_tracker::skip_void;
 use sandbox_core::NamespaceConfig;
-use sandbox_core::process::{ProcessConfig, ProcessManager};
+use sandbox_core::process::{EgressNetwork, ProcessConfig, ProcessManager};
 
 /// A backend HTTP listener bound to a specific host IP, used as an egress target.
 struct Backend {
@@ -81,6 +84,17 @@ fn spawn_backend(ip: Ipv4Addr) -> Option<Backend> {
         }
     });
     Some(Backend { ip, port, hits })
+}
+
+/// The backends' addresses, admitted to slirp4netns's host side
+/// (`ProcessManager::with_host_reach_admissions`). The backends listen on the
+/// host's own addresses, which slirp4netns otherwise refuses to reach (audit
+/// #464), and these tests prove what the egress allowlist (nftables, inside
+/// the sandbox) lets through and what it drops: slirp4netns must refuse
+/// none of them first, or a dropped connection would prove nothing about
+/// the allowlist.
+fn backend_admissions(ips: &[Ipv4Addr]) -> Vec<EgressNetwork> {
+    ips.iter().map(|ip| EgressNetwork::from(IpAddr::V4(*ip))).collect()
 }
 
 /// Discover distinct non-loopback host IPv4 addresses via `ip -4 -o addr show`.
@@ -291,7 +305,9 @@ exit 0
         gid_map: None,
     };
 
-    let manager = ProcessManager::with_config(config).with_namespace_config(ns_config);
+    let manager = ProcessManager::with_config(config)
+        .with_namespace_config(ns_config)
+        .with_host_reach_admissions(backend_admissions(&[allowed.ip, denied.ip]));
     let result = manager.exec_as_pid1();
 
     assert!(
@@ -665,7 +681,9 @@ exit 0
         gid_map: None,
     };
 
-    let manager = ProcessManager::with_config(config).with_namespace_config(ns_config);
+    let manager = ProcessManager::with_config(config)
+        .with_namespace_config(ns_config)
+        .with_host_reach_admissions(backend_admissions(&[ip_a, ip_b]));
     let result = manager.exec_as_pid1();
 
     assert!(
@@ -988,7 +1006,9 @@ exit 0
         gid_map: None,
     };
 
-    let manager = ProcessManager::with_config(config).with_namespace_config(ns_config);
+    let manager = ProcessManager::with_config(config)
+        .with_namespace_config(ns_config)
+        .with_host_reach_admissions(backend_admissions(&[ip_a]));
     let result = manager.exec_as_pid1();
 
     // Tear the broker down.
@@ -1199,7 +1219,9 @@ exit 0
         gid_map: Some(gid_map),
     };
 
-    let manager = ProcessManager::with_config(config).with_namespace_config(ns_config);
+    let manager = ProcessManager::with_config(config)
+        .with_namespace_config(ns_config)
+        .with_host_reach_admissions(backend_admissions(&[allowed.ip, denied.ip]));
     let result = manager.exec_as_pid1();
 
     assert!(
@@ -1372,7 +1394,9 @@ exit 0
         gid_map: Some(gid_map),
     };
 
-    let manager = ProcessManager::with_config(config).with_namespace_config(ns_config);
+    let manager = ProcessManager::with_config(config)
+        .with_namespace_config(ns_config)
+        .with_host_reach_admissions(backend_admissions(&[ip_a, ip_b]));
     let result = manager.exec_as_pid1();
 
     assert!(
