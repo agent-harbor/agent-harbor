@@ -46,3 +46,27 @@ pub(super) fn login_rejected_at(event: &SessionEvent) -> Option<u64> {
         .get("at_ms")?
         .as_u64()
 }
+
+/// Every provider login refusal `event` carries, as the times they were
+/// passed on (epoch ms): the local proxy's notice
+/// ([`session_event_from_login_rejected`]), or the records of a remote
+/// proxy's request batch that the proxy marked `login_rejected`
+/// (`specs/LLM-Traffic-Sources.md` § "Proxy capture records"). Empty for any
+/// other event.
+pub(super) fn login_rejections_of(event: &SessionEvent) -> Vec<u64> {
+    use ah_rest_api_contract::llm_traffic_sources::TrafficSourceEvent;
+    if let Some(at_ms) = login_rejected_at(event) {
+        return vec![at_ms];
+    }
+    let Some(TrafficSourceEvent::ProxyRequests(batch)) = TrafficSourceEvent::from_event(event)
+    else {
+        return Vec::new();
+    };
+    batch
+        .records
+        .iter()
+        .filter(|record| record.login_rejected)
+        .filter_map(|record| chrono::DateTime::parse_from_rfc3339(&record.at).ok())
+        .filter_map(|at| u64::try_from(at.timestamp_millis()).ok())
+        .collect()
+}

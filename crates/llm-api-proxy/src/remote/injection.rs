@@ -5005,10 +5005,13 @@ impl UpstreamRequestHooks for ConnectionInjection {
 
     /// The exchange is logged against the account its last attempt was
     /// presented as: a detour's account (decision Q95), not the session's.
-    fn record_exchange(&self, capture: &MitmCapture, detour: Option<&str>) {
+    fn record_exchange(&self, capture: &MitmCapture, detour: Option<&str>, login_rejected: bool) {
         self.accounts.traffic.record_exchange(capture);
-        self.session
-            .record_exchange(capture, self.attempt_credential(detour).account_name());
+        self.session.record_exchange(
+            capture,
+            self.attempt_credential(detour).account_name(),
+            login_rejected,
+        );
     }
 
     /// LRC-AREQ1: the request's usage record, with no body, for the hub to
