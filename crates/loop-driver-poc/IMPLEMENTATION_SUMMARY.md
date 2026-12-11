@@ -135,7 +135,7 @@ crates/loop-driver-poc/
 **Unit Tests**:
 
 - `safety::tests` - 5 tests for filesystem validation
-- `verification::tests` - 3 tests for verification logic
+- `verification::tests` - 5 tests for verification logic, including that a workspace with no test command is not reported as passed and that an `AGENTS.md` edited after the run starts does not change the command verification runs
 - All tests pass with 100% coverage of critical paths
 
 **Integration Testing**:

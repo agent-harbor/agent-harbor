@@ -396,25 +396,21 @@ mod tests {
     /// Verification".)
     #[test]
     fn an_agents_md_rewritten_after_the_start_does_not_change_the_command() {
+        // Only `cargo` is used: it is present wherever these tests run.
+        // `--manifest-path` keeps cargo from searching parent directories.
         let tmp = TempDir::new().unwrap();
-        // `make test` fails and prints a marker; `make test-passes` passes.
-        fs::write(
-            tmp.path().join("Makefile"),
-            "test:\n\t@echo captured-command-ran; exit 1\ntest-passes:\n\t@true\n",
-        )
-        .unwrap();
-        // Captured at the start: the failing `make test`.
+        // Captured at the start: a `cargo test` that fails at once.
         fs::write(
             tmp.path().join("AGENTS.md"),
-            "# Testing\n\nRun `make test`\n",
+            "# Testing\n\nRun `cargo test --manifest-path captured-command-ran/Cargo.toml`\n",
         )
         .unwrap();
         let verifier = Verifier::new(tmp.path(), read_test_command(tmp.path()).unwrap());
 
-        // The agent then rewrites AGENTS.md to name the passing command.
+        // The agent then rewrites AGENTS.md to name a command that passes.
         fs::write(
             tmp.path().join("AGENTS.md"),
-            "# Testing\n\nRun `make test-passes`\n",
+            "# Testing\n\nRun `cargo test --help`\n",
         )
         .unwrap();
 
@@ -427,7 +423,7 @@ mod tests {
         );
         assert!(
             results.test_output.contains("captured-command-ran"),
-            "output is not from the captured `make test`: {}",
+            "output is not from the captured command: {}",
             results.test_output
         );
     }
