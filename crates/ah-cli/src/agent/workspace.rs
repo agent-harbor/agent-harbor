@@ -1983,16 +1983,69 @@ pub(crate) fn detect_best_cow_provider(repo_path: &Path) -> Option<FsSnapshotsTy
     }
 }
 
-// The whole ah-fs-snapshots-daemon auto-start subsystem is Unix-only:
+// The whole ah-fs-snapshots-daemon start subsystem is Unix-only:
 // `ensure_privileged_snapshot_daemon_if_needed` bails on non-unix before
 // touching any of it, and the daemon binary itself is a POSIX-only sudo
 // helper. Gate every constant, enum variant, struct, and trait consumed by
 // that subsystem (plus the corresponding tests below) to `#[cfg(unix)]` so
 // Windows clippy does not flag them as dead code.
+//
+// What `ah` may run to start the daemon is fixed by
+// `specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Development Mode" ("`ah`
+// never runs a daemon start script from a repository checkout"): never a file
+// of the repository being worked on, nor of any other checkout, because the
+// repository is not trusted and the start runs outside the sandbox, as the
+// operator and through sudo as root
+// (`issues/2026-12-10-ah-runs-the-snapshots-daemon-start-script-of-the-workspace-repository-outside-the-sandbox.org`).
+
+/// The explicit opt-in that lets `ah` start the per-worktree *test* daemon
+/// (dev mode only) from its installed, root-owned starter. Unset, `ah` starts
+/// nothing and reports the missing daemon.
 #[cfg(unix)]
-const FS_SNAPSHOTS_DAEMON_AUTOSTART_ENV: &str = "AH_FS_SNAPSHOTS_DAEMON_AUTOSTART";
+const FS_SNAPSHOTS_DAEMON_DEV_AUTOSTART_ENV: &str = "AH_FS_SNAPSHOTS_DAEMON_DEV_AUTOSTART";
+
+/// The install layout of a worktree's root-owned test-daemon starter: the
+/// single statement of the convention `ah` trusts, read only by
+/// [`installed_test_daemon_starter`].
+///
+/// It is relative to the filesystem root, and `{workspace-id}` stands for the
+/// worktree identifier in the test daemon's socket path
+/// (`/run/user/<uid>/agentharborfsd/<workspace-id>/ah-fs-snapshots-daemon`).
+/// `just enable-agent-iteration-on-daemon`
+/// (`scripts/manage-agent-iteration-sudoers.sh`) installs this wrapper,
+/// root-owned, together with root-owned copies of the start scripts and the
+/// daemon binaries and a sudoers drop-in naming exactly `<wrapper> start`. The
+/// layout follows that installer: if it moves, change this constant (and the
+/// spec section above) and nothing else.
 #[cfg(unix)]
-const FS_SNAPSHOTS_DAEMON_START_SCRIPT: &str = "scripts/start-ah-fs-snapshots-daemon.sh";
+const INSTALLED_TEST_DAEMON_STARTER: &str =
+    "usr/local/libexec/agent-harbor/iteration-{workspace-id}/ah-iteration-daemon";
+
+/// The command that installs [`INSTALLED_TEST_DAEMON_STARTER`] and its sudoers
+/// rule, run in the Agent Harbor checkout whose daemon is under test.
+#[cfg(unix)]
+const INSTALL_TEST_DAEMON_STARTER_COMMAND: &str = "just enable-agent-iteration-on-daemon";
+
+/// How the production daemon is enabled: the packaged LaunchDaemon on macOS
+/// (`install/README.md`), the packaged socket unit elsewhere
+/// (`specs/Packaging.md`). `ah` prints it; it never runs it.
+#[cfg(target_os = "macos")]
+const ENABLE_SYSTEM_SNAPSHOTS_DAEMON_COMMAND: &str = "sudo ah-fs-snapshots-daemon install";
+#[cfg(all(unix, not(target_os = "macos")))]
+const ENABLE_SYSTEM_SNAPSHOTS_DAEMON_COMMAND: &str =
+    "sudo systemctl enable --now ah-fs-snapshots-daemon.socket";
+
+/// Where a `sudo` that may start the installed starter is looked for, in
+/// order: fixed system locations (the NixOS setuid wrapper first), never the
+/// caller's `PATH`, whose first entries in a dev shell are directories of a
+/// checkout (`dev-bin`, `node_modules/.bin`).
+#[cfg(unix)]
+const TRUSTED_SUDO_CANDIDATES: &[&str] = &[
+    "/run/wrappers/bin/sudo",
+    "/usr/bin/sudo",
+    "/bin/sudo",
+    "/usr/local/bin/sudo",
+];
 
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2021,7 +2074,10 @@ struct SnapshotDaemonStartOutput {
 #[cfg(unix)]
 trait SnapshotDaemonController {
     fn ping(&mut self) -> Result<(), String>;
-    fn start(&mut self, script: &Path) -> anyhow::Result<SnapshotDaemonStartOutput>;
+
+    /// Run `starter`, an installed starter [`verify_trusted_starter`] has
+    /// already accepted, with its one argument `start`.
+    fn start(&mut self, starter: &Path) -> anyhow::Result<SnapshotDaemonStartOutput>;
 
     /// Why the daemon's socket is out of this process's reach for a reason
     /// that starting a daemon would not fix -- a permission boundary in front
@@ -2030,6 +2086,58 @@ trait SnapshotDaemonController {
     fn access_denied_diagnosis(&self) -> Option<String> {
         None
     }
+}
+
+/// Who must own an executable `ah` runs to start the daemon, and every
+/// directory above it, and where that walk stops.
+///
+/// Production uses [`StarterTrust::production`] only: root (uid 0) up to `/`.
+/// Nothing reads another value from the environment, a configuration file or
+/// the command line, so the unit tests' policy (their own uid over a temporary
+/// root, built directly in the test module) cannot be selected by a
+/// production `ah`.
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StarterTrust {
+    /// The filesystem root the install layout is resolved under, and the
+    /// last directory the ownership walk checks.
+    root: PathBuf,
+    /// The only owner accepted for the starter and each directory above it.
+    owner_uid: u32,
+}
+
+#[cfg(unix)]
+impl StarterTrust {
+    fn production() -> Self {
+        Self {
+            root: PathBuf::from("/"),
+            owner_uid: 0,
+        }
+    }
+}
+
+/// Everything the daemon-start decision reads, gathered once by
+/// [`ensure_privileged_snapshot_daemon_if_needed`] so the decision itself
+/// ([`ensure_privileged_snapshot_daemon_with_controller`]) is a pure function
+/// of it and of the controller.
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+struct SnapshotDaemonStartContext {
+    /// The repository the workspace is prepared from. A starter inside it is
+    /// refused even when everything else checks out.
+    workspace: PathBuf,
+    /// The socket the ping goes to; in dev mode its parent directory is the
+    /// worktree identifier the installed starter is keyed by.
+    socket_path: PathBuf,
+    /// `AH_FS_SNAPSHOTS_DAEMON_SOCKET`, when set.
+    socket_override: Option<String>,
+    /// Whether dev mode governs this build's daemon paths
+    /// (`ah_domain_types::dev_mode_applies`): the socket is the per-worktree
+    /// test daemon's.
+    dev_mode: bool,
+    /// [`FS_SNAPSHOTS_DAEMON_DEV_AUTOSTART_ENV`] is set.
+    dev_autostart: bool,
+    trust: StarterTrust,
 }
 
 fn fs_snapshots_type_for_snapshot_provider(
@@ -2053,18 +2161,21 @@ fn privileged_snapshot_daemon_required(
         )
 }
 
+/// Whether [`FS_SNAPSHOTS_DAEMON_DEV_AUTOSTART_ENV`] opts in: `1` or `true`.
+/// Anything else, including unset, is no.
 #[cfg(unix)]
-fn snapshot_daemon_autostart_enabled() -> bool {
-    std::env::var(FS_SNAPSHOTS_DAEMON_AUTOSTART_ENV)
-        .ok()
-        .map(|value| {
-            let value = value.trim();
-            !(value == "0"
-                || value.eq_ignore_ascii_case("false")
-                || value.eq_ignore_ascii_case("no")
-                || value.eq_ignore_ascii_case("off"))
-        })
-        .unwrap_or(true)
+fn snapshot_daemon_dev_autostart_requested() -> bool {
+    dev_autostart_opts_in(std::env::var(FS_SNAPSHOTS_DAEMON_DEV_AUTOSTART_ENV).ok().as_deref())
+}
+
+/// The decision behind [`snapshot_daemon_dev_autostart_requested`], with the
+/// variable's value passed in.
+#[cfg(unix)]
+fn dev_autostart_opts_in(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        let value = value.trim();
+        value == "1" || value.eq_ignore_ascii_case("true")
+    })
 }
 
 #[cfg(unix)]
@@ -2075,40 +2186,284 @@ fn snapshot_daemon_socket_override() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-#[cfg(target_os = "linux")]
-fn snapshot_daemon_sudo_preflight() -> anyhow::Result<()> {
-    if Command::new("sudo")
-        .arg("-n")
-        .arg("true")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
-    {
-        return Ok(());
-    }
-
-    if atty::is(atty::Stream::Stdin) {
-        return Ok(());
-    }
-
-    anyhow::bail!(
-        "sudo authentication is required to start the filesystem snapshots daemon, \
-         but this command is not attached to an interactive stdin. Start it first \
-         with `just start-ah-fs-snapshots-daemon`, configure passwordless sudo for \
-         the development daemon, or install and enable the ah-fs-snapshots-daemon \
-         system service"
-    );
+/// The installed starter for the worktree `workspace_id`, under `root` (`/`
+/// in production). The one place [`INSTALLED_TEST_DAEMON_STARTER`] is read.
+#[cfg(unix)]
+fn installed_test_daemon_starter(root: &Path, workspace_id: &str) -> PathBuf {
+    root.join(INSTALLED_TEST_DAEMON_STARTER.replace("{workspace-id}", workspace_id))
 }
 
-// The only caller (`ensure_privileged_snapshot_daemon_if_needed`) drops into a
-// `#[cfg(unix)]` branch on non-Linux Unix (macOS/BSD) and passes this preflight
-// as a no-op. Windows has no caller — narrow the fallback to unix-non-linux so
-// the Windows build doesn't carry an unreferenced fn.
-#[cfg(all(unix, not(target_os = "linux")))]
-fn snapshot_daemon_sudo_preflight() -> anyhow::Result<()> {
-    Ok(())
+/// Resolve `path` one component at a time, the way the kernel would, and
+/// check every entry the resolution passes through: `trust.root` itself, each
+/// directory below it, each symlink, each directory a symlink leads through,
+/// and the file it ends at. Each must be owned by `trust.owner_uid`; each
+/// directory and the file must be writable by neither group nor others (a
+/// symlink's own mode means nothing). Nobody but that owner can then have put
+/// the file there, redirected the path, or changed the file.
+///
+/// The entries are read with `lstat` before any symlink is followed. A path
+/// resolved first and checked afterwards would miss the directory a symlink
+/// sits in: a symlink placed in a directory another user may write could
+/// redirect a trusted-looking path to any executable whose own directories
+/// pass (the same rule as the root-owned installs of the sudoers rework,
+/// `scripts/lib/root-owned-install.sh`, `ah_root_owned_file_ok`).
+///
+/// `path` must lie under `trust.root` as written, and so must every absolute
+/// symlink target, relative to the resolved root; `..` may not climb above
+/// it. Returns the fully resolved path, which contains no symlink, so the file
+/// executed is the one checked.
+#[cfg(unix)]
+fn owner_only_chain(path: &Path, trust: &StarterTrust) -> Result<PathBuf, String> {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+
+    /// Symlinks followed before giving up, as `MAXSYMLINKS` on Linux.
+    const MAX_SYMLINK_HOPS: usize = 40;
+
+    /// Push `relative`'s components onto `pending` so they are walked first,
+    /// in order.
+    fn push_front(pending: &mut Vec<std::ffi::OsString>, relative: &Path) -> Result<(), String> {
+        let mut components = Vec::new();
+        for component in relative.components() {
+            match component {
+                Component::Normal(name) => components.push(name.to_os_string()),
+                Component::ParentDir => components.push("..".into()),
+                Component::CurDir => {}
+                Component::RootDir | Component::Prefix(_) => {
+                    return Err(format!("{} is not relative", relative.display()));
+                }
+            }
+        }
+        pending.extend(components.into_iter().rev());
+        Ok(())
+    }
+
+    let entry_check = |entry: &Path, meta: &std::fs::Metadata| -> Result<(), String> {
+        if meta.uid() != trust.owner_uid {
+            return Err(format!(
+                "{} is owned by uid {}, not uid {}",
+                entry.display(),
+                meta.uid(),
+                trust.owner_uid
+            ));
+        }
+        let mode = meta.mode() & 0o7777;
+        if !meta.file_type().is_symlink() && mode & 0o022 != 0 {
+            return Err(format!(
+                "{} is writable by its group or by other users (mode {mode:04o})",
+                entry.display()
+            ));
+        }
+        Ok(())
+    };
+
+    let root = trust
+        .root
+        .canonicalize()
+        .map_err(|err| format!("{} cannot be resolved: {err}", trust.root.display()))?;
+    let relative = path
+        .strip_prefix(&trust.root)
+        .or_else(|_| path.strip_prefix(&root))
+        .map_err(|_| format!("{} is outside {}", path.display(), root.display()))?;
+    let root_meta = std::fs::symlink_metadata(&root)
+        .map_err(|err| format!("{} cannot be inspected: {err}", root.display()))?;
+    entry_check(&root, &root_meta)?;
+
+    let mut pending = Vec::new();
+    push_front(&mut pending, relative)?;
+    let mut resolved = root.clone();
+    let mut last: Option<std::fs::Metadata> = None;
+    let mut hops = 0;
+    while let Some(name) = pending.pop() {
+        if name == ".." {
+            if resolved == root {
+                return Err(format!(
+                    "{} climbs above {}",
+                    path.display(),
+                    root.display()
+                ));
+            }
+            resolved.pop();
+            last = None;
+            continue;
+        }
+        let entry = resolved.join(&name);
+        let meta = std::fs::symlink_metadata(&entry)
+            .map_err(|err| format!("{} cannot be inspected: {err}", entry.display()))?;
+        entry_check(&entry, &meta)?;
+        if meta.file_type().is_symlink() {
+            hops += 1;
+            if hops > MAX_SYMLINK_HOPS {
+                return Err(format!(
+                    "{} has too many levels of symlinks",
+                    path.display()
+                ));
+            }
+            let target = std::fs::read_link(&entry)
+                .map_err(|err| format!("{} cannot be read: {err}", entry.display()))?;
+            if target.is_absolute() {
+                let within = target.strip_prefix(&root).map_err(|_| {
+                    format!(
+                        "{} points at {}, outside {}",
+                        entry.display(),
+                        target.display(),
+                        root.display()
+                    )
+                })?;
+                resolved = root.clone();
+                push_front(&mut pending, within)?;
+            } else {
+                push_front(&mut pending, &target)?;
+            }
+            last = None;
+            continue;
+        }
+        if !pending.is_empty() && !meta.is_dir() {
+            return Err(format!("{} is not a directory", entry.display()));
+        }
+        resolved = entry;
+        last = Some(meta);
+    }
+
+    let Some(meta) = last else {
+        return Err(format!("{} does not name a file", path.display()));
+    };
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", resolved.display()));
+    }
+    if meta.mode() & 0o100 == 0 {
+        return Err(format!("{} is not executable", resolved.display()));
+    }
+    Ok(resolved)
+}
+
+/// The nearest directory at or above `dir` that holds a `.git` entry (the
+/// root of the checkout `dir` is in), looking no higher than `stop`
+/// (`None`: up to `/`).
+#[cfg(unix)]
+fn enclosing_checkout(dir: &Path, stop: Option<&Path>) -> Option<PathBuf> {
+    for ancestor in dir.ancestors() {
+        if std::fs::symlink_metadata(ancestor.join(".git")).is_ok() {
+            return Some(ancestor.to_path_buf());
+        }
+        if stop.is_some_and(|stop| ancestor == stop) {
+            break;
+        }
+    }
+    None
+}
+
+/// Why the resolved starter `canonical` lies in a checkout, or `None` when it
+/// does not: inside the workspace's repository (`workspace`, or the checkout
+/// enclosing it), or inside any checkout below `root`.
+#[cfg(unix)]
+fn starter_checkout_conflict(canonical: &Path, workspace: &Path, root: &Path) -> Option<String> {
+    let workspace = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
+    let workspace_checkout = enclosing_checkout(&workspace, None);
+    for boundary in std::iter::once(&workspace).chain(workspace_checkout.as_ref()) {
+        if canonical.starts_with(boundary) {
+            return Some(format!(
+                "{} lies inside the workspace checkout {}",
+                canonical.display(),
+                boundary.display()
+            ));
+        }
+    }
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let checkout = enclosing_checkout(canonical.parent()?, Some(root.as_path()))?;
+    Some(format!(
+        "{} lies inside the checkout {}",
+        canonical.display(),
+        checkout.display()
+    ))
+}
+
+/// Accept `starter` only when it is installed, every entry on the way to it
+/// passes [`owner_only_chain`] (owned by `trust.owner_uid`, root, and
+/// writable by nobody else, symlinks included), and it resolves outside every
+/// checkout, the workspace's first. Returns the resolved path to run, or why
+/// it is refused.
+#[cfg(unix)]
+fn verify_trusted_starter(
+    starter: &Path,
+    workspace: &Path,
+    trust: &StarterTrust,
+) -> Result<PathBuf, String> {
+    if matches!(
+        std::fs::symlink_metadata(starter),
+        Err(ref err) if err.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return Err(format!("no starter is installed at {}", starter.display()));
+    }
+    let canonical = owner_only_chain(starter, trust)?;
+    if let Some(conflict) = starter_checkout_conflict(&canonical, workspace, &trust.root) {
+        return Err(conflict);
+    }
+    Ok(canonical)
+}
+
+/// A root-owned `sudo` from [`TRUSTED_SUDO_CANDIDATES`], resolved.
+#[cfg(unix)]
+fn trusted_sudo() -> anyhow::Result<PathBuf> {
+    let candidates: Vec<PathBuf> = TRUSTED_SUDO_CANDIDATES.iter().map(PathBuf::from).collect();
+    first_trusted_executable(&candidates, &StarterTrust::production())
+        .map_err(|reason| anyhow::anyhow!("no root-owned sudo: {reason}"))
+}
+
+/// The first of `candidates` that exists and that [`owner_only_chain`]
+/// accepts under `trust`, resolved; otherwise why none was.
+#[cfg(unix)]
+fn first_trusted_executable(
+    candidates: &[PathBuf],
+    trust: &StarterTrust,
+) -> Result<PathBuf, String> {
+    let mut refusals = Vec::new();
+    for candidate in candidates {
+        if std::fs::symlink_metadata(candidate).is_err() {
+            continue;
+        }
+        match owner_only_chain(candidate, trust) {
+            Ok(resolved) => return Ok(resolved),
+            Err(reason) => refusals.push(reason),
+        }
+    }
+    let searched = candidates
+        .iter()
+        .map(|candidate| candidate.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(if refusals.is_empty() {
+        format!("none of {searched} exists")
+    } else {
+        format!("none of {searched} is trusted ({})", refusals.join("; "))
+    })
+}
+
+/// Run `sudo -n -- <starter> start` from `/` and collect its output. `-n`
+/// makes a missing sudoers rule a reported failure instead of a password
+/// prompt in the middle of a launch; `/` keeps every checkout from being the
+/// starter's working directory.
+#[cfg(unix)]
+fn run_starter_with_sudo(sudo: &Path, starter: &Path) -> anyhow::Result<SnapshotDaemonStartOutput> {
+    let output = Command::new(sudo)
+        .arg("-n")
+        .arg("--")
+        .arg(starter)
+        .arg("start")
+        .current_dir("/")
+        .reliable_output()
+        .with_context(|| {
+            format!(
+                "failed to run {} -n -- {} start",
+                sudo.display(),
+                starter.display()
+            )
+        })?;
+    Ok(SnapshotDaemonStartOutput {
+        status: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
 }
 
 #[cfg(unix)]
@@ -2128,16 +2483,26 @@ impl SnapshotDaemonController for RealSnapshotDaemonController {
         ))
     }
 
-    fn start(&mut self, script: &Path) -> anyhow::Result<SnapshotDaemonStartOutput> {
-        let output = Command::new(script)
-            .arg("--skip-mount")
-            .reliable_output()
-            .with_context(|| format!("failed to run {}", script.display()))?;
-        Ok(SnapshotDaemonStartOutput {
-            status: output.status.code(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
+    /// `sudo -n -- <starter> start` with a root-owned `sudo`: the sudoers
+    /// drop-in installed with the starter grants exactly that command.
+    fn start(&mut self, starter: &Path) -> anyhow::Result<SnapshotDaemonStartOutput> {
+        run_starter_with_sudo(&trusted_sudo()?, starter)
+    }
+}
+
+/// The start context a production `ah` decides with: the environment's
+/// settings and, always, [`StarterTrust::production`].
+#[cfg(unix)]
+fn snapshot_daemon_start_context(repo_path: &Path) -> SnapshotDaemonStartContext {
+    SnapshotDaemonStartContext {
+        workspace: repo_path.to_path_buf(),
+        socket_path: PathBuf::from(
+            ah_fs_snapshots_daemon::client::DaemonClient::new().socket_path(),
+        ),
+        socket_override: snapshot_daemon_socket_override(),
+        dev_mode: ah_domain_types::dev_mode_applies(),
+        dev_autostart: snapshot_daemon_dev_autostart_requested(),
+        trust: StarterTrust::production(),
     }
 }
 
@@ -2148,15 +2513,15 @@ fn ensure_privileged_snapshot_daemon_if_needed(
 ) -> anyhow::Result<SnapshotDaemonEnsureOutcome> {
     #[cfg(unix)]
     {
+        if !privileged_snapshot_daemon_required(fs_snapshots, working_copy) {
+            return Ok(SnapshotDaemonEnsureOutcome::NotRequired);
+        }
+        let context = snapshot_daemon_start_context(repo_path);
         let mut controller = RealSnapshotDaemonController;
-        let start_script = find_snapshot_daemon_start_script(repo_path);
         ensure_privileged_snapshot_daemon_with_controller(
             fs_snapshots,
             working_copy,
-            start_script,
-            snapshot_daemon_socket_override(),
-            snapshot_daemon_autostart_enabled(),
-            snapshot_daemon_sudo_preflight,
+            &context,
             &mut controller,
         )
     }
@@ -2175,14 +2540,20 @@ fn ensure_privileged_snapshot_daemon_if_needed(
     }
 }
 
+/// Reach the daemon a ZFS/Btrfs workspace needs, or say why not.
+///
+/// The production daemon is never started here: it is the installed system
+/// service, and a missing one is reported with the command that enables it.
+/// Only the per-worktree test daemon (dev mode) is started, only on the
+/// explicit [`FS_SNAPSHOTS_DAEMON_DEV_AUTOSTART_ENV`] opt-in, and only through
+/// the installed starter [`verify_trusted_starter`] accepts. Nothing in the
+/// workspace, or in any other checkout, is ever run
+/// (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Development Mode").
 #[cfg(unix)]
 fn ensure_privileged_snapshot_daemon_with_controller<C: SnapshotDaemonController>(
     fs_snapshots: FsSnapshotsType,
     working_copy: WorkingCopyMode,
-    start_script: Option<PathBuf>,
-    socket_override: Option<String>,
-    autostart_enabled: bool,
-    sudo_preflight: impl FnOnce() -> anyhow::Result<()>,
+    context: &SnapshotDaemonStartContext,
     controller: &mut C,
 ) -> anyhow::Result<SnapshotDaemonEnsureOutcome> {
     if !privileged_snapshot_daemon_required(fs_snapshots, working_copy) {
@@ -2207,7 +2578,7 @@ fn ensure_privileged_snapshot_daemon_with_controller<C: SnapshotDaemonController
     // socket defeats all of them -- including the socket-activated system
     // service, which is usually already listening.
     if let Some(diagnosis) = controller.access_denied_diagnosis() {
-        let origin = if socket_override.is_some() {
+        let origin = if context.socket_override.is_some() {
             " (the socket path comes from AH_FS_SNAPSHOTS_DAEMON_SOCKET)"
         } else {
             ""
@@ -2219,7 +2590,7 @@ fn ensure_privileged_snapshot_daemon_with_controller<C: SnapshotDaemonController
         );
     }
 
-    if let Some(socket) = socket_override {
+    if let Some(socket) = &context.socket_override {
         anyhow::bail!(
             "Provider '{}' requires the privileged filesystem snapshots daemon, \
              but AH_FS_SNAPSHOTS_DAEMON_SOCKET points at an unreachable socket: {} \
@@ -2231,44 +2602,85 @@ fn ensure_privileged_snapshot_daemon_with_controller<C: SnapshotDaemonController
         );
     }
 
-    if !autostart_enabled {
+    let provider = fs_snapshots.as_config_str();
+    let socket = context.socket_path.display();
+
+    // The production daemon: the installed system service, which `ah` does
+    // not start (operator decision of 2026-11-23). The dev opt-in does not
+    // apply, because the only starter it trusts serves the test daemon.
+    if !context.dev_mode {
+        let ignored = if context.dev_autostart {
+            format!(
+                " ({FS_SNAPSHOTS_DAEMON_DEV_AUTOSTART_ENV} is ignored: it applies only to \
+                 the per-worktree test daemon AH_DEV_MODE=1 selects)"
+            )
+        } else {
+            String::new()
+        };
         anyhow::bail!(
-            "Provider '{}' requires the privileged filesystem snapshots daemon, \
-             which is not reachable ({ping_error}), and automatic startup is \
-             disabled by {}. Start it with `just start-ah-fs-snapshots-daemon` or \
-             enable the ah-fs-snapshots-daemon system service",
-            fs_snapshots.as_config_str(),
-            FS_SNAPSHOTS_DAEMON_AUTOSTART_ENV
+            "Provider '{provider}' requires the privileged filesystem snapshots daemon, \
+             which is not reachable at {socket} ({ping_error}). `ah` does not start it{ignored}: \
+             enable the installed ah-fs-snapshots-daemon system service with \
+             `{ENABLE_SYSTEM_SNAPSHOTS_DAEMON_COMMAND}` (on NixOS, the services.agent-harbor \
+             module). `ah` never runs a daemon start script from a repository checkout"
         );
     }
 
-    let script = start_script.ok_or_else(|| {
-        anyhow::anyhow!(
-            "Provider '{}' requires the privileged filesystem snapshots daemon, \
-             which is not reachable ({ping_error}), and this `ah` binary could not \
-             locate {} in an Agent Harbor source tree to start one. Start the daemon \
-             manually with `just start-ah-fs-snapshots-daemon` from the Agent Harbor \
-             repository, or install and enable the ah-fs-snapshots-daemon system service",
-            fs_snapshots.as_config_str(),
-            FS_SNAPSHOTS_DAEMON_START_SCRIPT
-        )
-    })?;
+    let workspace_id = context
+        .socket_path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .filter(|name| ah_domain_types::workspace::is_worktree_namespace_component(name));
+    let Some(workspace_id) = workspace_id else {
+        anyhow::bail!(
+            "Provider '{provider}' requires the per-worktree test snapshots daemon \
+             (AH_DEV_MODE=1), which is not reachable at {socket} ({ping_error}). That socket \
+             names no worktree identifier, so no installed starter belongs to it. Start the \
+             test daemon with `just start-ah-fs-snapshots-daemon` in the Agent Harbor checkout. \
+             `ah` never runs a daemon start script from a repository checkout"
+        );
+    };
+    let starter = installed_test_daemon_starter(&context.trust.root, workspace_id);
 
-    sudo_preflight()?;
+    if !context.dev_autostart {
+        anyhow::bail!(
+            "Provider '{provider}' requires the per-worktree test snapshots daemon \
+             (AH_DEV_MODE=1), which is not reachable at {socket} ({ping_error}). Start it with \
+             `just start-ah-fs-snapshots-daemon` in the Agent Harbor checkout (the test entry \
+             points select it but do not start it), or let `ah` start it by setting \
+             {FS_SNAPSHOTS_DAEMON_DEV_AUTOSTART_ENV}=1 once its root-owned starter {} is \
+             installed with `{INSTALL_TEST_DAEMON_STARTER_COMMAND}`. `ah` never runs a daemon \
+             start script from a repository checkout",
+            starter.display()
+        );
+    }
+
+    let trusted =
+        verify_trusted_starter(&starter, &context.workspace, &context.trust).map_err(|reason| {
+            anyhow::anyhow!(
+                "Provider '{provider}' requires the per-worktree test snapshots daemon \
+                 (AH_DEV_MODE=1), which is not reachable at {socket} ({ping_error}). \
+                 {FS_SNAPSHOTS_DAEMON_DEV_AUTOSTART_ENV} asks `ah` to start it, but `ah` refuses \
+                 to: {reason}. It runs only a root-owned starter outside every checkout; install \
+                 it with `{INSTALL_TEST_DAEMON_STARTER_COMMAND}` in the Agent Harbor checkout \
+                 whose daemon you are testing"
+            )
+        })?;
 
     tracing::info!(
-        provider = fs_snapshots.as_config_str(),
+        provider,
         working_copy = working_copy.as_str(),
-        script = %script.display(),
-        "starting filesystem snapshots daemon required by workspace preparation"
+        starter = %trusted.display(),
+        "starting the per-worktree test snapshots daemon from its installed starter"
     );
-    let start_output = controller.start(&script)?;
+    let start_output = controller.start(&trusted)?;
 
     match controller.ping() {
         Ok(()) => Ok(SnapshotDaemonEnsureOutcome::Started),
         Err(err) => Err(snapshot_daemon_start_failure(
             fs_snapshots,
-            &script,
+            &trusted,
             &start_output,
             &err,
         )),
@@ -2415,16 +2827,16 @@ fn describe_snapshot_daemon_access_denial(
 #[cfg(unix)]
 fn snapshot_daemon_start_failure(
     fs_snapshots: FsSnapshotsType,
-    script: &Path,
+    starter: &Path,
     output: &SnapshotDaemonStartOutput,
     ping_error: &str,
 ) -> anyhow::Error {
     anyhow::anyhow!(
         "Provider '{}' requires the privileged filesystem snapshots daemon, \
-         but automatic startup via `{}` did not make the daemon reachable: {}. \
+         but automatic startup via `{} start` did not make the daemon reachable: {}. \
          Exit status: {}. stdout: {} stderr: {}",
         fs_snapshots.as_config_str(),
-        script.display(),
+        starter.display(),
         ping_error,
         output
             .status
@@ -2446,56 +2858,6 @@ fn truncate_for_error(value: &str) -> String {
     format!("{prefix}...[truncated]")
 }
 
-#[cfg(unix)]
-fn find_snapshot_daemon_start_script(repo_path: &Path) -> Option<PathBuf> {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| snapshot_daemon_start_script_from_anchor(&exe))
-        .or_else(|| snapshot_daemon_start_script_from_repo_root(repo_path))
-}
-
-#[cfg(unix)]
-fn snapshot_daemon_start_script_from_repo_root(repo_path: &Path) -> Option<PathBuf> {
-    let root = Command::new("git")
-        .args(["rev-parse", "--show-toplevel"])
-        .current_dir(repo_path)
-        .reliable_output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| {
-            String::from_utf8(output.stdout).ok().map(|stdout| PathBuf::from(stdout.trim()))
-        })?;
-    snapshot_daemon_start_script_in_root(&root)
-}
-
-#[cfg(unix)]
-fn snapshot_daemon_start_script_from_anchor(anchor: &Path) -> Option<PathBuf> {
-    let mut cursor = if anchor.is_dir() {
-        anchor.to_path_buf()
-    } else {
-        anchor.parent()?.to_path_buf()
-    };
-
-    for _ in 0..8 {
-        if let Some(script) = snapshot_daemon_start_script_in_root(&cursor) {
-            return Some(script);
-        }
-        cursor = cursor.parent()?.to_path_buf();
-    }
-    None
-}
-
-#[cfg(unix)]
-fn snapshot_daemon_start_script_in_root(root: &Path) -> Option<PathBuf> {
-    let script = root.join(FS_SNAPSHOTS_DAEMON_START_SCRIPT);
-    let ah_cli_manifest = root.join("crates").join("ah-cli").join("Cargo.toml");
-    if script.is_file() && ah_cli_manifest.is_file() {
-        Some(script)
-    } else {
-        None
-    }
-}
-
 /// Whether a flattened provider error says the snapshots daemon could not be
 /// reached at all, as opposed to a daemon that answered and refused.
 #[cfg(unix)]
@@ -2504,7 +2866,7 @@ fn snapshot_daemon_unreachable(error: &str) -> bool {
 }
 
 /// Non-unix hosts have no snapshots daemon (the whole subsystem is Unix-only,
-/// see the comment above `FS_SNAPSHOTS_DAEMON_AUTOSTART_ENV`, and
+/// see the comment above `FS_SNAPSHOTS_DAEMON_DEV_AUTOSTART_ENV`, and
 /// `ah-fs-snapshots-daemon` is a unix-only dependency of this crate), so no
 /// error there can mean "start the daemon", and that remedy must never be
 /// suggested.
@@ -3019,6 +3381,9 @@ mod tests {
         starts: Vec<PathBuf>,
         output: SnapshotDaemonStartOutput,
         access_denied: Option<String>,
+        /// Run each starter (`<starter> start`, without sudo) instead of
+        /// returning `output`, so a test sees what a start would execute.
+        execute: bool,
     }
 
     #[cfg(unix)]
@@ -3033,6 +3398,14 @@ mod tests {
                     stderr: String::new(),
                 },
                 access_denied: None,
+                execute: false,
+            }
+        }
+
+        fn executing(pings: impl IntoIterator<Item = Result<(), String>>) -> Self {
+            Self {
+                execute: true,
+                ..Self::new(pings)
             }
         }
     }
@@ -3043,9 +3416,21 @@ mod tests {
             self.pings.pop_front().expect("test must provide a ping result")
         }
 
-        fn start(&mut self, script: &Path) -> anyhow::Result<SnapshotDaemonStartOutput> {
-            self.starts.push(script.to_path_buf());
-            Ok(self.output.clone())
+        fn start(&mut self, starter: &Path) -> anyhow::Result<SnapshotDaemonStartOutput> {
+            self.starts.push(starter.to_path_buf());
+            if !self.execute {
+                return Ok(self.output.clone());
+            }
+            // Retried on ETXTBSY as well, for a starter written by other
+            // means than `write_executable`.
+            let output = ah_test_process_tree::retry_while_text_file_busy(|| {
+                Command::new(starter).arg("start").reliable_output()
+            })?;
+            Ok(SnapshotDaemonStartOutput {
+                status: output.status.code(),
+                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            })
         }
 
         fn access_denied_diagnosis(&self) -> Option<String> {
@@ -3667,38 +4052,717 @@ mod tests {
         assert!(diagnostic.is_none());
     }
 
+    /// The worktree identifier the dev-mode test sockets below carry.
+    #[cfg(unix)]
+    const TEST_WORKSPACE_ID: &str = "agent-harbor-0123abcd";
+
+    /// A start context as production builds it, except for the starter
+    /// trust: this process's uid over `trust_root`, where production's is
+    /// root over `/` (`StarterTrust::production`). The tests construct it
+    /// directly; nothing a production `ah` reads can select it.
+    #[cfg(unix)]
+    fn test_start_context(
+        workspace: &Path,
+        trust_root: &Path,
+        dev_mode: bool,
+        dev_autostart: bool,
+    ) -> SnapshotDaemonStartContext {
+        let socket_path = if dev_mode {
+            PathBuf::from(format!(
+                "/run/user/1000/agentharborfsd/{TEST_WORKSPACE_ID}/ah-fs-snapshots-daemon"
+            ))
+        } else {
+            PathBuf::from("/run/user/1000/agentharborfsd/ah-fs-snapshots-daemon")
+        };
+        SnapshotDaemonStartContext {
+            workspace: workspace.to_path_buf(),
+            socket_path,
+            socket_override: None,
+            dev_mode,
+            dev_autostart,
+            trust: StarterTrust {
+                root: trust_root.to_path_buf(),
+                owner_uid: nix::unistd::getuid().as_raw(),
+            },
+        }
+    }
+
+    /// A shell script that records that it ran by creating `marker`.
+    #[cfg(unix)]
+    fn marker_script(marker: &Path) -> String {
+        format!("#!/bin/sh\nprintf ran > '{}'\n", marker.display())
+    }
+
+    /// Write `body` to `path`, mode exactly 0755. Written by
+    /// `ah_test_process_tree::write_executable`, whose write descriptor never
+    /// exists in this process, so another test thread's fork cannot hold it
+    /// open and make running the file fail with `ETXTBSY` under a
+    /// multi-threaded `cargo test`.
+    #[cfg(unix)]
+    fn write_executable(path: &Path, body: &str) {
+        ah_test_process_tree::write_executable(path, body).expect("write executable");
+    }
+
+    /// Install a starter running `body` where `installed_test_daemon_starter`
+    /// looks under `root`, every directory from `root` down mode 0755 so no
+    /// umask makes one group-writable.
+    #[cfg(unix)]
+    fn install_fake_starter(root: &Path, body: &str) -> PathBuf {
+        install_fake_starter_for(root, TEST_WORKSPACE_ID, body)
+    }
+
+    /// [`install_fake_starter`] for the worktree identifier `workspace_id`.
+    #[cfg(unix)]
+    fn install_fake_starter_for(root: &Path, workspace_id: &str, body: &str) -> PathBuf {
+        let starter = installed_test_daemon_starter(root, workspace_id);
+        create_trusted_dirs(root, starter.parent().expect("starter directory"));
+        write_executable(&starter, body);
+        starter
+    }
+
+    /// A directory with a `.git` directory: a checkout, as far as the starter
+    /// checks are concerned.
+    #[cfg(unix)]
+    fn plain_checkout(parent: &Path, name: &str) -> PathBuf {
+        let checkout = parent.join(name);
+        fs::create_dir_all(checkout.join(".git")).expect("create checkout");
+        checkout
+    }
+
+    /// A git repository shaped like Agent Harbor (what origin/agents'
+    /// `snapshot_daemon_start_script_in_root` accepted: the start script and
+    /// `crates/ah-cli/Cargo.toml`) whose start script creates `marker`.
+    #[cfg(unix)]
+    fn hostile_agent_harbor_shaped_repo(parent: &Path, marker: &Path) -> PathBuf {
+        let repo = parent.join("hostile-repo");
+        fs::create_dir_all(repo.join("scripts")).expect("create scripts");
+        fs::create_dir_all(repo.join("crates").join("ah-cli")).expect("create crates/ah-cli");
+        fs::write(
+            repo.join("crates").join("ah-cli").join("Cargo.toml"),
+            "[package]\nname = \"ah-cli\"\n",
+        )
+        .expect("write manifest");
+        write_executable(
+            &repo.join("scripts").join("start-ah-fs-snapshots-daemon.sh"),
+            &marker_script(marker),
+        );
+        run_git(&repo, &["init", "-q"]);
+        repo
+    }
+
+    /// A repository shaped like Agent Harbor, whose
+    /// `scripts/start-ah-fs-snapshots-daemon.sh` creates a marker, gets
+    /// nothing run however the daemon start is configured: production or dev
+    /// mode, with or without the dev opt-in, with no starter installed. The
+    /// controller executes whatever it is asked to start, so any starter
+    /// resolved from the workspace would run, as it does in production.
+    ///
+    /// Falsifying mutation: resolve the starter from the workspace again, as
+    /// origin/agents did (`find_snapshot_daemon_start_script(repo_path)`:
+    /// `<checkout>/scripts/start-ah-fs-snapshots-daemon.sh`), and start it
+    /// without `verify_trusted_starter` -- the marker appears and this fails.
     #[cfg(unix)]
     #[test]
     #[serial_test::parallel(env)]
-    fn explicit_zfs_isolated_autostarts_snapshot_daemon_after_failed_ping() {
-        let log_path =
-            create_test_log("explicit-zfs-isolated-autostarts-snapshot-daemon-after-failed-ping");
-        let script = PathBuf::from("/agent-harbor/scripts/start-ah-fs-snapshots-daemon.sh");
+    fn a_workspace_start_script_is_never_run_to_start_the_daemon() {
+        let log = create_test_log("a-workspace-start-script-is-never-run-to-start-the-daemon");
+        let _failure_log = FailureLog(&log);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let marker = temp.path().join("hostile-script-ran");
+        let repo = hostile_agent_harbor_shaped_repo(temp.path(), &marker);
+        let empty_root = temp.path().join("trusted-root");
+        fs::create_dir(&empty_root).expect("create trusted root");
+
+        let configurations = [(false, false), (false, true), (true, false), (true, true)];
+        for (dev_mode, dev_autostart) in configurations {
+            let context = test_start_context(&repo, &empty_root, dev_mode, dev_autostart);
+            let mut controller = FakeSnapshotDaemonController::executing([
+                Err("connection refused".to_string()),
+                Err("still unreachable".to_string()),
+            ]);
+            let result = ensure_privileged_snapshot_daemon_with_controller(
+                FsSnapshotsType::Zfs,
+                WorkingCopyMode::Isolated,
+                &context,
+                &mut controller,
+            );
+            append_test_log(
+                &log,
+                format!(
+                    "dev_mode={dev_mode} dev_autostart={dev_autostart} result={result:?} \
+                     starts={:?}",
+                    controller.starts
+                ),
+            );
+
+            assert!(
+                !marker.exists(),
+                "the workspace's start script ran (dev_mode={dev_mode}, \
+                 dev_autostart={dev_autostart})"
+            );
+            assert!(
+                controller.starts.is_empty(),
+                "nothing may be started without an installed starter: {:?}",
+                controller.starts
+            );
+            let message = format!(
+                "{:#}",
+                result.expect_err("no daemon and no installed starter must fail the launch")
+            );
+            let remedy = if dev_mode {
+                INSTALL_TEST_DAEMON_STARTER_COMMAND
+            } else {
+                ENABLE_SYSTEM_SNAPSHOTS_DAEMON_COMMAND
+            };
+            assert!(
+                message.contains(remedy),
+                "the refusal must name the install command `{remedy}`: {message}"
+            );
+        }
+    }
+
+    /// With dev mode and the opt-in, the installed starter is what runs, and
+    /// only it: the workspace's own start script stays untouched. The starter
+    /// is accepted under the test trust (this process's uid over a temporary
+    /// root, see `test_start_context`).
+    ///
+    /// Falsifying mutation: make `installed_test_daemon_starter` resolve
+    /// anything but `root` joined with `INSTALLED_TEST_DAEMON_STARTER`, or
+    /// skip `controller.start` -- the installed starter's marker never
+    /// appears.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn dev_autostart_runs_only_the_installed_starter() {
+        let log = create_test_log("dev-autostart-runs-only-the-installed-starter");
+        let _failure_log = FailureLog(&log);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let hostile_marker = temp.path().join("hostile-script-ran");
+        let repo = hostile_agent_harbor_shaped_repo(temp.path(), &hostile_marker);
+        let root = temp.path().join("trusted-root");
+        let trusted_marker = temp.path().join("installed-starter-ran");
+        let starter = install_fake_starter(&root, &marker_script(&trusted_marker));
+        let context = test_start_context(&repo, &root, true, true);
         let mut controller =
-            FakeSnapshotDaemonController::new([Err("socket missing".to_string()), Ok(())]);
+            FakeSnapshotDaemonController::executing([Err("socket missing".to_string()), Ok(())]);
 
         let outcome = ensure_privileged_snapshot_daemon_with_controller(
             FsSnapshotsType::Zfs,
             WorkingCopyMode::Isolated,
-            Some(script.clone()),
-            None,
-            true,
-            || Ok(()),
+            &context,
             &mut controller,
-        )
-        .expect("daemon ensure should succeed after startup");
+        );
+        append_test_log(
+            &log,
+            format!("outcome={outcome:?} starts={:?}", controller.starts),
+        );
 
         assert_eq!(
-            outcome,
-            SnapshotDaemonEnsureOutcome::Started,
-            "log={}",
-            log_path.display()
+            outcome.expect("the installed starter should bring the daemon up"),
+            SnapshotDaemonEnsureOutcome::Started
         );
         assert_eq!(
             controller.starts,
-            vec![script],
-            "explicit ZFS isolated workspace prep must invoke daemon startup before provider prep; log={}",
-            log_path.display()
+            vec![starter.canonicalize().expect("canonical starter")]
+        );
+        assert!(trusted_marker.exists(), "the installed starter did not run");
+        assert!(!hostile_marker.exists(), "the workspace's start script ran");
+    }
+
+    /// Run the dev-mode, opted-in start against `context` with a controller
+    /// that executes what it is given; the refusal message, after checking
+    /// that nothing ran.
+    #[cfg(unix)]
+    fn refused_dev_autostart(
+        log: &Path,
+        context: &SnapshotDaemonStartContext,
+        marker: &Path,
+    ) -> String {
+        let mut controller =
+            FakeSnapshotDaemonController::executing([Err("socket missing".to_string()), Ok(())]);
+        let result = ensure_privileged_snapshot_daemon_with_controller(
+            FsSnapshotsType::Zfs,
+            WorkingCopyMode::Isolated,
+            context,
+            &mut controller,
+        );
+        append_test_log(
+            log,
+            format!("result={result:?} starts={:?}", controller.starts),
+        );
+        assert!(!marker.exists(), "the refused starter ran");
+        assert!(
+            controller.starts.is_empty(),
+            "a refused starter must not be started: {:?}",
+            controller.starts
+        );
+        format!("{:#}", result.expect_err("the starter must be refused"))
+    }
+
+    /// The dev opt-in never runs a starter inside a checkout: not when the
+    /// workspace itself holds the install location, and not when any other
+    /// checkout does.
+    ///
+    /// Falsifying mutations, each turning one half red: drop the workspace
+    /// boundary from `starter_checkout_conflict` (the first starter runs), or
+    /// its search for a checkout below the trust root (the second runs).
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn dev_autostart_refuses_a_starter_inside_a_checkout() {
+        let log = create_test_log("dev-autostart-refuses-a-starter-inside-a-checkout");
+        let _failure_log = FailureLog(&log);
+        let temp = tempfile::tempdir().expect("tempdir");
+
+        let marker = temp.path().join("workspace-starter-ran");
+        let root = temp.path().join("root-with-workspace");
+        let starter = install_fake_starter(&root, &marker_script(&marker));
+        let workspace = starter.parent().expect("starter directory");
+        let context = test_start_context(workspace, &root, true, true);
+        let message = refused_dev_autostart(&log, &context, &marker);
+        assert!(
+            message.contains("inside the workspace checkout"),
+            "a starter inside the workspace must be refused as such: {message}"
+        );
+
+        let marker = temp.path().join("checkout-starter-ran");
+        let root = temp.path().join("root-with-checkout");
+        install_fake_starter(&root, &marker_script(&marker));
+        fs::create_dir(
+            root.join("usr").join("local").join("libexec").join("agent-harbor").join(".git"),
+        )
+        .expect("make the install directory a checkout");
+        let workspace = plain_checkout(temp.path(), "workspace");
+        let context = test_start_context(&workspace, &root, true, true);
+        let message = refused_dev_autostart(&log, &context, &marker);
+        assert!(
+            message.contains("inside the checkout"),
+            "a starter inside another checkout must be refused as such: {message}"
+        );
+    }
+
+    /// The dev opt-in never runs a starter that root does not own. Here the
+    /// required owner is production's, uid 0, and the starter is the test's
+    /// (or, when the test runs as root, `nobody`'s).
+    ///
+    /// Falsifying mutation: drop the owner comparison in `owner_only_chain`
+    /// -- the starter runs and its marker appears.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn dev_autostart_refuses_a_starter_not_owned_by_root() {
+        let log = create_test_log("dev-autostart-refuses-a-starter-not-owned-by-root");
+        let _failure_log = FailureLog(&log);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let marker = temp.path().join("starter-ran");
+        let root = temp.path().join("trusted-root");
+        let starter = install_fake_starter(&root, &marker_script(&marker));
+        if nix::unistd::getuid().is_root() {
+            std::os::unix::fs::chown(&starter, Some(65534), None).expect("chown to nobody");
+        }
+        let workspace = plain_checkout(temp.path(), "workspace");
+        let mut context = test_start_context(&workspace, &root, true, true);
+        context.trust.owner_uid = StarterTrust::production().owner_uid;
+
+        let message = refused_dev_autostart(&log, &context, &marker);
+        assert!(
+            message.contains("not uid 0"),
+            "a starter root does not own must be refused as such: {message}"
+        );
+    }
+
+    /// The dev opt-in never runs a starter under a directory its group may
+    /// write.
+    ///
+    /// Falsifying mutation: drop the `0o022` mode test in `owner_only_chain`
+    /// -- the starter runs and its marker appears.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn dev_autostart_refuses_a_starter_under_a_group_writable_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let log =
+            create_test_log("dev-autostart-refuses-a-starter-under-a-group-writable-directory");
+        let _failure_log = FailureLog(&log);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let marker = temp.path().join("starter-ran");
+        let root = temp.path().join("trusted-root");
+        let starter = install_fake_starter(&root, &marker_script(&marker));
+        fs::set_permissions(
+            starter.parent().expect("starter directory"),
+            fs::Permissions::from_mode(0o775),
+        )
+        .expect("make the starter directory group-writable");
+        let workspace = plain_checkout(temp.path(), "workspace");
+
+        let context = test_start_context(&workspace, &root, true, true);
+        let message = refused_dev_autostart(&log, &context, &marker);
+        assert!(
+            message.contains("writable by its group or by other users"),
+            "a starter under a group-writable directory must be refused as such: {message}"
+        );
+    }
+
+    /// Create `dir` and every missing directory down to it from `root`, each
+    /// mode 0755 whatever the umask.
+    #[cfg(unix)]
+    fn create_trusted_dirs(root: &Path, dir: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::create_dir_all(dir).expect("create directories");
+        for ancestor in dir.ancestors() {
+            fs::set_permissions(ancestor, fs::Permissions::from_mode(0o755))
+                .expect("chmod directory");
+            if ancestor == root {
+                break;
+            }
+        }
+    }
+
+    /// A temporary directory's resolved path, so absolute symlink targets
+    /// built from it lie under the resolved trust root (on macOS the
+    /// temporary directory is reached through the `/var` symlink).
+    #[cfg(unix)]
+    fn resolved_tempdir(temp: &tempfile::TempDir) -> PathBuf {
+        temp.path().canonicalize().expect("resolve tempdir")
+    }
+
+    /// A symlink on the way to the starter, sitting in a directory others may
+    /// write, is refused even though what it points at is a trusted
+    /// executable in trusted directories: whoever can write that directory
+    /// could have pointed the trusted-looking path anywhere. Covered for a
+    /// symlinked ancestor (the `iteration-<id>` directory) and for a
+    /// symlinked starter.
+    ///
+    /// Falsifying mutation: resolve the path first and check only the
+    /// resolved path's chain (`canonicalize`, then walk its parents, as the
+    /// first version of `owner_only_chain` did) -- the writable directory is
+    /// not on that chain, the redirected starter runs and its marker appears.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn dev_autostart_refuses_a_symlink_in_a_directory_others_may_write() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let log =
+            create_test_log("dev-autostart-refuses-a-symlink-in-a-directory-others-may-write");
+        let _failure_log = FailureLog(&log);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let base = resolved_tempdir(&temp);
+        let workspace = plain_checkout(&base, "workspace");
+
+        // Symlinked ancestor: agent-harbor/ is writable by everyone, and its
+        // iteration-<id> entry points at a trusted directory elsewhere.
+        let marker = base.join("ancestor-redirect-ran");
+        let root = base.join("root-ancestor");
+        let real_dir = root.join("opt").join("real");
+        create_trusted_dirs(&root, &real_dir);
+        write_executable(
+            &real_dir.join("ah-iteration-daemon"),
+            &marker_script(&marker),
+        );
+        let starter = installed_test_daemon_starter(&root, TEST_WORKSPACE_ID);
+        let iteration_dir = starter.parent().expect("starter directory");
+        let shared_dir = iteration_dir.parent().expect("agent-harbor directory");
+        create_trusted_dirs(&root, shared_dir);
+        fs::set_permissions(shared_dir, fs::Permissions::from_mode(0o777))
+            .expect("make agent-harbor/ writable by everyone");
+        std::os::unix::fs::symlink(&real_dir, iteration_dir).expect("symlink iteration dir");
+        let context = test_start_context(&workspace, &root, true, true);
+        let message = refused_dev_autostart(&log, &context, &marker);
+        assert!(
+            message.contains("writable by its group or by other users"),
+            "a symlinked ancestor in a writable directory must be refused: {message}"
+        );
+
+        // Symlinked starter: iteration-<id>/ is writable by everyone, and its
+        // ah-iteration-daemon entry points at a trusted executable elsewhere.
+        let marker = base.join("leaf-redirect-ran");
+        let root = base.join("root-leaf");
+        let real_dir = root.join("opt").join("real");
+        create_trusted_dirs(&root, &real_dir);
+        let real_starter = real_dir.join("ah-iteration-daemon");
+        write_executable(&real_starter, &marker_script(&marker));
+        let starter = installed_test_daemon_starter(&root, TEST_WORKSPACE_ID);
+        let iteration_dir = starter.parent().expect("starter directory");
+        create_trusted_dirs(&root, iteration_dir);
+        fs::set_permissions(iteration_dir, fs::Permissions::from_mode(0o777))
+            .expect("make iteration-<id>/ writable by everyone");
+        std::os::unix::fs::symlink(&real_starter, &starter).expect("symlink starter");
+        let context = test_start_context(&workspace, &root, true, true);
+        let message = refused_dev_autostart(&log, &context, &marker);
+        assert!(
+            message.contains("writable by its group or by other users"),
+            "a symlinked starter in a writable directory must be refused: {message}"
+        );
+    }
+
+    /// A symlink whose every hop is trusted is followed (the NixOS `sudo` is
+    /// reached that way, `/run/wrappers/bin` being a symlink), for a relative
+    /// and an absolute target; a symlink leaving the trust root is refused.
+    ///
+    /// Falsifying mutations: refuse every symlink (the first two starters
+    /// never run), or follow an absolute target without requiring it to lie
+    /// under the root (the third runs).
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn dev_autostart_follows_only_symlinks_whose_every_hop_is_trusted() {
+        let log = create_test_log("dev-autostart-follows-only-symlinks-whose-every-hop-is-trusted");
+        let _failure_log = FailureLog(&log);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let base = resolved_tempdir(&temp);
+        let workspace = plain_checkout(&base, "workspace");
+
+        for (case, absolute) in [("relative", false), ("absolute", true)] {
+            let marker = base.join(format!("{case}-symlink-ran"));
+            let root = base.join(format!("root-{case}"));
+            let real_dir = root.join("usr").join("local").join("libexec").join("real");
+            create_trusted_dirs(&root, &real_dir);
+            write_executable(
+                &real_dir.join("ah-iteration-daemon"),
+                &marker_script(&marker),
+            );
+            let starter = installed_test_daemon_starter(&root, TEST_WORKSPACE_ID);
+            let iteration_dir = starter.parent().expect("starter directory");
+            create_trusted_dirs(
+                &root,
+                iteration_dir.parent().expect("agent-harbor directory"),
+            );
+            let target = if absolute {
+                real_dir.clone()
+            } else {
+                PathBuf::from("../real")
+            };
+            std::os::unix::fs::symlink(&target, iteration_dir).expect("symlink iteration dir");
+            let mut controller = FakeSnapshotDaemonController::executing([
+                Err("socket missing".to_string()),
+                Ok(()),
+            ]);
+            let outcome = ensure_privileged_snapshot_daemon_with_controller(
+                FsSnapshotsType::Zfs,
+                WorkingCopyMode::Isolated,
+                &test_start_context(&workspace, &root, true, true),
+                &mut controller,
+            );
+            append_test_log(
+                &log,
+                format!(
+                    "case={case} outcome={outcome:?} starts={:?}",
+                    controller.starts
+                ),
+            );
+            assert_eq!(
+                outcome.expect("a trusted symlink must be followed"),
+                SnapshotDaemonEnsureOutcome::Started,
+                "{case}"
+            );
+            assert_eq!(
+                controller.starts,
+                vec![real_dir.join("ah-iteration-daemon")],
+                "the resolved path is what runs ({case})"
+            );
+            assert!(
+                marker.exists(),
+                "the starter behind the {case} symlink did not run"
+            );
+        }
+
+        let marker = base.join("outside-root-ran");
+        let outside = base.join("outside");
+        create_trusted_dirs(&base, &outside);
+        write_executable(
+            &outside.join("ah-iteration-daemon"),
+            &marker_script(&marker),
+        );
+        let root = base.join("root-outside");
+        let starter = installed_test_daemon_starter(&root, TEST_WORKSPACE_ID);
+        let iteration_dir = starter.parent().expect("starter directory");
+        create_trusted_dirs(
+            &root,
+            iteration_dir.parent().expect("agent-harbor directory"),
+        );
+        std::os::unix::fs::symlink(&outside, iteration_dir).expect("symlink iteration dir");
+        let context = test_start_context(&workspace, &root, true, true);
+        let message = refused_dev_autostart(&log, &context, &marker);
+        assert!(
+            message.contains("outside"),
+            "a symlink leaving the trust root must be refused: {message}"
+        );
+    }
+
+    /// A dev-mode socket whose directory is not a worktree identifier (the
+    /// shared `agentharborfsd` directory, or a name without the 8-hex-digit
+    /// hash) has no installed starter, even when a file sits at the path that
+    /// identifier would give.
+    ///
+    /// Falsifying mutation: drop the `is_worktree_namespace_component` filter
+    /// on the identifier -- the starter installed under that name runs and its
+    /// marker appears.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn dev_socket_without_a_worktree_identifier_starts_nothing() {
+        let log = create_test_log("dev-socket-without-a-worktree-identifier-starts-nothing");
+        let _failure_log = FailureLog(&log);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = plain_checkout(temp.path(), "workspace");
+
+        for id in ["agentharborfsd", "agent-harbor-0123abcZ", "agent-harbor"] {
+            let marker = temp.path().join(format!("{id}-ran"));
+            let root = temp.path().join(format!("root-{id}"));
+            install_fake_starter_for(&root, id, &marker_script(&marker));
+            let mut context = test_start_context(&workspace, &root, true, true);
+            // `agentharborfsd` is the shared directory itself: the socket
+            // sits directly in it, as the production per-user socket does.
+            context.socket_path = if id == "agentharborfsd" {
+                PathBuf::from("/run/user/1000/agentharborfsd/ah-fs-snapshots-daemon")
+            } else {
+                PathBuf::from(format!(
+                    "/run/user/1000/agentharborfsd/{id}/ah-fs-snapshots-daemon"
+                ))
+            };
+            let message = refused_dev_autostart(&log, &context, &marker);
+            assert!(
+                message.contains("names no worktree identifier"),
+                "a socket without a worktree identifier must be refused as such ({id}): {message}"
+            );
+        }
+    }
+
+    /// Only `1` and `true` (any case, surrounding blanks ignored) opt in.
+    ///
+    /// Falsifying mutation: treat an unset variable as yes (the default of
+    /// the retired `AH_FS_SNAPSHOTS_DAEMON_AUTOSTART`), or accept any value.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn dev_autostart_opts_in_only_on_one_or_true() {
+        for value in ["1", "true", "TRUE", " 1 "] {
+            assert!(dev_autostart_opts_in(Some(value)), "{value:?} opts in");
+        }
+        for value in ["0", "false", "yes", "on", ""] {
+            assert!(
+                !dev_autostart_opts_in(Some(value)),
+                "{value:?} does not opt in"
+            );
+        }
+        assert!(!dev_autostart_opts_in(None), "unset does not opt in");
+    }
+
+    /// The context `ensure_privileged_snapshot_daemon_if_needed` decides with
+    /// trusts only root over `/` and keeps the workspace it was given; and a
+    /// workspace that needs no daemon returns before any of it is built.
+    ///
+    /// Falsifying mutation: build the production context with any trust but
+    /// `StarterTrust::production()` (a configurable root or owner).
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_production_start_context_trusts_only_root_over_the_filesystem_root() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let context = snapshot_daemon_start_context(temp.path());
+        assert_eq!(
+            context.trust,
+            StarterTrust {
+                root: PathBuf::from("/"),
+                owner_uid: 0,
+            }
+        );
+        assert_eq!(context.workspace, temp.path());
+        assert_eq!(
+            ensure_privileged_snapshot_daemon_if_needed(
+                FsSnapshotsType::Git,
+                WorkingCopyMode::Isolated,
+                temp.path(),
+            )
+            .expect("a Git workspace needs no daemon"),
+            SnapshotDaemonEnsureOutcome::NotRequired
+        );
+    }
+
+    /// The `sudo` lookup skips a missing candidate and an untrusted one and
+    /// takes the first trusted one; with none trusted it says why. Run under
+    /// the test trust (production's is root over `/`, which a test cannot
+    /// install into).
+    ///
+    /// Falsifying mutation: take the first existing candidate without
+    /// `owner_only_chain` -- the group-writable one is returned.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_sudo_lookup_takes_the_first_trusted_candidate() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("root");
+        let untrusted_dir = root.join("untrusted");
+        let trusted_dir = root.join("trusted");
+        create_trusted_dirs(&root, &untrusted_dir);
+        create_trusted_dirs(&root, &trusted_dir);
+        write_executable(&untrusted_dir.join("sudo"), "#!/bin/sh\nexit 0\n");
+        write_executable(&trusted_dir.join("sudo"), "#!/bin/sh\nexit 0\n");
+        fs::set_permissions(&untrusted_dir, fs::Permissions::from_mode(0o775))
+            .expect("make untrusted/ group-writable");
+        let trust = StarterTrust {
+            root: root.clone(),
+            owner_uid: nix::unistd::getuid().as_raw(),
+        };
+        let missing = root.join("missing").join("sudo");
+
+        let found = first_trusted_executable(
+            &[
+                missing.clone(),
+                untrusted_dir.join("sudo"),
+                trusted_dir.join("sudo"),
+            ],
+            &trust,
+        )
+        .expect("the trusted candidate is found");
+        assert_eq!(
+            found,
+            trusted_dir.join("sudo").canonicalize().expect("canonical sudo")
+        );
+
+        let reason = first_trusted_executable(&[missing, untrusted_dir.join("sudo")], &trust)
+            .expect_err("no candidate is trusted");
+        assert!(
+            reason.contains("is trusted") && reason.contains("writable by its group"),
+            "{reason}"
+        );
+    }
+
+    /// The real controller's start runs exactly `sudo -n -- <starter> start`
+    /// from `/`, the command the starter's sudoers rule grants. Shown with a
+    /// stand-in `sudo` that records its working directory and arguments, so
+    /// no real sudo runs.
+    ///
+    /// Falsifying mutation: drop `-n` (a password prompt could stall a
+    /// launch), drop `--`, change the argument, or leave the working
+    /// directory at the caller's (a checkout).
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_starter_runs_as_sudo_n_starter_start_from_the_filesystem_root() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let record = temp.path().join("sudo-invocation");
+        let fake_sudo = temp.path().join("sudo");
+        write_executable(
+            &fake_sudo,
+            &format!(
+                "#!/bin/sh\n{{ pwd -P; for arg in \"$@\"; \
+                 do printf '%s\\n' \"$arg\"; done; }} > '{}'\n",
+                record.display()
+            ),
+        );
+        let starter = Path::new("/usr/local/libexec/agent-harbor/iteration-x/ah-iteration-daemon");
+
+        let output = run_starter_with_sudo(&fake_sudo, starter).expect("run the stand-in sudo");
+        assert_eq!(output.status, Some(0), "{output:?}");
+        assert_eq!(
+            fs::read_to_string(&record).expect("read the recorded invocation"),
+            format!("/\n-n\n--\n{}\nstart\n", starter.display())
         );
     }
 
@@ -3712,10 +4776,12 @@ mod tests {
         let outcome = ensure_privileged_snapshot_daemon_with_controller(
             FsSnapshotsType::Git,
             WorkingCopyMode::Isolated,
-            None,
-            None,
-            true,
-            || panic!("sudo preflight should not run for Git workspaces"),
+            &test_start_context(
+                Path::new("/nonexistent-workspace"),
+                Path::new("/nonexistent-root"),
+                true,
+                true,
+            ),
             &mut controller,
         )
         .expect("Git workspaces should not require the privileged daemon");
@@ -3743,10 +4809,12 @@ mod tests {
         let outcome = ensure_privileged_snapshot_daemon_with_controller(
             FsSnapshotsType::Zfs,
             WorkingCopyMode::InPlace,
-            None,
-            None,
-            true,
-            || panic!("sudo preflight should not run for in-place workspaces"),
+            &test_start_context(
+                Path::new("/nonexistent-workspace"),
+                Path::new("/nonexistent-root"),
+                true,
+                true,
+            ),
             &mut controller,
         )
         .expect("in-place ZFS workspace prep should not require the privileged daemon");
@@ -3764,70 +4832,86 @@ mod tests {
         );
     }
 
+    /// Outside dev mode the daemon is the installed system service, which
+    /// `ah` reports and never starts, with or without the dev opt-in.
     #[cfg(unix)]
     #[test]
     #[serial_test::parallel(env)]
-    fn zfs_daemon_autostart_disabled_reports_setup_path() {
-        let log_path = create_test_log("zfs-daemon-autostart-disabled-reports-setup-path");
-        let mut controller =
-            FakeSnapshotDaemonController::new([Err("connection refused".to_string())]);
-
-        let err = ensure_privileged_snapshot_daemon_with_controller(
-            FsSnapshotsType::Zfs,
-            WorkingCopyMode::CowOverlay,
-            Some(PathBuf::from(
-                "/agent-harbor/scripts/start-ah-fs-snapshots-daemon.sh",
-            )),
-            None,
-            false,
-            || panic!("sudo preflight should not run when autostart is disabled"),
-            &mut controller,
-        )
-        .expect_err("disabled autostart should fail before provider prep");
-        let message = format!("{err:#}");
-
-        assert!(
-            message.contains(FS_SNAPSHOTS_DAEMON_AUTOSTART_ENV)
-                && message.contains("just start-ah-fs-snapshots-daemon"),
-            "disabled autostart error should explain setup path: {message}; log={}",
-            log_path.display()
+    fn missing_production_daemon_is_reported_with_the_command_that_enables_it() {
+        let log_path = create_test_log(
+            "missing-production-daemon-is-reported-with-the-command-that-enables-it",
         );
-        assert!(
-            controller.starts.is_empty(),
-            "disabled autostart must not invoke daemon startup; log={}",
-            log_path.display()
-        );
+        for dev_autostart in [false, true] {
+            let mut controller =
+                FakeSnapshotDaemonController::new([Err("connection refused".to_string())]);
+
+            let err = ensure_privileged_snapshot_daemon_with_controller(
+                FsSnapshotsType::Zfs,
+                WorkingCopyMode::CowOverlay,
+                &test_start_context(
+                    Path::new("/nonexistent-workspace"),
+                    Path::new("/nonexistent-root"),
+                    false,
+                    dev_autostart,
+                ),
+                &mut controller,
+            )
+            .expect_err("a missing production daemon should fail before provider prep");
+            let message = format!("{err:#}");
+
+            assert!(
+                message.contains(ENABLE_SYSTEM_SNAPSHOTS_DAEMON_COMMAND)
+                    && message.contains("system service")
+                    && message.contains("/run/user/1000/agentharborfsd/ah-fs-snapshots-daemon"),
+                "the error should name the socket and how to enable the service: {message}; log={}",
+                log_path.display()
+            );
+            assert_eq!(
+                message.contains(FS_SNAPSHOTS_DAEMON_DEV_AUTOSTART_ENV),
+                dev_autostart,
+                "the opt-in is mentioned exactly when it is set and ignored: {message}; log={}",
+                log_path.display()
+            );
+            assert!(
+                controller.starts.is_empty(),
+                "the production daemon is never started by `ah`; log={}",
+                log_path.display()
+            );
+        }
     }
 
+    /// In dev mode without the opt-in nothing is started, and the error says
+    /// both ways to get the test daemon up.
     #[cfg(unix)]
     #[test]
     #[serial_test::parallel(env)]
-    fn zfs_daemon_autostart_missing_script_reports_manual_setup() {
-        let log_path = create_test_log("zfs-daemon-autostart-missing-script-reports-manual-setup");
+    fn dev_daemon_without_the_opt_in_reports_both_setup_paths() {
+        let log_path = create_test_log("dev-daemon-without-the-opt-in-reports-both-setup-paths");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("trusted-root");
+        install_fake_starter(&root, "#!/bin/sh\nexit 0\n");
         let mut controller =
             FakeSnapshotDaemonController::new([Err("connection refused".to_string())]);
 
         let err = ensure_privileged_snapshot_daemon_with_controller(
             FsSnapshotsType::Zfs,
             WorkingCopyMode::CowOverlay,
-            None,
-            None,
-            true,
-            || Ok(()),
+            &test_start_context(Path::new("/nonexistent-workspace"), &root, true, false),
             &mut controller,
         )
-        .expect_err("missing startup script should produce a setup error");
+        .expect_err("without the opt-in nothing is started");
         let message = format!("{err:#}");
 
         assert!(
-            message.contains(FS_SNAPSHOTS_DAEMON_START_SCRIPT)
-                && message.contains("system service"),
-            "missing script error should explain manual/system-service setup: {message}; log={}",
+            message.contains(FS_SNAPSHOTS_DAEMON_DEV_AUTOSTART_ENV)
+                && message.contains("just start-ah-fs-snapshots-daemon")
+                && message.contains(INSTALL_TEST_DAEMON_STARTER_COMMAND),
+            "the error should explain both setup paths: {message}; log={}",
             log_path.display()
         );
         assert!(
             controller.starts.is_empty(),
-            "missing script must not invoke daemon startup; log={}",
+            "without the opt-in nothing is started, installed starter or not; log={}",
             log_path.display()
         );
     }
@@ -3845,10 +4929,12 @@ mod tests {
         let err = ensure_privileged_snapshot_daemon_with_controller(
             FsSnapshotsType::Zfs,
             WorkingCopyMode::Isolated,
-            None,
-            None,
-            true,
-            || panic!("sudo preflight must not run when the socket is merely inaccessible"),
+            &test_start_context(
+                Path::new("/nonexistent-workspace"),
+                Path::new("/nonexistent-root"),
+                true,
+                true,
+            ),
             &mut controller,
         )
         .expect_err("an inaccessible socket must fail");
@@ -3859,8 +4945,9 @@ mod tests {
             "the access diagnosis must be the error: {message}"
         );
         assert!(
-            !message.contains("could not locate"),
-            "a missing start script is not the cause and must not be blamed: {message}"
+            !message.contains(INSTALL_TEST_DAEMON_STARTER_COMMAND)
+                && !message.contains(ENABLE_SYSTEM_SNAPSHOTS_DAEMON_COMMAND),
+            "a missing daemon is not the cause and no install remedy may be offered: {message}"
         );
         assert!(controller.starts.is_empty());
     }
@@ -3875,17 +4962,19 @@ mod tests {
         let err = ensure_privileged_snapshot_daemon_with_controller(
             FsSnapshotsType::Zfs,
             WorkingCopyMode::Isolated,
-            None,
-            None,
-            true,
-            || Ok(()),
+            &test_start_context(
+                Path::new("/nonexistent-workspace"),
+                Path::new("/nonexistent-root"),
+                true,
+                true,
+            ),
             &mut controller,
         )
-        .expect_err("no start script and no daemon must fail");
+        .expect_err("no installed starter and no daemon must fail");
         let message = format!("{err:#}");
 
         assert!(
-            message.contains("connection refused") && message.contains("could not locate"),
+            message.contains("connection refused") && message.contains("no starter is installed"),
             "the error must say why the daemon was unreachable: {message}"
         );
     }
@@ -3958,14 +5047,18 @@ mod tests {
     fn access_diagnosis_names_the_socket_override() {
         let mut controller = FakeSnapshotDaemonController::new([Err("denied".to_string())]);
         controller.access_denied = Some("this process may not access its socket /x/sock".into());
+        let mut context = test_start_context(
+            Path::new("/nonexistent-workspace"),
+            Path::new("/nonexistent-root"),
+            true,
+            true,
+        );
+        context.socket_override = Some("/x/sock".to_string());
 
         let err = ensure_privileged_snapshot_daemon_with_controller(
             FsSnapshotsType::Zfs,
             WorkingCopyMode::Isolated,
-            None,
-            Some("/x/sock".to_string()),
-            true,
-            || Ok(()),
+            &context,
             &mut controller,
         )
         .expect_err("an inaccessible override socket must fail");
@@ -4018,18 +5111,19 @@ mod tests {
     fn zfs_daemon_socket_override_failure_does_not_start_default_daemon() {
         let log_path =
             create_test_log("zfs-daemon-socket-override-failure-does-not-start-default-daemon");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("trusted-root");
+        install_fake_starter(&root, "#!/bin/sh\nexit 0\n");
         let mut controller =
             FakeSnapshotDaemonController::new([Err("connection refused".to_string())]);
+        let mut context =
+            test_start_context(Path::new("/nonexistent-workspace"), &root, true, true);
+        context.socket_override = Some("/tmp/missing-ah-fs-snapshots-daemon.sock".to_string());
 
         let err = ensure_privileged_snapshot_daemon_with_controller(
             FsSnapshotsType::Zfs,
             WorkingCopyMode::CowOverlay,
-            Some(PathBuf::from(
-                "/agent-harbor/scripts/start-ah-fs-snapshots-daemon.sh",
-            )),
-            Some("/tmp/missing-ah-fs-snapshots-daemon.sock".to_string()),
-            true,
-            || panic!("sudo preflight should not run for an unreachable explicit socket"),
+            &context,
             &mut controller,
         )
         .expect_err("bad socket override should fail before default daemon startup");
@@ -4054,6 +5148,10 @@ mod tests {
     #[serial_test::parallel(env)]
     fn snapshot_daemon_start_failure_includes_startup_output() {
         let log_path = create_test_log("snapshot-daemon-start-failure-includes-startup-output");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("trusted-root");
+        install_fake_starter(&root, "#!/bin/sh\nexit 42\n");
+        let workspace = plain_checkout(temp.path(), "workspace");
         let mut controller = FakeSnapshotDaemonController::new([
             Err("socket missing".to_string()),
             Err("still missing".to_string()),
@@ -4067,12 +5165,7 @@ mod tests {
         let err = ensure_privileged_snapshot_daemon_with_controller(
             FsSnapshotsType::Zfs,
             WorkingCopyMode::Isolated,
-            Some(PathBuf::from(
-                "/agent-harbor/scripts/start-ah-fs-snapshots-daemon.sh",
-            )),
-            None,
-            true,
-            || Ok(()),
+            &test_start_context(&workspace, &root, true, true),
             &mut controller,
         )
         .expect_err("failed startup should report command output");

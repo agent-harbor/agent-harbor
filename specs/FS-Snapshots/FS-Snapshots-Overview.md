@@ -739,16 +739,75 @@ hook) fails when a dev environment sets it or a test entry point does not.
 **A missing production daemon is reported, never replaced by the test daemon**
 (operator decision, 2026-11-23,
 [issue](../../issues/2026-11-17-ah-autostarts-the-snapshots-daemon-with-the-checkouts-test-daemon-script.org)).
-When a workspace needs the privileged snapshots daemon and its ping fails, `ah`
-does not look for or run `scripts/start-ah-fs-snapshots-daemon.sh` (the
-checkout's test-daemon script), outside the test harness and whatever
-`AH_FS_SNAPSHOTS_DAEMON_AUTOSTART` says. It fails the launch with a message that
-names the missing production daemon, the socket it tried and how to enable the
-`ah-fs-snapshots-daemon` system service. The test harness keeps starting its own
-test daemon through the test entry points above. A host whose daemon is down (for
+When a workspace needs the privileged snapshots daemon and its ping fails
+outside dev mode, `ah` starts nothing. It fails the launch with a message that
+names the missing production daemon, the socket it tried and the command that
+enables the installed service:
+`sudo systemctl enable --now ah-fs-snapshots-daemon.socket` (the native
+packages), `sudo ah-fs-snapshots-daemon install` (macOS), or the
+`services.agent-harbor` module (NixOS). A host whose daemon is down (for
 example after a reboot) therefore refuses snapshot-backed launches until the
 daemon is started, instead of silently working on a daemon that allows only the
 test dataset.
+
+**`ah` never runs a daemon start script from a repository checkout**
+([issue](../../issues/2026-12-10-ah-runs-the-snapshots-daemon-start-script-of-the-workspace-repository-outside-the-sandbox.org)).
+Not the workspace's `scripts/start-ah-fs-snapshots-daemon.sh`, not the one
+beside the `ah` binary's build directory, and not any other file of any
+checkout. The repository `ah` works in is not trusted, and a daemon start runs
+outside the sandbox, as the operator and, through sudo, as root: a repository
+shaped like Agent Harbor would otherwise have its own script run whenever `ah`
+needed the daemon in it. Earlier versions of `ah` did exactly that, on by default
+(`AH_FS_SNAPSHOTS_DAEMON_AUTOSTART`, now retired and ignored).
+
+The one start `ah` performs is of the per-worktree **test** daemon, in dev mode
+only, and only on an explicit opt-in:
+
+- **Opt-in.** `AH_FS_SNAPSHOTS_DAEMON_DEV_AUTOSTART=1` (or `true`). Unset, a
+  failed ping of the test daemon's socket fails the launch with both remedies:
+  `just start-ah-fs-snapshots-daemon` in the Agent Harbor checkout, or the
+  opt-in with the installed starter below. The opt-in is ignored, and the
+  message says so, outside dev mode: it never starts anything in place of the
+  production daemon.
+- **The only starter.** The root-owned wrapper
+  `/usr/local/libexec/agent-harbor/iteration-<workspace-id>/ah-iteration-daemon`,
+  where `<workspace-id>` is the identifier in the test daemon's socket path
+  (`/run/user/<uid>/agentharborfsd/<workspace-id>/ah-fs-snapshots-daemon`).
+  `just enable-agent-iteration-on-daemon` installs it, with root-owned copies of the
+  lifecycle scripts and daemon binaries and a sudoers drop-in naming exactly
+  `<wrapper> start`. `ah` runs `sudo -n <wrapper> start`, with a root-owned
+  `sudo` from fixed system locations (never `PATH`), from `/`. The layout is one
+  constant in `crates/ah-cli/src/agent/workspace.rs`
+  (`INSTALLED_TEST_DAEMON_STARTER`, read only by `installed_test_daemon_starter`),
+  so a change of the installer's layout changes that constant and this paragraph.
+- **What `ah` checks before running it.** `ah` resolves the wrapper's path one
+  component at a time from `/`, reading each entry before following it, and
+  every entry it passes must be owned by uid 0: each directory (`/` included,
+  and every directory a symlink leads through), each symlink, and the file.
+  Each directory and the file must be writable by neither group nor others, so
+  a symlink in a directory someone else may write is refused, wherever it
+  points (as `scripts/lib/root-owned-install.sh` refuses it for the sudoers
+  installs). The path must end at a regular executable file outside the
+  workspace's repository and outside every checkout (no directory above it
+  holds `.git`). `ah` runs the resolved path. The `sudo` it uses passes the
+  same checks. A
+  missing or refused wrapper fails the launch with the reason and the install
+  command, `just enable-agent-iteration-on-daemon`, run in the Agent Harbor
+  checkout whose daemon is under test.
+
+The test harness does not depend on this start. Its entry points only select
+the test daemon; it is started beforehand, with
+`just start-ah-fs-snapshots-daemon` (or the workspace prerequisite
+`just clean-restart-ah-fs-snapshots-daemon` in `.agents/config.toml`). The tests
+that drive real ZFS pin its socket (`AH_FS_SNAPSHOTS_DAEMON_SOCKET`), and for a
+pinned socket a failed ping is always reported, never followed by a start.
+
+> **Lands together with, or after, the sudoers rework.** The starter is the one
+> the reworked `just enable-agent-iteration-on-daemon` installs
+> ([issue](../../issues/2026-11-30-the-daemon-development-sudoers-rule-grants-passwordless-root-through-a-binary-path-the-developers-own-build-writes.org)).
+> The recipe before that rework installs no such wrapper, so without it the
+> opt-in finds no starter and refuses. Should the rework settle on another
+> install layout, `INSTALLED_TEST_DAEMON_STARTER` and this section follow it.
 
 A `release` build resolves these paths as if `AH_DEV_MODE` were unset
 ([Local-State-Channels.md § Build channels](../Local-State-Channels.md#build-channels)):
