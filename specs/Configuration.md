@@ -1987,6 +1987,8 @@ provision-wait = "60s"
 clones-dir = "~/.local/state/agent-harbor/cloud-clones"
 headroom-floor = 0.05
 session-share = 0.003
+drain-horizon = "24h"
+max-running-per-account = 4
 environment = "ah-cloud"
 
 [cloud.accounts.zk-example-com]   # one account the launcher may use (CLD-M3)
@@ -1994,6 +1996,8 @@ claude-config-dir = "~/.local/state/agent-harbor/cloud-accounts/zk-example-com"
 limits-account = "claude:zk-example-com"
 headroom-floor = 0.1
 session-share = 0.004
+max-running = 6
+browser-profile = "lim-claude-profile_1"
 ```
 
 The whole `[cloud]` section is read from the user configuration only: a
@@ -2062,6 +2066,12 @@ repository may be allowed to run.
   from 0 to 1 (defaults `0.05` and `0.003`): the headroom a usage window
   keeps, and the share of the weekly window one session is expected to use
   before the launcher calibrates it per account.
+- `cloud.launch.drain-horizon`: a duration (default `24h`): an account
+  holding a banked reset that expires within it is drained first, soonest
+  expiry first, and into its limit (CLD-AREQ10, CLD-AREQ17).
+- `cloud.launch.max-running-per-account`: a positive integer (default 4):
+  the most sessions one account runs at once, so that several accounts
+  drain together.
 - `cloud.launch.environment`: the cloud environment a launched session runs
   in: an environment id (`env_…`) or the name of exactly one of the
   account's environments (`ah-cloud`), resolved per account through its
@@ -2071,9 +2081,12 @@ repository may be allowed to run.
   (lower-case letters, digits, `.`, `_`, `-`): `claude-config-dir` (its own
   Claude config dir; default `<state dir>/cloud-accounts/<label>`,
   never `~/.claude`), `limits-account` (its `ah account-limits` id,
-  `claude:<name>`, a second source of usage readings), and `headroom-floor`
-  `session-share` and `environment` overriding the `[cloud.launch]` values
-  for it. See
+  `claude:<name>`, a second source of usage readings and where its banked
+  resets are recorded), and `headroom-floor`, `session-share`, `max-running`
+  and `environment` overriding the `[cloud.launch]` values for it, and
+  `browser-profile`: its Agent Harbor browser profile signed in to
+  claude.ai, the web session `ah cloud resets` reads its banked resets and
+  claims them through (CLD-AREQ12, CLD-AREQ17). See
   [Claude-Code-Web.md § Design: preflight, launcher and depletion policy](3rd-Party-Agents/Claude-Code-Web.md#design-preflight-launcher-and-depletion-policy-cld-m3).
 
 ### `[bundles.<name>]` Sections

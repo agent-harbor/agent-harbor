@@ -67,6 +67,17 @@
     the caller's real identity, so which identity a session gets depends on
     what an agent happened to write into its managed home earlier.
 
+  Also observed on 2026-12-11 (m1-mini, the CLD-M13 live check by
+  cloud-accounts@cloud-mgr, agent-harbor =cld-acp= @ efd851e000): =ah acp
+  client= started =ah acp agent claude-web= as its agent, and the launcher it
+  runs could not clone the private canary repository (=could not read
+  Username=), because the adapter's environment had no =gh= credential helper.
+  The check passed only with =GIT_CONFIG_COUNT=/=GIT_CONFIG_KEY_0=/
+  =GIT_CONFIG_VALUE_0= (the =gh auth git-credential= helper) and
+  =GH_CONFIG_DIR= added to =--acp-agent-cmd=. A provider-session adapter
+  needs the caller's git credentials for exactly this (Claude-Code-Web.md §
+  "The canary", § "Design: cloud sessions as an ACP agent (CLD-M13)").
+
 * Expected
 
   Not decided by the spec. Two documents point in opposite directions:

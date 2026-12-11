@@ -1,0 +1,47 @@
+#+TITLE: The account-limits browser collector reads nothing on a host whose Agent Harbor app predates durable browser instances
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: m1-mini, Agent Harbor.app 0.6.22-dev (release channel), 2026-12-11; agent-harbor @ b3054f7e67 for the code
+  :area: crates/ah-cli/src/daemon/browser_page_collector.rs (=AhBrowserRunner::capture=, =run_script=)
+  :spec: =specs/Account-Limits-Dashboard.md= § Collectors, "Rank 4: browser pages"
+  :kind: defect
+  :severity: medium
+  :source: cld-resets@cloud-mgr (CLD-M10/M11 live check on m1-mini), 2026-12-11
+  :END:
+
+* Observed
+  =AhBrowserRunner::run_script= (which =capture= calls) runs a page script in two steps:
+  =ah browser instance new --profile P --name ah-limits-<uuid> --idle-timeout 180 --json=,
+  then =ah browser run-script --instance ah-limits-<uuid> --profile P --service S --timeout 60
+  --json=.
+
+  On m1-mini (2026-12-11, cloud-accounts@cloud-mgr, profile =lim-claude-profile_24=), the
+  installed Electron automation host predates durable browser instances. =instance new= exits 0
+  and prints an instance record, with this warning: "the Electron automation host at
+  /Applications/Agent Harbor.app/Contents/MacOS/Agent Harbor predates durable browser instances
+  (it would close the page after its session timeout); each command starts its own Electron
+  instead". The following =run-script --instance ah-limits-diag= then exits 69, prints nothing on
+  stdout, and writes "Browser instance not found: ah-limits-diag" to stderr. The runner discards
+  stderr, so the collector saw an unreadable envelope (=Failed("envelope")=) on every capture. The
+  one-step form (=run-script --profile P= with no =--instance=) works on the same host. It was run
+  twice by hand, and both runs answered the envelope with the payload.
+
+  Since agent-harbor =cld-resets= (CLD-M11 follow-up), =run_script= names this case
+  =Failed("instance_not_found")= (exit 69 with an empty stdout). =run_script_with_fallback= reruns
+  the script once in the one-step form. Only =ah cloud resets= uses it, and =capture= still
+  answers the error, now reported as =transport("instance_not_found")=.
+
+* Expected
+  Not specified. Proposed: the browser collector reads a page on every host the Agent Harbor app
+  supports, durable instances or not. When the named instance is not kept, =capture= falls back
+  once to the one-step form through =run_script_with_fallback=. That is safe, since the script never
+  ran, and the capture is read-only anyway. The collector's health then records which form ran.
+
+* Suggested direction
+  Switch =capture= to =AhBrowserRunner::run_script_with_fallback= and record its =ScriptForm=,
+  with a test on the fake =ah= of
+  =a_page_script_falls_back_to_the_one_step_form_when_the_instance_is_gone=. Updating the
+  Agent Harbor app on such hosts also removes the cause; that is the operator's decision.

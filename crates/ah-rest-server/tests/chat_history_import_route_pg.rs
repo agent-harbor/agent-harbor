@@ -73,3 +73,8 @@ async fn chat_import_route_accepts_a_bundle_over_two_mib() {
 async fn chat_import_route_keeps_500_for_a_store_failure() {
     on_postgres(chat_import::keeps_500_for_a_store_failure).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chat_import_route_records_the_uploader() {
+    on_postgres(chat_import::records_the_uploader).await;
+}

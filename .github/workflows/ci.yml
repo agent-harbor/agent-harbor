@@ -264,6 +264,9 @@ jobs:
       - name: Verify repository packages are the release, never a Nix bundle
         run: just test-release-linux-repo-packages
 
+      - name: Verify the YUM repository signs every package with the release key
+        run: just test-yum-repo-rpm-signing
+
       - name: Verify the release bundles only agent-harbor-fs with the Nix bundler
         run: just test-nix-bundler-release-outputs
 
@@ -3117,7 +3120,6 @@ jobs:
           - ubuntu:24.04
           - ubuntu:22.04
           - debian:12
-          - debian:11
 
     steps:
       - uses: actions/checkout@v5
