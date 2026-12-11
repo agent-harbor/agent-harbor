@@ -1,0 +1,85 @@
+#+TITLE: The macOS release job does not check that the notarization was Accepted, though Packaging.md says the release workflow does
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 421bab188b
+  :area: =.github/workflows/release.yml= (=build-macos= notarization and staple steps), =scripts/fleet_sign_macos.py= (=notarize=)
+  :spec: =specs/Packaging.md= § Nix-Built macOS App → Signing, step 4
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-7, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The release job submits the DMG and waits. It then prints the history and
+  staples. Nothing reads the submission's status
+  (.github/workflows/release.yml:1489-1503@421bab188):
+
+  #+begin_example
+  /usr/bin/xcrun notarytool submit "$DMG" \
+      "${NOTARY_ARGS[@]}" \
+      --wait --timeout 20m
+  ...
+  /usr/bin/xcrun notarytool history "${NOTARY_ARGS[@]}" 2>&1 | head -30 || true
+  ...
+  /usr/bin/xcrun stapler staple "${{ env.DMG_FILENAME }}"
+  #+end_example
+
+  The fleet signing workflow does check the status
+  (scripts/fleet_sign_macos.py:679: =if status != "Accepted":=). So the
+  release is the workflow without the check, which is the opposite of what
+  the spec says.
+
+  If a submission ends =Invalid=, the job only fails later, at =stapler=
+  (no ticket) or at the Gatekeeper check. Apple's rejection log is never
+  fetched, so the failure names the wrong step.
+
+* Expected
+
+  specs/Packaging.md:2952-2954@421bab188:
+
+  #+begin_example
+  4. Submit and staple, as the release workflow does:
+     `xcrun notarytool submit --wait` with the App Store Connect key, a check
+     that the submission's status is `Accepted`, and `xcrun stapler staple`.
+  #+end_example
+
+* Evidence
+
+  Inferred from reading the specifications and the code at =agents=
+  421bab188b; nothing was built or run.
+
+  Read the "Notarize" step of =build-macos=: there is no =--output-format json=,
+  no status comparison and no =notarytool log=.
+
+* Suggested direction
+
+  Use =fleet_sign_macos.py notarize= (or its logic) in the release job too:
+  parse =notarytool submit --wait --output-format json=, fail on anything but
+  =Accepted=, and print =notarytool log <id>=. Otherwise reword the spec.
+
+* Related
+
+  - .github/workflows/fleet-pin-sign-macos.yml ("Notarize and staple")
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: the test idea recorded with
+  the finding, a workflow contract test (like
+  tests/macos_claude_code_acp_contract.py) that requires the release's
+  notarize step to compare the status with =Accepted=. Concretely, a Python
+  test that loads =.github/workflows/release.yml=, finds the =build-macos=
+  job's notarize step and asserts that it (or a script it calls) parses the
+  =notarytool submit --wait= result and fails on any status other than
+  =Accepted= before =stapler staple= runs. It fails today: the step has no
+  status comparison.
+
+  Control: the same assertion over =.github/workflows/fleet-pin-sign-macos.yml=,
+  whose notarization goes through =scripts/fleet_sign_macos.py notarize=
+  (=if status != "Accepted":=), passes today. In a run on a macOS
+  runner with a faked =xcrun notarytool= that reports =Invalid=, the release
+  step must fail at the notarize step and print the submission log, not
+  later at =stapler=. Exact string match on the status value.

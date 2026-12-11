@@ -1,0 +1,63 @@
+#+TITLE: Spec-Writing.md's own Refinement Prompt asks for the whole document back, and its Feedback Integration Prompt asks for change notes in the document, which its apply and voice rules forbid
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Spec-Writing.md (prompt texts); ah-lib/workflows/spec-refinement/apply-findings.md, crates/ah-cli/src/spec.rs (APPLY_AGENT_PROMPT)
+  :spec: =specs/Spec-Writing.md= "Refinement Prompt", "Feedback Integration Prompt" vs "The refinement loop", "The gutting floor", "Design-as-planned voice (and why)"
+  :severity: low
+  :kind: contradiction
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  The code follows the methodology side. The apply prompts tell the agent to edit
+  in place and never re-emit: ah-lib/workflows/spec-refinement/apply-findings.md:6-11@56b0a9b1b7
+  ("This is an *EDIT* task, not a rewrite task ... Do NOT rewrite, reflow, or
+  re-emit a whole" document) and =APPLY_AGENT_PROMPT=
+  (crates/ah-cli/src/spec.rs:3619-3644@56b0a9b1b7, "This is an EDIT task, not a
+  rewrite task"). No feedback-integration prompt exists in code.
+
+* Expected
+  The spec contradicts itself:
+
+  - "Refinement Prompt", specs/Spec-Writing.md:2295@56b0a9b1b7: "Provide the
+    complete updated document in *design-as-planned voice*".
+    Versus "The refinement loop", :674-676: "Fold genuinely-new findings into the
+    spec ... by EDITING the document rather than re-emitting it; a document that
+    comes back collapsed is refused by the gutting floor", and "The gutting
+    floor", :874: "The apply step EDITS the document in place. That is the real
+    protection against losing a specification to a round".
+  - "Feedback Integration Prompt", :2471 ("Note the change prominently") and
+    :2494 ("Add a note at the point of change:
+    =<!-- Updated per user feedback: {{SUMMARY}} -->="). Versus "Design-as-planned
+    voice", :866-867: "What changed and why belongs in the commit message / an
+    external refinement log, never in the specification text."
+
+  The section presents these as "the exact prompts used at each stage" (:1495).
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Reading only: compare the quoted lines. A reader implementing the Refinement
+  Prompt as written re-creates the whole-document regeneration that the gutting
+  floor section records as the cause of a 2580-line deletion (:903-909).
+
+* Related
+  - issues/2026-12-11-ah-spec-new-generates-one-or-three-documents-not-the-tier-1-suite-and-never-writes-the-milestone-file.org
+    (the stage prompts are not the templates in use).
+  - Searched issues/ for "Refinement Prompt", "re-emit", "Updated per user
+    feedback": none.
+
+* Confirmation
+  Not yet confirmed. A doc check over =specs/Spec-Writing.md=: assert that
+  the "Refinement Prompt" text does not contain "Provide the complete updated
+  document" and the "Feedback Integration Prompt" does not ask for an
+  =<!-- Updated per user feedback= note in the document, since :674-676, :874
+  and :866-867 forbid both; it fails today at :2295, :2471 and :2494.
+  Control: the same check run over the prompts the code uses
+  (=ah-lib/workflows/spec-refinement/apply-findings.md= and
+  =APPLY_AGENT_PROMPT= in =crates/ah-cli/src/spec.rs=) passes, since both say
+  "This is an EDIT task, not a rewrite task".

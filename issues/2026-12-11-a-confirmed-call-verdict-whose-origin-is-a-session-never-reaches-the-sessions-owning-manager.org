@@ -1,0 +1,106 @@
+#+TITLE: A confirmed call verdict whose origin is a session never reaches the session's owning manager; the hub only keeps it in the call record
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b7b7b366b
+  :area: crates/ah-rest-server/src/handlers/voice_engine_calls.rs (=answer_verdict=, =relay_confirmed=); crates/ah-rest-server/src/handlers/voice_rings.rs (=origin_checked=)
+  :spec: specs/Voice-Channel.md § The Prepared Call ("How it ends", the verdict); specs/REST-Service/API.md § Voice Input, TTS, and Calls (=POST /api/v1/voice/calls/{callId}/verdicts/{n}=)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  A call request or urgent call may name its origin as a session:
+  =origin_checked= accepts ={ "session": "<id>" }= and keeps the id as given,
+  without looking the session up ("A session origin is taken as named",
+  =voice_rings.rs:167-195@b7b7b366b=).
+
+  When the user confirms the call's verdict, =answer_verdict= calls
+  =relay_confirmed= once (=voice_engine_calls.rs:234-237@b7b7b366b=). For a
+  conversation origin it posts a Manager turn. For a session origin it only
+  logs (=voice_engine_calls.rs:284-286@b7b7b366b=):
+
+  #+begin_example
+  Some(CallOrigin::Session(session)) => {
+      tracing::info!(call_id = %call.call_id, %session, "a confirmed verdict for a session origin is kept in the call's record; the hub does not deliver it to the session's owning manager yet");
+  }
+  #+end_example
+
+  The confirm still answers 200 with the verdict =confirmed=, and the
+  =call_verdict= inbox item leaves the inbox, so the user is told the decision
+  is settled while nothing reaches the session or its manager. No milestone
+  lists the session delivery: VCP-M1e's deliverable names only the
+  conversation post
+  (=milestones/2026-11-27-Voice-Calls-In-Product.milestones.org=, VCP-M1e), and
+  the only test with a session origin checks that the call is created
+  (=tests/voice_engine_bridge.rs:1188-1190@b7b7b366b=).
+
+  The session is dropped before the confirm too: the =call_verdict= inbox item
+  of such a call names no session (=ItemContext { session: None, … }=,
+  =inbox.rs:2030-2031@b7b7b366b=), though
+  =specs/Inbox-Prioritization.md:210-211@b7b7b366b= says the item carries
+  =session= "when a session raised the call".
+
+* Expected
+
+  =specs/Voice-Channel.md:166-171@b7b7b366b=: "by default, the user confirms the
+  verdict, and only then does the Manager relay the decision to the
+  conversation or session that raised the call, through its owning manager
+  when there is one. A call request or urgent call names that conversation or
+  session as its *origin*; on the user's confirm the hub posts the verdict
+  into the origin conversation as a Manager turn, or hands it to the origin
+  session's owning manager, and closes the call's notification. A call raised
+  with no origin keeps its confirmed verdict in its record only". Approved
+  2026-12-05.
+
+  =specs/REST-Service/API.md:7532@b7b7b366b=: "The Manager relays a confirmed
+  verdict …: to the call's =origin=, as a Manager turn in an origin
+  conversation, or to an origin session's owning manager; with no origin it
+  stays in the call's record."
+
+  So keeping it in the record only is the rule for a call with no origin, not
+  for a session origin. Until the delivery exists, the confirm should at
+  least not look like a relay: refuse a session origin at publication, or
+  report on the confirm that the verdict was not delivered.
+
+* Evidence
+
+  Found by reading code at b7b7b366b; nothing was built or run.
+
+  - Code read: =handlers/voice_rings.rs:160-197=,
+    =handlers/voice_engine_calls.rs:222-290=, =voice_engine.rs:373-425=
+    (=answer_verdict=).
+  - =rg -n 'owning manager' crates/ah-rest-server/src= finds only the log
+    line and doc comments.
+  - Searched =issues/= for "session origin", "origin session", "owning
+    manager" and the audit claim ledger: only a resolved record about the
+    inbox voice mode's relay command, which is a different path.
+  - Inferred from code, not measured.
+
+* Related
+
+  - issues/2026-11-26-the-inbox-voice-mode-relays-answers-through-fm-areq54-which-is-not-approved.org
+    (resolved; the inbox voice mode's relay)
+  - issues/2026-12-11-an-unconfirmed-call-verdict-leaves-the-inbox-and-can-no-longer-be-confirmed-once-the-hub-forgets-its-call.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction: publish an urgent call with =origin= ={ "session": "<a live
+  session's id>" }=, answer it, end it, and confirm its verdict: the session
+  and its owning manager receive nothing, and the hub log has "the hub does not
+  deliver it to the session's owning manager yet".
+
+  Test idea: beside =vcp_1e_a_confirmed_verdict_is_posted_to_its_origin_conversation=
+  in =crates/ah-rest-server/tests/voice_engine_bridge.rs=, a session-origin
+  call whose confirmed verdict reaches a scripted owning manager once, and a
+  discarded one that reaches nothing.
+
+  Control: the existing conversation-origin test already sees its confirmed
+  verdict posted as a Manager turn, so the scripted owning manager is the
+  only new piece.

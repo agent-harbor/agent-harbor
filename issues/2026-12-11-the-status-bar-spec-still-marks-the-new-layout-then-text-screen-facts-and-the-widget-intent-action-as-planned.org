@@ -1,0 +1,78 @@
+#+TITLE: The status bar spec still marks the new layout, the =then= text, screen facts, New conversation's gate and the widget intent action as planned, though they are built
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Session-Viewer-Status-Bar.md (crates/ah-tui/src/view/status_bar.rs StatusView::default_template_text, crates/ah-tui/src/status_widgets.rs)
+  :spec: =specs/Session-Viewer-Status-Bar.md= "SVSB-AREQ14", "SVSB-AREQ18", "SVSB-AREQ20", "Contributed widgets", "Implementation" (SVSB-AREQ14, SVSB-AREQ16, SVSB-AREQ18, SVSB-AREQ20)
+  :severity: low
+  :kind: contradiction
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  The code has every item the spec still calls planned:
+  - The 2026-12-02 layout and the =then= text:
+    =StatusView::default_template_text=
+    (=crates/ah-tui/src/view/status_bar.rs:281@56b0a9b1b7=) returns
+    ={leader:5} then {new:20} {help:40} …= with one ={spacer}=. The grammar
+    reads text between entries (=take_text=,
+    =crates/ah-config-types/src/status_bar_template.rs=). Step 1 of
+    narrowing shortens the text to =…= (=narrowing_steps=,
+    =status_bar.rs:1469@56b0a9b1b7=).
+  - The screen-facts record (SVSB-AREQ16):
+    =crates/ah-scenario-format/src/agent_question/screen_facts.rs= exists.
+    The live recorder, =ah session view= and the replay viewer call it
+    (=record.rs:4684=, =session_cmd.rs:4037=, =replay.rs:315=, all
+    @56b0a9b1b7).
+  - New conversation only under Agent Harbor's tmux (SVSB-AREQ18):
+    =session.set_multiplexer_is_agent_harbors(ah_mux::tmux::is_in_ah_tmux())=
+    (=crates/ah-tui/src/record.rs:4537@56b0a9b1b7=).
+  - The widget =intent= action: =StatusWidgetAction::Intent= parses the URL
+    and posts it (=crates/ah-tui/src/status_widgets.rs:264@56b0a9b1b7=).
+
+  =milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org= marks
+  M16 (line 1790), M17 (line 1896) and M9c (line 1189) =completed=.
+
+* Expected
+  Status notes that match the code. The spec still says:
+  - =specs/Session-Viewer-Status-Bar.md:352@56b0a9b1b7= (SVSB-AREQ14):
+    "the 2026-12-02 layout is ☐ planned (milestone M16 of the status-row
+    plan)".
+  - :575 (SVSB-AREQ18): "Design (☐ M16)".
+  - :614-615 (SVSB-AREQ20): "☐ Planned: milestone M17 of the status-row
+    plan."
+  - :1790-1795 (Contributed widgets): the =intent= action is "☐ not
+    implemented yet … Until it is built (the plan's M9c), a widget with
+    this action has none."
+  - :1929-1932 (Implementation): "☐ Planned (M16):
+    =crates/ah-scenario-format/src/agent_question/screen_facts.rs=".
+
+  The spec contradicts itself here. :60-67 calls SVSB-AREQ14 "implemented"
+  and lists SVSB-AREQ15 to SVSB-AREQ20 as decided. :1706-1707 says the
+  retired =tiers= / =drop-order= keys were "Implemented in milestone M16 of
+  the status-row plan (2026-12-03)".
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  - =issues/2026-11-20-the-session-viewer-status-bar-spec-lists-default-templates-and-indicator-forms-the-tui-no-longer-draws.org=
+    was about the opposite drift: the spec behind the code on the default
+    templates. It is not about these planned markers.
+  - Searched =issues/= at 56b0a9b1b7 for =Session-Viewer-Status-Bar= with
+    =planned=, =M16=, =M17= and =intent action=: none found.
+
+* Confirmation
+  Not yet confirmed. Run
+  =git show origin/agents:crates/ah-tui/src/view/status_bar.rs | sed -n 281,304p=
+  to see the =then= text in the templates. Run
+  =git grep -n "is_in_ah_tmux\|StatusWidgetAction::Intent" origin/agents -- crates/ah-tui/src=.
+  Then compare with the spec lines above. As a doc check: every "☐ planned"
+  marker in =specs/Session-Viewer-Status-Bar.md= whose named code exists
+  fails, which today hits lines 352, 575, 614-615, 1790-1795 and 1929-1932.
+  Control: the M16 marker at :1706-1707, already "Implemented", passes.

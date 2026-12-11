@@ -1,0 +1,137 @@
+#+TITLE: Configuration.md's [ui_broker] table pre-approves focus_task, which the UI broker spec forbids, and spells six of its keys differently
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 56b0a9b1b
+  :area: specs/Configuration.md, specs/UI-Introspection-and-Steering-Broker.md
+  :spec: specs/UI-Introspection-and-Steering-Broker.md § 1 (decision 1), § 3 (Disallowed 1), § 7; specs/Configuration.md § [ui_broker] Section
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  Two documents define the =[ui_broker]= section, and they disagree on the
+  default policy and on every key name but =mode=.
+
+  =specs/Configuration.md= § "[ui_broker] Section"
+  (=specs/Configuration.md:5900-5912@56b0a9b1b=) says it documents
+  =UIBrokerConfig= for the broker spec, and lists:
+
+  #+begin_example
+  | `ui_broker.allowed-roles`        | array   | ... | `["manager", "supervisor", "coordinator"]`                     |
+  | `ui_broker.allowed-actions`      | array   | Pre-approved steering actions that execute without dynamic approval prompts | `["focus_task", "open_file", "highlight_range", "show_toast"]` |
+  | `ui_broker.idle-threshold-secs`  | u64     | ... | 180 |
+  | `ui_broker.mask-external-paths`  | boolean | ... | true |
+  | `ui_broker.redact-window-titles` | boolean | ... | true |
+  | `ui_broker.allow-remote`         | boolean | ... | true |
+  | `ui_broker.prompt-timeout-secs`  | u64     | ... | 30 |
+  #+end_example
+
+  The broker spec's own schema (§ 7,
+  =specs/UI-Introspection-and-Steering-Broker.md:625-650@56b0a9b1b=) has:
+
+  #+begin_example
+  allowed_roles = ["manager", "supervisor", "coordinator"]
+  allowed_actions = ["reveal_file", "open_diff", "comment", "notify", "suggest_actions"]
+  auto_approve_actions = []
+  idle_threshold_seconds = 180
+  mask_external_paths = true
+  redact_window_titles = true
+  allow_remote_executors = true
+  #+end_example
+
+  The conflicts:
+
+  - The default =allowed-actions= in Configuration.md pre-approves
+    =focus_task=. The broker spec forbids that operation outright: "active
+    focus manipulation (=focus_task=, stealing keyboard focus, switching
+    active editor tabs) is strictly prohibited" (§ 1, line 40), and "Focus
+    Manipulation (=focus_task=, =steal_focus=): Agents MUST NOT switch the
+    active tab, steal keyboard focus, ..." (§ 3, line 346).
+  - =open_file=, =highlight_range= and =show_toast= are not in the broker's
+    operation list (§ 3 names =presence=, =reveal_file=, =open_diff=,
+    =comment= / =ask_code=, =question_get=, =notify=, =suggest_actions=).
+  - Six key names differ: =allowed-roles= / =allowed_roles=,
+    =allowed-actions= / =allowed_actions=, =idle-threshold-secs= /
+    =idle_threshold_seconds=, =mask-external-paths= / =mask_external_paths=,
+    =redact-window-titles= / =redact_window_titles=, =allow-remote= /
+    =allow_remote_executors=.
+  - =auto_approve_actions= (FES-AREQ6) exists only in the broker spec, and
+    =prompt-timeout-secs= only in Configuration.md.
+
+  History, from =git blame= of both ranges: both sections were written in
+  =f930956411b= (2026-10-06). The same day =d22dbc6f71f= rewrote the broker
+  spec around "focus manipulation is disallowed" and replaced the steering
+  vocabulary (=focus_task=, =open_file=, =highlight_range=, =show_toast=)
+  with =reveal_file=, =open_diff=, =comment=, =notify=; =70f37f41f69=
+  (2026-11-04) added =suggest_actions= and =auto_approve_actions=.
+  Configuration.md's table was not touched by either change, so it still
+  carries the pre-rewrite defaults.
+
+  No code reads the section yet: =UIBrokerConfig= is defined nowhere under
+  =crates/=, =specs/config.schema.expected.json= has no =ui_broker= key, and
+  the only =ui_broker= strings in code are tests that use =ui_broker.mode= as
+  an example key for scope pins (=crates/ah-cli/src/config_commands.rs=,
+  =crates/ah-cli/src/workspace_cmd.rs=, =crates/config-core/tests/cli_values.rs=).
+
+* Expected
+
+  One definition of the section. The broker spec owns the behaviour, and it
+  forbids =focus_task= in two places
+  (=specs/UI-Introspection-and-Steering-Broker.md:40@56b0a9b1b=, =:346=), so a
+  default that "execute[s] without dynamic approval prompts" cannot include it.
+  Configuration.md's section is the per-key table of the configuration spec,
+  and it names =UIBrokerConfig= as the type it documents, so an implementer
+  of =UIBrokerConfig= reading it would build key names the broker spec does
+  not use and a default that grants the one operation the broker spec
+  prohibits.
+
+* Evidence
+
+  Found by reading specifications at 56b0a9b1b; nothing was run.
+
+  - Read: =specs/Configuration.md:5898-5912=,
+    =specs/UI-Introspection-and-Steering-Broker.md:36-60=, =:319-349=,
+    =:622-650=; =git blame -L= over both ranges; =git show= of
+    =d22dbc6f71f~1= and =70f37f41f69~1= for the earlier =allowed_actions=
+    values.
+  - Searches: =rg 'UIBrokerConfig|UiBrokerConfig' crates/= (no hit);
+    =rg '"ui_broker' specs/config.schema.expected.json= (no hit);
+    =rg 'ui_broker' crates/= (only the scope-pin tests named above);
+    =rg -il 'ui_broker|focus_task|allowed-actions|UIBrokerConfig' issues/=
+    (no record of this).
+  - The broker's implementation milestones that would read the section (M1b
+    to M4 of =milestones/2026-10-05-UI-Introspection-and-Steering-Broker.milestones.org=)
+    are all =planned=, so nothing in use depends on either text today.
+
+* Suggested direction
+
+  Rewrite Configuration.md's table from the broker spec's § 7 (dropping
+  =focus_task=, =open_file=, =highlight_range=, =show_toast=, and adding
+  =auto-approve-actions=), in Configuration.md's kebab-case spelling, and make
+  § 7 use the same spelling or defer to the table. Decide whether
+  =prompt-timeout-secs= belongs to the broker and state it in both.
+
+* Related
+
+  - =specs/CLI/agent-ui.md= (the CLI that honours the same four modes)
+  - =milestones/2026-10-05-UI-Introspection-and-Steering-Broker.milestones.org= (M1b to M4, planned)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No test can show it yet: the conflict is between two texts, and the quotes
+  above are the observation.
+
+  Once =UIBrokerConfig= exists, a config test in the crate that defines it
+  should load the built-in defaults and assert that =allowed_actions= holds
+  none of the operations § 3 lists as disallowed (=focus_task=,
+  =steal_focus=), and that every key in the broker spec's § 7 block parses.
+  With Configuration.md's table as the source of the defaults, the first
+  assertion fails on =focus_task=. Control: with the broker spec's § 7 block
+  as the source, both assertions pass.

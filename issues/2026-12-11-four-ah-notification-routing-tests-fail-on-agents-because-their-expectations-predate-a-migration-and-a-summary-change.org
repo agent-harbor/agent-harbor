@@ -1,0 +1,86 @@
+#+TITLE: Four ah-notification-routing tests fail on agents, because their expectations predate a migration and a summary change
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 438d06f7ab (and its ancestor a8a0011f3f)
+  :area: crates/ah-notification-routing/tests/embedded_set.rs; crates/ah-notification-routing/tests/postgres_routes.rs; crates/ah-notification-routing/tests/agent_session_safety_prompt.rs
+  :kind: stale
+  :severity: medium
+  :source: landing gate of land/batch-agent-harbor-1, 2026-12-11
+  :END:
+
+* Observed
+
+  =just test-rust-package ah-notification-routing= fails four tests on
+  =agents=. The package's other 378 tests pass.
+
+  - Three Postgres migration tests still expect the routing set to end at
+    version 3:
+    - =embedded_set= =embedded_postgres_routing_migrations_match_tree=
+      asserts =NOTIFICATION_POSTGRES_EMBEDDED_SET.head_version == Some(3)=
+      (=tests/embedded_set.rs:126@438d06f7ab=), and gets =Some(4)=;
+    - =postgres_routes= =the_routing_schema_migrates_once_and_refuses_drift=
+      asserts 3 rows in =notification_routing_migrations= (=:273-276=), and
+      gets 4;
+    - =postgres_routes= =the_inbox_schema_refuses_drift= asserts
+      =max(version) == 3= (=:667=), and gets 4.
+
+    =pg-migrations/0004_notification_source_tokens.sql= reached =agents=
+    in 3d9e4b9e19 (2026-12-01, "Merge obs-m6-alert-digest-impl"). The three
+    assertions were not updated.
+  - =agent_session_safety_prompt=
+    =test_a_parked_safety_prompt_lands_as_one_substrate_line= expects the
+    parked event's summary to contain "the session does not run in a
+    sandbox". The summary the code writes reads "Agent Harbor did not answer
+    the rm removal confirmation because the session's writes are not known
+    to be confined to its own branch/overlay filesystem, …"
+    (=src/agent_session_safety_prompt.rs=,
+    =crates/ah-recorder/src/safety_prompt_gate.rs=). That wording reached
+    =agents= in bbe5c98897 (2026-11-22). The test's expectation is the
+    older one.
+
+  Every branch that runs this package's tests against =agents= inherits the
+  four failures. The landing of =land/batch-agent-harbor-1= recorded them
+  as failing on its base and on =agents= alike.
+
+* Expected
+
+  The package's tests pass on =agents=. The tests are what is out of date,
+  not the code. The three migration tests expect the current head
+  (version 4, 4 rows), or better, derive it from
+  =NOTIFICATION_POSTGRES_EMBEDDED_SET= so that the next migration does not
+  break them again. The safety-prompt test asserts the reason the code
+  gives today: the session's writes are not known to be confined. The
+  test's other facts (the rm removal confirmation, the request id, the
+  timeout) stay as they are.
+
+* Evidence
+
+  Gate logs from cloud-land-4b's landing lane:
+  - =b1.pkg.ah-notification-routing.log=, run on the batch at f585306634
+    (387 tests run, 383 passed, the same 4 failed);
+  - =b1.base.pkg.ah-notification-routing.log=, run on =agents= at
+    438d06f7ab.
+
+  The panics, at 438d06f7ab:
+  - =embedded_set.rs:126=: left =Some(4)=, right =Some(3)=;
+  - =postgres_routes.rs:273=: "each migration is applied exactly once,
+    however many stores start together", left 4, right 3;
+  - =postgres_routes.rs:667=: "the routing, inbox and reach-order/push
+    migrations are all recorded", left 4, right 3;
+  - =agent_session_safety_prompt.rs:100=: the summary assertion.
+
+* Related
+
+  - 3d9e4b9e19, the merge that added =pg-migrations/0004_notification_source_tokens.sql=.
+  - bbe5c98897, the merge that changed the parked safety-prompt summary.
+
+* Confirmation
+
+  Confirmed on =agents= at 438d06f7ab (Linux):
+  =just test-rust-package ah-notification-routing= gives 382 tests run,
+  378 passed, and fails exactly the four tests named above, with the
+  messages above. After the fix, the same command passes all 382.
+  Control: the package's other 378 tests pass before and after.

@@ -1,0 +1,51 @@
+#+TITLE: The iterative-planning specs give the iteration log three different owners: an IP-M10 writer, the agent's choice, and the agent always at session end
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/Iterative-Planning-Decisions.md= (D3), =specs/Iterative-Planning.md= (§ Output path), =specs/IP-M13-Live-Validation.md=, =specs/Iterative-Planning-Risks.md= (R4)
+  :severity: low
+  :classification: CONTRADICTS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  No code writes =<output>.iteration-log.md=: =git grep iteration-log= over
+  ah-lib/loops, crates/ah-cli/src and packages finds nothing; the name appears only in
+  prompts and docs. IP-M10 (milestones/Iterative-Planning.milestones.org:774) is
+  =completed= with its writer deliverables ticked, under a "SUPERSEDED 2026-06-05" note.
+
+* Expected
+
+  The specs disagree:
+  - specs/Iterative-Planning-Decisions.md:63-64@0abed1535a (D3): "Persist alongside the
+    milestone file at =<output>.iteration-log.md=. IP-M10 owns the writer."
+  - specs/Iterative-Planning.md:113-115@0abed1535a: "If the agent decides to record an
+    iteration log ... The decision lives in the agent's prompt instructions, not in the
+    CLI surface."
+  - specs/IP-M13-Live-Validation.md:13-15@0abed1535a: "There is no TypeScript-side
+    dispatcher, orchestrator loop, or iteration-log writer".
+  - specs/Iterative-Planning-Risks.md:102-104@0abed1535a (R4): "The iteration log is the
+    agent's own journal, written next to the file at the session's end".
+
+  Proposed: record in D3 that the 2026-06-05 architecture revision moved the log to the
+  agent's prompt, and state one rule (optional or always) in Iterative-Planning.md and R4.
+
+* Evidence
+
+  Spec and code reading at 0abed1535a, re-checked at 61eecd26de, unchanged (code read, not run).
+
+* Related
+
+  - milestones/Iterative-Planning.milestones.org IP-M10 (:774, =completed= under a
+    "SUPERSEDED 2026-06-05" note)
+
+* Confirmation
+
+  Not yet confirmed. By reading: the cited lines at 0abed1535a give the iteration log three
+  owners (D3's IP-M10 writer, the agent's optional choice in Iterative-Planning.md, the
+  agent always at session end in R4), and no code writes =<output>.iteration-log.md=;
+  expected: one rule, stated the same in D3, Iterative-Planning.md and R4. No program check
+  can detect the disagreement; the independent re-check upheld it.
