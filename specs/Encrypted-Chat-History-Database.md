@@ -2818,8 +2818,8 @@ list`, `search`, `show` and `status` (its record counts, storage totals
     writes to the legacy tables (an older binary) after the marker are not
     copied; an update of a session already copied is not either (skip by
     id). A copy an older build recorded is the exception: it is taken over
-    once (issue #71, below).
-  - **The backup is removed once the copy verifies (issue #71).** The
+    once (SEC-71, below).
+  - **The backup is removed once the copy verifies (SEC-71).** The
     backup is a complete copy of `daemon.sqlite`, plaintext while the
     database is, and it used to outlive both the migration and
     `ah server encrypt-database`.
@@ -4285,7 +4285,7 @@ operator runs.
      fails is the one error after the rename (`PlaintextBackupLeft`): the
      database is converted, and the error names the file to delete.
 
-  Before step 3 it also refuses (issue #71):
+  Before step 3 it also refuses (SEC-71):
   - while the SDS3 migration's copy of the chat history beside the database
     is not verified (the backup may then hold the only copy of a record).
     That covers a marker reading `sds3 copy unverified`, an older build's
