@@ -1,0 +1,80 @@
+#+TITLE: An eager agent upgrade runs no version probe, so it moves a session to an agent version outside its declaration's tested_versions
+# cspell:ignore unprobed
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/upgrade_eager.rs= (=EagerUpgrades::tick=), =crates/ah-cli/src/upgrade_cmd.rs= (=AgentRecheck::eager_pending=), =crates/ah-tui/src/runner_handover.rs=, =crates/ah-agent-activity/src/probe.rs= (=evaluate=, =ProbeCache=), =crates/ah-agent-activity/src/declaration.rs= (=is_tested=)
+  :severity: high
+  :classification: MISSING
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  The daemon's eager trigger (=EagerUpgrades::tick=, crates/ah-cli/src/upgrade_eager.rs:137@0abed1535a)
+  takes the sessions =AgentRecheck::eager_pending= finds pending
+  (upgrade_cmd.rs:941@0abed1535a, :167 in upgrade_eager.rs) and sends each
+  =PrepareUpgrade=. The pending judgement does not even learn the new
+  version (=format_upgrade_column= prints =pending agent <from>→?=,
+  session_cmd.rs:6777-6786@0abed1535a). Neither the trigger nor the runner's
+  preparation (=HandoverContext::refusal=, crates/ah-tui/src/runner_handover.rs:290-297@0abed1535a;
+  crates/ah-tui/src/runner_upgrade.rs; crates/ah-tui/src/record/upgrade_stop.rs)
+  compares the new version with the declaration's =tested_versions= or runs a
+  probe:
+
+  - =git grep -n 'probe::\|ProbeCache\|is_tested' origin/agents -- crates=
+    outside =crates/ah-agent-activity/= finds no caller of =probe::evaluate=
+    (probe.rs:131@0abed1535a) or =ProbeCache= (probe.rs:212@0abed1535a).
+  - =LiveUpgradeDeclaration::is_tested= (declaration.rs:122@0abed1535a) is
+    referenced only at its definition.
+  - =git grep -n -i 'probe\|tested' origin/agents -- crates/ah-cli/src/upgrade_eager.rs crates/ah-tui/src/runner_upgrade.rs crates/ah-tui/src/record/upgrade_stop.rs=
+    finds nothing; in runner_handover.rs only =RESUME_PROBE_NATIVE_ID=, a
+    placeholder id for the resume argv check.
+
+  Claude Code's declaration lists =tested_versions: &["2.1.312"]=
+  (declaration.rs:174@0abed1535a), so every Claude Code release after
+  2.1.312 is outside it, and an =eager= session is moved to it unprobed.
+
+* Expected
+
+  specs/Live-Upgrades.md:1441-1443@0abed1535a, § Versions no declaration
+  covers: "Every agent release is outside its declaration's =tested_versions=
+  until the declaration is extended, so an upgrade to such a version is
+  *probed* first (OD-20)." :1459-1462: on a pass "the upgrade proceeds, and
+  the version is recorded as =probed= (not =tested=) in the session's events
+  and in =ah upgrade status=". :1464-1490: on a failure "the session stays on
+  its version and shows =pending agent … (probe failed: <check>)=", and a
+  host that cannot run the scenario shows =(probe unavailable)=, "the session
+  stays on its version, … no live upgrade happens on it".
+
+* Evidence
+
+  Code reading at 0abed1535a, re-checked at 455b516656, unchanged (code read, not run). The
+  end-to-end test crates/ah-cli/tests/eager_upgrade_real_daemon_lu_m6.rs:98-99@0abed1535a
+  upgrades Claude Code from =OLD_VERSION = "2.1.312"= to
+  =NEW_VERSION = "2.1.320"= and expects the upgrade to succeed: the test
+  pins the opposite of the spec, since 2.1.320 is not in =tested_versions=.
+  The probe's own tests (crates/ah-agent-activity/tests/probe_exec.rs and the
+  lab tests) exercise the probe in isolation.
+
+* Related
+
+  milestones/Live-Upgrades.milestones.org:690-694@0abed1535a (LU-M5, "[-] …
+  with the version probe in =RecoveryCapability=", partial; it does not say
+  the upgrade path never calls the probe).
+  issues/2026-11-26-the-version-probe-fails-codex-0-154-0-at-resume-restores-history.org
+  (the probe run in a lab test).
+  issues/2026-12-10-the-upgrade-column-never-shows-checkpoint-unobservable-untested-probing-or-probe-failed.org
+  (the =UPGRADE= values the probe would produce).
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a test beside
+  crates/ah-cli/tests/eager_upgrade_real_daemon_lu_m6.rs with an =eager= session on
+  2.1.312 whose agent executable is replaced by a stand-in reporting 2.1.399, on a host
+  with no scenario driver. Expected: the session shows
+  =pending agent 2.1.312→2.1.399 (probe unavailable)= and no =PrepareUpgrade= is sent.
+  Today the runner is replaced. Control: the same session upgraded to a version listed in
+  =tested_versions= proceeds without a probe, as the spec allows.

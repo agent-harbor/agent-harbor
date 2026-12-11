@@ -1,0 +1,64 @@
+#+TITLE: Account-Limits-Dashboard § Coverage omits the kimi-code row, the quota_probe column and two OpenCode keys the code reads
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Account-Limits-Dashboard.md, crates/ah-account-limits/src/coverage.rs, crates/ah-credentials/src/account_limits/account_ref.rs
+  :kind: stale
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Account-Limits-Dashboard.md vs ah_account_limits::coverage
+  :END:
+
+* Observed
+  specs/Account-Limits-Dashboard.md § Coverage (line 2737-2740@0abed1535a) says
+  `ah_account_limits::coverage` "holds this table in code" and that the tests make sure "the
+  table can neither claim nor omit a source", then gives the table "As built after AL19, AL13 and
+  AL14 ..., with AL19b's `agent_output` column and AL20's collectors". The spec's table differs from
+  the code's table in these ways:
+
+  1. There is no `kimi-code` row and no `quota_probe` column. The code has
+     `ProviderCoverage { provider: LimitProvider::KimiCode, sources: [QuotaProbe "kimi_code.key_check"] }`
+     (crates/ah-account-limits/src/coverage.rs:583-590@0abed1535a) and the anthropic setup-token
+     `QuotaProbe "anthropic.unified_probe"` (coverage.rs:384-393). The spec gives the setup-token
+     probe only in prose ("AL25 adds a sixth source for that row only", line 2783-2785).
+  2. The OpenCode key order. Line 2807-2811: "an OpenCode account is read through the first of its
+     OpenRouter, DeepSeek, Kimi and Z.ai keys only". The code reads, in order, `openrouter`,
+     `deepseek`, `moonshotai`, `kimi-code`, `zai-coding-plan`, `zai`, `minimax-coding-plan`,
+     `minimax` (`OPENCODE_COLLECTOR_KEYS`, crates/ah-credentials/src/account_limits/account_ref.rs:210-231@0abed1535a).
+  3. The MiniMax key. The Provider sources `minimax` row (line 2662) says "AL29 `minimax.remains`,
+     an OpenCode `minimax` key". The code reads `minimax-coding-plan` before `minimax`
+     (account_ref.rs:222-229, "the Token Plan's own models.dev id, which `ah accounts add minimax`
+     seals since MiniMax Code campaign M22").
+
+  The kimi-code membership itself is described lower down, in § Coding-plan usage sources
+  (line 2829-2851), so what is stale is the Coverage section's table and key list, not the design.
+
+* Expected
+  The Coverage table lists every provider and source of `coverage::PROVIDERS`, including
+  `kimi-code` and a `quota_probe` column. The OpenCode key sentence and the MiniMax row name the
+  keys `account_ref_for` actually reads, in the order it reads them.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read the spec's § Provider sources,
+  § Coverage and § Coding-plan usage sources; crates/ah-account-limits/src/coverage.rs `PROVIDERS`,
+  `AGENTS`; crates/ah-credentials/src/account_limits/account_ref.rs `OPENCODE_COLLECTOR_KEYS`.
+
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Add the `kimi-code` row and a `quota_probe` column to the table. Rewrite the OpenCode key
+  sentence from `OPENCODE_COLLECTOR_KEYS`. Name `minimax-coding-plan` in the MiniMax row.
+
+* Related
+  Cross-session claim by ah-3p-b: Account-Onboarding.md still names the OpenCode member `minimax`
+  for the MiniMax Token Plan (a different spec; the same rename). Milestones AL29 and AL32 in
+  milestones/2026-10-21-Account-Limits-Dashboard.milestones.org.
+  issues/2026-12-10-account-limits-al-areq11-names-the-setup-token-probe-as-the-only-quota-spending-collector-but-the-kimi-code-key-check-is-a-second.org (whether the
+  Kimi Code key check is a sanctioned quota-spending exception; the Coverage prose is shared).
+
+* Confirmation
+  Not yet confirmed. This is a documentation check. A possible guard, in
+  crates/ah-account-limits/src/coverage.rs tests: render `PROVIDERS` as the spec's markdown table and
+  compare it with the table extracted from specs/Account-Limits-Dashboard.md § Coverage (exact
+  string comparison; all platforms). Today it would fail on the missing `kimi-code` row.

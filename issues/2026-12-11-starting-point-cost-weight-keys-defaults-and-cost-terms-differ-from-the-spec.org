@@ -1,0 +1,79 @@
+#+TITLE: Starting-point cost-weight keys, defaults and cost terms differ from the spec
+# cspell:ignore penalised
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-config-types/src/starting_point.rs (CostWeightsConfig); crates/ah-starting-point/src/cost.rs (CostWeights, compute_cost)
+  :spec: =specs/Session-Starting-Points.md= "Cost-Based Selection Policy" ("Cost Model", "Default Weights")
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  - Config keys. =CostWeightsConfig=
+    (=crates/ah-config-types/src/starting_point.rs:274@421bab188b=) is
+    kebab-case with fields =time=, =space=, =predictability=. Its module
+    example (lines 21-24) writes =time = 1.0=, =space = 1.0=. The struct has
+    no =deny_unknown_fields=, so the spec's =setup-time= and =disk-space= keys
+    deserialize to nothing.
+  - Defaults. =DEFAULT_COST_WEIGHT: f64 = 1.0= (line 341) for all three, and
+    =impl Default for CostWeights= (=crates/ah-starting-point/src/cost.rs:89@421bab188b=)
+    returns =time: 1.0, space: 1.0, predictability: 1.0= ("balanced
+    defaults").
+  - Cost terms. =compute_cost= (=cost.rs:181=) scores time as
+    =creation_duration / 600 s= for every kind (line 198), and predictability
+    as a fixed number per kind: =CleanClone= 0.0, =CleanBuild= 0.3, =Dirty=
+    1.0 (lines 207-211).
+
+* Expected
+  =specs/Session-Starting-Points.md:666-675@421bab188b= (§ Default Weights):
+  "Most users are time-sensitive, so defaults favor fast launch:" with
+  =setup-time = 1.0=, =disk-space = 0.1=, =predictability = 0.2=. The same
+  keys appear in § Configuration File (lines 762-766), and line 737 says "Keys
+  use kebab-case and match CLI flag names".
+
+  Lines 660-664 (§ Cost Model): "=setup_time=: Time to prepare the starting
+  point for use (0 for dirty, build_time for CleanBuild if not cached,
+  cleanup_time for CleanClone)"; "=unpredictability_score=: 0 for clean,
+  estimated based on age/divergence for dirty".
+
+  With the code's equal weights a dirty point is penalised as much for
+  predictability as for time, which is the opposite of the stated default
+  bias. A user who copies the spec's TOML gets the code defaults, with no
+  error.
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+  Note: =select_starting_point_auto= and =resolve_auto_starting_point=
+  (=crates/ah-starting-point/src/auto_select.rs=) have no caller outside the
+  crate, so launches do not use the cost model yet (M23). The divergence
+  matters once M22/M23 wire it.
+
+* Related
+  - =milestones/Session-Starting-Points.plan.org= M22 "Add Cost Weight
+    Configuration" (partially_completed; schema, env vars and =--cost-weights=
+    unchecked) and M23 "Integrate Auto Selection with Task Flow" (partially
+    completed). Neither names the key spelling or the default values.
+  - =docs/starting-points.md:229-231@421bab188b= documents the code's keys
+    (=time=, =space=) and the =AH_STARTING_POINT_COST_WEIGHTS_TIME/SPACE=
+    variables (lines 358-360), so the guide and the spec disagree too.
+  - Searched =issues/= for =cost-weights=, =cost weight=, =setup-time=; the
+    audit claim ledger for =starting_point=.
+
+* Confirmation
+  Not yet confirmed. Unit test idea (in =crates/ah-config-types=): parse
+  =[starting-point.cost-weights]\nsetup-time = 5.0\ndisk-space = 0.0= into
+  =StartingPointConfig= and assert =effective_cost_weight_time() == 5.0=;
+  it is 1.0. Control: the same TOML with the code's key, =time = 5.0=, gives
+  5.0 today, so the failure is the key spelling. A second test (in
+  =crates/ah-starting-point=): =compute_cost= for an existing =Dirty= starting
+  point with =creation_duration = 0= and the spec's default weights should
+  rank it below a cached =CleanBuild=; with the code's defaults it ranks
+  above (cost 1/3 vs 0.1 + time term).

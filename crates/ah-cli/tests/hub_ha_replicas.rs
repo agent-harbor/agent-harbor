@@ -254,14 +254,28 @@ async fn restarting_one_replica_leaves_the_others_sessions_running() -> Result<(
         // Ownership follows the claiming executor: each session is owned by
         // the replica whose executor started it, whichever replica inserted
         // it (B created the last four).
-        let (a_log, b_log) = (a.tracing_log(), b.tracing_log());
         let mut claimed_across = 0;
         for (index, id) in created.iter().enumerate() {
             let started = format!("Starting task {id}: running");
-            let runner = match (a_log.contains(&started), b_log.contains(&started)) {
-                (true, false) => "a",
-                (false, true) => "b",
-                other => anyhow::bail!("{id} started on (a, b) = {other:?}; {}", log.context()),
+            // The executor writes `running` to the database before it logs
+            // this line (`ah_rest_server::executor`, the launch path), so the
+            // status check above can see a session running a moment before
+            // its replica's log says so: wait for the line, bounded.
+            let logged = eventually(Duration::from_secs(15), || async {
+                Ok(a.tracing_log().contains(&started) || b.tracing_log().contains(&started))
+            })
+            .await?;
+            let (in_a, in_b) = (
+                a.tracing_log().contains(&started),
+                b.tracing_log().contains(&started),
+            );
+            let runner = match (logged, in_a, in_b) {
+                (true, true, false) => "a",
+                (true, false, true) => "b",
+                other => anyhow::bail!(
+                    "{id} started on (logged, a, b) = {other:?}; {}",
+                    log.context()
+                ),
             };
             ensure!(
                 owner_of(&pool, id).await?.as_deref() == Some(runner),
@@ -747,6 +761,913 @@ async fn two_replicas_starting_together_adopt_each_unowned_session_once() -> Res
             replica.stop(&mut log)?;
         }
         log.record("passed");
+        Ok(())
+    }
+    .await;
+    cluster.shutdown().await;
+    outcome
+}
+
+// ---------------------------------------------------------------------------
+// FHA-M9 (G2): requests reach the daemon wherever its stream is connected.
+//
+// The test plays a machine's daemon over the hub's real HTTP API: it registers
+// a direct session and holds the reverse stream (`GET /api/v1/daemon-channel`)
+// on replica B, and answers the requests that come down it. That is the
+// daemon's real boundary, not a mock: the replicas, their PostgreSQL, the
+// presence rows and the mutual TLS between them (certificates of a CA the
+// harness generates) are all real.
+// ---------------------------------------------------------------------------
+
+/// The header a daemon names its machine with.
+const DEVICE_HEADER: &str = "X-AH-Device-Id";
+
+/// Register `session_id` as a direct session of `device` on `replica`.
+async fn register_direct_session(replica: &Replica, session_id: &str, device: &str) -> Result<()> {
+    let response = reqwest::Client::new()
+        .put(format!(
+            "{}/api/v1/sessions/{session_id}/direct",
+            replica.rest_base
+        ))
+        .header(DEVICE_HEADER, device)
+        .json(&json!({"status": "running"}))
+        .send()
+        .await?;
+    ensure!(
+        response.status().is_success(),
+        "registering the direct session on {}: {}",
+        replica.node_id,
+        response.status()
+    );
+    Ok(())
+}
+
+/// A daemon's reverse stream, held by the test.
+struct DaemonStream {
+    response: reqwest::Response,
+    buffer: String,
+}
+
+impl DaemonStream {
+    async fn open(replica: &Replica, device: &str) -> Result<Self> {
+        let response = reqwest::Client::new()
+            .get(format!("{}/api/v1/daemon-channel", replica.rest_base))
+            .header(DEVICE_HEADER, device)
+            .send()
+            .await?;
+        ensure!(
+            response.status().is_success(),
+            "opening the reverse stream on {}: {}",
+            replica.node_id,
+            response.status()
+        );
+        Ok(Self {
+            response,
+            buffer: String::new(),
+        })
+    }
+
+    /// The next `request` event's JSON data, within `within`.
+    async fn next_request(&mut self, within: Duration) -> Result<serde_json::Value> {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            while let Some(end) = self.buffer.find("\n\n") {
+                let block: String = self.buffer.drain(..end + 2).collect();
+                let mut event = None;
+                let mut data = String::new();
+                for line in block.lines() {
+                    if let Some(name) = line.strip_prefix("event:") {
+                        event = Some(name.trim().to_string());
+                    } else if let Some(chunk) = line.strip_prefix("data:") {
+                        data.push_str(chunk.trim_start());
+                    }
+                }
+                if event.as_deref() == Some("request") {
+                    return Ok(serde_json::from_str(&data)?);
+                }
+            }
+            let chunk = tokio::time::timeout_at(deadline, self.response.chunk())
+                .await
+                .context("no request came down the reverse stream in time")??
+                .context("the reverse stream ended")?;
+            self.buffer.push_str(&String::from_utf8_lossy(&chunk).replace("\r\n", "\n"));
+        }
+    }
+}
+
+/// Post `answer` to `request_id` on `replica` as `device`; the status.
+async fn post_answer(
+    replica: &Replica,
+    device: &str,
+    request_id: &str,
+    answer: &serde_json::Value,
+) -> Result<reqwest::StatusCode> {
+    Ok(reqwest::Client::new()
+        .post(format!(
+            "{}/api/v1/daemon-channel/{request_id}",
+            replica.rest_base
+        ))
+        .header(DEVICE_HEADER, device)
+        .json(answer)
+        .send()
+        .await?
+        .status())
+}
+
+/// The replica `device`'s presence row names, if it has one.
+async fn stream_holder(pool: &sqlx::AnyPool, device: &str) -> Result<Option<String>> {
+    Ok(
+        sqlx::query("SELECT owner_node FROM daemon_channels WHERE device_id = $1")
+            .bind(device)
+            .fetch_optional(pool)
+            .await?
+            .map(|row| row.get::<String, _>("owner_node")),
+    )
+}
+
+/// Start replicas a and b, register a direct session of `device` and hold its
+/// stream on b, and wait until b's presence row names it.
+async fn daemon_on_b(
+    cluster: &HubCluster,
+    device: &str,
+    log: &mut TestLog,
+) -> Result<(Replica, Replica, String, DaemonStream)> {
+    let pool = cluster.pool().await?;
+    let a = cluster.start("a", log).await?;
+    let b = cluster.start("b", log).await?;
+    let session_id = format!("direct{}", uuid::Uuid::new_v4().simple());
+    register_direct_session(&b, &session_id, device).await?;
+    let stream = DaemonStream::open(&b, device).await?;
+    let recorded = eventually(Duration::from_secs(10), || async {
+        Ok(stream_holder(&pool, device).await?.as_deref() == Some("b"))
+    })
+    .await?;
+    ensure!(
+        recorded,
+        "b records the stream it holds: {:?}; {}",
+        stream_holder(&pool, device).await?,
+        log.context()
+    );
+    Ok((a, b, session_id, stream))
+}
+
+/// FHA-M9 (G2): with a daemon connected to replica B, a REST request to
+/// replica A that needs the daemon succeeds. A forwards it to B over mutual
+/// TLS; the daemon answers on A, which forwards the answer to B; A's client
+/// gets the daemon's answer. Fails with 503 origin_unreachable while A cannot
+/// reach a stream it does not hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_on_a_reaches_a_daemon_connected_to_b() -> Result<()> {
+    let mut log = TestLog::create(SUITE, "a_request_on_a_reaches_a_daemon_connected_to_b")?;
+    let tmp = tempfile::Builder::new().prefix("ah-hubha-").tempdir_in("/tmp")?;
+    let root = canonical_root(&tmp)?;
+    let cluster = HubCluster::create(&root, &log, NODE_LEASE_TTL).await?;
+    let outcome = async {
+        let device = "device-on-b";
+        let (mut a, mut b, session_id, mut stream) =
+            daemon_on_b(&cluster, device, &mut log).await?;
+
+        let diff_url = format!("{}/api/v1/sessions/{session_id}/diff", a.rest_base);
+        let diff = tokio::spawn(async move {
+            let response = reqwest::get(diff_url).await?;
+            let status = response.status();
+            let body = response.text().await?;
+            anyhow::Ok((status, body))
+        });
+        let request = stream.next_request(Duration::from_secs(30)).await?;
+        log.record(format!("request down b's stream: {request}"));
+        ensure!(
+            request["kind"] == "diff" && request["sessionId"] == session_id.as_str(),
+            "the diff request reached the daemon through b: {request}; {}",
+            log.context()
+        );
+        let request_id = request["id"].as_str().context("the request's id")?.to_string();
+
+        // The daemon answers on A, which does not await it. It answers with a
+        // refusal, which the hub relays status and body as they are, so A's
+        // client seeing exactly it proves the daemon's own answer reached it.
+        let body = json!({"type": "not_found", "detail": "answered by device-on-b"});
+        let status = post_answer(
+            &a,
+            device,
+            &request_id,
+            &json!({"status": 404, "body": body}),
+        )
+        .await?;
+        ensure!(
+            status.is_success(),
+            "the answer is taken on a: {status}; {}",
+            log.context()
+        );
+
+        let (status, text) = diff.await??;
+        log.record(format!("a answered {status}: {text}"));
+        ensure!(
+            status == reqwest::StatusCode::NOT_FOUND,
+            "a's client gets the daemon's answer: {status} {text}; {}",
+            log.context()
+        );
+        let got: serde_json::Value = serde_json::from_str(&text)?;
+        ensure!(
+            got == body,
+            "a relays the daemon's body: {got}; {}",
+            log.context()
+        );
+
+        a.stop(&mut log)?;
+        b.stop(&mut log)?;
+        log.record("passed");
+        Ok(())
+    }
+    .await;
+    cluster.shutdown().await;
+    outcome
+}
+
+/// FHA-M9 (G2): a daemon's answer is accepted only from the device the request
+/// was sent to. Another device of the same organization posts an answer to the
+/// request's id (on the replica that does not hold the stream, so it is
+/// forwarded): refused. The real device's answer then still reaches the
+/// request. Fails if knowing a request id were enough to answer it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_from_another_device_is_refused_and_the_request_gets_the_real_one() -> Result<()>
+{
+    let mut log = TestLog::create(
+        SUITE,
+        "an_answer_from_another_device_is_refused_and_the_request_gets_the_real_one",
+    )?;
+    let tmp = tempfile::Builder::new().prefix("ah-hubha-").tempdir_in("/tmp")?;
+    let root = canonical_root(&tmp)?;
+    let cluster = HubCluster::create(&root, &log, NODE_LEASE_TTL).await?;
+    let outcome = async {
+        let device = "device-on-b";
+        let (mut a, mut b, session_id, mut stream) =
+            daemon_on_b(&cluster, device, &mut log).await?;
+
+        let diff_url = format!("{}/api/v1/sessions/{session_id}/diff", a.rest_base);
+        let diff = tokio::spawn(async move {
+            let response = reqwest::get(diff_url).await?;
+            let status = response.status();
+            let body = response.text().await?;
+            anyhow::Ok((status, body))
+        });
+        let request = stream.next_request(Duration::from_secs(30)).await?;
+        let request_id = request["id"].as_str().context("the request's id")?.to_string();
+
+        let forged = json!({"status": 404, "body": {"type": "not_found", "detail": "forged"}});
+        for replica in [&a, &b] {
+            let status = post_answer(replica, "another-device", &request_id, &forged).await?;
+            log.record(format!(
+                "another device's answer on {}: {status}",
+                replica.node_id
+            ));
+            ensure!(
+                status == reqwest::StatusCode::NOT_FOUND,
+                "another device's answer is refused on {}: {status}; {}",
+                replica.node_id,
+                log.context()
+            );
+        }
+
+        // An id naming a node that is not a live replica is refused: the
+        // target is resolved only through `server_nodes`, never from the id.
+        let ghost = format!(
+            "{}.{}",
+            uuid::Uuid::new_v4().simple(),
+            hex::encode("ghost-node")
+        );
+        let status = post_answer(&a, device, &ghost, &forged).await?;
+        ensure!(
+            status == reqwest::StatusCode::NOT_FOUND,
+            "an answer for an unknown node is refused: {status}; {}",
+            log.context()
+        );
+
+        let body = json!({"type": "not_found", "detail": "the real device's answer"});
+        let status = post_answer(
+            &a,
+            device,
+            &request_id,
+            &json!({"status": 404, "body": body}),
+        )
+        .await?;
+        ensure!(
+            status.is_success(),
+            "the real answer is taken: {status}; {}",
+            log.context()
+        );
+        let (status, text) = diff.await??;
+        let got: serde_json::Value = serde_json::from_str(&text)?;
+        ensure!(
+            status == reqwest::StatusCode::NOT_FOUND && got == body,
+            "the request got the real device's answer: {status} {text}; {}",
+            log.context()
+        );
+
+        a.stop(&mut log)?;
+        b.stop(&mut log)?;
+        log.record("passed");
+        Ok(())
+    }
+    .await;
+    cluster.shutdown().await;
+    outcome
+}
+
+/// FHA-M9 (G2): the internal routes are reached only over mutual TLS with a
+/// certificate of the deployment's internal CA, and only on the internal
+/// listener. A client presenting a certificate of the cluster's CA is served
+/// (the request is refused on its merits: the session is no device's); one
+/// presenting a certificate of another CA, or none, is refused in the
+/// handshake; and the public listener serves no internal route at all. The
+/// certificates come from the test harness, never from the product.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_internal_routes_need_the_deployment_ca_and_are_not_on_the_public_listener()
+-> Result<()> {
+    let mut log = TestLog::create(
+        SUITE,
+        "the_internal_routes_need_the_deployment_ca_and_are_not_on_the_public_listener",
+    )?;
+    let tmp = tempfile::Builder::new().prefix("ah-hubha-").tempdir_in("/tmp")?;
+    let root = canonical_root(&tmp)?;
+    let cluster = HubCluster::create(&root, &log, NODE_LEASE_TTL).await?;
+    let outcome = async {
+        let mut a = cluster.start("a", &mut log).await?;
+        let internal = a.internal_url.clone().context("a replica has an internal endpoint")?;
+        let route = "/internal/v1/daemon-channel/request";
+        let forward = json!({
+            "orgId": "org",
+            "deviceId": "device",
+            "request": {"kind": "diff", "id": "x", "sessionId": "no-such-session"},
+        });
+        let clients = root.join("clients");
+
+        let trusted = cluster.internal_client(true, &clients)?;
+        let response = trusted.post(format!("{internal}{route}")).json(&forward).send().await?;
+        let status = response.status();
+        let body: serde_json::Value = response.json().await?;
+        log.record(format!("trusted client: {status} {body}"));
+        ensure!(
+            status.is_success() && body["outcome"] == "refused",
+            "a peer of the deployment's CA is served: {status} {body}; {}",
+            log.context()
+        );
+
+        let foreign = cluster.internal_client(false, &clients)?;
+        let refused = foreign.post(format!("{internal}{route}")).json(&forward).send().await;
+        log.record(format!("foreign CA client: {refused:?}"));
+        ensure!(
+            refused.is_err(),
+            "a certificate of another CA is refused: {refused:?}; {}",
+            log.context()
+        );
+
+        let anonymous = reqwest::Client::builder()
+            .use_rustls_tls()
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(reqwest::Certificate::from_pem(&std::fs::read(
+                cluster.internal_ca_pem(),
+            )?)?)
+            .build()?;
+        let refused = anonymous.post(format!("{internal}{route}")).json(&forward).send().await;
+        log.record(format!("client without a certificate: {refused:?}"));
+        ensure!(
+            refused.is_err(),
+            "a client without a certificate is refused: {refused:?}; {}",
+            log.context()
+        );
+
+        let public = reqwest::Client::new()
+            .post(format!("{}{route}", a.rest_base))
+            .json(&forward)
+            .send()
+            .await?;
+        let status = public.status();
+        let body = public.text().await.unwrap_or_default();
+        log.record(format!("public listener: {status} {body}"));
+        let public = status;
+        ensure!(
+            status == reqwest::StatusCode::NOT_FOUND && !body.contains("outcome"),
+            "the public listener serves no internal route: {public}; {}",
+            log.context()
+        );
+
+        a.stop(&mut log)?;
+        log.record("passed");
+        Ok(())
+    }
+    .await;
+    cluster.shutdown().await;
+    outcome
+}
+
+/// Follower-protocol framing of a task-manager message: a little-endian u32
+/// length, then its SSZ bytes.
+fn tm_frame(message: &ah_core::task_manager_wire::TaskManagerMessage) -> Vec<u8> {
+    use ssz::Encode;
+    let body = message.as_ssz_bytes();
+    let mut out = (body.len() as u32).to_le_bytes().to_vec();
+    out.extend_from_slice(&body);
+    out
+}
+
+fn tm_unframe(bytes: &[u8]) -> Option<ah_core::task_manager_wire::TaskManagerMessage> {
+    use ssz::Decode;
+    let len = u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?) as usize;
+    ah_core::task_manager_wire::TaskManagerMessage::from_ssz_bytes(bytes.get(4..4 + len)?).ok()
+}
+
+/// FHA-M9 (G2): a client attaching on replica A to a session whose daemon's
+/// stream replica B holds gets the session's terminal, and its typing reaches
+/// the daemon. The attach goes to B over mutual TLS; the daemon posts its
+/// streamed attach answer on A, which streams it on to B; the session bytes
+/// come back from B to A's client; the client's input goes from A to B and
+/// down B's stream; and the client leaving closes the attachment at the
+/// daemon. Fails with the attach refused while A cannot reach B's stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attachment_on_a_reaches_a_daemon_connected_to_b() -> Result<()> {
+    use ah_core::task_manager_wire::TaskManagerMessage;
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let mut log = TestLog::create(SUITE, "an_attachment_on_a_reaches_a_daemon_connected_to_b")?;
+    let tmp = tempfile::Builder::new().prefix("ah-hubha-").tempdir_in("/tmp")?;
+    let root = canonical_root(&tmp)?;
+    let cluster = HubCluster::create(&root, &log, NODE_LEASE_TTL).await?;
+    let outcome = async {
+        let device = "device-on-b";
+        let (mut a, mut b, session_id, mut stream) =
+            daemon_on_b(&cluster, device, &mut log).await?;
+
+        // The client attaches on A.
+        let url = format!(
+            "{}/api/v1/sessions/{session_id}/terminal?framing=binary&mode=rw",
+            a.rest_base.replacen("http://", "ws://", 1)
+        );
+        let connect = tokio::spawn(tokio_tungstenite::connect_async(url));
+        let request = stream.next_request(Duration::from_secs(30)).await?;
+        log.record(format!("down b's stream: {request}"));
+        ensure!(
+            request["kind"] == "attach" && request["sessionId"] == session_id.as_str(),
+            "the attach reached the daemon through b: {request}; {}",
+            log.context()
+        );
+        let attach_id = request["id"].as_str().context("the attach's id")?.to_string();
+
+        // The daemon answers on A with a stream it keeps open: AttachOk, then
+        // the session's first bytes.
+        let ok = ah_connectivity::control_messages::ControlMessage::AttachOk(
+            ah_connectivity::control_messages::AttachOk {
+                execution_id: session_id.clone(),
+                cols: 80,
+                rows: 24,
+                connection_epoch: None,
+            },
+        );
+        let json = serde_json::to_vec(&ok)?;
+        let mut first = (json.len() as u32).to_le_bytes().to_vec();
+        first.extend_from_slice(&json);
+        first.extend_from_slice(&tm_frame(&TaskManagerMessage::PtyData(
+            b"painted-on-b".to_vec(),
+        )));
+        let (frames, frames_rx) =
+            futures::channel::mpsc::unbounded::<std::result::Result<Vec<u8>, std::io::Error>>();
+        frames.unbounded_send(Ok(first))?;
+        let answer_url = format!("{}/api/v1/daemon-channel/{attach_id}", a.rest_base);
+        let answer = tokio::spawn(async move {
+            reqwest::Client::new()
+                .post(answer_url)
+                .header(DEVICE_HEADER, device)
+                .header("Content-Type", "application/vnd.ah.attach-stream")
+                .body(reqwest::Body::wrap_stream(frames_rx))
+                .send()
+                .await
+                .map(|response| response.status())
+        });
+
+        let (mut socket, _) = connect.await??;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let mut painted = Vec::new();
+        while !String::from_utf8_lossy(&painted).contains("painted-on-b") {
+            let next = tokio::time::timeout_at(deadline, socket.next())
+                .await
+                .context("the session's bytes never reached a's client")?;
+            if let Some(Ok(WsMessage::Binary(bytes))) = next {
+                if let Some(TaskManagerMessage::PtyData(data)) = tm_unframe(&bytes) {
+                    painted.extend_from_slice(&data);
+                }
+            } else if next.is_none() {
+                anyhow::bail!("a's terminal closed; {}", log.context());
+            }
+        }
+        log.record("a's client sees the session painted on b's daemon");
+
+        // The client types on A; the daemon gets it down B's stream.
+        socket
+            .send(WsMessage::Binary(tm_frame(
+                &TaskManagerMessage::InjectInput(b"typed-on-a".to_vec()),
+            )))
+            .await?;
+        let input = stream.next_request(Duration::from_secs(20)).await?;
+        log.record(format!("down b's stream: {input}"));
+        ensure!(
+            input["kind"] == "attachInput" && input["id"] == attach_id.as_str(),
+            "the client's input reached the daemon: {input}; {}",
+            log.context()
+        );
+        let data = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD
+                .decode(input["data"].as_str().context("the input's data")?)?
+        };
+        ensure!(
+            String::from_utf8_lossy(&data).contains("typed-on-a"),
+            "the daemon got the client's bytes; {}",
+            log.context()
+        );
+
+        // The client leaves: the daemon is told the attachment closed.
+        drop(socket);
+        let close = stream.next_request(Duration::from_secs(20)).await?;
+        ensure!(
+            close["kind"] == "attachClose" && close["id"] == attach_id.as_str(),
+            "the daemon is told the client left: {close}; {}",
+            log.context()
+        );
+        drop(frames);
+        let _ = tokio::time::timeout(Duration::from_secs(10), answer).await;
+
+        a.stop(&mut log)?;
+        b.stop(&mut log)?;
+        log.record("passed");
+        Ok(())
+    }
+    .await;
+    cluster.shutdown().await;
+    outcome
+}
+
+/// FHA-M9 (G2): after a replica dies, its daemons reconnect to the survivor
+/// and their presence rows move with them. A daemon holds its stream on B;
+/// B is killed; the daemon (the test's stand-in) reopens its stream on A; the
+/// `daemon_channels` row then names A, by A's newer stream; and a request on
+/// A for that daemon is served by A's own stream, with no peer to forward to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_daemon_whose_replica_died_is_reached_through_the_survivor() -> Result<()> {
+    let mut log = TestLog::create(
+        SUITE,
+        "a_daemon_whose_replica_died_is_reached_through_the_survivor",
+    )?;
+    let tmp = tempfile::Builder::new().prefix("ah-hubha-").tempdir_in("/tmp")?;
+    let root = canonical_root(&tmp)?;
+    let cluster = HubCluster::create(&root, &log, NODE_LEASE_TTL).await?;
+    let outcome = async {
+        let pool = cluster.pool().await?;
+        let device = "device-moves";
+        let (mut a, mut b, session_id, stream_on_b) =
+            daemon_on_b(&cluster, device, &mut log).await?;
+        let on_b: (String, i64) =
+            sqlx::query("SELECT owner_node, generation FROM daemon_channels WHERE device_id = $1")
+                .bind(device)
+                .fetch_one(&pool)
+                .await
+                .map(|row| (row.get("owner_node"), row.get("generation")))?;
+        log.record(format!("row before b died: {on_b:?}"));
+
+        // B dies without closing anything; the daemon's stream to it breaks.
+        b.kill(&mut log)?;
+        drop(stream_on_b);
+
+        // The daemon reconnects through the hub's address and lands on A.
+        let mut stream_on_a = DaemonStream::open(&a, device).await?;
+        let moved = eventually(Duration::from_secs(10), || async {
+            Ok(stream_holder(&pool, device).await?.as_deref() == Some("a"))
+        })
+        .await?;
+        let on_a: (String, i64) =
+            sqlx::query("SELECT owner_node, generation FROM daemon_channels WHERE device_id = $1")
+                .bind(device)
+                .fetch_one(&pool)
+                .await
+                .map(|row| (row.get("owner_node"), row.get("generation")))?;
+        log.record(format!("row after the daemon reconnected: {on_a:?}"));
+        ensure!(
+            moved && on_a.0 == "a",
+            "the row moved to the survivor with the daemon's new stream: {on_b:?} -> {on_a:?}; {}",
+            log.context()
+        );
+
+        // A request on A is served by A's own stream of the daemon.
+        let diff_url = format!("{}/api/v1/sessions/{session_id}/diff", a.rest_base);
+        let diff = tokio::spawn(async move {
+            let response = reqwest::get(diff_url).await?;
+            let status = response.status();
+            let body = response.text().await?;
+            anyhow::Ok((status, body))
+        });
+        let request = stream_on_a.next_request(Duration::from_secs(30)).await?;
+        ensure!(
+            request["kind"] == "diff" && request["sessionId"] == session_id.as_str(),
+            "the diff request reached the daemon through a: {request}; {}",
+            log.context()
+        );
+        let request_id = request["id"].as_str().context("the request's id")?.to_string();
+        let body = json!({"type": "not_found", "detail": "answered through the survivor"});
+        let status = post_answer(
+            &a,
+            device,
+            &request_id,
+            &json!({"status": 404, "body": body}),
+        )
+        .await?;
+        ensure!(
+            status.is_success(),
+            "the answer is taken on a: {status}; {}",
+            log.context()
+        );
+        let (status, text) = diff.await??;
+        let got: serde_json::Value = serde_json::from_str(&text)?;
+        ensure!(
+            status == reqwest::StatusCode::NOT_FOUND && got == body,
+            "a's client gets the daemon's answer through the survivor: {status} {text}; {}",
+            log.context()
+        );
+
+        a.stop(&mut log)?;
+        log.record("passed");
+        Ok(())
+    }
+    .await;
+    cluster.shutdown().await;
+    outcome
+}
+
+/// Run `ah server restore-barrier <args>` against `cluster`'s database, with
+/// an isolated home; returns the exit status and stderr. The environment is
+/// the restore hook's: no `AH_LOG_FILE` (the test suite exports one) and the
+/// XDG data directory under `home`, where the standard log path lies.
+fn restore_barrier(
+    cluster: &HubCluster,
+    home: &std::path::Path,
+    args: &[&str],
+) -> Result<(i32, String)> {
+    let output = std::process::Command::new(fleet_connect_harness::ah_bin())
+        .args(["server", "restore-barrier"])
+        .args(args)
+        .env("HOME", home)
+        .env("AH_HOME", home)
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env("XDG_DATA_HOME", home.join(".local").join("share"))
+        .env_remove("AH_LOG_FILE")
+        .env("AH_HUB_POSTGRES_URL", cluster.database_url())
+        .env_remove("AH_COORDINATION_MODE")
+        .env_remove("DATABASE_URL")
+        .env_remove("RUST_LOG")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .context("run ah server restore-barrier")?;
+    // stdout (what `status` prints) and stderr (refusals, errors) together.
+    Ok((
+        output.status.code().unwrap_or(-1),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    ))
+}
+
+/// M20: the restore hook's `raise` works on a backup taken before the barrier
+/// table existed: it applies the hub's migrations first, then writes the row
+/// closed. The database is migrated, then the barrier's migration is undone
+/// (table dropped, its tracking row deleted) to stand for such a backup. The
+/// hook's reruns are idempotent at the same horizon and refused at another;
+/// another restore is refused while one is closed; `status` reports a closed
+/// barrier with exit 4; and approval is refused before reconciliation.
+///
+/// Exclusion: with an account deferred, `status` shows the deferral's reason
+/// and the `exclude` command; `exclude` is refused for another restore id, an
+/// account the reconciler never recorded and an approved row, is a no-op for
+/// an inventoried account, and once it lands the restore can be reconciled
+/// and approved.
+///
+/// The hook runs as the database manager's service user, whose home is not
+/// writable: `raise` and `status` run here with a read-only home, and must
+/// neither need nor create a log directory in it.
+///
+/// The horizon is given as the module's hook passes it, the restore target in
+/// PostgreSQL's form with a non-UTC offset; the row records the instant in UTC,
+/// a rerun spelling it in RFC 3339 is the same horizon, and a value
+/// PostgreSQL cannot read writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raise_works_on_a_backup_from_before_the_barrier_table() -> Result<()> {
+    let log = TestLog::create(
+        SUITE,
+        "raise_works_on_a_backup_from_before_the_barrier_table",
+    )?;
+    let tmp = tempfile::Builder::new().prefix("ah-hubha-").tempdir_in("/tmp")?;
+    let root = canonical_root(&tmp)?;
+    let cluster = HubCluster::create(&root, &log, NODE_LEASE_TTL).await?;
+    let outcome = async {
+        // A read-only home, as the database manager's service user has.
+        let home = root.join("hook-home");
+        std::fs::create_dir_all(&home)?;
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o555))?;
+        }
+        let pool = cluster.pool().await?;
+        // Migrate fully (any command opens the database migrated).
+        let (code, stderr) = restore_barrier(&cluster, &home, &["status"])?;
+        ensure!(code == 0, "status on a fresh hub: {code} {stderr}");
+        // Stand for a backup from before migration 20261211100600.
+        sqlx::query("DROP TABLE restore_barriers").execute(&pool).await?;
+        sqlx::query("DELETE FROM ah_schema_migrations WHERE version = 20261211100600")
+            .execute(&pool)
+            .await?;
+
+        let (code, stderr) = restore_barrier(
+            &cluster,
+            &home,
+            &[
+                "raise",
+                "--restore-id",
+                "restore-0",
+                "--horizon",
+                "not-a-time",
+            ],
+        )?;
+        ensure!(
+            code == 1 && stderr.contains("not-a-time"),
+            "an unreadable horizon fails the hook: {code} {stderr}"
+        );
+        let raise = [
+            "raise",
+            "--restore-id",
+            "restore-1",
+            "--horizon",
+            "2026-12-01 02:00:00+02",
+        ];
+        let (code, stderr) = restore_barrier(&cluster, &home, &raise)?;
+        ensure!(code == 0, "raise on a pre-table backup: {code} {stderr}");
+        let horizons: Vec<String> =
+            sqlx::query_scalar("SELECT restored_horizon FROM restore_barriers")
+                .fetch_all(&pool)
+                .await?;
+        ensure!(
+            horizons == ["2026-12-01T00:00:00.000000Z"],
+            "one row, written after the migration, at the instant in UTC: {horizons:?}"
+        );
+
+        let (code, stderr) = restore_barrier(&cluster, &home, &["status"])?;
+        ensure!(code == 4, "status while closed exits 4: {code} {stderr}");
+        let (code, stderr) = restore_barrier(&cluster, &home, &raise)?;
+        ensure!(code == 0, "the hook's rerun is a no-op: {code} {stderr}");
+        let (code, stderr) = restore_barrier(
+            &cluster,
+            &home,
+            &[
+                "raise",
+                "--restore-id",
+                "restore-1",
+                "--horizon",
+                "2026-12-01T00:00:00Z",
+            ],
+        )?;
+        ensure!(
+            code == 0,
+            "the same instant in RFC 3339 is the same horizon: {code} {stderr}"
+        );
+        // The module's documented example, exactly as written, on its own
+        // restore (emptying the table stands for another restored database).
+        sqlx::query("DELETE FROM restore_barriers").execute(&pool).await?;
+        let (code, stderr) = restore_barrier(
+            &cluster,
+            &home,
+            &[
+                "raise",
+                "--restore-id",
+                "restore-m",
+                "--horizon",
+                "2026-12-01 10:15:00+00",
+            ],
+        )?;
+        ensure!(code == 0, "the module's example horizon: {code} {stderr}");
+        let horizons: Vec<String> =
+            sqlx::query_scalar("SELECT restored_horizon FROM restore_barriers")
+                .fetch_all(&pool)
+                .await?;
+        ensure!(
+            horizons == ["2026-12-01T10:15:00.000000Z"],
+            "the module's example, in UTC: {horizons:?}"
+        );
+        sqlx::query("DELETE FROM restore_barriers").execute(&pool).await?;
+        let (code, stderr) = restore_barrier(&cluster, &home, &raise)?;
+        ensure!(code == 0, "restore-1 raised again: {code} {stderr}");
+        let (code, stderr) = restore_barrier(
+            &cluster,
+            &home,
+            &["raise", "--restore-id", "restore-1", "--horizon", "latest"],
+        )?;
+        ensure!(
+            code == 3
+                && stderr.contains("2026-12-01T00:00:00.000000Z")
+                && stderr.contains("latest"),
+            "a rerun at another horizon is refused naming both: {code} {stderr}"
+        );
+        let (code, stderr) = restore_barrier(
+            &cluster,
+            &home,
+            &["raise", "--restore-id", "restore-2", "--horizon", "latest"],
+        )?;
+        ensure!(
+            code == 3 && stderr.contains("restore-1"),
+            "another restore is refused while one is closed: {code} {stderr}"
+        );
+        let (code, stderr) = restore_barrier(
+            &cluster,
+            &home,
+            &["approve", "--restore-id", "restore-1", "--operator", "ops"],
+        )?;
+        ensure!(
+            code == 3,
+            "approval before reconciliation is refused: {code} {stderr}"
+        );
+
+        // The reconciler's records, as a pass writes them: one account
+        // inventoried, Nomad on its default endpoint deferred.
+        use ah_local_db::restore_barriers::InventoryOutcome;
+        let barrier = ah_local_db::RestoreBarrierStore::new(&pool);
+        let refused = "inventory failed: connection refused at http://127.0.0.1:4646";
+        barrier.record_inventory("aws-ec2", InventoryOutcome::Inventoried).await?;
+        barrier
+            .record_inventory("nomad-job", InventoryOutcome::Deferred { reason: refused })
+            .await?;
+        let accounts = ["aws-ec2".to_string(), "nomad-job".to_string()];
+        ensure!(
+            barrier.mark_reconciled(&accounts).await?.is_empty(),
+            "deferred: unreconciled"
+        );
+        let (code, out) = restore_barrier(&cluster, &home, &["status"])?;
+        ensure!(
+            code == 4
+                && out.contains(refused)
+                && out.contains(
+                    "ah server restore-barrier exclude --restore-id restore-1 --account nomad-job"
+                ),
+            "status shows the deferral's reason and the remedy: {code} {out}"
+        );
+        let exclude = |restore: &'static str, account: &'static str| {
+            [
+                "exclude",
+                "--restore-id",
+                restore,
+                "--account",
+                account,
+                "--operator",
+                "ops",
+                "--note",
+                "no Nomad in this deployment",
+            ]
+        };
+        let (code, out) = restore_barrier(&cluster, &home, &exclude("restore-9", "nomad-job"))?;
+        ensure!(code == 3, "another restore id is refused: {code} {out}");
+        let (code, out) = restore_barrier(&cluster, &home, &exclude("restore-1", "gcp-compute"))?;
+        ensure!(
+            code == 3 && out.contains("gcp-compute"),
+            "an account the reconciler never recorded is refused: {code} {out}"
+        );
+        let (code, out) = restore_barrier(&cluster, &home, &exclude("restore-1", "aws-ec2"))?;
+        ensure!(
+            code == 0 && out.contains("already-inventoried"),
+            "an inventoried account is a no-op: {code} {out}"
+        );
+        let (code, out) = restore_barrier(&cluster, &home, &exclude("restore-1", "nomad-job"))?;
+        ensure!(
+            code == 0 && out.contains("excluded"),
+            "the exclusion lands: {code} {out}"
+        );
+        let (code, out) = restore_barrier(&cluster, &home, &["status"])?;
+        ensure!(
+            code == 4 && out.contains("nomad-job: excluded by ops"),
+            "status shows the exclusion: {code} {out}"
+        );
+        // The reconciler's next pass: the exclusion counts.
+        ensure!(
+            barrier.mark_reconciled(&accounts).await? == ["restore-1".to_string()],
+            "the excluded account counts toward reconciled"
+        );
+        let (code, out) = restore_barrier(
+            &cluster,
+            &home,
+            &["approve", "--restore-id", "restore-1", "--operator", "ops"],
+        )?;
+        ensure!(
+            code == 0,
+            "the reconciled restore is approved: {code} {out}"
+        );
+        let (code, out) = restore_barrier(&cluster, &home, &exclude("restore-1", "nomad-job"))?;
+        ensure!(code == 3, "an approved row is refused: {code} {out}");
         Ok(())
     }
     .await;

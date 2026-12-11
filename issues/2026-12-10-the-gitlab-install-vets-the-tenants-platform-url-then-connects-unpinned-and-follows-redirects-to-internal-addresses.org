@@ -1,0 +1,179 @@
+#+TITLE: The GitLab install vets the tenant's platform URL, then connects unpinned and follows redirects to internal addresses
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ f358c1fb7f
+  :area: crates/ah-rest-server/src/handlers/gitlab_oauth.rs (validate_platform_base_url, install_callback, install_gat, try_register_group_webhook, user_oauth_callback, webhook_rescue), crates/ah-bot-manager/src/adapters/gitlab/client.rs (RealGitLabApiClient::new)
+  :kind: divergence
+  :severity: medium
+  :class: security
+  :source: tm-ah-webui, threat-model audit, 2026-12-10
+  :spec: specs/Hosted-Tenant-Isolation.md (the outbound-address rule: "the GitLab install flow's =platform_base_url= guard … pins the connection to the vetted address")
+  :actor: any authenticated member of any tenant on a multi-tenant (hosted) server
+  :END:
+
+* Observed
+
+  Live on hosted: the GitLab install routes are mounted unconditionally in
+  =build_routes= (=crates/ah-rest-server/src/server.rs:3763-3788@f358c1fb7f=).
+  They are not tenant-exempt, so they need a credential, but there is no
+  role check. Any member of any tenant can call them.
+
+  =validate_platform_base_url=
+  (=crates/ah-rest-server/src/handlers/gitlab_oauth.rs:981-1030@f358c1fb7f=)
+  parses the URL, requires =https=, refuses a few internal names and then
+  calls =outbound_address::vet_host(..)=. It throws away the vetted
+  addresses that =vet_host= returns:
+
+  #+begin_src rust
+  crate::outbound_address::vet_host(&parsed_host, port, &OutboundAllowList::none(), &SystemResolver)
+      .map_err(|why| ServerError::BadRequest(format!("platform_base_url is refused: {why}")))?;
+  Ok(())
+  #+end_src
+
+  Every request that follows uses a default client, which resolves the
+  host again when it connects and follows up to ten redirects to any host
+  (reqwest 0.12.28 =Client::new()=):
+
+  - =install_callback=, =gitlab_oauth.rs:264= (=reqwest::Client::new()=).
+    It re-validates at :255-258, but the re-validation is not pinned either.
+  - =install_gat=, =:483=, and =try_register_group_webhook= (:654-723) on the
+    same client. Both use the URL stored on the install row (:475-478)
+    without vetting it again.
+  - =user_oauth_callback=, =:861=. Stored URL (:829-832), not re-vetted.
+  - =webhook_rescue= (:1230-1237) and the GitLab dispatch path go through
+    =ah_bot_manager::RealGitLabApiClient::new()=
+    (=crates/ah-bot-manager/src/adapters/gitlab/client.rs:485-490@f358c1fb7f=),
+    also =reqwest::Client::new()=. Production injects no other GitLab
+    client (=crates/ah-rest-server/src/dependencies.rs:6577-6578=).
+
+  No code in =crates/ah-rest-server/src= or =crates/ah-bot-manager/src= pins
+  a connection (=resolve_to_addrs=, a custom resolver) or disables
+  redirects for these calls. The same crate does disable them for the
+  handoff view proxy (=handoff_view_proxy.rs:438-442=:
+  =.redirect(Policy::none())=, with a timeout).
+
+  So a =platform_base_url= that passes the guard does not bound where the
+  server connects: a redirect answered by the vetted host is followed to
+  any address, loopback, private and link-local included, from inside the
+  server's own network. Part of the internal reply reaches the caller:
+  =install_gat= returns ="GitLab rejected the Group Access Token (HTTP {})"=
+  (:491-497), and the webhook step puts =HTTP {status}= or the reqwest error
+  text (which contains the URL) into =GatResponse.message= (:704-721).
+  A host whose DNS answer changes between the check and the connection is
+  a second route past the check. TLS certificate checks make that route
+  harder in practice; the redirect route does not depend on DNS.
+
+  Severity: medium. Any tenant member reaches it on a hosted server; it
+  would be high on a hosting network whose internal HTTP services answer
+  without credentials.
+
+* Expected
+
+  =specs/Hosted-Tenant-Isolation.md:1462-1471@f358c1fb7f=: a multi-tenant
+  server "connects to a destination a tenant supplies (a URL it fetches, or
+  a host and port it opens a connection to) only at *globally routable*
+  addresses, unless its operator allow-lists the host or network."
+
+  =specs/Hosted-Tenant-Isolation.md:1473-1481@f358c1fb7f= names this guard:
+  "One classifier decides what is global, for every server-side connection
+  to a supplied destination (=ah_rest_server::outbound_address=): … the
+  GitLab install flow's =platform_base_url= guard, … Each resolves the host
+  once, refuses it when any resolved address is not global and not
+  allow-listed, and pins the connection to the vetted address."
+
+  =specs/Hosted-Tenant-Isolation.md:1516-1520@f358c1fb7f= (repository
+  fetcher, same rule): "Redirects are not followed …: their destination is
+  chosen by the remote after the check and would be connected to unpinned".
+
+  =crates/ah-outbound-address/src/lib.rs:419-423@f358c1fb7f= (=vet_host=
+  doc): "The caller must connect to the returned addresses only".
+
+  Threat model, =docs/Security-Review-Threat-Model.md:71-82@f358c1fb7f=
+  (§Threat Actors: "Authenticated user attempting to access another
+  account, tenant …"). The server's own network position is such a resource.
+
+* Evidence
+
+  Found by reading code at f358c1fb7f; nothing was built or run. The cited
+  code was unchanged at 84784f626d, and no commit has touched
+  =gitlab_oauth.rs= or the GitLab client since: at the current origin/agents
+  =gitlab_oauth.rs:264=, =:483= and =:861= still build
+  =reqwest::Client::new()= and =client.rs:488= the same. A second,
+  independent reader re-read the cited code and spec at the tip and
+  confirmed it.
+
+  #+begin_example
+  crates/ah-rest-server/src/handlers/gitlab_oauth.rs:1022-1030  vet_host(..)?; Ok(())     # addresses dropped
+  crates/ah-rest-server/src/handlers/gitlab_oauth.rs:264        let http = reqwest::Client::new();
+  crates/ah-rest-server/src/handlers/gitlab_oauth.rs:483        let http = reqwest::Client::new();
+  crates/ah-rest-server/src/handlers/gitlab_oauth.rs:861        let http = reqwest::Client::new();
+  crates/ah-bot-manager/src/adapters/gitlab/client.rs:485-490   RealGitLabApiClient::new -> reqwest::Client::new()
+  rg -n 'resolve_to_addrs|redirect::Policy|dns_resolver' crates/ah-rest-server/src crates/ah-bot-manager/src
+      -> only handoff_view_proxy.rs (Policy::none)
+  #+end_example
+
+  The redirect default and the DNS re-resolution come from reqwest
+  0.12.28 (=Cargo.lock=), =async_impl/client.rs= and =redirect.rs=, read
+  from the registry copy.
+
+  Related gaps on the same calls (no timeouts, uncapped bodies, a
+  synchronous DNS lookup on the async workers) are recorded separately
+  (Related).
+
+* Suggested direction
+
+  - =validate_platform_base_url= returns the vetted addresses and port.
+  - One helper (ideally in =ah-outbound-address=) builds a client pinned
+    with =ClientBuilder::resolve_to_addrs(host, vetted)=, with
+    =redirect(Policy::none())= and connect, read and total timeouts, and
+    treats any 3xx as a failure.
+  - Every path that reaches a tenant-supplied or stored base URL uses that
+    helper and vets the stored URL again at each use: the install callback,
+    GAT, group webhook, user callback, and =RealGitLabApiClient= through a
+    per-install client or factory (which also covers =webhook_rescue= and
+    dispatch).
+  - The caller gets fixed error text; the upstream status and error go to
+    the log.
+  - Trade-off: a self-managed GitLab behind a redirecting front door stops
+    working until its operator allow-lists it or the tenant supplies the
+    final URL.
+
+  The test-only =allow_insecure_platform_urls= bypass turns the guard off
+  completely. Replacing it with an allow-list plus a test resolver would
+  let the tests run the real guard.
+
+* Related
+
+  - =issues/2026-11-30-the-email-irc-and-matrix-installs-connect-to-tenant-supplied-hosts-without-the-routable-address-check.org=
+    covers the Email, IRC and Matrix installs and uses GitLab as its
+    "compliant" control. This issue is the GitLab half: the guard is there,
+    but the connection is not held to it. The Zulip install has no guard at
+    all; that is recorded in the audit ledger as new evidence for the
+    2026-11-30 issue.
+  - =issues/2026-12-10-gitlab-and-zulip-install-requests-have-no-timeout-or-size-cap-and-block-the-servers-workers-on-dns.org=
+    (the same clients' timeouts, body caps and blocking DNS).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Regression tests in =crates/ah-rest-server/tests/= (beside =gitlab_m1.rs=
+  to =gitlab_m3.rs=), on a multi-tenant server with an injectable resolver
+  in place of the =allow_insecure_platform_urls= bypass. Each asserts the
+  expected behaviour, so it fails today and passes once fixed:
+
+  - an admitted upstream that answers =302= or =307= to a second, not
+    allow-listed loopback listener, on each of the install callback, GAT,
+    group webhook, user callback and rescue calls: every call fails, and
+    the second listener records no connection;
+  - a resolver that returns an admitted address on the first lookup and a
+    refused one afterwards: only the admitted address is ever connected to;
+  - an install row whose host now resolves to a refused address: the GAT,
+    user-callback and rescue routes answer =400=;
+  - the error text returned to the caller carries no upstream status or URL.
+
+  Control: the same flows without redirects, against an admitted address,
+  succeed.

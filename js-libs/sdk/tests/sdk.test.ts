@@ -6,6 +6,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   BudgetExhausted,
+  FeedbackSessionRequired,
   LoopStateConflict,
   OutputSchemaRejected,
   SdkScopeViolation,
@@ -130,6 +131,68 @@ describe('TaskOrchestrationSDK', () => {
       answers: [{ answer: 'a', sessionId: 'ses-a', state: 'exploring' }],
     });
     expect(calls[2].body).toMatchObject({ continuesFrom: 'ses-a', workingCopy: 'inherit' });
+  });
+
+  it('a feedback request names the session the SDK runs in', async () => {
+    const bodies: unknown[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      expect(String(input)).toBe('http://localhost:3001/api/v1/tasks/task-1/feedback');
+      expect(init?.method).toBe('POST');
+      bodies.push(JSON.parse(String(init?.body)));
+      return json({ id: 'fb-1', status: 'pending' }, 201);
+    });
+    vi.stubEnv('AH_SESSION_ID', 'ses-from-env');
+    try {
+      const fromEnv = new TaskOrchestrationSDK({
+        baseUrl: 'http://localhost:3001/api/v1',
+        token: 'token-1',
+        taskId: 'task-1',
+        fetch: fetchMock as typeof fetch,
+      });
+      await fromEnv.feedback.queue({ type: 'question', question: 'Ship it?' });
+      // A session the request names itself wins over the environment's.
+      await fromEnv.feedback.ask({ type: 'question', question: 'Now?', sessionId: 'ses-own' });
+      const fromOption = new TaskOrchestrationSDK({
+        baseUrl: 'http://localhost:3001/api/v1',
+        token: 'token-1',
+        taskId: 'task-1',
+        sessionId: 'ses-option',
+        fetch: fetchMock as typeof fetch,
+      });
+      await fromOption.feedback.queue({ type: 'question', question: 'Later?' });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+
+    expect(bodies).toEqual([
+      { type: 'question', question: 'Ship it?', sessionId: 'ses-from-env' },
+      { type: 'question', question: 'Now?', sessionId: 'ses-own' },
+      { type: 'question', question: 'Later?', sessionId: 'ses-option' },
+    ]);
+  });
+
+  it('a feedback request with no session is refused before the server is called', async () => {
+    const fetchMock = vi.fn(async () => json({ id: 'fb-1', status: 'pending' }, 201));
+    // Blank is no session: the variable an unrelated launcher left empty
+    // must not be sent as one.
+    vi.stubEnv('AH_SESSION_ID', '  ');
+    try {
+      const sdk = new TaskOrchestrationSDK({
+        baseUrl: 'http://localhost:3001/api/v1',
+        token: 'token-1',
+        taskId: 'task-1',
+        fetch: fetchMock as typeof fetch,
+      });
+      const refused = sdk.feedback.queue({ type: 'question', question: 'Ship it?' });
+      await expect(refused).rejects.toBeInstanceOf(FeedbackSessionRequired);
+      await expect(refused).rejects.toThrow(/sessionId/);
+      await expect(
+        sdk.feedback.ask({ type: 'question', question: 'Ship it?', sessionId: '' }),
+      ).rejects.toBeInstanceOf(FeedbackSessionRequired);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('cancelSession accepts the empty 200 the server answers a DELETE with', async () => {

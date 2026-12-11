@@ -1,0 +1,74 @@
+#+TITLE: No manager agent can call the manager.scheduled_task tools, because nothing registers them
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-scheduled-tasks-tools/src/manager_shim.rs (register_all), crates/ah-manager-agent/src/lib.rs (ManagerAgentToolRegistry)
+  :spec: =specs/Scheduled-Tasks.md= "Manager-Agent tool surface"
+  :severity: medium
+  :kind: gap
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  The eleven tools exist as a library (=ScheduledTaskTools= in
+  =crates/ah-scheduled-tasks-tools/src/lib.rs@421bab188b=) with a shim that
+  adds them to a registry:
+  =pub fn register_all(registry: &mut ManagerAgentToolRegistry)=
+  (=crates/ah-scheduled-tasks-tools/src/manager_shim.rs:599@421bab188b=).
+
+  Nothing outside tests calls it. A search for =register_all= and
+  =ManagerAgentToolRegistry::new= at 421bab188b finds:
+  - the definition and the crate's own tests;
+  - doc comments in =crates/ah-manager-agent/src/lib.rs= (lines 44-47);
+  - registry construction only inside that file's =#[cfg(test)]= modules
+    (lines 372 and 436 onward).
+
+  No crate depends on =ah-scheduled-tasks-tools= except for tests. The REST
+  server, the CLI and the LLM proxy build no =ManagerAgentToolRegistry=. A
+  manager session is never offered a =manager.scheduled_task.*= tool.
+
+* Expected
+  =specs/Scheduled-Tasks.md:918-920@421bab188b= ("Manager-Agent tool surface"):
+  "The Manager Agent gets tools namespaced =manager.scheduled_task.*= that
+  perform the REST endpoints' operations in-process, directly on the
+  scheduled-task store". The table at lines 922-934 lists all eleven, and the
+  section marks none of them as planned. The architecture diagram (line 119)
+  and the worked example (lines 1076-1079) have the manager call them.
+  Verification points 21-22 (line 1242) test them through the manager.
+
+  Other documents rely on this too:
+  - =specs/Delegated-Agent-Layer.md:1077-1079@421bab188b= says subsystems
+    register their tool families against the registry, and points at
+    =register_all=.
+  - =ah-lib/guides/Away-Hours-Work.md:124@421bab188b= tells the fleet manager:
+    "Your tools are =manager.scheduled_task.*=".
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading:
+  =git grep -n "register_all\|ManagerAgentToolRegistry::new" origin/agents -- crates=
+  returns only the shim, its tests, doc comments and test modules.
+
+* Related
+  - =issues/2026-11-08-a-manager-tool-trigger-under-replace-leaves-the-replaced-runs-task-running.org=
+    notes in passing ("Latent today: =manager_shim::register_all= has no
+    caller outside tests"), but it records the Replace defect, not the missing
+    wiring.
+  - =issues/2026-11-08-the-manager-scheduled-task-tools-accept-schedules-the-rest-surface-refuses.org=
+    covers the tools' validation.
+  - =milestones/Scheduled-Tasks.milestones.org= S.7 is marked =completed= and
+    calls the registry shim "a future" step.
+  - The audit-claim ledger had no claim on =manager.scheduled_task= or
+    =register_all=.
+
+* Confirmation
+  Not yet confirmed. Start a manager session (the =@fleet-manager= seed)
+  and list its tools. Expected: the eleven =manager.scheduled_task.*= names.
+  Actual: none of them. Control: the shim's own tests, which build a
+  =ManagerAgentToolRegistry= and call =register_all=, see all eleven names
+  today, so the tools exist and only the wiring into a real manager session
+  is missing.

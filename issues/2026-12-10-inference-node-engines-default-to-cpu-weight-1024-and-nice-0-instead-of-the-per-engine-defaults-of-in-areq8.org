@@ -1,0 +1,47 @@
+#+TITLE: Every inference-node engine defaults to CPU weight 1024 and nice 0; the per-engine defaults of IN-AREQ8 (talker 8192/−20, STT and TTS 8192/0) are not applied
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-inference-node/src/config.rs= (=EngineConfig::cpu_weight=, =nice=, =default_cpu_weight=), =nix/nixos-modules/ah-inference-node.nix= (=cpuWeight=, =nice=)
+  :severity: medium
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =EngineConfig::cpu_weight= defaults through =default_cpu_weight()= to =1024=, and =nice=
+  through =#[serde(default)]= to =0=, whatever the capability
+  (crates/ah-inference-node/src/config.rs:233-238, :276-278@0abed1535a). The NixOS module
+  does the same: =cpuWeight= default =1024=, =nice= default =0=
+  (nix/nixos-modules/ah-inference-node.nix:93-102@0abed1535a). A =dialogue=, =stt= or =tts=
+  engine configured without these keys runs at the LLM's weight and priority.
+
+* Expected
+
+  specs/Inference-Node.md:198-204@0abed1535a (IN-AREQ8): "Each engine has a CPU weight and
+  a nice value in configuration. The defaults follow measurements on CI-loaded GPU hosts:
+  Talker 8192 / −20; Speech-to-text, text-to-speech 8192 / 0; LLM 1024 / 0." IN1's
+  deliverable "NixOS module with per-engine CPU weight and nice (IN-AREQ8)" is ticked
+  (milestones/2026-11-27-Inference-Node.milestones.org:116-119).
+
+* Evidence
+
+  Code reading at 0abed1535a, re-checked at 61eecd26de, unchanged (code read, not run).
+  =checks.x86_64-linux.ah-inference-node-test= checks configured values, not defaults.
+
+* Related
+
+  - milestones/2026-11-27-Inference-Node.milestones.org IN1 (the ticked NixOS-module
+    deliverable, :116-119)
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a test (a config unit test in
+  crates/ah-inference-node, and the same case in =checks.x86_64-linux.ah-inference-node-test=)
+  that loads a =dialogue= engine with no =cpu-weight= or =nice= and expects =CPUWeight=8192=
+  and =Nice=-20= on its unit, and an =stt= engine that expects =8192= / =0=. It fails today
+  because both get =1024= / =0=. Control: an =llm= engine with no keys expects =1024= / =0=
+  and passes today.

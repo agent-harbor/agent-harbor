@@ -1,0 +1,109 @@
+#+TITLE: A session's inline message is cut at 600 characters by the proxy note, TUI injection and the hook, not at ANC-AREQ7's 4000, and the proxy and TUI forms drop the follow_up that reads the rest
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Notification-Channel.md, crates/ah-domain-types/src/notification_notice.rs, crates/ah-notification-routing/src/agent_session_inbound.rs
+  :kind: contradiction
+  :severity: medium
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Notification-Channel.md vs ah-domain-types notification_notice / ah-notification-routing agent_session_inbound
+  :END:
+
+* Observed
+  The spec gives two different bounds for one event's text, and the code follows
+  whichever renderer the event happens to pass through.
+
+  - =specs/Agent-Notification-Channel.md= ANC-AREQ7, bullet "A message from another
+    session carries its text inline", lines 266-272@0abed1535a: "The text is quoted as
+    data: every line prefixed, every control character other than a newline or a tab
+    replaced, bounded to 4000 characters, [...] A longer text is cut at the bound and
+    ends with a note naming the =follow_up= command."
+  - Same spec, § "Active Proxy delivery (=proxy-inject=)", the note's text, lines
+    3021-3029@0abed1535a: "The source and the follow-up command are not shown." and "The
+    kind and the summary are each cut to 600 characters (a field that is cut ends in
+    =… [truncated]=) and put on one line". TUI injection uses the same elements
+    (ANC-AREQ5).
+
+  The code:
+  - =crates/ah-notification-routing/src/agent_session_inbound.rs=,
+    =session_messaged_event= (line 421@0abed1535a) and =quoted_session_words= (line
+    300): for a =MessageSender::Session= sender the whole frame (a header of about 150
+    characters plus the two ids, then up to 4000 prefixed characters of the sender's
+    words, then the "[cut at 4000 characters; `ah session delivery …` reads the whole
+    message]" note) is put in the event's =summary=, with =trust: external= and
+    =follow_up= set.
+  - =crates/ah-domain-types/src/notification_notice.rs=, =MAX_FIELD_CHARS = 600=
+    (line 38), =bounded= (line 400), =one_line= (line 435), =harness_element= (line
+    338): the proxy note (=proxy_note.rs:177=) and TUI injection (=tui_inject.rs:202=)
+    cut the summary to 600 characters, join its lines with spaces and never show
+    =follow_up=. =render_notice= (line 208), used by the =native-hook= reader, cuts each
+    field to 600 characters too (lines 244, 273), though it does print the follow-up.
+
+  So a session's message of more than roughly 400 characters reaches the agent through
+  these readers cut at about 400 characters of its words, ending "… [truncated]". The
+  ANC-AREQ7 "cut at 4000" note, which names the command that reads the rest, is past
+  the cut. On the proxy-note and TUI routes the =follow_up= is not shown either, so the
+  agent is given no command that reads the rest. Only the =ah agent notifications=
+  JSON stream carries the bound ANC-AREQ7 states.
+
+  This can happen today. =session_has_active_channel= routes a message onto the
+  channel only when the session's own monitor is attached, but the monitor and the
+  Active Proxy note drain one queue through shared cursors (§ "The command": the
+  own monitor "starts after the events the session's Active Proxy note has already
+  delivered"). So a proxied Claude Code session can receive the =session.messaged=
+  line as a =<harness-info>= element instead of a monitor line. Once ANC-AREQ7's
+  launch tiers count as active channels (=native-hook=, =inject-mid-turn=,
+  =proxy-inject=; milestone M16), these readers become the main route.
+
+* Expected
+  ANC-AREQ7: an inline message is bounded to 4000 characters, and "a longer text is cut
+  at the bound and ends with a note naming the =follow_up= command", on every route
+  that counts as an active channel. § "Active Proxy delivery" sets 600 and no
+  follow-up for every event. The spec has to say which bound applies to a
+  =session.messaged= frame on the proxy note, TUI injection and the hook.
+
+* Evidence
+  Inferred from reading the code at 0abed1535a; nothing was run. Read:
+  =specs/Agent-Notification-Channel.md= ANC-AREQ5, ANC-AREQ7, § "The command", § "Active
+  Proxy delivery"; =crates/ah-notification-routing/src/agent_session_inbound.rs=
+  (=quoted_session_words=, =session_messaged_event=);
+  =crates/ah-domain-types/src/notification_notice.rs= (=MAX_FIELD_CHARS=, =bounded=,
+  =one_line=, =harness_element=, =render_notice=); =proxy_note.rs=, =tui_inject.rs=;
+  =crates/ah-notification-routing/src/agent_session_channel.rs=. M17's verification
+  tests (=crates/ah-rest-server/tests/session_sender.rs=) check the monitor stream
+  only.
+  Re-checked at f358c1fb7f: still present. The 4000-character bound is at line 281 of the tip
+  and the 600-character cut at line 3053. The 2026-12-10 amendment ("Every channel has an idle
+  backstop", milestone M16, planned) makes TUI injection type a =session.messaged= event to any
+  idle session as a harness element (now with an =id= attribute, § "Active Proxy delivery"), so
+  the 600-character cut will also apply on that path once M16 lands.
+
+* Suggested direction
+  Either let a =session.messaged= frame from an authenticated session pass these
+  renderers with its own 4000-character bound and its prefixed lines (the hook form
+  already frames external text line by line), or have the spec state the 600-character
+  bound for these routes. In the second case the cut element must still name the
+  =follow_up= command (e.g. =ah session delivery <session> <operation>=), since the
+  rest of the message is otherwise unreachable for the agent. The first keeps
+  ANC-AREQ7's promise and costs context, while the second keeps elements to one short
+  line.
+
+* Related
+  - specs/Agent-Notification-Channel.md ANC-AREQ5, ANC-AREQ7; milestone
+    =milestones/2026-09-26-Agent-Notification-Channel.milestones.org= M17 (completed,
+    inline frame), M16 (planned, backstop on =native-hook= / =proxy-inject=).
+  - issues/2026-12-08-a-message-routed-to-a-native-hook-or-proxy-inject-channel-never-reaches-an-agent-idle-at-its-prompt.org
+    (different defect: wake-up, not truncation).
+
+* Confirmation
+  Not yet confirmed. Unit test in =crates/ah-domain-types/src/notification_notice.rs=
+  (or =crates/ah-notification-routing/tests/agent_session_channel.rs=), all platforms:
+  build an event with =session_messaged_event= for a =MessageSender::Session= sender
+  and a 2000-character message of 40 lines, convert it to an =AgentNotice=, and render
+  it with =render_harness_elements= and with =render_notice_batch=.
+  - Assert that the rendered text holds all 2000 characters of the message (exact
+    substring check per line). Expected per ANC-AREQ7: holds. Actual: cut at about 400
+    characters, ending =… [truncated]=.
+  - With a 5000-character message, assert that the harness element contains
+    =ah session delivery=. Expected: present. Actual: absent.

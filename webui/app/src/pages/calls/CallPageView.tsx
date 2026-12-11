@@ -118,7 +118,12 @@ export function CallPageView(props: { vm: CallPageVM }): JSX.Element {
         <Match when={vm.state() === 'ended' && vm.record()}>
           {record => (
             <div class="p-6" data-testid="call-page-ended">
-              <CallRecord record={record()} />
+              <CallRecord
+                record={record()}
+                onAnswerVerdict={vm.answerVerdict}
+                verdictBusy={vm.verdictBusy()}
+                verdictError={vm.verdictError()}
+              />
             </div>
           )}
         </Match>

@@ -1,0 +1,96 @@
+#+TITLE: WebUI-PRD's endpoint lists name routes the server does not serve, and the REST client implements some of them
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b7b7b366b
+  :area: specs/WebUI-PRD.md (endpoint lists), crates/ah-rest-server/src/server.rs (routes), js-libs/rest-client/src/client.ts
+  :spec: specs/WebUI-PRD.md § Feedback Request UI, § Repository Management, § API Integration, § Account Menu (Group chat onboarding), § Browser Profile Manager, § AgentHarborFS Snapshot Browser
+  :kind: stale
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  Each route below is named by =specs/WebUI-PRD.md@b7b7b366b= and is not
+  mounted by =crates/ah-rest-server/src/server.rs@b7b7b366b=; the route the
+  server and the WebUI use instead is given.
+
+  | Spec line | Spec says | Served instead |
+  |-----------+-----------+----------------|
+  | 2447, 4177 | =GET /api/v1/tasks/{id}/feedback/{fid}/= serves the feedback HTML | =GET .../feedback/:fid/content/*path= (=server.rs:1984-2005=), as =specs/Agent-Feedback.md= § CSP applied to served content says |
+  | 2849, 4178 | =GET /api/v1/repos/{id}/branches= (branch autocomplete) | =GET /api/v1/repositories/:id/branches= (=server.rs:3201=); only =GET /repos= (the list) is under =/repos= |
+  | 3399 | =POST /api/v1/manager/rooms/invite= mints the room-bind token | =POST /api/v1/chat/room-tokens= (=server.rs:3929=), which the same spec's table lists at =:3477= and =ah manager rooms invite= calls (=crates/ah-cli/src/manager.rs:1268=) |
+  | 4518-4522 | =GET/POST /api/v1/browser-profiles=, =DELETE .../:id=, =POST .../:id/status=, =POST .../:id/login= | none; the Credentials page's Browser Sessions tab uses =GET/POST /api/v1/credentials/:id/browser-session=; the only browser-profile route is =GET /api/onboard/browser-profiles= (=server.rs:4207=, nested under =/api= at =:4254=) |
+  | 4544 | =GET /api/v1/sessions/:id/snapshots= (snapshot browser data) | =GET /api/v1/sessions/:id/fs-snapshots= (=server.rs:2614=) |
+  | 4545 | =POST /api/v1/snapshots/:id/branch= | =POST /api/v1/branches= with =fromSnapshot= and =name= (=server.rs:2318=, =handlers/branches.rs:92-111=) |
+
+  A further entry names a served route for the wrong job: =:4546= says
+  =DELETE /api/v1/snapshots/:id= deletes a snapshot "and reclaim[s] its disk
+  space". That route is mounted (=server.rs:2303-2306=), but the browser's
+  "Delete Selected" reclaims through
+  =POST /api/v1/sessions/:id/fs-snapshots/reclaim= (=server.rs:2622=;
+  =reclaimSessionFsSnapshots=, =client.ts:5389-5393=), which the list does
+  not name.
+
+  The shared REST client implements several of the unserved routes, with
+  no caller in the WebUI: =getSnapshotBrowser= (=GET /sessions/{id}/snapshots=)
+  and =createBranchFromSnapshot= (=POST /snapshots/{id}/branch=)
+  (=js-libs/rest-client/src/client.ts:6416-6432@b7b7b366b=), and
+  =listBrowserProfiles=, =createBrowserProfile=, =deleteBrowserProfile=,
+  =checkProfileStatus= and =launchLoginFlow= over =/browser-profiles=
+  (=client.ts:6350-6405=). A caller of any of them would get the JSON
+  =404= of a reserved =/api/= path.
+
+* Expected
+
+  The spec's endpoint lists name the routes the WebUI uses, so a reader
+  building against them reaches a route that exists. The routes that do
+  exist are documented in =specs/REST-Service/API.md= and, for feedback
+  content, in =specs/Agent-Feedback.md=.
+
+* Evidence
+
+  Found by reading the spec, the router and the client at b7b7b366b;
+  nothing was run.
+
+  - =rg -n 'browser-profiles|snapshots|/branches|room|feedback' crates/ah-rest-server/src/server.rs=
+    for the mounted routes;
+    =rg -n 'getSnapshotBrowser|createBranchFromSnapshot|listBrowserProfiles' webui/app/src webui/shared/src=
+    (tests and stories excluded) finds no caller.
+  - The Browser Profile Manager section says it is superseded by the
+    Credentials and Sessions page; its endpoint list was kept.
+  - No other merged router serves the unserved rows: the hosted platform
+    router (=server.rs:4405-4453=) does not, and the mock routers
+    (=server.rs:4266-4281=) are merged only when =mock_control_state= is set,
+    which production leaves =None= (=crates/ah-rest-server/src/dependencies.rs:6470=).
+    The =platform/= submodule's own routers are not in this checkout.
+  - An independent reader re-checked every row at b7b7b366b and upheld the
+    finding; its corrections (rows =:4545= and =:4546=, the onboarding path)
+    are applied here.
+
+* Suggested direction
+
+  Correct the entries above to the served routes (or delete the Browser
+  Profile Manager's list with the section it belongs to), name the reclaim
+  route in the snapshot browser's list, and remove the REST client methods
+  that target routes nothing serves.
+
+* Related
+
+  - issues/2026-12-11-create-fork-in-the-task-pages-snapshot-browser-does-nothing.org (the snapshot browser's fork action, which the page does not wire)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Expected: every route the PRD's endpoint lists name is mounted. A
+  route-table test that reads those lists and checks each against the
+  router would show it; today =GET /api/v1/sessions/<id>/snapshots=,
+  =POST /api/v1/snapshots/<id>/branch=, =GET /api/v1/browser-profiles=,
+  =GET /api/v1/repos/<id>/branches= and =POST /api/v1/manager/rooms/invite=
+  each answer the reserved-path JSON =404= against a running daemon.
+  Control: the routes in the table's third column answer on the same
+  daemon.

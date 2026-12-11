@@ -1,0 +1,66 @@
+#+TITLE: =ah ssh= ignores the global =--non-interactive= and =--json= flags its spec lists
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/main.rs= (dispatch of =Commands::Ssh= / =Commands::Winrm=), =crates/ah-cli/src/ssh.rs= (=SshArgs::run_with_transport=, =to_task_create_args=)
+  :spec: =specs/CLI/ssh.md= § ah ssh, lines 27-28 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =--non-interactive= and =--json= are global flags of =Cli=
+  (=crates/ah-cli/src/lib.rs:400-407@0abed1535a=), so =ah ssh host --json= parses.
+  The dispatch passes neither to the command:
+
+  #+begin_example
+  Some(Commands::Ssh(args)) => {
+      let fs_snapshots = cli.fs_snapshots.unwrap_or_default();
+      args.run(cli.config.as_deref(), cli.repo.clone(), fs_snapshots).await
+  }
+  #+end_example
+
+  (=crates/ah-cli/src/main.rs:990-993=; =Winrm= at 994-997 is the same).
+  =SshArgs::run_with_transport= (=ssh.rs:197-206=) then calls
+  =TaskCreateArgs::run(…, false)= with =json= hard-coded =false=, and
+  =SshArgs::to_task_create_args= (=ssh.rs:151-178=) builds the task with
+  =..TaskCreateArgs::default()=, so =non_interactive= is =false= and
+  =output_format= is =text=. By contrast the =ah task= dispatch passes
+  =cli.json= (main.rs:978-989), and the =ah agent start= dispatch copies both
+  =cli.non_interactive= and =cli.json= into its arguments (main.rs:1032-1039).
+  Both flags are silently dropped for =ah ssh= and =ah winrm=.
+
+* Expected
+
+  =specs/CLI/ssh.md:27-28@0abed1535a=, OPTIONS of =ah ssh=:
+
+  #+begin_example
+  --non-interactive            Run in batch/headless mode without interactive TTY
+  --json                       Stream remote session events in JSON format
+  #+end_example
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading: =git show origin/agents:crates/ah-cli/src/main.rs | sed -n '978,997p;1032,1039p'=;
+  =git show origin/agents:crates/ah-cli/src/ssh.rs | sed -n '150,206p'=.
+
+* Related
+
+  - =2026-12-10-ssh-md-documents-identity-workspace-agent-command-and-winrm-auth-options-ah-ssh-and-ah-winrm-do-not-take.org= (this audit).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah ssh user@host --non-interactive --json --agent claude -- "say hi"= against
+  a reachable host: the session allocates an interactive PTY and prints text, not
+  JSON events. Unit-test idea: assert that the =TaskCreateArgs= built for
+  =ah ssh --non-interactive= has =non_interactive == true= and that =json= reaches
+  =TaskCreateArgs::run=.

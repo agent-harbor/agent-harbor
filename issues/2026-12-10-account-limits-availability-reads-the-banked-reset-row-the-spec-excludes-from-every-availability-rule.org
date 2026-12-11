@@ -1,0 +1,59 @@
+#+TITLE: The account-limits availability reads the banked-reset row, which the spec says no availability rule reads
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/handlers/account_limits.rs, crates/ah-account-limits/src/freshness.rs
+  :kind: divergence
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Account-Limits-Dashboard.md vs ah-rest-server account-limits handler
+  :END:
+
+* Observed
+  Spec, specs/Account-Limits-Dashboard.md § Banked resets, "Not a selection input", line 803-805@0abed1535a:
+  "The selection snapshot keeps `available_resets` at 0 (`rate_limit_info_from_window`), and no
+  availability, held-window or fault rule reads the row".
+
+  Code: ~AccountRows::availability~ (crates/ah-rest-server/src/handlers/account_limits.rs:718@0abed1535a)
+  passes ~self.window_values()~ — every window of the account, the ~credits~/~reset_credits~ row
+  included — to ~ah_account_limits::availability~ (crates/ah-account-limits/src/freshness.rs:170@0abed1535a).
+  The rows loop that builds ~AccountRows~ (account_limits.rs:430-445@0abed1535a) takes out only
+  ~load/<reporter>~ rows (~is_load_window~) and the AL48 markers (~is_five_hour_limit_marker~); nothing
+  takes out ~is_reset_credits_window~. Inside ~availability~ the row takes part in two rules:
+  - ~windows.is_empty()~ → ~no_source~: an account whose only stored row is the banked-reset row reads
+    ~now~ instead of ~unknown~/~no_source~;
+  - "~stale~ when every window is stale" (~classified.iter().all(... == Freshness::Stale)~): a Claude
+    banked-reset row whose ~reset_at_ms~ (~juniper_tide.next_available_at~ / ~cedar_ember.cooldown_until~,
+    set at crates/ah-account-limits/src/bodies.rs:1157@0abed1535a) has passed classifies as ~RolledOver~,
+    never ~Stale~, so an account whose plan windows are all stale is served ~state: now, stale: false~.
+  ~pacing~ does exclude the row (~is_reset_credits_row~, crates/ah-account-limits/src/pacing.rs:246@0abed1535a),
+  so the omission is specific to availability.
+
+* Expected
+  § Banked resets (line 804): no availability rule reads the row; § Availability (line 1179-1181): "`stale = true`
+  when every window of the account is stale ... with `reason = stale`", and `no_source` "when the account has no
+  window at all" — over the account's limit windows, not its banked-reset balance.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read: handlers/account_limits.rs (row grouping, ~window_values~,
+  ~availability~), freshness.rs (~availability~, ~classify_freshness~), bodies.rs (reset-credits row), pacing.rs.
+
+  Re-checked at f358c1fb7f: still present. At the tip ~AccountRows::availability~ is handlers/account_limits.rs:766 and the row loop :449-464; still no ~is_reset_credits_window~ filter.
+
+* Suggested direction
+  Filter ~is_reset_credits_window~ out of the slice ~AccountRows::availability~ passes (and of the
+  availability-sort's ~peak_used_percent~ input for symmetry), or make ~ah_account_limits::availability~ skip it,
+  so every caller agrees.
+
+* Related
+  specs/Account-Limits-Dashboard.md § Banked resets, § Availability; milestone AL27 in
+  milestones/2026-10-21-Account-Limits-Dashboard.milestones.org.
+
+* Confirmation
+  Not yet confirmed. Test idea (unit, crates/ah-rest-server account-limits handler tests or a pure test beside
+  ~freshness::availability~): seed an ~anthropic~ account with a ~weekly~ row observed 2 h ago (budget 15 min, so
+  stale) and a ~credits~/~reset_credits~ row with ~reset_at_ms~ 30 min ago, observed 2 h ago. Assert the served
+  ~availability~ is ~{state: now, stale: true, reason: stale}~ (actual today: ~stale: false~, no reason). Second
+  case: only the banked-reset row → assert ~{state: unknown, reason: no_source}~ (actual: ~now~). Exact comparison;
+  all platforms.

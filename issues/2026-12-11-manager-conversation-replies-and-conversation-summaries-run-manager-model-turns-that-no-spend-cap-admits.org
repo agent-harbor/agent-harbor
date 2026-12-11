@@ -1,0 +1,85 @@
+#+TITLE: Manager conversation replies and conversation summaries run Manager model turns that no spend cap admits
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/manager_conversation_reply.rs (reply); crates/ah-rest-server/src/manager_conversation_summary.rs (summarize_one, sweep); crates/ah-rest-server/src/spend_dispatch.rs (ManagerTurnAdmitter)
+  :spec: =specs/Spend-Circuit-Breakers.md= "Boundary 2: =ah-manager-agent= and Task Orchestration SDK Dispatch Gate" (item 1, "A Manager turn")
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  Only the evaluation scheduler admits a Manager turn. It calls
+  =ManagerTurnAdmitter::admit= before =framework.decide=
+  (=crates/ah-rest-server/src/evaluation_scheduler.rs:1603-1617@56b0a9b1b7=;
+  =ManagerTurnAdmitter=, =crates/ah-rest-server/src/spend_dispatch.rs:1299@56b0a9b1b7=).
+
+  Two other paths run the server's Manager model with no admission. Neither
+  file names a spend cap, the admission locks or =admit_dispatch=:
+  - Conversation replies (FM-AREQ47). Each operator turn of a Manager
+    conversation calls =spawn_reply=
+    (=crates/ah-rest-server/src/handlers/manager_conversations.rs:183= and
+    =:347@56b0a9b1b7=). =reply= then runs a Manager fork:
+    =setup.llm.converse(conversation_id, &prompt, ...)=
+    (=crates/ah-rest-server/src/manager_conversation_reply.rs:226@56b0a9b1b7=).
+  - Conversation summaries (FM-AREQ48). With
+    =manager.conversation-summarize-on-expiry= on, the server starts a
+    background sweeper (=server.rs:659@56b0a9b1b7=). For each settled
+    conversation it runs =summarize_one=, which calls
+    =llm.respond(ManagerSituation::ChannelMessage, &prompt)=
+    (=crates/ah-rest-server/src/manager_conversation_summary.rs:75@56b0a9b1b7=).
+
+  So with the organization's daily cap or the =manager= role's cap tripped,
+  the evaluation scheduler defers every evaluation with =budget_exhausted=,
+  while these two paths keep running Manager model requests. No proxy gates
+  them either: no production session has a turn gate installed (see Related).
+
+* Expected
+  =specs/Spend-Circuit-Breakers.md:678-680@56b0a9b1b7= (§ "Boundary 2",
+  item 1, "Pre-dispatch check on =spawnSession=, =ask=, and Manager tools"):
+  "Before spawning a sub-session or executing a Manager LLM turn, the
+  dispatcher evaluates =SpendEnforcer::check_dispatch_admission(scope,
+  role_reservation)=."
+
+  Lines 724-725 ("A Manager turn"): "The server's evaluation scheduler admits
+  every Manager turn before the Manager is asked." A turn that does not go
+  through the scheduler is still a Manager LLM turn, and the organization's
+  and the =manager= role's caps hold all of the organization's spend.
+
+  The spec does not say which campaign a conversation turn belongs to (it
+  evaluates no session). The organization's calendar windows and the
+  =manager= role's caps apply to it either way.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading at 56b0a9b1b7; nothing was run.
+
+* Related
+  - =issues/2026-12-07-no-production-session-has-a-spend-gate-installed-in-its-proxy.org=
+    (open): no proxy gates any production turn. Its planned fix (M12,
+    § "The session's gate in its proxy", item 5) gates Manager evaluation
+    sessions under the evaluated campaign. It does not name conversation
+    sessions or summaries.
+  - =milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org= M4 built
+    the scheduler's admission; M12 (planned) covers evaluations only.
+  - Searched =issues/= (live and deleted since 2026-09-01) for Manager
+    conversation, conversation summary and reply together with spend, budget
+    and gate, and the audit claim ledger: no record.
+
+* Confirmation
+  Not yet confirmed. Test idea
+  (=crates/ah-rest-server/tests/evaluation_scheduler_rest.rs= style, with a
+  scripted Manager): set =[spend] daily_tokens = 1= on the organization and
+  record one 10-token turn in the ledger, so the =org= =daily= window is
+  tripped. Post an operator turn to a Manager conversation. Expected: no
+  Manager request, and the conversation shows a refusal that names the
+  tripped cap. Actual: the scripted Manager is asked and its reply is posted.
+  Control: an evaluation in the same state is deferred with
+  =budget_exhausted=. A second case with
+  =manager.conversation-summarize-on-expiry= on and a settled conversation
+  should assert the summary sweeper makes no Manager request either.

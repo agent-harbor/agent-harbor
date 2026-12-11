@@ -1,0 +1,44 @@
+#+TITLE: Linux-Build-Host's acceptance commands use --sandbox vm and --sandbox-type vm, but --sandbox takes its value only as --sandbox=vm and --sandbox-type is deprecated
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/Linux-Build-Host-Required-Work.md=, =crates/ah-cli/src/sandbox_selection.rs= (=--sandbox=, =--sandbox-type=)
+  :severity: low
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =--sandbox= is declared with =num_args = 0..=1=, =require_equals = true= and
+  =default_missing_value = ""= (crates/ah-cli/src/sandbox_selection.rs:121-128@0abed1535a). In
+  =ah codex --sandbox vm …=, =--sandbox= takes the default profile and =vm= becomes a positional
+  argument. =--sandbox-type= is documented as "Deprecated: use --sandbox-profile <KIND>" (:134-136).
+
+* Expected
+
+  specs/Linux-Build-Host-Required-Work.md@0abed1535a:
+  - :464-467 (SC31 in-VM acceptance): "an `ah codex --sandbox vm --fs-snapshots agentharborfs-fuse`
+    invocation against an enrolled in-VM session must: …";
+  - :95 (§ SC15 remaining work): "`ah <agent> --sandbox-type vm --vm-orchestrator …`".
+
+  The acceptance text should use =--sandbox=vm= or =--sandbox-profile vm=.
+
+* Evidence
+
+  Code reading at 0abed1535a, re-checked at 61eecd26de, unchanged (code read, not run).
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: run the spec's form
+  =ah codex --sandbox vm --print-sandbox-spec= and check that it resolves the =vm= profile,
+  as the acceptance text assumes. By reading, today it resolves the default profile, not
+  =vm=, and =vm= is left as a positional argument. Control: =ah codex --sandbox=vm
+  --print-sandbox-spec= resolves =vm= today. The fix is to the spec text; a cheap lint could
+  reject =--sandbox vm= and =--sandbox-type= in specs/Linux-Build-Host-Required-Work.md.

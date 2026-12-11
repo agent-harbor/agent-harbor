@@ -667,7 +667,37 @@ export interface TaskOrchestrationSdkOptions {
   baseUrl?: string;
   token?: string;
   taskId?: string;
+  /**
+   * The session this SDK runs in, which every feedback request it creates
+   * names. Defaults to `AH_SESSION_ID`, the variable every session's
+   * processes inherit.
+   */
+  sessionId?: string;
   fetch?: typeof fetch;
+}
+
+/**
+ * A feedback request was about to be created with no session to name.
+ *
+ * Every feedback request names the session that asks it, so an async request
+ * is an inbox item of that session, and the server refuses one without
+ * `sessionId` with `400` (`specs/Agent-Feedback.md` § "Wire contract"). The
+ * SDK refuses it first, without calling the server, when neither the request,
+ * the `sessionId` option nor `AH_SESSION_ID` names one.
+ */
+export class FeedbackSessionRequired extends Error {
+  constructor() {
+    super(
+      'a feedback request must name the session that asks it: pass `sessionId` ' +
+        '(on the request or the SDK options) or run inside a session (AH_SESSION_ID)',
+    );
+    this.name = 'FeedbackSessionRequired';
+  }
+}
+
+/** A non-blank session id, or `undefined`. */
+function nonBlankSession(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined;
 }
 
 export class SdkError extends Error {
@@ -1101,6 +1131,7 @@ export class TaskOrchestrationSDK {
   private readonly baseUrl: string;
   private readonly token: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly sessionId: string | undefined;
   private discoveredTaskId: string | undefined;
   private negotiated: SdkContracts | undefined;
 
@@ -1118,6 +1149,7 @@ export class TaskOrchestrationSDK {
     this.token = token;
     this.fetchImpl = options.fetch ?? fetch;
     this.discoveredTaskId = options.taskId;
+    this.sessionId = nonBlankSession(options.sessionId ?? env?.['AH_SESSION_ID']);
   }
 
   async discover(): Promise<SdkCapabilities> {
@@ -1812,11 +1844,22 @@ export class TaskOrchestrationSDK {
   };
 
   readonly feedback = {
+    /**
+     * Create a feedback request naming the session that asks it: the
+     * request's own `sessionId`, else this SDK's session (the `sessionId`
+     * option, else `AH_SESSION_ID`). With none, throws
+     * {@link FeedbackSessionRequired} before calling the server.
+     */
     queue: async (request: unknown): Promise<unknown> => {
+      const body = (request ?? {}) as Record<string, unknown>;
+      const sessionId = nonBlankSession(body['sessionId']) ?? this.sessionId;
+      if (sessionId === undefined) {
+        throw new FeedbackSessionRequired();
+      }
       const taskId = await this.taskId();
       return this.request<unknown>(`/tasks/${encodeURIComponent(taskId)}/feedback`, {
         method: 'POST',
-        body: JSON.stringify(request),
+        body: JSON.stringify({ ...body, sessionId }),
       });
     },
     ask: async (request: unknown): Promise<unknown> => this.feedback.queue(request),

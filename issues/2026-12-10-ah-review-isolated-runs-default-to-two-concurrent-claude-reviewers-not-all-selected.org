@@ -1,0 +1,82 @@
+#+TITLE: An isolated =ah review= with the default agent runs two reviewers at a time, not every selected reviewer
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/review/invocation.rs= (=launcher_for_agent=, =LauncherCommand::max_default_concurrent=), =ah-lib/loops/review-isolation.ts= (=resolveReviewExecution=)
+  :spec: =specs/CLI/review.md= § "22) Review", DESCRIPTION and OPTIONS =-j, --jobs <N>=, lines 13-17 and 110-115 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =launcher_for_agent= (=crates/ah-cli/src/review/invocation.rs:589-593@0abed1535a=)
+  gives the =claude= launcher =max_default_concurrent: Some(2)=; every other
+  launcher has =None=. The dispatcher hands this to the loop as
+  =launcher.maxDefaultConcurrent=, and the default policy
+  (=defaultReviewFanOutPolicy.resolveExecution=,
+  =ah-lib/loops/review-fan-out.ts:397-405@0abed1535a=) passes it to
+  =resolveReviewExecution= (=ah-lib/loops/review-isolation.ts:192-221@0abed1535a=),
+  which, when =--jobs= is not given and the working copy is isolated, sets
+  =concurrency = min(reviewers, cap)=. With the default =--agent claude= and
+  =--working-copy isolated|worktree|cow-overlay=, a nine-reviewer default run
+  therefore runs two reviewers at a time. An explicit =--jobs= bypasses the cap.
+
+  The cap is deliberate (the code comment cites upstream 429s surfacing as
+  "ConnectionRefused" when one host runs many Claude sessions), but no spec
+  states it.
+
+* Expected
+
+  =specs/CLI/review.md:13-17@0abed1535a= (DESCRIPTION): "Reviews that use
+  workspace isolation run all selected reviewers concurrently by default,
+  because each reviewer receives a separately prepared workspace."
+
+  =specs/CLI/review.md:110-112@0abed1535a= (=-j, --jobs <N>=): "Defaults to
+  all selected reviewers when workspace isolation is used, and to 1 for
+  in-place review."
+
+  Either the default honours that, or the spec states the per-agent cap
+  (Claude: 2) and how to lift it (=--jobs=).
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading at 0abed1535a; nothing was built or run.
+
+  #+begin_example
+  $ sed -n 589,593p crates/ah-cli/src/review/invocation.rs
+          AgentSoftware::Claude => LauncherCommand {
+              subcommand: "claude",
+              extra_args: &[],
+              max_default_concurrent: Some(2),
+          },
+  $ sed -n 215,219p ah-lib/loops/review-isolation.ts
+    const cap = typeof agentCap === 'number' && agentCap >= 1 ? Math.floor(agentCap) : reviewers;
+    return {
+      workingCopy: mode,
+      concurrency: isolated ? Math.max(1, Math.min(reviewers, cap)) : 1,
+  #+end_example
+
+  No record in =issues/= or =milestones/= mentions =max_default_concurrent=
+  or the Claude cap.
+
+* Related
+
+  - =issues/2026-09-26-review-working-copy-default-documented-three-ways.org=
+    (the =--working-copy= default; separate defect).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah review codebase --working-copy worktree --dry-run= in a repository: the
+  loop's banner (=printBanner=, =ah-lib/loops/review-fan-out.ts:989=, printed
+  before the dry-run exit) should read "Running 9 reviewer(s) with concurrency 2". A unit test of
+  =resolveReviewExecution('worktree', 9, undefined, 2)= returns
+  =concurrency: 2=, where the spec says 9.

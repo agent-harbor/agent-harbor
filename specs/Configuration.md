@@ -2309,6 +2309,17 @@ Flag / ENV / REST mapping:
 - **REST**: per-task `{ "manager": { "autoAnswer": ["questions", "permissions"] } }` on
   `CreateTaskRequest` (serde default — omitting it falls through to the engine-derived default).
 
+☐ Not built. _Approved 2026-12-10 by ZK (q7: Manager auto-answer of async feedback; user default set)._ (ah-manager-questions q7, amending the 2026-12-09 Manager claim kinds ruling; the operator, 2026-12-10: "Yes, when opted in", option (b)):
+`manager.default-auto-answer` (same category values; user layer only; when unset it is `questions`,
+`permissions`, `feedback` and `continue`, that is `all` without `product-decisions`, and
+`safety-prompts` keeps its own rule; the operator, 2026-12-10) is the
+user's **default auto-answer set** for requests that name no session, such as a human-response
+wait's feedback request. A local server reads it from the user's configuration file; a multi-user
+server keeps it as the user's `manager_default_auto_answer` preference
+([REST-Service/API.md → User Preferences](REST-Service/API.md#user-preferences)). It never applies
+to a session: a session's consent is its own resolved `auto-answer`, and that wins whenever there is
+a session.
+
 **Precedence**: the standard chain — CLI flag > `AH_AUTO_ANSWER` env > repo-user > repo > user
 
 > system.
@@ -2372,6 +2383,29 @@ model = "opus"     # default: that default-agents entry's model, else the agent'
   host, as `ah session new` resolves it.
 - `manager.model`: **Flag** `--manager-model`, **ENV** `AH_MANAGER_MODEL`. Default: the model of
   that same `default-agents` entry; when it names none, the agent's own default.
+- `manager.model-fallback`: **ENV** `AH_MANAGER_MODEL_FALLBACK`. Whether Claude Code may run a
+  Manager session on another model than the one it was given when that model is refused. It
+  governs every Manager session: the daemon's own (the evaluation scheduler's sessions and the
+  long-lived ACP host's) and a seeded Manager's S, operator's fork and event forks. Default:
+  `true`, and Claude Code's own model substitution applies: when the model is refused, the
+  session continues on an allowed model and the conversation does not say so. `false` sets
+  `CLAUDE_CODE_NO_MODEL_FALLBACK=1` on every Manager session process, so a refused model fails
+  the turn with Claude Code's "model substitution is disabled" error instead of changing model.
+  The daemon reads it from the host's layers, as it reads `manager.model`. `ah manager tui`
+  reads it from the workspace's layers, and the forks of a seeded Manager follow that value,
+  carried in its launch configuration's `env`
+  ([Manager-Agent.md → The seed script, "One model"](Manager-Agent.md#the-seed-script)). A value
+  that is not a boolean, in any layer, is an error naming its layer: the daemon logs it and
+  keeps the default; `ah manager tui` refuses to launch.
+
+  ```toml
+  [manager]
+  model = "opus"
+  model-fallback = false   # default true: Claude Code may substitute a model when opus is refused
+  ```
+
+  _Approved 2026-12-10 by ZK (manager.model-fallback), relayed by fm-mgr._
+
 - `manager.executor`: **Flag** `--manager-executor`, **ENV** `AH_MANAGER_EXECUTOR`. The executor
   (a name or id, as `ah task create --executor` names one) an unpinned Manager session runs on
   (operator decision, 2026-11-24: "The user can start by designating an executor and the system
@@ -2768,7 +2802,7 @@ checked: a misspelled one applies to no agent.
 
 ### `[supervision]` Section
 
-Agent Session Supervision's launch, runner and recovery keys
+Agent Session Supervision's launch, runner, recovery and key-retention keys
 ([Agent-Session-Supervision.md §3.2 and §3.3](Agent-Session-Supervision.md#33-runner-heartbeats-and-lifecycle-reports);
 operator decision 2026-11-26: every knob of §3.3 is a configuration key; the
 recovery keys are §4's supervisor cadence and SS-19's attempt limit and
@@ -2790,21 +2824,23 @@ recovery-max-attempts = 3
 recovery-backoff-initial = "5s"
 recovery-backoff-max = "5m"
 reconcile-interval = "30s"
+retain-one-off-keys = true        # hold a one-off provider key in the vault for recovery
 ```
 
-| Key                                    | Type, default             | Scope  | Flag                               | What it does                                                                                                                                                                                                                                                          |
-| -------------------------------------- | ------------------------- | ------ | ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `supervision.launch`                   | boolean, `false`          | `task` | `--supervised` (`ah <agent>`)      | Launch a direct launcher's session through the daemon's supervised launch (§3.2) and view it. Read from the launch's own resolution (its working directory's layers); Linux only until M4m and M4w, refused elsewhere.                                                |
-| `supervision.report-spool`             | boolean, `false`          | `host` | runner: `--report-spool`           | Whether a runner spools its reports to disk while no daemon takes them.                                                                                                                                                                                               |
-| `supervision.report-spool-max-bytes`   | integer, `65536`          | `host` | runner: `--report-spool-max-bytes` | The spool's cap, 4096 to 16777216 bytes. One report is always kept.                                                                                                                                                                                                   |
-| `supervision.report-spool-dir`         | absolute path, unset      | `host` | runner: `--report-spool-dir`       | Where spool files live; unset, beside the runner manifest. A relative path is refused.                                                                                                                                                                                |
-| `supervision.heartbeat-interval`       | duration, `5s`            | `host` | runner: `--heartbeat-interval`     | How often a runner sends a heartbeat, 1 s to 30 s, whole seconds.                                                                                                                                                                                                     |
-| `supervision.stale-after`              | duration, three intervals | `host` | none                               | When a runner with no stored heartbeat is stale: at least two intervals and under 120 s, inside the salvage window. Staleness never proves a runner gone.                                                                                                             |
-| `supervision.report-spool-retention`   | duration, `7d`            | `host` | none                               | How old an undelivered spool of a terminal session must be before rehydration removes it, 1 h to 365 d (manager decision 2026-11-26, not yet seen by the operator).                                                                                                   |
-| `supervision.recovery-max-attempts`    | integer, `3`              | `host` | none                               | How many automatic recovery attempts a session makes in a row before recovery is blocked with `automatic_attempts_exhausted` (Agent-Session-Supervision.md SS-19), 1 to 20 (bounds proposed by sup-recover; the operator approved the defaults on 2026-12-09).        |
-| `supervision.recovery-backoff-initial` | duration, `5s`            | `host` | none                               | The delay after the first failed recovery attempt, doubled after each further one, with full jitter (SS-19), 1 s to 5 min (bounds proposed by sup-recover; the operator approved the defaults on 2026-12-09).                                                         |
-| `supervision.recovery-backoff-max`     | duration, `5m`            | `host` | none                               | The cap on the recovery backoff delay, and how long a recovered execution stays live before its attempt count resets (SS-19), at least `recovery-backoff-initial` and at most 1 h (bounds proposed by sup-recover; the operator approved the defaults on 2026-12-09). |
-| `supervision.reconcile-interval`       | duration, `30s`           | `host` | none                               | How often the daemon runs a periodic supervisor pass, besides the pass on every stored `ended` runner report (Agent-Session-Supervision.md §4), 5 s to 10 min.                                                                                                        |
+| Key                                    | Type, default             | Scope  | Flag                               | What it does                                                                                                                                                                                                                                                                          |
+| -------------------------------------- | ------------------------- | ------ | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `supervision.launch`                   | boolean, `false`          | `task` | `--supervised` (`ah <agent>`)      | Launch a direct launcher's session through the daemon's supervised launch (§3.2) and view it. Read from the launch's own resolution (its working directory's layers); Linux only until M4m and M4w, refused elsewhere.                                                                |
+| `supervision.report-spool`             | boolean, `false`          | `host` | runner: `--report-spool`           | Whether a runner spools its reports to disk while no daemon takes them.                                                                                                                                                                                                               |
+| `supervision.report-spool-max-bytes`   | integer, `65536`          | `host` | runner: `--report-spool-max-bytes` | The spool's cap, 4096 to 16777216 bytes. One report is always kept.                                                                                                                                                                                                                   |
+| `supervision.report-spool-dir`         | absolute path, unset      | `host` | runner: `--report-spool-dir`       | Where spool files live; unset, beside the runner manifest. A relative path is refused.                                                                                                                                                                                                |
+| `supervision.heartbeat-interval`       | duration, `5s`            | `host` | runner: `--heartbeat-interval`     | How often a runner sends a heartbeat, 1 s to 30 s, whole seconds.                                                                                                                                                                                                                     |
+| `supervision.stale-after`              | duration, three intervals | `host` | none                               | When a runner with no stored heartbeat is stale: at least two intervals and under 120 s, inside the salvage window. Staleness never proves a runner gone.                                                                                                                             |
+| `supervision.report-spool-retention`   | duration, `7d`            | `host` | none                               | How old an undelivered spool of a terminal session must be before rehydration removes it, 1 h to 365 d (manager decision 2026-11-26, not yet seen by the operator).                                                                                                                   |
+| `supervision.recovery-max-attempts`    | integer, `3`              | `host` | none                               | How many automatic recovery attempts a session makes in a row before recovery is blocked with `automatic_attempts_exhausted` (Agent-Session-Supervision.md SS-19), 1 to 20 (bounds proposed by sup-recover; the operator approved the defaults on 2026-12-09).                        |
+| `supervision.recovery-backoff-initial` | duration, `5s`            | `host` | none                               | The delay after the first failed recovery attempt, doubled after each further one, with full jitter (SS-19), 1 s to 5 min (bounds proposed by sup-recover; the operator approved the defaults on 2026-12-09).                                                                         |
+| `supervision.recovery-backoff-max`     | duration, `5m`            | `host` | none                               | The cap on the recovery backoff delay, and how long a recovered execution stays live before its attempt count resets (SS-19), at least `recovery-backoff-initial` and at most 1 h (bounds proposed by sup-recover; the operator approved the defaults on 2026-12-09).                 |
+| `supervision.reconcile-interval`       | duration, `30s`           | `host` | none                               | How often the daemon runs a periodic supervisor pass, besides the pass on every stored `ended` runner report (Agent-Session-Supervision.md §4), 5 s to 10 min.                                                                                                                        |
+| `supervision.retain-one-off-keys`      | boolean, `true`           | `host` | none                               | The permit to hold a launch's one-off provider key in the vault for the session's recovery (Agent-Session-Supervision.md §3.1 rule 3; operator decision 2026-12-10). Off, or on a device with no vault, the launch keeps no key and warns that the session cannot recover unattended. |
 
 The `host` keys are read by the daemon, once, when it starts, from the host's
 own layers (system, managed and user files), never a workspace, repository or
@@ -2821,6 +2857,15 @@ resolved `recovery-backoff-initial` is out of bounds. The four recovery keys
 receives them. The execution epoch a runner reports is
 not a key: the daemon passes it as `ah agent record --execution-epoch`, from
 the launch fence it consumed.
+
+`supervision.retain-one-off-keys` is read by the daemon when it admits a
+launch that carries a one-off key. An administrator switches retention off
+for the host by pinning the key `false` in the system or managed file
+(`enforced = ["supervision.retain-one-off-keys"]`,
+[Non-overridable pins](#non-overridable-pins-generalized)); a user value
+cannot then turn it back on. _Operator decision 2026-12-10 (boolean, default
+on, admin-pinnable); the `host` scope, no flag and no environment variable
+follow this section's rule for `host` keys (pending the operator's review)._
 
 `supervision.launch` is `task`-scoped: a workspace may turn it on for its
 own launches. It changes how a launch is started, not what it may do: the
@@ -2848,6 +2893,7 @@ slow-threshold = "1h"                       # every command
 monitor-rearm-min-interval = "5m"           # never two re-arms of one session within this
 monitor-rearm-max = 200                     # re-arms per session
 idle-backstop = "10s"                       # type a channel event at an idle prompt after this
+idle-backstop-window = 16                   # events the idle backstop looks ahead for a message
 
 [notifications.slow-threshold-per-command]
 review = "2h"                               # a slow-by-design command raises its own
@@ -2868,6 +2914,14 @@ review = "2h"                               # a slow-by-design command raises it
   TUI-injection decision. A malformed value is reported against the layer
   that set it. `0` means no grace: the event is typed as soon as the session
   is idle at its prompt.
+- `notifications.idle-backstop-window`: a whole number of events, default 16,
+  at least 1. How far ahead of TUI injection's position the idle backstop
+  looks for a due `session.messaged` event; it types that message together
+  with the events before it, in one paste. Resolved like `idle-backstop`.
+  The default keeps a paste to about 10 KB at most. A larger window is the
+  operator's setting, and its paste may exceed what an agent's composer
+  takes whole: compare it with the paste limits measured for each agent in
+  its `3rd-Party-Agents/` file. _Approved 2026-12-11 by ZK (notif-routing q16)._
 
 Flag / ENV mapping:
 

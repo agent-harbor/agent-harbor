@@ -1,0 +1,68 @@
+#+TITLE: The email verification error offers no way to resend the verification email
+# cspell:ignore verifyemail
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/shared/src/components/sign-in/VerifyEmailView.tsx= (=VerifyEmailView= error branch), =webui/app/src/pages/auth/verify-email-page-vm.ts=, =webui/app/src/pages/auth/live-services.ts=
+  :spec: =specs/Design-System/WebUI/auth.md= AUTH-52 (Error / expired); Platform-Commercial §1.4 (email verification, in the =platform= submodule)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  The error branch (=VerifyEmailView.tsx:51-60=) shows
+  =title="This verification link is invalid or has expired."=, the server's
+  reason or "Use the link from your most recent verification email.", and
+  one action, =<a href={signInHref()} class="btn btn-secondary h-10 w-full">Back to sign in</a>=.
+  The VM (=verify-email-page-vm.ts:25-40=) exposes only =state=, =message=
+  and =start=; the page services import only =submitVerifyEmail=
+  (=pages/auth/live-services.ts:12=). =git grep -i resend= over
+  =webui/shared/src/components/sign-in= and =webui/app/src/pages/auth= finds
+  nothing.
+
+  Severity: medium. A user whose link expired is told to "use the link from
+  your most recent verification email" and has no way to get a new one from
+  the page; sign-in may stay blocked.
+
+* Expected
+
+  =auth.md:194-195= AUTH-52: "Error / expired: error message naming the
+  cause, and the spec's "resend" action as a secondary button (missing
+  today: audit)." The "spec" is Platform-Commercial §1.4 (email
+  verification), which the brief links at =auth.md:187=.
+
+  The resend needs the account's email or a signed-in session; if the
+  verification token carries neither, the action can ask for the email.
+  Busy and result states follow SET-8 ("Sent. Check your inbox." / the
+  server's refusal).
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git show origin/agents:webui/shared/src/components/sign-in/VerifyEmailView.tsx | sed -n 51,60p=.
+
+* Related
+
+  - =specs/Design-System/WebUI/spec-audit.md:1003-1004= lists AUTH-52 among
+    the implementation gaps; no issue or milestone carries it (WBG-M8
+    covers the invite page only).
+  - ah-ds-a's verify-email issues: missing token wording (AUTH-53) and the
+    loading state (AUTH-50).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Reproduction (inferred from source, not run): story
+    =pages-auth-verifyemail--error= shows only "Back to sign in".
+
+  - Test idea: a VM test with a stand-in whose =verifyEmail= answers 410
+    and whose =resendVerification= resolves; the view shows "Resend
+    verification email", pressing it calls the service once, shows
+    "Sending…" and then a =role="status"= confirmation.

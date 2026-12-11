@@ -1,0 +1,96 @@
+#+TITLE: The top bar differs from top-bar.md in six small details
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/shared/src/components/task-details/SessionBreadcrumbs.tsx= (Manager chevron), =webui/shared/src/components/task-details/PageTopBar.tsx= (the edge), =webui/shared/src/components/task-details/ProgressDot.tsx= (running pulse), =webui/shared/src/components/task-details/ActivityStrip.tsx= (strip popups), =webui/shared/src/components/task-details/TaskProgressViewer.tsx= (branch name), =webui/app/src/pages/task-details/TaskDetailsPageView.tsx= (pie button), =webui/app/src/components/layout/WorkspaceSwitcher.tsx= (initials avatar)
+  :spec: =specs/Design-System/WebUI/top-bar.md= TOP-1, TOP-12, TOP-14, TOP-21, TOP-31, TOP-44, TOP-51; =specs/Design-System/WebUI-Design-Brief.md= WUI-SH-1, WUI-HF-11
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  Each item can be fixed and ticked off on its own.
+
+  - [ ] *TOP-21: the Manager chevron is a 16 px target.*
+    =class="flex h-4 w-4 cursor-pointer items-center justify-center rounded-full …"=
+    (=webui/shared/src/components/task-details/SessionBreadcrumbs.tsx:537@70a2eb2cae=), with no
+    enlarged hit area. The popover half of TOP-21 passes (=popup-surface … w-[640px]=, no purple
+    border, =:568=).
+
+  - [ ] *TOP-1 / WUI-SH-1: the bar is 44 px, not 54 px, below 640 px.*
+    The edge's height is =sm:min-h-2.5= (=webui/shared/src/components/task-details/PageTopBar.tsx:77=),
+    so between 360 and 639 px it collapses to 0.
+
+  - [ ] *TOP-12 / WUI-HF-11: the running pie pulses its centre instead of rotating.*
+    =ProgressDot= draws a filled =circle class="animate-pulse"= in the centre
+    (=webui/shared/src/components/task-details/ProgressDot.tsx:248-261=). Nothing rotates, and the
+    centre is no longer empty while running.
+
+  - [ ] *TOP-31: the strip's popups use =backdrop-blur=.*
+    =popup-surface px-3 py-2 text-xs backdrop-blur-sm= and =popup-surface p-1 backdrop-blur-sm=
+    (=webui/shared/src/components/task-details/ActivityStrip.tsx:454=, =:568=).
+
+  - [ ] *TOP-14 / TOP-51: the branch name is 11 px, and the pie shows no pressed state.*
+    =font-mono text-[11px]= (=webui/shared/src/components/task-details/TaskProgressViewer.tsx:119=).
+    The pie button's class is =… hover:bg-surface-hover focus-ring=
+    (=webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1260=), not =barIconButtonClass({ on })=,
+    so =aria-expanded= true draws nothing.
+
+  - [ ] *TOP-44: the compact workspace avatar is 10 px text.*
+    =props.compact ? 'text-[10px]' : 'text-[11px]'=
+    (=webui/app/src/components/layout/WorkspaceSwitcher.tsx:240-241=).
+
+  Severity: low. Each item is a small size, motion or styling delta.
+
+* Expected
+
+  - *TOP-21* (=specs/Design-System/WebUI/top-bar.md:399-401@70a2eb2cae=): "the chevron's hit
+    area is ≥ 24 px (today 16 px next to the avatar — fails WUI-HF-7)".
+
+  - *TOP-1 / WUI-SH-1* (=top-bar.md:60-61=): "One row, 44 px, under a 10 px top edge (54 px in
+    all) on every page"; =specs/Design-System/WebUI-Design-Brief.md:93-95= (WUI-SH-1): "54 px
+    tall on every page … at any width ≥ 360 px". The collapse may be meant for phones
+    (TOP-70), but no spec says so; either the code keeps the edge or WUI-SH-1 names the
+    exception.
+
+  - *TOP-12 / WUI-HF-11* (=top-bar.md:345-346=): "A running ring rotates slowly";
+    =WebUI-Design-Brief.md:434=: "running pies rotate slowly". TOP-12 also asks for "a 10 px
+    coloured outline with an empty centre" (=:331-332=). Note that left-sidebar.md LSB-13 asks
+    a running row to pulse; the two specs should agree on one motion.
+
+  - *TOP-31* (=top-bar.md:483=): "No =backdrop-blur= on the popup."
+
+  - *TOP-14 / TOP-51* (=top-bar.md:352=): "the branch name in mono 12 px"; TOP-51
+    (=:603-605=): every trigger "shows its pressed state while its popup is open".
+
+  - *TOP-44* (=top-bar.md:572=): "No text in the bar or its popups below 11 px".
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Read the lines above at =70a2eb2cae=.
+  - Inferred from source, not measured.
+
+* Related
+
+  - =specs/Design-System/WebUI/spec-audit.md:316= (TOP-21), =:404= (TOP-14), =:427= (TOP-31):
+    PRD-side proposals.
+  - =issues/2026-12-10-a-running-row-with-progress-in-the-left-sidebar-does-not-pulse.org= (audit
+    ah-ds-a, LSB-13).
+  - =issues/2026-12-10-six-webui-components-still-set-9px-text-that-wui-hf-2-says-is-gone.org=
+    (audit ah-ds-a, the 9 px sites).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test ideas: a layout test that the Manager chevron's hit box is ≥ 24 px; at a 400 px viewport
+    expect =[data-testid$=-edge]= to be 10 px tall; expect the pie's =ProgressDot= while running to
+    have no filled centre circle; expect no =backdrop-blur= class under =ActivityStrip=; expect the
+    pie button with its popup open to carry the pressed fill.

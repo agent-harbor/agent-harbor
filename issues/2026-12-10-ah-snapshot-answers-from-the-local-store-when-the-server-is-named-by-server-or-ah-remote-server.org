@@ -1,0 +1,98 @@
+#+TITLE: =ah snapshot list|show|delete|create= answer from this host when the server is named by =--server=, =AH_REMOTE_SERVER= or a configured =remote-server=
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/snapshot_cmd.rs= (=SnapshotListArgs::run=, =SnapshotCreateArgs::run=, =SnapshotShowArgs::run=, =SnapshotDeleteArgs::run=)
+  :spec: =specs/CLI/snapshot.md= § "ah snapshot", lines 20-22 @0abed1535a; § "ah branch", lines 222-227 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Each of =list=, =create=, =show= and =delete= decides local vs remote with
+  =if self.rest.remote_server.is_none()= (=crates/ah-cli/src/snapshot_cmd.rs:109,
+  137, 160, 175@0abed1535a=) and otherwise calls the local arm
+  (=local::list= etc.). The flattened =RestTargetArgs= also accepts
+  =--server <NAME|URL>= (which =rest.client()= prefers over
+  =--remote-server=), and the shared resolver =resolve_target_endpoint=
+  (=rest_cli.rs:773-805=) also honours =AH_API_BASE_URL=, a configured
+  =remote-server=, =AH_REMOTE_SERVER= and =AH_REST_BASE_URL=. None of those
+  reaches the check, so:
+
+  - =ah snapshot list --server office= lists this host's local snapshots, and
+    =ah snapshot delete <id> --server office= deletes a local snapshot of
+    that id or fails with "no local snapshot", without contacting =office=;
+  - with =AH_REMOTE_SERVER= set or =remote-server= configured, the four
+    commands work on this host while =ah snapshot diff= (which always calls
+    =rest.client()=) and =ah branch list|show|delete= go to the server.
+
+  =ah branch list|show|delete= route with =targets_local_ledger=
+  (=rest_branch_cmd.rs:319-324=), i.e. local only when no REST target is
+  named at all.
+
+* Expected
+
+  =specs/CLI/snapshot.md:20-22@0abed1535a=: "=ah snapshot= routes as =ah branch=
+  does: with =--remote-server= each subcommand is that server's
+  (=/api/v1/snapshots=), unchanged. Without one, =create=, =list=, =show= and
+  =delete= work on this host".
+
+  =specs/CLI/snapshot.md:222-227@0abed1535a= (=ah branch=): "With a REST target
+  (=--remote-server=, =--api-base-url=, =AH_REMOTE_SERVER=, =AH_REST_BASE_URL=,
+  or a configured =remote-server=) they address that server's
+  =/api/v1/branches= endpoints. With no REST target named at all they address
+  the local resource-intent ledger".
+
+  The amendment that introduced the local form (approved 2026-11-20, quoted in
+  =issues/2026-11-20-ah-snapshot-create-has-no-local-form.org=) reads the same
+  way: "With a REST target (=--remote-server=, =AH_REMOTE_SERVER=, a configured
+  =remote-server=, ...) it addresses that server's =/api/v1/snapshots=
+  endpoints." At the least, a =--server= the command accepts must not be
+  silently ignored.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading at 0abed1535a; nothing was built or run.
+
+  #+begin_example
+  $ grep -n "remote_server.is_none" crates/ah-cli/src/snapshot_cmd.rs
+  109:        if self.rest.remote_server.is_none() {
+  137:        if self.rest.remote_server.is_none() {
+  160:        if self.rest.remote_server.is_none() {
+  175:        if self.rest.remote_server.is_none() {
+  $ sed -n 319,324p crates/ah-cli/src/rest_branch_cmd.rs
+  fn targets_local_ledger(rest: &RestTargetArgs, config: &Config) -> bool {
+      matches!(
+          resolve_target_endpoint(rest, config),
+          TargetEndpoint::LocalDaemon
+      )
+  }
+  #+end_example
+
+  The resolved issue =2026-11-20-ah-snapshot-create-has-no-local-form.org=
+  added the local arm; no record covers its routing predicate.
+
+* Related
+
+  - =issues/2026-11-20-ah-snapshot-create-has-no-local-form.org= (resolved;
+    introduced the local arm).
+  - =ah branch create= also routes on =--remote-server= alone
+    (=rest_branch_cmd.rs:1340=), which its own spec text states.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  With a server reachable as catalog name =office= that holds snapshot =S=:
+  =ah snapshot show S --server office= fails with "no local snapshot S; see
+  =ah snapshot list=", while =ah snapshot show S --remote-server office=
+  prints it. Likewise =AH_REMOTE_SERVER=<url> ah snapshot list= prints this
+  host's snapshots, while =AH_REMOTE_SERVER=<url> ah branch list= prints the
+  server's branches.

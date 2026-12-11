@@ -1,0 +1,77 @@
+#+TITLE: Error toasts vanish after 5 s and break most of the toast rule, and WebUI-PRD still asks for that behaviour
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/components/ui/Toast.tsx= (=ToastItem=, =ToastContainer=); =webui/shared/src/components/activity-feed/RowMenu.tsx= (=createToast=)
+  :spec: =specs/Design-System/WebUI/modals-and-popups.md= POP-27 (2.6 Toasts); contradicts =specs/WebUI-PRD.md= "Toast Notifications for Errors"
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  =webui/app/src/components/ui/Toast.tsx@70a2eb2cae=:
+
+  - Every toast, errors included, is hidden after =props.toast.duration ?? 5000= (=:36=). There is no pause on
+    hover or focus.
+  - The container is =fixed top-4 right-4 z-50 max-w-sm= (=:148=): it lies over the 54 px top bar (search box,
+    right toggle) and is 384 px wide.
+  - The status icons are text glyphs =✓ ✕ ⚠ ℹ= at =text-lg= (=:65-77=, =:90=).
+  - Every toast has =role="alert" aria-live="assertive"= (=:86-87=), info and success too.
+  - Toasts stack with =mb-4= (16 px, =:50=) and there is no cap on how many show.
+  - The close button is a bare =×= glyph at =text-lg= with =p-1= (=:122-135=), not a bordered 24 px icon button.
+  - Colours are tokens now (=bg-status-*-bg=, =:54-61=); the spec's "today =bg-gray-700=" note is stale.
+
+  The unit tests and the E2E plan pin the PRD behaviour: =Toast.test.tsx:152-169@70a2eb2cae= (=test_toast_auto_dismiss_5s=)
+  and =:234= (=test_toast_position_top_right=); =milestones/WebUI-E2E-Testing.plan.org:1114-1149@70a2eb2cae= (M9).
+
+  A second toast exists. =createToast= in =webui/shared/src/components/activity-feed/RowMenu.tsx:140-160@70a2eb2cae=,
+  styled by =.af-toast= (=activity-feed.css:1307-1318@70a2eb2cae=), is used by the feed
+  (=ActivityFeedView.tsx:1989@70a2eb2cae=). It hides after 3.2 s (=RowMenu.tsx:146=), uses =role="status"=
+  (=:151=), sits on the popup surface at 13 px and is placed differently from the app toast. POP-27 speaks of one toast system.
+
+  Severity: medium. An error the operator did not see in time is gone with no
+  trace; the two specs disagree, so neither can be implemented without a
+  decision.
+
+* Expected
+
+  =specs/Design-System/WebUI/modals-and-popups.md:231-240@70a2eb2cae= (POP-27): "Toasts appear bottom-right above the
+  status bar (or top-right **below** the 54 px top bar, never over it …), 360 px wide, the popup surface with the
+  status tint and a 16 px status icon (not emoji glyphs …), 13 px message, an optional action button and a 24 px
+  close; at most three stacked with 8 px gaps; info/success auto-dismiss after 5 s (paused on hover/focus), errors
+  persist until dismissed; =role="status"= for info, =role="alert"= for errors."
+  The anti-patterns (=:475-476=) list "emoji status icons in toasts" and "Toasts over the top bar".
+
+  The PRD says the opposite. =specs/WebUI-PRD.md:4102-4108@70a2eb2cae= ("Toast Notifications for Errors"):
+  "Toasts appear in top-right corner, auto-dismiss after 5 seconds, don't interrupt user workflow … Error toasts
+  use red background, success toasts use green, info toasts use blue". The code follows the PRD.
+
+  One of the two must change. If POP-27 wins, the PRD section, the M9 test descriptions and the two unit
+  tests change with the code. The decision should also say whether the feed's =createToast= is the target
+  or is folded into the app toast.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Reads of the lines above; =git grep -n "Toast Notifications for Errors" origin/agents -- specs/=.
+  - Inferred from source, not measured.
+  - Repro: in =components-ui-toast--error-toast=, or by calling =addToast('error', …)=, wait 5 s. The error goes away unread.
+
+* Related
+
+  - =issues/2026-12-10-app-toasts-sit-under-open-modals-and-popup-z-levels-are-still-mixed.org= (toast z-level, POP-4).
+  - =issues/2026-12-10-a-dashboard-read-failure-is-only-a-toast-with-no-inline-error-or-retry.org= (ah-ds-a, DASH-29; that toast disappears after 5 s too).
+  - =Design-System.md= "Borders" rule 7 (no leading status rail on a toast).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea: with fake timers, an =error= toast is still in the DOM after 10 s and carries =role="alert"=;
+    an =info= toast carries =role="status"= and its timer stops while it is hovered.

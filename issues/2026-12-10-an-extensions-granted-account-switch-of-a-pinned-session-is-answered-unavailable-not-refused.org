@@ -1,0 +1,48 @@
+#+TITLE: An Extension's granted account switch of a pinned session is answered =unavailable=; the =refused= code is never produced
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-rest-server/src/plugin_intents.rs= (=answer_switch=), =crates/ah-plugin-protocol/src/messages.rs= (=INTENT_ERROR_REFUSED=)
+  :severity: low
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =answer_switch= (crates/ah-rest-server/src/plugin_intents.rs:458-480@0abed1535a) maps
+  every =Err= of =switch_granted= to =INTENT_ERROR_UNAVAILABLE= (:471-478), including the
+  proxy's refusal of a pinned session (=switch_granted=,
+  crates/ah-rest-server/src/handlers/account_switch.rs:320-352@0abed1535a, "the session's
+  proxy did not switch it"). =INTENT_ERROR_REFUSED= is defined
+  (crates/ah-plugin-protocol/src/messages.rs:761@0abed1535a) and re-exported
+  (lib.rs:78), but =git grep INTENT_ERROR_REFUSED= finds no producer.
+
+* Expected
+
+  specs/Intents.md:289-293@0abed1535a (§ Capabilities, "Using"): =ctx.intents.run(url)=
+  rejects with "=unavailable= (the target surface or session is not there) or =refused=
+  (the target refused it, for example a pinned session's account switch)". The M9c
+  deliverables in milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org list
+  =refused=.
+
+* Evidence
+
+  Code reading at 0abed1535a, re-checked at 61eecd26de, unchanged (code read, not run). No test covers
+  the pinned case.
+
+* Related
+
+  - milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org (M9c deliverables list
+    =refused=)
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a test in crates/ah-rest-server/tests that
+  grants an Extension =intent.account.switch=, runs
+  =agent-harbor://account/switch?session=<id>= for a session launched with a named account
+  (pinned), and asserts the answer is =refused=. It fails today because =answer_switch=
+  returns =unavailable=. Control: the same intent for a session id that does not exist is
+  answered =unavailable=, which passes today.

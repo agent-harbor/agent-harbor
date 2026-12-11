@@ -486,6 +486,19 @@ repos:
         files: ^(?:\.pre-commit-config\.yaml|\.envrc|repro\.nim|flake\.nix|nix/(?:devshell|packages)\.nix|bench/ah_bench\.py|\.config/nextest(?:-platform)?\.toml|dev-bin/cargo(?:\.cmd)?|scripts/.*\.(?:sh|py)|tests/fskit/.*\.sh)$
         pass_filenames: false
 
+      - id: verify-sudoers-dropins
+        name: verify the sudoers drop-ins name only root-owned installed copies
+        # A NOPASSWD rule that names a file the developer can write (the
+        # checkout, its build directory), keeps environment variables or lets a
+        # general-purpose tool take open arguments is a passwordless root shell
+        # for every process running as the developer. The test renders the
+        # agent-iteration and BPF-debug drop-ins and checks them with
+        # scripts/check_sudoers_dropins.py.
+        entry: python3 -m unittest scripts/test_check_sudoers_dropins.py
+        language: system
+        files: ^(?:scripts/(?:manage-agent-iteration-sudoers|manage-bpf-debug-sudoers|ah-tracefs-kprobe|start-ah-fs-snapshots-daemon|stop-ah-fs-snapshots-daemon)\.sh|scripts/lib/root-owned-install\.sh|scripts/(?:check|test_check)_sudoers_dropins\.py)$
+        pass_filenames: false
+
       - id: verify-cache-substitution-check
         name: verify the cache-substitution verdict
         # scripts/check_cache_substitution.py decides the Windows

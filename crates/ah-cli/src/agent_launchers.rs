@@ -912,19 +912,33 @@ fn inherited_notification_socket() -> Option<String> {
 /// statically linked Rust agent. The latter can still load the command trace
 /// shim in its launcher and tool subprocesses, but not around its own provider
 /// connections.
-fn append_raw_mitm_proxy_child_env(wrapper_args: &mut Vec<String>) {
+///
+/// The proxy is bypassed for loopback, except for `own_endpoint_host`: an
+/// endpoint of the launch's own on a loopback address (a local backend) is
+/// captured like any other (HL24, specs/LLM-Request-Capture.md § "When
+/// capture runs: the default and the opt-outs"), so the agent must send it
+/// through the proxy.
+fn append_raw_mitm_proxy_child_env(
+    wrapper_args: &mut Vec<String>,
+    own_endpoint_host: Option<&str>,
+) {
+    let bypass = ["localhost", "127.0.0.1", "::1"]
+        .into_iter()
+        .filter(|host| own_endpoint_host.is_none_or(|own| !own.eq_ignore_ascii_case(host)))
+        .collect::<Vec<_>>()
+        .join(",");
     for assignment in [
-        "HTTPS_PROXY=http://{mitm_addr}",
-        "HTTP_PROXY=http://{mitm_addr}",
-        "ALL_PROXY=http://{mitm_addr}",
-        "https_proxy=http://{mitm_addr}",
-        "http_proxy=http://{mitm_addr}",
-        "all_proxy=http://{mitm_addr}",
-        "NO_PROXY=localhost,127.0.0.1,::1",
-        "no_proxy=localhost,127.0.0.1,::1",
+        "HTTPS_PROXY=http://{mitm_addr}".to_string(),
+        "HTTP_PROXY=http://{mitm_addr}".to_string(),
+        "ALL_PROXY=http://{mitm_addr}".to_string(),
+        "https_proxy=http://{mitm_addr}".to_string(),
+        "http_proxy=http://{mitm_addr}".to_string(),
+        "all_proxy=http://{mitm_addr}".to_string(),
+        format!("NO_PROXY={bypass}"),
+        format!("no_proxy={bypass}"),
     ] {
         wrapper_args.push("--child-env-template".to_string());
-        wrapper_args.push(assignment.to_string());
+        wrapper_args.push(assignment);
     }
 }
 
@@ -2573,10 +2587,42 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
             None => append_loopback_mitm_route(&mut routes, "api.anthropic.com", "127.0.0.1"),
         }
     }
+    // An agent redirected at the network (its connects, an environment
+    // proxy) with an endpoint of its own: the launch's route covers the
+    // endpoint's host and port, with the endpoint as its upstream, besides
+    // the production hosts (HL24, specs/LLM-Request-Capture.md § "When capture
+    // runs", second bullet). The proxy keys the route by host and port, so
+    // the host's other ports are left alone.
+    let own_network_endpoint = match own_endpoint.map(str::trim).filter(|e| !e.is_empty()) {
+        Some(endpoint) if !claude_transport => {
+            let Some(route) = OwnEndpointRoute::parse(endpoint) else {
+                tracing::warn!(
+                    endpoint,
+                    "the launch's own endpoint is not an http(s) URL; it is not wrapped, so \
+                     the agent reaches it as given"
+                );
+                return None;
+            };
+            let key = route.key();
+            routes.retain(|existing| route_host(existing) != Some(key.as_str()));
+            routes.push(format!("{key}={}", route.origin));
+            Some(route)
+        }
+        _ => None,
+    };
     if routes.is_empty() {
         return None;
     }
-    let origins = request_capture_origins(&routes);
+    let mut origins = request_capture_origins(&routes);
+    if let Some(route) = &own_network_endpoint {
+        // The connects the shims redirect: the endpoint's own address and
+        // port, whatever the origins otherwise are.
+        for addr in (route.host.as_str(), route.port).to_socket_addrs().into_iter().flatten() {
+            if !origins.contains(&addr) {
+                origins.push(addr);
+            }
+        }
+    }
     if origins.is_empty() {
         return None;
     }
@@ -2809,10 +2855,16 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
         // Its CONNECT+HTTP/2 streaming path currently wedges the raw MITM before
         // the /v1/responses capture is published, so keep only Grok on HTTP/1.1.
         wrapper_args.push("--disable-http2".to_string());
-        append_raw_mitm_proxy_child_env(&mut wrapper_args);
+        append_raw_mitm_proxy_child_env(
+            &mut wrapper_args,
+            own_network_endpoint.as_ref().map(|route| route.host.as_str()),
+        );
     }
     if matches!(agent, AgentSoftware::AntiGravity) {
-        append_raw_mitm_proxy_child_env(&mut wrapper_args);
+        append_raw_mitm_proxy_child_env(
+            &mut wrapper_args,
+            own_network_endpoint.as_ref().map(|route| route.host.as_str()),
+        );
     }
     // ACP is a generic wrapper, but the transport policy still belongs to the
     // nested agent. Cursor is Node/libuv based and its ACP `Run` stream must use
@@ -2843,7 +2895,10 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
         // Keep the native shim for its dynamic wrapper and tool subprocesses,
         // but route the agent's own HTTPS/WebSocket transport through the MITM
         // proxy because LD_PRELOAD cannot interpose a static executable.
-        append_raw_mitm_proxy_child_env(&mut wrapper_args);
+        append_raw_mitm_proxy_child_env(
+            &mut wrapper_args,
+            own_network_endpoint.as_ref().map(|route| route.host.as_str()),
+        );
 
         // With a credential of its own, Codex keeps it and its own provider
         // origin: `api.openai.com` for a key, `chatgpt.com/backend-api/codex`
@@ -2854,9 +2909,11 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
         // Responses traffic deterministically. Without a scenario key nothing
         // is pinned: there is no placeholder to fall back to, because a
         // placeholder at the real provider is only a 401.
-        let scenario_key = (codex_auth == CodexCaptureAuth::ScenarioKey)
-            .then(request_capture_codex_api_key)
-            .flatten();
+        // A launch with an endpoint of its own keeps it, and its own key.
+        let scenario_key = (codex_auth == CodexCaptureAuth::ScenarioKey
+            && own_network_endpoint.is_none())
+        .then(request_capture_codex_api_key)
+        .flatten();
         if let Some(codex_api_key) = scenario_key {
             for assignment in [
                 "OPENAI_BASE_URL=https://api.openai.com/v1",
@@ -3012,7 +3069,7 @@ impl CollectionCapturePlan {
             "--inject-codex-ca".to_string(),
             "--inject-goose-ca".to_string(),
         ];
-        append_raw_mitm_proxy_child_env(&mut wrapper);
+        append_raw_mitm_proxy_child_env(&mut wrapper, None);
         for route in &self.routes {
             wrapper.push("--route".to_string());
             wrapper.push(route.clone());
@@ -3591,6 +3648,44 @@ pub(crate) fn launch_own_endpoint(
 /// non-default port) and the path prefix a base URL pointing at the MITM keeps
 /// (without a trailing `/`, empty for none). `None` for anything but an http(s)
 /// URL with a host.
+/// An endpoint of the launch's own, as a network-redirected agent's capture
+/// route needs it: the host (an IPv6 literal without brackets), the port
+/// (the scheme's default when the URL names none) and the origin forwarded
+/// to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OwnEndpointRoute {
+    host: String,
+    port: u16,
+    origin: String,
+}
+
+impl OwnEndpointRoute {
+    fn parse(endpoint: &str) -> Option<Self> {
+        let url = url::Url::parse(endpoint.trim()).ok()?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
+        let host = match url.host()? {
+            url::Host::Ipv6(address) => address.to_string(),
+            host => host.to_string().to_ascii_lowercase(),
+        };
+        Some(Self {
+            host,
+            port: url.port_or_known_default()?,
+            origin: url.origin().ascii_serialization(),
+        })
+    }
+
+    /// The `--route` host: `host:port`, an IPv6 literal bracketed.
+    fn key(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
 fn own_endpoint_origin_and_path(endpoint: &str) -> Option<(String, String)> {
     let url = url::Url::parse(endpoint).ok()?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
@@ -9291,6 +9386,122 @@ mod tests {
                 .iter()
                 .any(|route| route.starts_with("127.0.0.1=https://api.anthropic.com")),
             "without an endpoint of its own, Claude still goes to the production host"
+        );
+    }
+
+    /// HL24, an agent redirected at the network (Codex: an environment proxy,
+    /// the native shim for its other processes) with its own endpoint
+    /// (specs/LLM-Request-Capture.md § "When capture runs", second bullet):
+    /// the launch's route covers the endpoint's host and port with the
+    /// endpoint as its upstream, besides the production hosts; the endpoint is
+    /// a redirect origin; the environment proxy no longer bypasses the
+    /// endpoint's host (a loopback endpoint was in `NO_PROXY`); and the
+    /// scenario key's base-URL pins do not move the agent off its endpoint.
+    #[test]
+    #[serial_test::serial(env)]
+    fn request_capture_wrapper_routes_a_network_agent_to_its_own_endpoint() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
+        let existing_file = existing_test_file();
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
+        let _node_shim = EnvGuard::set("AH_NODE_CONNECT_SHIM_PATH", &existing_file);
+        let _native_shim = EnvGuard::set("AH_CMDTRACE_SHIM_PATH", &existing_file);
+        let _route = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTE");
+        let _routes = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTES");
+        let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
+        let _key = EnvGuard::set("AH_REQUEST_CAPTURE_CODEX_API_KEY", "sk-scenario");
+
+        let wrap = |own_endpoint: Option<&str>| {
+            wrap_command_with_transparent_request_capture_backend(
+                AgentSoftware::Codex,
+                "codex".to_string(),
+                vec!["exec".to_string(), "say hi".to_string()],
+                "session",
+                None,
+                None,
+                own_endpoint,
+                CodexCaptureAuth::ScenarioKey,
+                WrapperSandbox::None,
+            )
+            .expect("wrapper should be configured")
+            .into_parts()
+            .1
+        };
+        let pairs = |args: &[String], flag: &str| -> Vec<String> {
+            args.windows(2)
+                .filter(|pair| pair[0] == flag)
+                .map(|pair| pair[1].clone())
+                .collect()
+        };
+        // The value the child ends up with: the proxy sets the templates in
+        // order, so the last one for a variable wins.
+        let child_env = |args: &[String], key: &str| -> Option<String> {
+            pairs(args, "--child-env-template")
+                .into_iter()
+                .filter_map(|template| {
+                    template.strip_prefix(&format!("{key}=")).map(ToOwned::to_owned)
+                })
+                .next_back()
+        };
+
+        let args = wrap(Some("http://127.0.0.1:18082/v1"));
+        let routes = pairs(&args, "--route");
+        assert!(
+            routes.iter().any(|route| route == "127.0.0.1:18082=http://127.0.0.1:18082"),
+            "the endpoint's host and port forward to the endpoint: {routes:?}"
+        );
+        assert!(
+            routes.iter().any(|route| route.starts_with("api.openai.com=")),
+            "the production hosts keep their routes: {routes:?}"
+        );
+        assert!(
+            pairs(&args, "--origin").iter().any(|origin| origin == "127.0.0.1:18082"),
+            "{:?}",
+            pairs(&args, "--origin")
+        );
+        assert_eq!(
+            child_env(&args, "HTTP_PROXY").as_deref(),
+            Some("http://{mitm_addr}")
+        );
+        for key in ["NO_PROXY", "no_proxy"] {
+            let bypass = child_env(&args, key).unwrap_or_default();
+            assert!(
+                !bypass.split(',').any(|host| host == "127.0.0.1"),
+                "{key} must not bypass the endpoint's host: {bypass}"
+            );
+            assert!(
+                bypass.split(',').any(|host| host == "localhost"),
+                "{bypass}"
+            );
+        }
+        assert_eq!(
+            child_env(&args, "OPENAI_BASE_URL"),
+            None,
+            "the endpoint stays the agent's"
+        );
+        assert_eq!(child_env(&args, "OPENAI_API_KEY"), None);
+
+        let args = wrap(Some("https://inference.example:8443/v1"));
+        assert!(
+            pairs(&args, "--route")
+                .iter()
+                .any(|route| route == "inference.example:8443=https://inference.example:8443")
+        );
+        assert_eq!(
+            child_env(&args, "NO_PROXY").as_deref(),
+            Some("localhost,127.0.0.1,::1"),
+            "a remote endpoint changes no bypass"
+        );
+
+        let args = wrap(None);
+        assert_eq!(
+            child_env(&args, "NO_PROXY").as_deref(),
+            Some("localhost,127.0.0.1,::1")
+        );
+        assert_eq!(
+            child_env(&args, "OPENAI_BASE_URL").as_deref(),
+            Some("https://api.openai.com/v1"),
+            "without an endpoint of its own, the scenario key still pins the provider"
         );
     }
 

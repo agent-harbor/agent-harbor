@@ -134,6 +134,12 @@ export interface RingsVM {
 export interface RingsVMOptions {
   /** Called with the call an answer from this surface opened. */
   onAnswered?: (call: AnsweredCall) => void;
+  /**
+   * Called with a call Show on… sent to this surface (WCALL-AREQ9): the
+   * shell opens it as the companion display. A call shown on another surface
+   * is not this tab's.
+   */
+  onDisplay?: (call: { callId: string; title: string }) => void;
   /** The current time; tests fix it. */
   now?: () => Date;
 }
@@ -171,6 +177,12 @@ export function createRingsVM(services: CallsServices, options: RingsVMOptions =
             a.ring.ringEndsAt.localeCompare(b.ring.ringEndsAt),
           ),
         );
+      }
+      return;
+    }
+    if (frame.event === 'display') {
+      if (frame.surface === services.surface.id) {
+        options.onDisplay?.({ callId: frame.callId, title: frame.title });
       }
       return;
     }

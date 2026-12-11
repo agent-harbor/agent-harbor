@@ -1,0 +1,73 @@
+#+TITLE: A reviewer's AH_PARENT_SESSION_ID names its review-run node, so its blocker messages reach no one
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-cli/src/sub_session_reporting.rs (configure_inner)
+  :spec: =specs/Sub-Session-Reporting.md= "Which launches are sub-session launches"
+  :severity: medium
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  =configure_inner= collects the launch's parents (the row's
+  =parent_session_ids=, the reporting context's, then the notification
+  recipient) and exports the first one, whatever it is:
+
+  #+begin_example
+  config.env_vars.retain(|(key, _)| key != parent_env);
+  config.env_vars.push((parent_env.into(), parents[0].clone()));
+  #+end_example
+
+  (=crates/ah-cli/src/sub_session_reporting.rs:192-194@56b0a9b1b7=). Its
+  comment states the intent: the parent "is deliberately NOT the
+  notification recipient ... a reviewer's parent is its review-run node,
+  whose queue no monitor reads" (=:183-191=).
+
+  A reviewer spawned by =ah review= records the run as its parent:
+  =reviewer_parentage= returns =SpawnParentage::of_spawner(self.run_id.clone())=
+  (=crates/ah-cli/src/run_sessions.rs:1106-1107@56b0a9b1b7=), the run being
+  the parent session =ReviewRun::begin= registers under the run id
+  (=crates/ah-cli/src/review/run.rs:219-237@56b0a9b1b7=). So the reviewer's
+  =AH_PARENT_SESSION_ID= is the review-run node. The reporting fragment tells it to send a blocker with
+  =ah agent command message "$AH_PARENT_SESSION_ID" ...=
+  (=ah-lib/roles/fragments/sub-session-reporting.md:16-17@56b0a9b1b7=), and in
+  a sandbox the bridge forwards only to that fixed parent
+  (=SupervisorNotifyScope::parent_session=,
+  =crates/ah-cli/src/supervisor_notify.rs:391-396@56b0a9b1b7=). The message
+  lands in a queue nobody reads; an interactive reviewer waits on it.
+
+* Expected
+  =specs/Sub-Session-Reporting.md:59-64@56b0a9b1b7= ("Which launches are
+  sub-session launches"): "The launch exports to the agent, as
+  =AH_PARENT_SESSION_ID=, the session a blocker message names: the first of
+  those parents, unless it is a review-run node, which no agent reads or
+  answers; a reviewer's blockers go to the agent that ran =ah review=, its
+  notification recipient, while =parent_session_ids= keeps the run node."
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  - The rule was added to the specification on 2026-12-04 (=2c9b114880=,
+    "a reviewer's blockers go to the agent that ran ah review"); the code
+    was not changed with it.
+  - =milestones/2026-11-05-Needs-Input-Classifier.milestones.org:136@56b0a9b1b7=
+    records the same first-parent choice for the NI-OD6 notice ("goes to the
+    first parent, which for an =ah review= reviewer is the review-run node").
+  - Searched =issues/= for =AH_PARENT_SESSION_ID=, "review-run node" and the
+    cross-session ledger; no record.
+
+* Confirmation
+  Not yet confirmed. Test idea: run =ah review= from a recorded
+  session S with an interactive reviewer whose scripted turn runs
+  =ah agent command message "$AH_PARENT_SESSION_ID" --message "need X"=.
+  Expected: the message reaches S's queue (S's monitor shows it). Actual:
+  =AH_PARENT_SESSION_ID= in the reviewer's environment is the run id, and
+  the message is filed under the run node, which S's monitor does not read.
+  Control: a sub-session launched directly by S gets =AH_PARENT_SESSION_ID=S=.
