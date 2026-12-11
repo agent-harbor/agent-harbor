@@ -2,14 +2,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Shared fixtures of the behaviour tests: configuration layers through the
-//! real loader, contributions with an explicit origin, and a minimal inline
-//! launch.
+//! real loader, contributions with an explicit origin, a minimal inline
+//! launch, and planned dependency closures.
 
 use std::path::PathBuf;
 
 use ah_config_types::sandbox_profiles::EffectiveConfig;
 use ah_execution_profiles::catalog::ResolvedProfile;
 use ah_execution_profiles::merge::{Contribution, Merged};
+use ah_execution_profiles::preview::PlannedClosure;
+use ah_project_materializer::protocol::{
+    ClosureReason, Plan, PlannedRepository, RequiredCredential, ResolvedSource,
+};
 use ah_rest_api_contract::{CreateTaskRequest, DiagnosticCode, FieldDiagnostic, FieldOrigin};
 use config_core::{InjectedLayer, Scope, load_all_with_injected, paths::Paths};
 use serde_json::{Map, Value, json};
@@ -95,4 +99,52 @@ pub fn inline_request(extra: Value) -> CreateTaskRequest {
 /// Whether `diagnostics` holds one of `code` on `field`.
 pub fn has(diagnostics: &[FieldDiagnostic], field: &str, code: DiagnosticCode) -> bool {
     diagnostics.iter().any(|d| d.field == field && d.code == code)
+}
+
+/// A repository of a planned closure, added for `reasons`.
+pub fn planned_repository(id: &str, reasons: Vec<ClosureReason>) -> PlannedRepository {
+    PlannedRepository {
+        id: id.into(),
+        path: format!("repos/{id}"),
+        url: format!("https://forge.example/{id}.git"),
+        git_ref: None,
+        commit: format!("{id}-commit"),
+        depends_on: Vec::new(),
+        reasons,
+        credential: None,
+        track: Vec::new(),
+    }
+}
+
+/// A closure planned for project `app`: `repositories`, and the credentials
+/// materializing them needs.
+pub fn planned(
+    repositories: Vec<PlannedRepository>,
+    credentials: &[(&str, &[&str])],
+) -> PlannedClosure {
+    PlannedClosure {
+        materializer: "plain-git".into(),
+        plan: Plan {
+            snapshot_id: "sha256:snapshot".into(),
+            projects: vec!["app".into()],
+            catalog: Vec::new(),
+            repositories,
+            build_inputs: Vec::new(),
+            required_credentials: credentials
+                .iter()
+                .map(|(reference, repositories)| RequiredCredential {
+                    reference: (*reference).into(),
+                    repositories: repositories.iter().map(|r| (*r).to_string()).collect(),
+                })
+                .collect(),
+            required_capabilities: Vec::new(),
+            path_selection: None,
+        },
+        source: ResolvedSource {
+            repository: "/srv/monorepo".into(),
+            revision: "HEAD".into(),
+            commit: "source-commit".into(),
+        },
+        isolation: "sandbox".into(),
+    }
 }

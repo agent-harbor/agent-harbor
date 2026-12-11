@@ -10,15 +10,27 @@
 //!
 //! # Mocks
 //!
-//! None. Profiles enter as configuration layers through the real loader or as
+//! Three stand-ins, none of them under test: the preview's
+//! `WorkspaceDirectory` and `ClosurePlanner` (`preview`) are in-memory
+//! implementations answering with one workspace and the closure a
+//! materializer's pure `plan` returns, because the production ones read the
+//! workspace catalog and run the materializer; and preparation's
+//! `CredentialSource` (`preparation`) holds no credential. Everything else is
+//! real. Profiles enter as configuration layers through the real loader or as
 //! contributions with an explicit origin; the resolver, merge rules,
-//! narrowing, validation and normalization are the production ones.
+//! narrowing, validation, normalization, revisions and admission are the
+//! production ones, and revisions are stored in the real in-memory SQLite
+//! database.
 
 mod support;
 
+mod admission;
 mod catalog;
 mod contract;
+mod db;
 mod merge;
 mod narrow;
 mod normalize;
+mod preparation;
+mod preview;
 mod validate;
