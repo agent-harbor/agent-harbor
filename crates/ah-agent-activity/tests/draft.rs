@@ -456,3 +456,20 @@ fn cursor_reads_its_padded_composer() {
         "only the whole placeholder is the empty composer"
     );
 }
+
+/// An input line on the screen's first row has no row above it, so no rule
+/// there opens a composer that could hold more rows of the draft: the line is
+/// the draft and is read whole, and a bare prompt is an empty draft.
+#[test]
+fn an_input_line_on_the_screens_first_row_is_read() {
+    let screen = ["❯ fix the build", RULE, "  ? for shortcuts"];
+    assert_eq!(
+        read_screen_draft(&screen, "❯ ", PromptFrame::Ruled),
+        Draft::Text("fix the build".into())
+    );
+    let screen = ["❯", RULE, "  ? for shortcuts"];
+    assert_eq!(
+        read_screen_draft(&screen, "❯ ", PromptFrame::Ruled),
+        Draft::Empty
+    );
+}
