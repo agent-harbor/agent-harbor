@@ -169,7 +169,7 @@
   },
   "key": "muse/native_cli@undeclared",
   "program": "muse",
-  "revision_id": "muse/native_cli@undeclared#r1+sha256:5b362c35538c2403e66c19934e8a37dbd8ca7733edbf184f79edbbd42bf0cf59",
+  "revision_id": "muse/native_cli@undeclared#r2+sha256:ace6124b811416cca2b70dec0bea7a573e2d7cec7340420104600ee61afa20b7",
   "version_boundaries": {
     "any": {
       "refused": {

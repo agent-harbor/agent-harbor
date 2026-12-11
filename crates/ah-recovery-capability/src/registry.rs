@@ -2065,6 +2065,10 @@ fn amp_native() -> RecoveryCapability {
 fn muse_native() -> RecoveryCapability {
     let software = AgentSoftware::Muse;
     let mut entry = base(software, Backend::NativeCli, IdentityKind::LocalSession);
+    // r2 (2026-12-11): the sources no longer cite `ah-cli resume_launch.rs
+    // RESUME_OPTION` (`--resume <id>`), a constant gone since M2 P2 and never
+    // this entry's recipe.
+    entry.revision = 2;
     entry.identity.discovery = DiscoveryMethod::NativeStore {
         location: s("$XDG_DATA_HOME/muse/sessions/"),
     };
@@ -2100,7 +2104,6 @@ fn muse_native() -> RecoveryCapability {
     entry.probe = version_probe("muse");
     entry.sources = vec![
         s("ah-agents muse.rs MuseLaunchMode::Tui { resume } (`muse resume <ref>`)"),
-        s("ah-cli resume_launch.rs RESUME_OPTION (`--resume <id>`)"),
         s("specs/3rd-Party-Agents/Muse.md § Session continuation (`muse resume <uuid|name>`)"),
     ];
     entry
@@ -2112,13 +2115,16 @@ fn muse_native() -> RecoveryCapability {
 /// measured on 1.4.14 and proven by the native-id cell of the native resume
 /// history matrix (2026-11-15). The agent's spec carries no live-upgrade
 /// declaration. The dev shell does not pin Muse Code, so the cell ran the
-/// host profile's binary; the entry's sources say so.
+/// host profile's binary; the entry's sources say so. r2 (2026-12-11) is r1
+/// without the classification's stale `resume_launch.rs` source; a launch
+/// that probed 1.4.14 recorded r1, so r1 migrates to r2 by an explicit pair.
 fn muse_native_1_4_14() -> RecoveryCapability {
     let mut entry = native_id_version_entry(
         muse_native(),
         "1.4.14",
         supported_by_native_resume_history_matrix(),
     );
+    entry.revision = 2;
     entry.sources.push(s(
         "binary provenance: the agent-harbor dev shell pins no Muse Code; the native-id cell \
          ran the first `muse` on PATH, Muse Code 1.4.14 (1.4.14-R7309.1) from the host user's \

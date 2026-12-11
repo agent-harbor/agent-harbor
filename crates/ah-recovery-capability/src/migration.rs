@@ -148,8 +148,10 @@ const RESUME_OPTION_SOURCE_REMOVED: &str = "The entry no longer lists \"ah-cli \
 ///
 /// The removal of the stale `resume_launch.rs` source (2026-12-11) bumped
 /// each entry that cited it. The Copilot CLI 1.0.40 entry's r1 was recorded
-/// from M2 P6 (1c320ce1b7) up to that removal, which made it r2, and the
-/// Cursor CLI 2026.9.28 entry's r2 from M2 P7 up to it, which made it r3.
+/// from M2 P6 (1c320ce1b7) up to that removal, which made it r2; the
+/// Cursor CLI 2026.9.28 entry's r2 from M2 P7 up to it, which made it r3;
+/// and the Muse Code 1.4.14 entry's r1 from M2 P7 up to it, which made it
+/// r2.
 /// An entry it bumped that declares no tested range needs no pair: no probe
 /// ever selected one (SS-7), and recovery refuses a launch whose selection
 /// was refused, whatever this table lists (SS-8).
@@ -229,6 +231,11 @@ pub const COMPATIBLE_MIGRATIONS: &[CompatibleMigration<'static>] = &[
     CompatibleMigration {
         from: "copilot/native_cli@1.0.40..=1.0.40#r1+sha256:2040db64e694a365266d7ac10fbd81d088aa9f7990d2d8d562207bae6d753508",
         to: "copilot/native_cli@1.0.40..=1.0.40#r2+sha256:2a5a8d6c36adf4df69131bcdcc9bb9912c0cc4c477349b4111e25e5ec9f16f1f",
+        justification: RESUME_OPTION_SOURCE_REMOVED,
+    },
+    CompatibleMigration {
+        from: "muse/native_cli@1.4.14..=1.4.14#r1+sha256:01e2a8c7d4b606808f83bbad850e05df88df00b07c052e48188fef118dbd0819",
+        to: "muse/native_cli@1.4.14..=1.4.14#r2+sha256:e3672481261c9c9da58931053b91bb38a4cdc590040009cbcf143939d84b922a",
         justification: RESUME_OPTION_SOURCE_REMOVED,
     },
 ];

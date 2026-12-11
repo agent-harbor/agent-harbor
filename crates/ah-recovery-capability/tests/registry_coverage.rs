@@ -1129,6 +1129,10 @@ const RESUME_OPTION_SOURCE: &str = "ah-cli resume_launch.rs RESUME_OPTION (`--re
 /// until the removal of its stale resume_launch.rs source made it r2.
 const COPILOT_R1: &str = "copilot/native_cli@1.0.40..=1.0.40#r1+sha256:2040db64e694a365266d7ac10fbd81d088aa9f7990d2d8d562207bae6d753508";
 
+/// The Muse Code 1.4.14 revision builds recorded from M2 P7 until the
+/// removal of its stale resume_launch.rs source made it r2.
+const MUSE_R1: &str = "muse/native_cli@1.4.14..=1.4.14#r1+sha256:01e2a8c7d4b606808f83bbad850e05df88df00b07c052e48188fef118dbd0819";
+
 /// The live-upgrade sub-agent report Claude Code r1 declared (62a30b2450^).
 const CLAUDE_R1_SUB_AGENT_REPORT: &str = "Agent tool: PreToolUse (matcher Agent) at the call, SubagentStop at the end (verified, 2.1.312)";
 
@@ -1169,11 +1173,11 @@ fn rebuilt_revision(
 
 /// SS-8: every revision production builds recorded for Claude Code (r1, r2,
 /// r3), Qwen Code (r1, r2), Grok Build (r1, r2), Cursor CLI 2026.9.28 (r1,
-/// r2) and Copilot CLI 1.0.40 (r1) recovers under the entry's current revision
-/// through its own explicit pair, because the revisions differ from the
-/// current one in declarations only (operator rule, 2026-11-14: a pair is
-/// listed when the resume argv, identity discovery, state authority and
-/// completion evidence are identical).
+/// r2), Copilot CLI 1.0.40 (r1) and Muse Code 1.4.14 (r1) recovers under the
+/// entry's current revision through its own explicit pair, because the
+/// revisions differ from the current one in declarations only (operator
+/// rule, 2026-11-14: a pair is listed when the resume argv, identity
+/// discovery, state authority and completion evidence are identical).
 ///
 /// The test proves the "only" itself: putting back exactly the declarations
 /// each step changed (Claude Code: the disposition, the matrix source and
@@ -1182,9 +1186,9 @@ fn rebuilt_revision(
 /// and compaction reason of M2 P5, the bare mode of M2 P3; Grok Build: the
 /// structured_context mode of M2 P7, the bare mode of M2 P3; Cursor CLI: the
 /// stale resume_launch.rs source removed on 2026-12-11, the Unproven
-/// disposition of M2 P7; Copilot CLI: that source) reproduces each
-/// recorded digest from the current entry, so every resume-relevant field is
-/// byte-for-byte the recorded one. A resume-relevant change (the resume
+/// disposition of M2 P7; Copilot CLI and Muse Code: that source) reproduces
+/// each recorded digest from the current entry, so every resume-relevant
+/// field is byte-for-byte the recorded one. A resume-relevant change (the resume
 /// recipe, the identity format) on top refuses every old revision, and pairs
 /// do not chain.
 #[test]
@@ -1217,20 +1221,30 @@ fn test_session_supervision_recorded_revisions_migrate_to_current() {
             &semver::Version::new(1, 0, 40),
         )
         .expect("the copilot 1.0.40 entry");
+    let muse = registry
+        .entry_for_version(
+            AgentSoftware::Muse,
+            Backend::NativeCli,
+            &semver::Version::new(1, 4, 14),
+        )
+        .expect("the muse 1.4.14 entry");
     let r4 = claude.revision_id();
     let qwen_r3 = qwen.revision_id();
     let grok_r3 = grok.revision_id();
     let cursor_r3 = cursor.revision_id();
     let copilot_r2 = copilot.revision_id();
+    let muse_r2 = muse.revision_id();
     log.line(format!(
         "grok current={grok_r3}\ncursor current={cursor_r3}"
     ));
     if grok.revision != 3 || cursor.revision != 3 {
         fail(format!("grok is {grok_r3}, cursor is {cursor_r3}"));
     }
-    log.line(format!("copilot current={copilot_r2}"));
-    if copilot.revision != 2 {
-        fail(format!("copilot is {copilot_r2}"));
+    log.line(format!(
+        "copilot current={copilot_r2}\nmuse current={muse_r2}"
+    ));
+    if copilot.revision != 2 || muse.revision != 2 {
+        fail(format!("copilot is {copilot_r2}, muse is {muse_r2}"));
     }
     log.line(format!("claude current={r4}\nqwen current={qwen_r3}"));
     if claude.revision != 4 || !claude.supervision_promised() {
@@ -1292,6 +1306,10 @@ fn test_session_supervision_recorded_revisions_migrate_to_current() {
         (
             COPILOT_R1,
             rebuilt_revision(copilot, 1, |value| revert_resume_option(value, 0)),
+        ),
+        (
+            MUSE_R1,
+            rebuilt_revision(muse, 1, |value| revert_resume_option(value, 1)),
         ),
         (
             GROK_R2,
@@ -1443,6 +1461,7 @@ fn test_session_supervision_recorded_revisions_migrate_to_current() {
             "1.0.40",
             copilot_r2.as_str(),
         ),
+        (AgentSoftware::Muse, MUSE_R1, "1.4.14", muse_r2.as_str()),
     ] {
         let tag = decide(registry, software, recorded, version, COMPATIBLE_MIGRATIONS);
         log.line(format!("{recorded}: {tag}"));
@@ -1464,6 +1483,7 @@ fn test_session_supervision_recorded_revisions_migrate_to_current() {
         (CURSOR_R1, cursor_r3.as_str()),
         (CURSOR_R2, cursor_r3.as_str()),
         (COPILOT_R1, copilot_r2.as_str()),
+        (MUSE_R1, muse_r2.as_str()),
         (CLAUDE_R1, r4.as_str()),
         (CLAUDE_R2, r4.as_str()),
         (CLAUDE_R3, r4.as_str()),
@@ -1550,6 +1570,12 @@ fn test_session_supervision_recorded_revisions_migrate_to_current() {
                 copilot,
                 vec![COPILOT_R1, copilot_r2.as_str()],
                 "1.0.40",
+            ),
+            (
+                AgentSoftware::Muse,
+                muse,
+                vec![MUSE_R1, muse_r2.as_str()],
+                "1.4.14",
             ),
         ] {
             let mut changed = original.clone();
