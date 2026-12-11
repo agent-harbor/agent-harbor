@@ -915,3 +915,397 @@ async fn a_missing_marketing_credential_is_a_tool_error_and_sends_nothing() {
     );
     assert!(sent.is_empty(), "{sent:?}");
 }
+
+/// `tools/list` through `s`: every listed tool as the server sends it, with
+/// its `inputSchema`.
+async fn listed_tools(s: &mut Session) -> Vec<Value> {
+    let answer = s
+        .connector
+        .request(
+            &json!({"jsonrpc": "2.0", "id": 900, "method": "tools/list"}),
+            &mut s.log,
+        )
+        .await;
+    answer["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{answer}"))
+        .clone()
+}
+
+/// Every tool a marketing connector lists advertises its arguments as a JSON
+/// Schema object (MCP `inputSchema`) that rejects unknown keys and declares
+/// each argument with its type, and requires only arguments it declares, so a
+/// client can build a call from the listing alone (§ Marketing and CRM
+/// connector handlers, which follow § Finance connector handlers,
+/// "Arguments": "Each tool's `inputSchema` rejects unknown keys, and the
+/// handler checks the same rules"). Listing sends nothing.
+#[tokio::test]
+async fn each_marketing_tool_schema_declares_every_argument_with_its_type() {
+    for (handler, _) in CONNECTORS {
+        let mut s = start_session(
+            &format!("schemas-{handler}"),
+            &[handler, "--mode", "write-gated"],
+            FixtureSet::default(),
+            &[],
+        )
+        .await;
+        let tools = listed_tools(&mut s).await;
+        assert!(!tools.is_empty(), "{handler} lists tools");
+        for tool in &tools {
+            let (name, schema) = (&tool["name"], &tool["inputSchema"]);
+            assert_eq!(schema["type"], "object", "{name}: {schema}");
+            assert_eq!(schema["additionalProperties"], false, "{name}: {schema}");
+            let properties =
+                schema["properties"].as_object().unwrap_or_else(|| panic!("{name}: {schema}"));
+            for (argument, property) in properties {
+                let typed = match &property["type"] {
+                    Value::String(_) => true,
+                    Value::Array(types) => !types.is_empty() && types.iter().all(Value::is_string),
+                    _ => false,
+                };
+                assert!(typed, "{name}: `{argument}` declares no type: {property}");
+            }
+            for required in
+                schema["required"].as_array().unwrap_or_else(|| panic!("{name}: {schema}"))
+            {
+                let required = required.as_str().unwrap_or_else(|| panic!("{name}: {schema}"));
+                assert!(
+                    properties.contains_key(required),
+                    "{name}: `{required}` is required but not declared: {schema}"
+                );
+            }
+        }
+        let requests = s.finish().await;
+        assert!(requests.is_empty(), "{handler}: {requests:?}");
+    }
+}
+
+/// The analytics tools take exactly the argument ranges their schemas
+/// advertise, and refuse the rest with -32602, sending nothing: a GA4
+/// property id is 1 to 20 digits (`"pattern": "^[0-9]{1,20}$"`), an inspected
+/// URL at most 2048 characters (`maxLength`), and `min_relative_drop` is above
+/// 0 and at most 1 (`exclusiveMinimum: 0`, `maximum: 1`), the threshold the
+/// regression report then applies and states (§ Marketing and CRM connector
+/// handlers, "CTR regressions").
+#[tokio::test]
+async fn analytics_tools_take_exactly_the_argument_ranges_their_schemas_advertise() {
+    let property = "12345678901234567890";
+    let site = "https://www.example.com/";
+    let longest_url = format!("{site}{}", "a".repeat(2048 - site.len()));
+    let mut fixtures = marketing_fixtures("google-analytics-reads.json");
+    fixtures.0.extend(
+        FixtureSet::from_json(
+            &json!([
+                {"method": "POST", "path": format!("/v1beta/properties/{property}:runReport"),
+                 "body": {"dimensionHeaders": [{"name": "landingPagePlusQueryString"}],
+                          "metricHeaders": [{"name": "sessions", "type": "TYPE_INTEGER"}, {"name": "bounceRate", "type": "TYPE_FLOAT"}, {"name": "keyEvents", "type": "TYPE_FLOAT"}],
+                          "rows": [{"dimensionValues": [{"value": "/"}], "metricValues": [{"value": "12"}, {"value": "0.5"}, {"value": "1"}]}],
+                          "rowCount": 1, "metadata": {"currencyCode": "USD", "timeZone": "Etc/UTC"}}},
+                {"method": "POST", "path": "/v1/urlInspection/index:inspect",
+                 "request_body": {"inspectionUrl": longest_url, "siteUrl": site},
+                 "body": {"inspectionResult": {"indexStatusResult": {"verdict": "PASS", "coverageState": "Submitted and indexed",
+                          "robotsTxtState": "ALLOWED", "indexingState": "INDEXING_ALLOWED", "lastCrawlTime": "2026-11-30T08:00:00Z",
+                          "pageFetchState": "SUCCESSFUL"}}}},
+            ])
+            .to_string(),
+        )
+        .expect("the in-test fixtures parse")
+        .0,
+    );
+    let mut s = start_session(
+        "analytics_argument_ranges",
+        &["google-analytics", "--mode", "read-only"],
+        fixtures,
+        &[("GOOGLE_ANALYTICS_ACCESS_TOKEN", GOOGLE_TOKEN)],
+    )
+    .await;
+    let period = json!({"start_date": "2026-11-01", "end_date": "2026-11-30"});
+    let landing = |id: &str| {
+        let mut arguments = period.clone();
+        arguments["property_id"] = json!(id);
+        arguments
+    };
+
+    let report = s.read("ga4.reports.landing_pages", landing(property)).await;
+    assert_eq!(
+        report["record"]["source_id"],
+        format!("properties/{property}")
+    );
+    assert_eq!(
+        report["record"]["rows"],
+        json!([{"dimensions": {"landingPagePlusQueryString": "/"}, "metrics": {"sessions": "12", "bounceRate": "0.5", "keyEvents": "1"}}])
+    );
+
+    let inspection = s
+        .read(
+            "gsc.url_inspection.inspect",
+            json!({"site_url": site, "url": longest_url}),
+        )
+        .await;
+    assert_eq!(
+        inspection["record"],
+        json!({"source": "search_console", "kind": "url_inspection", "source_id": longest_url, "verdict": "PASS",
+               "coverage_state": "Submitted and indexed", "robots_txt_state": "ALLOWED", "indexing_state": "INDEXING_ALLOWED",
+               "page_fetch_state": "SUCCESSFUL", "last_crawl_time": "2026-11-30T08:00:00Z", "google_canonical": null})
+    );
+
+    // The pricing page's CTR fell by 0.6, the docs page's by 0.05.
+    let anomalies = |threshold: Value| {
+        json!({"site_url": site, "dimension": "page", "baseline_start": "2026-10-25", "baseline_end": "2026-10-31",
+               "current_start": "2026-11-01", "current_end": "2026-11-07", "min_relative_drop": threshold})
+    };
+    let half = s.read("gsc.ctr_anomalies.detect", anomalies(json!(0.5))).await;
+    let reported: Vec<&str> = half["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|anomaly| anomaly["source_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(reported, ["https://www.example.com/pricing"]);
+    assert_eq!(
+        half["comparison"],
+        json!({"site_url": site, "dimension": "page", "baseline": {"start": "2026-10-25", "end": "2026-10-31"},
+               "current": {"start": "2026-11-01", "end": "2026-11-07"}, "min_impressions": 100, "min_relative_drop": 0.5})
+    );
+    for threshold in [json!(0.7), json!(1)] {
+        let none = s.read("gsc.ctr_anomalies.detect", anomalies(threshold.clone())).await;
+        assert_eq!(none["count"], 0, "min_relative_drop {threshold}: {none}");
+        assert_eq!(
+            none["comparison"]["min_relative_drop"].as_f64(),
+            threshold.as_f64(),
+            "{none}"
+        );
+    }
+
+    let too_long_property = "123456789012345678901";
+    for (tool, arguments) in [
+        ("ga4.reports.landing_pages", landing(too_long_property)),
+        (
+            "gsc.url_inspection.inspect",
+            json!({"site_url": site, "url": format!("{longest_url}a")}),
+        ),
+        ("gsc.ctr_anomalies.detect", anomalies(json!(0))),
+        ("gsc.ctr_anomalies.detect", anomalies(json!(-0.5))),
+    ] {
+        let answer = s.call(tool, arguments).await;
+        assert_eq!(answer["error"]["code"], -32602, "{tool}: {answer}");
+    }
+
+    let requests = s.finish().await;
+    let (ga4, gsc): (Vec<_>, Vec<_>) = requests
+        .into_iter()
+        .partition(|request| request.tunnel.as_deref() == Some("analyticsdata.googleapis.com:443"));
+    assert_eq!(
+        assert_reads_or_searches(&ga4, "analyticsdata.googleapis.com", GOOGLE_TOKEN),
+        [format!("POST /v1beta/properties/{property}:runReport")]
+    );
+    let query = "POST /webmasters/v3/sites/https%3A%2F%2Fwww.example.com%2F/searchAnalytics/query";
+    assert_eq!(
+        assert_reads_or_searches(&gsc, "searchconsole.googleapis.com", GOOGLE_TOKEN),
+        [
+            "POST /v1/urlInspection/index:inspect",
+            query,
+            query,
+            query,
+            query,
+            query,
+            query
+        ]
+    );
+}
+
+/// [`ah_mcp_connector::connectors::google_analytics::detect_ctr_anomalies`]
+/// reports a key only when its baseline CTR is above zero: a key with no
+/// baseline impressions has no CTR to fall from, so it is never an anomaly,
+/// whatever clicks its row claims, even with no impression minimum
+/// (`min_impressions: 0`) (§ Marketing and CRM connector handlers, "CTR
+/// regressions").
+#[test]
+fn a_key_without_baseline_impressions_is_never_a_ctr_regression() {
+    use ah_mcp_connector::connectors::google_analytics::{CtrThresholds, detect_ctr_anomalies};
+    let row = |key: &str, clicks: u64, impressions: u64| json!({"keys": [key], "clicks": clicks, "impressions": impressions, "position": 3.0});
+    let baseline = [
+        row("unseen", 0, 0),
+        row("inconsistent", 5, 0),
+        row("fell", 50, 1000),
+    ];
+    let current = [
+        row("unseen", 10, 500),
+        row("inconsistent", 0, 500),
+        row("fell", 20, 1000),
+    ];
+    let anomalies = detect_ctr_anomalies(
+        &baseline,
+        &current,
+        CtrThresholds {
+            min_impressions: 0,
+            min_relative_drop: 0.3,
+        },
+    );
+    assert_eq!(
+        anomalies,
+        [
+            json!({"source": "search_console", "kind": "ctr_anomaly", "source_id": "fell",
+                "baseline": {"clicks": 50.0, "impressions": 1000.0, "ctr": 0.05, "position": 3.0},
+                "current": {"clicks": 20.0, "impressions": 1000.0, "ctr": 0.02, "position": 3.0},
+                "relative_drop": 0.6, "position_change": 0.0})
+        ]
+    );
+}
+
+/// A LinkedIn page that states no `paging.total` continues exactly when it
+/// came back full (`count` posts): `has_more` and `next_start` say whether and
+/// where to fetch the next page (§ Marketing and CRM connector handlers,
+/// following § Finance connector handlers, "Normalised records": "plus a
+/// `page` to continue from").
+#[tokio::test]
+async fn a_linkedin_page_without_a_total_continues_only_when_it_came_back_full() {
+    let author = "urn:li:organization:5515715";
+    let path = |start: u32| {
+        format!(
+            "/rest/posts?q=author&author=urn%3Ali%3Aorganization%3A5515715&count=2&start={start}"
+        )
+    };
+    let post = |id: &str| {
+        json!({"id": format!("urn:li:share:{id}"), "author": author, "commentary": "We are hiring.", "visibility": "PUBLIC",
+               "lifecycleState": "PUBLISHED", "createdAt": 1_794_499_200_000_i64, "publishedAt": 1_794_499_260_000_i64})
+    };
+    let fixtures = FixtureSet::from_json(
+        &json!([
+            {"method": "GET", "path": path(0),
+             "body": {"elements": [post("7262531140395847680"), post("7262531140395847681")], "paging": {"start": 0, "count": 2, "links": []}}},
+            {"method": "GET", "path": path(2),
+             "body": {"elements": [post("7262531140395847682")], "paging": {"start": 2, "count": 2, "links": []}}},
+        ])
+        .to_string(),
+    )
+    .expect("the in-test fixtures parse");
+    let mut s = start_session(
+        "linkedin_pages_without_total",
+        &["cms-social", "--mode", "read-only"],
+        fixtures,
+        &[("LINKEDIN_ACCESS_TOKEN", LINKEDIN_TOKEN)],
+    )
+    .await;
+    let full = s.read("linkedin.posts.list", json!({"author": author, "count": 2})).await;
+    assert_eq!(full["count"], 2, "{full}");
+    assert_eq!(full["page"], json!({"has_more": true, "next_start": 2}));
+    let last = s
+        .read(
+            "linkedin.posts.list",
+            json!({"author": author, "count": 2, "start": 2}),
+        )
+        .await;
+    assert_eq!(
+        last["records"],
+        json!([{"source": "linkedin", "kind": "social_post", "source_id": "urn:li:share:7262531140395847682", "author": author,
+                "text": "We are hiring.", "lifecycle_state": "PUBLISHED", "visibility": "PUBLIC",
+                "created_at": "2026-11-12T16:00:00Z", "published_at": "2026-11-12T16:01:00Z"}])
+    );
+    assert_eq!(last["page"], json!({"has_more": false, "next_start": null}));
+    let requests = s.finish().await;
+    assert_eq!(
+        assert_reads(&requests, "api.linkedin.com", LINKEDIN_TOKEN),
+        [path(0), path(2)]
+    );
+}
+
+/// `hubspot.pipelines.summary` follows the search API's `after` cursor to the
+/// pipeline's last page, so a pipeline of more than one search page is
+/// summarised whole and is not `truncated` (§ Marketing and CRM connector
+/// handlers, "Row caps": a summary covers at most 1000 deals, five search
+/// pages, and says `truncated` only beyond).
+#[tokio::test]
+async fn a_pipeline_summary_follows_the_search_cursor_to_the_last_page() {
+    let search = |after: Option<&str>| {
+        let mut body = json!({
+            "filterGroups": [{"filters": [{"propertyName": "pipeline", "operator": "EQ", "value": "default"}]}],
+            "sorts": [{"propertyName": "closedate", "direction": "ASCENDING"}],
+            "properties": ["dealname", "amount", "deal_currency_code", "dealstage", "pipeline", "closedate",
+                           "createdate", "hs_lastmodifieddate", "hubspot_owner_id"],
+            "limit": 200,
+        });
+        if let Some(after) = after {
+            body["after"] = json!(after);
+        }
+        body
+    };
+    let deal = |id: &str, amount: &str, stage: &str, close: &str, created: &str| {
+        json!({"id": id, "properties": {"dealname": id, "amount": amount, "deal_currency_code": "USD", "dealstage": stage,
+                                        "pipeline": "default", "closedate": close, "createdate": created}})
+    };
+    let stage = |id: &str, order: u32, closed: &str, probability: &str| json!({"id": id, "label": id, "displayOrder": order, "metadata": {"isClosed": closed, "probability": probability}});
+    let fixtures = FixtureSet::from_json(
+        &json!([
+            {"method": "GET", "path": "/crm/v3/pipelines/deals/default",
+             "body": {"id": "default", "label": "Sales Pipeline", "stages": [
+                 stage("qualifiedtobuy", 0, "false", "0.2"), stage("contractsent", 1, "false", "0.9"),
+                 stage("closedwon", 3, "true", "1.0"), stage("closedlost", 4, "true", "0.0")]}},
+            {"method": "POST", "path": "/crm/v3/objects/deals/search", "request_body": search(None),
+             "body": {"total": 3, "results": [
+                 deal("4380", "12000", "closedwon", "2026-08-31T12:00:00Z", "2026-07-01T12:00:00Z"),
+                 deal("4451", "48000.00", "contractsent", "2026-12-15T17:00:00Z", "2026-09-01T09:30:00Z")],
+                      "paging": {"next": {"after": "2", "link": "https://api.hubapi.com/crm/v3/objects/deals/search?after=2"}}}},
+            {"method": "POST", "path": "/crm/v3/objects/deals/search", "request_body": search(Some("2")),
+             "body": {"total": 3, "results": [
+                 deal("4460", "", "qualifiedtobuy", "2027-01-31T17:00:00Z", "2026-10-20T09:30:00Z")]}},
+        ])
+        .to_string(),
+    )
+    .expect("the in-test fixtures parse");
+    let mut s = start_session(
+        "hubspot_summary_pages",
+        &["hubspot", "--mode", "read-only"],
+        fixtures,
+        &[("HUBSPOT_ACCESS_TOKEN", HUBSPOT_TOKEN)],
+    )
+    .await;
+    let summary = s
+        .read(
+            "hubspot.pipelines.summary",
+            json!({"pipeline_id": "default"}),
+        )
+        .await;
+    let record = &summary["record"];
+    assert_eq!(
+        (&record["deals"], &record["unstaged"], &record["truncated"]),
+        (&json!(3), &json!(0), &json!(false)),
+        "{record}"
+    );
+    let per_stage: Vec<Value> = record["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|stage| {
+            json!([
+                stage["stage_id"],
+                stage["count"],
+                stage["reached"],
+                stage["amount"]
+            ])
+        })
+        .collect();
+    assert_eq!(
+        per_stage,
+        [
+            json!(["qualifiedtobuy", 1, 3, {}]),
+            json!(["contractsent", 1, 2, {"USD": "48000.00"}]),
+            json!(["closedwon", 1, 1, {"USD": "12000.00"}]),
+            json!(["closedlost", 0, null, {}]),
+        ]
+    );
+    let requests = s.finish().await;
+    assert_eq!(
+        assert_reads_or_searches(&requests, "api.hubapi.com", HUBSPOT_TOKEN),
+        [
+            "GET /crm/v3/pipelines/deals/default",
+            "POST /crm/v3/objects/deals/search",
+            "POST /crm/v3/objects/deals/search"
+        ]
+    );
+    let searches: Vec<Value> = requests[1..]
+        .iter()
+        .map(|request| serde_json::from_slice(&request.body).expect("a JSON body"))
+        .collect();
+    assert_eq!(searches, [search(None), search(Some("2"))]);
+}

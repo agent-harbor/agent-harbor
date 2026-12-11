@@ -30,7 +30,7 @@
 mod common;
 
 use ah_mcp_connector::connectors::{BearerCredential, JsonApi, cms_social, hubspot, salesforce};
-use ah_mcp_connector::test_support::{RecordedRequest, ReplayServer};
+use ah_mcp_connector::test_support::{FixtureSet, RecordedRequest, ReplayServer};
 use ah_mcp_connector::{
     AccessMode, ApiBase, ConnectorHandler, HttpClientConfig, SaasHttpClient, ToolCall, ToolError,
     ToolOutput,
@@ -681,4 +681,239 @@ async fn each_marketing_handler_runs_a_write_only_as_an_approved_execution() {
         }
         other => panic!("no client sends nothing: {other:?}"),
     }
+}
+
+/// The WordPress.com and X publications take exactly the argument ranges
+/// their schemas advertise and refuse the rest before sending anything: a
+/// WordPress.com site is a numeric id (at most 20 digits) or a lowercase
+/// domain, a slug 1 to 200 lowercase letters, digits and `-`
+/// (`"pattern": "^[a-z0-9-]{1,200}$"`), and an X reply target a numeric post
+/// id of 1 to 19 digits (`"pattern": "^[0-9]{1,19}$"`), sent as
+/// `reply.in_reply_to_tweet_id` (<https://docs.x.com/x-api/posts/create-post>)
+/// (§ Marketing and CRM connector handlers, "Write functions").
+#[tokio::test]
+async fn publications_take_exactly_the_argument_ranges_their_schemas_advertise() {
+    let mut log = TestLog::new(SUITE, "publication_ranges");
+    let longest_slug = format!("q4-{}", "x".repeat(197));
+    let new_post = json!({"title": "Q4 launch recap", "content": "<p>What shipped.</p>", "slug": longest_slug, "status": "publish"});
+    let published = |id: u64, slug: &str| {
+        json!({"id": id, "date_gmt": "2026-11-15T09:45:00", "modified_gmt": "2026-11-15T09:40:00", "slug": slug,
+               "status": "publish", "type": "post", "link": format!("https://example.wordpress.com/?p={id}"),
+               "title": {"rendered": "Q4 launch recap"}})
+    };
+    let mut fixtures = marketing_fixtures("cms-social-writes.json");
+    fixtures.0.extend(
+        FixtureSet::from_json(
+            &json!([
+                {"method": "POST", "path": "/wp/v2/sites/123456789/posts/4140",
+                 "request_body": {"status": "publish"}, "body": published(4140, "q4-launch-recap")},
+                {"method": "POST", "path": "/wp/v2/sites/12345678901234567890/posts/4140",
+                 "request_body": {"status": "publish"}, "body": published(4140, "q4-launch-recap")},
+                {"method": "POST", "path": "/wp/v2/sites/example.wordpress.com/posts", "status": 201,
+                 "request_body": new_post, "body": published(4142, &longest_slug)},
+            ])
+            .to_string(),
+        )
+        .expect("the in-test fixtures parse")
+        .0,
+    );
+    let server = ReplayServer::start(fixtures).await.unwrap();
+    let wordpress = api(
+        &server,
+        "/wp/v2/sites",
+        "WordPress.com",
+        cms_social::WORDPRESS_COM_CREDENTIAL_ENV,
+    );
+    let x = api(&server, "/2", "X", cms_social::X_CREDENTIAL_ENV);
+
+    for site in ["123456789", "12345678901234567890"] {
+        let result = cms_social::wordpress_publish(
+            &wordpress,
+            &args(json!({"site": site, "post_id": 4140})),
+            KEY,
+        )
+        .await;
+        note(&mut log, site, &result, &server);
+        let record =
+            result.expect("a numeric site id is published to").structured["record"].clone();
+        assert_eq!(
+            (&record["site"], &record["source_id"], &record["status"]),
+            (&json!(site), &json!(4140), &json!("publish"))
+        );
+        last(
+            &server,
+            "POST",
+            &format!("/wp/v2/sites/{site}/posts/4140"),
+            "token-for-WordPress.com",
+        );
+    }
+
+    let result = cms_social::wordpress_publish(
+        &wordpress,
+        &args(json!({"site": "example.wordpress.com", "title": "Q4 launch recap", "content": "<p>What shipped.</p>", "slug": longest_slug})),
+        KEY,
+    )
+    .await;
+    note(&mut log, "longest slug", &result, &server);
+    assert_eq!(
+        result.expect("a 200-character slug is sent").structured["record"]["slug"],
+        json!(longest_slug)
+    );
+    assert_eq!(
+        body_json(&last(
+            &server,
+            "POST",
+            "/wp/v2/sites/example.wordpress.com/posts",
+            "token-for-WordPress.com"
+        )),
+        new_post
+    );
+
+    for reply in ["20", "1856371023811125248"] {
+        let result = cms_social::x_create_post(
+            &x,
+            &args(json!({"text": "Thanks for the report!", "reply_to": reply})),
+            KEY,
+        )
+        .await;
+        note(&mut log, reply, &result, &server);
+        result.expect("a reply is sent");
+        assert_eq!(
+            body_json(&last(&server, "POST", "/2/tweets", "token-for-X")),
+            json!({"text": "Thanks for the report!", "reply": {"in_reply_to_tweet_id": reply}})
+        );
+    }
+
+    let sent = server.requests().len();
+    for (label, result) in [
+        (
+            "21-digit site",
+            cms_social::wordpress_publish(
+                &wordpress,
+                &args(json!({"site": "123456789012345678901", "post_id": 4140})),
+                KEY,
+            )
+            .await,
+        ),
+        (
+            "201-character slug",
+            cms_social::wordpress_publish(
+                &wordpress,
+                &args(json!({"site": "example.wordpress.com", "title": "t", "content": "c", "slug": format!("{longest_slug}x")})),
+                KEY,
+            )
+            .await,
+        ),
+        (
+            "20-digit reply",
+            cms_social::x_create_post(
+                &x,
+                &args(json!({"text": "hi", "reply_to": "18563710238111252480"})),
+                KEY,
+            )
+            .await,
+        ),
+    ] {
+        note(&mut log, label, &result, &server);
+        assert!(invalid(&result), "{label}: {result:?}");
+    }
+    assert_eq!(server.requests().len(), sent, "the refusals sent nothing");
+}
+
+/// The bounded SOQL grammar holds at its edges (§ Marketing and CRM connector
+/// handlers, "Bounded SOQL", and the `salesforce.soql.query` schema): a field
+/// or relationship-hop segment is 1 to 80 characters
+/// (`^[A-Za-z][A-Za-z0-9_]{0,79}(\.[A-Za-z][A-Za-z0-9_]{0,79})?$`) wherever a
+/// field goes, and `IN` or `NOT IN` takes 1 to 100 `values`. Anything beyond is
+/// refused as invalid arguments, so no query exists to send.
+#[test]
+fn soql_fields_and_value_lists_are_bounded_at_their_documented_edges() {
+    let longest = format!("A{}", "b".repeat(79));
+    let soql = salesforce::build_soql(&args(
+        json!({"object": "Account", "fields": [longest, format!("Owner.{longest}")]}),
+    ))
+    .expect("80-character segments are field names");
+    assert_eq!(
+        soql,
+        format!("SELECT Id, {longest}, Owner.{longest} FROM Account LIMIT 200")
+    );
+    let hundred: Vec<String> = (1..=100).map(|n| format!("Prospect {n}")).collect();
+    let soql = salesforce::build_soql(&args(json!({"object": "Opportunity", "fields": ["Name"],
+        "where": [{"field": "Name", "op": "NOT IN", "values": hundred}]})))
+    .expect("100 values are a list");
+    let quoted: Vec<String> = hundred.iter().map(|value| format!("'{value}'")).collect();
+    assert_eq!(
+        soql,
+        format!(
+            "SELECT Id, Name FROM Opportunity WHERE Name NOT IN ({}) LIMIT 200",
+            quoted.join(", ")
+        )
+    );
+    let too_long = format!("{longest}c");
+    let hundred_and_one: Vec<String> = (1..=101).map(|n| format!("Prospect {n}")).collect();
+    for (label, bad) in [
+        (
+            "81-character field",
+            json!({"object": "Account", "fields": [too_long]}),
+        ),
+        (
+            "81-character hop",
+            json!({"object": "Account", "fields": [format!("Owner.{too_long}")]}),
+        ),
+        (
+            "empty hop",
+            json!({"object": "Account", "fields": ["Owner."]}),
+        ),
+        (
+            "81-character filter field",
+            json!({"object": "Account", "fields": ["Name"], "where": [{"field": too_long, "op": "=", "value": "x"}]}),
+        ),
+        (
+            "81-character order",
+            json!({"object": "Account", "fields": ["Name"], "order_by": too_long}),
+        ),
+        (
+            "no values",
+            json!({"object": "Account", "fields": ["Name"], "where": [{"field": "Name", "op": "IN", "values": []}]}),
+        ),
+        (
+            "101 values",
+            json!({"object": "Account", "fields": ["Name"], "where": [{"field": "Name", "op": "IN", "values": hundred_and_one}]}),
+        ),
+    ] {
+        let result = salesforce::build_soql(&args(bad));
+        assert!(
+            matches!(result, Err(ToolError::InvalidArguments(_))),
+            "{label}: {result:?}"
+        );
+    }
+}
+
+/// The hygiene audit's `close_date_passed` is a close date *before* the audit
+/// date: an open opportunity closing on `as_of` itself is not overdue
+/// (`salesforce::hygiene_findings`; § Marketing and CRM connector handlers,
+/// "Bounded SOQL": the audit flags "a passed close date").
+#[test]
+fn an_opportunity_closing_on_the_audit_date_is_not_overdue() {
+    let as_of = chrono::NaiveDate::from_ymd_opt(2026, 11, 15).expect("a date");
+    let opportunity = |id: &str, close: &str| {
+        json!({"source_id": id, "fields": {"Id": id, "Name": "Biglytics renewal", "StageName": "Negotiation/Review",
+               "Amount": 48000.0, "CloseDate": close, "LastActivityDate": "2026-11-10", "NextStep": "Send redlines"}})
+    };
+    let findings = salesforce::hygiene_findings(
+        &[
+            opportunity("0065g00000XyZaBAAV", "2026-11-15"),
+            opportunity("0065g00000XyZaCAAV", "2026-11-14"),
+        ],
+        as_of,
+        30,
+    );
+    assert_eq!(
+        findings,
+        [
+            json!({"source": "salesforce", "kind": "pipeline_finding", "source_id": "0065g00000XyZaCAAV",
+                "name": "Biglytics renewal", "stage": "Negotiation/Review", "amount": "48000",
+                "close_date": "2026-11-14", "last_activity_date": "2026-11-10", "reasons": ["close_date_passed"]})
+        ]
+    );
 }
