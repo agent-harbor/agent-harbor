@@ -2369,13 +2369,16 @@ and M7f); what each has delivered so far is stated in the item:
      its reach: ✓ no launcher puts a connector server's `env` on a command
      line, which every local user can read (`/proc/<pid>/cmdline`, `ps`).
      Amp receives its MCP servers as an owner-only `--mcp-config <file>`
-     (issue #394, 2026-12-11), in a `0700` directory of the launch's own
-     that a sandboxed Amp sees: inside an isolated session home, and for a
-     host-home launch under `/var/tmp` (the Linux sandbox's `/tmp` is
-     private), never the caller's HOME. Each Amp launch removes the
-     directories of earlier launches whose launcher has exited; removing a
-     launch's own directory when it ends is the launcher's teardown
-     (**not built**). Claude Code's and Copilot's `mcp-config.json`, and the
+     (issue #394, 2026-12-11), in a `0700` directory of the launch's own:
+     inside an isolated session home, and for a host-home launch in the
+     launcher's own temporary directory, never the caller's HOME and never
+     `/var/tmp`, which the Linux sandbox shows to every sandboxed session of
+     the same user. The sandbox's `/tmp` is private, so a sandboxed
+     host-home Amp sees its file only once the launcher hands it a directory
+     of the session's own mapped into that session's sandbox alone
+     (**not built**). Each Amp launch removes the directories of earlier
+     launches whose launcher has exited; removing a launch's own directory
+     when it ends is the launcher's teardown (**not built**). Claude Code's and Copilot's `mcp-config.json`, and the
      `mcp.json` Cursor and Antigravity get merged into, are written
      owner-only by the same writer, never through a symbolic link; Gemini
      CLI's `settings.json` is still written at the default mode (**not

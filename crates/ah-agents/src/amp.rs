@@ -411,7 +411,7 @@ impl AmpAgent {
     }
 
     /// Where this launch's `--mcp-config` file goes (issue #394): in a
-    /// directory of this launch's own, owner-only, that a sandboxed Amp sees
+    /// directory of this launch's own, owner-only
     /// ([`crate::private_file::create_launch_dir`]).
     ///
     /// - An isolated session home is the agent's own, and every isolation
@@ -422,13 +422,16 @@ impl AmpAgent {
     /// - A host-home launch must not write into the caller's real HOME, which
     ///   every concurrent session shares (the defect
     ///   `issues/2026-12-10-host-home-claude-launch-writes-mcp-config-and-skills-into-the-callers-real-home.org`
-    ///   records for Claude Code). The launcher's `/tmp` is no place either:
-    ///   this command is prepared outside the sandbox, and the Linux sandbox
-    ///   mounts a private `/tmp` (sandbox-core
-    ///   `ProcessManager::mount_private_tmp_carrying_mounts`), where Amp would
-    ///   find no file. The directory goes under `/var/tmp`, which the sandbox
-    ///   shows read-only, and under the system temporary directory only where
-    ///   `/var/tmp` is not a writable directory.
+    ///   records for Claude Code). Nor into `/var/tmp`: the Linux sandbox
+    ///   shows HOME and `/var/tmp` read-only to every sandboxed session of
+    ///   the same user, and a peer session that reads the broker secret can
+    ///   have this session's broker attach its credentials. The directory goes
+    ///   in the launcher's own temporary directory, which the sandbox
+    ///   replaces with a private `/tmp` in every session (sandbox-core
+    ///   `ProcessManager::mount_private_tmp_carrying_mounts`). A sandboxed
+    ///   host-home Amp therefore does not see the file either: that needs a
+    ///   directory of the session's own that the launcher maps into this
+    ///   session's sandbox only, which is not built.
     ///
     /// The directory outlives the launch, since only the launcher that runs
     /// the returned command knows when Amp has exited; each Amp launch first
@@ -441,13 +444,7 @@ impl AmpAgent {
             create_private_dir_all(&root)
                 .and_then(|()| create_launch_dir(&root, AMP_LAUNCH_DIR_PREFIX))
         } else {
-            #[cfg(unix)]
-            let persistent_temp = create_launch_dir(Path::new("/var/tmp"), AMP_LAUNCH_DIR_PREFIX);
-            #[cfg(not(unix))]
-            let persistent_temp: std::io::Result<PathBuf> =
-                Err(std::io::ErrorKind::Unsupported.into());
-            persistent_temp
-                .or_else(|_| create_launch_dir(&std::env::temp_dir(), AMP_LAUNCH_DIR_PREFIX))
+            create_launch_dir(&std::env::temp_dir(), AMP_LAUNCH_DIR_PREFIX)
         };
         let dir = created.map_err(|e| {
             AgentError::ConfigCreationFailed(format!(

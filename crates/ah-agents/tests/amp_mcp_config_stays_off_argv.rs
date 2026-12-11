@@ -13,11 +13,11 @@
 //! launch now writes an owner-only file and passes, and logs, only its path.
 //!
 //! Where that file goes: a directory of its own per launch (`0700`, the file
-//! `0600`), so concurrent sessions never share or clobber one, in a place the
-//! Linux sandbox shows the agent (it mounts a private `/tmp`, so the
-//! launcher's `/tmp` is not one): inside an isolated session home, and under
-//! `/var/tmp` for a host-home launch, never in the caller's HOME. Each launch
-//! removes the directories of earlier launches whose launcher has exited.
+//! `0600`), so concurrent sessions never share or clobber one: inside an
+//! isolated session home, and for a host-home launch in the launcher's own
+//! temporary directory, never the caller's HOME and never `/var/tmp`, which
+//! every same-user sandboxed session can read. Each launch removes the
+//! directories of earlier launches whose launcher has exited.
 //!
 //! `prepare_launch` builds the command without spawning it, so no Amp binary
 //! is needed.
@@ -317,13 +317,15 @@ fn amp_mcp_servers_reach_amp_through_an_owner_only_file_never_argv() {
     assert!(written_config(&second).get("second-session-connector").is_some());
 }
 
-/// A host-home launch's file is outside the caller's HOME and outside the
-/// launcher's `/tmp`, which the Linux sandbox replaces with a private one
-/// (sandbox-core `mount_private_tmp_carrying_mounts`), so Amp would find no
-/// file there: under `/var/tmp`, which the sandbox shows read-only, whenever
-/// that is a writable directory.
+/// A host-home launch's file is outside the caller's HOME and outside
+/// `/var/tmp`: the Linux sandbox shows both, read-only, to every sandboxed
+/// session of the same user, and a peer session that reads the broker secret
+/// can have this session's broker attach its credentials. It goes to the
+/// launcher's own temporary directory, which the sandbox replaces with a
+/// private one in every session (sandbox-core
+/// `mount_private_tmp_carrying_mounts`).
 #[test]
-fn a_host_home_amp_launch_writes_its_mcp_config_where_a_sandbox_sees_it_once_per_launch() {
+fn a_host_home_amp_launch_keeps_its_mcp_config_out_of_peer_sandboxes_once_per_launch() {
     let _env = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut log = TestLog::new("amp_mcp_config_host_home");
     let root = tempfile::tempdir().expect("tempdir");
@@ -361,19 +363,24 @@ fn a_host_home_amp_launch_writes_its_mcp_config_where_a_sandbox_sees_it_once_per
         paths[0], paths[1],
         "each launch gets its own file, not one every host-home session shares"
     );
-    let var_tmp_is_writable = tempfile::tempdir_in("/var/tmp").is_ok();
-    log.line(format!("/var/tmp is writable: {var_tmp_is_writable}"));
+    let launcher_temp = std::env::temp_dir();
+    log.line(format!(
+        "the launcher's temporary directory: {}",
+        launcher_temp.display()
+    ));
     for path in &paths {
         assert!(
             !path.starts_with(&home),
             "a host-home launch must not write into the caller's HOME: {path:?}"
         );
-        if var_tmp_is_writable {
-            assert!(
-                path.starts_with("/var/tmp"),
-                "a host-home launch writes where the sandbox sees it, under /var/tmp: {path:?}"
-            );
-        }
+        assert!(
+            !path.starts_with("/var/tmp") || launcher_temp.starts_with("/var/tmp"),
+            "every same-user sandboxed session can read /var/tmp: {path:?}"
+        );
+        assert!(
+            path.starts_with(&launcher_temp),
+            "a host-home launch keeps its MCP config in the launcher's own temporary directory: {path:?}"
+        );
         #[cfg(unix)]
         {
             assert_eq!(mode_of(path), 0o600, "the MCP config is owner-only");
