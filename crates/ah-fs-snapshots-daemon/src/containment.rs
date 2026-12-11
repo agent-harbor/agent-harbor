@@ -32,6 +32,27 @@
 //!   point, a runtime directory, the directory of a socket) is the caller's;
 //! - nothing that belongs to another uid is changed.
 //!
+//! The per-user root holds two kinds of entries (audit-mgr #569):
+//!
+//! ```text
+//! <base>/                      the daemon's, 0755, written by no one else
+//!   <uid>/                     the per-user root: the daemon's, 0755
+//!     fuse-runtime/            reserved: the daemon's FUSE runtime files
+//!                              (config, status, PID, log, tmpfs backstore)
+//!     <anything else>/...      the caller's subtree: its mount points,
+//!                              interpose runtime directories and sockets
+//! ```
+//!
+//! The reserved names ([`FUSE_RUNTIME_DIR_NAME`]) are the daemon's alone. A
+//! path a request names is refused when its first component below the
+//! per-user root is one of them, compared without regard to ASCII case (so
+//! `FUSE-Runtime` is refused on a case-insensitive volume too), and only the
+//! daemon reaches them ([`UserRoot::contain_daemon_dir`]). Before, only the
+//! directories above a path were checked, and those are the daemon's in
+//! either case, so a mount point such as `<uid>/fuse-runtime/fs-config.json`
+//! was made inside the daemon's runtime directory as a directory of the
+//! caller's.
+//!
 //! Requests are refused before any of this runs (`server.rs`), so a refused
 //! request creates, chowns, chmods and unlinks nothing.
 
@@ -77,12 +98,37 @@ fn effective_ids() -> (u32, u32) {
     unsafe { (libc::geteuid(), libc::getegid()) }
 }
 
+/// The directory a FUSE mount of a requester other than the daemon's own
+/// user keeps its runtime files in, in that requester's per-user root
+/// (`fuse_manager`). Reserved: no path a request names lies in it.
+pub const FUSE_RUNTIME_DIR_NAME: &str = "fuse-runtime";
+
+/// The names in a per-user root that are the daemon's own (see the module
+/// documentation). Every directory the daemon keeps for itself there is
+/// named here.
+pub const DAEMON_DIR_NAMES: &[&str] = &[FUSE_RUNTIME_DIR_NAME];
+
+/// Whether `name`, a component directly below a per-user root, is one of
+/// [`DAEMON_DIR_NAMES`], whatever its ASCII case.
+fn is_daemon_dir_name(name: &[u8]) -> bool {
+    DAEMON_DIR_NAMES
+        .iter()
+        .any(|reserved| reserved.as_bytes().eq_ignore_ascii_case(name))
+}
+
 /// Why a path was refused, or why acting on it failed.
 #[derive(Debug)]
 pub enum ContainError {
     /// The path is not strictly beneath the caller's per-user root, is not
     /// absolute, or holds `.`/`..` components.
     Outside {
+        what: &'static str,
+        path: PathBuf,
+        root: PathBuf,
+    },
+    /// The path lies in a directory the daemon keeps for itself in the
+    /// per-user root ([`DAEMON_DIR_NAMES`]).
+    Reserved {
         what: &'static str,
         path: PathBuf,
         root: PathBuf,
@@ -123,6 +169,14 @@ impl fmt::Display for ContainError {
                  root {} (no '.' or '..' components)",
                 path.display(),
                 root.display()
+            ),
+            ContainError::Reserved { what, path, root } => write!(
+                f,
+                "{what} {} refused: it lies in a directory the daemon keeps for itself in the \
+                 per-user root {} ({}); a caller's path never does",
+                path.display(),
+                root.display(),
+                DAEMON_DIR_NAMES.join(", ")
             ),
             ContainError::Symlink { what, path, error } => write!(
                 f,
@@ -431,14 +485,47 @@ impl UserRoot {
     }
 
     /// Contain `path`, which names `what`: it must be absolute, hold only
-    /// normal components, and lie strictly beneath this root. Purely
-    /// lexical; [`ContainedPath::check`] resolves what exists of it.
+    /// normal components, lie strictly beneath this root, and not lie in a
+    /// directory the daemon keeps for itself there ([`DAEMON_DIR_NAMES`]).
+    /// Purely lexical; [`ContainedPath::check`] resolves what exists of it.
     pub fn contain(&self, what: &'static str, path: &Path) -> Result<ContainedPath, ContainError> {
         let components = contain_lexically(&self.path, what, path)?;
+        if is_daemon_dir_name(components[0].as_bytes()) {
+            return Err(ContainError::Reserved {
+                what,
+                path: path.to_path_buf(),
+                root: self.path.clone(),
+            });
+        }
         Ok(ContainedPath {
             root: self.clone(),
             what,
             path: path.to_path_buf(),
+            components,
+        })
+    }
+
+    /// The directory `name` the daemon keeps for itself in this root, one of
+    /// [`DAEMON_DIR_NAMES`], which [`Self::contain`] refuses to callers. Make
+    /// it with [`ContainedPath::ensure_daemon_dir`].
+    pub fn contain_daemon_dir(
+        &self,
+        what: &'static str,
+        name: &str,
+    ) -> Result<ContainedPath, ContainError> {
+        let path = self.path.join(name);
+        let components = contain_lexically(&self.path, what, &path)?;
+        if components.len() != 1 || !DAEMON_DIR_NAMES.contains(&name) {
+            return Err(ContainError::Outside {
+                what,
+                path,
+                root: self.path.clone(),
+            });
+        }
+        Ok(ContainedPath {
+            root: self.clone(),
+            what,
+            path,
             components,
         })
     }
@@ -1287,7 +1374,7 @@ mod tests {
         );
         // Asking again keeps it the user's.
         path.ensure_dir(0o700).unwrap();
-        let daemon = root.contain("runtime dir", &root.path().join("fuse-runtime")).unwrap();
+        let daemon = root.contain_daemon_dir("runtime dir", FUSE_RUNTIME_DIR_NAME).unwrap();
         daemon.ensure_daemon_dir().unwrap();
         let meta = std::fs::metadata(root.path().join("fuse-runtime")).unwrap();
         assert_eq!((meta.uid(), meta.mode() & 0o777), (euid, 0o755));
@@ -1366,5 +1453,38 @@ mod tests {
         let (uid, gid) = requester();
         assert!(UserRoot::open(&base, uid, gid).is_err());
         assert!(!base.join(uid.to_string()).exists());
+    }
+
+    #[test]
+    fn contain_the_daemons_own_directories_are_refused_to_callers() {
+        let temp = tempfile::tempdir().unwrap();
+        let (uid, gid) = requester();
+        let root = UserRoot::open(&base(temp.path()), uid, gid).unwrap();
+        for refused in [
+            "fuse-runtime",
+            "fuse-runtime/fs-config.json",
+            "fuse-runtime/tmpfs-backstore",
+            "FUSE-Runtime/mnt",
+        ] {
+            let path = root.path().join(refused);
+            assert!(
+                matches!(
+                    root.contain("mount point", &path),
+                    Err(ContainError::Reserved { .. })
+                ),
+                "{refused} must be refused"
+            );
+        }
+        // A name that only starts like one is the caller's.
+        assert!(root.contain("mount point", &root.path().join("fuse-runtime-2/mnt")).is_ok());
+        // The daemon reaches its own directories, and only those.
+        assert!(root.contain_daemon_dir("runtime dir", FUSE_RUNTIME_DIR_NAME).is_ok());
+        for refused in ["sessions", "fuse-runtime/x", "../fuse-runtime"] {
+            assert!(
+                root.contain_daemon_dir("runtime dir", refused).is_err(),
+                "{refused} is not a directory of the daemon's"
+            );
+        }
+        assert!(!root.path().join(FUSE_RUNTIME_DIR_NAME).exists());
     }
 }

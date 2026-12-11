@@ -699,9 +699,11 @@ impl FuseRuntimePaths {
         let (root, dir) = if std::env::var_os("AGENTHARBORFS_FUSE_RUNTIME_DIR").is_none()
             && request.uid != daemon_uid
         {
-            let root = user_root.path().join("fuse-runtime");
+            // A name reserved for the daemon in the per-user root: no path a
+            // request names lies in it (`containment`, audit-mgr #569).
+            let root = user_root.path().join(containment::FUSE_RUNTIME_DIR_NAME);
             let dir = user_root
-                .contain("FUSE runtime directory", &root)
+                .contain_daemon_dir("FUSE runtime directory", containment::FUSE_RUNTIME_DIR_NAME)
                 .and_then(|dir| dir.ensure_daemon_dir())
                 .map_err(|e| FuseError::runtime(e.to_string()))?;
             (root, dir)

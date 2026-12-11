@@ -803,3 +803,121 @@ async fn contain_fuse_runtime_dir_swapped_for_a_symlink_is_refused() {
         log.display()
     );
 }
+
+/// audit-mgr #569: the daemon keeps its own FUSE runtime directory in the
+/// per-user root (`<uid>/fuse-runtime`), and only the directories above a
+/// requested path were checked. Those are the daemon's in either case, so
+/// a mount point such as `<uid>/fuse-runtime/fs-config.json` was made inside
+/// the daemon's directory as one of the caller's. Every path a request names
+/// in it (or names it itself, in any ASCII case) is refused, and nothing is
+/// made there; the control, a mount point elsewhere in the per-user root,
+/// is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn contain_caller_paths_never_land_in_the_daemons_runtime_dir() {
+    let _lock = ENV_LOCK.lock().await;
+    let root = Root::new();
+    let state = root.state();
+    let (uid, gid) = requester();
+    let log = log_path("contain_caller_paths_never_land_in_the_daemons_runtime_dir");
+    let repo = root.temp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    std::fs::set_permissions(&repo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let user_root = root.user_root(uid);
+    let reserved = user_root.join("fuse-runtime");
+    let is_containment_refusal = |response: &Response| {
+        refusal_text(response).is_some_and(|t| t.contains("refused") && t.contains("per-user root"))
+    };
+    let mut report = String::new();
+    let mut failures = Vec::new();
+
+    for mount_point in [
+        reserved.join("fs-config.json"),
+        reserved.join("tmpfs-backstore"),
+        reserved.clone(),
+        user_root.join("FUSE-Runtime/mnt"),
+    ] {
+        let response = send(&state, fuse_request(&mount_point, uid, gid), uid, gid).await;
+        let unmounted = send(
+            &state,
+            Request::UnmountAgentHarborFsFuse(
+                mount_point.to_string_lossy().into_owned().into_bytes(),
+            ),
+            uid,
+            gid,
+        )
+        .await;
+        report.push_str(&format!(
+            "mount point {}: {response:?}\nunmount: {unmounted:?}\n",
+            mount_point.display()
+        ));
+        if !is_containment_refusal(&response) {
+            failures.push(format!(
+                "mount point {} was not refused",
+                mount_point.display()
+            ));
+        }
+    }
+    for (socket, runtime) in [
+        (reserved.join("agentharborfs.sock"), None),
+        (
+            user_root.join("rt/agentharborfs.sock"),
+            Some(reserved.join("rt")),
+        ),
+    ] {
+        let response = send(
+            &state,
+            interpose_request(&repo, &socket, runtime.as_deref(), uid, gid),
+            uid,
+            gid,
+        )
+        .await;
+        let unmounted = send(
+            &state,
+            Request::UnmountAgentHarborFsInterpose(
+                socket.to_string_lossy().into_owned().into_bytes(),
+            ),
+            uid,
+            gid,
+        )
+        .await;
+        report.push_str(&format!(
+            "socket {} (runtime {runtime:?}): {response:?}\nunmount: {unmounted:?}\n",
+            socket.display()
+        ));
+        if !is_containment_refusal(&response) {
+            failures.push(format!(
+                "interpose socket {} / runtime {runtime:?} was not refused",
+                socket.display()
+            ));
+        }
+    }
+    let made = listing(&user_root);
+    report.push_str(&format!("per-user root holds: {made:?}\n"));
+    if made.iter().any(|name| name.eq_ignore_ascii_case("fuse-runtime")) {
+        failures.push(format!(
+            "something was made in the daemon's runtime directory: {made:?}"
+        ));
+    }
+
+    // The control: a mount point elsewhere in the per-user root is served.
+    let mount_point = user_root.join("sessions/mnt");
+    let fuse = send(&state, fuse_request(&mount_point, uid, gid), uid, gid).await;
+    let unmounted = send(
+        &state,
+        Request::UnmountAgentHarborFsFuse(mount_point.to_string_lossy().into_owned().into_bytes()),
+        uid,
+        gid,
+    )
+    .await;
+    report.push_str(&format!("control: {fuse:?}\nunmount: {unmounted:?}\n"));
+    if !matches!(fuse, Response::AgentHarborFsFuseStatus(_)) {
+        failures.push(format!("a mount point outside it was not served: {fuse:?}"));
+    }
+
+    std::fs::write(&log, format!("{report}\nfailures: {failures:?}\n")).unwrap();
+    assert!(
+        failures.is_empty(),
+        "caller paths reached the daemon's runtime directory: {failures:?}; log {}",
+        log.display()
+    );
+}
