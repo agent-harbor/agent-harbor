@@ -1,0 +1,49 @@
+#+TITLE: =ah agent followers sync-fence= accepts no =--tag=, =--host= or =--all= selector
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =crates/ah-cli/src/agent/followers.rs= (=FollowersSyncFenceArgs=)
+  :spec: =specs/CLI/server.md= § ah agent followers sync-fence, lines 3609-3622 @0abed1535a
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =FollowersSyncFenceArgs= (=crates/ah-cli/src/agent/followers.rs:244@0abed1535a=)
+  has =ConfigArgs=, =--timeout=, =--project-dir= and =--json=. Unlike
+  =FollowersRunArgs= and =FollowersListArgs=, it does not flatten
+  =SelectorArgs=, so =--tag=, =--host= and =--all= are rejected. The fence
+  flushes the Mutagen project in =--project-dir= rather than a selected set of
+  followers.
+
+* Expected
+
+  =specs/CLI/server.md:3609-3622@0abed1535a=: sync-fence "Perform[s] a
+  synchronization fence ensuring followers match the leader snapshot …; emits
+  per-host status", with options =--timeout <sec>=, =--tag <k=v>=,
+  =--host <name>=, =--all=.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run. Line references given
+  @0abed1535a are unchanged at 70a2eb2cae.
+
+  Inferred from code reading: =SelectorArgs= (=followers.rs:128=) is
+  flattened into =FollowersRunArgs=, =FollowersListArgs= and
+  =FollowersSlurpArgs= only.
+
+* Related
+
+  - =specs/Multi-OS-Testing.md= (sync-fence as =mutagen_project_flush()=).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah agent followers sync-fence --all= exits with a clap "unexpected argument
+  '--all'" error; same for =--tag os=linux= and =--host h1=.

@@ -1,0 +1,66 @@
+#+TITLE: workspace-index.md gives the switcher popup's width and the grid's padding two ways
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =specs/Design-System/WebUI/workspace-index.md= (WSI-7, WSI-27, WSI-54); =webui/app/src/components/layout/WorkspaceSwitcher.tsx=; =webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx=
+  :spec: =specs/Design-System/WebUI/workspace-index.md= WSI-54 vs =specs/Design-System/WebUI/top-bar.md= TOP-11; WSI-27 vs WSI-7
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  The code is consistent; the brief contradicts itself or a sibling brief in two places.
+
+  - [ ] *1. Popup width: 24 rem (WSI-54) vs 320 px (TOP-11).*
+    =workspace-index.md:420-422@70a2eb2cae= (WSI-54): "The popup's width grows
+    to hold the counters (24 rem today)".
+    =top-bar.md:260-262@70a2eb2cae= (TOP-11): "Dropdown: shared popup, 320 px
+    wide (with the issue and AREQ counters beside each name …)", and
+    =campaign-results.md:82@70a2eb2cae= records "TOP-11 (320 px switcher)".
+    Code follows TOP-11: =WorkspaceSwitcher.tsx:292-296@70a2eb2cae= uses =w-80=
+    (20 rem = 320 px) when counters are loaded. Its comment calls 256 px
+    "TOP-11's", which is also stale.
+    Fix: WSI-54 says 320 px (POP-7's step) and points to TOP-11; the comment
+    drops "TOP-11's 256 px".
+
+  - [ ] *2. Grid padding: 12 px (WSI-27) vs one 8 px inset (WSI-7).*
+    =workspace-index.md:173-177@70a2eb2cae= (WSI-7): "The toolbar and the card
+    grid under it share one inset, =inset-panel= (8 px …) … they were 4 px
+    apart on both sides with a 12 px grid padding under an 8 px toolbar" (the
+    12 px padding is named as the defect).
+    =:285-288@70a2eb2cae= (WSI-27): "… 8 px gaps, 12 px padding."
+    Code follows WSI-7: =WorkspaceIndexPageView.tsx:406@70a2eb2cae=
+    =p-inset-panel=.
+    Fix: WSI-27 says "8 px gaps, the =inset-panel= padding of WSI-7".
+
+  Severity: low. Spec text only; the code follows one side each time, and a
+  reviewer reading the other side fails a correct page.
+
+* Expected
+
+  One value per measure across the briefs (WebUI-Design-Brief.md: a surface
+  brief inherits the shared rules and does not restate them differently).
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Reads of the cited lines at =70a2eb2cae=.
+  - Spec text comparison; nothing measured.
+
+* Related
+
+  - =issues/2026-12-10-top-bar-md-still-describes-fixed-defects-as-current.org=
+    (TOP-11's stale "today: mono 14 px" note; not the width).
+
+* Confirmation
+
+  Not yet confirmed. No program run can demonstrate this: two documents
+  disagree. It is confirmed by an independent reader re-checking the quotes
+  in * Observed and * Expected against both documents at the current tip, and
+  closed by the edit that makes them agree.

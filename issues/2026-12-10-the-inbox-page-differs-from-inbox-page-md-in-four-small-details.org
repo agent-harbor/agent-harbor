@@ -1,0 +1,89 @@
+#+TITLE: The inbox page differs from inbox-page.md in four small details
+# cspell:ignore INBP WINBOX winbox
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/pages/inbox/InboxCardBody.tsx= (=ApprovalRequestBody=, =AnsweredLine=), =webui/shared/src/components/task-details/cards/ApprovalRequestCard.tsx=, =webui/app/src/pages/inbox/inbox-page-vm.ts= (=reconcileInbox=, =pendingLabel=), =webui/app/src/stand-ins/inbox.tsx=, =webui/app/src/stories/pages/Inbox.stories.tsx= (=Grid=)
+  :spec: =specs/Design-System/WebUI/inbox-page.md= INBP-2, INBP-3, INBP-5, INBP-10, § 9 (Review groups and captures)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  Each item can be fixed and ticked off on its own.
+
+  - [ ] *Approvals do not show the decision first (INBP-3).* The approval card mounts the task page's
+    =ApprovalRequestCard= as is (=InboxCardBody.tsx:451-459@70a2eb2cae=). That card renders the full
+    evidence list (=ApprovalRequestCard.tsx:204-227@70a2eb2cae=, =data-testid="approval-request-evidence"=)
+    and the requester line before the Approve / Edit and approve / Reject buttons (=:298-332=). There is no
+    **more** disclosure around the evidence.
+  - [ ] *Undo is offered for every kind in the stand-in and for none live (INBP-10).* =AnsweredLine=
+    (=InboxCardBody.tsx:118-152@70a2eb2cae=) shows "· Undo" whenever =cardServices.withdrawAnswer= exists:
+    =<Show when={hasSession(props.item) && withdraw()}>=. It does not look at the item's kind or at whether
+    the agent has read the answer. The stand-in defines =withdrawAnswer= (=stand-ins/inbox.tsx:704=), so
+    Undo shows after answering a permission gate, an approval or a sudo gate. The live services
+    (=live-services.ts:102-144=) define none, so production never shows Undo, even for a feedback answer
+    the agent has not read. The REST API has no route that withdraws a feedback *answer*; =DELETE
+    /api/v1/tasks/{id}/feedback/{fid}= withdraws a pending request
+    (=specs/REST-Service/API.md:5853=, =:6010-6017@70a2eb2cae=).
+  - [ ] *A held card's fresh copy is not counted by the refresh control (INBP-5).* =reconcileInbox=
+    (=inbox-page-vm.ts:86-120@70a2eb2cae=) puts the kept copy in place of a held key
+    (=fresh.set(inboxItemKey(item), kept ?? item)=). The pending counts are only =added=, =reordered= and
+    =left=, so a changed held item adds nothing to =pendingLabel= (=:123-130=). When the hold ends, the
+    fresh copy appears at once, with no refresh control. The test
+    =winbox_areq2_a_read_never_replaces_a_card_whose_form_is_in_use= asserts this
+    (=__tests__/inbox-page-vm.test.ts:384-404=: after =vm.setHeld(b, false)= the card shows
+    =fresher.question= with no apply).
+  - [ ] *The review set keeps a =pages-inbox--grid= capture for a one-column page (INBP-2, § 9).* The page
+    always passes =layout="column"= to =CardList= (=InboxPageView.tsx:363@70a2eb2cae=, and the skeleton at
+    =:340=). The story =Grid= (=Inbox.stories.tsx:184-187@70a2eb2cae=) still says "Both sidebars hidden:
+    the cards in as many columns as fit", and § 9 lists it at 1600 and 1920. It renders one centred column,
+    so its name, comment and table row are stale.
+
+  Severity: low. Each item is a small behaviour or catalogue gap; none blocks
+  answering an item.
+
+* Expected
+
+  - =specs/Design-System/WebUI/inbox-page.md:100-101@70a2eb2cae= (INBP-3): "*Approvals show the decision
+    first*: what will happen and the Approve / Reject buttons at the top; the evidence under **more**." Also
+    =specs/WebUI-PRD.md:1167-1168= (WINBOX-AREQ2).
+  - =inbox-page.md:135-140= (INBP-10): "'Answered · Undo' (Undo only while the answer can still be withdrawn:
+    a feedback answer before the agent read it; otherwise 'Answered')".
+  - =inbox-page.md:115-117= (INBP-5): "A card whose form has unsent input, or holds the focus, is never
+    replaced by a read: its fresh copy is held and counted like a new order, until the form is sent or
+    emptied." PRD: "its fresh copy is held behind the refresh control like a new order"
+    (=WebUI-PRD.md:1175-1177=).
+  - =inbox-page.md:72-78= (INBP-2): "The inbox uses its **column** layout: one column of full-width cards … the
+    grid is the workspace index's", against =inbox-page.md:180= (=pages-inbox--grid=, 1600 and 1920).
+    Proposed: rename the story (for example "Wide, no sidebars") and its § 9 row, or drop it.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  Read from the source at =70a2eb2cae=; not exercised.
+
+* Related
+
+  - =issues/2026-12-10-the-live-inbox-shows-an-ended-turn-card-without-the-agents-last-message.org= (INBP-3,
+    the ended-turn card, medium).
+  - =issues/2026-12-10-keyboard-focus-cannot-leave-the-webui-terminal-because-no-leave-key-is-bound.org=
+    (INBP-12, the command card's terminal).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test ideas:
+  - =pages-inbox--kind-approval-request=: assert =approval-request-approve= comes before
+    =approval-request-evidence= in DOM order and that the evidence is collapsed.
+  - =pages-inbox--answered-pending-refresh= (it answers a permission gate): assert =inbox-card-undo= is
+    absent, since only an unread feedback answer can be withdrawn.
+  - Extend =winbox_areq2_a_read_never_replaces_a_card_whose_form_is_in_use= to assert =vm.pendingLabel()=
+    is not null after the read that changed the held card.

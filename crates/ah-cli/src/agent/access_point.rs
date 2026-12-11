@@ -3619,7 +3619,9 @@ impl AccessPointArgs {
                 .register_retrying_while_busy(
                     &node_id,
                     env!("CARGO_PKG_VERSION"),
-                    &local_addr.to_string(),
+                    // FHA-M9 (G2): on a hub replica, every registration of the
+                    // node records its internal URL, which peers forward to.
+                    &ah_domain_types::replica_ids::node_endpoint(&local_addr.to_string()),
                     ah_local_db::BusyBackoff::default(),
                 )
                 .await
@@ -4736,16 +4738,12 @@ const GATEWAY_LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(5);
 /// Durable-Execution-State-and-HA M5: this replica's gateway node id, used as the
 /// `owner_node` of the `executor_gateways` entries it claims. Matches the
 /// operations-worker / server_nodes convention (`AH_NODE_ID` env, else
-/// hostname-pid) so a replica's gateway ownership and its `server_nodes` row
-/// agree on identity.
+/// hostname-pid on a single node) so a replica's gateway ownership and its
+/// `server_nodes` row agree on identity. In `db-claimed` mode it is
+/// `AH_NODE_ID` only, never hostname-pid (`ah_domain_types::replica_ids`,
+/// FHA-M8 G7); the server refuses to start there without it.
 pub fn gateway_node_id() -> String {
-    std::env::var("AH_NODE_ID").unwrap_or_else(|_| {
-        format!(
-            "{}-{}",
-            gethostname::gethostname().to_string_lossy(),
-            std::process::id()
-        )
-    })
+    ah_domain_types::replica_ids::node_id_from_env(crate::daemon::replica::hostname_pid)
 }
 
 /// Authoritative executor identity proven by the peer's verified mTLS

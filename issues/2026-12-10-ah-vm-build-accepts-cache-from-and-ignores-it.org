@@ -1,0 +1,55 @@
+#+TITLE: ah vm build accepts --cache-from and ignores it
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/vm/recipe.rs= (=VmBuildArgs::cache_from=, =run_vm_build=)
+  :spec: =specs/CLI/vm.md= § ah vm build (SC4), lines 185-186 @0abed1535a; =specs/Project-VM-Recipes.md= lines 1011-1014 and 1492-1493 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =VmBuildArgs= declares =--cache-from <IMAGE>= (=crates/ah-cli/src/vm/recipe.rs:268@0abed1535a=,
+  "Seed the cache with another image's stage results"). =run_vm_build= builds
+  its =BuildOptions= (lines 943-951) from =no_cache=, =rebuild=, =from_stage=,
+  =keep_on_failure= and =tag=; =args.cache_from= is never read. Every other
+  occurrence of =cache_from= in the file is a test fixture setting it to
+  =None=. A build given =--cache-from= runs exactly as one without it, with no
+  warning.
+
+* Expected
+
+  =specs/CLI/vm.md:185-186@0abed1535a=: "=--cache-from <IMAGE>= Seed the stage
+  cache with another image's results. Useful for warming cold builds in CI."
+  =specs/Project-VM-Recipes.md:1011-1014@0abed1535a=: the same key "can also be
+  reused via =--cache-from=, which probes the named image for an embedded cache
+  key match before falling through to a real build", and line 1492: "Today
+  =--cache-from <IMAGE>= reads a _local_ image's embedded cache key" (the OCI
+  form is what is future work).
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading: =grep -n 'cache_from' crates/ah-cli/src/vm/recipe.rs=
+  returns the field at 268 and test literals only; =grep -rn cache_from
+  crates/ah-vm-recipe/src= returns nothing.
+
+* Related
+
+  None found in =issues/= or =milestones/=.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Build a recipe once, then on a clean cache run =ah vm build --cache-from
+  <first image>=: every stage runs again (expected: a cache hit when the keys
+  match). Test idea: with the mock orchestrator holding an image whose embedded
+  key equals the recipe's, =run_vm_build= with =cache_from= set must report
+  =cache_hit=.

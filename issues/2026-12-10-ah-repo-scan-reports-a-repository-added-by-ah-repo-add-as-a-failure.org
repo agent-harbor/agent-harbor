@@ -1,0 +1,53 @@
+#+TITLE: =ah repo scan= reports a repository added by =ah repo add= as a failure, because the two derive different IDs from its path
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/repo.rs= (=add_repository=, =scan_repositories=), =crates/ah-repo-providers/src/local.rs= (=LocalProvider::extract_metadata=)
+  :spec: =specs/CLI/repo.md= § "ah repo scan" line 47, § "ah repo add" line 108 @0abed1535a
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =add_repository= (=crates/ah-cli/src/repo.rs:1090-1096@0abed1535a=)
+  makes the catalog ID from =std::collections::hash_map::DefaultHasher= of
+  the canonical path. =LocalProvider::extract_metadata=
+  (=crates/ah-repo-providers/src/local.rs:216-220=) makes it from the MD5
+  of the same path. =scan_repositories= skips a repository only when
+  =registry.get_by_id= finds its MD5 ID (=repo.rs:939=); otherwise it
+  inserts, and =repository_catalog= has =UNIQUE(org_id, path)=
+  (=crates/ah-local-db/migrations/20260921000001_genesis.up.sql:981=), so
+  the insert fails and the scan prints "✗ Failed to add" and counts an
+  error. =DefaultHasher= is also not stable across Rust releases.
+
+* Expected
+
+  =specs/CLI/repo.md:47@0abed1535a=: scan "discover[s] all VCS
+  repositories and add[s] them to the catalog"; line 108: add "Generates a
+  unique ID from the repository's path hash". One path should give one ID,
+  so a repository already in the catalog counts as "Already in catalog".
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading of the two ID derivations and the table
+  constraint; plain =INSERT INTO repository_catalog= in
+  =crates/ah-local-db/src/models.rs= (=RepositoryCatalogStore::insert=).
+
+* Related
+
+  =issues/2026-11-29-the-db-repo-configuration-layer-is-keyed-by-an-undefined-repository-key-that-no-rule-maps-to-a-workspace-member-or-catalog-entry.org=
+  (repository identity in general).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah repo add ~/code/x && ah repo scan --path ~/code --json=: =errors= is
+  1 and =skipped= is 0 for =x=.
