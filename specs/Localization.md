@@ -1,8 +1,9 @@
 # Localization
 
-<!-- cspell:words L10N AREQ Hans langneg langid Nextra xcstrings ftl placeables placeable Weblate Crowdin unprefixed alsa subtags CLDR msgctxt msgid msgstr msgmerge Crockford procuces dystinct plugable hashlib unicodedata messageformat abcdefghjkmnpqrstvwxyz zbbz npsetxwa dmxx -->
+<!-- cspell:words L10N AREQ Hans langneg langid Nextra xcstrings ftl placeables placeable Weblate Crowdin unprefixed alsa subtags CLDR msgctxt msgid msgstr msgmerge Crockford procuces dystinct plugable hashlib unicodedata messageformat abcdefghjkmnpqrstvwxyz zbbz npsetxwa dmxx likelysubtags unmangled -->
 
-**Status:** ☐ Planned. Nothing in this spec is implemented. The plan is
+**Status:** ◐ In progress. The Rust runtime `ah-l10n` (L10N.T5) is implemented; the
+other surfaces are not. The plan is
 [Localization milestones](../milestones/2026-12-10-Localization.milestones.org)
 (namespace `L10N`).
 
@@ -345,7 +346,11 @@ Each surface resolves one locale at start, and again when the user changes it:
    filtering strategy of `fluent-langneg` (Rust) and `@fluent/langneg` (TypeScript),
    which apply likely subtags: `zh`, `zh-CN` and `zh-SG` resolve to `zh-Hans`; `zh-TW`
    and `zh-HK` (Traditional) match nothing; `pt` and `pt-PT` resolve to `pt-BR`; `de-AT`
-   resolves to `de`. No match means `en`.
+   resolves to `de`. No match means `en`. Both libraries apply likely subtags only with
+   likely-subtags data: in Rust `unic-langid` must be built with `likelysubtags`, which
+   `ah-l10n` enables, and `@fluent/langneg` uses its own table. Without the data the
+   filtering strategy's last step, a language-only range, matches `zh-TW` to `zh-Hans`,
+   so each runtime's negotiation table test includes `zh-TW` and `zh-HK`.
 
 A message missing in the resolved locale falls back to its `en` text, never to its ID.
 Numbers, dates, relative times and lists are formatted for the resolved locale (Fluent's
@@ -699,10 +704,13 @@ Serves: L10N-AREQ1, L10N-AREQ4. Assumes: D-L10N-2 A for its consumers.
 
 `crates/ah-l10n` depends on no workspace crate other than its companion procedural-macro
 crate `crates/ah-l10n-macros`, which depends on none. `ah-l10n` uses `fluent-bundle`,
-`fluent-langneg`, `unic-langid` and `sys-locale`; `ah-l10n-macros` and `ah-l10n`'s
-`build.rs` helper add `syn`, `quote`, `sha2` and `unicode-normalization` (0.1.25, for
-the NFC of § Message API, Keys). All are at versions `Cargo.lock` already holds, so both
-crates build in a cloud container. Rust stays on Fluent until a MessageFormat 2 crate
+`fluent-syntax` (to split and check catalogs), `fluent-langneg`, `unic-langid` (with
+`likelysubtags`) and `sys-locale`, and `sha2` and `unicode-normalization` (0.1.25, for
+the NFC of § Message API, Keys) for the key derivation; its `build` feature (the
+`build.rs` helper and the extractor) adds `syn`, `proc-macro2` and `toml`.
+`ah-l10n-macros` uses `syn`, `quote`, `proc-macro2`, `sha2`, `unicode-normalization`,
+`fluent-syntax` and `toml`. All are at versions `Cargo.lock` already held, so both crates
+build in a cloud container. Rust stays on Fluent until a MessageFormat 2 crate
 exists (L10N-AREQ4); the switch replaces the Fluent dependencies and converts the
 catalogs to PO, and changes no call site. It provides:
 
@@ -719,6 +727,61 @@ catalogs to PO, and changes no call site. It provides:
   direction).
 
 Consumers: the TUI and the Slint launcher. The CLI is not one under D-L10N-2 A.
+
+##### Design of ah-l10n
+
+Serves: L10N-AREQ2, L10N-AREQ3, L10N-AREQ4.
+
+- **Crates.** `crates/ah-l10n` (runtime, `build.rs` helper and extractor behind the
+  `build` feature, binary `ah-l10n-extract`) and `crates/ah-l10n-macros` (`t!`, `tn!`).
+  The key derivation, the literal grammar, the macro-argument parser and the namespace
+  rule live once, in `ah-l10n/src/shared/`, and the macro crate compiles them through
+  `#[path]`, so a macro and the extractor cannot derive different keys or read a call
+  differently. `crates/ah-l10n-tests` is a fixture consumer (namespace `fixture`) with
+  its own tree and `build.rs`.
+- **Literal grammar.** A literal is text with two placeables: `{$name}` (a name is an
+  ASCII letter, then letters, digits and `_`, so an unbound one captures the local of
+  the same name) and the Fluent string literal `{"…"}`, which writes a brace. Any other
+  `{` or `}` is a compile error. `ctx`, `comment`, `id` and `vars` are option names and
+  cannot be placeholder names. The English Fluent entry a literal compiles to escapes
+  what Fluent would otherwise trim or read as syntax (edge blanks, `[`, `*` and `.` at
+  a line start, empty lines), so it renders exactly the literal.
+- **`Msg`.** A message carries its namespace, catalog ID, key, bound arguments and its
+  English Fluent source (a literal's entry, or the namespace's English file for a typed
+  ID), so a build without `static` renders English from the message itself. Arguments
+  convert through `ToArg` (text and numbers) and `ToNumArg` (numbers only): a `tn!`
+  count and a typed-ID variable used as a number take `ToNumArg`, so text there is a
+  compile error. A typed ID's attribute is its own function, `<message>_<attribute>`,
+  keyed as `<id>.<attribute>`.
+- **Load-time and build-time checks.** A Fluent file is split into entries by its line
+  structure (Fluent's parser reports no spans) and each entry is checked on its own;
+  accepted entries are joined back. The `static` provider runs the same checks in
+  `build.rs`: a refused entry fails the build, a fuzzy one is left out silently.
+  `files` and `overrides` report refusals (`Localizer::refusals`) and keep the previous
+  layer's text. A literal's declared `vars` reach the checks through its English
+  entry's `# vars:` comment.
+- **Extraction output.** Each `<crate>/l10n/en/<namespace>.literals.ftl` entry carries
+  `# ctx:`, `# id:`, `# comment:`, `# count:` (a `tn!`'s count argument), `# vars:` and
+  one `# at: <path>:<line>` per use, above the entry. A reworded literal is recognized by
+  a new key at one of the old key's `# at:` locations; each locale's translation moves to
+  the new key under `# fuzzy: was <old key>`. A translation whose key is gone with no
+  successor is kept as `# obsolete:` comment lines. Two literals with one key and
+  different texts fail extraction.
+- **Pseudo-locales.** `en-XA` replaces each ASCII letter with its look-alike and grows
+  a message with n characters of text (placeholder values not counted) by
+  `ceil(2n/5) + 2` characters (none when n = 0), taken from the repeating filler
+  `one two three … ten` (each word followed by a space) and right-trimmed, after one
+  space, inside `[` and `]`.
+  `ar-XB` wraps each non-empty text run in U+202E … U+202C and isolates placeholders
+  (U+2068 … U+2069) except in a message that is one placeholder alone, as Fluent does.
+  Both use English plural rules. `l10n/pseudo-vectors.toml` holds the table, the filler
+  and the vectors; `l10n/tools/l10n_vectors.py` writes it and `l10n/key-vectors.toml`,
+  and `--check` reports a stale file.
+- **The build matrix.** `crates/ah-l10n-tests/tests/build_matrix.rs` builds a fixture
+  crate outside the workspace, offline against the workspace's `Cargo.lock`: the
+  compile-fail cases, each with a passing twin; a build without `static` (English); and
+  a build with and without `files`, searching the binary for the loader's unmangled
+  symbol `ah_l10n_files_provider_load`.
 
 #### TUI
 
@@ -932,6 +995,8 @@ this spec.
 
 ## Implementation
 
-☐ Nothing is implemented. The entry points will be `crates/ah-l10n`,
-`webui/shared/src/l10n/`, `l10n/` and the catalog trees listed in
-[Catalog layout](#catalog-layout).
+◐ `crates/ah-l10n`, `crates/ah-l10n-macros` and the fixture consumer `crates/ah-l10n-tests`
+implement [ah-l10n](#ah-l10n-rust) (L10N.T5); `l10n/tools/l10n_vectors.py` writes
+`l10n/key-vectors.toml` and `l10n/pseudo-vectors.toml`; the `locale` and `l10n.dir` keys
+are declared ([Configuration.md](Configuration.md)). Not yet implemented:
+`webui/shared/src/l10n/` and every surface's catalogs ([Catalog layout](#catalog-layout)).

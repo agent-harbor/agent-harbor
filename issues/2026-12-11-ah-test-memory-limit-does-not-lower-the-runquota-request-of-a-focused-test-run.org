@@ -1,0 +1,44 @@
+#+TITLE: AH_TEST_MEMORY_LIMIT does not lower the RunQuota request of a focused test run, so a two-crate run waits for 15 GiB
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b01557a66b, runquota 0.1.3, nixos-ci-bare-001
+  :area: scripts/run-test-suite.sh (the =runquota jobserver= lease, =AH_TEST_MEMORY_LIMIT=), RunQuota's learned estimates
+  :kind: bug
+  :severity: medium
+  :source: l10n-ah@cloud-mgr, while running the L10N.T5 tests
+  :END:
+
+* Observed
+
+  =just test-rust-package-focused ah-l10n-tests= with =AH_TEST_MEMORY_LIMIT=6G
+  AH_TEST_RUNQUOTA_WIDTH=1:4= printed
+
+  #+begin_example
+  AH_TEST_MEMORY_LIMIT=6G: the RunQuota lease reserves 6GiB. That is a reservation (admission), not a memory cap: a test that outgrows it is not stopped.
+  #+end_example
+
+  but =runquota explain= showed the lease (label =jobserver bash=, stats key
+  =run/bash@agent-harbor=) queued for 15.11 GiB:
+
+  #+begin_example
+  2801 jobserver bash queued 15477 MiB does not fit: available 15.10 GiB (MemAvailable 13.18 GiB + ZFS ARC above c_min 1.92 GiB), request 15.11 GiB, floor 2.00 GiB
+  #+end_example
+
+  The run without a reservation had requested the same 15.11 GiB and waited 36
+  minutes (12:18 to 12:54 EET) while a later, smaller lease was admitted ahead
+  of it. Two crates of about 20 dependencies need well under 2 GiB.
+
+* Expected
+
+  A focused run's request reflects what it declares (=AH_TEST_MEMORY_LIMIT=)
+  or what that package needs, not the peak learned from whole-workspace runs
+  under the shared stats key =run/bash@agent-harbor=. The script's message
+  should match what is requested.
+
+* Workaround used
+
+  =AH_TEST_RUNQUOTA=off= (the script's own knob) inside
+  =~/dotfiles/bin/heavy-slot --mem 12 --=, which was admitted at once.

@@ -1192,7 +1192,10 @@ repos:
         files: \.(c|cc|h|hpp|hh|cpp|go|rs|py|sh|bash|zsh|js|jsx|ts|tsx|yml|yaml|toml)$
         # The public integration surface ships under Apache-2.0 (see
         # spdx-addlicense-apache below), so keep the AGPL stamper away from it.
-        exclude: (\.yarn|next-env\.d\.ts|^third_party/|^public-repo/|^js-libs/rest-client/|^js-libs/embed/|^js-libs/embed-protocol/|^ah-lib/|^apps/docs\.agent-harbor\.com/)
+        # l10n/*-vectors.toml are generated test data shared byte for byte with
+        # IsoNim (l10n/tools/l10n_vectors.py writes them; its --check compares),
+        # so they carry no header of their own.
+        exclude: (\.yarn|next-env\.d\.ts|^third_party/|^public-repo/|^js-libs/rest-client/|^js-libs/embed/|^js-libs/embed-protocol/|^ah-lib/|^apps/docs\.agent-harbor\.com/|^l10n/[^/]+-vectors\.toml$)
         types: [file]
 
       - id: spdx-addlicense-apache
