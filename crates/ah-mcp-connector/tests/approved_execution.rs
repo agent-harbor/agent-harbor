@@ -77,6 +77,29 @@ async fn a_session_side_write_with_a_forged_key_is_not_executed() {
     assert!(requests.is_empty(), "nothing reached Stripe: {requests:#?}");
 }
 
+/// An empty `AH_CONNECTOR_APPROVED_CALL` names no approved call ("an empty
+/// value is none", `ApprovedCall::from_env`): the process starts and serves
+/// as a session's does, so a write carrying a key there is refused and
+/// sends nothing, instead of the empty value refusing startup as a
+/// malformed key would.
+#[tokio::test]
+async fn an_empty_approved_call_variable_names_no_approved_call() {
+    let mut session = Session::start(
+        SUITE,
+        "empty-variable",
+        ARGS,
+        finance_fixtures("stripe-writes.json"),
+        &[
+            ("STRIPE_API_KEY", STRIPE_TOKEN),
+            (ah_mcp_connector::APPROVED_CALL_ENV, ""),
+        ],
+    )
+    .await;
+    assert_not_executed(&session.call_keyed("stripe.refunds.create", refund(), KEY).await);
+    let requests = session.finish().await;
+    assert!(requests.is_empty(), "nothing reached Stripe: {requests:#?}");
+}
+
 /// In the process the executor started for `KEY`, a call carrying another
 /// key or none is refused; the call carrying `KEY` runs the refund once, the
 /// charge read first and the refund posted with `KEY` as Stripe's
