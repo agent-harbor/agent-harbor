@@ -18,9 +18,10 @@
 //! `CredentialSource` (`preparation`) holds no credential. Everything else is
 //! real. Profiles enter as configuration layers through the real loader or as
 //! contributions with an explicit origin; the resolver, merge rules,
-//! narrowing, validation, normalization, revisions and admission are the
-//! production ones, and revisions are stored in the real in-memory SQLite
-//! database.
+//! narrowing, validation, normalization, revisions, admission and the
+//! repository LLM policy are the production ones, revisions are stored in the
+//! real in-memory SQLite database, and parking moves real directories in a
+//! temporary session root.
 
 mod support;
 
@@ -33,4 +34,5 @@ mod narrow;
 mod normalize;
 mod preparation;
 mod preview;
+mod session_policy;
 mod validate;
