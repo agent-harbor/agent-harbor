@@ -19,7 +19,8 @@ use std::sync::OnceLock;
 use ah_breakage_report::{
     AggregatorStats, BreakageEvent, ChangedField, Clock, Component, ErrorClass, Expected,
     FieldPath, HourlyAggregator, MAX_KEYS_PER_HOUR, MAX_UNSENT_REPORTS, Observed, OsFamily,
-    RecordOutcome, ReportingClient, ValidatedReport, parse_window_start, validate_report_at,
+    RecordOutcome, ReportingClient, SystemClock, ValidatedReport, format_window_start,
+    parse_window_start, validate_report_at,
 };
 use common::{TestLog, leak_key};
 
@@ -255,4 +256,158 @@ fn test_bi1b_aggregation_is_bounded_per_hour() {
     // too), one in 15:00.
     assert_eq!(first_run.len(), MAX_KEYS_PER_HOUR + 1);
     assert_eq!(first_stats.overflow_events, 4 + 150);
+}
+
+/// `SystemClock` is the system's UTC clock in Unix seconds (spec § Aggregation:
+/// the aggregator's injected `Clock`; `SystemClock` is the production one). It
+/// is compared with `SystemTime` read around it, with a generous tolerance so
+/// that a clock step between the reads cannot fail the test.
+#[test]
+fn test_bi1b_system_clock_reads_the_system_time() {
+    let mut log = TestLog::create("test_bi1b_system_clock_reads_the_system_time");
+    let system_now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("the system clock is after 1970")
+            .as_secs()
+    };
+    let before = i64::try_from(system_now()).expect("fits i64");
+    let read = SystemClock.now_unix();
+    let after = i64::try_from(system_now()).expect("fits i64");
+    log.line(format!("before {before} read {read} after {after}"));
+    assert!(
+        (before - 300..=after + 300).contains(&read),
+        "SystemClock is the system time; see {}",
+        log.location()
+    );
+    // A reference to the clock (the blanket impl the aggregator uses when it
+    // borrows its clock) reads the same time.
+    fn now_through<C: Clock>(clock: C) -> i64 {
+        clock.now_unix()
+    }
+    let borrowed: &SystemClock = &SystemClock;
+    assert!((before - 300..=after + 300).contains(&now_through(borrowed)));
+}
+
+/// `format_window_start` names the right calendar hour for every day of a
+/// whole 400-year Gregorian cycle (spec § Fields: `window_start` is exactly
+/// `YYYY-MM-DDTHH:00:00Z`, a real UTC hour). The cycle starts on 2000-03-01,
+/// so it crosses every kind of year: leap, common, the skipped leap day of
+/// 2100, 2200 and 2300 and the kept one of 2400. Each day's midnight and last
+/// hour must parse back to the same instant, and fixed dates (computed
+/// independently) must print as themselves.
+#[test]
+fn test_bi1b_window_start_names_every_day_of_a_gregorian_cycle() {
+    let mut log = TestLog::create("test_bi1b_window_start_names_every_day_of_a_gregorian_cycle");
+    let cycle_start = hour("2000-03-01T00:00:00Z");
+    assert_eq!(cycle_start, 951_868_800, "2000-03-01 in Unix seconds");
+    let mut mismatches = 0usize;
+    for day in 0..146_097i64 {
+        for hour_of_day in [0, 23] {
+            let instant = cycle_start + day * 86_400 + hour_of_day * 3600;
+            let text = format_window_start(instant);
+            let back = text.as_deref().and_then(parse_window_start);
+            if back != Some(instant) {
+                mismatches += 1;
+                if mismatches <= 5 {
+                    log.line(format!(
+                        "{instant}: formatted {text:?}, parsed back {back:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert_eq!(
+        mismatches,
+        0,
+        "every hour round-trips; see {}",
+        log.location()
+    );
+    // Dates on both sides of the century rules, from an independent calendar.
+    for (instant, expected) in [
+        (0, "1970-01-01T00:00:00Z"),
+        (951_782_400, "2000-02-29T00:00:00Z"),
+        (951_868_800, "2000-03-01T00:00:00Z"),
+        (4_107_456_000, "2100-02-28T00:00:00Z"),
+        (4_107_542_400, "2100-03-01T00:00:00Z"),
+        (13_574_563_200, "2400-02-29T00:00:00Z"),
+        (-2_203_891_200, "1900-03-01T00:00:00Z"),
+        (-11_670_912_000, "1600-03-01T00:00:00Z"),
+    ] {
+        assert_eq!(
+            format_window_start(instant).as_deref(),
+            Some(expected),
+            "{instant}; see {}",
+            log.location()
+        );
+    }
+}
+
+/// Reports pushed out of a full queue are kept for the local log, oldest
+/// first, up to 256 (spec § Aggregation: "When full, the oldest is dropped
+/// and logged locally as `dropped_queue_full`"; "Reports dropped from a full
+/// queue are kept for the local log (`take_dropped`, at most 256)"). Every
+/// dropped report must be handed over, not just the last one, and the list
+/// itself stays bounded when nobody takes it.
+#[test]
+fn test_bi1b_full_queue_hands_every_dropped_report_to_the_log() {
+    let mut log = TestLog::create("test_bi1b_full_queue_hands_every_dropped_report_to_the_log");
+    let start = hour("2026-10-23T14:00:00Z");
+    let clock = ManualClock(Cell::new(start));
+    let mut aggregator = HourlyAggregator::new(&clock);
+    // One report per hour: `hours` windows, closed one by one.
+    let fill = |aggregator: &mut HourlyAggregator<&ManualClock>, first: i64, hours: i64| {
+        for step in 0..hours {
+            clock.set(first + step * 3600);
+            aggregator.record(&event(2), &daemon());
+        }
+        clock.set(first + hours * 3600);
+        aggregator.close_elapsed();
+    };
+
+    // Three reports more than the queue holds: the three oldest are dropped,
+    // and all three are kept for the log, in the order they were dropped.
+    fill(&mut aggregator, start, MAX_UNSENT_REPORTS as i64 + 3);
+    assert_eq!(aggregator.unsent().len(), MAX_UNSENT_REPORTS);
+    assert_eq!(aggregator.stats().dropped_queue_full, 3);
+    let dropped: Vec<String> = aggregator
+        .take_dropped()
+        .iter()
+        .map(|report| report.report().window_start.clone())
+        .collect();
+    log.line(format!("dropped after 3 overflows: {dropped:?}"));
+    assert_eq!(
+        dropped,
+        [
+            "2026-10-23T14:00:00Z",
+            "2026-10-23T15:00:00Z",
+            "2026-10-23T16:00:00Z"
+        ],
+        "every dropped report is kept, oldest first; see {}",
+        log.location()
+    );
+    drain(&mut aggregator);
+
+    // 300 overflows that nobody takes: the log list keeps the newest 256.
+    let later = start + 1000 * 3600;
+    fill(&mut aggregator, later, MAX_UNSENT_REPORTS as i64 + 300);
+    assert_eq!(aggregator.stats().dropped_queue_full, 3 + 300);
+    let dropped = aggregator.take_dropped();
+    log.line(format!(
+        "dropped after 300 more overflows: {}",
+        dropped.len()
+    ));
+    assert_eq!(
+        dropped.len(),
+        MAX_UNSENT_REPORTS,
+        "bounded; see {}",
+        log.location()
+    );
+    // The 300 dropped windows are `later + 0h ..= later + 299h`; the oldest 44
+    // made room for newer ones.
+    assert_eq!(dropped[0].window_start_unix(), later + 44 * 3600);
+    assert_eq!(
+        dropped[MAX_UNSENT_REPORTS - 1].window_start_unix(),
+        later + 299 * 3600
+    );
 }
