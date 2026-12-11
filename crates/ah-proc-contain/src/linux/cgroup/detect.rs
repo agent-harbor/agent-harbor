@@ -676,4 +676,89 @@ mod tests {
             "the clone3 capability probe left child {waited} behind"
         );
     }
+
+    /// Each check looks for its interface file: a directory that has
+    /// `cgroup.controllers`, `cgroup.freeze` or `cgroup.kill` is reported as
+    /// having that interface, and only that one.
+    #[test]
+    #[serial_test::parallel(process_state)]
+    fn each_interface_is_reported_where_its_file_exists() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let dir = dir.path();
+        let reported = || {
+            [
+                cgroup_v2_available(dir),
+                cgroup_freeze_available(dir),
+                cgroup_kill_available(dir),
+            ]
+        };
+        assert_eq!(reported(), [false, false, false]);
+        std::fs::write(dir.join("cgroup.kill"), b"").expect("cgroup.kill");
+        assert_eq!(reported(), [false, false, true]);
+        std::fs::write(dir.join("cgroup.freeze"), b"0\n").expect("cgroup.freeze");
+        assert_eq!(reported(), [false, true, true]);
+        std::fs::write(dir.join("cgroup.controllers"), b"").expect("cgroup.controllers");
+        assert_eq!(reported(), [true, true, true]);
+    }
+
+    /// Detection reports what it found before it stopped: a v2 hierarchy it
+    /// cannot make test cgroups in is still reported as available, and one
+    /// in which its probe cgroup cannot be made is still reported as
+    /// available and writable.
+    #[test]
+    #[serial_test::parallel(process_state)]
+    fn detection_reports_what_it_found_before_it_stopped() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let root = root.path();
+        std::fs::write(root.join("cgroup.controllers"), b"").expect("cgroup.controllers");
+
+        // No directory to make test cgroups in.
+        assert_eq!(
+            detect_capabilities(root, &root.join("missing")),
+            CgroupCapabilities {
+                cgroup_v2_available: true,
+                ..Default::default()
+            }
+        );
+
+        // Test cgroups can be made, but the probe cgroup's name is taken.
+        let probe = root.join(format!(".ah-cap-probe-{}", std::process::id()));
+        std::fs::write(probe, b"").expect("the probe cgroup's name");
+        assert_eq!(
+            detect_capabilities(root, root),
+            CgroupCapabilities {
+                cgroup_v2_available: true,
+                cgroup_v2_writable: true,
+                ..Default::default()
+            }
+        );
+    }
+
+    /// A probe that does not fork waits for no child: a child of the caller
+    /// that has exited is still there for the caller to collect. A directory
+    /// that is not a cgroup makes `clone3` fail before it forks, on any
+    /// kernel.
+    ///
+    /// Serial, because it holds an exited child unreaped on purpose, and a
+    /// `waitpid(-1)` in a test running beside it would collect that child.
+    #[test]
+    #[serial_test::serial(process_state)]
+    fn a_probe_that_does_not_fork_leaves_the_callers_children_alone() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let mut child = std::process::Command::new("true").spawn().expect("spawn true");
+        let pid: libc::id_t = child.id();
+        // SAFETY: an all-zero `siginfo_t` is a valid value for `waitid` to
+        // fill in.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: waits for this test's own child to exit and leaves it
+        // unreaped (`WNOWAIT`); `info` outlives the call.
+        let waited =
+            unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) };
+        assert_eq!(waited, 0, "waitid: {}", std::io::Error::last_os_error());
+
+        let _ = clone_into_cgroup_available(dir.path());
+
+        let status = child.try_wait().expect("the exited child is still the caller's to collect");
+        assert!(status.is_some_and(|status| status.success()), "{status:?}");
+    }
 }
