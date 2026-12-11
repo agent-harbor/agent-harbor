@@ -878,3 +878,86 @@ mod exec_check_dispatch_tests {
         );
     }
 }
+
+/// The lifecycle the server and its test harness promise around the socket
+/// file: who removes it, and when a connect starts and stops succeeding.
+///
+/// `#[cfg(test)]` on its own line (not folded into `all(test, unix)`) keeps
+/// this module out of `cargo mutants`' mutant list, which only recognises a
+/// bare `cfg(test)`.
+#[cfg(test)]
+#[cfg(unix)]
+mod socket_lifecycle_tests {
+    use super::*;
+    use std::os::unix::net::UnixStream as StdUnixStream;
+
+    /// Wait (up to ten seconds) until `socket` accepts a connection.
+    async fn wait_for_listener(socket: &Path) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while tokio::net::UnixStream::connect(socket).await.is_err() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the server never started listening on {}",
+                socket.display()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Dropping a [`CommandTraceServer`] removes the socket file it listened
+    /// on, so a later connect fails the way it would for a server that never
+    /// ran rather than reaching a stale path.
+    #[tokio::test]
+    async fn a_dropped_server_removes_its_socket_file() {
+        let dir = tempfile::tempdir().expect("a temporary directory for the socket");
+        let socket = dir.path().join("dropped.sock");
+        let mut server = CommandTraceServer::new(&socket);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let serving = tokio::spawn(async move {
+            let result = server.run(|_request: Request| async { None }, shutdown_rx).await;
+            (server, result)
+        });
+        wait_for_listener(&socket).await;
+
+        shutdown_tx.send(()).expect("the server is still running");
+        let (server, result) = serving.await.expect("the server task");
+        result.expect("a requested shutdown ends the server cleanly");
+        drop(server);
+
+        assert!(
+            !socket.exists(),
+            "a dropped server left its socket file behind at {}",
+            socket.display()
+        );
+        assert!(StdUnixStream::connect(&socket).is_err());
+    }
+
+    /// [`test_utils::ExecCheckServer::start`] returns once the socket accepts
+    /// connections, and [`test_utils::ExecCheckServer::stop`] ends the server
+    /// and removes the socket file, so a later connect fails the way a dead
+    /// server's does. A second `stop` is a no-op.
+    #[test]
+    fn an_exec_check_server_listens_once_started_and_refuses_once_stopped() {
+        let dir = tempfile::tempdir().expect("a temporary directory for the socket");
+        let socket = dir.path().join("veto.sock");
+        let mut server =
+            test_utils::ExecCheckServer::start(&socket, RemovalPolicy::for_workspace(dir.path()))
+                .expect("the exec-check server starts listening");
+        assert_eq!(server.socket_path(), socket.as_path());
+        assert!(
+            StdUnixStream::connect(&socket).is_ok(),
+            "start() returned before the socket accepted a connection"
+        );
+
+        server.stop().expect("the server stops within its budget");
+        assert!(
+            !socket.exists(),
+            "a stopped exec-check server left its socket file behind"
+        );
+        assert!(
+            StdUnixStream::connect(&socket).is_err(),
+            "a stopped exec-check server still accepts connections"
+        );
+        server.stop().expect("stopping a stopped server is a no-op");
+    }
+}
