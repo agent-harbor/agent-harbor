@@ -1,0 +1,47 @@
+#+TITLE: =ah task create --follow= prints a hint instead of opening the TUI or WebUI on the new task
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/task.rs= (=print_follow_message=, =format_loop_driver_create_output=)
+  :spec: =specs/CLI/task.md= § "4.1 ah task" OPTIONS line 452, Notes line 519, Remote vs Local Execution line 762, flowchart lines 727-729 @0abed1535a
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  On the local route =--follow= calls =print_follow_message=
+  (=crates/ah-cli/src/task.rs:3041-3047@0abed1535a=), which prints
+  "Follow requested: attach UI to session ...". On the REST route it
+  prints "Follow startup session: ah session show <id>"
+  (=format_loop_driver_create_output=, =:1542-1568=). Nothing reads the
+  =ui= setting or launches the TUI or WebUI.
+
+* Expected
+
+  =specs/CLI/task.md:452@0abed1535a=: "=--follow= Launch TUI/WebUI
+  (according to =ui= config) and focus on monitoring the newly created
+  task"; line 762: "If =--follow= is set, the CLI SHALL attach live
+  monitoring to this =taskId= (WebUI or TUI is selected depending on the
+  =ui= config value)."
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading.
+
+* Related
+
+  None found.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah task create t --prompt x --follow=: the command prints one line and
+  returns; no UI opens.

@@ -1,0 +1,47 @@
+#+TITLE: The daemon binds an =enrollment-router.sock= that Executor-Enrollment's socket and permission table does not list
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-cli/src/server/enrollment_ipc.rs, specs/Executor-Enrollment.md
+  :kind: gap
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =crates/ah-cli/src/server/enrollment_ipc.rs:66-87@3f2dea326c=
+  (=router_socket_path=) binds =enrollment-router.sock= with
+  =0660 ah-enroll:ah-enroll-client=; it returns a routing decision and
+  forwards nothing.
+
+  Severity: low. Unspecified.
+
+* Expected
+
+  Not specified. Proposed: add the socket, its permissions and its
+  protocol to §2.3.1's table (=specs/Executor-Enrollment.md:272@3f2dea326c=),
+  which lists only the (planned, M1) =task_manager.sock= and
+  =notification.sock=.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only.
+
+* Related
+
+  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding EE-5.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: it is documentation text the code
+  has moved past. It is confirmed by an independent reader re-checking the
+  quotes in * Observed against the cited code at the current tip, and
+  closed by the edit to the document.

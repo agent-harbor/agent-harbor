@@ -215,24 +215,36 @@ def store_missing() -> str | None:
     return _land_queue().missing_store(Path.cwd())
 
 
+_PUSH_SCOPE = None
+
+
+def _push_scope():
+    """scripts/hooks/push_scope.py, which reads what a push changes on its own; loaded once."""
+
+    global _PUSH_SCOPE
+    if _PUSH_SCOPE is None:
+        # No `__pycache__/` beside it: the working tree would read as dirty
+        # (see _load_scope).
+        sys.dont_write_bytecode = True
+        spec = importlib.util.spec_from_file_location("push_scope", ROOT / "scripts" / "hooks" / "push_scope.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _PUSH_SCOPE = module
+    return _PUSH_SCOPE
+
+
 def registered_with_the_queue(destination: str) -> bool:
     """Whether ``destination`` (``refs/heads/<branch>``) is an active landing-queue registration.
 
     Read from the workspace's local record-store checkout, without a fetch: a
     session registers its branch through that checkout. Anything unreadable
     (no store, no scripts/land_queue.py, a malformed entry) answers False, so
-    the push is gated.
+    the push is gated. The reading is push_scope.py's, shared with the
+    `sandbox-crates-musl` hook.
     """
 
-    if not destination.startswith("refs/heads/"):
-        return False
     try:
-        land_queue = _land_queue()
-        store_path = land_queue.find_store(Path.cwd())
-        if store_path is None:
-            return False
-        reg = land_queue.Store(store_path, land_queue.REPO).registration(destination.removeprefix("refs/heads/"))
-        return reg is not None and reg.state == "active" and reg.target == land_queue.TARGET
+        return _push_scope().registered_with_the_queue(destination)
     except Exception:  # noqa: BLE001 - any failure means "not registered": gate the push
         return False
 
@@ -249,6 +261,8 @@ HOOK_SCRIPTS = (
     # Rule 0 reads the landing-queue registry through it, so it decides
     # which pushes are linted at all.
     "scripts/land_queue.py",
+    # Rule 3 reads the push's own change through it, and rule 0 the registry.
+    "scripts/hooks/push_scope.py",
 )
 #: Lint inputs that no crate compiles: the hook configuration (the entry, its
 #: arguments, features and excluded crates) and every script the entry runs
@@ -1121,6 +1135,17 @@ def pushed_change(excludes: list[str]) -> PushedChange | None:
             "-> the push's reach is not read from them"
         )
         return None
+    # The push's own change (specs/Agents-Branch-Gates.md AGG-AREQ2): when the
+    # push carries `agents` commits the remote branch did not have (a merge
+    # of `agents` after a landing, rule R2), read it from the merge base with
+    # `agents`; those commits were linted when they landed.
+    try:
+        base = _push_scope().own_change_base(pushed_commit, remote_commit, os.environ.get("PRE_COMMIT_REMOTE_NAME"))
+    except Exception:  # noqa: BLE001 - unreadable: read the whole pushed range
+        base = None
+    if base is not None and base != remote_commit:
+        _log(f"the push merged {_push_scope().TARGET} commits: its own change is read from the merge base {base[:12]}")
+        remote_commit = base
     remote_tree = _git_out("rev-parse", f"{remote_commit}^{{tree}}")
     paths, selection = incoming_selection(remote_tree, _git_out("rev-parse", f"{pushed_commit}^{{tree}}"), excludes)
     return PushedChange(remote_tree, paths, selection)

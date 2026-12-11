@@ -1049,6 +1049,10 @@ A call keeps the user's audio only while `[voice.collection] enabled` is on, und
 the transcript, the decisions and the verdict, and no audio. _Approved 2026-11-30 by ZK
 (call-surfaces q4)._
 
+☐ A hosted server keeps the call records as a request-signed tenant relation
+([Hosted-Tenant-Isolation.md → Call records](Hosted-Tenant-Isolation.md#-planned-call-records)).
+_Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 2: request-signed)._
+
 ### Rate limits
 
 - **Per situation:** at most one urgent call per situation, keyed by the notification's
@@ -1183,6 +1187,9 @@ ring stream and in every response it gives
 - The WebUI fills in the surface from the browser: `screen = "small"` below 600 CSS px wide,
   `"desktop"` otherwise, and `"large"` in large-screen mode; `mic` from whether a microphone can
   be asked for. The user can name and correct each surface in Settings → Calls.
+- ✓ In the WebUI each tab is a surface of its own. Its id lasts as long as the tab, a reload
+  included, so one browser's tabs show each other "Answered on <surface>". Its label is the
+  browser's: **This device's name**, shared by all of its tabs. _Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 6)._
 - A voice endpoint ([Voice-Apps.md → Voice Endpoints](Voice-Apps.md#voice-endpoints)) declares the same object at
   pairing. The installed phone app (the PWA) declares `small`, `touch`, `mic` and `speaker`, and
   reports `screen = "none"` while its page is hidden.

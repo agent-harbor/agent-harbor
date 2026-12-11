@@ -253,6 +253,22 @@ impl RecordingSummaries {
         Ok(row.map(|row| row.try_get::<i64, _>("recording_modified_ms")).transpose()?)
     }
 
+    /// The recording's length in bytes (`recording_len`) of `session_id`'s
+    /// row, without the rest of it: how large a whole-history read of the
+    /// session will be, read before it (production 0.6.18 HF-hydrate-bound).
+    pub async fn recording_len_of(
+        pool: &sqlx::AnyPool,
+        session_id: &str,
+    ) -> crate::Result<Option<i64>> {
+        let sql = portable(
+            pool,
+            "SELECT recording_len FROM recording_summaries WHERE session_id = ?",
+        )
+        .await?;
+        let row = sqlx::query(&sql).bind(session_id).fetch_optional(pool).await?;
+        Ok(row.map(|row| row.try_get::<i64, _>("recording_len")).transpose()?)
+    }
+
     /// The listable rows of `session_ids`, in no particular order.
     pub async fn listable(
         pool: &sqlx::AnyPool,

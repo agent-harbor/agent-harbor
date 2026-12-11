@@ -372,8 +372,9 @@ pub struct WaitFold {
     legacy: Option<(ah_agent_activity::SessionState, u64)>,
     /// A budget pause (`BudgetCircuitBreakerTripped`), kept apart from
     /// [`Self::waiting`] because its release rule is its own: only a budget
-    /// approval (`BudgetOverrideApproved`), a resume, or a final status that
-    /// ends the wait releases it. The in-flight turn's tool calls and the
+    /// approval (`BudgetOverrideApproved`), a release when no cap blocks
+    /// (`BudgetConstraintExpired`), a resume, or a final status that ends the
+    /// wait releases it. The in-flight turn's tool calls and the
     /// recorder's published states that follow a trip release nothing, since
     /// the session stays paused until someone approves
     /// (`specs/Spend-Circuit-Breakers.md` § "Graceful Pause"). While it holds
@@ -541,6 +542,11 @@ impl WaitFold {
         activity.state = Some(state.as_str().to_owned());
         activity.state_source = source;
         activity.state_since = since;
+        // The wait's reason, named as its inbox item's kind (§ An expired
+        // login); only a wait has one.
+        activity.state_reason = (state == SessionState::WaitingOnOperator)
+            .then(|| waiting.map(|waiting| waiting.kind.as_str().to_owned()))
+            .flatten();
     }
 
     /// Whether `event` can change the fold (the others are not buffered).
@@ -553,6 +559,7 @@ impl WaitFold {
             | SessionEvent::ApprovalRequired(_)
             | SessionEvent::BudgetCircuitBreakerTripped(_)
             | SessionEvent::BudgetOverrideApproved(_)
+            | SessionEvent::BudgetConstraintExpired(_)
             | SessionEvent::SessionResumed(_)
             | SessionEvent::UserInput(_)
             | SessionEvent::ToolUse(_) => true,
@@ -763,6 +770,7 @@ impl WaitFold {
             SessionEvent::SessionAwaitingInputKind(wait) => {
                 let kind = match wait.kind {
                     AwaitingInputKind::QuestionPending => Kind::BlockedQuestion,
+                    AwaitingInputKind::LoginExpired => Kind::LoginExpired,
                     AwaitingInputKind::TurnEnded | AwaitingInputKind::Unknown => Kind::EndedTurn,
                 };
                 self.park(event, kind, None);
@@ -805,6 +813,11 @@ impl WaitFold {
                 });
                 self.approved_ceilings.push(ceiling);
             }
+            // No cap blocks the session any more: its hold is cleared
+            // without an approval (`specs/Spend-Circuit-Breakers.md`
+            // § "Release when no cap blocks"), and the budget pause alone is
+            // released, as by an approval.
+            SessionEvent::BudgetConstraintExpired(_) => self.budget = None,
             // The releases (module docs).
             SessionEvent::SessionResumed(_) => {
                 self.waiting = None;
@@ -976,7 +989,8 @@ impl WaitFold {
 }
 
 /// Whether a wait of `kind` outlives the agent: an open question, permission
-/// prompt or login request, which only the operator answers
+/// prompt, login request or expired login, which only the operator (or
+/// credential rotation) answers
 /// (`specs/Session-Activity-States.md` § A question outlives its agent). A
 /// turn end does not.
 fn outlives_agent(kind: ah_inbox::InboxItemKind) -> bool {
@@ -985,6 +999,7 @@ fn outlives_agent(kind: ah_inbox::InboxItemKind) -> bool {
         ah_inbox::InboxItemKind::BlockedQuestion
             | ah_inbox::InboxItemKind::PermissionGate
             | ah_inbox::InboxItemKind::LoginRequest
+            | ah_inbox::InboxItemKind::LoginExpired
             | ah_inbox::InboxItemKind::ApprovalRequest
     )
 }
@@ -1074,6 +1089,9 @@ fn specificity(kind: ah_inbox::InboxItemKind) -> u8 {
         ah_inbox::InboxItemKind::BlockedQuestion => 1,
         ah_inbox::InboxItemKind::PermissionGate => 2,
         ah_inbox::InboxItemKind::LoginRequest => 3,
+        // An expired login is what ended the turn, so it says more than the
+        // turn end's own park that may come before or after its refinement.
+        ah_inbox::InboxItemKind::LoginExpired => 3,
         ah_inbox::InboxItemKind::ApprovalRequest => 3,
         ah_inbox::InboxItemKind::BudgetApprovalRequired => 4,
         // An AREQ approval does not stop the agent: like an async feedback
@@ -1134,6 +1152,13 @@ pub struct InboxTracker {
     /// The inbox cursors' moves, announced on the inbox streams of each
     /// cursor's owner (FES-M13, [`crate::inbox_cursors`]).
     cursor_moves: crate::inbox_cursors::CursorMoves,
+    /// What credential rotation did about each `login_expired` item, by item
+    /// id ([`crate::login_rotation`]). Kept in memory: a restarted server
+    /// rotates an item again, which moves nothing a refused switch did not.
+    rotations: Arc<std::sync::Mutex<HashMap<String, ah_rest_api_contract::InboxLoginRotation>>>,
+    /// The login requests credential rotation raised, by request id: the
+    /// session and the item each renews ([`crate::login_rotation`]).
+    rotation_logins: Arc<std::sync::Mutex<HashMap<String, (String, String)>>>,
 }
 
 /// A session's budget trip as the store published it.
@@ -1229,6 +1254,52 @@ impl SessionEventObserver for InboxTracker {
 }
 
 impl InboxTracker {
+    /// The rotation of the `login_expired` item `item_id`: what rotation
+    /// recorded, or `rotating` before it has an outcome.
+    pub fn rotation_of(&self, item_id: &str) -> ah_rest_api_contract::InboxLoginRotation {
+        self.rotations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(item_id)
+            .cloned()
+            .unwrap_or_else(|| ah_rest_api_contract::InboxLoginRotation {
+                outcome: "rotating".to_string(),
+                reason: None,
+                login_request_id: None,
+                actions: Vec::new(),
+            })
+    }
+
+    /// Remember that rotation raised login request `request_id` to renew the
+    /// login of `session_id`, whose wait is `item_id`.
+    pub fn expect_rotation_login(&self, request_id: &str, session_id: &str, item_id: &str) {
+        self.rotation_logins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                request_id.to_string(),
+                (session_id.to_string(), item_id.to_string()),
+            );
+    }
+
+    /// The session and item of the rotation login request `request_id`,
+    /// forgotten as they are returned; `None` for any other request.
+    pub fn take_rotation_login(&self, request_id: &str) -> Option<(String, String)> {
+        self.rotation_logins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(request_id)
+    }
+
+    /// Record what rotation did about `item_id`, and wake the inbox's readers.
+    pub fn set_rotation(&self, item_id: &str, rotation: ah_rest_api_contract::InboxLoginRotation) {
+        self.rotations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(item_id.to_string(), rotation);
+        self.changed.notify_waiters();
+    }
+
     /// A tracker with `settings`.
     pub fn new(settings: InboxSettings) -> Self {
         Self {
@@ -1480,6 +1551,8 @@ struct ItemContext {
     /// The session's Manager role, when it is one of the Manager's own
     /// ([`crate::manager_session::MANAGER_ROLE_LABEL`]).
     manager_role: Option<String>,
+    /// The credential rotation of a `login_expired` item.
+    rotation: Option<ah_rest_api_contract::InboxLoginRotation>,
     /// The session's `manager` block, when the read holds it.
     manager: Option<ah_rest_api_contract::ManagerRequest>,
     /// The budget approval of a `budget_approval_required` item.
@@ -1494,6 +1567,8 @@ struct ItemContext {
     last_message: Option<String>,
     /// The note of an `unreviewed_note` item.
     note: Option<ah_rest_api_contract::InboxNote>,
+    /// The call of a `call_verdict` item.
+    call: Option<ah_rest_api_contract::InboxCallVerdict>,
 }
 
 /// An item that is not a session's own wait, listed beside it on one of the
@@ -1570,12 +1645,23 @@ pub(crate) async fn caller_inbox_for(
     allow_unscoped: bool,
     notes: Option<&NoteReader>,
 ) -> anyhow::Result<InboxResponse> {
-    let notes = match notes {
-        Some(reader) => caller_notes(filters, org_id, team, reader).await,
-        None => Vec::new(),
+    let (notes, verdicts) = match notes {
+        Some(reader) => (
+            caller_notes(filters, org_id, team, reader).await,
+            caller_call_verdicts(state, filters, org_id, team),
+        ),
+        None => (Vec::new(), Vec::new()),
     };
-    let ranked =
-        ranked_inbox_with_notes(state, filters, org_id, team, allow_unscoped, notes).await?;
+    let ranked = ranked_inbox_with_notes(
+        state,
+        filters,
+        org_id,
+        team,
+        allow_unscoped,
+        notes,
+        verdicts,
+    )
+    .await?;
     let (backfill, unknown) = match ranked.completeness {
         Some(progress) => (
             (progress.done < progress.total).then_some(ah_rest_api_contract::InboxBackfill {
@@ -1716,6 +1802,7 @@ async fn ranked_inbox(
         team,
         allow_unscoped,
         Vec::new(),
+        Vec::new(),
     ))
     .await
 }
@@ -1729,6 +1816,7 @@ async fn ranked_inbox_with_notes(
     team: Option<&str>,
     allow_unscoped: bool,
     notes: Vec<crate::voice_notes::NoteRecord>,
+    verdicts: Vec<(InboxCandidate, ItemContext)>,
 ) -> anyhow::Result<RankedInbox> {
     if crate::wait_state::rows_kept(state) {
         // The completeness count counts every session, which no poll should
@@ -1748,7 +1836,7 @@ async fn ranked_inbox_with_notes(
         let mut side = security_gates(state, filters, org_id, team, allow_unscoped).await?;
         side.extend(side_items_from_rows(state, filters, org_id, team, allow_unscoped).await?);
         side.extend(areq_approvals(state, filters, org_id, team, allow_unscoped).await?);
-        let mut ranked = rank_waiting_sessions(state, waiting, side, notes).await;
+        let mut ranked = rank_waiting_sessions(state, waiting, side, notes, verdicts).await;
         ranked.completeness = progress;
         // The sessions whose cache-warmth estimate is not hydrated are
         // hydrated in the background, queued once the answer is ranked so
@@ -1766,7 +1854,7 @@ async fn ranked_inbox_with_notes(
     let mut side = security_gates(state, filters, org_id, team, allow_unscoped).await?;
     side.extend(gate_items);
     side.extend(areq_approvals(state, filters, org_id, team, allow_unscoped).await?);
-    Ok(rank_waiting_sessions(state, waiting, side, notes).await)
+    Ok(rank_waiting_sessions(state, waiting, side, notes, verdicts).await)
 }
 
 /// The item of one unreviewed rough note (`specs/Inbox-Prioritization.md`
@@ -1808,6 +1896,8 @@ fn note_item(note: crate::voice_notes::NoteRecord) -> (InboxCandidate, ItemConte
             captured_at: note.captured_at,
             surface: note.surface,
         }),
+        call: None,
+        rotation: None,
     };
     (candidate, context)
 }
@@ -1839,6 +1929,9 @@ pub(crate) fn note_excerpt(transcript: &str) -> Option<String> {
 /// <its transcript's start>"; `specs/Inbox-Prioritization.md` § Inbox Items,
 /// "What it shows").
 fn sessionless_name(context: &ItemContext) -> Option<String> {
+    if let Some(call) = &context.call {
+        return Some(format!("Call verdict · {}", call.title));
+    }
     let note = context.note.as_ref()?;
     Some(match &note.excerpt {
         Some(excerpt) => format!("Note · {excerpt}"),
@@ -1854,9 +1947,9 @@ fn sessionless_name(context: &ItemContext) -> Option<String> {
 /// list it").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NoteReader {
-    /// The capturing user the notes are kept for
-    /// ([`crate::handlers::voice_notes::note_user`]).
-    pub user: Option<String>,
+    /// Whose notes the caller reaches
+    /// ([`crate::handlers::voice_notes::note_caller`]).
+    pub caller: crate::handlers::voice_notes::NoteCaller,
 }
 
 /// The caller's unreviewed notes for this read, oldest first; none when the
@@ -1877,7 +1970,10 @@ async fn caller_notes(
         return Vec::new();
     };
     let store = crate::voice_notes::NoteStore::for_org(&root, org_id);
-    let user = reader.user.clone();
+    // A caller with no user (a service token on a hub with users) has none.
+    let Some(user) = reader.caller.record_user().map(|user| user.map(str::to_string)) else {
+        return Vec::new();
+    };
     let read = tokio::task::spawn_blocking(move || {
         store.list_of(crate::voice_notes::NoteFilter::Unreviewed, user.as_deref())
     })
@@ -1894,6 +1990,72 @@ async fn caller_notes(
         }
     }
 }
+
+/// The caller's calls' verdicts that wait to be confirmed, as `call_verdict`
+/// items (`specs/Inbox-Prioritization.md` § Inbox Items; `specs/REST-Service/
+/// API.md` § Inbox): `verdict:<callId>`, or `verdict:<callId>/<n>` for an item
+/// of an inbox voice mode call; no session; `normal`; entered when the engine
+/// wrote the verdict. Listed as the caller's notes are: on a read with no
+/// project filter and no team, in the caller's organization. No agent waits
+/// on one, so it has no warmth and is never boosted; only the user acts on it.
+fn caller_call_verdicts(
+    state: &AppState,
+    filters: &FilterQuery,
+    org_id: &str,
+    team: Option<&str>,
+) -> Vec<(InboxCandidate, ItemContext)> {
+    let other_org = filters.org_id.as_deref().is_some_and(|org| org != org_id);
+    if filters.project_id.is_some() || team.is_some() || other_org {
+        return Vec::new();
+    }
+    state
+        .voice_rings
+        .engine
+        .verdicts_to_confirm(org_id)
+        .into_iter()
+        .map(|(call_id, title, verdict)| {
+            let id = if verdict.n == 1 {
+                format!("{CALL_VERDICT_ITEM_PREFIX}{call_id}")
+            } else {
+                format!("{CALL_VERDICT_ITEM_PREFIX}{call_id}/{}", verdict.n)
+            };
+            let candidate = InboxCandidate {
+                id,
+                session_id: None,
+                kind: ah_inbox::InboxItemKind::CallVerdict,
+                priority: ah_domain_types::SessionPriority::Normal,
+                entered_at: verdict.written_at,
+                warmth: None,
+            };
+            let context = ItemContext {
+                session: None,
+                question: None,
+                cache_warmth: None,
+                request_id: None,
+                status: None,
+                manager_role: None,
+                manager: None,
+                budget: None,
+                security: None,
+                areq: None,
+                command: None,
+                last_message: None,
+                note: None,
+                call: Some(ah_rest_api_contract::InboxCallVerdict {
+                    call_id,
+                    n: verdict.n,
+                    title,
+                }),
+                rotation: None,
+            };
+            (candidate, context)
+        })
+        .collect()
+}
+
+/// A call verdict's item id is `verdict:` and the call's id
+/// (Inbox-Prioritization.md, "Its identity is fixed at its origin").
+pub(crate) const CALL_VERDICT_ITEM_PREFIX: &str = "verdict:";
 
 /// A gate a session's broker parked, as a `security_approval` side item.
 fn gate_item(session: Session, gate: GateWait) -> SideItem {
@@ -2451,6 +2613,7 @@ async fn rank_waiting_sessions(
     waiting: Vec<WaitingSession>,
     side: Vec<SideItem>,
     notes: Vec<crate::voice_notes::NoteRecord>,
+    verdicts: Vec<(InboxCandidate, ItemContext)>,
 ) -> RankedInbox {
     let mut candidates = Vec::new();
     let mut contexts = HashMap::new();
@@ -2487,6 +2650,10 @@ async fn rank_waiting_sessions(
             crate::roster::manager_of(&topics, &session.id).map(|manager| (*manager).clone())
         });
         let id = waiting.item_id(&session.id);
+        // An expired login goes to credential rotation (NI-AREQ3), whose
+        // outcome the item carries.
+        let rotation = (waiting.kind == ah_inbox::InboxItemKind::LoginExpired)
+            .then(|| state.inbox.rotation_of(&id));
         candidates.push(InboxCandidate {
             id: id.clone(),
             session_id: Some(session.id.clone()),
@@ -2517,6 +2684,8 @@ async fn rank_waiting_sessions(
                     .then_some(waiting.last_message)
                     .flatten(),
                 note: None,
+                call: None,
+                rotation,
             },
         );
     }
@@ -2582,11 +2751,17 @@ async fn rank_waiting_sessions(
                 command: item.command,
                 last_message: None,
                 note: None,
+                call: None,
+                rotation: None,
             },
         );
     }
     for note in notes {
         let (candidate, context) = note_item(note);
+        contexts.insert(candidate.id.clone(), context);
+        candidates.push(candidate);
+    }
+    for (candidate, context) in verdicts {
         contexts.insert(candidate.id.clone(), context);
         candidates.push(candidate);
     }
@@ -2671,6 +2846,7 @@ fn budget_item(
         command: None,
         last_message: None,
         note: None,
+        call: None,
         budget: Some(ah_rest_api_contract::InboxBudgetApproval {
             pause: first.pause,
             campaign_id: first.campaign,
@@ -2678,6 +2854,7 @@ fn budget_item(
             cache_expires_in_secs,
             spend,
         }),
+        rotation: None,
     };
     (candidate, context)
 }
@@ -2729,6 +2906,7 @@ pub(crate) fn wire_kind(kind: ah_inbox::InboxItemKind) -> InboxItemKind {
         ah_inbox::InboxItemKind::EndedTurn => InboxItemKind::EndedTurn,
         ah_inbox::InboxItemKind::PermissionGate => InboxItemKind::PermissionGate,
         ah_inbox::InboxItemKind::LoginRequest => InboxItemKind::LoginRequest,
+        ah_inbox::InboxItemKind::LoginExpired => InboxItemKind::LoginExpired,
         ah_inbox::InboxItemKind::ApprovalRequest => InboxItemKind::ApprovalRequest,
         ah_inbox::InboxItemKind::AsyncFeedback => InboxItemKind::AsyncFeedback,
         ah_inbox::InboxItemKind::BudgetApprovalRequired => InboxItemKind::BudgetApprovalRequired,
@@ -2834,6 +3012,7 @@ fn wire_item(item: RankedItem, context: ItemContext) -> InboxItem {
         cache_warmth: context.cache_warmth,
         budget: context.budget,
         server: None,
+        server_origin: None,
         request_id: context.request_id,
         manager: context.manager,
         manager_role: context.manager_role,
@@ -2841,10 +3020,11 @@ fn wire_item(item: RankedItem, context: ItemContext) -> InboxItem {
         security: context.security,
         areq: context.areq,
         command: context.command,
-        call: None,
+        call: context.call,
         note: context.note,
         last_message: context.last_message,
         manager_disposition: None,
+        rotation: context.rotation,
     }
 }
 
@@ -2855,6 +3035,7 @@ pub(crate) fn inbox_kind(kind: InboxItemKind) -> ah_inbox::InboxItemKind {
         InboxItemKind::EndedTurn => ah_inbox::InboxItemKind::EndedTurn,
         InboxItemKind::PermissionGate => ah_inbox::InboxItemKind::PermissionGate,
         InboxItemKind::LoginRequest => ah_inbox::InboxItemKind::LoginRequest,
+        InboxItemKind::LoginExpired => ah_inbox::InboxItemKind::LoginExpired,
         InboxItemKind::ApprovalRequest => ah_inbox::InboxItemKind::ApprovalRequest,
         InboxItemKind::AsyncFeedback => ah_inbox::InboxItemKind::AsyncFeedback,
         InboxItemKind::BudgetApprovalRequired => ah_inbox::InboxItemKind::BudgetApprovalRequired,
@@ -3437,6 +3618,29 @@ pub(crate) async fn with_fleet(state: &AppState, local: InboxResponse) -> InboxR
     merge_fleet_inboxes(local, reads)
 }
 
+/// A connected server's `serverOrigin`: its catalog `url` as a base URL a
+/// browser opens an item under (`specs/REST-Service/API.md` § Inbox;
+/// approved 2026-12-10). Scheme, host, port and any path prefix are kept;
+/// userinfo, query, fragment and a trailing `/` are dropped. The catalog
+/// already lists the URL so (`GET /api/v1/fleet/servers`); it is parsed again
+/// here so that no credential can reach a client through this field whatever
+/// the catalog holds. A URL a browser could not open (not `http`/`https`, no
+/// host, unparseable) gives none rather than a link that leads nowhere.
+///
+/// URL parsing follows the WHATWG URL Standard (<https://url.spec.whatwg.org/>),
+/// which also lowercases the scheme and host and drops a default port.
+pub(crate) fn server_origin(url: &str) -> Option<String> {
+    let mut parsed = url::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
+        return None;
+    }
+    parsed.set_username("").ok()?;
+    parsed.set_password(None).ok()?;
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    Some(parsed.as_str().trim_end_matches('/').to_string())
+}
+
 /// Every connected server's inbox, read side by side, each within
 /// [`FLEET_INBOX_TIMEOUT`], or the reason it could not be read.
 async fn read_fleet_inboxes(
@@ -3448,7 +3652,16 @@ async fn read_fleet_inboxes(
             let read =
                 tokio::time::timeout(FLEET_INBOX_TIMEOUT, upstream.inbox(&server.name)).await;
             let result = match read {
-                Ok(Ok(inbox)) => Ok(inbox),
+                Ok(Ok(mut inbox)) => {
+                    // Each of the server's items opens under its base URL;
+                    // whatever the server itself set is replaced, as `server`
+                    // is in the merge.
+                    let origin = server_origin(&server.url);
+                    for item in &mut inbox.items {
+                        item.server_origin.clone_from(&origin);
+                    }
+                    Ok(inbox)
+                }
                 Ok(Err(error)) => Err(crate::error::ServerError::from(error).to_string()),
                 Err(_) => Err(format!(
                     "its inbox did not answer within {} s",

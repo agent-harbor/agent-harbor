@@ -1,0 +1,48 @@
+#+TITLE: SDS-AREQ13 says the code defines no FTS snapshot, but =save_fts_snapshot= and the =ftsSnapshotDocuments= key remain
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-local-db/src/chat_history.rs, crates/ah-cli/src/chat_history_cmd.rs
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =save_fts_snapshot= survives as a no-op
+  (=crates/ah-local-db/src/chat_history.rs:2367@3f2dea326c=, plus the
+  trait and impls); the =ftsSnapshotDocuments= JSON key now carries a
+  session count (=crates/ah-cli/src/chat_history_cmd.rs:1689=, =:1695=,
+  =:2132=).
+
+* Expected
+
+  =specs/Encrypted-Chat-History-Database.md= SDS-AREQ13
+  (:75@3f2dea326c): "the code defines none of ... the snapshot". Remove
+  the no-op and rename the misleading output key (a CLI JSON change).
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only.
+
+* Related
+
+  - =issues/2026-12-10-the-chat-history-spec-still-describes-the-retired-blind-index-and-k-fts.org= (the spec side of the same retirement).
+  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding ECHD-10.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =git grep -n save_fts_snapshot -- crates= finds no definition (fails
+  today: =chat_history.rs:2367= and the trait). A CLI test of the JSON
+  output of =ah chat-history backfill= (=execute_backfill=) and of
+  =ah chat-history status= (=execute_status=) asserts that the output has
+  no =ftsSnapshotDocuments= key and reports the session count under a key
+  that says so (fails today).

@@ -1,0 +1,45 @@
+#+TITLE: Extensions-Marketplace-WebUI names a stale install endpoint, and API.md a =tenant= scope the server refuses
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: specs/Extensions-Marketplace-WebUI.md, specs/REST-Service/API.md, crates/ah-rest-api-contract/src/types.rs
+  :kind: stale
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The spec (:139, :364@3f2dea326c) installs through
+  =POST /api/v1/extensions=; the code uses =/extensions/install/plan= and
+  =/extensions/install= (EX18). =specs/REST-Service/API.md:10059, :10066=
+  gives the options scope as =tenant|team|workspace|repo=;
+  =ExtensionOptionsScope::parse=
+  (=crates/ah-rest-api-contract/src/types.rs:12913=) refuses =tenant= (the
+  marketplace spec and code use =org=).
+
+* Expected
+
+  Both specs name what the server serves.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only.
+
+* Related
+
+  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding MW-4.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: it is documentation text the code
+  has moved past. It is confirmed by an independent reader re-checking the
+  quotes in * Observed against the cited code at the current tip, and
+  closed by the edit to the document.

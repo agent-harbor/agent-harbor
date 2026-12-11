@@ -1,0 +1,79 @@
+#+TITLE: The TUI's default palette is not the Catppuccin Mocha that TUI-Color-Theme.md and Themes.md specify, and the TUI brief points reviewers at a third palette
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =crates/ah-tui/src/theme.rs= (=impl Default for Theme=); =specs/TUI-Color-Theme.md=; =specs/Design-System/TUI-Design-Brief.md=
+  :spec: =specs/TUI-Color-Theme.md= (Color Palette (Catppuccin Mocha)); =specs/Design-System/Themes.md= THM-8j (The TUI); =specs/Design-System/TUI-Design-Brief.md=
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  - [ ] *The code's default is a different palette.* =impl Default for Theme=
+    (=crates/ah-tui/src/theme.rs:223-235=) says "Colors aligned with the Agent
+    Harbor TUI dashboard mockup palette" and sets:
+
+    | role    | code (=theme.rs=) | TUI-Color-Theme.md |
+    |---------+-------------------+--------------------|
+    | bg/base | =#13121b= (:225)  | =#14141E=          |
+    | surface | =#1e1d2e= (:226)  | =#1E1E2D=          |
+    | text    | =#e8e8e8= (:227)  | =#CDD6F4=          |
+    | muted   | =#999= (:228)     | =#7F849C=          |
+    | primary | =#7997dc= (:229)  | =#89B4FA=          |
+    | accent  | =#88c0d0= (:230)  | =#96BE96=          |
+    | warning | =#ffa500= (:232)  | =#FAB387=          |
+    | error   | =#ff4d4d= (:233)  | =#E1696E=          |
+    | border  | =#2a2a2a= (:234)  | =#45475A=          |
+
+    None of the Mocha values is used. (=success= =#00ac48= at =:231= has no
+    row in the spec table, which uses =accent= for success.)
+  - [ ] *The TUI brief points at the WebUI palette.*
+    =specs/Design-System/TUI-Design-Brief.md:3= says "Read Design-System.md
+    for brand colors", and =:30= says "Do not evaluate against a different
+    palette or spacing system than Design-System.md defines". But THM-8j says
+    the TUI "has its own palette ... not the WebUI's themes".
+  - [ ] *The brief's active colour.* =TUI-Design-Brief.md:13= lists "cyan
+    (active)". =TUI-Color-Theme.md:76= says "Running/Active: =blue (primary)=".
+
+  Severity: low. The TUI is readable; the three documents and the code just
+  name different colours, so a reviewer cannot tell which is right.
+
+* Expected
+
+  =specs/TUI-Color-Theme.md:28-30=: "Color Palette (Catppuccin Mocha) ... The
+  default theme is based on *Catppuccin Mocha*", with the table at =:32-67=.
+  =specs/Design-System/Themes.md:382-384= (THM-8j): "The TUI has its own
+  palette (TUI-Color-Theme.md: the Catppuccin Mocha default, =high-contrast=,
+  ...)".
+
+  Either the code's default takes the TUI-Color-Theme.md values, or that
+  table (and THM-8j's "Catppuccin Mocha") is rewritten to the mockup palette
+  the code uses. The TUI brief should point at TUI-Color-Theme.md for colours
+  and use its active colour.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git show origin/agents:crates/ah-tui/src/theme.rs | sed -n 220,240p=
+    against =git show origin/agents:specs/TUI-Color-Theme.md | sed -n 28,67p=.
+  - Inferred from source, not measured.
+
+* Related
+
+  - =issues/2026-12-10-the-tui-reads-its-theme-file-from-the-key-theme-while-themes-md-and-tui-color-theme-md-name-it-tui-theme.org=
+  - =issues/2026-12-10-saving-tui-settings-writes-theme-catppuccin-mocha-which-the-theme-loader-reads-as-a-missing-file-path-and-the-tui-falls-back-to-the-default-palette.org=
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea: a unit test in =crates/ah-tui= that asserts
+    =Theme::default().bg == Color::Rgb(0x14, 0x14, 0x1E)= and the same for
+    =text=, =primary=, =accent=, =warning=, =error= and =border= (or, if the
+    spec is changed, a test that parses the spec table and compares).

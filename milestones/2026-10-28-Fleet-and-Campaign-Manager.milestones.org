@@ -4,8 +4,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: FM1's final gates ran on 2026-11-17 (FM1 Implementation Details, Final gates): every FM1 test, clippy, TypeScript test and typecheck, ah lint and hook gate passed, and FM1's Verification entries now pass ah lint --check-tests. ah milestone check still fails gate 4 on FM0's Spec Changes entries 3 and 8, which the operator decided on 2026-11-17 and fm-mgr is changing separately. Still blocking FM1 completion: that FM0 change, then a clean ah milestone check; the reprobuild-packages oq package (oq v0.1.0 is released, 2026-12-08); oq's trusted-publishing and signing-key follow-ups; the pending oq-packaging Spec Changes records and their three open questions (AH_OQ_BIN scope, Nix bin vs libexec, a /usr/bin/oq launcher); and macOS and Windows builds of the packages that bundle oq.
-  :last_updated: 2026-12-08
+  :next_steps: FM1's final gates ran on 2026-11-17 (FM1 Implementation Details, Final gates): every FM1 test, clippy, TypeScript test and typecheck, ah lint and hook gate passed, and FM1's Verification entries now pass ah lint --check-tests. ah milestone check still fails gate 4 on FM0's Spec Changes entries 3 and 8, which the operator decided on 2026-11-17 and fm-mgr is changing separately. Still blocking FM1 completion: that FM0 change, then a clean ah milestone check; a Windows-host run of repro exec -- oq --version (repro.nim provides oq from the reprobuild-packages oq interface since 2026-12-08, verified on Linux only); oq's trusted-publishing and signing-key follow-ups; the pending oq-packaging Spec Changes records and their three open questions (AH_OQ_BIN scope, Nix bin vs libexec, a /usr/bin/oq launcher); and macOS and Windows builds of the packages that bundle oq.
+  :last_updated: 2026-12-09
   :current_milestone: FM1
   :executive_summary: FM1 configuration is published. The per-entry approval gate and the Rust oq-core integration (declarative milestone and Manager Journal schemas, manager-journal-entry lint) are implemented and reviewed with passing tests, awaiting landing. The TypeScript oq consumers (milestone parser and Manager Journal helpers) run the oq CLI, which the dev shell builds from the Cargo.lock pin, now oq 7f25522 with the `::` description-tag fix; they are independently reviewed with passing tests. ah spec bootstrap-index is implemented and independently reviewed with passing tests, and the eight operator decisions on it are implemented and reviewed (31c7de4fc47); list-entry schemas remain; FM1 stays in_progress.
   :manager: @fm-mgr
@@ -822,7 +822,9 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       Commits: =642c4502d26= catches =tests/cargo_registry_contract.py= up with three earlier =agents= changes it had not reviewed (=ah-mcp-connector-musl=, the 8th static builder; =inherit releaseCodegenUnits;= in both platform injections; the =org-query-0.1.0= git hash) and deletes the =ah-mcp-connector-musl= issue. =d456b672338= adds the conflict to the =agent-harbor= and =agent-harbor-cli= nFPM configs: Arch through =conflicts: [oq]=, and the =.apk= as the negated dependency =!oq=, because nFPM 2.46.3 writes no =conflicts:= into an =.apk= (checked: its =.PKGINFO= had no line for it). =96db9e80e5e= links =oq= in the Nix-bundler =.deb= and =.rpm=; the =.rpm= previously got no extra links at all, and is now repacked (rpm2cpio, cpio, fpm with its own name, version, release and architecture). =8f31695996d= rebuilds =oq= and =oq-musl= as ordinary workspace builders (=cargo build --package org-query-cli --bin oq=, =cargoLock = workspaceCargoLock;=) on the workspace source less the WebUI bundle; the new member =crates/ah-bundled-oq= keeps =org-query-cli= in =Cargo.lock=; the contract counts 18 native and 9 static builders and refuses =cargoHash=; the 2026-11-16 issue is deleted. In oq, =e76492a= (on oq =agents=) makes =scripts/publish.mjs= publish =org-query= and =org-query-cli=.
       Validation: =just test-nfpm-oq-conflict= (2 tests: the four formats from the real configs carry exactly the expected conflict, the apk's other dependencies equal the .deb's, the negative control has none); =just test-bundle-linux-package= (3 tests, failing against the previous script); the source part of =tests/cargo_registry_contract.py= with 11 hostile mutants (the pre-change =nix/packages.nix= fails it on the builder count); =nix build= of the =oq= and =oq-portable= derivations (no =webui-csr= in the closure) printing =oq 0.1.0=, =oq-portable= static-pie; =nix eval .#checks.x86_64-linux.macos-app-darwin-eval= with its =oqPinned= assertion; in oq, =cargo publish --dry-run --locked -p org-query -p org-query-cli= packaged and verified both. Each Agent Harbor commit ran the full pre-commit hooks; =8f31695996d= changes the root =Cargo.toml=, so its clippy hook linted the whole workspace and passed. The =96db9e80e5e= part (the Nix-bundler =oq= link and its test) is superseded by BPP-M2n (milestones/2026-11-02-Background-Process-Packaging.milestones.org, operator decision 2026-11-18), which stopped producing the Nix-bundler =agent-harbor= =.deb= and =.rpm= and adapted the test to the =agent-harbor-fs= bundles (=d1630d75334=). Not run: the Nix-fetching half of the registry contract (its minimal-project FOD and offline builds exercise =nix/workspace-rust-platform.nix=, which this change does not touch).
       Found: =specs/Repository-Layout.md= says the workspace has 199 crates under =crates/=, and =Cargo.toml= lists 245 (=issues/2026-11-19-repository-layout-crate-inventory-says-199-crates-cargo-toml-lists-245.org=); the new crate's entry was added and the count left alone.
-    - Windows: =repro.nim= cannot provide =oq= today. Its =uses:= entries resolve only packages declared in the reprobuild stdlib or the =reprobuild-packages= catalog, neither has an =oq= interface, the default =tarball= provisioning needs a published release archive (oq =v0.1.0= now publishes win32-x64 and win32-arm64 archives), and the Windows source corpus has no Rust toolchain. On Windows the TypeScript consumers therefore need =AH_OQ_BIN= or an =oq= on =PATH= until a package exists. TypeScript CI runs on Linux in the Nix dev shell, so CI is not affected.
+    - Windows dev environment =oq= (2026-12-08). =repro.nim= names ="oq >=0.1"= in =uses:=, and =repro.lock= pins =reprobuild-packages= at =f5a0a0e9bcecfb7dac1a252d60c0ae7140e67451=, whose =packages/interfaces/oq/repro.nim= realizes upstream's =v0.1.0= release archives (sha256-pinned, each declaring version =0.1.0=) for win32-x64, win32-arm64, linux-x64, linux-arm64 and darwin-arm64. On Windows the =repro exec= dev environment, which the =just= recipes run in (=windows-shell=), therefore has =oq= on =PATH=; =AH_OQ_BIN= and the =oqPath= option still override it. On Linux and macOS the Nix dev shell owns =PATH= and keeps providing the =oq= built from the =Cargo.lock= pin. The lock pin was moved with =repro lock update reprobuild-packages= and the solved graph refreshed with =repro lock refresh= (adds =oq 0.1.0=; repro 0.2.38).
+      Tests: =tests/repro_dev_env_oq_contract.py= (=just test-repro-dev-env-oq-contract=) reads =repro.nim='s =uses:=, the =repro.lock= pin and the interface at that pin (=git show= in the sibling =reprobuild-packages=), and requires a versioned, in-range =tarball= arm for each of the five targets, =oq.exe= on Windows. It failed before the change (no =uses:= entry; then, with the entry, the old pin =2b0f2d99= has no =oq= interface) and passes after.
+      Linux evidence: =repro exec= in this checkout, with no =oq= on the outer =PATH=, realizes the linux-x64 archive (=REPRO_PREFIX_OQ= is =~/.cache/repro/store/tool-store/prefixes/oq/0.1.0-3035c651…=, its receipt's sha256 =2c5f3018…= is the pinned one), and =$REPRO_PREFIX_OQ/oq= prints =oq 0.1.0= and validates this file against =ah-lib/specs/milestones-file.schema.toml=. On Linux that archive directory is on the =repro exec= =PATH= after the Nix dev shell's =oq= (the environment also captures the workspace flake's dev shell), so a bare =oq= there is still the Nix build; Windows has no Nix dev shell to shadow it. Not executed on a Windows host: Windows provisioning follows from the same interface by construction (the =windows-x86_64= and =windows-aarch64= arms) and is unverified there.
     - oq v0.1.0 release (2026-12-08). Secrets: the oq =release= environment and its 8 secrets are managed by infra's GitHub governance (Layer-1 root =terraform/github/agent-harbor-governance-prod=): infra PR #644 (the environment, merged =66331ff32=) and PR #645 (the secrets, merged; apply run 47928287135: 8 added, 0 changed, 0 destroyed). Operator decisions of 2026-12-07: a new Agent Harbor release signing key (fingerprint =A5369D358049F91F16004FC3C50BA8F784E3AC24=, rsa4096, sign-only, expires 2028-12-06) and oq's own R2 token (Object Read & Write on =downloads-agent-harbor= only). Operator decision of 2026-12-08: oq CI and releases run on GitHub-hosted runners, because oq is public and the organisation's self-hosted runner groups do not serve public repositories.
       Promotion: oq =agents= to =dev= (oq PR #1, merge =52a19ef=) to =stable= (created at =52a19ef=); annotated tag =v0.1.0=; release run https://github.com/agent-harbor/oq/actions/runs/47958094989 succeeded.
       Evidence: the GitHub release =v0.1.0= holds archives for linux-x64, linux-arm64, darwin-arm64, win32-x64 and win32-arm64 and =org-query-0.1.0.tgz=, each with =.asc=, =.sha256= and =.sha256.asc=, plus the public key. All 12 signatures verify (=VALIDSIG= with primary key =A5369D358049F91F16004FC3C50BA8F784E3AC24=) and every checksum matches. The same archives and key are byte-identical at https://downloads.agent-harbor.com/oq/v0.1.0/ and https://downloads.agent-harbor.com/agent-harbor-release-signing-key.asc. The linux-x64 binary prints =oq 0.1.0=. crates.io: =org-query= 0.1.0 and =org-query-cli= 0.1.0 are published and not yanked. npm: =org-query= 0.1.0, dist-tag =latest= = 0.1.0; npm staged the first publish (placeholder =0.0.0-stage=) and the operator approved it with 2FA on 2026-12-08; its tarball is byte-identical to the signed GitHub asset.
@@ -839,7 +841,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - [X] Refresh =platform/Cargo.lock= to =oq-core= =7f255222e6d39d8c2fc1aa130dac297829dae97d= in the platform repository: platform =9083d77= on its =agents=, with the agent-harbor gitlink and the five other platform pin records moved in =a485b607e91=.
     - [X] Put =oq= on =PATH= in the Agent Harbor dev shell, built from the same pin as =oq-core= (=nix/packages.nix= =oq=, =nix/devshell.nix=).
     - [X] oq: a list item whose first line contains =::= without surrounding whitespace (=TargetEndpoint::DirectRemote=) is read as a description-list tag, so =text=, =text_plain= and =fields= lose everything before it (orgize 0.10.0-alpha.10 =ListItem::tag=, taken as-is in =oq-core/src/document.rs=). Org's tag separator is =" :: "=. Record the defect against oq, fix it there (or upstream in orgize), publish, move the pin (Cargo.lock, =gitDeps= hash, the =oq= =cargoHash=), re-run the parser parity, then tick the =parser.ts= deliverable. Done: oq =dc73dc3=, pin =7f25522=, parity re-run with no text loss (Implementation Details).
-    - [ ] Provide =oq= to the Windows dev environment (=repro.nim=): needs an =oq= package interface and realization in =reprobuild-packages=, which can provision the published oq =v0.1.0= Windows archives (win32-x64, win32-arm64). Until then Windows users set =AH_OQ_BIN=.
+    - [X] Provide =oq= to the Windows dev environment (=repro.nim=): ="oq >=0.1"= in =uses:=, realized by the =reprobuild-packages= =oq= interface (=f5a0a0e9bce=, pinned in =repro.lock=) from the published oq =v0.1.0= archives, Windows x64 and arm64 included (Implementation Details, "Windows dev environment =oq="). Guarded by =tests/repro_dev_env_oq_contract.py=; realization verified on Linux with =repro exec=. Not yet run on a Windows host (fm-mgr can verify there with =repro exec -- oq --version=).
     - [X] Publish the oq release (operator decision 2026-11-16: full release, GitHub release with Linux/macOS/Windows archives plus crates.io and npm, =org-query-cli= included, as fm-mgr confirmed on 2026-11-19; promote oq =agents= to =dev= to =stable=, then tag =v<version>=). Package names (operator decision 2026-11-17): the library is =org-query= on crates.io (crate name =oq_core=), the CLI is =org-query-cli= (binary =oq=), and the npm package is =org-query=. oq =v0.1.0= is released (Implementation Details, "oq v0.1.0 release (2026-12-08)"): a GitHub release with signed Linux, macOS and Windows archives, mirrored at =https://downloads.agent-harbor.com/oq/v0.1.0/=; =org-query= and =org-query-cli= 0.1.0 on crates.io; =org-query= 0.1.0 on npm. The oq =release= environment and its secrets are managed by infra's GitHub governance (infra PRs #644 and #645).
     - [ ] npm trusted publishing for =org-query= (operator decisions 2026-12-07/08): configure the trusted publisher (=agent-harbor/oq=, workflow =release.yml=, environment =release=), publish by OIDC with provenance from the GitHub-hosted publish job, then set "Require 2FA and disallow tokens" and remove =NPM_TOKEN= from =release.yml=, infra governance and the runbooks. The sealed =NPM_TOKEN= is a 7-day token that expires around 2026-12-14.
     - [ ] crates.io trusted publishing for =org-query= and =org-query-cli= (operator decisions 2026-12-07/08): publish through =rust-lang/crates-io-auth-action= (=id-token: write=), drop =CARGO_REGISTRY_TOKEN=, and make both crates trusted-publishing-only.
@@ -2637,6 +2639,8 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - =specs/Manager-Agent.md= § The seed script: the format (agreed with FM20, 2026-11-24), assembly from the workspace, one launch configuration for S and its forks, and why the seeded launch may run inside a git repository.
     - =specs/CLI/manager.md=: =ah manager tui=, =ah manager journal=.
     - One account for S, the operator's fork and every event fork; sandboxed host-home launches choose, take =--account= and project like unsandboxed ones. _Approved 2026-12-07 by ZK (sandboxed host-home accounts, v2)._ (relayed by fm-mgr). Changed: =specs/Credentials-Management.md= § Stored accounts with the host HOME (the sandboxed host-home exception removed; carriers in and out of the sandbox, cleanup by the launcher, the hardened interposer option not taken), =specs/CLI/direct-launchers.md= (=--home-isolation host=), =specs/Manager-Agent.md= (=launchConfig.account=; § The seed script, "One account"), =specs/CLI/manager.md= (=ah manager tui --account/--accounts-strategy=). Cause (m4 step-0 smoke 6, 2026-12-07): S and the operator's fork ran sandboxed in the host home without =--account=, so =host_home_keeps_its_own_login= kept Claude Code's expired OAuth login although m4 held five stored accounts.
+    - One model for S, the operator's fork and every event fork: the workspace's =manager.model=. Operator ruling 2026-12-10 ("Pin Opus only"), relayed by fm-mgr. Changed: =specs/Manager-Agent.md= (=launchConfig.model=; § The seed script, "One model"; the =manager.model= bullet), =specs/CLI/manager.md= (=--print-seed= shows =model=). Cause (found by bridge-behaviour, 2026-12-10): =ah manager tui= ignored =manager.model=; the key was read only by the daemon's own Manager.
+    - =manager.model-fallback=: whether Claude Code may substitute another model when a Manager session's model is refused; default =true=; =false= sets =CLAUDE_CODE_NO_MODEL_FALLBACK=1= on every Manager session, seeded or not. _Approved 2026-12-10 by ZK (manager.model-fallback)._ (relayed by fm-mgr). Changed: =specs/Configuration.md= (=[manager]= Section), =specs/Manager-Agent.md= (the =manager.model= bullets; § The seed script, "When the model is refused"). Background: Implementation Notes, "Model fallback".
 
 *** Deliverables
     - [X] The format, agreed with FM20 (=specs/Manager-Agent.md= § The seed script). Its type, =ah_domain_types::manager_seed::SeedScript=, lands with FM20's branch.
@@ -2647,6 +2651,8 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - [ ] Watches armed in the operator's fork (v1: through its first message).
     - [X] One account: =launchConfig.account= (=ManagerLaunchConfig::account=), =--account= on S and the operator's fork, =agents[].settings.account= on every event fork's task request (=manager_task_request=); =ah manager tui --account/--accounts-strategy=; without =--account=, local mode chooses one account by the selection policy before S starts (=launch_credentials::choose_seeded_launch_account=), remote mode leaves it to the fleet proxy (Q119).
     - [X] Sandboxed host-home accounts: a sandboxed host-home launch selects and projects as an unsandboxed one (=host_home_keeps_its_own_login=, =project_host_home_account=); a directory carrier's own projection home is the one the sandbox exposes, writable, under the hidden projection root (=host_home_projection::sandbox_projection_exposure=; Linux binds, macOS Seatbelt re-open); the macOS stand-in releases the projection before =process::exit=.
+    - [X] One model: =ah manager tui= resolves =manager.model= from the workspace's precedence chain (=manager_seeded_launch::workspace_manager_model=), passes =--model= to S and the operator's fork, and registers =launchConfig.model= (=ManagerLaunchConfig::model=); an event fork's task request takes it as =agents[].model=, ahead of the host's own =manager.model= (=manager_task_request=); =--print-seed= shows =model=.
+    - [X] Model fallback: =manager.model-fallback= (=layered_model_fallback=, a TOML boolean through =LayeredSetting::effective_flag=). The seeded launch reads it from the workspace and, when =false=, adds =CLAUDE_CODE_NO_MODEL_FALLBACK=1= to the environment S and every fork share (=launchConfig.env=); =--print-seed= shows =modelFallback=. The daemon reads it from the host's layers: an unseeded Manager session's task request carries =settings.modelFallback = false=, which the executor turns into the variable on the Manager's own launches only (=manager_model_fallback_env=), and the ACP host's starter gets it.
 
 *** Verification
     - test_name: seeded_launch_fork_runs_a_tool_on_the_launch_path
@@ -2682,6 +2688,57 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       file: crates/ah-cli/src/manager_seeded_launch_tests.rs
       description: ah manager tui takes --account or --accounts-strategy, not both.
       status: passing
+    - test_name: an_account_not_in_good_standing_is_never_chosen_implicitly
+      file: crates/ah-cli/src/agent/account_resolution.rs
+      description: An account whose standing is not active (MAS-AREQ8) is never chosen implicitly; the account in good standing is (step-0 smoke 7).
+      status: passing
+    - test_name: the_seeded_launch_never_chooses_a_disabled_account
+      file: crates/ah-cli/src/agent/start_tests.rs
+      description: The seeded launch's up-front choice skips a disabled Claude account and pins none when it is the only one (step-0 smoke 7).
+      status: passing
+    - test_name: a_dense_file_near_the_read_cap_is_split_conservatively
+      file: crates/ah-cli/src/manager_seed_assembly_tests.rs
+      description: A dense file near Claude Code's Read cap is read in ranges each under 20,000 tokens by a bytes/2 + 1-per-line estimate (step-0 smoke 7).
+      status: passing
+    - test_name: every_process_runs_the_launchs_one_model
+      file: crates/ah-cli/src/manager_seeded_launch_tests.rs
+      description: S and the operator's fork carry --model, the registration's launch configuration and --print-seed name it; without one, nothing names a model.
+      status: passing
+    - test_name: the_launch_reads_the_workspaces_manager_model
+      file: crates/ah-cli/src/manager_seeded_launch_tests.rs
+      description: The seeded launch reads [manager] model from the workspace's .agents/config.toml through the real loader, and finds none when unset.
+      status: passing
+    - test_name: a_launch_configurations_model_runs_every_event_fork
+      file: crates/ah-rest-server/src/manager_fresh_spawn.rs
+      description: An event fork's task request runs the launch configuration's model ahead of the host's; without one the host's choice stands.
+      status: passing
+    - test_name: a_launch_configuration_may_name_one_model
+      file: crates/ah-domain-types/src/manager_feed_launch.rs
+      description: launchConfig.model round-trips; an empty or non-string model is refused.
+      status: passing
+    - test_name: test_manager_model_fallback_is_a_switch_defaulting_to_true
+      file: crates/ah-cli/src/manager_session_agent.rs
+      description: manager.model-fallback reads a TOML boolean from a file and its text from AH_MANAGER_MODEL_FALLBACK, defaults to true, and refuses a non-boolean naming its layer.
+      status: passing
+    - test_name: a_seeded_manager_without_model_fallback_holds_every_process_to_its_model
+      file: crates/ah-cli/src/manager_seeded_launch_tests.rs
+      description: With model-fallback false, S, the operator's fork and the registered launchConfig.env carry CLAUDE_CODE_NO_MODEL_FALLBACK=1 and --print-seed shows modelFallback; with the default none does.
+      status: passing
+    - test_name: the_launch_reads_the_workspaces_model_fallback
+      file: crates/ah-cli/src/manager_seeded_launch_tests.rs
+      description: The seeded launch reads [manager] model-fallback from the workspace, true when unset, and refuses a non-boolean naming its layer.
+      status: passing
+    - test_name: an_unseeded_manager_session_without_model_fallback_asks_for_none
+      file: crates/ah-rest-server/src/manager_fresh_spawn.rs
+      description: With model-fallback false, an unseeded Manager session's task request carries settings.modelFallback false; a seeded fork's does not; the default adds nothing.
+      status: passing
+    - test_name: task_executor_manager_model_fallback_setting_becomes_the_claude_switch
+      file: crates/ah-rest-server/src/executor/tests/mod.rs
+      description: settings.modelFallback false becomes CLAUDE_CODE_NO_MODEL_FALLBACK=1 on the Manager's own launch, is refused on any other, and true, none or a non-boolean behave as specified.
+      status: passing
+
+*** Implementation Notes
+    - Model fallback (2026-12-10). m4's step-0 smoke 8 ran the operator's fork on Sonnet although it asked for Opus: Claude Code's start-up check of claude-opus-5-5 (a 1-token request) got a 429 rate_limit_error with no anthropic-ratelimit-unified-* headers, and the whole session then ran on claude-sonnet-5-5 with nothing in the conversation saying so. Claude Code 2.1.322's substitution checks the model alone, not whether =--model= or its settings named it; =CLAUDE_CODE_NO_MODEL_FALLBACK= turns it off. Against a local stub returning that 429, =--model opus= and settings ="opus"= behaved alike, with =-p= and interactively. The operator's ruling, 2026-12-10: "I guess we can have an option for this. I don't think falling back is all that bad", so the fallback stays the default and =manager.model-fallback = false= is the opt-in.
 
 ** FM22: The Manager on Any Server, Placed Like Any Session (Bridge Manager BRM1)
    :PROPERTIES:
@@ -4334,3 +4391,98 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: pending
       allowed_mocks: LLM API Proxy scenario mock for the LLM only
       negative_control: `@claude` in the middle of a message does not force web chat.
+
+** FM27: A Manager Conversation Is a Session: the Fused Stream, the Turn Router and the ACP Facade
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FM17 FM21
+   :complexity: high
+   :END:
+
+   Operator ruling of 2026-12-10, relayed by fm-mgr, adopting the design study =manager-acp-facade-study.md=. The operator: "even though the manager appears as a regular conversation, the underlying mechanism still perform fork on incoming messages. It automatically decides when to start a new session". The fused stream and the ACP facade are presentation only. The turn router is the single place that decides where a turn goes. Each slice lands on its own, test-first.
+
+*** Spec Changes
+    - spec: specs/Manager-Agent.md
+      sections: FM-AREQ45; Manager Conversations (A conversation is a session; The main conversation; The conversation model is a context-management strategy; The turn router)
+      summary: A conversation is a session whose event stream fuses its operator turns with the events of the sessions that served it, joined by lineage. Each Manager has one main conversation, which is pinned, never settled and reached by external channels. The model is the journal context-management strategy, and the Manager is one configuration of it. One turn router decides between the sticky session and a fresh fork, and starts the distillation session. A Manager-started conversation shows in the sidebar and reaches the inbox only by the ordinary ended-turn rule.
+      commits: 63113447de 6b68ebe131 and the approval follow-up
+      approval: approved 2026-12-11 by ZK (relayed by fm-mgr)
+    - spec: specs/REST-Service/API.md
+      sections: Manager Conversations (ConversationSummary.sessionId; GET /manager/conversations/{id}/events; POST /manager/conversations/{id}/turns)
+      summary: The fused stream's SSE route, with its turn, lineage and session frames and a resumable id. The same stream is served at the conversation's sessionId. The poll contract is replaced by the stream.
+      commits: 63113447de 6b68ebe131 and the approval follow-up
+      approval: approved 2026-12-11 by ZK (relayed by fm-mgr)
+    - spec: specs/ACP.md
+      sections: The Manager's conversations as ACP sessions (all but its Version paragraph)
+      summary: The conversations of every journal-mode agent, the Manager among them, are top-level ACP v2 sessions on the daemon's host. The main conversation announces a Manager-started conversation as a subagent child and with a resource_link. Distillation sessions are subagent children.
+      commits: 63113447de 6389f8d0b9 and the approval follow-up
+      approval: approved 2026-12-11 by ZK (relayed by fm-mgr)
+    - spec: specs/ACP.md
+      sections: The Manager's conversations as ACP sessions (Version)
+      summary: ah manager acp speaks ACP v1 with the subagents client capability, at the pinned schema. Clients without the capability get text plus an https link, and v2 is not served. The core is protocol-neutral, with a thin v1 adapter.
+      commits: the approval follow-up
+      approval: approved 2026-12-11 by ZK (relayed by fm-mgr)
+    - spec: specs/ACP.extensions.md
+      sections: Manager conversation replies
+      summary: Replies go through the main conversation's /reply command or _meta conversationId.
+      commits: 63113447de and the approval follow-up
+      approval: approved 2026-12-11 by ZK (relayed by fm-mgr)
+    - spec: specs/CLI/manager.md
+      sections: ah manager tui
+      summary: The command opens conversations as chats through the turn router. The operator's fork goes away.
+      commits: 63113447de and the approval follow-up
+      approval: approved 2026-12-11 by ZK (relayed by fm-mgr)
+    - spec: specs/External-Conversation-Routing.md
+      sections: CKR-AREQ1
+      summary: The router's manager destination starts a new Manager conversation, never the main one.
+      commits: 6b68ebe131 and the approval follow-up
+      approval: approved 2026-12-11 by ZK (relayed by fm-mgr)
+    - spec: specs/WebUI-Task-Details-Page.md
+      sections: TDP-AREQ17
+      summary: The conversation page reads the fused stream as any session's events.
+      commits: 63113447de and the approval follow-up
+      approval: approved 2026-12-11 by ZK (relayed by fm-mgr)
+
+*** Implementation Notes
+    The operator's words behind the FM27 spec text, kept here rather than in the specs (present-tense rule; approved 2026-12-11 by ZK, relayed by fm-mgr):
+    - Direction (2026-12-10): "Something that would be interesting is whether our manager forking mechanism can be hidden behind an ACP facade. Since the manager UI is still a chat, this should be possible. [...] Even if it's not ACP, the abstraction of the manager sessions like a regular chat session (a regular AHR event source) sounds valuable to me." The study is =manager-acp-facade-study.md= (fm-mgr's notes).
+    - A new conversation as a sub-agent (2026-12-10): "A new conversation is a bit like a sub-agent perhaps." This was evaluated in the study and in slice 0. ACP forbids prompting a child, hence =/reply=.
+    - Forking stays underneath (2026-12-10): "even though the manager appears as a regular conversation, the underlying mechanism still perform fork on incoming messages. It automatically decides when to start a new session." Hence one turn router, and lineage frames as the only trace.
+    - The operator's own conversations (2026-12-10): "And I can still start a new conversation myself. This is expressed as a separate ACP conversation."
+    - The main conversation (2026-12-10): "There is one main conversation though. It's the one being hit when I talk to the manager over any external communication channel and the one sitting at top of the sidebar."
+    - The strategy (2026-12-10): "the underlying journal-based, fork to answer, sticky conversation model is just a context management strategy that is now expressible as an ACP agent and bindable to external communication sources. I can define additional managers/voice apps using the same strategy." The ruling of 2026-11-27 (Voice-Apps.md, Operating modes) already says so.
+    - Manager-started conversations (2026-12-10): they show up in the sidebar. "When one waits for the user's input, it appears in the inbox naturally", so they get no special inbox item.
+    - The router's Manager destination starts a new conversation, and each thread of a thread-style channel is its own conversation (2026-12-10).
+    - ACP version (2026-12-11, after the v1/v2 comparison): v1 with the =subagents= capability now, as the default =ah manager acp=; v2 later. The facade core stays protocol-neutral.
+    - Slice 1 (a238ba4d41) landed in 822e98e290 before the operator had read the text. That was a sequencing error on the driver's side, and fm-mgr ruled to leave it. The approval follow-up records the approval.
+
+*** Deliverables
+    - [x] Slice 0 (=notes/fm27-slice0-acp-client-probe.md=): a read-only probe of what Zed shows for an ACP v2 =subagent_update=, a =resource_link= and an available command. Also how far our ACP 0.4 fork is from v2.
+    - [x] Slice 1: the fused stream (=GET /manager/conversations/{id}/events=). It covers turns, lineage frames and each serving session's events without the server's prompts, and is resumable by frame id.
+    - [ ] Slice 2: the turn router. One function decides sticky or fresh fork and starts the distillation session. The REST turn route calls it. The sticky path is built.
+    - [ ] Slice 3: the WebUI conversation page and the TUI chat read the fused stream (FM18, FM19). The conversation gets its sessionId, served at =/sessions/{id}/events=.
+    - [ ] Slice 4: the ACP facade on the daemon's ACP host, as =ah manager acp=. It speaks ACP v1 with the =subagents= client capability on the pinned schema 1.24.0, with a protocol-neutral core and a thin v1 adapter (list, load, resume, prompt, cancel, permissions, close, set_title). It starts with the SDK rebase, from our 0.4.7 fork to upstream.
+    - [ ] Later (after slice 7, once a client we care about speaks v2): a v2 adapter, negotiated per connection or chosen with =--protocol v2=.
+    - [ ] Slice 5: the main conversation (one per Manager, pinned and never settled, the default target of external channel bindings). It announces conversations (=subagent_update=, =resource_link=) and accepts =/reply= and =_meta= conversationId.
+    - [ ] Slice 6: =ah manager tui= without the operator's fork (FM21). Its remaining mentions in Manager-Agent.md § The seed script are amended then.
+    - [ ] Slice 7: re-assess the subagent-prompt RFD once the facade runs, and report it to fm-mgr. It is not filed upstream (operator, 2026-12-10).
+
+*** Verification
+    - test_name: a_conversation_stream_fuses_two_forks_into_one_conversation
+      file: crates/ah-rest-server/tests/manager_conversation_stream.rs
+      description: Slice 1. Two operator turns answered by two different sessions stream as one conversation. The stream holds both turns and a lineage frame before each session's first event. It holds each session's events without the server's prompts. A live event and a live turn arrive on the open stream. A reconnect with Last-Event-ID gets the rest and nothing twice.
+      status: passing
+      falsifying_mutation: left_out in manager_conversation_stream.rs answering false (the server's prompts kept), 2026-12-11. Red, "a server prompt reached the stream".
+      allowed_mocks: none. It uses the real server, its session store and its Manager-session credentials. No agent process runs; the sessions' events are written to the store as a recording writes them.
+      negative_control: an event of a session that served another conversation never appears in this one's stream
+    - test_name: manager_conversation_stream::tests
+      file: crates/ah-rest-server/src/manager_conversation_stream_tests.rs
+      description: Slice 1. fuse and Cursor. A session is named before its first event. Prompts are left out but still move the cursor. A kept session is named again for the next turn. A resumed read gets the rest from any frame. A session keeps its store order whatever its stamps say. A foreign id is refused.
+      status: passing
+      allowed_mocks: none (pure functions)
+    - test_name: a_turn_after_the_stickiness_window_lands_in_a_new_fork
+      file: crates/ah-rest-server/tests/manager_turn_router.rs
+      description: Slice 2. A turn within conversation-stickiness-secs reaches the live serving session (reused). A turn after the window reaches a fresh fork whose kick-off names the conversation. Every operator turn starts one distillation session. The client's fused stream stays one continuous conversation, and only its lineage frames differ.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm; a manual clock
+      negative_control: a turn inside the window after the journal moved on also gets a fresh fork

@@ -1,0 +1,52 @@
+#+TITLE: A recorded launch gives the agent no input from a pipe, so a warm one-shot session cannot be recorded
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-09
+  :observed_in: agent-harbor =agents= at =12a15214308e=; =ah= 0.6.22 on xps-nixos and nixos-ci-bare-003
+  :area: crates/ah-tui/src/record.rs (the recorder's input reader); specs/CLI/direct-launchers.md § One-shot launches fail fast (the agent's stdin)
+  :END:
+
+* Observed
+
+  A warm one-shot session (One-Shot-LLM-Calls.md § Latency, "Warm sessions")
+  is one long-lived launch that takes one question per line on standard input,
+  for example =ah claude -- -p --input-format stream-json --output-format stream-json=.
+
+  On a recorded launch the agent's standard input is the recorder's
+  pseudo-terminal. The recorder writes into it only from its own input
+  reader. That reader runs only when there is a viewer, or a headless overlay
+  on a terminal standard input:
+  - =enable_input_reader = viewer_setup.is_some() || headless_with_overlay=;
+  - "Headless overlay disabled: stdin is not a terminal";
+  - both in crates/ah-tui/src/record.rs.
+
+  A caller's piped standard input therefore never reaches the agent; this is
+  read from the code, not measured. VUC-T7b's warm sessions were built with
+  =ah claude --no-record= for that reason, and through it a stream-json
+  session answered three questions, about 1 s each (xps-nixos, 2026-12-09).
+
+  This matches today's spec, which is why it is a gap and not a defect.
+  [[file:../specs/CLI/direct-launchers.md][direct-launchers.md]] says: "On a direct launch the agent's stdin is the
+  recorder's pseudo-terminal, or with =--no-record= the caller's own stdin."
+
+* Expected
+
+  The operator, 2026-12-09 (relayed by voice-mgr), rejecting the warm session's
+  =--no-record=: "warm must be recorded".
+
+  A recorded launch whose standard input is not a terminal gives that input
+  to the agent, and records the session as usual.
+
+  The agent receives the pipe itself as its standard input, not bytes copied
+  into the pseudo-terminal. A pseudo-terminal would echo the input into the
+  recorded output, apply line editing (erase and kill characters, a line
+  length limit) and turn an end-of-file into a control character. A
+  stream-json caller needs the agent to read exactly the bytes it wrote, and
+  to see end-of-file when it closes the pipe. The agent's output still goes
+  through the pseudo-terminal, so the recording, the viewer and the output
+  watch are unchanged.
+
+  An amendment of [[file:../specs/CLI/direct-launchers.md][direct-launchers.md]] saying this is proposed to the
+  operator (VUC-T7b, branch =vuc-oneshot-direct-upstream=).

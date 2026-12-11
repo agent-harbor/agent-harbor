@@ -937,7 +937,7 @@ fn live_record_session(settings: Settings) -> SwitchableSession {
 /// `specs/ah-agent-record.md` §6.0.2 for the LIVE recorder (the issue: a live
 /// `ah agent record` / `ah claude` session could not switch and F4 did
 /// nothing). The session the live viewer builds shows the leader caption
-/// "Ctrl+6 then key" on the native view (§6.0.5 LRK-AREQ5; the
+/// "Ctrl+6 then" on the native view (§6.0.5 LRK-AREQ5; the
 /// bare-key "F10 Close session" hint is gone, since the key is a follower of
 /// the leader there) and no switch affordance
 /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ4: the leader and the
@@ -968,7 +968,7 @@ fn live_record_session_offers_switch_and_keeps_live_terminal_modes() {
         "the live native row shows no switch (SVSB-AREQ4):\n{native}"
     );
     assert!(
-        native.contains("Ctrl+6 then key") && !native.contains("F10 Close session"),
+        native.contains("Ctrl+6 then") && !native.contains("F10 Close session"),
         "the live native footer names the leader instead of the close key (LRK-AREQ5):\n{native}"
     );
     assert!(
@@ -1014,7 +1014,7 @@ fn live_record_session_offers_switch_and_keeps_live_terminal_modes() {
         back.contains("HIDDEN-OUTPUT"),
         "PTY output produced while hidden is shown after flipping back:\n{back}"
     );
-    assert!(!back.contains("Switch to AH TUI") && back.contains("Ctrl+6 then key"));
+    assert!(!back.contains("Switch to AH TUI") && back.contains("Ctrl+6 then"));
 
     // Neither flip reconfigured the terminal: the live recorder never enters the
     // alternate screen or captures the mouse.
@@ -1077,7 +1077,7 @@ fn live_record_session_honours_toggle_key_override() {
 }
 
 /// `specs/ah-agent-record.md` §6.0.5 LRK-AREQ5: the live native status row
-/// starts with `<leader> then key` (default `Ctrl+6`) at 160 columns and
+/// starts with `<leader> then` (default `Ctrl+6`, SVSB-AREQ20) at 160 columns and
 /// wider, and with its compact form `<leader> …` at 100 and 120, where the
 /// shortcut widgets and the indicators take the room (step 1 of § "When
 /// the row is too narrow"; the caption leads the left edge, SVSB-AREQ14,
@@ -1092,7 +1092,7 @@ fn live_record_session_status_row_names_the_leader() {
         let caption = if width < 160 {
             "Ctrl+6 \u{2026}"
         } else {
-            "Ctrl+6 then key"
+            "Ctrl+6 then"
         };
         assert!(
             row.trim_start().starts_with(caption)

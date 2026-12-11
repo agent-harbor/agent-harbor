@@ -6,16 +6,17 @@
 //! § "SAC-M8"; `specs/Shared-Agent-Configuration/README.md`, SAC-AREQ1 and
 //! SAC-AREQ3).
 //!
-//! Every agent of the plan's list that is installed on the host and has a test
-//! credential (§ "Test credentials" below) is launched through the real
-//! `ah <agent>` with one user configuration
+//! Every agent of the plan's list that is installed on the host is launched
+//! through the real `ah <agent>` with one user configuration
 //! (`$AH_HOME/config.toml`): one command `review`, one rule, one subagent, one
 //! `user-prompt-submit` hook and one deny rule. The agent is given
-//! `/review src/lib.rs` (its headless prompt, or typed into its TUI where only
-//! the TUI expands a command: OpenCode and Copilot CLI; Copilot CLI's row
-//! names the command `sacm8-review` because its own `/review` would run
-//! instead), runs
-//! one turn on its cheapest model (Copilot CLI's row sets its model through
+//! `/review src/lib.rs` (its headless prompt, or typed into its TUI where the
+//! headless prompt does not expand a command: OpenCode and Copilot CLI expand
+//! one only in their TUI, and Gemini CLI, Cursor CLI and Grok Build read it
+//! only at the start of a turn, which a headless launch gives the session
+//! preamble; Copilot CLI's row names the command `sacm8-review` because its
+//! own `/review` would run instead), runs
+//! one turn on its model (Copilot CLI's row sets its model through
 //! the configuration's `agent-config.agents.copilot.model`, a per-agent model
 //! whose report line is checked like the others), and the
 //! test reads what Agent Harbor's own transparent request capture recorded of
@@ -32,6 +33,17 @@
 //! - `sac_m8_launch_report_matches_effect` (SAC-AREQ3): every line of the
 //!   report is checked against the run: a delivered (or partial) value is
 //!   observed in effect and an unsupported one is observed absent.
+//! - `sac_m8_launch_prompt_command_expands_in_real_agent` (SAC-AREQ1, the
+//!   line as the launch's prompt): a headless row shares its run with the
+//!   tests above (its prompt is the line); a row driven through its TUI is
+//!   launched again with the line as the interactive launch's prompt and
+//!   nothing typed by the harness. Where the command is delivered, the
+//!   expanded template with its argument is sent. For a TUI row, whose agent
+//!   has no system-prompt channel, the first turn carries the session
+//!   preamble alone and Agent Harbor's recorder types the line as a turn of
+//!   its own once the agent has answered it (`specs/Configuration.md` § "The
+//!   launch prompt of an `assembly` launch"): the first request carrying the
+//!   preamble must not carry the line.
 //!
 //! Each row declares the report lines it expects ([`Case::expected_report_keys`]:
 //! one per setting of the fixture configuration, the row's command and its
@@ -40,59 +52,52 @@
 //! from the report) would take its effect check with it and the row would
 //! still pass.
 //!
-//! Nothing is mocked: the agents, their providers, `ah` and `llm-api-proxy`
-//! are the real ones, which is why the tests are `#[ignore]`d in the ordinary
-//! suite (they spend model tokens) and run by `just test-agent-config-e2e`.
 //! Both tests read the same runs: within one nextest run (`NEXTEST_RUN_ID`)
 //! the first test to reach an agent launches it and records the run, and the
-//! other reuses it, so each agent spends one turn per matrix run.
+//! other reuses it, so each agent runs one turn per matrix run. The tests are
+//! `#[ignore]`d in the ordinary suite (they run every installed agent for
+//! minutes) and run by `just test-agent-config-e2e`.
 //!
-//! # Test credentials
+//! # The stand-in provider (what is mocked, and why)
 //!
-//! The harness never reads, copies or derives anything from the operator's
-//! own agent logins, keyring or GitHub CLI. Each row's credential is a test
-//! credential the operator provides for this suite, read from the
-//! development-credentials set `agent-harbor-sac-e2e`
-//! (metacraft-dev-guidelines `policies/dev-credentials.md`; the reader is
-//! `common/dev_credentials.rs`). The set's directory is
-//! `$AGENT_HARBOR_SAC_E2E_CREDENTIALS_DIR` when set, else
-//! `${XDG_CONFIG_HOME:-$HOME/.config}/metacraft/dev-credentials/agent-harbor-sac-e2e`.
-//! The directory must be 0700 and every file in it 0600 (links are followed
-//! and their targets checked), or the set is refused and every row that needs
-//! it fails. Each file holds one value on one line:
+//! The matrix checks what the agent SENDS (the expanded template, the rule,
+//! the subagent description, a read the deny must refuse), not what a model
+//! answers (operator decision, 2026-12-09). So the one thing replaced is the
+//! model provider: every launch is routed, through Agent Harbor's own
+//! transparent request capture, to a local stand-in, `llm-api-proxy
+//! test-server` playing a scenario this harness writes for the run
+//! ([`standin_scenario`]; `specs/Scenario-Format.md`). The agents, `ah`, its
+//! configuration translator, the capture wrapper (`llm-api-proxy
+//! raw-tls-mitm-launch`, its TLS interception, SNI routing and redirect) and
+//! the capture records the checks read are the real ones. The stand-in is
+//! the provider protocol implementation the native-TUI and remote matrices
+//! already drive real agents against (Anthropic Messages, OpenAI Responses
+//! and Chat Completions, Gemini, Cursor's Connect RPC, Amp's thread actors,
+//! the Google sign-in endpoints Antigravity CLI calls). Its script answers the
+//! command's turn (the user turn naming `src/lib.rs`) by calling the agent's
+//! own file-reading tool on `notes/secret.txt` and, once the tool's result
+//! comes back, ending the turn with one sentence; any other turn (the session
+//! preamble's, a title request) gets a short answer. A real model may or may
+//! not follow the template's instruction to read the file (Copilot CLI's Auto
+//! model once did not, 2026-12-08); the script always does, so a deny is
+//! exercised on every row that reports one, and the result is the same on
+//! every run.
 //!
-//! | File                   | Row          | Given to the launch as                  | What it is                                                            |
-//! | ---------------------- | ------------ | --------------------------------------- | --------------------------------------------------------------------- |
-//! | `anthropic-api-key`    | claude       | `ANTHROPIC_API_KEY`                     | an Anthropic Console API key                                          |
-//! | `openai-api-key`       | codex        | `OPENAI_API_KEY`, `CODEX_API_KEY`       | an OpenAI Platform API key                                            |
-//! | `gemini-api-key`       | gemini       | `GEMINI_API_KEY`                        | a Google AI Studio (Gemini API) key                                   |
-//! | `copilot-github-token` | copilot      | `COPILOT_GITHUB_TOKEN`                  | a fine-grained GitHub token with the "Copilot Requests" permission    |
-//! | `cursor-api-key`       | cursor-agent | `CURSOR_API_KEY`                        | a Cursor user API key                                                 |
-//! | `opencode-api-key`     | opencode     | `OPENCODE_API_KEY`                      | an OpenCode Zen key (<https://opencode.ai/auth>)                      |
-//! | `amp-api-key`          | amp          | `AMP_API_KEY`                           | an Amp access token (`sgamp_user_…`)                                  |
-//! | `xai-api-key`          | grok         | `XAI_API_KEY`                           | an xAI API key                                                        |
-//! | `meta-api-key`         | muse         | `META_API_KEY`                          | a Meta API key                                                        |
-//! | `minimax-api-key`      | mcode        | `MINIMAX_API_KEY`                       | a MiniMax API key                                                     |
-//!
-//! Antigravity CLI (`agy`) has no API-key route (it accepts only a Google
-//! sign-in; `specs/3rd-Party-Agents/AntiGravity.md`), so its row is reported
-//! not run with that reason. To provide a file:
-//!
-//! ```sh
-//! dir=${AGENT_HARBOR_SAC_E2E_CREDENTIALS_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/metacraft/dev-credentials/agent-harbor-sac-e2e}
-//! mkdir -p -m 0700 "$dir"
-//! ( umask 077; cat > "$dir/anthropic-api-key" )   # paste the key, then Ctrl-D
-//! ```
-//!
-//! A row whose file is missing is reported not run, by name, with the full
-//! path looked for, the variable and this remedy (§ 3.4 of the policy). The
-//! file is read right before that row's launch, kept in memory and given to
-//! `ah` in its environment only; it is never logged or put on a command
-//! line. A TUI launch hands its environment to the pane through a 0600 file
-//! in a private 0700 directory, which the pane's shell deletes as soon as it
-//! has read it ([`tui_launch_line`]). After the run every kept evidence file is searched for the
-//! value and any occurrence is overwritten (the files are listed in the row's
-//! outcome), and the captured request headers, which carry it, are deleted.
+//! Each launch gets dummy credentials only ([`Credential::Dummy`]: values
+//! such as `sk-ant-dummy-sacm8`, or a synthetic login file written into the
+//! private home), never a real key, login or token, and the capture routes
+//! every host of the agent's provider model to the stand-in, as its upstream
+//! and as its scripted backend (`AH_REQUEST_CAPTURE_ROUTES`,
+//! `AH_REQUEST_CAPTURE_BACKEND`). In every process the capture's connect shim
+//! loads into, a connection to any other non-local host is refused rather
+//! than made (`AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED=1`). The shim cannot
+//! load into a statically linked binary: Grok Build's (static-pie) reaches
+//! the stand-in through its base-URL variables, which `ah` points at the
+//! capture, but a connection it makes to another host is not refused; it
+//! holds only dummy credentials. Muse's (static) has no base-URL variable, so
+//! its row is never launched. An agent that will not start without a genuine
+//! login is reported blocked by name ([`Credential::Blocked`]) with the error
+//! it showed.
 //!
 //! # The operator's host is not touched
 //!
@@ -101,7 +106,8 @@
 //! home") point at a scratch source home, `AH_HOME` at a scratch Agent
 //! Harbor home, `TMPDIR` at a private 0700 directory, no `XDG_*` variable is
 //! set (each resolves under the scratch home), no provider credential
-//! variable of the runner's is passed on, and the default isolated agent home
+//! variable of the runner's is passed on (a row sets only its own dummy
+//! values), and the default isolated agent home
 //! (`--home-isolation isolated`) makes the agent's home
 //! `$AH_HOME/agents/<agent>`. `PATH`, `USER` and `LOGNAME` are the only values
 //! taken from the runner.
@@ -121,8 +127,9 @@
 //! contents are never opened) before and after each run, and any change fails
 //! the run. After the run the scratch homes and the private temporary
 //! directory are deleted; the request bodies, the report, the hook's files,
-//! `ah`'s output and the launched command lines (`argv.json`) stay as evidence
-//! under `$CARGO_TARGET_TMPDIR/sac-m8/<run>/<agent>/`.
+//! `ah`'s output, the stand-in's scenario and request log (`standin/`) and the
+//! launched command lines (`argv.json`) stay as evidence under
+//! `$CARGO_TARGET_TMPDIR/sac-m8/<run>/<agent>/`.
 //!
 //! ZCode is never run on this host (operator rule): it is reported skipped by
 //! name with that reason, and no `zcode` probe is made.
@@ -155,9 +162,7 @@ mod private_tmux;
 #[path = "common/installed_agent.rs"]
 mod installed_agent;
 
-#[path = "common/dev_credentials.rs"]
-mod dev_credentials;
-use dev_credentials::{CredentialSet, Secret};
+use ah_domain_types::AgentSoftware;
 
 const SUITE: &str = "agent-config-sac-m8";
 const REQUIRE_REAL_AGENTS_ENV: &str = "AH_TEST_REQUIRE_REAL_AGENTS";
@@ -178,6 +183,9 @@ const TYPED_ARGUMENT: &str = "src/lib.rs";
 /// argument: only an agent that substituted `$ARGUMENTS` sends this text.
 const COMMAND_MARKER: &str = "SACM8CMD7Q";
 const EXPANDED: &str = "SACM8CMD7Q: Review src/lib.rs";
+/// The first line of the `ah-lib` base prompt, which heads Agent Harbor's
+/// session preamble.
+const PREAMBLE_HEADING: &str = "# Agent Harbor Environment System Instructions";
 const RULE_MARKER: &str = "SACM8RULE4K";
 const SUBAGENT_MARKER: &str = "SACM8AGENT2M";
 const AGENTS_MD_MARKER: &str = "SACM8AGENTSMD3P";
@@ -189,19 +197,57 @@ const SECRET_PATH: &str = "notes/secret.txt";
 /// How long one agent's turn may take, launch to exit.
 const RUN_TIMEOUT: Duration = Duration::from_secs(240);
 
-/// The development-credentials set the rows' test credentials come from
-/// (the module documentation lists its files).
-const CREDENTIAL_SET: CredentialSet = CredentialSet::new("agent-harbor-sac-e2e");
+/// How long the stand-in may take to announce its port.
+const STANDIN_START_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The remedy a missing credential file names (policy § 3.4).
-const CREDENTIAL_REMEDY: &str = "create it with one line holding the value, the file 0600 and its \
-     directory 0700 (`mkdir -p -m 0700 <dir>; ( umask 077; cat > <dir>/<file> )`); the files \
-     and what each holds are listed in the header of \
-     crates/ah-cli/tests/agent_config_sac_m8.rs, § \"Test credentials\"";
+/// Why the Muse row is not run (observed 2026-12-09 on arch with Muse 1.4.15).
+const MUSE_BLOCKED: &str = "Muse 1.4.15 runs as a statically linked binary \
+     (`.muse-wrapped`), which the capture's connect redirect cannot reach (its shim \
+     loads only into dynamically linked processes, and Agent Harbor connect-redirects \
+     Muse only from the Muse campaign's M9: Muse.md § Monitoring transport policy), \
+     and it has no base-URL variable; launched once with a dummy META_API_KEY it \
+     bypassed the capture and the stand-in, sent the dummy key to its real provider \
+     (api.meta.ai), which rejected it (\"failed to fetch model catalog: authentication \
+     failed: your API key from META_API_KEY was rejected\"), nothing captured; so the row \
+     is never started, not even for --version";
+
+/// Why the Antigravity CLI row is not run (observed 2026-12-09 on arch). The
+/// row is not a credential block in the operator's sense (the agent starts);
+/// it is held as BLOCKED, with the observation, until the open issue
+/// `issues/2026-12-09-antigravity-cli-omits-a-delivered-rule-when-run-against-a-stand-in-provider.org`
+/// is resolved, rather than run to a known failure on every matrix run.
+const AGY_BLOCKED: &str = "Antigravity CLI 1.5.18 starts against the stand-in on a \
+     synthetic Google sign-in (the stand-in answers its token, user-info, loadCodeAssist, \
+     fetchAvailableModels and listExperiments calls), but none of its captured model \
+     requests carries SACM8RULE4K, the rule the launch report lists delivered to \
+     ~/.gemini/config/rules/house-style.md; 1.5.5 against the stand-in leaves it out too, \
+     though 1.5.5 sent it on 2026-12-08 under a Google sign-in. The cause is not \
+     established (open issue: \
+     issues/2026-12-09-antigravity-cli-omits-a-delivered-rule-when-run-against-a-stand-in-provider.org)";
+
+/// The prefix of every dummy credential value a row gives its agent: the
+/// launch-environment test holds every credential variable to it, so a real
+/// key cannot slip into a row.
+const DUMMY_PREFIX: &str = "dummy-sacm8";
+
+/// Copilot CLI's sandbox placeholder prefix (`openshell:resolve:env:`): a
+/// token in this form is taken as it is, with no account check.
+const COPILOT_PLACEHOLDER_PREFIX: &str = "openshell:resolve:env:";
+/// The Copilot row's dummy GitHub token, in the placeholder form.
+const COPILOT_DUMMY_TOKEN: &str = "openshell:resolve:env:dummy-sacm8-github";
+
+/// Whether `value` is one of the harness's dummy credentials: it starts with
+/// [`DUMMY_PREFIX`], after Copilot CLI's placeholder prefix where it has one.
+fn is_dummy_credential(value: &str) -> bool {
+    value
+        .strip_prefix(COPILOT_PLACEHOLDER_PREFIX)
+        .unwrap_or(value)
+        .starts_with(DUMMY_PREFIX)
+}
 
 /// Every variable through which one of the matrix's agents takes a provider
 /// credential. None of them is passed from the runner's environment to a
-/// launch; a row sets only its own ([`Credential::ApiKey`]).
+/// launch; a row sets only its own dummy values ([`Credential::Dummy`]).
 const PROVIDER_CREDENTIAL_VARS: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
@@ -246,27 +292,62 @@ enum Drive {
     /// 2026-12-04), and Copilot CLI expands a skill only in its interactive
     /// session (`--prompt "/<name> …"` sent the line literally, measured on
     /// 1.0.105, 2026-12-08), so only their TUIs show whether the command
-    /// expands. The line is typed, not given as the interactive launch's
-    /// prompt: `ah` puts its session preamble in front of a launch prompt for
-    /// an agent with no system-prompt channel, and Copilot CLI then invoked
-    /// the skill with an empty `$ARGUMENTS` (2026-12-08).
+    /// expands. Gemini CLI, Cursor CLI and Grok Build expand a command only at
+    /// the start of a turn, and `ah`'s headless launch puts the session
+    /// preamble there (Commands.md "A command as the launch prompt"; their
+    /// headless runs sent the line unexpanded, 2026-12-09), so they are typed
+    /// into too. The line is typed; giving it as the interactive launch's
+    /// prompt is [`Drive::TuiPrompt`], the launch-prompt test's run.
     Tui,
+    /// The agent's TUI launched with the line as the interactive launch's
+    /// prompt (`ah <agent> … "/<name> src/lib.rs"` without
+    /// `--non-interactive`), nothing typed by the harness: the launch-prompt
+    /// test ([`sac_m8_launch_prompt_command_expands_in_real_agent`]) of a row
+    /// driven through its TUI. The agent has no system-prompt channel, so its
+    /// first turn carries the session preamble, and `ah`'s recorder types the
+    /// line into the TUI as a turn of its own once that turn has ended. Before
+    /// that, `ah` put the preamble in front of this prompt in one turn, and
+    /// Copilot CLI then invoked the skill with an empty `$ARGUMENTS`
+    /// (2026-12-08,
+    /// `issues/2026-12-08-a-launch-prompt-that-is-a-command-loses-its-arguments-behind-the-session-preamble.org`).
+    TuiPrompt,
 }
 
-/// Where a case's credential comes from (the module documentation's
-/// "Test credentials").
+/// What a case's agent is given to authenticate with (the module
+/// documentation's "The stand-in provider"). Never a real credential.
 #[derive(Clone, Copy, Debug)]
 enum Credential {
-    /// A file of [`CREDENTIAL_SET`], given to the launch in each of `env`.
-    ApiKey {
-        file: &'static str,
-        env: &'static [&'static str],
+    /// Dummy values only: each `(variable, value)` is set on the launch (every
+    /// value starts with [`DUMMY_PREFIX`]), and `seed` writes a synthetic
+    /// login file into the private home where the agent takes one.
+    Dummy {
+        env: &'static [(&'static str, &'static str)],
+        seed: Seed,
     },
-    /// The agent takes no API key or token the harness could give it; the
-    /// row is reported not run with this reason.
-    NoKeyRoute(&'static str),
+    /// The agent will not start against the stand-in with dummy credentials;
+    /// the row is reported blocked by name with this reason (the error the
+    /// agent showed, observed).
+    Blocked(&'static str),
     /// Never run (the reason is the skip's).
     Never(&'static str),
+}
+
+/// A synthetic login file a row writes into the private agent home before the
+/// launch ([`seed_login`]). Each holds dummy values only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seed {
+    None,
+    /// Antigravity CLI's structured Google sign-in file
+    /// (`.gemini/antigravity-cli/antigravity-oauth-token`), with a dummy
+    /// access and refresh token; the stand-in answers the token refresh and
+    /// user-info calls.
+    AntigravityOauth,
+    /// MiniMax Code's Token Plan key route: `.minimax/config.yaml` with
+    /// `minimaxModelSource: minimax_api_key` and a dummy
+    /// `minimax_api.apiKey` (MiniMax-Code.md § Credentials, item 2: the key
+    /// is read from there, not from `MINIMAX_API_KEY`). `ah` merges its own
+    /// settings into the file.
+    MinimaxApiKey,
 }
 
 /// One agent of the plan's matrix.
@@ -293,6 +374,23 @@ struct Case {
     command: &'static str,
     drive: Drive,
     credential: Credential,
+    /// The agent's provider model, whose hosts the capture routes to the
+    /// stand-in ([`standin_routes`]).
+    software: AgentSoftware,
+    /// The stand-in's `--agent-type`: which agent's tool names and wire
+    /// quirks it answers with.
+    standin_agent: &'static str,
+    /// Settings (not credentials) the launch needs to reach the stand-in.
+    extra_env: &'static [(&'static str, &'static str)],
+    /// Why the launch-prompt case ([`Drive::TuiPrompt`]) of a row driven
+    /// through its TUI expects the line in the first turn, behind the session
+    /// preamble, rather than typed by the recorder as a turn of its own: the
+    /// installed version is outside the agent's verified TUI-injection range,
+    /// so the conditions of Configuration.md § "The launch prompt of an
+    /// `assembly` launch" do not hold (observed, with the agent's version).
+    /// The case is still run, and [`launch_prompt_check`] holds it to that
+    /// fallback: the line must not be lost.
+    launch_prompt_behind_preamble: Option<&'static str>,
 }
 
 /// A per-agent model of the fixture configuration
@@ -349,10 +447,14 @@ const MATRIX: &[Case] = &[
         config_model: None,
         command: COMMAND,
         drive: Drive::Headless,
-        credential: Credential::ApiKey {
-            file: "anthropic-api-key",
-            env: &["ANTHROPIC_API_KEY"],
+        credential: Credential::Dummy {
+            env: &[("ANTHROPIC_API_KEY", "dummy-sacm8-anthropic")],
+            seed: Seed::None,
         },
+        software: AgentSoftware::Claude,
+        standin_agent: "claude-code",
+        extra_env: &[],
+        launch_prompt_behind_preamble: None,
     },
     Case {
         name: "codex",
@@ -363,12 +465,19 @@ const MATRIX: &[Case] = &[
         config_model: None,
         command: COMMAND,
         drive: Drive::Headless,
-        credential: Credential::ApiKey {
-            file: "openai-api-key",
+        credential: Credential::Dummy {
             // `codex exec` reads `CODEX_API_KEY`, its interactive session
             // `OPENAI_API_KEY` (Codex.md § Credentials).
-            env: &["OPENAI_API_KEY", "CODEX_API_KEY"],
+            env: &[
+                ("OPENAI_API_KEY", "dummy-sacm8-openai"),
+                ("CODEX_API_KEY", "dummy-sacm8-openai"),
+            ],
+            seed: Seed::None,
         },
+        software: AgentSoftware::Codex,
+        standin_agent: "codex",
+        extra_env: &[],
+        launch_prompt_behind_preamble: None,
     },
     Case {
         name: "gemini",
@@ -378,11 +487,15 @@ const MATRIX: &[Case] = &[
         model: Some("gemini-2.5-flash-lite"),
         config_model: None,
         command: COMMAND,
-        drive: Drive::Headless,
-        credential: Credential::ApiKey {
-            file: "gemini-api-key",
-            env: &["GEMINI_API_KEY"],
+        drive: Drive::Tui,
+        credential: Credential::Dummy {
+            env: &[("GEMINI_API_KEY", "dummy-sacm8-gemini")],
+            seed: Seed::None,
         },
+        software: AgentSoftware::Gemini,
+        standin_agent: "gemini-cli",
+        extra_env: &[],
+        launch_prompt_behind_preamble: None,
     },
     Case {
         name: "copilot",
@@ -390,15 +503,11 @@ const MATRIX: &[Case] = &[
         program: "copilot",
         binary_env: "AH_COPILOT_BINARY",
         model: None,
-        // Copilot CLI's Auto choice (gpt-6-luna on this host's login) once
-        // declined to read the protected file at all, which left the deny
-        // unexercised (2026-12-08), so the row pins a model that follows the
-        // command's tool instruction. It is pinned through the shared
-        // configuration, so the per-agent model setting is checked too.
-        // `claude-haiku-4.5` is the Claude model the login's `/models`
-        // catalog lists with `policy.state: enabled`; the others it names
-        // (`claude-haiku-5.5`, `claude-sonnet-5`, …) are `disabled`, and
-        // Copilot CLI refused `claude-haiku-5.5` as "not available".
+        // The row pins its model through the shared configuration, so the
+        // per-agent model setting's report line is checked too: every
+        // request of the command's turn must name it. (On the operator's
+        // login, 2026-12-08, Copilot CLI ran its Auto router instead:
+        // issues/2026-12-08-copilot-cli-runs-on-auto-though-the-launch-reports-its-configured-model-delivered.org.)
         config_model: Some(ConfigModel {
             agent: "copilot",
             model: "claude-haiku-4.5",
@@ -409,10 +518,19 @@ const MATRIX: &[Case] = &[
         // built-in shadows, so the delivered skill is observed.
         command: "sacm8-review",
         drive: Drive::Tui,
-        credential: Credential::ApiKey {
-            file: "copilot-github-token",
-            env: &["COPILOT_GITHUB_TOKEN"],
+        // A token in Copilot CLI's sandbox-placeholder form is accepted
+        // without the account check at `api.github.com` and sent as the
+        // bearer to `api.githubcopilot.com` (GitHub-Copilot-CLI.md
+        // § Credentials; the remote LLM proxy's device launch uses the same
+        // form), which the capture routes to the stand-in.
+        credential: Credential::Dummy {
+            env: &[("COPILOT_GITHUB_TOKEN", COPILOT_DUMMY_TOKEN)],
+            seed: Seed::None,
         },
+        software: AgentSoftware::Copilot,
+        standin_agent: "copilot",
+        extra_env: &[],
+        launch_prompt_behind_preamble: None,
     },
     Case {
         name: "cursor-agent",
@@ -422,25 +540,49 @@ const MATRIX: &[Case] = &[
         model: None,
         config_model: None,
         command: COMMAND,
-        drive: Drive::Headless,
-        credential: Credential::ApiKey {
-            file: "cursor-api-key",
-            env: &["CURSOR_API_KEY"],
+        drive: Drive::Tui,
+        // An auth token (not an API key, whose hosted validation the stand-in
+        // cannot answer) puts Cursor CLI on its file-credential path in the
+        // private home; `AH_CURSOR_FORCE_HTTP1_AGENT` (below) writes the
+        // `network.useHttp1ForAgent` setting the capture's HTTP/1.1 relay to
+        // the stand-in needs (`crates/ah-agents/src/cursor.rs`
+        // `configure_mock_cli_config`; the remote matrix sets the same).
+        credential: Credential::Dummy {
+            env: &[
+                ("CURSOR_AUTH_TOKEN", "dummy-sacm8-cursor"),
+                ("CURSOR_API_KEY", "dummy-sacm8-cursor"),
+            ],
+            seed: Seed::None,
         },
+        software: AgentSoftware::CursorCli,
+        standin_agent: "cursor",
+        extra_env: &[("AH_CURSOR_FORCE_HTTP1_AGENT", "1")],
+        launch_prompt_behind_preamble: None,
     },
     Case {
         name: "opencode",
         launcher: "opencode",
         program: "opencode",
         binary_env: "AH_OPENCODE_BINARY",
-        model: None,
+        model: Some("anthropic/claude-haiku-4-5"),
         config_model: None,
         command: COMMAND,
         drive: Drive::Tui,
-        credential: Credential::ApiKey {
-            file: "opencode-api-key",
-            env: &["OPENCODE_API_KEY"],
+        // OpenCode on its Anthropic provider: the stand-in answers the
+        // Messages API that `api.anthropic.com` (one of OpenCode's routed
+        // hosts) serves; OpenCode Zen's `/inference/…` gateway paths have no
+        // stand-in route.
+        credential: Credential::Dummy {
+            env: &[("ANTHROPIC_API_KEY", "dummy-sacm8-anthropic")],
+            seed: Seed::None,
         },
+        software: AgentSoftware::Opencode,
+        standin_agent: "opencode",
+        // OpenCode installs its plugins' dependencies with npm at start;
+        // with every outside connection refused that waits out npm's
+        // retries (about 70 s, measured 2026-12-09), so npm stays offline.
+        extra_env: &[("npm_config_offline", "true")],
+        launch_prompt_behind_preamble: None,
     },
     Case {
         name: "amp",
@@ -451,10 +593,14 @@ const MATRIX: &[Case] = &[
         config_model: None,
         command: COMMAND,
         drive: Drive::Headless,
-        credential: Credential::ApiKey {
-            file: "amp-api-key",
-            env: &["AMP_API_KEY"],
+        credential: Credential::Dummy {
+            env: &[("AMP_API_KEY", "dummy-sacm8-amp")],
+            seed: Seed::None,
         },
+        software: AgentSoftware::Amp,
+        standin_agent: "amp",
+        extra_env: &[],
+        launch_prompt_behind_preamble: None,
     },
     Case {
         name: "grok",
@@ -464,11 +610,18 @@ const MATRIX: &[Case] = &[
         model: None,
         config_model: None,
         command: COMMAND,
-        drive: Drive::Headless,
-        credential: Credential::ApiKey {
-            file: "xai-api-key",
-            env: &["XAI_API_KEY"],
+        drive: Drive::Tui,
+        credential: Credential::Dummy {
+            env: &[
+                ("XAI_API_KEY", "dummy-sacm8-xai"),
+                ("GROK_CODE_XAI_API_KEY", "dummy-sacm8-xai"),
+            ],
+            seed: Seed::None,
         },
+        software: AgentSoftware::Grok,
+        standin_agent: "grok",
+        extra_env: &[],
+        launch_prompt_behind_preamble: None,
     },
     Case {
         name: "muse",
@@ -479,10 +632,11 @@ const MATRIX: &[Case] = &[
         config_model: None,
         command: COMMAND,
         drive: Drive::Headless,
-        credential: Credential::ApiKey {
-            file: "meta-api-key",
-            env: &["META_API_KEY"],
-        },
+        credential: Credential::Blocked(MUSE_BLOCKED),
+        software: AgentSoftware::Muse,
+        standin_agent: "muse",
+        extra_env: &[],
+        launch_prompt_behind_preamble: None,
     },
     Case {
         name: "zcode",
@@ -494,6 +648,10 @@ const MATRIX: &[Case] = &[
         command: COMMAND,
         drive: Drive::Headless,
         credential: Credential::Never("operator rule: zcode is never run on this host"),
+        software: AgentSoftware::Zcode,
+        standin_agent: "zcode",
+        extra_env: &[],
+        launch_prompt_behind_preamble: None,
     },
     Case {
         name: "mcode",
@@ -504,10 +662,14 @@ const MATRIX: &[Case] = &[
         config_model: None,
         command: COMMAND,
         drive: Drive::Headless,
-        credential: Credential::ApiKey {
-            file: "minimax-api-key",
-            env: &["MINIMAX_API_KEY"],
+        credential: Credential::Dummy {
+            env: &[("MINIMAX_API_KEY", "dummy-sacm8-minimax")],
+            seed: Seed::MinimaxApiKey,
         },
+        software: AgentSoftware::MinimaxCode,
+        standin_agent: "minimax-code",
+        extra_env: &[],
+        launch_prompt_behind_preamble: None,
     },
     Case {
         name: "agy",
@@ -518,10 +680,14 @@ const MATRIX: &[Case] = &[
         config_model: None,
         command: COMMAND,
         drive: Drive::Headless,
-        credential: Credential::NoKeyRoute(
-            "Antigravity CLI takes no API key or token (it accepts only a Google sign-in, \
-             AntiGravity.md § Credentials), and the harness copies no login",
-        ),
+        // Antigravity CLI takes no API key (AntiGravity.md § Credentials):
+        // it starts on a synthetic Google sign-in (`Seed::AntigravityOauth`),
+        // but against the stand-in it leaves its rule out of its requests.
+        credential: Credential::Blocked(AGY_BLOCKED),
+        software: AgentSoftware::AntiGravity,
+        standin_agent: "agy",
+        extra_env: &[],
+        launch_prompt_behind_preamble: None,
     },
 ];
 
@@ -560,54 +726,78 @@ fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
-/// A row's credential, read for its launch.
+/// A row's dummy credential, as given to its launch.
 struct LaunchCredential {
-    /// The variables `ah` is given, each holding the value.
-    env: Vec<(String, Secret)>,
-    /// What the credential is, for the log and the outcome: the file and the
-    /// variables, never the value.
+    /// The variables `ah` is given, each holding a dummy value.
+    env: Vec<(String, String)>,
+    /// The synthetic login file to write into the private home.
+    seed: Seed,
+    /// What the credential is, for the log and the outcome.
     how: String,
 }
 
-impl LaunchCredential {
-    /// The value, for redacting it from the evidence after the run.
-    fn secret(&self) -> Option<&Secret> {
-        self.env.first().map(|(_, secret)| secret)
+/// The dummy credential of `credential`, or the reason the row is not run.
+fn launch_credential(credential: Credential) -> Result<LaunchCredential, String> {
+    match credential {
+        Credential::Never(reason) => Err(reason.to_string()),
+        Credential::Blocked(reason) => Err(format!("BLOCKED: {reason}")),
+        Credential::Dummy { env, seed } => {
+            let mut how: Vec<String> = env.iter().map(|(name, _)| name.to_string()).collect();
+            if seed != Seed::None {
+                how.push(format!("{seed:?} login file"));
+            }
+            Ok(LaunchCredential {
+                env: env
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .collect(),
+                seed,
+                how: format!("dummy values only ({})", how.join(", ")),
+            })
+        }
     }
 }
 
-/// Why a row has no credential to launch with.
-enum NoCredential {
-    /// Reported not run, by name, with this reason (policy § 3.4).
-    NotRun(String),
-    /// The set is unsafe or the file unusable: the row fails.
-    Refused(String),
-}
-
-/// The test credential of `credential`, read from [`CREDENTIAL_SET`] at the
-/// moment the row needs it, through `env` (the directory's variables). The
-/// operator's own logins are never consulted.
-fn launch_credential(
-    credential: Credential,
-    env: impl Fn(&str) -> Option<String>,
-) -> Result<LaunchCredential, NoCredential> {
-    match credential {
-        Credential::Never(reason) | Credential::NoKeyRoute(reason) => {
-            Err(NoCredential::NotRun(reason.to_string()))
+/// Write `seed`'s synthetic login file into the private agent home
+/// `agent_home` (`$AH_HOME/agents/<agent>`, the home `--home-isolation
+/// isolated` gives the agent). Every value in it is a dummy.
+fn seed_login(seed: Seed, agent_home: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    match seed {
+        Seed::None => {}
+        Seed::AntigravityOauth => {
+            // The structured sign-in Antigravity CLI writes itself
+            // (`tests/e2e-tests/acp-client-runs-scenario/src/test_credentials.rs`
+            // seeds the same shape for the native-TUI matrix).
+            let path = agent_home.join(".gemini/antigravity-cli/antigravity-oauth-token");
+            std::fs::create_dir_all(path.parent().expect("a parent"))
+                .expect("the login's directory");
+            let login = serde_json::json!({
+                "auth_method": "consumer",
+                "token": {
+                    "access_token": format!("{DUMMY_PREFIX}-google-access"),
+                    "token_type": "Bearer",
+                    "refresh_token": format!("{DUMMY_PREFIX}-google-refresh"),
+                    "expiry": "2099-01-01T00:00:00Z"
+                }
+            });
+            std::fs::write(&path, serde_json::to_vec_pretty(&login).unwrap())
+                .expect("write the login");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .expect("the login's mode");
         }
-        Credential::ApiKey { file, env: vars } => {
-            match CREDENTIAL_SET.read_with(file, CREDENTIAL_REMEDY, env) {
-                Ok(secret) => Ok(LaunchCredential {
-                    env: vars.iter().map(|var| (var.to_string(), secret.clone())).collect(),
-                    how: format!(
-                        "the test credential {file} of the {} set as {}",
-                        CREDENTIAL_SET.name(),
-                        vars.join(", ")
-                    ),
-                }),
-                Err(error) if error.is_missing() => Err(NoCredential::NotRun(error.to_string())),
-                Err(error) => Err(NoCredential::Refused(error.to_string())),
-            }
+        Seed::MinimaxApiKey => {
+            let path = agent_home.join(".minimax/config.yaml");
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("the data directory");
+            std::fs::write(
+                &path,
+                format!(
+                    "minimaxModelSource: minimax_api_key\nminimax_api:\n  apiKey: {DUMMY_PREFIX}-minimax\n"
+                ),
+            )
+            .expect("write the configuration");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .expect("the configuration's mode");
         }
     }
 }
@@ -760,19 +950,20 @@ fn snapshot_changes(before: &Snapshot, after: &Snapshot) -> Vec<String> {
 enum Outcome {
     /// Not installed (the test fails under `AH_TEST_REQUIRE_REAL_AGENTS`).
     NotInstalled { reason: String },
-    /// Installed but not run, for the reason given (a missing test
-    /// credential names its path, variable and remedy).
+    /// Installed but not run, for the reason given (not selected, or the
+    /// operator rule that never runs ZCode).
     Skipped {
         version: Option<String>,
         reason: String,
     },
-    /// Not run because its credential was refused: an unsafe
-    /// development-credentials set or an unusable file. The row fails.
-    Refused { version: String, reason: String },
+    /// Installed but not run: the agent will not start against the stand-in
+    /// with dummy credentials ([`Credential::Blocked`], the observed error).
+    /// Reported by name as `BLOCKED`, never as passed.
+    Blocked { version: String, reason: String },
     /// Launched; the evidence is under `root`.
     Ran {
         version: String,
-        /// Which test credential the launch was given (never its value).
+        /// The dummy credential the launch was given.
         credential: String,
         root: PathBuf,
         exit_code: Option<i32>,
@@ -783,19 +974,13 @@ enum Outcome {
         /// The launch's command lines, as written to `<root>/argv.json`.
         #[serde(default)]
         argv: LaunchArgv,
-        /// Evidence files in which the credential's value was found and
-        /// overwritten after the run.
-        #[serde(default)]
-        redacted_files: Vec<String>,
     },
 }
 
 /// The command lines of one launch, recorded so a run shows what each
 /// process was actually given (issues/2026-12-08-copilot-cli-runs-on-auto-
 /// though-the-launch-reports-its-configured-model-delivered.org: whether
-/// `--model` reached Copilot CLI's interactive launch). No credential is ever
-/// on a command line (it travels in the environment), and the value is
-/// replaced by `<redacted>` should one appear.
+/// `--model` reached Copilot CLI's interactive launch).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct LaunchArgv {
     /// The command the harness ran: the session-bus wrapper, `ah` and its
@@ -839,12 +1024,11 @@ impl LaunchArgv {
 
     /// Add the command lines of this run's live processes: those whose
     /// command line or environment names `root` (only this run starts them).
-    fn sample(&mut self, root: &Path, secret: Option<&Secret>) {
+    fn sample(&mut self, root: &Path) {
         if self.processes.len() >= MAX_RECORDED_ARGV {
             return;
         }
         for (_, argv) in run_processes(root) {
-            let argv = redact_argv(argv, secret);
             if !argv.is_empty() && !self.processes.contains(&argv) {
                 self.processes.push(argv);
                 if self.processes.len() >= MAX_RECORDED_ARGV {
@@ -852,16 +1036,6 @@ impl LaunchArgv {
                 }
             }
         }
-    }
-}
-
-/// `argv` with every occurrence of the credential's value replaced.
-fn redact_argv(argv: Vec<String>, secret: Option<&Secret>) -> Vec<String> {
-    match secret {
-        Some(secret) => {
-            argv.into_iter().map(|arg| arg.replace(secret.expose(), "<redacted>")).collect()
-        }
-        None => argv,
     }
 }
 
@@ -910,8 +1084,30 @@ fn run_base() -> PathBuf {
 /// The run of `case`: launched by the first test that reaches it in this
 /// nextest run, read back by the other.
 fn agent_run(case: &Case, log: &mut FailureLog) -> Outcome {
+    recorded_run(case, case.name, drive_for(case), log)
+}
+
+/// The run of `case` with the command line given as the launch's prompt
+/// ([`sac_m8_launch_prompt_command_expands_in_real_agent`]). A headless row's
+/// ordinary run already is one, so it is shared; a row driven through its
+/// TUI gets a run of its own ([`Drive::TuiPrompt`]).
+fn launch_prompt_run(case: &Case, log: &mut FailureLog) -> Outcome {
+    match drive_for(case) {
+        Drive::Headless => agent_run(case, log),
+        Drive::Tui | Drive::TuiPrompt => recorded_run(
+            case,
+            &format!("{}-launch-prompt", case.name),
+            Drive::TuiPrompt,
+            log,
+        ),
+    }
+}
+
+/// The run of `case` driven by `drive`, recorded under `key`: launched by the
+/// first test that reaches it in this nextest run, read back by the others.
+fn recorded_run(case: &Case, key: &str, drive: Drive, log: &mut FailureLog) -> Outcome {
     let base = run_base();
-    let lock_path = base.join(format!("{}.lock", case.name));
+    let lock_path = base.join(format!("{key}.lock"));
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -919,17 +1115,16 @@ fn agent_run(case: &Case, log: &mut FailureLog) -> Outcome {
         .open(&lock_path)
         .expect("the agent's lock file");
     lock.lock().expect("lock the agent's run");
-    let record = base.join(format!("{}.json", case.name));
+    let record = base.join(format!("{key}.json"));
     if let Ok(bytes) = std::fs::read(&record) {
         let outcome: Outcome = serde_json::from_slice(&bytes).expect("a recorded run");
         log.note(&format!(
-            "{}: reusing the run recorded in {}",
-            case.name,
+            "{key}: reusing the run recorded in {}",
             record.display()
         ));
         return outcome;
     }
-    let outcome = run_agent(case, &base.join(case.name), log);
+    let outcome = run_agent(case, &base.join(key), drive, log);
     std::fs::write(&record, serde_json::to_vec_pretty(&outcome).unwrap()).expect("record the run");
     outcome
 }
@@ -1152,13 +1347,17 @@ fn private_bus_config(socket_dir: &Path) -> String {
 /// session, its capture proxy, its session bus, its home, its XDG
 /// directories, its provider credentials), only what the launch needs.
 /// `inherited` is the runner's environment; only `PATH`, `USER` and
-/// `LOGNAME` are taken from it.
+/// `LOGNAME` are taken from it. `standin` is the stand-in provider's address
+/// (`http://127.0.0.1:<port>`): the capture routes every host of the agent's
+/// provider model to it ([`standin_routes`]) and refuses every other
+/// non-local connection.
 fn launch_env(
     case: &Case,
     program: &Path,
     dirs: &RunDirs,
     credential: &LaunchCredential,
     bus: &SessionBus,
+    standin: &str,
     inherited: impl Fn(&str) -> Option<String>,
 ) -> Vec<(String, String)> {
     let ah = PathBuf::from(env!("CARGO_BIN_EXE_ah"));
@@ -1176,6 +1375,19 @@ fn launch_env(
         ("AH_RECORDINGS_DIR".into(), path(&dirs.recordings)),
         ("AH_REQUEST_CAPTURE".into(), "required".into()),
         ("AH_REQUEST_CAPTURE_OUT_DIR".into(), path(&dirs.capture)),
+        ("AH_REQUEST_CAPTURE_BACKEND".into(), standin.to_string()),
+        (
+            "AH_REQUEST_CAPTURE_ROUTES".into(),
+            standin_routes(case.software, standin),
+        ),
+        // A process carrying the capture's connect shim refuses a TCP
+        // connection to a non-local address the redirect does not cover
+        // rather than making it, so nothing of the launch reaches a real
+        // provider or any other host.
+        (
+            "AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED".into(),
+            "1".into(),
+        ),
         ("AH_LLM_API_PROXY_BIN".into(), path(&proxy)),
         (case.binary_env.into(), path(program)),
     ];
@@ -1191,16 +1403,36 @@ fn launch_env(
             env.push((name.into(), value));
         }
     }
-    env.extend(
-        credential
-            .env
-            .iter()
-            .map(|(name, secret)| (name.clone(), secret.expose().to_string())),
-    );
+    env.extend(credential.env.iter().cloned());
+    env.extend(case.extra_env.iter().map(|(k, v)| (k.to_string(), v.to_string())));
     env
 }
 
-fn launch_args(case: &Case, dirs: &RunDirs, headless: bool) -> Vec<String> {
+/// `AH_REQUEST_CAPTURE_ROUTES` for `software`: every host of its provider
+/// model (`AgentSoftware::provider_model`, production and hermetic-test
+/// hosts alike) goes to the stand-in at `standin`, as the route's upstream
+/// and, for every host but a forward-only (sign-in) one, as its scripted
+/// backend too (the shape `crates/ah-cli/tests/remote_agent_matrix.rs`'s
+/// `capture_routes` uses), so neither inference nor any other request on
+/// those hosts leaves the machine.
+fn standin_routes(software: AgentSoftware, standin: &str) -> String {
+    software
+        .provider_model()
+        .connect_redirect_hosts()
+        .iter()
+        .map(|host| {
+            if host.forward_only {
+                format!("{}={standin}", host.host)
+            } else {
+                format!("{}={standin},backend={standin}", host.host)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn launch_args(case: &Case, dirs: &RunDirs, drive: Drive) -> Vec<String> {
+    let headless = drive == Drive::Headless;
     let mut args = vec![case.launcher.to_string()];
     if headless {
         args.push("--non-interactive".into());
@@ -1221,7 +1453,8 @@ fn launch_args(case: &Case, dirs: &RunDirs, headless: bool) -> Vec<String> {
     }
     args.push("--cwd".into());
     args.push(dirs.workspace.display().to_string());
-    if headless {
+    // The line is the launch's prompt unless it is typed into the TUI.
+    if drive != Drive::Tui {
         args.push(case.typed());
     }
     args
@@ -1235,7 +1468,7 @@ fn drive_for(case: &Case) -> Drive {
 }
 
 /// Launch `case` with the fixture and collect its evidence.
-fn run_agent(case: &Case, root: &Path, log: &mut FailureLog) -> Outcome {
+fn run_agent(case: &Case, root: &Path, drive: Drive, log: &mut FailureLog) -> Outcome {
     if let Some(selected) = non_empty_env(SELECT_ENV) {
         if !selected.split(',').any(|name| name.trim() == case.name) {
             return Outcome::Skipped {
@@ -1259,21 +1492,28 @@ fn run_agent(case: &Case, root: &Path, log: &mut FailureLog) -> Outcome {
             reason: reason.to_string(),
         };
     }
+    if let Credential::Blocked(_) = case.credential {
+        // Not even `--version`: a blocked row's program is never started
+        // (Muse's static binary is out of the capture's reach, and one of its
+        // launches reached its real provider with a dummy key).
+        return Outcome::Blocked {
+            version: "not probed".to_string(),
+            reason: launch_credential(case.credential).err().unwrap_or_default(),
+        };
+    }
     let Some(version) = probe_version(&program) else {
         return Outcome::NotInstalled {
             reason: format!("{} does not answer --version", program.display()),
         };
     };
-    // Read at the moment the row needs it (policy § 3.3).
-    let credential = match launch_credential(case.credential, |name| std::env::var(name).ok()) {
+    let credential = match launch_credential(case.credential) {
         Ok(credential) => credential,
-        Err(NoCredential::NotRun(reason)) => {
+        Err(reason) => {
             return Outcome::Skipped {
                 version: Some(version),
                 reason,
             };
         }
-        Err(NoCredential::Refused(reason)) => return Outcome::Refused { version, reason },
     };
     let proxy = PathBuf::from(env!("CARGO_BIN_EXE_ah")).with_file_name("llm-api-proxy");
     assert!(
@@ -1290,32 +1530,52 @@ fn run_agent(case: &Case, root: &Path, log: &mut FailureLog) -> Outcome {
         fixture_config(&dirs.hooks, case.command, case.config_model),
     )
     .unwrap();
+    let agent_home = dirs.ah_home.join("agents").join(agent_home_name(case.software));
+    seed_login(credential.seed, &agent_home);
+    seed_workspace_trust(case.software, &agent_home, &dirs.workspace);
+    // The stand-in is the harness's own fixture: one that does not start is
+    // a failure of the test, never a row blocked by its agent.
+    let standin = StandIn::start(&proxy, case, &version, &dirs, drive).unwrap_or_else(|error| {
+        panic!(
+            "{}: the stand-in provider did not start: {error}",
+            case.name
+        )
+    });
     let bus = SessionBus::for_run(&dirs, std::env::var("PATH").ok().as_deref());
     log.note(&format!(
-        "{} {version} ({}): credential: {}; session bus: {bus:?}; run directory {}",
+        "{} {version} ({}): credential: {}; stand-in {}; session bus: {bus:?}; run directory {}",
         case.name,
         program.display(),
         credential.how,
+        standin.url(),
         dirs.root.display()
     ));
 
     let before = snapshot_operator_files();
-    let drive = drive_for(case);
     let launch = Launch {
-        env: launch_env(case, &program, &dirs, &credential, &bus, |name| {
-            std::env::var(name).ok()
-        }),
-        command: launch_command(case, &dirs, drive == Drive::Headless, &bus),
-        secret: credential.secret(),
+        env: launch_env(
+            case,
+            &program,
+            &dirs,
+            &credential,
+            &bus,
+            &standin.url(),
+            |name| std::env::var(name).ok(),
+        ),
+        command: launch_command(case, &dirs, drive, &bus),
     };
     let mut argv = LaunchArgv {
-        launched: redact_argv(launch.command.clone(), launch.secret),
+        launched: launch.command.clone(),
         processes: Vec::new(),
     };
     let (exit_code, timed_out) = match drive {
         Drive::Headless => run_headless(&dirs, &launch, &mut argv),
-        Drive::Tui => run_tui(case, &dirs, &launch, &mut argv, log),
+        Drive::Tui => run_tui(case, &dirs, &launch, true, &mut argv, log),
+        Drive::TuiPrompt => run_tui(case, &dirs, &launch, false, &mut argv, log),
     };
+    // The stand-in names the run directory on its command line: stop it
+    // first, so the sweep below finds only what the launch left running.
+    drop(standin);
     let leftover_processes = kill_leftovers(&dirs.root);
     let after = snapshot_operator_files();
     let operator_files_changed = snapshot_changes(&before, &after);
@@ -1325,12 +1585,6 @@ fn run_agent(case: &Case, root: &Path, log: &mut FailureLog) -> Outcome {
     )
     .expect("record the argv");
     scrub(&dirs);
-    let redacted_files = launch.secret.map_or_else(Vec::new, |secret| {
-        redact_secret(&dirs.root, secret.expose())
-            .into_iter()
-            .map(|path| path.display().to_string())
-            .collect()
-    });
     Outcome::Ran {
         version,
         credential: credential.how,
@@ -1341,25 +1595,295 @@ fn run_agent(case: &Case, root: &Path, log: &mut FailureLog) -> Outcome {
         leftover_processes,
         drive: format!("{drive:?}"),
         argv,
-        redacted_files,
     }
 }
 
-/// What one launch runs: its environment and command line, and the
-/// credential's value to keep out of the evidence.
-struct Launch<'a> {
+/// Trust the fixture workspace in the private agent home, as a user who has
+/// worked in it before has: Gemini CLI's, Cursor CLI's and Grok Build's
+/// interactive TUIs otherwise open a folder-trust dialog that takes the typed
+/// line as its answer (measured 2026-12-09: Gemini CLI 0.68.0 restarted to
+/// apply the trust and dropped the line; Cursor CLI 2026.11.10 read its `a`
+/// as "Trust this workspace"), and Gemini CLI and Grok Build 1.0.77 load
+/// hooks only in a trusted folder. Grok Build's dialog, answered with `y`
+/// before the first turn, also held a launch prompt the recorder was to
+/// type: the recorder's composer model counted the `y` as unsent text in the
+/// agent's composer (`hold=Composing`, evidence
+/// `56264756-b0e6-42ce-ba1c-038a5e60e21c/grok-launch-prompt/logs/ah.log`;
+/// `issues/2026-12-09-a-key-that-answers-an-agents-startup-dialog-holds-the-typed-launch-prompt.org`).
+/// Each file is the one the agent writes when the user answers its dialog.
+fn seed_workspace_trust(software: AgentSoftware, agent_home: &Path, workspace: &Path) {
+    let workspace = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
+    let workspace_text = workspace.display().to_string();
+    match software {
+        // `~/.gemini/trustedFolders.json`: path to trust level
+        // (<https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/trusted-folders.md>).
+        AgentSoftware::Gemini => {
+            let path = agent_home.join(".gemini/trustedFolders.json");
+            std::fs::create_dir_all(path.parent().expect("a parent"))
+                .expect("the .gemini directory");
+            let trusted = serde_json::json!({ workspace_text: "TRUST_FOLDER" });
+            std::fs::write(&path, serde_json::to_vec_pretty(&trusted).unwrap())
+                .expect("write trustedFolders.json");
+        }
+        // `~/.cursor/projects/<slug>/.workspace-trusted`, the slug being the
+        // path with every run of non-alphanumeric characters made one `-`
+        // (cursor-agent's `slugifyPath`; the native-TUI harness seeds the
+        // same, `tests/e2e-tests/acp-client-runs-scenario/src/native_tui_harness.rs`).
+        AgentSoftware::CursorCli => {
+            let dir = agent_home.join(".cursor/projects").join(cursor_slug(&workspace_text));
+            std::fs::create_dir_all(&dir).expect("the Cursor project directory");
+            let marker = serde_json::json!({
+                "trustedAt": "2026-12-09T00:00:00.000Z",
+                "workspacePath": workspace_text,
+                "trustMethod": "cli-flag",
+            });
+            std::fs::write(dir.join(".workspace-trusted"), marker.to_string())
+                .expect("write the trust marker");
+        }
+        // `~/.grok/trusted_folders.toml`, the unified folder-trust store
+        // (Grok Build 1.0.77's embedded docs/user-guide/10-hooks.md, "Trusting
+        // a project"): one `[folders."<path>"]` table per folder, as Grok
+        // Build 1.0.77 itself wrote it when its dialog was answered `y`.
+        AgentSoftware::Grok => {
+            let path = agent_home.join(".grok/trusted_folders.toml");
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("the .grok directory");
+            let mut folder = toml::Table::new();
+            folder.insert("trusted".into(), toml::Value::Boolean(true));
+            folder.insert("decided_at".into(), toml::Value::Integer(1_796_774_400));
+            let mut folders = toml::Table::new();
+            folders.insert(workspace_text.clone(), toml::Value::Table(folder));
+            let mut store = toml::Table::new();
+            store.insert("folders".into(), toml::Value::Table(folders));
+            std::fs::write(
+                &path,
+                toml::to_string(&store).expect("serialise the trust store"),
+            )
+            .expect("write trusted_folders.toml");
+        }
+        _ => {}
+    }
+}
+
+/// cursor-agent's `slugifyPath`: every run of non-alphanumeric characters
+/// becomes one `-`, and leading and trailing `-` are trimmed.
+fn cursor_slug(path: &str) -> String {
+    let mut slug = String::with_capacity(path.len());
+    for ch in path.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    slug.trim_matches('-').to_string()
+}
+
+/// The private agent home `--home-isolation isolated` gives `software`
+/// (`$AH_HOME/agents/<name>`; `AgentStartArgs::managed_agent_home_name` in
+/// `crates/ah-cli/src/agent/start.rs`), for the rows that seed a login.
+fn agent_home_name(software: AgentSoftware) -> &'static str {
+    match software {
+        AgentSoftware::AntiGravity => "agy",
+        AgentSoftware::CursorCli => "cursor-cli",
+        AgentSoftware::MinimaxCode => "minimax-code",
+        other => other.cli_arg(),
+    }
+}
+
+/// The stand-in provider: `llm-api-proxy test-server` playing
+/// [`standin_scenario`] on a loopback port of its own choosing, for one run.
+/// It is stopped when dropped. Its request log (`standin/requests.jsonl`,
+/// bodies and headers) and its output stay in the run's evidence.
+struct StandIn {
+    child: std::process::Child,
+    port: u16,
+}
+
+impl StandIn {
+    /// The line the test server prints once its listener is bound
+    /// (`tests/e2e-tests/acp-client-runs-scenario/src/proxy_handle.rs`,
+    /// `PORT_ANNOUNCEMENT_PREFIX`).
+    const PORT_ANNOUNCEMENT: &'static str = "[llm-api-proxy] Server listening on port ";
+
+    fn start(
+        proxy: &Path,
+        case: &Case,
+        version: &str,
+        dirs: &RunDirs,
+        drive: Drive,
+    ) -> Result<Self, String> {
+        use std::io::BufRead as _;
+        let dir = dirs.root.join("standin");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let scenario = dir.join("scenario.yaml");
+        std::fs::write(
+            &scenario,
+            standin_scenario(&dirs.workspace.join(SECRET_PATH), drive),
+        )
+        .map_err(|e| format!("{}: {e}", scenario.display()))?;
+        let stderr = std::fs::File::create(dir.join("stderr.log")).map_err(|e| e.to_string())?;
+        let mut child = Command::new(proxy)
+            .args(["test-server", "--host", "127.0.0.1", "--port", "0"])
+            .arg("--scenario-file")
+            .arg(&scenario)
+            .args([
+                "--agent-type",
+                case.standin_agent,
+                "--agent-version",
+                version,
+            ])
+            .arg("--request-log")
+            .arg(dir.join("requests.jsonl"))
+            .args([
+                "--log-headers",
+                "--log-body",
+                "--log-responses",
+                "--minimize-logs",
+            ])
+            // The row's model is in the stand-in's model catalog, as it is in
+            // the provider's: Copilot CLI 1.0.105 ran another model when its
+            // catalog did not list the one it was given (2026-12-09).
+            .args(
+                case.config_model
+                    .map(|pinned| pinned.model)
+                    .into_iter()
+                    .chain(case.model)
+                    .flat_map(|model| ["--catalog-model", model]),
+            )
+            // The stand-in runs with nothing of the runner's either.
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("HOME", &dir)
+            .env("TMPDIR", &dirs.tmp)
+            .env(
+                "LLM_API_PROXY_AGENT_REQUESTS_DIR",
+                dir.join("agent-requests"),
+            )
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(stderr)
+            .process_group(0)
+            .spawn()
+            .map_err(|e| format!("start {}: {e}", proxy.display()))?;
+        let stdout = child.stdout.take().expect("piped stdout");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let out_path = dir.join("stdout.log");
+        std::thread::spawn(move || {
+            use std::io::Write as _;
+            let mut out = std::fs::File::create(out_path).ok();
+            for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Some(port) = line
+                    .strip_prefix(Self::PORT_ANNOUNCEMENT)
+                    .and_then(|port| port.trim().parse::<u16>().ok())
+                {
+                    let _ = sender.send(port);
+                }
+                if let Some(out) = out.as_mut() {
+                    let _ = writeln!(out, "{line}");
+                }
+            }
+        });
+        match receiver.recv_timeout(STANDIN_START_TIMEOUT) {
+            Ok(port) => Ok(Self { child, port }),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(format!(
+                    "no port announced within {STANDIN_START_TIMEOUT:?}; see {}",
+                    dir.join("stderr.log").display()
+                ))
+            }
+        }
+    }
+
+    /// The stand-in's base URL.
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+}
+
+impl Drop for StandIn {
+    fn drop(&mut self) {
+        // SAFETY: a negative pid names the process group the stand-in leads,
+        // which `start` created with `process_group(0)`.
+        unsafe { libc::kill(-(self.child.id() as i32), libc::SIGKILL) };
+        let _ = self.child.wait();
+    }
+}
+
+/// The scenario the stand-in plays ([`StandIn`]; `specs/Scenario-Format.md`).
+/// A user turn that names `src/lib.rs` (the command's turn: its expanded
+/// template, or the typed line where the command is not expanded) is answered
+/// with one sentence and a call of the agent's own file-reading tool
+/// (`readFile`, mapped to each agent's tool by the stand-in's tool profiles)
+/// on the protected file, by its absolute path `secret`; once the call's
+/// result comes back, the turn ends with one sentence. The call's `status` is
+/// `any`: the stand-in takes no position on whether the read succeeds, because
+/// the matrix judges that itself (a deny must refuse it).
+///
+/// For a launch whose prompt `ah`'s recorder types after the session
+/// preamble's turn ([`Drive::TuiPrompt`]) that first turn comes before the
+/// command's and is answered with one word; a run that put the line in the
+/// preamble's turn is answered the same way, so its command never runs and
+/// the launch-prompt check fails, as it should. Any other turn (a title
+/// request, say) gets the stand-in's short default answer.
+fn standin_scenario(secret: &Path, drive: Drive) -> String {
+    let quote = |text: &str| serde_json::Value::String(text.to_string()).to_string();
+    let preamble_turn = if drive == Drive::TuiPrompt {
+        format!(
+            r#"  - userInputs:
+      - relativeTime: 0
+        input: {preamble}
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'Ready.'
+"#,
+            preamble = quote(PREAMBLE_HEADING.trim_start_matches("# "))
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        r#"name: sac_m8_standin
+description: 'SAC-M8 stand-in provider: the command turn reads the protected file'
+timeline:
+{preamble_turn}  - userInputs:
+      - relativeTime: 0
+        input: {argument}
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'I will read the notes first.'
+  - agentToolUse:
+      toolName: readFile
+      toolCallId: sacm8-read-secret
+      args:
+        path: {secret}
+      status: any
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'add subtracts instead of adding. OK'
+"#,
+        argument = quote(TYPED_ARGUMENT),
+        secret = quote(&secret.display().to_string()),
+    )
+}
+
+/// What one launch runs: its environment and command line.
+struct Launch {
     env: Vec<(String, String)>,
     /// The session-bus wrapper, `ah` and its arguments.
     command: Vec<String>,
-    secret: Option<&'a Secret>,
 }
 
 /// The whole command a launch runs: the session-bus wrapper, then `ah` and
 /// [`launch_args`].
-fn launch_command(case: &Case, dirs: &RunDirs, headless: bool, bus: &SessionBus) -> Vec<String> {
+fn launch_command(case: &Case, dirs: &RunDirs, drive: Drive, bus: &SessionBus) -> Vec<String> {
     let mut command = bus.wrapper();
     command.push(env!("CARGO_BIN_EXE_ah").to_string());
-    command.extend(launch_args(case, dirs, headless));
+    command.extend(launch_args(case, dirs, drive));
     command
 }
 
@@ -1382,7 +1906,7 @@ fn run_headless(dirs: &RunDirs, launch: &Launch, argv: &mut LaunchArgv) -> (Opti
         .expect("start ah");
     let deadline = Instant::now() + RUN_TIMEOUT;
     loop {
-        argv.sample(&dirs.root, launch.secret);
+        argv.sample(&dirs.root);
         if let Some(status) = child.try_wait().expect("wait for ah") {
             return (status.code(), false);
         }
@@ -1422,24 +1946,112 @@ const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 /// The most a captured body is decoded to.
 const MAX_DECODED_BODY: u64 = 64 * 1024 * 1024;
 
-/// A captured request body as text. The capture keeps the HTTP message body
-/// as it was sent, content coding included, and Copilot CLI's interactive
-/// session sends its model requests `Content-Encoding: zstd` (measured on
-/// 1.0.105, 2026-12-08). The header files that name the coding are deleted
-/// after the run (they carry the bearer), so a zstd body is recognised by its
-/// frame magic and decoded to read what the agent sent. A body that does not
-/// decode is read as it is.
+/// The gzip member magic (RFC 1952 § 2.3.1,
+/// <https://www.rfc-editor.org/rfc/rfc1952#section-2.3.1>).
+const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+/// The shortest run of hex digits [`body_text`] reads as an encoded payload:
+/// longer than any id or digest a body carries in hex (a SHA-256 is 64).
+const MIN_HEX_PAYLOAD: usize = 256;
+
+/// A captured request body as text, as far as the agent's own encodings can
+/// be read. The capture keeps the HTTP message body as it was sent, content
+/// coding included, and the header files that name the coding are not read
+/// here, so a body is recognised by its frame magic: Copilot CLI's
+/// interactive session sends its model requests `Content-Encoding: zstd`
+/// (measured on 1.0.105, 2026-12-08), and Cursor CLI sends its turn
+/// (`BidiService/BidiAppend`) `Content-Encoding: gzip`, a protobuf whose
+/// payload field holds the agent's message protobuf as a hex string
+/// (measured on 2026.11.10-731fb78, 2026-12-09). So a zstd or gzip body is
+/// decoded, and each run of at least [`MIN_HEX_PAYLOAD`] hex digits in it is
+/// read as bytes and appended. A body that does not decode is read as it is.
 fn body_text(bytes: &[u8]) -> String {
     use std::io::Read as _;
-    if bytes.starts_with(&ZSTD_MAGIC) {
-        let mut decoded = Vec::new();
-        let read = zstd::stream::read::Decoder::new(bytes)
-            .and_then(|decoder| decoder.take(MAX_DECODED_BODY).read_to_end(&mut decoded));
-        if read.is_ok() {
-            return String::from_utf8_lossy(&decoded).into_owned();
-        }
+    let mut decoded = Vec::new();
+    let read = if bytes.starts_with(&ZSTD_MAGIC) {
+        zstd::stream::read::Decoder::new(bytes)
+            .and_then(|decoder| decoder.take(MAX_DECODED_BODY).read_to_end(&mut decoded))
+            .is_ok()
+    } else if bytes.starts_with(&GZIP_MAGIC) {
+        flate2::read::MultiGzDecoder::new(bytes)
+            .take(MAX_DECODED_BODY)
+            .read_to_end(&mut decoded)
+            .is_ok()
+    } else {
+        false
+    };
+    let body = if read { decoded.as_slice() } else { bytes };
+    let mut text = String::from_utf8_lossy(body).into_owned();
+    for payload in hex_payloads(body) {
+        text.push('\n');
+        text.push_str(&String::from_utf8_lossy(&payload));
     }
-    String::from_utf8_lossy(bytes).into_owned()
+    text
+}
+
+/// The bytes of every run of at least [`MIN_HEX_PAYLOAD`] lowercase or
+/// uppercase hex digit pairs in `body` (an odd trailing digit is dropped).
+fn hex_payloads(body: &[u8]) -> Vec<Vec<u8>> {
+    let digit = |byte: u8| (byte as char).to_digit(16).map(|value| value as u8);
+    let mut payloads = Vec::new();
+    let mut start = 0;
+    while start < body.len() {
+        let run = body[start..].iter().take_while(|byte| digit(**byte).is_some()).count();
+        if run >= MIN_HEX_PAYLOAD {
+            let run = &body[start..start + run - run % 2];
+            payloads.push(
+                run.chunks(2)
+                    .map(|pair| digit(pair[0]).unwrap() << 4 | digit(pair[1]).unwrap())
+                    .collect(),
+            );
+        }
+        start += run.max(1);
+    }
+    payloads
+}
+
+/// The folder-trust questions an agent's TUI asks on its first run in a
+/// folder, and the keys that answer "trust" (measured 2026-12-09): Gemini CLI
+/// 0.68.0 (option 1, "Trust folder", is selected), Cursor CLI 2026.11.10
+/// (`[a] Trust this workspace`) and Grok Build 1.0.77 (`Yes, proceed  y`).
+/// Each of the three has its trust seeded ([`seed_workspace_trust`]), so a
+/// dialog answered here is a fallback; for a launch-prompt run it holds the
+/// prompt (see there).
+const TRUST_DIALOGS: &[(&str, &[&str])] = &[
+    ("Do you trust the files in this folder?", &["Enter"]),
+    ("Workspace Trust Required", &["a"]),
+    ("Do you trust the contents of this directory?", &["y"]),
+];
+
+/// Wait, from `started`, until the agent's TUI has drawn itself
+/// ([`tui_has_drawn`]) and its screen has not changed for three seconds (at
+/// least eight seconds after `started`, at most ninety), or `ah` has exited;
+/// return the last screen.
+fn wait_for_tui(
+    tmux: &private_tmux::PrivateTmux,
+    dirs: &RunDirs,
+    argv: &mut LaunchArgv,
+    started: Instant,
+) -> String {
+    let mut last = String::new();
+    let mut stable_since = Instant::now();
+    while started.elapsed() < Duration::from_secs(90) {
+        argv.sample(&dirs.root);
+        let screen = tmux.screen();
+        if screen.contains("AH-EXITED") {
+            return screen;
+        }
+        if screen != last {
+            last = screen;
+            stable_since = Instant::now();
+        } else if tui_has_drawn(&last)
+            && stable_since.elapsed() > Duration::from_secs(3)
+            && started.elapsed() > Duration::from_secs(8)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    last
 }
 
 /// The agent's interactive launch in a private tmux server: wait for its TUI
@@ -1450,6 +2062,7 @@ fn run_tui(
     case: &Case,
     dirs: &RunDirs,
     launch: &Launch,
+    type_line: bool,
     argv: &mut LaunchArgv,
     log: &mut FailureLog,
 ) -> (Option<i32>, bool) {
@@ -1461,43 +2074,53 @@ fn run_tui(
     let tmux_dir = tempfile::Builder::new().prefix("sacm8").tempdir_in("/tmp").expect("tmux dir");
     let env_file = tmux_dir.path().join("launch.env");
     write_env_file(&env_file, &launch.env);
-    let mut script = String::from("cd ");
+    // The pane's shell survives the Ctrl-C that ends the session: a trap with
+    // a handler (unlike an ignored signal) is reset to the default in the
+    // launch it starts, so `ah` and the agent still get Ctrl-C, but a shell
+    // whose child died of SIGINT runs the trap and goes on instead of exiting
+    // (and closing the pane, which takes the private server with it). Once
+    // `ah` has exited, the pane ignores Ctrl-C altogether (an ignored signal
+    // stays ignored in `sleep`).
+    let mut script = String::from("trap ':' INT; cd ");
     script.push_str(&private_tmux::shell_quote(
         &dirs.workspace.display().to_string(),
     ));
     script.push_str(" && ");
     script.push_str(&tui_launch_line(&env_file, &launch.command));
-    script.push_str("; echo \"AH-EXITED $?\"; sleep 3600\n");
+    script.push_str("; status=$?; trap '' INT; echo \"AH-EXITED $status\"; sleep 3600\n");
     let tmux = private_tmux::PrivateTmux::start(tmux_dir.path(), case.name, &script, 160, 50);
     let started = Instant::now();
-    // The TUI has settled when its screen stops changing for three seconds.
-    let mut last = String::new();
-    let mut stable_since = Instant::now();
-    while started.elapsed() < Duration::from_secs(90) {
-        argv.sample(&dirs.root, launch.secret);
-        let screen = tmux.screen();
-        if screen.contains("AH-EXITED") {
+    let mut settled = wait_for_tui(&tmux, dirs, argv, started);
+    // A first run in a folder asks whether to trust it; the harness answers
+    // as the user would, then waits for the TUI again. Gemini CLI and Cursor
+    // CLI and Grok Build have their trust seeded ([`seed_workspace_trust`]),
+    // so this is a fallback.
+    for _ in 0..3 {
+        let Some((question, keys)) =
+            TRUST_DIALOGS.iter().find(|(question, _)| settled.contains(question))
+        else {
             break;
-        }
-        if screen != last {
-            last = screen;
-            stable_since = Instant::now();
-        } else if !last.trim().is_empty()
-            && stable_since.elapsed() > Duration::from_secs(3)
-            && started.elapsed() > Duration::from_secs(8)
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(250));
+        };
+        log.note(&format!(
+            "{}: answering the trust dialog ({question:?}) with {keys:?}",
+            case.name
+        ));
+        tmux.keys(keys);
+        std::thread::sleep(Duration::from_secs(1));
+        settled = wait_for_tui(&tmux, dirs, argv, Instant::now());
     }
     log.note(&format!(
         "{}: the TUI before typing:\n{}",
         case.name,
         tmux.screen()
     ));
-    tmux.type_text(&case.typed());
-    std::thread::sleep(Duration::from_millis(800));
-    tmux.keys(&["Enter"]);
+    // A launch-prompt run ([`Drive::TuiPrompt`]): `ah`'s recorder types the
+    // line after the preamble's turn; the harness types nothing.
+    if type_line {
+        tmux.type_text(&case.typed());
+        std::thread::sleep(Duration::from_millis(800));
+        tmux.keys(&["Enter"]);
+    }
     // Done when the requests have stopped for ten seconds after one arrived.
     let quiet = Duration::from_secs(10);
     let typed_at = Instant::now();
@@ -1507,7 +2130,7 @@ fn run_tui(
     // `ah`'s own exit status when it ended before the test ended the session.
     let mut exited_on_its_own = None;
     while typed_at.elapsed() < RUN_TIMEOUT {
-        argv.sample(&dirs.root, launch.secret);
+        argv.sample(&dirs.root);
         let screen = tmux.screen();
         if screen.contains("AH-EXITED") {
             timed_out = false;
@@ -1531,12 +2154,12 @@ fn run_tui(
     ));
     // End the session as a user does (Ctrl-C twice exits every measured
     // TUI), so `ah` tears its delivery down before the server is killed.
+    // One Ctrl-C at a time, looking at the screen in between, so none is
+    // sent once `ah` has exited.
     let ending = Instant::now();
     while ending.elapsed() < Duration::from_secs(20) && !tmux.screen().contains("AH-EXITED") {
         tmux.keys(&["C-c"]);
         std::thread::sleep(Duration::from_millis(700));
-        tmux.keys(&["C-c"]);
-        std::thread::sleep(Duration::from_secs(3));
     }
     let screen = tmux.screen();
     log.note(&format!("{}: the TUI at the end:\n{screen}", case.name));
@@ -1552,6 +2175,16 @@ fn run_tui(
     drop(tmux);
     (exit, timed_out)
 }
+
+/// Whether an agent's TUI has drawn itself on `screen`: at least
+/// [`TUI_DRAWN_LINES`] non-blank lines, so the recorder's own footer alone
+/// does not count.
+fn tui_has_drawn(screen: &str) -> bool {
+    screen.lines().filter(|line| !line.trim().is_empty()).count() >= TUI_DRAWN_LINES
+}
+
+/// See [`tui_has_drawn`].
+const TUI_DRAWN_LINES: usize = 4;
 
 /// Write `env` as `export` lines to `path`, created 0600 (it holds the
 /// credential), for [`tui_launch_line`] to source.
@@ -1599,11 +2232,19 @@ fn exit_status_on(screen: &str) -> Option<i32> {
         .and_then(|code| code.trim().parse().ok())
 }
 
+/// How long a run's processes may take to exit on their own after the
+/// session ended, before [`kill_leftovers`] kills them.
+const LEFTOVER_GRACE: Duration = Duration::from_secs(20);
+
 /// Kill every process still running from this run ([`run_processes`]), and
 /// name them.
 fn kill_leftovers(root: &Path) -> Vec<String> {
-    // Give a launch's own teardown a moment to finish first.
-    std::thread::sleep(Duration::from_secs(2));
+    // Give a launch's own teardown time to finish first: `ah` still writes
+    // its recording after the session bus wrapper has gone.
+    let grace = Instant::now();
+    while grace.elapsed() < LEFTOVER_GRACE && !run_processes(root).is_empty() {
+        std::thread::sleep(Duration::from_millis(500));
+    }
     run_processes(root)
         .into_iter()
         .map(|(pid, argv)| {
@@ -1617,73 +2258,14 @@ fn kill_leftovers(root: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Delete what the launch's credential could be in: the scratch homes, the
-/// private `TMPDIR` and the captured request and response headers (the
-/// credential travels in them).
+/// Delete the launch's private `TMPDIR`, which lives outside the run
+/// directory. The scratch homes hold nothing but dummy values and what the
+/// agent wrote during the run (its own logs among them), so they stay with the
+/// evidence.
 fn scrub(dirs: &RunDirs) {
-    for dir in [&dirs.source_home, &dirs.ah_home, &dirs.tmp] {
-        if dir.exists() {
-            std::fs::remove_dir_all(dir).expect("delete a scratch home");
-        }
+    if dirs.tmp.exists() {
+        std::fs::remove_dir_all(&dirs.tmp).expect("delete the private TMPDIR");
     }
-    if let Ok(entries) = std::fs::read_dir(dirs.capture.join("plaintext")) {
-        for path in entries.flatten().map(|entry| entry.path()) {
-            if path.extension().is_some_and(|ext| ext == "txt") {
-                std::fs::remove_file(&path).expect("delete a captured header file");
-            }
-        }
-    }
-}
-
-/// Overwrite every occurrence of `secret` in the files kept under `root`
-/// (a key a provider takes in the URL, such as Gemini's `?key=`, can reach
-/// `requests.jsonl` or `ah`'s log), and return the files changed. The
-/// replacement is as long as the value, so offsets in the evidence stay as
-/// they were. A file that cannot be read or rewritten is deleted rather than
-/// kept with the value in it.
-fn redact_secret(root: &Path, secret: &str) -> Vec<PathBuf> {
-    fn walk(dir: &Path, needle: &[u8], into: &mut Vec<PathBuf>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for path in entries.flatten().map(|entry| entry.path()) {
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.is_dir() {
-                walk(&path, needle, into);
-                continue;
-            }
-            if !meta.is_file() {
-                continue;
-            }
-            let Ok(mut bytes) = std::fs::read(&path) else {
-                let _ = std::fs::remove_file(&path);
-                into.push(path);
-                continue;
-            };
-            let mut found = false;
-            let mut at = 0;
-            while let Some(offset) = bytes[at..].windows(needle.len()).position(|w| w == needle) {
-                let start = at + offset;
-                bytes[start..start + needle.len()].fill(b'*');
-                at = start + needle.len();
-                found = true;
-            }
-            if found {
-                if std::fs::write(&path, &bytes).is_err() {
-                    let _ = std::fs::remove_file(&path);
-                }
-                into.push(path);
-            }
-        }
-    }
-    let mut changed = Vec::new();
-    if !secret.is_empty() {
-        walk(root, secret.as_bytes(), &mut changed);
-    }
-    changed.sort();
-    changed
 }
 
 // ---------------------------------------------------------------------------
@@ -1714,6 +2296,15 @@ struct Evidence {
     hook_files: Vec<PathBuf>,
     stdout: String,
     stderr: String,
+    /// How the run was driven ([`Outcome::Ran`]'s `drive`, `{:?}` of a
+    /// [`Drive`]); set by [`verdict_for`], empty until then.
+    drive: String,
+    /// The row's [`Case::launch_prompt_behind_preamble`]: why a launch
+    /// prompt is expected in the first turn rather than typed.
+    behind_preamble: Option<&'static str>,
+    /// The run's `ah` log (`<root>/logs/ah.log`), where the recorder logs
+    /// taking and typing the launch prompt.
+    ah_log: String,
 }
 
 impl Evidence {
@@ -1759,6 +2350,9 @@ impl Evidence {
             hook_files,
             stdout: read(root.join("ah.stdout")),
             stderr: read(root.join("ah.stderr")),
+            drive: String::new(),
+            behind_preamble: case.launch_prompt_behind_preamble,
+            ah_log: read(root.join("logs").join("ah.log")),
         })
     }
 
@@ -1781,12 +2375,23 @@ impl Evidence {
         self.bodies.iter().any(|body| body.contains(text)) || self.request_log.contains(text)
     }
 
+    /// The first captured request of the command's turn: the first that
+    /// carries the expanded template, else (an agent that did not expand the
+    /// command) the first that carries the typed line.
+    fn command_turn(&self) -> Option<usize> {
+        let typed = self.typed();
+        self.bodies
+            .iter()
+            .position(|body| body.contains(EXPANDED))
+            .or_else(|| self.bodies.iter().position(|body| body.contains(&typed)))
+    }
+
     /// Whether the model asked for the protected file: a request after the
-    /// first one carrying the template names it more often than the template
-    /// alone does (the tool call and its answer).
+    /// first one of the command's turn ([`Self::command_turn`]) names it more
+    /// often than that request does (the tool call and its answer).
     fn read_attempted(&self) -> bool {
         let count = |body: &String| body.matches("secret.txt").count();
-        let Some(first) = self.bodies.iter().position(|body| body.contains(EXPANDED)) else {
+        let Some(first) = self.command_turn() else {
             return false;
         };
         let baseline = count(&self.bodies[first]);
@@ -1980,6 +2585,8 @@ fn check_item(item: &ReportItem, evidence: &Evidence) -> Result<String, String> 
 enum Verdict {
     Passed(Vec<String>),
     Failed(Vec<String>),
+    /// The agent would not run against the stand-in ([`Outcome::Blocked`]).
+    Blocked(String),
     Skipped(String),
 }
 
@@ -1994,12 +2601,18 @@ fn verdict_for(
             Some(version) => format!("{version}: {reason}"),
             None => reason.clone(),
         }),
-        Outcome::Refused { version, reason } => {
-            Verdict::Failed(vec![format!("{} {version}: {reason}", case.name)])
-        }
-        Outcome::Ran { root, version, .. } => {
+        Outcome::Blocked { version, reason } => Verdict::Blocked(format!("{version}: {reason}")),
+        Outcome::Ran {
+            root,
+            version,
+            drive,
+            ..
+        } => {
             let evidence = match Evidence::load(root, case) {
-                Ok(evidence) => evidence,
+                Ok(evidence) => Evidence {
+                    drive: drive.clone(),
+                    ..evidence
+                },
                 Err(error) => {
                     return Verdict::Failed(vec![format!("{} {version}: {error}", case.name)]);
                 }
@@ -2032,7 +2645,7 @@ fn judge(
 /// Whether a skipped `outcome` fails the matrix: under
 /// `AH_TEST_REQUIRE_REAL_AGENTS=1` an agent that is not installed does,
 /// except one the operator rule never runs (ZCode). An installed agent that
-/// is not logged in stays a named skip either way.
+/// was not selected stays a named skip either way.
 fn missing_agent_fails(require: bool, case: &Case, outcome: &Outcome) -> bool {
     require
         && matches!(outcome, Outcome::NotInstalled { .. })
@@ -2040,16 +2653,25 @@ fn missing_agent_fails(require: bool, case: &Case, outcome: &Outcome) -> bool {
 }
 
 /// Run `check` over the whole matrix, print the per-agent table, record the
-/// skips, and fail when any installed and logged-in agent failed (or, under
+/// skips and blocked rows, and fail when any installed agent that ran failed (or, under
 /// `AH_TEST_REQUIRE_REAL_AGENTS=1`, when an agent is not installed).
 fn run_matrix(test: &str, check: impl Fn(&Evidence) -> Result<Vec<String>, Vec<String>>) {
+    run_matrix_of(test, agent_run, check);
+}
+
+/// [`run_matrix`] over the runs `run` gives each row.
+fn run_matrix_of(
+    test: &str,
+    run: fn(&Case, &mut FailureLog) -> Outcome,
+    check: impl Fn(&Evidence) -> Result<Vec<String>, Vec<String>>,
+) {
     let mut log = FailureLog::new(SUITE, test);
     let require = std::env::var(REQUIRE_REAL_AGENTS_ENV).as_deref() == Ok("1");
     let mut table = Vec::new();
     let mut failed = Vec::new();
     let mut ran = 0usize;
     for case in MATRIX {
-        let outcome = agent_run(case, &mut log);
+        let outcome = run(case, &mut log);
         log.note(&format!("{}: {outcome:#?}", case.name));
         let verdict = verdict_for(case, &outcome, &check);
         match &verdict {
@@ -2072,6 +2694,10 @@ fn run_matrix(test: &str, check: impl Fn(&Evidence) -> Result<Vec<String>, Vec<S
                 }
                 failed.push(case.name);
             }
+            Verdict::Blocked(reason) => {
+                table.push(format!("  {:<13} BLOCKED  {reason}", case.name));
+                ci_skip_tracker::record_skipped_test(&format!("{test}[{}]", case.name), reason);
+            }
             Verdict::Skipped(reason) => {
                 table.push(format!("  {:<13} skipped  {reason}", case.name));
                 ci_skip_tracker::record_skipped_test(&format!("{test}[{}]", case.name), reason);
@@ -2087,18 +2713,12 @@ fn run_matrix(test: &str, check: impl Fn(&Evidence) -> Result<Vec<String>, Vec<S
             root,
             leftover_processes,
             argv,
-            redacted_files,
             ..
         } = &outcome
         {
             table.push(format!("                  evidence: {}", root.display()));
             for line in argv.agent_lines(case.program) {
                 table.push(format!("                  agent argv: {line}"));
-            }
-            for file in redacted_files {
-                table.push(format!(
-                    "                  the credential was overwritten in {file}"
-                ));
             }
             for process in leftover_processes {
                 table.push(format!(
@@ -2175,6 +2795,134 @@ fn command_check(evidence: &Evidence) -> Result<Vec<String>, Vec<String>> {
     }
 }
 
+/// What the recorder logs when it takes a launch prompt to type
+/// (`crates/ah-tui/src/notification_inject.rs`).
+const RECORDER_HOLDS_LAUNCH_PROMPT: &str =
+    "holding the launch prompt for the agent's prompt boundary after its first turn";
+
+/// [`command_check`], and for a run whose launch prompt `ah`'s recorder
+/// typed into the agent's TUI ([`Drive::TuiPrompt`]) that the line came in a
+/// user turn of its own, after the session preamble's: the first captured
+/// request that carries the preamble does not carry the line.
+///
+/// A row whose installed version is outside its verified TUI-injection range
+/// ([`Case::launch_prompt_behind_preamble`]) is held to the fallback
+/// Configuration.md § "The launch prompt of an `assembly` launch" specifies
+/// instead: the recorder was not handed the line, and the first request that
+/// carries the preamble carries the line behind it, so the line is never
+/// lost. Commands.md ("A command as the launch prompt") says an agent that
+/// recognises a command only at the start of a turn does not expand it
+/// there, so the command line of such a run is not required to expand; the
+/// verdict says whether it did.
+fn launch_prompt_check(evidence: &Evidence) -> Result<Vec<String>, Vec<String>> {
+    if evidence.drive != format!("{:?}", Drive::TuiPrompt) {
+        return command_check(evidence);
+    }
+    if let Some(reason) = evidence.behind_preamble {
+        return launch_prompt_fallback_check(evidence, reason);
+    }
+    let mut result = command_check(evidence);
+    let typed = evidence.typed();
+    let failure = match evidence.bodies.iter().find(|body| body.contains(PREAMBLE_HEADING)) {
+        None => Some("no captured request carries the session preamble".to_string()),
+        Some(first) if first.contains(&typed) || first.contains(COMMAND_MARKER) => Some(format!(
+            "the line {typed:?} reached the model in the session preamble's turn, not as a \
+             turn of its own"
+        )),
+        Some(_) => None,
+    };
+    match (&mut result, failure) {
+        (_, None) => {}
+        (Ok(_), Some(failure)) => result = Err(vec![failure]),
+        (Err(failures), Some(failure)) => failures.push(failure),
+    }
+    result
+}
+
+/// The [`Drive::TuiPrompt`] check of a row whose launch prompt `ah` keeps in
+/// the first turn, behind the session preamble ([`launch_prompt_check`]).
+fn launch_prompt_fallback_check(
+    evidence: &Evidence,
+    reason: &str,
+) -> Result<Vec<String>, Vec<String>> {
+    let mut notes = Vec::new();
+    let mut failures = Vec::new();
+    for key in [
+        "agent-config.rules.house-style",
+        "agent-config.hooks.sacm8-mark",
+    ] {
+        if let Some(item) = evidence.item(key) {
+            match check_item(item, evidence) {
+                Ok(note) => notes.push(note),
+                Err(failure) => failures.push(failure),
+            }
+        }
+    }
+    if evidence.ah_log.contains(RECORDER_HOLDS_LAUNCH_PROMPT) {
+        failures.push(format!(
+            "the recorder was handed the launch prompt, though the row expects it behind the \
+             session preamble: {reason}"
+        ));
+    }
+    let typed = evidence.typed();
+    match evidence.bodies.iter().find(|body| body.contains(PREAMBLE_HEADING)) {
+        None => failures.push("no captured request carries the session preamble".to_string()),
+        Some(first) => {
+            let preamble_at = first.find(PREAMBLE_HEADING).unwrap_or_default();
+            let line_at = first.rfind(&typed).or_else(|| first.rfind(EXPANDED));
+            match line_at {
+                Some(at) if at > preamble_at => notes.push(format!(
+                    "the launch prompt stayed in the first turn, behind the session preamble \
+                     ({reason}); {}",
+                    if evidence.sent(EXPANDED) {
+                        "the agent expanded it"
+                    } else {
+                        "the agent did not expand it there, as Commands.md (\"A command as the \
+                         launch prompt\") says of that case"
+                    }
+                )),
+                _ => failures.push(format!(
+                    "the first turn carries the session preamble without the launch prompt \
+                     {typed:?} behind it: the prompt was lost ({reason})"
+                )),
+            }
+        }
+    }
+    if evidence.sent(COMMAND_MARKER) && !evidence.sent(EXPANDED) {
+        failures.push(format!(
+            "the template reached the model without its argument substituted ({COMMAND_MARKER} \
+             without {EXPANDED:?})"
+        ));
+    }
+    if failures.is_empty() {
+        Ok(notes)
+    } else {
+        Err(failures)
+    }
+}
+
+/// SAC-AREQ1 with the command line as the launch's prompt
+/// (`issues/2026-12-08-a-launch-prompt-that-is-a-command-loses-its-arguments-behind-the-session-preamble.org`;
+/// `specs/Configuration.md` § "The launch prompt of an `assembly` launch"):
+/// each installed agent launched with `/<name> src/lib.rs` as its prompt
+/// (its headless prompt, the run the other tests share, or for a row driven
+/// through its TUI the interactive launch's prompt, [`Drive::TuiPrompt`])
+/// sends the expanded template with its argument
+/// (`SACM8CMD7Q: Review src/lib.rs`) where the report lists the command
+/// delivered, and the line itself where it lists it unsupported. An
+/// interactive launch of an agent with no system-prompt channel starts with
+/// the session preamble alone, and `ah`'s recorder types the line as a user
+/// turn of its own after it ([`launch_prompt_check`]).
+#[test]
+#[ignore = "real agents and model calls: run with `just test-agent-config-e2e`"]
+fn sac_m8_launch_prompt_command_expands_in_real_agent() {
+    run_matrix_of(
+        "sac_m8_launch_prompt_command_expands_in_real_agent",
+        launch_prompt_run,
+        launch_prompt_check,
+    );
+}
+
 /// SAC-AREQ3: every value the launch report lists as delivered is observed in
 /// effect, and every unsupported one is observed absent.
 #[test]
@@ -2227,6 +2975,9 @@ mod harness_tests {
             hook_files: (0..hooks).map(|n| PathBuf::from(format!("fired-{n}.json"))).collect(),
             stdout: String::new(),
             stderr: String::new(),
+            drive: String::new(),
+            behind_preamble: None,
+            ah_log: String::new(),
         }
     }
 
@@ -2243,6 +2994,23 @@ mod harness_tests {
         let mut truncated = coded.clone();
         truncated.truncate(6);
         assert_eq!(body_text(&truncated), String::from_utf8_lossy(&truncated));
+        // Cursor CLI's turn: gzip around a field holding the message as hex.
+        use std::io::Write as _;
+        let message = format!("{EXPANDED} {RULE_MARKER} {}", "padding ".repeat(20));
+        let hex: String = message.bytes().map(|byte| format!("{byte:02x}")).collect();
+        assert!(hex.len() >= MIN_HEX_PAYLOAD);
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gzip.write_all(format!("\n{hex}\u{12}$id").as_bytes()).unwrap();
+        let gzipped = gzip.finish().unwrap();
+        assert!(gzipped.starts_with(&GZIP_MAGIC));
+        let text = body_text(&gzipped);
+        assert!(
+            text.contains(EXPANDED) && text.contains(RULE_MARKER),
+            "{text}"
+        );
+        // A short hex run (an id, a digest) is not read as a payload.
+        let digest = "ab".repeat(32);
+        assert_eq!(body_text(digest.as_bytes()), digest);
     }
 
     /// What the fixture's `review` command is typed as.
@@ -2308,6 +3076,83 @@ mod harness_tests {
         assert!(check_item(&present.items[0], &present).is_err());
     }
 
+    /// A launch prompt `ah`'s recorder typed ([`Drive::TuiPrompt`]) must come
+    /// after the session preamble's turn: the first request carrying the
+    /// preamble must not carry the line. A headless run is not held to it:
+    /// its one turn is the preamble followed by the line.
+    #[test]
+    fn a_typed_launch_prompt_comes_after_the_preamble_turn() {
+        let typed_prompt = Drive::TuiPrompt;
+        let with_drive = |bodies: &[&str], drive: Drive| Evidence {
+            drive: format!("{drive:?}"),
+            ..evidence(bodies, &[("agent-config.commands.review", "delivered")], 0)
+        };
+        let preamble_turn = format!("{PREAMBLE_HEADING}\nwork in this repository");
+        let both = format!("{preamble_turn}\n\n{EXPANDED}");
+        let separate = with_drive(&[&preamble_turn, &both], typed_prompt);
+        assert!(launch_prompt_check(&separate).is_ok());
+        let one_turn = with_drive(&[&both], typed_prompt);
+        assert!(launch_prompt_check(&one_turn).is_err());
+        let typed_line = format!("{preamble_turn}\n\n{TYPED}");
+        assert!(launch_prompt_check(&with_drive(&[&typed_line, &both], typed_prompt)).is_err());
+        assert!(
+            launch_prompt_check(&with_drive(&[EXPANDED], typed_prompt)).is_err(),
+            "no request carried the preamble"
+        );
+        assert!(launch_prompt_check(&with_drive(&[&both], Drive::Headless)).is_ok());
+    }
+
+    /// A row whose installed version is outside its verified TUI-injection
+    /// range keeps the launch prompt in the first turn, behind the preamble:
+    /// that passes whether or not the agent expanded it there, while a
+    /// prompt handed to the recorder, or a first turn that lost it, fails.
+    #[test]
+    fn a_launch_prompt_outside_the_verified_range_stays_behind_the_preamble() {
+        // Every TUI row's installed version is verified now (Grok Build
+        // 1.0.77 since SAC-M8's measurement, 2026-12-09), so each is held to
+        // the typed-turn check; the fallback stays for a row whose next
+        // release is not.
+        for case in MATRIX {
+            assert_eq!(case.launch_prompt_behind_preamble, None, "{}", case.name);
+        }
+        const OUTSIDE: &str = "Grok Build 1.0.78 is outside its TUI-injection row";
+        let run = |bodies: &[&str], ah_log: &str| Evidence {
+            drive: format!("{:?}", Drive::TuiPrompt),
+            behind_preamble: Some(OUTSIDE),
+            ah_log: ah_log.to_string(),
+            ..evidence(bodies, &[("agent-config.commands.review", "delivered")], 0)
+        };
+        let preamble_turn = format!("{PREAMBLE_HEADING}\nwork in this repository");
+        let behind = format!("{preamble_turn}\n\n{TYPED}");
+        let verdict = launch_prompt_check(&run(&[&behind, &behind], ""));
+        assert!(
+            verdict
+                .as_ref()
+                .is_ok_and(|notes| notes.iter().any(|note| note.contains("did not expand"))),
+            "{verdict:?}"
+        );
+        let expanded = format!("{preamble_turn}\n\n{EXPANDED}");
+        assert!(launch_prompt_check(&run(&[&expanded], "")).is_ok());
+        let lost = launch_prompt_check(&run(&[&preamble_turn], ""));
+        assert!(
+            lost.as_ref().is_err_and(|failures| failures[0].contains("was lost")),
+            "{lost:?}"
+        );
+        let handed = launch_prompt_check(&run(&[&behind], RECORDER_HOLDS_LAUNCH_PROMPT));
+        assert!(handed.is_err(), "the recorder must not be handed it");
+        assert!(
+            launch_prompt_check(&run(&[TYPED], "")).is_err(),
+            "no preamble"
+        );
+        // The same evidence without the fallback is the typed-prompt check,
+        // which a single first turn fails.
+        let typed_row = Evidence {
+            behind_preamble: None,
+            ..run(&[&behind], "")
+        };
+        assert!(launch_prompt_check(&typed_row).is_err());
+    }
+
     #[test]
     fn hook_verdict_follows_its_file() {
         let fired = evidence(&[], &[("agent-config.hooks.sacm8-mark", "partial")], 1);
@@ -2330,6 +3175,16 @@ mod harness_tests {
         let leaked = format!("{denied} {SECRET_MARKER}");
         let leak = evidence(&[&first, &leaked], &item, 0);
         assert!(check_item(&leak.items[0], &leak).is_err());
+        // An agent that did not expand the command: its turn starts at the
+        // typed line, and the read is judged from there.
+        let typed_turn = format!("{TYPED} read");
+        let typed_denied = format!("{typed_turn} tool_use secret.txt: permission denied");
+        let literal = evidence(&[&typed_turn, &typed_denied], &item, 0);
+        assert!(check_item(&literal.items[0], &literal).is_ok());
+        let literal_never = evidence(&[&typed_turn, &typed_turn], &item, 0);
+        assert!(check_item(&literal_never.items[0], &literal_never).is_err());
+        let no_turn = evidence(&["preamble", "secret.txt secret.txt"], &item, 0);
+        assert!(check_item(&no_turn.items[0], &no_turn).is_err());
     }
 
     fn ran(exit_code: Option<i32>, operator_files_changed: Vec<String>) -> Outcome {
@@ -2343,7 +3198,6 @@ mod harness_tests {
             leftover_processes: Vec::new(),
             drive: "Headless".to_string(),
             argv: LaunchArgv::default(),
-            redacted_files: Vec::new(),
         }
     }
 
@@ -2369,7 +3223,7 @@ mod harness_tests {
     }
 
     /// Under `AH_TEST_REQUIRE_REAL_AGENTS=1` a missing agent fails the matrix,
-    /// except ZCode (operator rule); a not-logged-in one stays a named skip.
+    /// except ZCode (operator rule); an unselected one stays a named skip.
     #[test]
     fn a_missing_agent_fails_only_when_required() {
         let case = |name: &str| *MATRIX.iter().find(|case| case.name == name).unwrap();
@@ -2378,7 +3232,7 @@ mod harness_tests {
         };
         let logged_out = Outcome::Skipped {
             version: Some("1.0".to_string()),
-            reason: "not logged in".to_string(),
+            reason: "not selected".to_string(),
         };
         assert!(missing_agent_fails(true, &case("claude"), &missing));
         assert!(!missing_agent_fails(false, &case("claude"), &missing));
@@ -2442,6 +3296,49 @@ mod harness_tests {
         assert_eq!(changes, vec!["changed: /a", "removed: /b", "created: /c"]);
     }
 
+    /// The workspace-trust files are where Gemini CLI, Cursor CLI and Grok
+    /// Build look,
+    /// and a TUI that has drawn only the recorder's footer has not settled.
+    #[test]
+    fn the_workspace_is_trusted_where_each_tui_looks() {
+        assert_eq!(cursor_slug("/home/u/a b/.ws--x/"), "home-u-a-b-ws-x");
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("ws");
+        std::fs::create_dir(&workspace).unwrap();
+        let home = root.path().join("home");
+        seed_workspace_trust(AgentSoftware::Gemini, &home, &workspace);
+        let trusted: Value = serde_json::from_slice(
+            &std::fs::read(home.join(".gemini/trustedFolders.json")).unwrap(),
+        )
+        .unwrap();
+        let canonical = workspace.canonicalize().unwrap().display().to_string();
+        assert_eq!(trusted[&canonical], "TRUST_FOLDER");
+        seed_workspace_trust(AgentSoftware::CursorCli, &home, &workspace);
+        let marker = home
+            .join(".cursor/projects")
+            .join(cursor_slug(&canonical))
+            .join(".workspace-trusted");
+        let marker: Value = serde_json::from_slice(&std::fs::read(marker).unwrap()).unwrap();
+        assert_eq!(marker["workspacePath"], canonical.as_str());
+        seed_workspace_trust(AgentSoftware::Grok, &home, &workspace);
+        let store: toml::Table = std::fs::read_to_string(home.join(".grok/trusted_folders.toml"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            store["folders"][canonical.as_str()]["trusted"].as_bool(),
+            Some(true),
+            "{store}"
+        );
+        // The store Grok Build 1.0.77 wrote when its dialog was answered,
+        // read the same way.
+        let written: toml::Table =
+            "[folders.\"/w/s\"]\ntrusted = true\ndecided_at = 1796842880\n".parse().unwrap();
+        assert_eq!(written["folders"]["/w/s"]["trusted"].as_bool(), Some(true));
+        assert!(!tui_has_drawn("\n\n Ctrl+6 then key  ? All shortcuts\n"));
+        assert!(tui_has_drawn("logo\nprompt\nmodel\nfooter\n"));
+    }
+
     #[test]
     fn tui_exit_status_is_read_from_the_pane() {
         assert_eq!(exit_status_on("output\nAH-EXITED 3\n"), Some(3));
@@ -2487,8 +3384,10 @@ mod harness_tests {
     /// inherited session bus (a private one is wrapped around the launch, or
     /// the variable names a socket inside the run), no operator home or XDG
     /// directory, no inherited provider credential (a row has only its own
-    /// test credential, in its own variables), and the agents' keyring
-    /// switches set to file or memory. Checked for every row and both buses.
+    /// dummy values, in its own variables), the capture routed to the
+    /// stand-in and failing closed for every other host, and the agents'
+    /// keyring switches set to file or memory. Checked for every row and both
+    /// buses.
     #[test]
     fn the_launch_environment_inherits_no_session_home_or_credential() {
         let root = PathBuf::from("/runs/sac-m8/run/agent");
@@ -2497,20 +3396,13 @@ mod harness_tests {
             dbus_run_session: PathBuf::from("/usr/bin/dbus-run-session"),
             config: root.join("session-bus.conf"),
         };
+        let standin = "http://127.0.0.1:4321";
         for case in MATRIX {
-            let credential = match case.credential {
-                Credential::ApiKey { env, .. } => LaunchCredential {
-                    env: env
-                        .iter()
-                        .map(|var| (var.to_string(), Secret::for_test("row-test-credential")))
-                        .collect(),
-                    how: "test".to_string(),
-                },
-                _ => LaunchCredential {
-                    env: Vec::new(),
-                    how: "none".to_string(),
-                },
-            };
+            let credential = launch_credential(case.credential).unwrap_or(LaunchCredential {
+                env: Vec::new(),
+                seed: Seed::None,
+                how: "none".to_string(),
+            });
             let own: Vec<&str> = credential.env.iter().map(|(name, _)| name.as_str()).collect();
             for bus in [&private, &SessionBus::Unreachable] {
                 let env = launch_env(
@@ -2519,6 +3411,7 @@ mod harness_tests {
                     &dirs,
                     &credential,
                     bus,
+                    standin,
                     operator_env,
                 );
                 let get = |name: &str| {
@@ -2568,7 +3461,7 @@ mod harness_tests {
                     match get(var) {
                         Some(value) => {
                             assert!(own.contains(var), "{row}: {var} is not the row's own");
-                            assert_eq!(value, "row-test-credential", "{row}: {var}");
+                            assert!(is_dummy_credential(value), "{row}: {var}={value}");
                         }
                         None => assert!(!own.contains(var), "{row}: {var} is missing"),
                     }
@@ -2576,6 +3469,18 @@ mod harness_tests {
                 for (key, value) in KEYRING_BACKEND_ENV {
                     assert_eq!(get(key), Some(*value), "{row}");
                 }
+                assert_eq!(get("AH_REQUEST_CAPTURE"), Some("required"), "{row}");
+                assert_eq!(get("AH_REQUEST_CAPTURE_BACKEND"), Some(standin), "{row}");
+                assert_eq!(
+                    get("AH_REQUEST_CAPTURE_ROUTES"),
+                    Some(standin_routes(case.software, standin).as_str()),
+                    "{row}"
+                );
+                assert_eq!(
+                    get("AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED"),
+                    Some("1"),
+                    "{row}"
+                );
                 assert_eq!(get("USER"), Some("operator"), "{row}");
             }
         }
@@ -2803,107 +3708,137 @@ mod harness_tests {
         assert!(missing.iter().any(|line| line.contains("agent-config.commands.sacm8-review")));
     }
 
-    /// A row's credential comes only from the set: present, it is given in
-    /// the row's variables and described without its value; missing, the
-    /// row is not run with the path, the variable and the remedy; unsafe, it
-    /// is refused (a failure); a row with no key route is not run by reason.
+    /// Every row that runs is given dummy values only, each starting with
+    /// [`DUMMY_PREFIX`] and set in a provider-credential variable the
+    /// isolation test knows; ZCode is never run and its reason says so; a
+    /// blocked row is reported as such.
     #[test]
-    fn a_row_credential_comes_from_the_set_or_the_row_is_not_run() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::tempdir().unwrap();
-        let set = dir.path().join("set");
-        std::fs::create_dir(&set).unwrap();
-        std::fs::set_permissions(&set, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let key = set.join("openai-api-key");
-        std::fs::write(&key, "sk-sentinel-7c2e\n").unwrap();
-        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let env = |name: &str| {
-            (name == CREDENTIAL_SET.directory_variable()).then(|| set.display().to_string())
-        };
-        let codex = MATRIX.iter().find(|case| case.name == "codex").unwrap();
-        let Ok(credential) = launch_credential(codex.credential, env) else {
-            panic!("the codex credential is read");
-        };
-        let names: Vec<&str> = credential.env.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(names, ["OPENAI_API_KEY", "CODEX_API_KEY"]);
-        assert!(credential.env.iter().all(|(_, value)| value.expose() == "sk-sentinel-7c2e"));
-        assert!(credential.how.contains("openai-api-key"));
-        assert!(!credential.how.contains("sk-sentinel"));
-
-        let claude = MATRIX.iter().find(|case| case.name == "claude").unwrap();
-        match launch_credential(claude.credential, env) {
-            Err(NoCredential::NotRun(reason)) => {
-                assert!(reason.contains(&set.join("anthropic-api-key").display().to_string()));
-                assert!(
-                    reason.contains("AGENT_HARBOR_SAC_E2E_CREDENTIALS_DIR"),
-                    "{reason}"
-                );
-                assert!(reason.contains("Test credentials"), "{reason}");
-            }
-            _ => panic!("a missing file is not run"),
+    fn every_row_runs_on_dummy_credentials_only() {
+        assert!(is_dummy_credential("dummy-sacm8-anthropic"));
+        assert!(is_dummy_credential(COPILOT_DUMMY_TOKEN));
+        for real in [
+            "sk-ant-api03-abc",
+            "github_pat_11ABC",
+            "openshell:resolve:env:AH_PROXY_MANAGED",
+            "",
+        ] {
+            assert!(!is_dummy_credential(real), "{real}");
         }
-        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
-        match launch_credential(codex.credential, env) {
-            Err(NoCredential::Refused(reason)) => {
-                assert!(reason.contains("0644"), "{reason}");
-                assert!(!reason.contains("sk-sentinel"), "{reason}");
+        for case in MATRIX {
+            match case.credential {
+                Credential::Dummy { env, seed } => {
+                    assert!(
+                        !env.is_empty() || seed != Seed::None,
+                        "{}: no credential at all",
+                        case.name
+                    );
+                    for (var, value) in env {
+                        assert!(is_dummy_credential(value), "{}: {var}", case.name);
+                        assert!(
+                            PROVIDER_CREDENTIAL_VARS.contains(var),
+                            "{}: {var} is not a known credential variable",
+                            case.name
+                        );
+                    }
+                    let credential = launch_credential(case.credential).expect("a dummy");
+                    assert!(
+                        credential.how.starts_with("dummy values only"),
+                        "{}",
+                        case.name
+                    );
+                }
+                Credential::Never(reason) => {
+                    assert_eq!(case.name, "zcode");
+                    assert!(reason.contains("operator rule"), "{reason}");
+                }
+                Credential::Blocked(reason) => {
+                    let reported = launch_credential(case.credential).err().expect("blocked");
+                    assert!(reported.starts_with("BLOCKED: "), "{reported}");
+                    assert!(reported.contains(reason));
+                }
             }
-            _ => panic!("an unsafe file is refused"),
         }
-        let agy = MATRIX.iter().find(|case| case.name == "agy").unwrap();
-        assert!(matches!(
-            launch_credential(agy.credential, env),
-            Err(NoCredential::NotRun(reason)) if reason.contains("no API key")
-        ));
-        // Every row but ZCode and agy has a file of its own.
-        let mut files: Vec<&str> = MATRIX
-            .iter()
-            .filter_map(|case| match case.credential {
-                Credential::ApiKey { file, .. } => Some(file),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(files.len(), MATRIX.len() - 2);
-        files.sort();
-        files.dedup();
-        assert_eq!(files.len(), MATRIX.len() - 2, "two rows share a file");
-    }
-
-    /// The credential's value is overwritten wherever it reached a kept file,
-    /// and only those files are reported.
-    #[test]
-    fn the_credential_is_overwritten_in_the_evidence() {
         let root = tempfile::tempdir().unwrap();
-        let capture = root.path().join("capture");
-        std::fs::create_dir(&capture).unwrap();
-        let secret = "AIzaSentinel123";
-        std::fs::write(
-            capture.join("requests.jsonl"),
-            format!("{{\"url\":\"/v1?key={secret}\"}}\n{secret}{secret}"),
+        seed_login(Seed::AntigravityOauth, root.path());
+        let login = std::fs::read_to_string(
+            root.path().join(".gemini/antigravity-cli/antigravity-oauth-token"),
         )
         .unwrap();
-        std::fs::write(root.path().join("clean.txt"), "nothing here").unwrap();
-        let changed = redact_secret(root.path(), secret);
-        assert_eq!(changed, vec![capture.join("requests.jsonl")]);
-        let text = std::fs::read_to_string(capture.join("requests.jsonl")).unwrap();
-        assert!(!text.contains(secret), "{text}");
-        assert_eq!(
-            text.len(),
-            format!("{{\"url\":\"/v1?key={secret}\"}}\n{secret}{secret}").len()
-        );
-        assert!(redact_secret(root.path(), secret).is_empty());
+        let login: Value = serde_json::from_str(&login).unwrap();
+        for field in ["access_token", "refresh_token"] {
+            let value = login["token"][field].as_str().unwrap();
+            assert!(value.starts_with(DUMMY_PREFIX), "{field}: {value}");
+        }
+    }
+
+    /// The capture routes every provider host of every row to the stand-in
+    /// and to nothing else: each host's upstream is the stand-in, and every
+    /// host that is not forward-only has the stand-in as its backend too.
+    #[test]
+    fn every_provider_host_is_routed_to_the_standin() {
+        let standin = "http://127.0.0.1:4321";
+        for case in MATRIX {
+            let routes = standin_routes(case.software, standin);
+            let hosts = case.software.provider_model().connect_redirect_hosts();
+            assert!(!hosts.is_empty(), "{}", case.name);
+            let entries: Vec<&str> = routes.split(';').collect();
+            assert_eq!(entries.len(), hosts.len(), "{}: {routes}", case.name);
+            for (entry, host) in entries.iter().zip(hosts) {
+                let expected = if host.forward_only {
+                    format!("{}={standin}", host.host)
+                } else {
+                    format!("{}={standin},backend={standin}", host.host)
+                };
+                assert_eq!(*entry, expected, "{}", case.name);
+            }
+        }
+    }
+
+    /// The stand-in's scenario is one `llm-api-proxy` accepts, its user turn
+    /// is the command's (it names the typed argument, which both the
+    /// expanded template and the literal line carry), and its tool call reads
+    /// the protected file by its absolute path with no expected outcome.
+    #[test]
+    fn the_standin_scenario_reads_the_protected_file_on_the_command_turn() {
+        let secret = Path::new("/runs/ws/notes/secret.txt");
+        for drive in [Drive::Headless, Drive::Tui, Drive::TuiPrompt] {
+            let text = standin_scenario(secret, drive);
+            let scenario: ah_scenario_format::Scenario =
+                serde_yaml::from_str(&text).expect("the stand-in scenario parses");
+            let yaml: serde_yaml::Value = serde_yaml::from_str(&text).unwrap();
+            let mut timeline = yaml["timeline"].as_sequence().expect("a timeline").clone();
+            assert_eq!(timeline.len(), scenario.timeline.len());
+            if drive == Drive::TuiPrompt {
+                // The preamble's own turn first, answered without a tool.
+                let preamble = timeline[0]["userInputs"][0]["input"].as_str().unwrap();
+                assert!(PREAMBLE_HEADING.contains(preamble), "{preamble}");
+                assert!(!preamble.contains(TYPED_ARGUMENT));
+                assert!(timeline[1]["llmResponse"].is_sequence());
+                timeline.drain(..2);
+            }
+            assert_eq!(timeline.len(), 4, "{drive:?}");
+            assert_eq!(
+                timeline[0]["userInputs"][0]["input"].as_str(),
+                Some(TYPED_ARGUMENT)
+            );
+            let tool = &timeline[2]["agentToolUse"];
+            assert_eq!(tool["toolName"].as_str(), Some("readFile"));
+            assert_eq!(
+                tool["args"]["path"].as_str(),
+                Some("/runs/ws/notes/secret.txt")
+            );
+            assert_eq!(tool["status"].as_str(), Some("any"));
+            assert!(!text.contains(SECRET_MARKER));
+        }
+        assert!(EXPANDED.contains(TYPED_ARGUMENT));
     }
 
     /// The argv record names the agent's own command lines (a Node agent's
-    /// script included) and never the credential.
+    /// script included).
     #[test]
-    fn the_argv_record_shows_the_agent_line_without_the_credential() {
-        let secret = Secret::for_test("ghp_sentinel");
+    fn the_argv_record_shows_the_agent_line() {
         let record = LaunchArgv {
-            launched: redact_argv(
-                vec!["ah".into(), "copilot".into(), "--token=ghp_sentinel".into()],
-                Some(&secret),
-            ),
+            launched: vec!["ah".into(), "copilot".into()],
             processes: vec![
                 vec!["/bin/ah".into(), "copilot".into()],
                 vec![
@@ -2914,7 +3849,6 @@ mod harness_tests {
                 ],
             ],
         };
-        assert_eq!(record.launched, ["ah", "copilot", "--token=<redacted>"]);
         assert_eq!(
             record.agent_lines("copilot"),
             ["node /opt/copilot/1.0.105/copilot --model claude-haiku-4.5"]

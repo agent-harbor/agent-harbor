@@ -1,0 +1,5 @@
+-- Copyright 2026 Schelling Point Labs Inc
+-- SPDX-License-Identifier: AGPL-3.0-only
+
+DROP INDEX IF EXISTS session_owners_owner_node;
+DROP TABLE IF EXISTS session_owners;

@@ -1141,6 +1141,43 @@ _Proposed 2026-12-06 by the FES-M2 driver (Note 1044): the command line._
   asks it over its socket, and `ah server key-custody --decision-keys` runs it
   (2026-12-08).
 
+<!-- cspell:ignore toid (Security.framework's token object id attribute) -->
+
+_Provisional manager decision 2026-12-08 under ACI-AREQ4 (Note 1219),
+pending the operator's confirmation; proposed by the FES-M2 driver: where
+the macOS decision key lives._
+
+- A permanent Secure Enclave key in the keychain needs a binary signed with a
+  `keychain-access-groups` entitlement. The Nix-built `ah` is ad-hoc signed,
+  and macOS refuses it one (`errSecMissingEntitlement`, `-34018`; measured on
+  macOS 26.5 on 2026-12-08).
+- So the key is created in the Secure Enclave but is not a keychain item.
+  `ah` keeps the enclave's wrapped key blob (the key's token object id, the
+  same blob CryptoKit's enclave keys are built on) in a `0600` file under
+  `~/Library/Application Support/agent-harbor/decision-keys/`. Only this
+  Mac's enclave can use the blob, and only under the key's access control
+  (`PrivateKeyUsage | UserPresence`, `WhenUnlockedThisDeviceOnly`): every
+  signature asks for Touch ID or the login password, and the private half is
+  never exported.
+- **Limit 1, the prompt can mislead.** Unlike Linux's broker, which runs as
+  its own uid (APR-AREQ14), any process of the same user that can read the
+  blob can ask the enclave for a signature over a message of its own, with
+  a prompt of its own wording. The person cannot be bypassed, since the
+  enclave asks them every time, but can be misled about what they approve.
+  `ah approvals decide` therefore names the verdict, the request, its
+  session and the front-end in the prompt, so a spoof at least reads
+  differently from the real thing.
+- **Limit 2, an undocumented attribute.** The token object id (`toid`) is not
+  a documented Security.framework attribute.
+- The store sits behind `ah approvals`' decision key interface, so the
+  hardening below replaces only its backend.
+
+> **Open question for the operator:** keep this, or harden it with an `ah`
+> signed with a `keychain-access-groups` entitlement? The signed build would
+> keep the key as a keychain item that only `ah` can use, which removes both
+> limits. It needs a signing identity and a provisioning decision for the
+> macOS build.
+
 ### APR-AREQ13: The person's user reaches the TPM through the `tss` group, with no privileged helper `[status:approved]`
 
 > OPERATOR DIRECTION (2026-12-06, relayed by the manager in Note 1045): "TPM

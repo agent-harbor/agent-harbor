@@ -370,8 +370,8 @@ impl AgentAskUserArgs {
                     );
                     println!(
                         "It waits for a person and is not auto-terminated meanwhile. `ah agent \
-                         monitor` will report when it is back: when it exits, or when the person \
-                         hands it back to you. Keep working, or end your turn."
+                         notifications` will report when it is back: when it exits, or when the \
+                         person hands it back to you. Keep working, or end your turn."
                     );
                     Ok(())
                 }

@@ -1,0 +1,59 @@
+#+TITLE: The focus ring's colour is under 3:1 on the page in eight themes, and no test checks it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-09
+  :observed_in: agent-harbor call-surfaces at f760a0660b (webui/app/src/app.css)
+  :area: =webui/app/src/app.css= (=--border-active= in each theme block), =webui/app/src/__tests__/theme-contrast.test.ts=
+  :END:
+
+* Expected
+
+  =specs/Design-System/Design-System.md= (the token table and "Focus
+  States"): the focus ring is drawn in =--border-active=, at least 3:1 on its
+  surface ([[https://www.w3.org/TR/WCAG22/#focus-appearance][WCAG 2.2, 2.4.13]]),
+  and =theme-contrast.test.ts= checks it. =specs/WebUI-PRD.md= WCALL-AREQ10
+  relies on the same ring for every call surface.
+
+* Observed
+
+  =--border-active= is a half-transparent tint in most dark themes
+  (=rgba(143, 245, 255, 0.5)= in the dark theme). Laid over
+  =--surface-page= it measures, WCAG 2 contrast ratio:
+
+  | Theme       | =--border-active= on the page |
+  |-------------+-------------------------------|
+  | dark        |                          4.43 |
+  | light       |                          6.42 |
+  | nocturne    |                          2.75 |
+  | fjord       |                          2.94 |
+  | onyx        |                          2.77 |
+  | graphite    |                          2.72 |
+  | charcoal    |                          2.23 |
+  | dusk        |                          2.44 |
+  | solar-dark  |                          2.88 |
+  | solar-light |                          5.32 |
+  | daylight    |                          5.19 |
+
+  Eight themes are under 3:1 on the page, so the focus ring is hard to see
+  in them.
+
+  The theme test holds "the focus/brand ring" to 3:1 by checking
+  =--brand-primary= (=pairs()=, the boundary surfaces). But the focus ring
+  is drawn in =--border-active= (the =focus-ring= utility in =app.css=),
+  and no test checks that token, so the test passes.
+
+  Found while fixing ux-home's large-screen review (WCALL-AREQ9/10), which
+  reported the ring "barely reads" on Confirm.
+
+* Fix
+
+  - Add =--border-active= on the boundary surfaces at 3:1 to the theme
+    test, composited over each surface as the browser draws it.
+  - Make the themes' =--border-active= opaque, or dense enough, to pass
+    it.
+
+  This is a theme change for every focusable control in the WebUI, so
+  the themes' owners should make it. Changing only the call surfaces
+  would leave every other control in those eight themes under 3:1.

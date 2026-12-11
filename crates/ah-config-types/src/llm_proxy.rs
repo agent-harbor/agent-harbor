@@ -134,6 +134,47 @@ pub struct LlmProxyConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_retention_days: Option<std::num::NonZeroU32>,
 
+    /// The root of the local capture directories, one per session
+    /// (`<root>/<agent>/<session>/`; `specs/LLM-Request-Capture.md`
+    /// LRC-AREQ8). An absolute path; unset, the user's cache directory
+    /// (`~/.cache/agent-harbor/request-capture` on Linux). `ah` exports it as
+    /// `AH_REQUEST_CAPTURE_ROOT` at startup, so every process that finds a
+    /// session's directory reads the same one. Taken only from the layers
+    /// the operator controls.
+    ///
+    /// Key: `llm-proxy.capture-dir`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(regex(pattern = r"^(/|[A-Za-z]:[\\/]|\\\\)"))]
+    pub capture_dir: Option<String>,
+
+    /// The cap, in bytes, on the request bodies a session's local capture
+    /// directory keeps for the recorder's fallback (LRC-AREQ8); past it the
+    /// oldest are evicted first, each logged. At least 1; 2 GiB when unset.
+    ///
+    /// Key: `llm-proxy.capture-max-bytes`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_max_bytes: Option<std::num::NonZeroU64>,
+
+    /// How many days a closed session's local capture directory is kept
+    /// after its last write; the next launch removes it (LRC-AREQ8). At
+    /// least 1; 30 when unset.
+    ///
+    /// Key: `llm-proxy.capture-retention-days`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_retention_days: Option<std::num::NonZeroU32>,
+
+    /// Keep each request's whole body in the session's `requests.jsonl`, for
+    /// `capture-agent-request-fixtures from-log`
+    /// (`specs/Agent-Request-Fixtures.md`; LRC-AREQ8), and write the
+    /// per-request `plaintext/` files. Off by default: an ordinary session
+    /// writes the request's metadata there, no body, and no per-request file.
+    /// `AH_REQUEST_FIXTURES=1` turns it on for one launch. Refused under a
+    /// third-party grant, like every raw-body sink.
+    ///
+    /// Key: `llm-proxy.request-fixtures`
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub request_fixtures: bool,
+
     /// Agents that launch directly, with the device's own login and the
     /// local capture proxy, even when remote mode is on (decision Q31). The
     /// names are those `--agent` takes (`agy`, `cursor-cli`, …), stored in
@@ -749,6 +790,48 @@ mod tests {
         );
     }
 
+    /// LRC-AREQ8: the local capture keys, their defaults (unset, unset,
+    /// unset, off) and their refusals; none selects remote mode.
+    #[test]
+    fn llm_proxy_local_capture_keys_validate_and_select_nothing() {
+        let defaults = section("[llm-proxy]\n").expect("valid").expect("present");
+        assert_eq!(defaults.capture_dir, None);
+        assert_eq!(defaults.capture_max_bytes, None, "2 GiB applies when unset");
+        assert_eq!(
+            defaults.capture_retention_days, None,
+            "30 days apply when unset"
+        );
+        assert!(!defaults.request_fixtures, "no request bodies by default");
+
+        let text = "[llm-proxy]\ncapture-dir = \"/srv/capture\"\ncapture-max-bytes = 1048576\n\
+                    capture-retention-days = 7\nrequest-fixtures = true\n";
+        let set = section(text).expect("valid").expect("present");
+        assert_eq!(set.capture_dir.as_deref(), Some("/srv/capture"));
+        assert_eq!(set.capture_max_bytes.map(u64::from), Some(1_048_576));
+        assert_eq!(set.capture_retention_days.map(u32::from), Some(7));
+        assert!(set.request_fixtures);
+        assert!(schema_accepts(text), "the schema accepts every key");
+        assert_eq!(
+            select_llm_proxy_mode(Some(&set), None),
+            Ok(LlmProxyMode::Off),
+            "the keys do not turn remote mode on"
+        );
+
+        for refused in [
+            "[llm-proxy]\ncapture-max-bytes = 0\n",
+            "[llm-proxy]\ncapture-retention-days = 0\n",
+            "[llm-proxy]\nrequest-fixtures = \"yes\"\n",
+            "[llm-proxy]\ncapture-max-bytes = \"2GiB\"\n",
+        ] {
+            assert!(section(refused).is_err(), "refused: {refused}");
+            assert!(!schema_accepts(refused), "and by the schema: {refused}");
+        }
+        assert!(
+            !schema_accepts("[llm-proxy]\ncapture-dir = \"relative/dir\"\n"),
+            "the schema refuses a relative capture directory"
+        );
+    }
+
     /// Decision Q31: `direct-agents` names agents by any spelling `--agent`
     /// takes and stores them canonically, refuses unknown names, and neither
     /// key selects remote mode.
@@ -802,6 +885,10 @@ mod tests {
             allow_plain_http: false,
             persist_usage: false,
             usage_retention_days: None,
+            capture_dir: None,
+            capture_max_bytes: None,
+            capture_retention_days: None,
+            request_fixtures: false,
             direct_agents: Vec::new(),
             unserved_agents: Default::default(),
         };

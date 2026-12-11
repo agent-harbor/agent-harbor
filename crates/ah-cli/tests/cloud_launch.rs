@@ -123,7 +123,10 @@ fn git(dir: &Path, args: &[&str]) -> String {
 
 /// The fake `claude`: refuses without a terminal, logs what it was given,
 /// and prints the three lines with `session_01Canary` on its first call and
-/// `session_01Launch<n>` after.
+/// `session_01Launch<n>` after. Given the canary's prompt, it pushes the
+/// canary branch from its working directory (the shared clone) as the cloud
+/// session would, and never deletes it: cloud sessions cannot delete
+/// branches (CLD-M6), so the launch host does.
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 if [ ! -t 1 ]; then echo "Error: --cloud requires an interactive terminal." >&2; exit 1; fi
 count_file="$FAKE_CLAUDE_HOME/claude-count"
@@ -136,8 +139,11 @@ echo "$n" > "$count_file"
   echo "token=${CLAUDE_CODE_OAUTH_TOKEN-unset}"
   echo "head=$(git rev-parse HEAD)"
   echo "prompt=$2"
+  echo "settings=$(tr -d '\n' < "$CLAUDE_CONFIG_DIR/settings.json" 2>/dev/null)"
   echo "--end--"
 } >> "$FAKE_CLAUDE_HOME/claude-calls.log"
+branch=$(printf '%s' "$2" | sed -n 's/.*under the name \(claude\/canary-[^;]*\);.*/\1/p')
+if [ -n "$branch" ]; then git push -q origin "HEAD:refs/heads/$branch" >/dev/null 2>&1 || exit 3; fi
 if [ "$n" = 1 ]; then id=session_01Canary; else id="session_01Launch$n"; fi
 printf 'Created cloud session: Task %s\r\n' "$n"
 printf 'View: https://claude.ai/code/%s?from=cli&m=0\r\n' "$id"
@@ -222,13 +228,18 @@ impl Env {
     /// when `None`), `[cloud.launch]` with the spacing and the load
     /// threshold, and the two accounts.
     fn configure(&self, canary: Option<&str>, spacing: &str, max_load: f64) {
+        self.configure_with(canary, spacing, max_load, "");
+    }
+
+    /// [`Self::configure`] with `extra` lines in `[cloud.launch]`.
+    fn configure_with(&self, canary: Option<&str>, spacing: &str, max_load: f64, extra: &str) {
         let preflight = match canary {
             Some(canary) => format!("[cloud.preflight]\ncanary-repository = \"{canary}\"\n"),
             None => String::new(),
         };
         let toml = format!(
             "{preflight}[cloud.launch]\ncanary-timeout = \"20s\"\nlaunch-timeout = \"20s\"\n\
-             min-spacing = \"{spacing}\"\nmax-load = {max_load:?}\n\
+             min-spacing = \"{spacing}\"\nmax-load = {max_load:?}\nprovision-wait = \"2s\"\n{extra}\
              [cloud.accounts.{ACCOUNT}]\nclaude-config-dir = \"{}\"\n\
              [cloud.accounts.acct-b]\nclaude-config-dir = \"{}\"\n",
             self.account_dir.display(),
@@ -466,6 +477,21 @@ async fn preflight_then_launch_records_the_session_and_gates_the_next() {
         "{}",
         calls[0]
     );
+    // The session pushed the canary branch; the launch host deleted it.
+    let canary_check = &account["checks"][3];
+    assert!(
+        canary_check["detail"].as_str().unwrap().contains("the launch host deleted it"),
+        "{canary_check}"
+    );
+    let canary_bare = env.home.path().join("github/example-org/cloud-canary");
+    assert!(
+        git(
+            &canary_bare,
+            &["branch", "--list", &format!("claude/canary-{ACCOUNT}")]
+        )
+        .is_empty(),
+        "the canary branch is deleted"
+    );
 
     // The preflight and the reading are in the registry.
     let registry = env.registry().await;
@@ -585,7 +611,14 @@ async fn preflight_then_launch_records_the_session_and_gates_the_next() {
             &mut log,
         )
         .await;
-    assert_eq!(other.json()["refusal"], "repo_not_preflighted");
+    // The launch checks it now (CLD-M6); the fixture does not know it.
+    assert_eq!(
+        other.json()["refusal"],
+        "repo_access_failed",
+        "{}",
+        other.stdout
+    );
+    assert!(other.stdout.contains("cloud-canary"), "{}", other.stdout);
     let none = env
         .run(
             &server,
@@ -723,4 +756,295 @@ async fn preflight_names_the_failed_check_and_launch_refuses_it() {
         )
         .await;
     assert_eq!(bad.status, 2);
+}
+
+/// The account's environment list, in the shape Claude Code 2.1.322's
+/// `fetchEnvironments` reads (hand-made: no live answer was captured).
+fn environments_route() -> Route {
+    Route::get(
+        "/v1/environment_providers",
+        200,
+        json!({"environments": [
+            {"environment_id": "env_01Default", "name": "Default", "kind": "anthropic_cloud"},
+            {"environment_id": "env_01AhCloud", "name": "ah-cloud", "kind": "anthropic_cloud"}
+        ], "has_more": false, "last_id": "env_01AhCloud"})
+        .to_string(),
+    )
+}
+
+/// CLD-M6 (cloud-mgr, 2026-12-10): a launched session runs in the account's
+/// `ah-cloud` environment, not its `Default`. With `cloud.launch.environment
+/// = "ah-cloud"`, the launcher resolves the name through the account's
+/// environment list and seeds `remote.defaultEnvironmentId` in the account's
+/// `settings.json` before `claude --cloud` runs (the fake records the file it
+/// sees). A name the account does not have refuses the launch before any
+/// `claude` run.
+#[tokio::test]
+async fn launch_runs_in_the_configured_environment() {
+    let mut log = TestLog::new("launch-environment");
+    let env = Env::new();
+    env.configure_with(
+        Some(CANARY),
+        "1s",
+        100_000.0,
+        "environment = \"ah-cloud\"\n",
+    );
+    let mut routes = routes("github_auth_connected.json");
+    routes.push(environments_route());
+    let server = FixtureServer::start(routes).await;
+
+    let preflight = env
+        .run(
+            &server,
+            &[
+                "--json",
+                "preflight",
+                "--account",
+                ACCOUNT,
+                "--repos",
+                DEMO,
+                "--poll-interval-ms",
+                "50",
+            ],
+            &mut log,
+        )
+        .await;
+    assert_eq!(
+        preflight.status, 0,
+        "{}\n{}",
+        preflight.stdout, preflight.stderr
+    );
+    let launch_args = [
+        "--json",
+        "launch",
+        "--account",
+        ACCOUNT,
+        "--repo",
+        DEMO,
+        "--prompt",
+        "Fix it",
+        "--batch",
+        "b1",
+        "--task-key",
+        "issue-1",
+    ];
+    let run = env.run(&server, &launch_args, &mut log).await;
+    assert_eq!(run.status, 0, "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(run.json()["environment"], "env_01AhCloud", "{}", run.stdout);
+    let calls = env.claude_calls();
+    let last = calls.last().expect("a claude run");
+    assert!(
+        last.contains("\"defaultEnvironmentId\": \"env_01AhCloud\"")
+            || last.contains("\"defaultEnvironmentId\":\"env_01AhCloud\""),
+        "claude saw the environment: {last}"
+    );
+    let settings: Value = serde_json::from_str(
+        &std::fs::read_to_string(env.account_dir.join("settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(settings["remote"]["defaultEnvironmentId"], "env_01AhCloud");
+
+    // A name the account does not have: refused, and claude never runs.
+    env.configure_with(
+        Some(CANARY),
+        "1s",
+        100_000.0,
+        "environment = \"ah-cloud-2\"\n",
+    );
+    let before = env.claude_calls().len();
+    let refused = env.run(&server, &launch_args, &mut log).await;
+    assert_eq!(refused.status, 13, "{}\n{}", refused.stdout, refused.stderr);
+    assert_eq!(
+        refused.json()["refusal"],
+        "environment_unavailable",
+        "{}",
+        refused.stdout
+    );
+    assert!(
+        refused.stdout.contains("ah-cloud (env_01AhCloud"),
+        "{}",
+        refused.stdout
+    );
+    assert_eq!(
+        env.claude_calls().len(),
+        before,
+        "no claude run after a refusal"
+    );
+}
+
+/// CLD-M6 (live, 2026-12-10): past its organization's container limit, a new
+/// session's `provision` step fails with `org_container_limit` ("Too many
+/// tasks at once"), while its list row looks fine. The launch follows the
+/// session's events and refuses as `capacity_refused` (exit 13), recording
+/// the session `failed`; it never reports success. The event is the captured
+/// shape (`~/ah/cloud-ops/captures/2026-12-10-provision-events.json` on
+/// m1-mini), with its session id and sequence changed.
+#[tokio::test]
+async fn launch_past_the_container_limit_is_capacity_refused() {
+    let mut log = TestLog::new("launch-capacity");
+    let env = Env::new();
+    env.configure(Some(CANARY), "1s", 100_000.0);
+    let mut routes = routes("github_auth_connected.json");
+    routes.push(Route::get(
+        "/v1/code/sessions/session_01Launch2/events",
+        200,
+        json!({"data": [
+            {"sequence_num": 1, "event_type": "env_manager_log", "source": "worker",
+             "created_at": "2026-12-10T02:50:20.000000Z",
+             "payload": {"type": "env_manager_log", "data": {"category": "init",
+                "content": "Allocating sandbox", "level": "info",
+                "extra": {"step_id": "provision", "step_status": "started"}}}},
+            {"sequence_num": 2, "event_type": "env_manager_log", "source": "worker",
+             "created_at": "2026-12-10T02:50:26.076708Z",
+             "payload": {"type": "env_manager_log", "data": {"category": "init",
+                "content": "Too many tasks at once. Try again in a few minutes.",
+                "level": "error",
+                "extra": {"provision_error_category": "rate_limited",
+                          "provision_limit_category": "org_container_limit",
+                          "step_id": "provision", "step_status": "failed"}}}}
+        ]})
+        .to_string(),
+    ));
+    let server = FixtureServer::start(routes).await;
+    let preflight = env
+        .run(
+            &server,
+            &[
+                "--json",
+                "preflight",
+                "--account",
+                ACCOUNT,
+                "--repos",
+                DEMO,
+                "--poll-interval-ms",
+                "50",
+            ],
+            &mut log,
+        )
+        .await;
+    assert_eq!(
+        preflight.status, 0,
+        "{}\n{}",
+        preflight.stdout, preflight.stderr
+    );
+    let run = env
+        .run(
+            &server,
+            &[
+                "--json",
+                "launch",
+                "--account",
+                ACCOUNT,
+                "--repo",
+                DEMO,
+                "--prompt",
+                "Fix it",
+                "--batch",
+                "b1",
+                "--task-key",
+                "issue-1",
+            ],
+            &mut log,
+        )
+        .await;
+    assert_eq!(run.status, 13, "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(run.json()["refusal"], "capacity_refused", "{}", run.stdout);
+    assert!(
+        run.stdout.contains("Too many tasks at once"),
+        "{}",
+        run.stdout
+    );
+    let registry = env.registry().await;
+    let record = registry
+        .get_local("session_01Launch2")
+        .await
+        .unwrap()
+        .expect("the created session is recorded");
+    assert_eq!(
+        record.state,
+        ah_domain_types::cloud_session::CloudSessionState::Failed
+    );
+    assert!(
+        record.state_detail.contains("org_container_limit"),
+        "{}",
+        record.state_detail
+    );
+}
+
+/// CLD-M6 (cloud-drain's first live launch, 2026-12-10): the account's
+/// preflight checked one repository, and a task in another was refused as
+/// `repo_not_preflighted`. A launch now checks a repository its account's
+/// fresh, passing preflight did not cover (the `repo-access` check, the call
+/// `claude --cloud` itself makes), records the preflight again with it, and
+/// launches; the next launch there needs no check.
+#[tokio::test]
+async fn a_repository_is_preflighted_on_its_first_launch() {
+    let mut log = TestLog::new("launch-new-repo");
+    let env = Env::new();
+    env.configure(Some(CANARY), "1s", 100_000.0);
+    let mut routes = routes("github_auth_connected.json");
+    routes.push(Route::get(
+        &format!("/api/oauth/organizations/{ORG}/code/repos/example-org/cloud-canary"),
+        200,
+        fixture("repo_access_installed.json"),
+    ));
+    let server = FixtureServer::start(routes).await;
+    let preflight = env
+        .run(
+            &server,
+            &[
+                "--json",
+                "preflight",
+                "--account",
+                ACCOUNT,
+                "--repos",
+                DEMO,
+                "--poll-interval-ms",
+                "50",
+            ],
+            &mut log,
+        )
+        .await;
+    assert_eq!(
+        preflight.status, 0,
+        "{}\n{}",
+        preflight.stdout, preflight.stderr
+    );
+    let checked_at = env.registry().await.preflights(ACCOUNT).await.unwrap()[0].checked_at_ms;
+
+    let run = env
+        .run(
+            &server,
+            &[
+                "--json",
+                "launch",
+                "--account",
+                ACCOUNT,
+                "--repo",
+                CANARY_URL,
+                "--prompt",
+                "Fix it",
+                "--batch",
+                "b1",
+                "--task-key",
+                "issue-1",
+            ],
+            &mut log,
+        )
+        .await;
+    assert_eq!(run.status, 0, "{}\n{}", run.stdout, run.stderr);
+    let preflights = env.registry().await.preflights(ACCOUNT).await.unwrap();
+    let newest = preflights.iter().max_by_key(|p| p.checked_at_ms).unwrap();
+    assert!(newest.passed);
+    assert!(
+        newest.repos.contains(&"github.com/example-org/cloud-canary".to_owned())
+            && newest.repos.contains(&"github.com/example-org/demo-repo".to_owned()),
+        "{:?}",
+        newest.repos
+    );
+    assert_eq!(
+        newest.checked_at_ms,
+        checked_at + 1,
+        "the preflight's age is kept"
+    );
 }

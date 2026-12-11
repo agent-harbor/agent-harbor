@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-12-08
+  :resolved: 2026-12-09
   :observed_in: arch (x86-64 Linux), agent-harbor =agents= at =9586b5146069= plus the SAC-M8 residuals, Copilot CLI 1.0.105
   :area: =crates/ah-cli/src/agent/start.rs= (composing the first turn, =compose_first_turn_for=)
   :END:
@@ -35,3 +36,54 @@
     matrix types it (=Drive::Tui=) for Copilot CLI.
   - Other agents without a system-prompt channel are likely affected the same
     way; only Copilot CLI was observed.
+
+* Resolution (2026-12-09, SAC-M8)
+
+  Operator decision (2026-12-09, relayed by sac-mgr), replacing the first
+  fix (the preamble in the agent's instruction file, commit =e9d9671c8887=,
+  now reverted): the session preamble stays where it is (the system-prompt
+  channel, or the first turn), and the launch prompt is delivered as a
+  separate user message, typed into the running session once the agent is
+  ready, exactly as the user would type it.
+
+  For an interactive launch of an agent with no system-prompt channel,
+  =AgentStartArgs::first_turn_before_typed_launch_prompt=
+  (=crates/ah-cli/src/agent/start.rs=) takes the prompt out of the composed
+  first turn (=first_turn_without_launch_prompt=), and =run_launch= hands it
+  to the recorder that owns the agent's terminal before the agent starts
+  (=hand_launch_prompt_to_recorder=, the recorder IPC request
+  =LaunchPrompt= in =crates/ah-recorder/src/ipc.rs=). The first turn then
+  carries the preamble alone. The recorder holds the prompt first in the
+  queue it types delivered messages from
+  (=TuiInjectionHost::enqueue_launch_prompt=,
+  =crates/ah-tui/src/notification_inject.rs=) and types it through the same
+  gate, paste and submit as a message delivered over the terminal
+  (=specs/Session-Lifecycle.md= § Unified Delivery), after the agent's first
+  turn has ended. It applies where the recorder can observe that boundary:
+  the agent's TUI-injection contract is verified for the version it reports
+  (=launch_prompt_turn_signal=), and the launch installs the agent's
+  turn-boundary hooks for it. Otherwise (no recorder, no verified contract, a
+  headless launch, a continuation, an empty start) the prompt follows the
+  preamble in the first turn, as before.
+
+  Regression tests: =sac_m8_launch_prompt_is_typed_as_its_own_turn_after_the_preamble=
+  (=crates/ah-cli/tests/agent_config_sac_m2.rs=; the real =ah= and recorder
+  with a stand-in TUI for Codex, Gemini CLI, Qwen Code, Copilot CLI,
+  OpenCode, Goose, Grok and Antigravity CLI: the first turn carries the
+  preamble and not the line, and the agent then reads exactly
+  =/review src/lib.rs= as a turn of its own; Amp, with no verified
+  contract, keeps the line behind the preamble),
+  =the_launch_prompt_is_typed_after_the_first_turn_once_and_first=
+  (=crates/ah-tui/src/notification_inject.rs=) and
+  =a_launch_prompt_is_typed_only_where_the_recorder_sees_the_first_turn_end=
+  (=crates/ah-cli/src/agent/start_tests.rs=). The real-agent case is
+  =sac_m8_launch_prompt_command_expands_in_real_agent=
+  (=crates/ah-cli/tests/agent_config_sac_m8.rs=), not yet run. Spec:
+  =specs/Configuration.md= § "The launch prompt of an =assembly= launch" and
+  =specs/Shared-Agent-Configuration/Commands.md= ("A command as the launch
+  prompt"), pending approval.
+
+  Copilot CLI's TUI-injection contract is verified for 1.0.40 only, so the
+  1.0.105 this issue was observed on keeps the line behind the preamble until
+  that row is re-verified for it. A headless launch is unchanged: it has no
+  running session to type into.

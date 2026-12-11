@@ -66,6 +66,11 @@ use crate::types::{Account, AccountStatus, AgentSoftware};
 
 /// Claude Code's authorize endpoint (2.1.322).
 pub const CLAUDE_AUTHORIZE_URL: &str = "https://claude.com/cai/oauth/authorize";
+/// The claude.ai origin Claude Code 2.1.322 declares beside the authorize URL
+/// (`CLAUDE_AI_ORIGIN`). The authorize endpoint answers `307` to
+/// `https://claude.ai/oauth/authorize?…` (measured on 2026-12-10), so the
+/// consent page is served from this origin.
+pub const CLAUDE_AI_ORIGIN: &str = "https://claude.ai";
 /// Claude Code's profile endpoint (2.1.322).
 pub const CLAUDE_PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
 /// The token endpoint's path, which a test override of
@@ -81,6 +86,9 @@ pub const REQUIRED_SCOPES: [&str; 2] = ["user:profile", "user:sessions:claude_co
 
 /// Overrides the authorize endpoint (a loopback address only).
 pub const AUTHORIZE_URL_ENV: &str = "AH_CLAUDE_OAUTH_AUTHORIZE_URL";
+/// Overrides the claude.ai origin the authorize endpoint redirects to (a
+/// loopback address only).
+pub const CLAUDE_AI_ORIGIN_ENV: &str = "AH_CLAUDE_AI_ORIGIN";
 /// Overrides the token endpoint (a loopback address only).
 pub const TOKEN_URL_ENV: &str = "AH_CLAUDE_OAUTH_TOKEN_URL";
 /// Overrides the profile endpoint (a loopback address only).
@@ -151,6 +159,18 @@ pub enum FullLoginError {
     /// answers this).
     #[error("the browser profile is not signed in to Claude: {0}")]
     NotSignedIn(String),
+    /// The authorize step landed on claude.ai's sign-in page (`/login`,
+    /// e.g. `/login?reauth=1&from=logout&returnTo=/oauth/authorize…`) on a
+    /// consent origin: claude.ai wants the account to sign in again before it
+    /// shows the consent page, even where its home page looks signed in.
+    /// The re-login answers it with a forced email sign-in. The detail names
+    /// the page kind only, never its query (which carries the address and
+    /// the PKCE state).
+    #[error(
+        "Claude asks the browser profile to sign in again before it shows the consent page \
+         ({0}); sign it in by the email link (`ah credentials relogin`)"
+    )]
+    ReauthRequired(String),
     /// The consent page is not one the provisional locators recognise.
     #[error("the consent page is not in the expected state: {0}")]
     UnexpectedPage(String),
@@ -161,6 +181,13 @@ pub enum FullLoginError {
     /// `/callback` with the generated `state`.
     #[error("the authorization redirect was refused: {0}")]
     UnexpectedRedirect(String),
+    /// Nobody approved the consent page in the visible window in time
+    /// ([`ConsentApprover::Person`]).
+    #[error(
+        "nobody approved the Claude consent page within {0} minutes; run the mint again and \
+         click Authorize in its browser window"
+    )]
+    ConsentNotGiven(u64),
     /// No redirect reached the loopback listener in time.
     #[error("no authorization redirect reached the loopback listener in time")]
     NoCallback,
@@ -210,6 +237,18 @@ pub enum FullLoginError {
     /// The held refresh failed.
     #[error("the held login's refresh failed: {} ({})", .0.code(), .0.reason())]
     Refresh(HeldFailure),
+    /// The target account holds a `claude setup-token` (the proxy's
+    /// inference-only login). A full login is never minted over it; it goes
+    /// under a parallel label linked to the setup-token account.
+    #[error(
+        "claude:{account} holds a setup token, which a full login never replaces; mint the \
+         full login under `{account}-cloud` (`--account {account}-cloud`) and link it with \
+         `cloud.accounts.{account}-cloud.limits-account = \"claude:{account}\"`"
+    )]
+    SetupTokenAccount {
+        /// The account named by the mint.
+        account: String,
+    },
     /// The launch directory already holds a Claude login with a real refresh
     /// token (someone ran `/login` there): a second holder of the account.
     /// It is not overwritten, so the operator sees it.
@@ -228,8 +267,10 @@ impl FullLoginError {
             Self::Browser(_) => "browser",
             Self::Protocol(_) => "protocol",
             Self::NotSignedIn(_) => "not-signed-in",
+            Self::ReauthRequired(_) => "reauth-required",
             Self::UnexpectedPage(_) => "unexpected-page",
             Self::ConsentRefused => "consent-refused",
+            Self::ConsentNotGiven(_) => "consent-not-given",
             Self::UnexpectedRedirect(_) => "unexpected-redirect",
             Self::NoCallback => "no-callback",
             Self::ExchangeFailed(_) => "exchange-failed",
@@ -243,6 +284,7 @@ impl FullLoginError {
             Self::Store(_) => "store",
             Self::Refresh(_) => "refresh",
             Self::ForeignLogin(_) => "foreign-login",
+            Self::SetupTokenAccount { .. } => "setup-token-account",
         }
     }
 
@@ -362,11 +404,15 @@ impl std::fmt::Debug for MintedFullLogin {
 // Endpoints
 // ---------------------------------------------------------------------------
 
-/// The three provider endpoints of a mint.
+/// The three provider endpoints of a mint, and the origin the authorize
+/// page may redirect to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FullLoginEndpoints {
     /// The authorize page.
     pub authorize: Url,
+    /// The second origin the consent page may be served from: the
+    /// authorize endpoint redirects there ([`CLAUDE_AI_ORIGIN`]).
+    pub claude_ai: Url,
     /// The token endpoint.
     pub token: Url,
     /// The profile endpoint.
@@ -405,13 +451,17 @@ impl FullLoginEndpoints {
     pub fn production() -> Self {
         Self {
             authorize: Url::parse(CLAUDE_AUTHORIZE_URL).expect("pinned URL parses"),
+            claude_ai: Url::parse(CLAUDE_AI_ORIGIN).expect("pinned URL parses"),
             token: Url::parse(crate::claude::CLAUDE_OAUTH_TOKEN_URL).expect("pinned URL parses"),
             profile: Url::parse(CLAUDE_PROFILE_URL).expect("pinned URL parses"),
         }
     }
 
     /// The production endpoints with the given overrides. Each must be on a
-    /// loopback address (`http` or `https`).
+    /// loopback address (`http` or `https`). An overridden authorize
+    /// endpoint also replaces the claude.ai origin with its own origin, so a
+    /// simulated provider is never paired with the live claude.ai;
+    /// [`Self::with_claude_ai_origin`] names a second simulated origin.
     pub fn with_overrides(
         authorize: Option<&str>,
         token: Option<&str>,
@@ -420,6 +470,7 @@ impl FullLoginEndpoints {
         let mut endpoints = Self::production();
         if let Some(value) = authorize {
             endpoints.authorize = endpoint(AUTHORIZE_URL_ENV, value)?;
+            endpoints.claude_ai = endpoints.authorize.clone();
         }
         if let Some(value) = token {
             endpoints.token = endpoint(TOKEN_URL_ENV, value)?;
@@ -430,15 +481,37 @@ impl FullLoginEndpoints {
         Ok(endpoints)
     }
 
+    /// These endpoints with the claude.ai origin replaced by `origin` (a
+    /// loopback address only; `None` keeps it).
+    pub fn with_claude_ai_origin(mut self, origin: Option<&str>) -> Result<Self, FullLoginError> {
+        if let Some(value) = origin {
+            self.claude_ai = endpoint(CLAUDE_AI_ORIGIN_ENV, value)?;
+        }
+        Ok(self)
+    }
+
     /// The production endpoints with the overrides of [`AUTHORIZE_URL_ENV`],
-    /// [`TOKEN_URL_ENV`] and [`PROFILE_URL_ENV`].
+    /// [`CLAUDE_AI_ORIGIN_ENV`], [`TOKEN_URL_ENV`] and [`PROFILE_URL_ENV`].
     pub fn from_env() -> Result<Self, FullLoginError> {
         let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
         Self::with_overrides(
             var(AUTHORIZE_URL_ENV).as_deref(),
             var(TOKEN_URL_ENV).as_deref(),
             var(PROFILE_URL_ENV).as_deref(),
-        )
+        )?
+        .with_claude_ai_origin(var(CLAUDE_AI_ORIGIN_ENV).as_deref())
+    }
+
+    /// The origins the consent page may be served from: the authorize
+    /// endpoint's and the claude.ai origin it redirects to (one entry when
+    /// they are the same). Any other origin is not the consent page.
+    pub fn consent_origins(&self) -> Vec<String> {
+        let mut origins = vec![self.authorize.origin().ascii_serialization()];
+        let second = self.claude_ai.origin().ascii_serialization();
+        if !origins.contains(&second) {
+            origins.push(second);
+        }
+        origins
     }
 
     /// The authorize URL of one request, with the parameters in Claude Code's
@@ -770,15 +843,94 @@ impl CallbackListener {
 /// How the consent page is driven. Production: [`CdpConsentTransport`].
 #[async_trait::async_trait]
 pub trait ConsentTransport: Send {
-    /// Open `authorize_url`, recognise the consent page and approve it once.
+    /// Open `authorize_url`, recognise the consent page (served from one of
+    /// `consent_origins`, [`FullLoginEndpoints::consent_origins`]) and
+    /// approve it once.
     /// Returns `Ok` once `redirected` turns `true` (the loopback listener
     /// decided a request) or its sender is gone; the mint then reads the
     /// listener's verdict.
     async fn approve(
         &mut self,
         authorize_url: &Url,
+        consent_origins: &[String],
         redirected: watch::Receiver<bool>,
     ) -> Result<(), FullLoginError>;
+
+    /// The longest the approval may take, from the browser's start to the
+    /// redirect. The loopback listener waits at least this long. Zero: the
+    /// request's own `callback_timeout` decides.
+    fn approval_window(&self) -> Duration {
+        Duration::ZERO
+    }
+}
+
+/// Which page a person is handed ([`ConsentApprover::Person`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffStep {
+    /// A sign-in page on the way to consent: the person signs in in the same
+    /// window (claude.ai's email link: "Continue with email", then the link's
+    /// "Sign in here instead"), after which the window returns to consent.
+    SignIn,
+    /// The consent page: the person checks "Logged in as" and clicks
+    /// Authorize.
+    Consent,
+}
+
+/// What a person is told when a page is handed to them
+/// ([`ConsentApprover::Person`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsentHandoff {
+    /// The page handed over.
+    pub step: HandoffStep,
+    /// The origin the consent page is served from (`https://claude.ai`).
+    pub origin: String,
+    /// How long the window waits for the click.
+    pub wait: Duration,
+}
+
+/// Who clicks Authorize on the recognised consent page.
+///
+/// claude.ai's Authorize handler mints an attestation carrying an hCaptcha
+/// token before it calls the authorize endpoint, and hCaptcha withholds the
+/// token from automation (seen live on 2026-12-10: the button stays
+/// `aria-busy`, a hidden "hCaptcha challenge" frame appears). Agent Harbor
+/// does not work around it: no solver, no substituted attestation. So the
+/// live consent is a person's click in the visible window, the one
+/// interactive step of a login (CLD-AREQ6); everything before it (the
+/// sign-in) and after it (the exchange, custody) stays automated.
+#[derive(Clone)]
+pub enum ConsentApprover {
+    /// The driver clicks Authorize with trusted input (CDP
+    /// `Input.dispatchMouseEvent`). For a provider page without an
+    /// attestation: the hermetic simulated provider.
+    Click,
+    /// A person clicks Authorize in the visible window: the driver
+    /// recognises the page, calls `notify` once, and waits up to `wait` for
+    /// the redirect, never clicking itself. The caller keeps the window
+    /// visible (the CLI refuses `--headless` with it).
+    Person {
+        /// How long to wait for the click (and, with `sign_in`, for the
+        /// sign-in before it).
+        wait: Duration,
+        /// A sign-in page on the way to consent (`not-signed-in`,
+        /// `reauth-required`) is handed to the person too, and the driver
+        /// waits for the window to reach consent, instead of stopping so a
+        /// re-login can sign in by itself.
+        sign_in: bool,
+        /// Tells the person (stderr, an attention item).
+        notify: std::sync::Arc<dyn Fn(&ConsentHandoff) + Send + Sync>,
+    },
+}
+
+impl std::fmt::Debug for ConsentApprover {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Click => f.write_str("Click"),
+            Self::Person { wait, sign_in, .. } => {
+                f.debug_struct("Person").field("wait", wait).field("sign_in", sign_in).finish()
+            }
+        }
+    }
 }
 
 /// The labels the CDP driver reads Claude's authorize page by: roles,
@@ -791,7 +943,11 @@ pub struct ClaudeConsentLocators;
 impl ClaudeConsentLocators {
     /// The accessible name of the one button that approves the grant.
     pub const APPROVE_BUTTON: &'static str = "Authorize";
-    /// Text of the consent page's heading.
+    /// Text of the consent page: "Claude Code would like to connect to your
+    /// Claude chat account" (live on 2026-12-10, with the buttons "Authorize"
+    /// and "Decline" and "Logged in as <email>"). Matched in a heading or,
+    /// since the live page's element is not known to be one, anywhere in the
+    /// page's visible text.
     pub const CONSENT_HEADING_MARKER: &'static str = "would like to connect";
     /// The sign-in page's button (the email-login driver's
     /// `continue_button`).
@@ -808,6 +964,8 @@ impl ClaudeConsentLocators {
 pub struct ConsentPageState {
     /// `location.origin`.
     pub origin: String,
+    /// `location.pathname`.
+    pub path: String,
     /// `document.readyState == "complete"`.
     pub complete: bool,
     /// Visible buttons named [`ClaudeConsentLocators::APPROVE_BUTTON`].
@@ -829,22 +987,40 @@ pub enum ConsentPage {
     Ready,
     /// Stop: not signed in.
     NotSignedIn(String),
+    /// Stop: claude.ai's sign-in page on a consent origin
+    /// ([`FullLoginError::ReauthRequired`]).
+    ReauthRequired(String),
     /// Stop: not the expected page.
     Unexpected(String),
     /// Stop: the provider refused.
     Refused,
 }
 
-/// Classify a pre-click state against the authorize origin.
-pub fn classify_consent_page(state: &ConsentPageState, origin: &str) -> ConsentPage {
+/// Whether `path` is a sign-in page: it has a `login` segment (claude.ai's
+/// `/login`, `/login/…`; a prefixed `/…/login` of a simulated provider). After
+/// the authorize hop a signed-out or logged-out browser lands on
+/// `/login?reauth=1&from=logout&returnTo=/oauth/authorize…` ("Log in —
+/// Continue with your Claude.ai account to authenticate connections", seen
+/// on 2026-12-10); whatever buttons it shows, it is never the consent page.
+fn is_sign_in_path(path: &str) -> bool {
+    path.split('/').any(|segment| segment.eq_ignore_ascii_case("login"))
+}
+
+/// Classify a pre-click state against the consent origins
+/// ([`FullLoginEndpoints::consent_origins`]).
+pub fn classify_consent_page(state: &ConsentPageState, origins: &[String]) -> ConsentPage {
     if !state.complete {
         return ConsentPage::Wait;
     }
-    if state.origin != origin {
+    if !origins.contains(&state.origin) {
         return ConsentPage::NotSignedIn(format!(
-            "the page moved to {} instead of {origin}",
-            state.origin
+            "the page moved to {} instead of {}",
+            state.origin,
+            origins.join(" or ")
         ));
+    }
+    if is_sign_in_path(&state.path) {
+        return ConsentPage::ReauthRequired(format!("the sign-in page of {}", state.origin));
     }
     if state.sign_in > 0 {
         return ConsentPage::NotSignedIn("the authorize page asks to sign in".into());
@@ -888,10 +1064,11 @@ fn consent_state_script() -> String {
     let lit = |s: &str| serde_json::to_string(&s.to_lowercase()).expect("string serializes");
     format!(
         "(() => {{ {prelude} \
-         return {{ origin: location.origin, complete: document.readyState === 'complete', \
+         return {{ origin: location.origin, path: location.pathname, complete: document.readyState === 'complete', \
          approve: approve.length, \
          signIn: buttons.filter((b) => name(b) === {sign_in}).length + labels.filter((l) => l === {email}).length, \
-         consent: headings.filter((h) => h.includes({consent})).length, \
+         consent: headings.filter((h) => h.includes({consent})).length \
+           || (norm(document.body ? document.body.innerText : '').includes({consent}) ? 1 : 0), \
          refused: headings.filter((h) => refusedMarkers.some((m) => h.includes(m))).length }}; }})()",
         prelude = locator_prelude(),
         sign_in = lit(ClaudeConsentLocators::SIGN_IN_BUTTON),
@@ -911,6 +1088,7 @@ fn parse_consent_state(value: &Value) -> Option<ConsentPageState> {
     let count = |key: &str| value.get(key).and_then(Value::as_u64).map(|n| n as u32);
     Some(ConsentPageState {
         origin: value.get("origin")?.as_str()?.to_string(),
+        path: value.get("path").and_then(Value::as_str).unwrap_or_default().to_string(),
         complete: value.get("complete")?.as_bool()?,
         approve: count("approve")?,
         sign_in: count("signIn")?,
@@ -930,15 +1108,27 @@ pub struct CdpConsentTransport {
     pub page_timeout: Duration,
     /// How long the redirect may take after the approval.
     pub callback_timeout: Duration,
+    /// Who clicks Authorize.
+    pub approver: ConsentApprover,
 }
 
 impl CdpConsentTransport {
-    /// A transport for `launch` with 30-second timeouts.
+    /// How long a person has for one step (zero for a driver's click).
+    fn person_wait(&self) -> Duration {
+        match &self.approver {
+            ConsentApprover::Click => Duration::ZERO,
+            ConsentApprover::Person { wait, .. } => *wait,
+        }
+    }
+
+    /// A transport for `launch` with 30-second timeouts whose driver clicks
+    /// Authorize itself ([`ConsentApprover::Click`]).
     pub fn new(launch: BrowserLaunch) -> Self {
         Self {
             launch,
             page_timeout: Duration::from_secs(30),
             callback_timeout: Duration::from_secs(30),
+            approver: ConsentApprover::Click,
         }
     }
 }
@@ -967,9 +1157,9 @@ impl CdpConsentTransport {
         cdp: &mut Cdp,
         session: &str,
         authorize_url: &Url,
+        origins: &[String],
         mut redirected: watch::Receiver<bool>,
     ) -> Result<(), FullLoginError> {
-        let origin = authorize_url.origin().ascii_serialization();
         let navigated = cdp
             .call(
                 "Page.navigate",
@@ -982,8 +1172,13 @@ impl CdpConsentTransport {
                 "the browser could not load the authorize page".into(),
             ));
         }
-        let deadline = Instant::now() + self.page_timeout;
+        let mut deadline = Instant::now() + self.page_timeout;
         let mut last: Option<ConsentPageState> = None;
+        // A person signing in (`ConsentApprover::Person` with `sign_in`):
+        // when the window was handed over, and when it last sat on a
+        // signed-in landing page.
+        let mut signing_in = false;
+        let mut landed_since: Option<Instant> = None;
         loop {
             if redirect_arrived(&mut redirected, Duration::ZERO).await {
                 // The provider redirected without a click (an already
@@ -991,9 +1186,67 @@ impl CdpConsentTransport {
                 return Ok(());
             }
             if let Some(state) = read_consent_state(cdp, session).await {
-                match classify_consent_page(&state, &origin) {
+                let page = classify_consent_page(&state, origins);
+                let person_signs_in = matches!(
+                    &self.approver,
+                    ConsentApprover::Person { sign_in: true, .. }
+                ) && matches!(
+                    page,
+                    ConsentPage::NotSignedIn(_) | ConsentPage::ReauthRequired(_)
+                );
+                if person_signs_in || signing_in {
+                    if !signing_in && person_signs_in {
+                        if let ConsentApprover::Person { wait, notify, .. } = &self.approver {
+                            notify(&ConsentHandoff {
+                                step: HandoffStep::SignIn,
+                                origin: state.origin.clone(),
+                                wait: *wait,
+                            });
+                            deadline = Instant::now() + *wait;
+                        }
+                        signing_in = true;
+                    }
+                    if page == ConsentPage::Ready {
+                        break;
+                    }
+                    if page == ConsentPage::Refused {
+                        return Err(FullLoginError::ConsentRefused);
+                    }
+                    // The email link can leave the window on claude.ai's
+                    // signed-in landing page (`/new`) rather than back on
+                    // the authorize page; after a moment there, open the
+                    // authorize page again.
+                    let landed = state.complete
+                        && origins.contains(&state.origin)
+                        && matches!(state.path.as_str(), "/" | "/new");
+                    landed_since = match (landed, landed_since) {
+                        (true, Some(since)) if since.elapsed() >= Duration::from_secs(3) => {
+                            let _ = cdp
+                                .call(
+                                    "Page.navigate",
+                                    json!({ "url": authorize_url.as_str() }),
+                                    Some(session),
+                                )
+                                .await;
+                            None
+                        }
+                        (true, since) => since.or_else(|| Some(Instant::now())),
+                        (false, _) => None,
+                    };
+                    if Instant::now() >= deadline {
+                        return Err(FullLoginError::ConsentNotGiven(
+                            self.person_wait().as_secs().div_ceil(60),
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+                match page {
                     ConsentPage::Ready => break,
                     ConsentPage::NotSignedIn(why) => return Err(FullLoginError::NotSignedIn(why)),
+                    ConsentPage::ReauthRequired(why) => {
+                        return Err(FullLoginError::ReauthRequired(why));
+                    }
                     ConsentPage::Unexpected(why) => {
                         return Err(FullLoginError::UnexpectedPage(why));
                     }
@@ -1014,21 +1267,44 @@ impl CdpConsentTransport {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
 
-        crate::cdp_mint::click_found(cdp, session, &approve_finder(), "the Authorize button")
-            .await?;
-
-        let deadline = Instant::now() + self.callback_timeout;
+        let deadline = match &self.approver {
+            ConsentApprover::Click => {
+                crate::cdp_mint::click_found(
+                    cdp,
+                    session,
+                    &approve_finder(),
+                    "the Authorize button",
+                )
+                .await?;
+                Instant::now() + self.callback_timeout
+            }
+            ConsentApprover::Person { wait, notify, .. } => {
+                let origin =
+                    read_consent_state(cdp, session).await.map(|s| s.origin).unwrap_or_default();
+                notify(&ConsentHandoff {
+                    step: HandoffStep::Consent,
+                    origin,
+                    wait: *wait,
+                });
+                Instant::now() + *wait
+            }
+        };
         loop {
             if redirect_arrived(&mut redirected, Duration::from_millis(200)).await {
                 return Ok(());
             }
             if let Some(state) = read_consent_state(cdp, session).await {
-                if state.origin == origin && state.refused > 0 {
+                if origins.contains(&state.origin) && state.refused > 0 {
                     return Err(FullLoginError::ConsentRefused);
                 }
             }
             if Instant::now() >= deadline {
-                return Err(FullLoginError::NoCallback);
+                return Err(match &self.approver {
+                    ConsentApprover::Click => FullLoginError::NoCallback,
+                    ConsentApprover::Person { wait, .. } => {
+                        FullLoginError::ConsentNotGiven(wait.as_secs().div_ceil(60))
+                    }
+                });
             }
         }
     }
@@ -1039,13 +1315,22 @@ impl ConsentTransport for CdpConsentTransport {
     async fn approve(
         &mut self,
         authorize_url: &Url,
+        consent_origins: &[String],
         redirected: watch::Receiver<bool>,
     ) -> Result<(), FullLoginError> {
         let browser = LaunchedBrowser::launch(&self.launch).await?;
         let outcome: Result<(), FullLoginError> = async {
             let mut cdp = browser.devtools().await?;
             let (target_id, session) = crate::cdp_mint::attach_first_page(&mut cdp).await?;
-            let result = self.drive_page(&mut cdp, &session, authorize_url, redirected).await;
+            let result = self
+                .drive_page(
+                    &mut cdp,
+                    &session,
+                    authorize_url,
+                    consent_origins,
+                    redirected,
+                )
+                .await;
             let _ = cdp.call("Target.closeTarget", json!({ "targetId": target_id }), None).await;
             let _ = cdp.call("Browser.close", json!({}), None).await;
             result
@@ -1053,6 +1338,21 @@ impl ConsentTransport for CdpConsentTransport {
         .await;
         browser.terminate().await;
         outcome
+    }
+
+    fn approval_window(&self) -> Duration {
+        let approval = match &self.approver {
+            ConsentApprover::Click => self.callback_timeout,
+            // A sign-in and then the click, each up to `wait`.
+            ConsentApprover::Person { wait, sign_in, .. } => {
+                if *sign_in {
+                    *wait * 2
+                } else {
+                    *wait
+                }
+            }
+        };
+        self.launch.startup_timeout + self.page_timeout + approval
     }
 }
 
@@ -1360,11 +1660,18 @@ pub async fn mint_full_login(
     let authorize_url = request.endpoints.authorize_url(&redirect_uri, &pkce);
     let (arrived, redirected) = watch::channel(false);
     let state = Zeroizing::new(pkce.state().to_string());
-    let timeout = request.callback_timeout;
+    let timeout = request.callback_timeout.max(transport.approval_window());
     let callback =
         tokio::spawn(async move { listener.accept_one(state.as_str(), arrived, timeout).await });
 
-    if let Err(error) = transport.approve(&authorize_url, redirected).await {
+    if let Err(error) = transport
+        .approve(
+            &authorize_url,
+            &request.endpoints.consent_origins(),
+            redirected,
+        )
+        .await
+    {
         callback.abort();
         return Err(error);
     }
@@ -1441,6 +1748,50 @@ pub fn recorded_account_fingerprint(payload: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+/// Why the existing account `existing` cannot receive a full login minted on
+/// the vault device `device`: it is encrypted at rest, holds a setup token
+/// ([`FullLoginError::SetupTokenAccount`]), or is held by another device.
+fn refuse_unholdable_target(existing: &Account, device: &str) -> Result<(), FullLoginError> {
+    let account_name = &existing.name;
+    if existing.encrypted {
+        return Err(FullLoginError::Store(format!(
+            "claude:{account_name} is encrypted at rest and cannot be held (`ah credentials \
+             decrypt` it first)"
+        )));
+    }
+    if existing.credential_kind == Some(crate::kind::CredentialKind::LongLivedIssuedToken) {
+        return Err(FullLoginError::SetupTokenAccount {
+            account: account_name.clone(),
+        });
+    }
+    if let Some(holder) = &existing.holder {
+        if holder.device != device {
+            return Err(FullLoginError::NotHeld(format!(
+                "claude:{account_name} is held by another device; re-authenticate it there"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse, before any browser opens, a mint whose login [`store_full_login`]
+/// would refuse after consent for a reason the registry already shows: this
+/// host is not a vault device ([`FullLoginError::NoVaultDevice`]), or the
+/// account `account_name` exists and cannot hold the login (encrypted at
+/// rest, a setup token, held by another device). The checks that need the
+/// minted login (the account fingerprint) stay in [`store_full_login`].
+pub async fn check_full_login_target(
+    config: &CredentialsConfig,
+    account_name: &str,
+) -> Result<(), FullLoginError> {
+    let device = this_host_device_id(config).ok_or(FullLoginError::NoVaultDevice)?;
+    let registry = load_registry(config).await.map_err(FullLoginError::store)?;
+    match registry.find_account_by_name_and_agent(account_name, &AgentSoftware::Claude) {
+        Some(existing) => refuse_unholdable_target(existing, &device),
+        None => Ok(()),
+    }
+}
+
 /// Store `minted` as the held Claude login `account_name` of this host.
 ///
 /// A new name becomes a held `rotating-token` entry with a holder record
@@ -1474,24 +1825,7 @@ pub async fn store_full_login(
             .map_err(FullLoginError::store)?;
         return Ok((held, StoreOutcome::NewCustody));
     };
-    if existing.encrypted {
-        return Err(FullLoginError::Store(format!(
-            "claude:{account_name} is encrypted at rest and cannot be held (`ah credentials \
-             decrypt` it first)"
-        )));
-    }
-    if existing.credential_kind == Some(crate::kind::CredentialKind::LongLivedIssuedToken) {
-        return Err(FullLoginError::Store(format!(
-            "claude:{account_name} holds a setup token; mint the full login under another name"
-        )));
-    }
-    if let Some(holder) = &existing.holder {
-        if holder.device != device {
-            return Err(FullLoginError::NotHeld(format!(
-                "claude:{account_name} is held by another device; re-authenticate it there"
-            )));
-        }
-    }
+    refuse_unholdable_target(&existing, &device)?;
 
     let lock = lock_account_credentials(config, &existing)
         .await
@@ -1561,6 +1895,9 @@ pub struct Materialized {
     pub expires_at: DateTime<Utc>,
     /// Whether the held login was refreshed first.
     pub refreshed: bool,
+    /// The account fingerprint the held login records
+    /// ([`recorded_account_fingerprint`]), when it records one.
+    pub account_fingerprint: Option<String>,
 }
 
 impl Materialized {
@@ -1742,6 +2079,7 @@ pub async fn materialize(
             .checked_sub_signed(margin)
             .is_none_or(|refresh_from| refresh_from <= Utc::now())
     });
+    let account_fingerprint = recorded_account_fingerprint(stored.expose()).map(str::to_string);
     let (current, refreshed) = if due {
         let report = refresh_held_login_while_locked(
             config,
@@ -1788,7 +2126,158 @@ pub async fn materialize(
         credentials_file,
         expires_at,
         refreshed,
+        account_fingerprint,
     })
+}
+
+/// Seed `oauthAccount.accountUuid` and `oauthAccount.organizationUuid` in
+/// `<dir>/.claude.json` for a materialized login (spec Claude-Code-Web.md
+/// § "Accounts and their logins": the preflight's GitHub calls name the
+/// organization, and Claude Code reads its account from this file).
+///
+/// The held login records only fingerprints, never the uuids, so they come
+/// from the profile endpoint, called with the materialized access token.
+/// Nothing is fetched when the file already names an organization and an
+/// account whose fingerprint is `expected` (or any account when `expected`
+/// is `None`). The profile's account must be `expected`
+/// ([`FullLoginError::WrongAccount`] otherwise, and nothing is written).
+/// The other keys of the file, and of `oauthAccount` when the account is
+/// unchanged, are kept.
+pub async fn seed_account_identity(
+    dir: &Path,
+    endpoints: &FullLoginEndpoints,
+    expected: Option<&str>,
+) -> Result<(), FullLoginError> {
+    let path = dir.join(STATE_FILE);
+    let mut state = match tokio::fs::read(&path).await {
+        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+            Ok(Value::Object(map)) => map,
+            _ => {
+                return Err(FullLoginError::Store(format!(
+                    "{} is not a JSON object; it was not overwritten",
+                    path.display()
+                )));
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
+        Err(e) => return Err(FullLoginError::store(e)),
+    };
+    let text_of = |key: &str| {
+        state
+            .get("oauthAccount")
+            .and_then(|a| a.get(key))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+    };
+    let known_account = text_of("accountUuid");
+    if let (Some(account), Some(_)) = (&known_account, text_of("organizationUuid")) {
+        if expected.is_none_or(|e| fingerprint_matches(e, &account_fingerprint(account))) {
+            return Ok(());
+        }
+    }
+
+    let credentials = SecretPayload::new(
+        serde_json::from_slice::<Value>(&Zeroizing::new(
+            tokio::fs::read(dir.join(CREDENTIALS_FILE))
+                .await
+                .map_err(FullLoginError::store)?,
+        ))
+        .map_err(|_| FullLoginError::Store("the materialized login is not JSON".into()))?,
+    );
+    let access = Zeroizing::new(
+        credentials
+            .expose()
+            .pointer("/claudeAiOauth/accessToken")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| {
+                FullLoginError::Store("the materialized login has no access token".into())
+            })?
+            .to_string(),
+    );
+    drop(credentials);
+    let profile = fetch_profile(&http_client()?, endpoints, &access).await?;
+    let found = account_fingerprint(&profile.account_uuid);
+    if let Some(expected) = expected {
+        if !fingerprint_matches(expected, &found) {
+            return Err(FullLoginError::WrongAccount {
+                expected: short_fingerprint(expected),
+                found: short_fingerprint(&found),
+            });
+        }
+    }
+    let organization = profile.organization_uuid.clone().ok_or_else(|| {
+        FullLoginError::MalformedAnswer("the profile answer names no organization".into())
+    })?;
+    // Another account's remembered fields (its e-mail, its role) go.
+    let mut account = match state.remove("oauthAccount") {
+        Some(Value::Object(map)) if known_account.as_deref() == Some(&profile.account_uuid) => map,
+        _ => Map::new(),
+    };
+    account.insert(
+        "accountUuid".into(),
+        Value::String(profile.account_uuid.clone()),
+    );
+    account.insert("organizationUuid".into(), Value::String(organization));
+    state.insert("oauthAccount".into(), Value::Object(account));
+    let bytes = serde_json::to_vec_pretty(&Value::Object(state)).map_err(FullLoginError::store)?;
+    atomic_write_private_file(&path, &bytes).await.map_err(FullLoginError::store)
+}
+
+/// Materialize the held full login of the Claude account `account_name`
+/// into `dir` for an `ah cloud` preflight, launch or watch pass (spec
+/// Claude-Code-Web.md § "Accounts and their logins"): [`materialize`] with
+/// [`DEFAULT_LAUNCH_MARGIN`], then [`seed_account_identity`]. `Ok(None)`
+/// when the credential registry has no Claude account of that name (the
+/// directory is then the operator's to fill). A setup-token account is
+/// refused ([`FullLoginError::SetupTokenAccount`]).
+pub async fn materialize_cloud_login(
+    config: &CredentialsConfig,
+    account_name: &str,
+    dir: &Path,
+    endpoints: &FullLoginEndpoints,
+) -> Result<Option<Materialized>, FullLoginError> {
+    let registry = load_registry(config).await.map_err(FullLoginError::store)?;
+    let Some(entry) = registry
+        .find_account_by_name_and_agent(account_name, &AgentSoftware::Claude)
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    if entry.credential_kind == Some(crate::kind::CredentialKind::LongLivedIssuedToken) {
+        return Err(FullLoginError::SetupTokenAccount {
+            account: entry.name,
+        });
+    }
+    let refresh = endpoints.refresh_endpoints(None)?;
+    let materialized = materialize(config, &entry, dir, DEFAULT_LAUNCH_MARGIN, &refresh).await?;
+    seed_account_identity(dir, endpoints, materialized.account_fingerprint.as_deref()).await?;
+    Ok(Some(materialized))
+}
+
+/// The held-login lock of the cloud account `account_name`: the lock
+/// [`materialize`] holds while it refreshes and writes the login. A provider
+/// action sent with the login that must not race a refresh of it, the claim
+/// of a banked reset (Claude-Code-Web.md CLD-AREQ17, milestone CLD-M11),
+/// runs while holding it. `Ok(None)` when the credential registry has no
+/// Claude account of that name (the login is then the operator's directory,
+/// and the caller locks its file instead).
+pub async fn lock_cloud_login(
+    config: &CredentialsConfig,
+    account_name: &str,
+) -> Result<Option<crate::storage::CredentialFileLock>, FullLoginError> {
+    let registry = load_registry(config).await.map_err(FullLoginError::store)?;
+    let Some(entry) = registry
+        .find_account_by_name_and_agent(account_name, &AgentSoftware::Claude)
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    lock_account_credentials(config, &entry)
+        .await
+        .map(Some)
+        .map_err(FullLoginError::store)
 }
 
 #[cfg(test)]

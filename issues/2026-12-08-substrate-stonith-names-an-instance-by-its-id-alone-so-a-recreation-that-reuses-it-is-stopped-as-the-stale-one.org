@@ -1,0 +1,67 @@
+#+TITLE: Substrate STONITH names an instance by its id alone, so a recreation that reuses the id is stopped as the stale one
+
+* Issue
+  :PROPERTIES:
+  :status: open -- needs a decision on the birth identity a substrate fence checks (options below)
+  :recorded: 2026-12-08
+  :observed_in: agent-harbor sup-core-m4-substrate-fence (43054234ce + the M4 deliverable 5 substrate cases, uncommitted)
+  :area: =crates/ah-cli/src/agent/session_restart.rs= (=LedgerSubstrateController=), =crates/ah-cli/src/agent/operations_worker.rs= (=process_delete=)
+  :spec: =specs/Task-Resource-Management.md= §3 "Name/id reuse after wraparound", §8.3, §8.6; =specs/Agent-Session-Supervision.md= §4 step 6
+  :END:
+
+* Observed
+
+  =LedgerSubstrateController= stops a lease's instance through a =delete= op;
+  the operations worker deletes the id the lease recorded (=lease.vm_id=)
+  and confirms the stop when no instance is listed under that id. Its
+  =is_gone= also answers from the id alone. Nothing checks that the instance
+  listed under the id is the one the lease created.
+
+  On a substrate whose instance id is its name, a recreated instance takes
+  the stale one's id: a GCE instance (the adapter returns the instance name,
+  and the worker names an instance after its lease's session, so a
+  replacement for the same session gets the same name), an Incus container.
+  When the stale instance ended without the fence (it crashed and was
+  cleaned up) and a new one took its name, the STONITH of the stale lease
+  deletes the new instance, and until then =is_gone= answers "not gone"
+  for an instance that is gone.
+
+  The substrate cases of the M4 fence contract suite
+  (=ah_proc_contain::contract::substrate=, case "reused name or id") show it:
+  against the stateful cloud simulator in EC2 mode (new ids, names reused)
+  the production controller passes; with the simulator giving a recreated
+  instance its predecessor's id, as GCE and Incus do, the case fails with
+  "the instance reusing ... was stopped as the stale one" (run recorded in
+  the milestone's verification entry
+  =test_session_supervision_process_tree_fence_platform_contract=).
+
+* Expected
+
+  Agent Session Supervision §4 step 6 stops the old execution, the exact one,
+  and confirms it gone; the M4 contract suite's PID-reuse case is the
+  process-tree form of this: a process reusing a member's PID is neither
+  killed nor taken for the member. Task-Resource-Management §3 names the
+  hazard ("A new resource matches an old intent") and guards it by
+  comparing creation time to intent time. That guard does not separate the
+  two here: the recreated instance, like the stale one, was created after
+  the stale lease's intent.
+
+* Decision needed (M4-D5 BLOCKED)
+
+  Which birth identity the fence of a substrate instance checks, before the
+  delete and in the confirmation:
+
+  1. The owning lease tag of R3 (=ah-lease-id=): only an instance listed under
+     the recorded id and carrying the stale lease's tag is the stale one; an
+     instance under the id without it is protected, and the stale one counts
+     as absent. Every create already stamps it; adapters read it through
+     =list_tagged=. An instance created before R3 tagging carries none.
+  2. The provider's own birth identity, recorded at the R2 write-back and
+     compared: the creation time (=TaggedResource::created_at=, as
+     Task-Resource-Management §3 suggests), or a per-instance unique id (the
+     GCE numeric instance id, Incus =volatile.uuid=). Needs a lease column.
+  3. Both: the tag, and the birth identity where the adapter reports one.
+
+  And whether the remaining window between that check and a delete by name
+  (GCE and Incus delete by name, without a precondition) is accepted, or a
+  provider without a conditional delete must not delete by name at all.

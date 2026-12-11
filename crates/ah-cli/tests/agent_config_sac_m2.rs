@@ -59,6 +59,11 @@ const AMBIENT: &[&str] = &[
     "AH_SNAPSHOT_CLEANUP_TOKEN",
     "AH_SESSION_ID",
     "AH_RECORDINGS_DIR",
+    // The recorder of the session the tests may run in: a launch must never
+    // hand that recorder its launch prompt (each typed launch runs under a
+    // recorder of its own).
+    "AH_RECORDER_IPC_SOCKET",
+    "AH_RECORDER_LAUNCH_PROMPT_TOKEN",
     "_AH_TEST_HOME",
     // A provider endpoint override takes the launch off the capture wrapper
     // and onto the raw-`exec` path; each test chooses that path explicitly
@@ -199,7 +204,13 @@ exit 0
         script
     }
 
-    /// Run `ah <launcher> … <prompt>` with the fake agent, in place, unsandboxed.
+    /// Run `ah <launcher> … <prompt>` with the fake agent, in place,
+    /// unsandboxed, without transparent request capture (`--no-monitoring`):
+    /// what these launches check is what `ah` delivers around the agent, which
+    /// capture does not change, and a captured launch with no recorder waits
+    /// up to 15 s for a notification subscriber whenever the test inherits an
+    /// agent session's command-trace socket (`AH_CMDTRACE_SOCKET`, see
+    /// [`Self::launch_recording`]).
     fn launch(
         &self,
         launcher: &str,
@@ -208,10 +219,25 @@ exit 0
         extra: &[&str],
         log: &mut FailureLog,
     ) -> (Output, String) {
-        self.launch_with_env(launcher, binary_env, version, extra, &[], log)
+        self.launch_with_env(launcher, binary_env, version, extra, &[], false, log)
     }
 
-    /// [`Self::launch`] with extra environment variables for `ah`.
+    /// [`Self::launch`] with transparent request capture left on, for a test
+    /// that checks the capture wrapper's route.
+    fn launch_captured(
+        &self,
+        launcher: &str,
+        binary_env: &str,
+        version: &str,
+        extra: &[&str],
+        log: &mut FailureLog,
+    ) -> (Output, String) {
+        self.launch_with_env(launcher, binary_env, version, extra, &[], true, log)
+    }
+
+    /// [`Self::launch`] with extra environment variables for `ah`, and with
+    /// transparent request capture left on when `capture`.
+    #[allow(clippy::too_many_arguments)]
     fn launch_with_env(
         &self,
         launcher: &str,
@@ -219,6 +245,7 @@ exit 0
         version: &str,
         extra: &[&str],
         env: &[(&str, &str)],
+        capture: bool,
         log: &mut FailureLog,
     ) -> (Output, String) {
         let observed = self.base.join(format!("observed-{launcher}-{}.txt", extra.len()));
@@ -228,8 +255,11 @@ exit 0
         for name in AMBIENT {
             command.env_remove(name);
         }
+        command.arg(launcher);
+        if !capture {
+            command.arg("--no-monitoring");
+        }
         command
-            .arg(launcher)
             .args([
                 "--no-record",
                 "--non-interactive",
@@ -288,8 +318,11 @@ fn sac_m2_delivery_never_touches_tracked_files() {
     let fixture = Fixture::new(TWO_COMMANDS);
     let before = fixture.snapshot();
 
-    // Rule 1: Claude Code reads the session directory it is named.
-    let (out, seen) = fixture.launch(
+    // Rule 1: Claude Code reads the session directory it is named. This
+    // launch keeps request capture on, so delivery and teardown are covered
+    // through the capture wrapper too (the other route is
+    // `sac_m2_unwrapped_launch_tears_down_its_delivery`).
+    let (out, seen) = fixture.launch_captured(
         "claude",
         "AH_CLAUDE_BINARY",
         "2.1.322 (Claude Code)",
@@ -416,6 +449,9 @@ fn sac_m2_unwrapped_launch_tears_down_its_delivery() {
         "2.1.322 (Claude Code)",
         &[],
         &[("ANTHROPIC_BASE_URL", endpoint)],
+        // Capture stays on: the endpoint override is what takes this launch
+        // off the capture wrapper.
+        true,
         &mut log,
     );
     assert!(
@@ -439,6 +475,7 @@ fn sac_m2_unwrapped_launch_tears_down_its_delivery() {
         "0.68.0",
         &["--home-isolation", "host"],
         &[("GOOGLE_GEMINI_BASE_URL", endpoint)],
+        true,
         &mut log,
     );
     assert!(
@@ -595,4 +632,531 @@ deny = ["shell(git push*)"]
             "preview writes nothing ({written} exists)"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// SAC-M8: the launch prompt is typed as a user message of its own
+// ---------------------------------------------------------------------------
+
+/// The line a launch is given as its prompt: a command and its arguments.
+const COMMAND_LINE: &str = "/review src/lib.rs";
+
+/// The first line of the `ah-lib` base prompt every launch receives
+/// (ANC-AREQ4), which heads the session preamble.
+const PREAMBLE_HEADING: &str = "# Agent Harbor Environment System Instructions";
+
+/// One agent without a system-prompt channel, whose launch prompt is typed
+/// into its running session (`specs/Configuration.md` § "The launch prompt of
+/// an `assembly` launch").
+struct PreambleRow {
+    /// `ah <launcher>`, or `ah agent start --agent <agent>` when `None`.
+    launcher: Option<&'static str>,
+    /// The `--agent` spelling.
+    agent: &'static str,
+    binary_env: &'static str,
+    /// What the stand-in answers to `--version` for the configuration tests:
+    /// a release the agent's configuration facet records cover.
+    version: &'static str,
+    /// What it answers when its launch prompt is typed: a release inside the
+    /// agent's verified TUI-injection range
+    /// (`ah_agents::notification_capability::VERIFIED_TUI_INJECTION`), so
+    /// the recorder can tell when its first turn ends. `None`: the agent has
+    /// no verified contract, and its launch prompt stays in the first turn.
+    tui_version: Option<&'static str>,
+}
+
+const PREAMBLE_ROWS: &[PreambleRow] = &[
+    PreambleRow {
+        launcher: Some("codex"),
+        agent: "codex",
+        binary_env: "AH_CODEX_BINARY",
+        version: "codex-cli 0.167.1",
+        tui_version: Some("codex-cli 0.162.1"),
+    },
+    PreambleRow {
+        launcher: Some("gemini"),
+        agent: "gemini",
+        binary_env: "AH_GEMINI_BINARY",
+        version: "0.68.0",
+        tui_version: Some("0.60.0"),
+    },
+    PreambleRow {
+        launcher: None,
+        agent: "qwen",
+        binary_env: "AH_QWEN_BINARY",
+        version: "0.23.4",
+        tui_version: Some("0.23.4"),
+    },
+    PreambleRow {
+        launcher: Some("copilot"),
+        agent: "copilot",
+        binary_env: "AH_COPILOT_BINARY",
+        version: "1.0.105",
+        tui_version: Some("1.0.40"),
+    },
+    PreambleRow {
+        launcher: Some("opencode"),
+        agent: "opencode",
+        binary_env: "AH_OPENCODE_BINARY",
+        version: "1.19.5",
+        tui_version: Some("1.19.0"),
+    },
+    PreambleRow {
+        launcher: Some("goose"),
+        agent: "goose",
+        binary_env: "AH_GOOSE_BINARY",
+        version: "1.61.1",
+        tui_version: Some("1.50.1"),
+    },
+    PreambleRow {
+        launcher: Some("grok"),
+        agent: "grok",
+        binary_env: "AH_GROK_BINARY",
+        version: "1.0.77",
+        tui_version: Some("1.0.52"),
+    },
+    PreambleRow {
+        launcher: Some("amp"),
+        agent: "amp",
+        binary_env: "AH_AMP_BINARY",
+        version: "0.0.1794369644",
+        tui_version: None,
+    },
+    PreambleRow {
+        launcher: Some("agy"),
+        agent: "agy",
+        binary_env: "AH_ANTIGRAVITY_BINARY",
+        version: "1.5.5",
+        tui_version: Some("1.3.5"),
+    },
+];
+
+/// What one invocation of the stand-in saw: its arguments, its standard
+/// input when that is not a terminal (Codex's `exec -` and Gemini CLI's
+/// headless mode read the prompt there; read for at most 5 s, in case `ah`
+/// keeps the pipe open), and the line typed into its terminal after its first
+/// turn, with the bracketed-paste markers it arrived in (`None`: nothing was
+/// typed).
+#[derive(Debug)]
+struct Invocation {
+    args: Vec<String>,
+    stdin: Option<String>,
+    typed: Option<String>,
+}
+
+impl Invocation {
+    /// Every text the invocation was handed a prompt in at its start: its
+    /// arguments, then its standard input (without the line end a pipe
+    /// adds). This is the agent's first turn.
+    fn prompt_texts(&self) -> Vec<&str> {
+        let mut texts: Vec<&str> = self.args.iter().map(String::as_str).collect();
+        texts.extend(
+            self.stdin
+                .as_deref()
+                .map(|text| text.trim_end_matches('\n'))
+                .filter(|text| !text.is_empty()),
+        );
+        texts
+    }
+
+    /// The line typed into its terminal, without the bracketed-paste markers.
+    fn typed_line(&self) -> Option<String> {
+        self.typed
+            .as_deref()
+            .map(|line| line.replace("\x1b[200~", "").replace("\x1b[201~", ""))
+    }
+}
+
+impl Fixture {
+    /// A stand-in agent that answers `--version` with `version` and, on every
+    /// other invocation, records its arguments (NUL-separated) and its
+    /// standard input in a directory of its own under `observed`.
+    ///
+    /// When `tui`, it then behaves as an interactive agent's TUI at the
+    /// boundary the recorder watches (`ah_tui::notification_inject`): it turns
+    /// bracketed paste on, reports its first turn starting and ending through
+    /// `ah agent turn-boundary` (what the turn-boundary hooks Agent Harbor
+    /// installs in a real agent's managed home run, each bounded by its 3 s
+    /// recorder deadline), and records the line its terminal delivers within
+    /// 10 s, the next user message.
+    fn recording_agent(&self, name: &str, version: &str, observed: &Path, tui: bool) -> PathBuf {
+        let script = self.base.join(name);
+        let tui_part = if tui {
+            format!(
+                r#"boundary() {{ "{ah}" agent turn-boundary "$1" </dev/null >/dev/null 2>&1; }}
+printf '\033[?2004h'
+boundary started
+sleep 0.3
+boundary ended
+if IFS= read -r -t 10 line; then printf '%s' "$line" > "$dir/typed"; boundary started; fi
+"#,
+                ah = ah_bin().display(),
+            )
+        } else {
+            String::new()
+        };
+        ah_test_process_tree::write_executable(
+            &script,
+            format!(
+                r#"#!/usr/bin/env bash
+if [ "$1" = "--version" ] || [ "$1" = "version" ]; then echo '{version}'; exit 0; fi
+dir="{observed}/$(date +%s%N)-$$"
+mkdir -p "$dir"
+printf '%s\0' "$@" > "$dir/args"
+if [ ! -t 0 ]; then timeout 5 cat > "$dir/stdin"; fi
+{tui_part}exit 0
+"#,
+                observed = observed.display(),
+            ),
+        )
+        .expect("write the recording agent");
+        script
+    }
+
+    /// The `ah` launch of `row`'s agent, unsandboxed and in place, with
+    /// `prompt` (none: an empty start), headless unless `interactive`, and
+    /// with neither transparent request capture nor monitoring: what is under
+    /// test is what `ah` hands the agent (its argv, its terminal), which
+    /// capture does not change, and a captured launch with no recorder waits
+    /// up to 15 s for a notification subscriber whenever the test inherits an
+    /// agent session's command-trace socket (`AH_CMDTRACE_SOCKET`, which that
+    /// session's preload puts back into every process it starts, so the test
+    /// cannot remove it; `llm-api-proxy`'s
+    /// `raw_mitm_notification_subscriber_timeout`).
+    fn agent_launch(
+        &self,
+        row: &PreambleRow,
+        agent: &Path,
+        prompt: Option<&str>,
+        extra: &[&str],
+        interactive: bool,
+    ) -> Command {
+        let mut command = Command::new(ah_bin());
+        for name in AMBIENT {
+            command.env_remove(name);
+        }
+        match row.launcher {
+            Some(launcher) => command.arg(launcher),
+            None => command.args(["agent", "start", "--agent", row.agent]),
+        };
+        command.args(["--no-record", "--no-monitoring"]);
+        if !interactive {
+            command.arg("--non-interactive");
+        }
+        command
+            .args([
+                "--no-sandbox",
+                "--working-copy",
+                "in-place",
+                "--fs-snapshots",
+                "disable",
+            ])
+            .args(extra)
+            .arg("--cwd")
+            .arg(&self.repo);
+        if let Some(prompt) = prompt {
+            match row.launcher {
+                Some(_) => command.arg(prompt),
+                None => command.args(["--prompt", prompt]),
+            };
+        }
+        self.agent_env(&mut command, row, agent);
+        command
+    }
+
+    /// The environment every launch of `row`'s stand-in `agent` runs with.
+    fn agent_env(&self, command: &mut Command, row: &PreambleRow, agent: &Path) {
+        command
+            .current_dir(&self.repo)
+            .env("HOME", &self.developer_home)
+            .env("AH_HOME", &self.ah_home)
+            .env("AH_CACHE_HOME", self.ah_home.join("cache"))
+            .env("AH_DAEMON_DB_PATH", self.ah_home.join("daemon.db"))
+            .env(row.binary_env, agent)
+            .env("AH_LOG_LEVEL", "error");
+    }
+
+    /// Launch `row`'s agent with `prompt` and `extra` launch arguments,
+    /// headless unless `interactive`, unrecorded, through the recording
+    /// stand-in; return `ah`'s output and every invocation of the agent.
+    fn launch_recording(
+        &self,
+        row: &PreambleRow,
+        prompt: Option<&str>,
+        extra: &[&str],
+        interactive: bool,
+        log: &mut FailureLog,
+    ) -> (Output, Vec<Invocation>) {
+        let observed = self.observation_dir(row);
+        let agent = self.recording_agent(
+            &format!("recording-{}", row.agent),
+            row.version,
+            &observed,
+            false,
+        );
+        let out = self
+            .agent_launch(row, &agent, prompt, extra, interactive)
+            .reliable_output()
+            .expect("run ah");
+        log.output(&format!("ah {} {prompt:?} {extra:?}", row.agent), &out);
+        (out, self.invocations(row, &observed, log))
+    }
+
+    /// Launch `row`'s agent interactively with [`COMMAND_LINE`] as its
+    /// prompt, under the recorder that owns its terminal, as a recorded
+    /// `ah <agent>` launch runs: `ah agent record` (headless, as with no
+    /// terminal to show a viewer on) with the unrecorded launch as its
+    /// child. The stand-in behaves as a TUI ([`Self::recording_agent`]).
+    /// Returns the recorder's output and every invocation of the agent.
+    fn launch_typed(&self, row: &PreambleRow, log: &mut FailureLog) -> (Output, Vec<Invocation>) {
+        let observed = self.observation_dir(row);
+        let agent = self.recording_agent(
+            &format!("tui-{}", row.agent),
+            row.tui_version.unwrap_or(row.version),
+            &observed,
+            true,
+        );
+        let launch = self.agent_launch(row, &agent, Some(COMMAND_LINE), &[], true);
+        let mut command = Command::new(ah_bin());
+        for name in AMBIENT {
+            command.env_remove(name);
+        }
+        command
+            .args([
+                "agent",
+                "record",
+                "--headless",
+                "--no-monitoring",
+                "--out-file",
+            ])
+            .arg(observed.join("recording.ahr"))
+            .arg("--")
+            .arg(launch.get_program())
+            .args(launch.get_args());
+        self.agent_env(&mut command, row, &agent);
+        let out = command.reliable_output().expect("run ah agent record");
+        log.output(
+            &format!("ah agent record -- ah {} (typed)", row.agent),
+            &out,
+        );
+        (out, self.invocations(row, &observed, log))
+    }
+
+    /// A fresh directory the stand-in of `row` records its invocations in.
+    fn observation_dir(&self, row: &PreambleRow) -> PathBuf {
+        let observed = self.base.join(format!("observed-{}-{}", row.agent, uuid_like()));
+        std::fs::create_dir_all(&observed).expect("the observation directory");
+        observed
+    }
+
+    /// Every invocation the stand-in of `row` recorded under `observed`, in
+    /// order.
+    fn invocations(
+        &self,
+        row: &PreambleRow,
+        observed: &Path,
+        log: &mut FailureLog,
+    ) -> Vec<Invocation> {
+        let mut dirs: Vec<PathBuf> = std::fs::read_dir(observed)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_dir())
+                    .collect()
+            })
+            .unwrap_or_default();
+        dirs.sort();
+        let invocations: Vec<Invocation> = dirs
+            .iter()
+            .map(|dir| Invocation {
+                args: std::fs::read(dir.join("args"))
+                    .unwrap_or_default()
+                    .split(|byte| *byte == 0)
+                    .filter(|arg| !arg.is_empty())
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .collect(),
+                stdin: std::fs::read_to_string(dir.join("stdin")).ok(),
+                typed: std::fs::read_to_string(dir.join("typed")).ok(),
+            })
+            .collect();
+        log.note(&format!(
+            "{}: the agent's invocations: {invocations:#?}",
+            row.agent
+        ));
+        invocations
+    }
+}
+
+/// A short unique suffix for a scratch name.
+fn uuid_like() -> String {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    format!(
+        "{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// The invocation that ran the session: the one whose first turn carries the
+/// prompt or the preamble (others are the launcher's own probes).
+fn session_invocation<'a>(row: &PreambleRow, invocations: &'a [Invocation]) -> &'a Invocation {
+    invocations
+        .iter()
+        .find(|invocation| {
+            invocation
+                .prompt_texts()
+                .iter()
+                .any(|text| text.contains(COMMAND_LINE) || text.contains(PREAMBLE_HEADING))
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "{}: no invocation of the agent carried the prompt: {invocations:#?}",
+                row.agent
+            )
+        })
+}
+
+/// SAC-M8 (`issues/2026-12-08-a-launch-prompt-that-is-a-command-loses-its-arguments-behind-the-session-preamble.org`;
+/// `specs/Configuration.md` § "The launch prompt of an `assembly` launch";
+/// operator decision 2026-12-09): for every agent without a system-prompt
+/// channel whose TUI contract lets the recorder see its first turn end, an
+/// interactive launch given `/review src/lib.rs` starts the agent with the
+/// session preamble alone as its first turn, and the recorder then types
+/// exactly `/review src/lib.rs` into the agent's terminal as a user turn of
+/// its own, as the user would type it. Amp, with no verified contract, keeps
+/// the line in its first turn, behind the preamble, and nothing is typed.
+///
+/// The agent is the recording stand-in, and the recorder the real one: what
+/// is under test is what Agent Harbor hands the agent (its argv and what its
+/// terminal delivers), not what a model makes of it; the real agents
+/// expanding the command are `agent_config_sac_m8.rs`'s matrix. The
+/// stand-in reports its own turn boundaries through `ah agent turn-boundary`,
+/// the command a real agent's installed turn-boundary hooks run.
+#[test]
+fn sac_m8_launch_prompt_is_typed_as_its_own_turn_after_the_preamble() {
+    let mut log = FailureLog::new(SUITE, "launch-prompt-typed-as-its-own-turn");
+    let fixture = Fixture::new("");
+    for row in PREAMBLE_ROWS {
+        let (out, invocations) = fixture.launch_typed(row, &mut log);
+        assert!(
+            out.status.success(),
+            "ah agent record -- ah {} failed:\n{}",
+            row.agent,
+            stderr_of(&out)
+        );
+        let session = session_invocation(row, &invocations);
+        let first_turn = session.prompt_texts().join("\n");
+        assert!(
+            first_turn.contains(PREAMBLE_HEADING),
+            "{}: the first turn carries the session preamble: {session:?}",
+            row.agent,
+        );
+        if row.tui_version.is_none() {
+            assert!(
+                first_turn.contains(COMMAND_LINE),
+                "{}: with no verified TUI contract, the line stays in the first turn: \
+                 {session:?}",
+                row.agent,
+            );
+            assert_eq!(
+                session.typed, None,
+                "{}: nothing is typed into an agent whose turn end cannot be seen",
+                row.agent
+            );
+            continue;
+        }
+        assert!(
+            !first_turn.contains(COMMAND_LINE),
+            "{}: the first turn does not carry the launch prompt: {session:?}",
+            row.agent,
+        );
+        assert_eq!(
+            session.typed_line().as_deref(),
+            Some(COMMAND_LINE),
+            "{}: the launch prompt is typed as a user turn of its own, with its arguments: \
+             {session:?}",
+            row.agent,
+        );
+    }
+}
+
+/// A launch the decision does not apply to keeps the launch prompt in the
+/// first turn, behind the preamble, as before: a headless launch (it has no
+/// running session to type into), and an interactive one no recorder owns
+/// (`--no-record`: nothing can type into it). An empty start's preamble rides
+/// its first follow-up
+/// (`agent::start::tests::a_launch_prompt_is_typed_only_where_the_recorder_sees_the_first_turn_end`).
+#[test]
+fn sac_m8_launch_prompt_stays_in_the_first_turn_without_a_session_to_type_into() {
+    let mut log = FailureLog::new(SUITE, "launch-prompt-stays-in-the-first-turn");
+    let fixture = Fixture::new("");
+    let copilot = PREAMBLE_ROWS.iter().find(|row| row.agent == "copilot").unwrap();
+    for interactive in [false, true] {
+        let (out, invocations) =
+            fixture.launch_recording(copilot, Some(COMMAND_LINE), &[], interactive, &mut log);
+        assert!(out.status.success(), "{}", stderr_of(&out));
+        let session = session_invocation(copilot, &invocations);
+        let turn = session
+            .prompt_texts()
+            .into_iter()
+            .find(|text| text.ends_with(COMMAND_LINE))
+            .unwrap_or_else(|| panic!("the line ends the first turn: {session:?}"));
+        assert!(
+            turn.contains(PREAMBLE_HEADING) && turn != COMMAND_LINE,
+            "interactive={interactive}: the preamble stays in front of the line: {turn}"
+        );
+    }
+}
+
+/// `issues/2026-12-08-copilot-cli-runs-on-auto-though-the-launch-reports-its-configured-model-delivered.org`:
+/// an interactive `ah copilot` launch that names no model hands Copilot CLI
+/// the configured `agent-config.agents.copilot.model` as `--model <id>` (the
+/// value the launch report lists delivered), through the whole path: the
+/// facet's launcher-model form, the plan's default model, the launch
+/// configuration and the Copilot adapter's argv. A launch that names its own
+/// model keeps it.
+#[test]
+fn sac_m8_interactive_copilot_launch_carries_the_configured_model() {
+    let mut log = FailureLog::new(SUITE, "interactive-copilot-configured-model");
+    let fixture = Fixture::new("[agent-config.agents.copilot]\nmodel = \"claude-haiku-4.5\"\n");
+    let copilot = PREAMBLE_ROWS.iter().find(|row| row.agent == "copilot").unwrap();
+    let model_args = |invocation: &Invocation| -> Vec<String> {
+        invocation
+            .args
+            .windows(2)
+            .filter(|pair| pair[0] == "--model")
+            .map(|pair| pair[1].clone())
+            .collect()
+    };
+    let (out, invocations) =
+        fixture.launch_recording(copilot, Some(COMMAND_LINE), &[], true, &mut log);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let session = session_invocation(copilot, &invocations);
+    assert!(
+        session.args.iter().any(|arg| arg == "--interactive"),
+        "an interactive launch: {:?}",
+        session.args
+    );
+    assert_eq!(
+        model_args(session),
+        ["claude-haiku-4.5"],
+        "the configured model on the interactive launch: {:?}",
+        session.args
+    );
+
+    let (out, invocations) = fixture.launch_recording(
+        copilot,
+        Some(COMMAND_LINE),
+        &["--model", "gpt-5-mini"],
+        true,
+        &mut log,
+    );
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert_eq!(
+        model_args(session_invocation(copilot, &invocations)),
+        ["gpt-5-mini"],
+        "the launch's own model wins"
+    );
 }

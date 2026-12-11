@@ -14,12 +14,16 @@
 //!    profile ([`ReloginDriver::mint`]), with the account check enforced
 //!    against the account the stored login records;
 //! 2. when the mint reports the profile signed out
-//!    ([`FullLoginError::NotSignedIn`]), it signs the profile in to claude.ai
-//!    through the email magic-link channel ([`ReloginDriver::sign_in`]; in
+//!    ([`FullLoginError::NotSignedIn`]), or asked to sign in again before
+//!    consent ([`FullLoginError::ReauthRequired`], which forces the sign-in
+//!    even though the profile looks signed in), it signs the profile in to
+//!    claude.ai through the email magic-link channel
+//!    ([`ReloginDriver::sign_in`]; in
 //!    production the CM5 email-login driver,
 //!    [`crate::claude_email_login::drive_claude_email_login`], over the
-//!    sender-scoped forwarding of the operator's dedicated Gmail account) and
-//!    mints once more;
+//!    account's sign-in mail read from Apple Mail on the browser host, or the
+//!    login mailbox / IMAP read where there is no Mail.app) and mints once
+//!    more;
 //! 3. it stores the result as a re-authentication
 //!    ([`crate::claude_full_login::store_full_login`]: a new token family
 //!    under the credential-file lock, the refresh journal removed, the
@@ -86,8 +90,10 @@ pub trait ReloginDriver: Send {
     -> Result<MintedFullLogin, FullLoginError>;
 
     /// Sign the profile in to claude.ai through the email magic-link channel
-    /// (the profile is released when this returns).
-    async fn sign_in(&mut self) -> Result<SignInOutcome, SignInFailure>;
+    /// (the profile is released when this returns). `force`: request the
+    /// mail even when the profile looks signed in, because the consent page
+    /// asked it to sign in again (`FullLoginError::ReauthRequired`).
+    async fn sign_in(&mut self, force: bool) -> Result<SignInOutcome, SignInFailure>;
 }
 
 /// Why a re-login stopped. No variant carries a secret.
@@ -421,10 +427,16 @@ async fn relogin_steps(
     *contacted = true;
     let minted = match driver.mint(&request).await {
         Ok(minted) => minted,
-        Err(FullLoginError::NotSignedIn(_)) => {
+        // Signed out, or signed in but asked to sign in again before the
+        // consent page (`/login?reauth=1`): sign in by the email link. A
+        // reauth request is forced, because the profile's signed-in home
+        // proves nothing to the authorize page.
+        Err(first @ (FullLoginError::NotSignedIn(_) | FullLoginError::ReauthRequired(_))) => {
+            let force = matches!(first, FullLoginError::ReauthRequired(_));
             tracing::info!(
                 account = %account_name,
-                "the managed profile is signed out of Claude; signing in through the email channel"
+                force,
+                "the managed profile must sign in to Claude; signing in through the email channel"
             );
             let now = Utc::now();
             let day = chrono::Duration::hours(24);
@@ -438,7 +450,7 @@ async fn relogin_steps(
             // Recorded before the request, so a crash during it still counts.
             attempts.email_sign_ins.push(now);
             write_relogin_attempts(config, entry, attempts).await?;
-            match driver.sign_in().await.map_err(ReloginError::SignIn)? {
+            match driver.sign_in(force).await.map_err(ReloginError::SignIn)? {
                 SignInOutcome::SignedIn => signed_in_by_email = true,
                 // The consent page and the sign-in page disagree: minting
                 // again would only repeat the first answer.
@@ -446,7 +458,9 @@ async fn relogin_steps(
             }
             match driver.mint(&request).await {
                 Ok(minted) => minted,
-                Err(FullLoginError::NotSignedIn(_)) => return Err(ReloginError::StillSignedOut),
+                Err(FullLoginError::NotSignedIn(_) | FullLoginError::ReauthRequired(_)) => {
+                    return Err(ReloginError::StillSignedOut);
+                }
                 Err(error) => return Err(error.into()),
             }
         }

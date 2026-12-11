@@ -8,7 +8,7 @@
 //! `ah-scenario-format` library and driven through the real cross-agent path:
 //! the requester's `agentMessageSend to: os=windows --await` is resolved through
 //! the recipient `Directory`, gated by `evaluate_message_policy`, delivered to
-//! the resource agent via `Session::deliver_as` (attributed `[from: … (agent)]`),
+//! the resource agent via `Session::deliver_as` (attributed the agent message tag (`[agent message from … via Agent Harbor, not typed by the operator]`)),
 //! and the peer's reply returns to the *parked* requester attributed. Only the
 //! agent processes are mocked; resolution, policy, attributed delivery, and the
 //! park/resume all run for real.
@@ -224,7 +224,7 @@ async fn e2e_scenario_agent_messages_resource_agent_and_gets_reply() {
     };
     assert_eq!(trust, ParticipantTrust::Trusted);
 
-    // Deliver to the resource agent, attributed `[from: … (agent)]`.
+    // Deliver to the resource agent, attributed the agent message tag (`[agent message from … via Agent Harbor, not typed by the operator]`).
     let builder_agent = Arc::new(MockRunningAgent::new("windows-builder", vec![]));
     let builder_sink = Arc::new(RecordingSink::default());
     let mut builder = Session::live(
@@ -243,7 +243,7 @@ async fn e2e_scenario_agent_messages_resource_agent_and_gets_reply() {
     .expect("delivery to the resource agent");
     let builder_received = prompt_texts(&builder_agent.recorded_inputs().await);
     assert!(
-        builder_received[0].contains("[from: Implementation Agent (agent)]")
+        builder_received[0].contains("[agent message from Implementation Agent (host not reported) via Agent Harbor, not typed by the operator]")
             && builder_received[0].contains("run the Windows test suite"),
         "resource agent received the attributed request: {:?}",
         builder_received
@@ -289,7 +289,7 @@ async fn e2e_scenario_agent_messages_resource_agent_and_gets_reply() {
     let resumed = resumer.last_produced();
     let requester_received = prompt_texts(&resumed.recorded_inputs().await);
     assert!(
-        requester_received.iter().any(|m| m.contains("[from: Windows Builder (agent)]")
+        requester_received.iter().any(|m| m.contains("[agent message from Windows Builder (host not reported) via Agent Harbor, not typed by the operator]")
             && m.contains("all 42 Windows tests passed")),
         "requester received the attributed reply: {requester_received:?}"
     );

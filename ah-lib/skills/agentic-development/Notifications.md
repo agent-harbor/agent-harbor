@@ -23,6 +23,7 @@ have a detector behind them, and each covers less than its name suggests:
 | `feedback.responded`        | a feedback request you parked is answered (by a human or the Manager Agent)                                         |
 | `manager.corrected`         | the Manager Agent delivers a correction or redirection to your session                                              |
 | `notification.responded`    | a human replies to a message you sent with `ah agent command message` and did not `--await`                         |
+| `session.messaged`          | another agent or Agent Harbor sends your session a message while your `ah agent notifications` runs                 |
 
 **Silence means healthy only where a detector exists.** For an `ah review` run, a
 run that stopped progressing produces `session.slow` and one that ended produces
@@ -246,11 +247,12 @@ behind it. Every registered kind names its follow-up command in `follow_up`:
   `ah agent send-keys <id> "y" --enter` types into it, `ah agent kill <id>` ends it,
   and `ah agent list-background` lists them all, which is how you find the id again
   after a compaction.
-- **`feedback.responded`**, **`manager.corrected`**, **`notification.responded`** —
-  someone answered or redirected you and is waiting on you. Each names who, which
-  request, and the command that reads it: `ah feedback show <id> --task <task>`,
-  `ah session delivery <session> <operation>`, `ah agent command reply <id>`. Run
-  it; see [Pointers, not content](#pointers-not-content--and-answers-after-a-compaction)
+- **`feedback.responded`**, **`manager.corrected`**, **`notification.responded`**,
+  **`session.messaged`** — someone answered, redirected or messaged you and is
+  waiting on you. Each names who, which request, and the command that reads it:
+  `ah feedback show <id> --task <task>`, `ah session delivery <session> <operation>`
+  (for both `manager.corrected` and `session.messaged`; reading it from your own
+  session tells the sender you have it), `ah agent command reply <id>`. Run it; see [Pointers, not content](#pointers-not-content--and-answers-after-a-compaction)
   for when to add `--with-request`.
 
 **One line per unit of work you asked for**: a review fanning out to six reviewers

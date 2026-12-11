@@ -161,7 +161,7 @@ impl DecisionService {
             return Err(exists(name));
         }
         let key = self.tpm.create()?;
-        write_new(&self.dir, &path, &encode_key(&key)).map_err(|error| {
+        write_new(&self.dir, &path, encode_key(&key).as_bytes()).map_err(|error| {
             if error.kind() == io::ErrorKind::AlreadyExists {
                 exists(name)
             } else {
@@ -229,14 +229,7 @@ impl DecisionService {
     /// The key file of `name`, refusing a name that is not a plain front-end
     /// name (so no name reaches outside the directory).
     fn key_path(&self, name: &str) -> Result<PathBuf, Refusal> {
-        let plain = !name.is_empty()
-            && name.len() <= MAX_NAME_LEN
-            && name != "."
-            && name != ".."
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
-        if !plain {
+        if !is_plain_name(name) {
             return Err(Refusal::new(
                 RefusalCode::Malformed,
                 "a front-end name needs 1..=64 ASCII letters, digits, '-', '_' or '.'",
@@ -287,7 +280,7 @@ fn decode_key(text: &str) -> Option<StoredDecisionKey> {
 /// Write `text` to `path` as a new `0600` file, refusing one that exists:
 /// written to a temporary file in `dir`, then hard-linked into place, which
 /// fails when `path` exists.
-fn write_new(dir: &Path, path: &Path, text: &str) -> io::Result<()> {
+pub(crate) fn write_new(dir: &Path, path: &Path, text: &[u8]) -> io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let mut nonce = [0u8; 8];
@@ -299,12 +292,25 @@ fn write_new(dir: &Path, path: &Path, text: &str) -> io::Result<()> {
             .create_new(true)
             .mode(0o600)
             .open(&temp)?;
-        file.write_all(text.as_bytes())?;
+        file.write_all(text)?;
         file.sync_all()?;
         std::fs::hard_link(&temp, path)
     })();
     let _ = std::fs::remove_file(&temp);
     result
+}
+
+/// Whether `name` is a plain front-end name, as the server's: 1..=64 ASCII
+/// letters, digits, `-`, `_` or `.`, and not `.` or `..`, so it names a file
+/// in a key directory and nothing outside it.
+pub fn is_plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_NAME_LEN
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
 /// Whether a request is one of the decision service's.

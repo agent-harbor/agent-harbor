@@ -1,0 +1,63 @@
+#+TITLE: The LLM traffic SSE end event is followed by more frames, and is sent at once for a running session that has no live source
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-rest-server/src/handlers/session_llm_traffic.rs= (=stream_llm_traffic=)
+  :severity: low
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =stream_llm_traffic= (crates/ah-rest-server/src/handlers/session_llm_traffic.rs:340-411@455b516656):
+  - In the live branch, a terminal event pushes =end_event()= (:401-403), but
+    =stream::select_all(sources)= keeps running. Later frames can follow =end=,
+    for example =exchange= upserts from the relay's final =llm_proxy_requests= /
+    =relay_tunnels= batch, which is sent after the agent exits
+    (specs/LLM-Traffic-Sources.md:347-350). A client that closes on =end=, as the
+    spec tells it to, misses them, and the stream does not close by itself.
+  - =follows = !sources.is_empty() && !ended= (:388). When
+    =subscribe_session_events= returns =None= (the default
+    =SessionStore= implementation, crates/ah-rest-server/src/models.rs:1991-1996,
+    or a store with no broadcaster for that session) and there is no local
+    recording (=loaded.ahr_events_path= is =None=), a running session gets
+    =snapshot= and then =end= at once (:406-409). The client stops following a
+    live session.
+
+* Expected
+
+  specs/LLM-Traffic-Visualizer.md:289-290@0abed1535a (§ REST API, stream):
+  "=end=, when the session has ended (at once, for a session that had already
+  ended). Nothing follows it, and a client closes rather than reconnecting."
+  So =end= is sent only for an ended session, is the last frame, and the stream
+  closes after it.
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged at 455b516656 (re-checked at 455b516656; code read,
+  not run).
+  =llm_traffic_rest_stream_of_an_ended_session_ends=
+  (crates/ah-rest-server/tests/session_llm_traffic_rest.rs:593) covers an
+  already-ended session only. Whether the hub's production store ever
+  lacks a broadcaster for an uploaded running session was not checked.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it, as two cases beside
+  =llm_traffic_rest_stream_of_an_ended_session_ends= in
+  =crates/ah-rest-server/tests/session_llm_traffic_rest.rs=:
+  - (a) Stream a running session from a store whose =subscribe_session_events= returns
+    =None=, with no local recording, and assert that no =end= frame is sent while the session
+    runs. Today the first two frames are =snapshot= and =end=.
+  - (b) Broadcast a terminal =Status= and then an =llm_proxy_requests= batch, and assert that
+    =end= is the last frame and that the stream closes after it. Today the batch's =exchange=
+    frame arrives after =end=, and the stream stays open.
+  Control: the existing ended-session case, which gets =snapshot= then =end= at once and
+  passes today.

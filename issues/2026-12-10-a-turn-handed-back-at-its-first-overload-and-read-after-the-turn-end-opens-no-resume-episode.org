@@ -1,0 +1,45 @@
+#+TITLE: A turn handed back at its first overload, read after the turn's end, opens no resume episode
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =ee4e5fc29204= (Halt-Discovery H7 D6b)
+  :area: =crates/ah-recorder/src/overload_resume.rs= (the late hand-off rule), =crates/llm-api-proxy/src/overload_sequence.rs= (=waitedMs=)
+  :END:
+
+* Observed
+
+  - H7 D6b's rule for a hand-off notice read after the turn's end opens the
+    episode only when the notice's =waitedMs= (the backoff the request waited
+    in the proxy) is longer than the time since the turn's end was read, so
+    the request was already held when the turn ended.
+  - A request the proxy hands back at its first overload waited no backoff
+    (=waitedMs= 0), so the rule can never show it preceded the turn's end.
+    That happens when the per-turn =max_hold= cap has already fired (a
+    re-send after the cap is handed back at once) or when the proxy is
+    configured to absorb nothing. If its notice is read after the turn's end,
+    the hand-off only arms the trigger, no episode opens, and the session
+    stays stopped until a human types.
+  - The spec records the limit (§ "Trigger", "A hand-off read after the
+    turn's end": "one handed back at its first overload (no backoff) is such
+    a hand-off").
+
+* Expected
+
+  HD-AREQ6 in [[file:../specs/Halt-Discovery.md][Halt-Discovery.md]]: a
+  session stopped by a provider overload resumes on its own. A turn whose
+  last request was handed back at its first overload is such a session,
+  whatever order its two signals are read in.
+
+* Notes
+
+  - The interval rule has no evidence to use here; an ordering point between
+    the notification socket and the turn-end route would decide it, the same
+    barrier frame proposed in
+    [[file:2026-12-10-an-ended-notice-read-after-the-turn-end-opens-and-closes-an-overload-resume-episode.org][the ended-notice ordering issue]].
+  - Alternatively the proxy could carry its own monotonic interval from the
+    request's arrival to the hand-off, which bounds when the request began
+    without comparing clocks.
+  - Test-first: a deterministic unit case with =waitedMs= 0 and the notice read
+    after the turn end must open the episode; today it arms only.

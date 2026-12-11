@@ -1,0 +1,78 @@
+#+TITLE: The Long-Horizon ah.toml Configuration Schema ([supervisor], [code_review], [loop_driver], [loop_driver.curated_backlog], [research]) is read by nothing; the loop driver takes these settings only from CLI flags and hard-coded values
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/config-core/src/schema.rs= (=SchemaRoot=), =crates/ah-config-types/src=, =packages/loop-driver/src/cli.ts= (=runCommand= config literal)
+  :severity: medium
+  :classification: MISSING
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =SchemaRoot= (crates/config-core/src/schema.rs:19-125@0abed1535a) has no
+  =supervisor=, =code_review=, =loop_driver= field, and
+  specs/config.schema.expected.json has no such top-level property.
+  =rg 'loop_driver|code_review|learned_context|process_meta_review|prompt_distiller|framework_repo_path|blocking_verdicts|max_revisions|auto_advance|trigger_after_revisions|external_targets|inner_max_iterations' crates/config-core crates/ah-config-types crates/ah-cli/src ah-lib/loops packages/loop-driver/src=
+  finds no reader (the only hits are a comment in curated-backlog.ts:24 and the
+  per-reviewer =[code_review.<name>]= examples in ah-lib/review-agents/*.md).
+
+  The loop driver builds its config from CLI flags and literals
+  (packages/loop-driver/src/cli.ts:398-410@0abed1535a):
+  =learnedContext: options.learnedContext !== false= (flag =--no-learned-context=,
+  :147), =learnedContextMaxTokens: 10_000=, =processMetaReview= (flag
+  =--no-process-meta-review=, :148), =promptDistiller: false=,
+  =frameworkRepoPath: ''=, =outerMaxRestarts= from a flag. =ah implement= forwards
+  none of these from configuration. The =[anti_halting]= table of the same schema
+  is read (crates/ah-hang-diag/src/engine/config.rs) and is not part of this issue.
+
+* Expected
+
+  specs/Long-Horizon-Task-Execution.md@0abed1535a §Configuration → Full Configuration
+  Schema (:2646-2818) gives an =ah.toml= with:
+
+  - =[supervisor]= (:2653-2670): =enabled=, =model=, =auto_advance=, =max_revisions=,
+    =escalation_timeout=, =check_interval=; =[supervisor.implementation]= (:2672-2680).
+  - =[code_review]= (:2734-2754): =enabled=, =agents=, =working_copy=, =jobs=,
+    =blocking_verdicts=; =[code_review.models]= (:2756-2762).
+  - =[loop_driver]= (:2764-2784): =learned_context=, =learned_context_max_tokens=,
+    =process_meta_review=, =prompt_distiller=, =framework_repo_path=.
+  - =[loop_driver.curated_backlog]= (:2786-2797): =inner_max_iterations=,
+    =outer_max_restarts=, =context_budget_tokens=.
+  - =[research]= (:2799-2818): =enabled=, =trigger_after_revisions=, =agent_model=,
+    =external_targets=, =browser_profile=, =timeout=.
+
+  :1529 (§Learned-Context Supplement): "It can be disabled via =[loop_driver]
+  learned_context = false=". None of these sections is marked planned. Either the
+  keys must be read and applied, or the schema must be cut to what is read and the
+  CLI flags documented as the interface.
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged at 455b516656 for config-core/src, ah-config-types
+  and packages/loop-driver (only crates/config-core/tests/builtin_model_tiers.rs and
+  specs/Configuration.md changed, neither adding these keys; re-checked at 455b516656, code
+  read, not run). No test loads any of these keys.
+
+* Related
+
+  - 2026-12-10-the-curated-backlog-loop-ignores-a-stop-directive-in-the-backlog-and-has-no-context-budget-restart.org
+    (=context_budget_tokens= has no behaviour behind it even as a flag).
+  - issues/2026-12-10-the-spec-plan-and-research-configuration-blocks-name-keys-nothing-reads.org
+    (the =[spec]=, =[plan]= and =[research] output-dir= keys of specs/CLI/ai-workflow.md).
+  - The =[code_review] agents= reviewer names, which =ah review= does not know, are a
+    separate finding (finding C-F16, not yet recorded).
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a test in =crates/ah-cli/tests= that puts
+  =[loop_driver]\nlearned_context = false= in =.agents/ah.toml=, runs =ah implement --dry-run=,
+  and expects the forwarded loop-driver argv to carry =--no-learned-context= (and the
+  Synthesizer not to run). It fails today: the argv has no =--no-learned-context=, and the
+  Synthesizer still runs. Control: the loop driver started directly with its
+  =--no-learned-context= flag (cli.ts:147) skips the Synthesizer today. One such case per
+  table ([supervisor], [code_review], [loop_driver.curated_backlog], [research]) covers the
+  rest. If the schema is instead cut to
+  what is read, no test is owed.

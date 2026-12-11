@@ -89,7 +89,7 @@ export interface FleetPulseServices {
    * the server carries it out and answers with where to go next, e.g. the
    * Manager conversation `operator.away_work` opens (`/c/<id>`, Away-Hours.md).
    */
-  acceptRemedy(remedy: RemedySummary): Promise<Feed<{ href: string }>>;
+  acceptRemedy(remedy: RemedySummary): Promise<Feed<{ href: string | null }>>;
   /** The Accounts row (`GET /api/v1/account-limits`). */
   accounts(): Promise<Feed<AccountsSummary>>;
   /** Each account's binding window over the range (`GET /api/v1/account-limits/{id}/history`). */

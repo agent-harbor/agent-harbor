@@ -1,0 +1,56 @@
+#+TITLE: The account-limits deduplication rule says a repeated reading only advances observed_at_ms, but the store replaces the whole latest row with an observation history never holds
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Account-Limits-Dashboard.md, crates/ah-local-db/src/account_limits.rs
+  :kind: stale
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Account-Limits-Dashboard.md vs ah-local-db AccountLimitStore
+  :END:
+
+* Observed
+  Spec, § ~account_limit_observations~, "Deduplication", line 920-923@0abed1535a: "An observation whose values
+  equal the latest row for its window (...) updates `observed_at_ms` of the latest row but is **not** appended
+  to history, unless the latest stored history row for that window is older than 10 minutes."
+  Same section, "What pruning never removes (AL18)", line 877-880@0abed1535a: "the row a window's latest row was
+  set from (`account_limit_windows.observation_id`): a re-merge after a skew change reads the window's history,
+  and the pull serves that row's `local_seq`".
+
+  Code: ~record_observation_on~ (crates/ah-local-db/src/account_limits.rs:2629@0abed1535a). For a duplicate that
+  is not appended (~duplicate~ at 2704, ~append == false~), the latest-row branch ~Some(current) if replaces(...)~
+  (≈2779-2817) runs the full ~UPDATE account_limit_windows SET agent, limit_provider, label, ..., source,
+  source_detail, device_id, observation_id, ...~ with the incoming observation's values and returns
+  ~LatestChange::Refreshed~. So the latest row takes the duplicate's ~observation_id~ (which no history row
+  holds), and its ~source~, ~source_detail~ and ~device_id~ (a header reading equal in value to a usage-API
+  reading becomes the row's source). The store knows this: ~pulled_windows~ LEFT JOINs history and serves a NULL
+  ~local_seq~ (1752-1785), and ~own_refreshed_windows~ (1796) exists for exactly these rows; the § Multi-device
+  synchronization "Refreshed readings (AL16 review)" paragraph (line 4197@0abed1535a) also describes them.
+
+* Expected
+  The § ~account_limit_observations~ text should state what the store does: an equal reading replaces the latest
+  row (by the merge key) without a history row, so the latest row may name an observation absent from history and
+  carry the newer reading's source and device. As written it tells an implementer of another store, or of a rule that
+  reads the latest row's ~source~/~device_id~ (the AL48 header-reading rule, ~is_header_reading~; the AL-INVALID-FIX
+  same-device evidence, ~signed_in_given_evidence~), that only the time moves.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read: ah-local-db account_limits.rs (~same_window_values~,
+  ~record_observation_on~, ~pulled_windows~, ~own_refreshed_windows~, ~prunable_rows~), spec lines 841-935 and 4197-4211.
+
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Fix the spec (the code's behaviour is deliberate since the AL16 review): reword the deduplication bullet to "replaces
+  the latest row under the merge rule but appends no history row", and qualify the pruning bullet ("when that
+  observation is in history"), with a link to "Refreshed readings".
+
+* Related
+  specs/Account-Limits-Dashboard.md § Multi-device synchronization, "Refreshed readings (AL16 review)"; milestones AL16, AL18.
+
+* Confirmation
+  Not yet confirmed. Test idea (crates/ah-local-db account-limits store tests, SQLite): record a ~provider_api~
+  observation A for a window, then 1 minute later an observation B with equal values but ~source = proxy_header~ and
+  another device id. Assert no second history row (passes today), and assert the latest row's ~observation_id~,
+  ~source~ and ~device_id~ — the spec's wording predicts A's, the code yields B's. Exact comparison; all platforms.

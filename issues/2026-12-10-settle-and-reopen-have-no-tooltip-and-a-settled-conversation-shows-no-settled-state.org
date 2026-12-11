@@ -1,0 +1,38 @@
+#+TITLE: Settle / Reopen have no tooltip, and a settled conversation shows no "Settled" state near the title
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/pages/home/HomePageView.tsx= (=HomePageView=, =home-conversation-settle= / =home-conversation-reopen=)
+  :spec: =specs/Design-System/WebUI/home.md= HOME-6, § 2.1 Top bar on these pages
+  :severity: medium -- the settled state is invisible in the page header; the action's effect is unexplained
+  :END:
+
+* Observed
+
+  HomePageView.tsx:419-442@0abed1535a: =<button class="btn btn-secondary h-7 px-2 text-xs" ...>Settle</button>=
+  and the same for Reopen; neither has =title= or =aria-description=. For a settled conversation the only
+  change in the header is the button's word (Reopen); the crumbs (HomePageView.tsx:386-415) add nothing
+  for =state === 'settled'=. Height (28 px) and size (12 px) meet HOME-6.
+
+* Expected
+
+  home.md:77-80@0abed1535a, HOME-6: "Settle / Reopen is a recognizable secondary button (border ≥ 3:1, 28 px
+  high, 12–13 px label) with a tooltip saying what it does (FM-AREQ46); a settled conversation shows
+  "Settled" state near the title."
+
+* Evidence
+
+  grep -n 'title=' HomePageView.tsx between lines 419 and 442: none. Inferred from code reading.
+
+* Reproduction / test idea
+
+  Add =pages-home--settled-conversation= (listed as needed, home.md:336): assert a "Settled" label in the
+  top bar's crumbs and a non-empty =title= on =home-conversation-reopen=; on =pages-home--conversation=,
+  =home-conversation-settle= has a =title=.
+
+* Related
+
+  FM-AREQ46; spec-audit.md "HOME-4, HOME-5, HOME-6".

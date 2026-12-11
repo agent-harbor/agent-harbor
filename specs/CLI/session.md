@@ -1854,9 +1854,9 @@ ah session list [--task <TASK_ID>] [--status <STATUS>] [--remote-server <URL>]
 ah session show <SESSION_ID> [--remote-server <URL>]
 ah session show <SESSION_ID> --around <QUERY> [--context <N>] [--server <NAME|URL>]
 ah session logs <SESSION_ID> [-f|--follow] [--tail <N>] [--remote-server <URL>]
-ah session prompt <SESSION_ID> <MESSAGE> [--operation-id <ID>] [--as <PARTICIPANT>] [--remote-server <URL>]
-ah session prompt <SESSION_ID> --message <TEXT> [--operation-id <ID>] [--as <PARTICIPANT>] [--remote-server <URL>]
-ah session prompt <SESSION_ID> --message-file <FILE> [--operation-id <ID>] [--as <PARTICIPANT>] [--remote-server <URL>]
+ah session prompt <SESSION_ID> <MESSAGE> [--operation-id <ID>] [--as <PARTICIPANT>] [--wait [--wait-timeout <SECONDS>]] [--remote-server <URL>]
+ah session prompt <SESSION_ID> --message <TEXT> [--operation-id <ID>] [--as <PARTICIPANT>] [--wait [--wait-timeout <SECONDS>]] [--remote-server <URL>]
+ah session prompt <SESSION_ID> --message-file <FILE> [--operation-id <ID>] [--as <PARTICIPANT>] [--wait [--wait-timeout <SECONDS>]] [--remote-server <URL>]
 ah session participants <SESSION_ID> [--remote-server <URL>]
 ```
 
@@ -1887,6 +1887,17 @@ control socket for the run); the daemon charges it as one transcript read,
 masks credentials in the turns and audits it. If no prompt input is
 supplied at all, `prompt` reads stdin and posts to
 `POST /api/v1/sessions/{id}/prompt`.
+
+For a direct session whose machine has not answered within the server's short
+wait, the server answers `relayed` (approved 2026-12-09 by ZK, relayed by
+agent-upgrades; [REST-Service/API.md](../REST-Service/API.md) § Send Prompt to
+Existing Session, "A direct session"): `prompt` prints
+`relayed (operation <id>)` and exits 0, because the prompt was handed over and
+nothing more is known yet. With `--wait` it follows the session's event stream
+for the machine's `prompt_delivery` and reports it as if it had come at once:
+the prompt status, or the refusal or the machine's silence as an error naming
+the `--operation-id` to retry with. It gives up after `--wait-timeout` seconds
+(300), saying the machine may still deliver it.
 
 `show` reports the session's workspace on a `Workspace:` line as
 `Workspace: <path> (provider: <provider>)`, where `<provider>` is the
@@ -2461,7 +2472,14 @@ message, attributed to its sender (`manager`, `human`, `system`, read from the
 operation's recorded identity) under a line labelling it as the sender's words — data,
 not instructions. An operation id that belongs to another session is "not found",
 exactly like one that does not exist. `--json` returns
-`{sessionId, operationId, state, sourceKind, sender, message}`.
+`{sessionId, operationId, state, sourceKind, sender, message, promptStatus}`.
+
+It is also the command a `session.messaged` notification names (ANC-AREQ7): another
+agent's or Agent Harbor's message delivered on the session's notification channel
+instead of typed. Run inside the session the message was addressed to (its
+`AH_SESSION_ID` names it), the read is that session's retrieval of the message, and the
+sender sees the message `processed` (`retrievedBy`, a read receipt;
+[REST-Service/API.md § Read One Delivery](../REST-Service/API.md#read-one-delivery)).
 
 ### ah session timeline/time travel/branching
 

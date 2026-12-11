@@ -126,6 +126,10 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// The people's passkeys (APR-AREQ6, the hosted passkey) are registered, read
 /// and given a new counter or disabled by the person-passkey routes; nothing
 /// deletes one (no DELETE, no sequence).
+/// The Fleet Balance remedies (FBAL-M4) are inserted, read and advanced,
+/// never deleted (no DELETE); their snoozes are upserted (no DELETE) and
+/// their standing rules recorded and removed, never rewritten (no UPDATE).
+/// None has a sequence.
 /// The chat history's sync state ([`ah_local_db::SYNC_STATE_TABLES`], FSA12)
 /// is read, written, rewritten and removed by its member alone, in a
 /// transaction signed for the organization and the member: all four
@@ -136,7 +140,7 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// the owner policy that also admits the tenant's coding sessions
 /// (`owner_user_id = '' OR owner_user_id = current_user_id()`,
 /// [`ah_local_db::hosted_history_owner_predicate_of`]).
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 33] = [
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 37] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_accounts", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_backfill_cursors", "DELETE,INSERT,SELECT,UPDATE", ""),
@@ -161,6 +165,9 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 33] = [
     ("execution_profile_binding_revisions", "INSERT,SELECT", ""),
     ("execution_profile_bindings", "INSERT,SELECT", ""),
     ("execution_profile_revisions", "INSERT,SELECT", ""),
+    ("fleet_remedies", "INSERT,SELECT,UPDATE", ""),
+    ("fleet_remedy_rules", "DELETE,INSERT,SELECT", ""),
+    ("fleet_remedy_snoozes", "INSERT,SELECT,UPDATE", ""),
     ("fs_snapshots", "DELETE,INSERT,SELECT", "USAGE"),
     ("history_index_segments", "DELETE,INSERT,SELECT", ""),
     ("history_index_words", "DELETE,INSERT,SELECT", ""),
@@ -178,6 +185,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 33] = [
     ("person_passkeys", "INSERT,SELECT,UPDATE", ""),
     ("policy_decision_log", "INSERT,SELECT", ""),
     ("session_prompt_snapshots", "INSERT,SELECT", ""),
+    ("voice_call_records", "INSERT,SELECT,UPDATE", ""),
 ];
 
 /// Connections of the real-hosted badge service pool
@@ -207,7 +215,9 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// the open server only (`handlers::llm_proxy`). So are the claim authority's
 /// claims of credential pool members
 /// (`20261119000300_credential_pool_claims`), which only the claim owner, a
-/// local daemon or the open server, keeps. So are the account limits
+/// local daemon or the open server, keeps, and the claim log of Claude's
+/// banked resets (`20261210160000_claude_reset_claims`), which only the host
+/// holding the account's login keeps. So are the account limits
 /// dashboard's tables (`20261021000100_account_limits`), which only the local
 /// daemon and the open server use. So are the learned prompt-cache lifetime
 /// samples (`20261024000600_cache_gap_samples`), which the cache-warmth
@@ -257,7 +267,7 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 58] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 59] = [
     "agents",
     "runtimes",
     "operations",
@@ -288,6 +298,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 58] = [
     "cloud_event_sink_checkpoints",
     "cloud_account_records",
     "cloud_launches",
+    "claude_reset_claims",
     "cache_gap_samples",
     "direct_sessions",
     "direct_session_deletions",
@@ -439,6 +450,11 @@ async fn open_notification_routing_store(
     hub_database_url: &str,
 ) -> Result<Result<ah_notification_routing::NotificationStore, ah_notification_routing::StoreError>>
 {
+    // Its pools' page-cache readings, as the hub's own pools'
+    // (`ah_local_db::db_status`); installed once, before its pools open.
+    ah_notification_routing::store::install_sqlite_pool_observer(
+        ah_local_db::db_status::observe_named_sqlite_pool,
+    );
     let opened = ah_notification_routing::NotificationStore::open_at_url(url).await;
     if !single_owner_postgres {
         return Ok(opened);
@@ -5491,7 +5507,11 @@ impl DefaultServerDependencies {
                     spawn_recordings_index_backfill(Arc::clone(&background_db), recordings_dir);
                 background_abort_handles.push(handle.abort_handle());
             } else {
-                backfill_recordings_index_from_events_ahr(&background_db, &recordings_dir).await?;
+                ah_hub_metrics::in_background(
+                    ah_hub_metrics::Job::StartupBackfill,
+                    backfill_recordings_index_from_events_ahr(&background_db, &recordings_dir),
+                )
+                .await?;
             }
         }
 
@@ -5686,7 +5706,8 @@ impl DefaultServerDependencies {
             .with_server_workspace_inspection(crate::hosted_placement::local_execution_allowed(
                 &config,
             ))
-            .with_badge_deployment_mode(config.deployment_mode);
+            .with_badge_deployment_mode(config.deployment_mode)
+            .with_owner_node(config.replica.as_ref().and_then(|r| r.session_owner()));
         // The persisted per-session wait state (`crate::wait_state`) is kept
         // by a single-user server only: a multi-tenant server's logins hold
         // no authority on `session_wait_state` yet
@@ -5730,10 +5751,12 @@ impl DefaultServerDependencies {
             ),
             None => session_store,
         });
-        // Session LLM credentials whose session ended while the server was
-        // down, or was ended by another process, are forgotten now
-        // (`crate::session_credentials`); while it runs, the lifecycle
-        // journal forgets each as its session ends.
+        // Session LLM credentials that ended while the server was down, or
+        // were ended by another process, are forgotten now: a session that is
+        // gone or whose obligation is terminal, and the cases the
+        // specification leaves open (`crate::session_credentials`); an open
+        // obligation's is kept. While the server runs, the terminal commit
+        // and the lifecycle journal forget each as it ends.
         {
             let sweeping = Arc::clone(&session_store);
             tokio::spawn(async move {
@@ -6292,13 +6315,28 @@ impl DefaultServerDependencies {
             .with_endpoint_approvals(endpoint_approvals)
             // SDS9: the history adapters resolve their accounts' credentials
             // from the same vault as the endpoint brokers.
-            .with_history_sync(crate::history_sync::HistorySync::new(
-                endpoint_credentials,
-                ah_history_adapters::AdapterOptions {
-                    apple_messages_helper: config.history_store_reader.clone(),
-                    ..ah_history_adapters::AdapterOptions::default()
-                },
-            )),
+            .with_history_sync(
+                crate::history_sync::HistorySync::new(
+                    endpoint_credentials,
+                    ah_history_adapters::AdapterOptions {
+                        apple_messages_helper: config.history_store_reader.clone(),
+                        ..ah_history_adapters::AdapterOptions::default()
+                    },
+                )
+                // FHA-M8 (G5): with peers, one sync per account across the
+                // hub, under a database lease.
+                .with_replica_lease(config.replica.as_ref().map(|replica| {
+                    crate::history_sync::SyncLease {
+                        leases: ah_local_db::SingletonLeaseStore::new(
+                            db.pool(),
+                            replica.deployment_id.clone(),
+                        ),
+                        node_id: replica.node_id.clone(),
+                        ttl_secs: replica.node_lease_ttl_secs(),
+                        renew_every: replica.renew_interval(),
+                    }
+                })),
+            ),
         );
         // Every session's prompt-cache warmth estimate (Inbox Prioritization
         // M2): fed by the session store's events, the learned-lifetime
@@ -6411,6 +6449,17 @@ impl DefaultServerDependencies {
                 )
             });
         }
+        // The history vault the chat-history import opens bundles with (HSS6,
+        // HSS-AREQ10): the vault of the daemon's credential registry, unless
+        // the configuration names one.
+        if config.chat_history_vault.is_none() {
+            config.chat_history_vault = config.credential_registry.as_ref().and_then(|registry| {
+                let dir = registry.storage_dir().ok()?;
+                Some(Arc::new(
+                    crate::handlers::chat_history_import::ChatHistoryVault::from_environment(dir),
+                ))
+            });
+        }
         // The facts the credential status reads (operator decision R): the
         // same vault, read through a cache, unless the configuration names a
         // reader.
@@ -6464,6 +6513,7 @@ impl DefaultServerDependencies {
             ahr_event_writers,
             tray_metrics: None,
             fleet_balance: None,
+            fleet_remedy_events: Default::default(),
             multi_server_tray: None,
             servers_catalog_observer: None,
             task_context_files: Arc::new(crate::state::TaskContextFileRegistry::new()),
@@ -7263,15 +7313,20 @@ fn spawn_recordings_index_backfill(
     db: Arc<Database>,
     recordings_dir: PathBuf,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        if let Err(err) = backfill_recordings_index_from_events_ahr(&db, &recordings_dir).await {
-            tracing::warn!(
-                path = %recordings_dir.display(),
-                error = %err,
-                "background recordings_index backfill failed"
-            );
-        }
-    })
+    // HHP-M6: its acquires are labelled `startup_backfill`.
+    tokio::spawn(ah_hub_metrics::in_background(
+        ah_hub_metrics::Job::StartupBackfill,
+        async move {
+            if let Err(err) = backfill_recordings_index_from_events_ahr(&db, &recordings_dir).await
+            {
+                tracing::warn!(
+                    path = %recordings_dir.display(),
+                    error = %err,
+                    "background recordings_index backfill failed"
+                );
+            }
+        },
+    ))
 }
 
 const RECORDINGS_INDEX_BACKFILL_YIELD_EVERY: usize = 32;

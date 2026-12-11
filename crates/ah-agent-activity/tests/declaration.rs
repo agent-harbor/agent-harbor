@@ -84,7 +84,7 @@ fn claude_quits_with_exit_typed_and_submitted_in_one_write() {
 
 #[test]
 fn an_agent_with_no_measured_quit_declares_none() {
-    for agent in ["codex", "grok", "opencode", "agy", "amp"] {
+    for agent in ["codex", "grok", "opencode", "agy", "amp", "cursor-cli"] {
         assert!(
             declaration_for(agent).expect("declared").quit.is_none(),
             "{agent}: a quit nobody measured must not be declared"
@@ -107,4 +107,25 @@ fn a_declared_quit_line_holds_no_control_byte() {
             );
         }
     }
+}
+
+/// Cursor CLI's declaration holds only what the SAC-M8 harness measured, its
+/// composer's screen: its resume behaviour is `Unmeasured` and no version is
+/// verified for a live upgrade. Its launcher's name (`cursor-cli`), its
+/// binary's (`cursor-agent`) and `cursor` find it; the Cursor editor
+/// (`cursor-gui`) is another agent.
+#[test]
+fn cursor_cli_declares_only_its_measured_composer() {
+    let declaration = declaration_for("cursor-cli").expect("declared");
+    assert_eq!(declaration.resume_behavior, Measured::Unmeasured);
+    assert!(declaration.tested_versions.is_empty());
+    assert_eq!(declaration.idle_prompt, "→ ");
+    for software in ["cursor-cli", "cursor-agent", "cursor", "Cursor-CLI"] {
+        assert_eq!(
+            ah_agent_activity::declaration_for_software(software).map(|d| d.agent),
+            Some("cursor-cli"),
+            "{software}"
+        );
+    }
+    assert!(ah_agent_activity::declaration_for_software("cursor-gui").is_none());
 }

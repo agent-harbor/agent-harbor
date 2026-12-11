@@ -135,6 +135,10 @@ Manager Agent, a channel adapter) sends a message into a session:
      program the agent started in the terminal. Until then the message waits in the
      durable inbox, in order.
 
+     _Approved 2026-12-08 by ZK (relayed by agent-upgrades): boundary typing
+     through the recorder, its answers (delivered, unconfirmed, not delivered,
+     ambiguous), processed, the queueing of later messages and at-most-once._
+
      **The recorder types it, through the notification channel's gate.** Only the
      recorder knows every byte of input the agent received, when its turn ended and what
      is on its screen, so the server never writes the message as raw terminal input. It
@@ -159,29 +163,45 @@ Manager Agent, a channel adapter) sends a message into a session:
      - _delivered_ once the submit is confirmed, as `fleet-campaign send` confirms its
        Enter. One second after the carriage return, the composer reads empty on the
        screen, or a turn has started. While the text stays in the composer, the
-       carriage return is pressed again, up to three presses. A composer the screen
-       cannot read is taken as submitted once the carriage return was written.
-       Operator input that arrives while a submit is being confirmed is held and
-       written after it, so a repeated carriage return never submits text of theirs;
+       carriage return is pressed again, up to three presses. Operator input that
+       arrives while a submit is being confirmed is held and written after it, so a
+       repeated carriage return never submits text of theirs;
+     - _unconfirmed_ when the carriage return was written and the screen cannot show
+       the composer (an agent with no composer declaration), so nothing confirms the
+       submit and nothing shows the text stayed. Held operator input is written after
+       it;
      - _not delivered_ when it never pasted the message: the gate stayed closed for the
        whole hold bound (two minutes from when the recorder received it: the composer
-       kept unsent text, a turn kept running, a question stayed on screen), the text
-       stayed in the composer after the third carriage return, or the recorder was
-       ending;
-     - _ambiguous_ when the paste was written and the carriage return could not be.
+       kept unsent text, a turn kept running, a question stayed on screen), or the
+       recorder was ending;
+     - _ambiguous_ when the paste was written and the submit cannot be confirmed: the
+       carriage return could not be written, or the text stayed in the composer after
+       the third carriage return. Operator input held meanwhile is then written after
+       the message, where the operator sees both in the composer, with its carriage
+       returns and line feeds left out, so no key of theirs submits the two as one
+       turn.
 
      A _delivered_ message moves the operation to `acknowledged` and on to `delivered`,
-     like a structured acknowledgement. A _not delivered_ one is `rejected`, with the
-     recorder's reason, and the caller may send it again. An _ambiguous_ one is
-     `uncertain` and is never sent again on its own. The server waits for the answer
-     for the hold bound plus 15 s, renewing its claim on the operation meanwhile. With
-     no answer by then the operation is `uncertain`.
+     like a structured acknowledgement. An _unconfirmed_ one moves the same way, and
+     its prompt status stays _accepted_: it is never reported delivered or processed,
+     and it does not hold the session's later messages. A _not delivered_ one is
+     `rejected`, with the recorder's reason, and the caller may send it again. An
+     _ambiguous_ one is `uncertain` and is never sent again on its own. The server
+     waits for the answer for the hold bound plus 15 s, renewing its claim on the
+     operation meanwhile. With no answer by then the operation is `uncertain`. A later
+     message to the same session waits for an earlier one the recorder holds, for as
+     long as it is in flight, and is typed after it. The recorder sends its answers on
+     its control connection's reliable queue: they wait for room and for a
+     reconnection, and are never dropped under the output a submit starts.
 
-     **Processed.** After a delivered message, the recorder reports the turn it started:
-     the next turn start it observes (Claude Code's `UserPromptSubmit` hook, the turn
-     settle heuristic for an agent without hooks). This is a second `PromptDeliveryAck`
-     for the same operation, which records when the agent began processing it. A turn
-     the recorder never sees start leaves the message delivered, not processed.
+     **Processed.** After a delivered message submitted at the agent's prompt, between
+     turns, the recorder reports the turn it started: the next turn start it observes
+     (Claude Code's `UserPromptSubmit` hook, the turn settle heuristic for an agent
+     without hooks). This is a second `PromptDeliveryAck` for the same operation, which
+     records when the agent began processing it. A turn the recorder never sees start
+     leaves the message delivered, not processed. So does a message a steering agent
+     took into its running turn, and a turn start that more than one delivered message
+     waited for, since it may be either's.
 
      **At most once.** The recorder keeps each operation's answer for its lifetime. A
      message with an operation id it already answered gets the same answer again and is

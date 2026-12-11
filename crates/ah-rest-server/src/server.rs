@@ -118,10 +118,12 @@ mod task_names {
         "named starting-point maintenance worker";
     pub(super) const FEEDBACK_DELIVERY_RECOVERY: &str = "feedback delivery recovery";
     pub(super) const INBOX_CACHE_EXPIRY_NOTIFIER: &str = "inbox cache-expiry notifier";
+    pub(super) const CALL_RECORDER: &str = "call recorder";
     pub(super) const FLEET_BALANCE_AGGREGATOR: &str = "fleet balance aggregator";
     pub(super) const AREQ_LEDGER_REFRESHER: &str = "AREQ ledger refresher";
     pub(super) const CONVERSATION_SUMMARY_SWEEPER: &str = "conversation summary sweeper";
     pub(super) const BUDGET_PAUSE_COORDINATOR: &str = "budget-pause coordinator";
+    pub(super) const LOGIN_ROTATION: &str = "login rotation";
     pub(super) const PAUSED_PROCESS_RETIRER: &str = "paused-process retirer";
     pub(super) const TRIP_ESCALATOR: &str = "workspace breaker trip escalator";
     pub(super) const MANAGER_EVALUATION_SCHEDULER: &str = "manager evaluation scheduler";
@@ -153,6 +155,10 @@ fn start_budget_pause_workers(state: &AppState, dependency_tasks: &mut Dependenc
     dependency_tasks.push(task_names::PAUSED_PROCESS_RETIRER, retirer.abort_handle());
     let escalator = crate::workspace_breaker_escalation::start_trip_escalator(state);
     dependency_tasks.push(task_names::TRIP_ESCALATOR, escalator.abort_handle());
+    // Credential rotation of expired logins (NI-AREQ3) rides with the
+    // budget workers: like them it acts on what the inbox shows waiting.
+    let rotation = crate::login_rotation::start_login_rotation(state);
+    dependency_tasks.push(task_names::LOGIN_ROTATION, rotation.abort_handle());
 }
 
 /// Prefix used when announcing the server's listening port.
@@ -607,6 +613,15 @@ impl Server {
                 notifier.abort_handle(),
             );
         }
+
+        // The call records (Voice-Channel.md § Records): every call request's
+        // and urgent call's record, written to the store on each change so the
+        // call history outlives a restart.
+        let recorder = crate::call_records::spawn_recorder(
+            std::sync::Arc::clone(&state.db),
+            std::sync::Arc::clone(&state.voice_rings),
+        );
+        dependency_tasks.push(task_names::CALL_RECORDER, recorder.abort_handle());
 
         // FBAL-M2: the fleet balance, sampled on its interval and on relevant
         // changes, when a computed source is installed (the daemon and the
@@ -1556,13 +1571,22 @@ impl Server {
             )
             .route(
                 "/manager/urgent-calls",
-                post(handlers::voice_rings::create_urgent_call),
+                post(handlers::voice_rings::create_urgent_call)
+                    .get(handlers::voice_rings::list_urgent_calls),
+            )
+            .route(
+                "/manager/urgent-calls/:call_id/mark",
+                post(handlers::voice_rings::mark_urgent_call),
             )
             .route(
                 "/manager/urgent-calls/:call_id/respond",
                 post(handlers::voice_rings::respond_urgent_call),
             )
             .route("/voice/rings", get(handlers::voice_rings::list_rings))
+            .route(
+                "/voice/call-records",
+                get(handlers::voice_rings::list_call_records),
+            )
             .route(
                 "/voice/rings/events",
                 get(handlers::voice_rings::stream_ring_events),
@@ -1589,6 +1613,11 @@ impl Server {
             .route(
                 "/voice/calls/:call_id/verdicts",
                 get(handlers::voice_engine_calls::list_verdicts),
+            )
+            // Show on… (WCALL-AREQ9).
+            .route(
+                "/voice/calls/:call_id/display",
+                post(handlers::voice_engine_calls::show_call_on),
             )
             .route(
                 "/voice/calls/:call_id/verdicts/:n",
@@ -2476,6 +2505,12 @@ impl Server {
                 get(handlers::manager_conversations::list_turns)
                     .post(handlers::manager_conversations::post_turn),
             )
+            // The conversation's fused stream (Manager-Agent.md § Manager
+            // Conversations, "A conversation is a session").
+            .route(
+                "/manager/conversations/:id/events",
+                get(handlers::manager_conversations::stream_conversation_events),
+            )
             .route(
                 "/manager/conversations/:id/settle",
                 post(handlers::manager_conversations::settle_conversation),
@@ -2858,6 +2893,25 @@ impl Server {
                 "/sessions/:id/pty",
                 get(handlers::sessions::stream_session_pty),
             )
+            // ICH1 D6: an `interactive_command` inbox item's actions on the
+            // command it names, and its PTY stream (specs/REST-Service/API.md
+            // § Commands Handed to a Person).
+            .route(
+                "/sessions/:id/commands/:command_id/keys",
+                post(handlers::session_commands::post_keys),
+            )
+            .route(
+                "/sessions/:id/commands/:command_id/kill",
+                post(handlers::session_commands::post_kill),
+            )
+            .route(
+                "/sessions/:id/commands/:command_id/hand-back",
+                post(handlers::session_commands::post_hand_back),
+            )
+            .route(
+                "/sessions/:id/commands/:command_id/pty",
+                get(handlers::session_commands::stream_pty),
+            )
             // M8 — WebUI live terminal (xterm.js): bidirectional WS that streams
             // PtyData/PtyResize outbound and forwards keystrokes/resize inbound.
             .route(
@@ -2970,6 +3024,10 @@ impl Server {
             .route(
                 "/daemon-channel/:request_id",
                 post(handlers::direct_sessions::daemon_channel_answer),
+            )
+            .route(
+                "/daemon-channel/prompt-status",
+                post(handlers::direct_sessions::daemon_channel_prompt_status),
             )
             // M10 — AHR upstream streaming
             // The default 2 MiB body limit would refuse a single large frame
@@ -3502,6 +3560,24 @@ impl Server {
                 "/chat-history/facets",
                 get(handlers::chat_history::get_facets),
             )
+            // HSS6: the hub's chat-history ingestion route. Its deployment
+            // and credential checks are `data_auth`'s; it is limited per
+            // credential like the session-import routes, in buckets of its
+            // own; the handler reads the body itself, up to its own 80 MiB
+            // limit (`handlers::chat_history_import`).
+            .route(
+                "/chat-history/import",
+                post(handlers::chat_history_import::import_chat_history)
+                    .layer(DefaultBodyLimit::disable())
+                    .layer(axum::middleware::from_fn_with_state(
+                        SessionImportRouteLimit {
+                            limiter: Arc::clone(&import_limiter),
+                            route: SessionImportRoute::ChatImport,
+                            deployment_mode: config.deployment_mode,
+                        },
+                        session_import_rate_limit,
+                    )),
+            )
             // SDS8: the history conversation model, per source
             // (`ah history`, `ah mcp history`).
             .route("/history/sources", get(handlers::history::get_sources))
@@ -3527,8 +3603,6 @@ impl Server {
                 "/history/conversations/:id/thread",
                 get(handlers::history::get_thread),
             )
-            // Delta application (M46: cross-environment delta transfer)
-            .route("/delta/apply", post(handlers::delta::apply_delta_handler))
             // Starting points (M52: session starting point management)
             .route(
                 "/starting-points",
@@ -3929,7 +4003,21 @@ impl Server {
             // or a scripted source). Paths are
             // `ah_rest_api_contract::fleet_balance::FLEET_*_PATH`.
             .route("/fleet/balance", get(handlers::fleet_balance::get_balance))
-            .route("/fleet/events", get(handlers::fleet_balance::fleet_events));
+            .route("/fleet/events", get(handlers::fleet_balance::fleet_events))
+            // Fleet Balance remedies (Remedies.md § REST; FBAL-M4): the
+            // list, one record and its dismissal. Accept is FBAL-M5's.
+            .route(
+                "/fleet/remedies",
+                get(handlers::fleet_remedies::list_remedies),
+            )
+            .route(
+                "/fleet/remedies/:id",
+                get(handlers::fleet_remedies::get_remedy),
+            )
+            .route(
+                "/fleet/remedies/:id/dismiss",
+                post(handlers::fleet_remedies::dismiss_remedy),
+            );
 
         // Blind vault-object relay (Credential-Automation M21): the open
         // server is the target of `ah credentials sync`. Opaque ciphertext
@@ -3976,6 +4064,24 @@ impl Server {
                 // The cloud-session registry (CLD-AREQ1): open server only,
                 // like the account standings (`cloud_session_routes`).
                 .merge(cloud_session_routes())
+        } else {
+            api_routes
+        };
+
+        // Delta application (M46: cross-environment delta transfer). It writes
+        // a host path the caller names, so only a server that hosts its
+        // owner's checkouts serves it: never a multi-tenant or hosted one
+        // (`specs/REST-Service/API.md` § Workspace Delta Application). The
+        // data-auth layer requires the owner's REST credential
+        // (`data_auth::is_delta_apply_route`) and the handler confines the
+        // path and refuses a multi-tenant server again if it is ever mounted.
+        let api_routes = if hosted_cell.is_none()
+            && matches!(config.deployment_mode, crate::DeploymentMode::SingleUser)
+        {
+            api_routes.route(
+                crate::handlers::delta::DELTA_APPLY_ROUTE,
+                post(handlers::delta::apply_delta_handler),
+            )
         } else {
             api_routes
         };
@@ -6686,6 +6792,7 @@ mod tests {
                 task_names::BUDGET_PAUSE_COORDINATOR,
                 task_names::PAUSED_PROCESS_RETIRER,
                 task_names::TRIP_ESCALATOR,
+                task_names::LOGIN_ROTATION,
                 task_names::AREQ_LEDGER_REFRESHER,
                 task_names::USAGE_BINDING_WRITER,
             ]),
@@ -6851,6 +6958,7 @@ mod tests {
                 task_names::BUDGET_PAUSE_COORDINATOR,
                 task_names::PAUSED_PROCESS_RETIRER,
                 task_names::TRIP_ESCALATOR,
+                task_names::LOGIN_ROTATION,
                 task_names::AREQ_LEDGER_REFRESHER,
                 task_names::USAGE_BINDING_WRITER,
             ]),

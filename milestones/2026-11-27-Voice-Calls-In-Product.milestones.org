@@ -147,7 +147,7 @@
     - [X] The first response wins; every later response gets =409= with the outcome and the surface that gave it
     - [X] The ring ends by itself after =ring_timeout_s=, with outcome =unanswered=
     - [X] The publishing routes of call requests and urgent calls (=POST /manager/call-requests=, =POST /manager/urgent-calls=), checking an urgent call's reason against the closed list only; the budget, cooldown and proposal path stay VUC-C6's
-    - [ ] The response routes accept the session cookie from a service worker's same-origin =fetch=, for the PWA's notification actions (VCP-M5)
+    - [X] The response routes accept the session cookie from a service worker's same-origin =fetch=, for the PWA's notification actions (VCP-M5): =tests/voice_rings.rs= =vcp_1a_a_notification_action_responds_with_the_webui_cookie= declines a ring with the cookie and =Sec-Fetch-Site: same-origin=; with no credential, or with the cookie cross-site, it is refused and the call keeps ringing
 
 *** Verification
     Run 2026-11-27 on a Linux build executor (=cargo nextest run -p ah-rest-server --test voice_rings=, and =--lib -E "test(voice_rings)"=).
@@ -267,7 +267,7 @@
    :END:
 
 *** Deliverables
-    - [ ] The verdict after the call, with Confirm, Edit and Discard (WCALL-AREQ5); the inbox item "A verdict to confirm"; the call history =/calls= and each call's page =/calls/{id}= (WCALL-AREQ7). Done: the review in the call panel (=CallPanel.tsx= =VerdictReview=), with the confidence and the turns it cites, a low one first, and a delegated decision as "Recorded as decided"; the =call_verdict= kind in the contract, the selector, the CLI and the client types (Inbox-Prioritization.md). Open: the hub listing call verdicts in the inbox (an item without a session: the operator's decision), and =/calls= with the call records (=voice_call_records='s hosted posture: the operator's decision)
+    - [X] The verdict after the call, with Confirm, Edit and Discard (WCALL-AREQ5); the inbox item "A verdict to confirm"; the call history =/calls= and each call's page =/calls/{id}= (WCALL-AREQ7). Done: the review in the call panel (=CallPanel.tsx= =VerdictReview=), with the confidence and the turns it cites, a low one first, and a delegated decision as "Recorded as decided"; the =call_verdict= kind in the contract, the selector, the CLI and the client types (Inbox-Prioritization.md). The hub lists a verdict to confirm as a =call_verdict= inbox item with no session (=inbox.rs= =caller_call_verdicts=; =vcp_1e_a_verdict_to_confirm_is_an_inbox_item=; the operator's decision of 2026-12-07). The call records: their store, request-signed on a hosted server (=voice_call_records=; =ah-local-db/tests/voice_call_records_store.rs=, SQLite and PostgreSQL; ah-migrate's floor and the hosted boot check; approved 2026-12-09 by ZK), and the hub's recorder and =GET /voice/call-records= (=call_records.rs=; =vcp_1e_call_records_outlive_a_restart=). The call history =/calls= (=pages/calls/=; =calls-page.test.tsx=; the hamburger menu after Settings), each call's page =/calls/{id}= that follows the call: the ring, this tab's call panel, a call on another device from its record with no audio, and the record afterwards (=CallPageView.tsx=, =CallRecord.tsx=; =call-page.test.tsx=; the shell shares its calls through =shell-calls.ts=), and the urgent call's "was this urgent?" mark (=POST /manager/urgent-calls/{callId}/mark=). platform's cross-tenant test of =voice_call_records= is on platform's =agents= (1699284, =migrator_forces_tenant_isolation_on_voice_call_records=). It fails with the table taken out of ah-migrate's request-signed list, on RLS off, no tenant policy and the request login's DELETE. Run on 2026-12-11 in a scratch worktree of agent-harbor 9c385ef24c with platform overridden to 1699284 (not pushed): =migration_pg= 35 tests run: 34 passed, 1 failed; the one failure is the tenant guardrail on prewarm_claims (issues/2026-12-11-prewarm-claims-is-a-tenant-table-without-forced-rls.org). agent-harbor's platform pin stays at 863cec96: who moves it over platform's eight code commits since then is on the operator's list
     - [X] The hub's confirm and discard routes, which hand a confirmed verdict to the Manager to relay: =GET=/=POST /voice/calls/{callId}/verdicts=; a call request or urgent call names its =origin=, and a confirmed verdict is posted into an origin conversation as a Manager turn (approved 2026-12-05 by ZK); the verdict keeps the engine's =confidence= and a =delegated= decision (=voice_engine.rs=, =handlers/voice_engine_calls.rs=)
 
 *** Verification
@@ -332,7 +332,7 @@
 
 *** Deliverables
     - [X] The surface declaration (Voice-Channel § Surface capabilities) on the ring stream's subscription and in every response; the hub keeps each surface's latest declaration, field by field (=voice_surfaces.rs=; the subscription names its surface with =?surface==, REST-Service/API.md)
-    - [ ] =PUT /api/v1/voice/surfaces/{surfaceId}= and =GET /api/v1/voice/surfaces=; the WebUI fills in its surface from the browser, and Settings → Calls names and corrects it. Done: the two routes on the hub. Open: the WebUI's side
+    - [X] =PUT /api/v1/voice/surfaces/{surfaceId}= and =GET /api/v1/voice/surfaces=; the WebUI fills in its surface from the browser, and Settings → Calls names and corrects it: each tab declares its surface before following the ring stream (=surface-declaration.ts=, =api-services.ts=), and Settings → Calls keeps "This device's name" per browser (=device-name.ts=, =CallsSettings.tsx=). Open with the operator: the spec's surface is per device and browser, the WebUI's per tab
 
 *** Verification
     - test_name: vcp_m1i_surfaces
@@ -366,10 +366,10 @@
    :END:
 
 *** Deliverables
-    - [ ] WCALL-AREQ9's large-screen layout and verdict card; =?display=large=
-    - [ ] Show on…, =POST /api/v1/voice/calls/{callId}/display=, and a call shown on a surface with no microphone while another carries its audio
+    - [X] WCALL-AREQ9's large-screen layout and verdict card; =?display=large=: Settings → Calls → Large-screen mode on this device (=large-screen-mode.ts=), the surface's =screen = "large"=, the call alone over the page (=ActiveCall.tsx=; =active-call-large.test.tsx=), =/calls/{id}?display=large= over the shell, and a ring as a banner that never moves the focus (=RingToast.tsx=; =ring-toast-large.test.tsx=); ux-home agreed 2026-12-10
+    - [ ] Show on…, =POST /api/v1/voice/calls/{callId}/display=, and a call shown on a surface with no microphone while another carries its audio. Done: the hub's route and the ring stream's =display= event, refusing an unknown or ended call (404) and a surface that is unknown, has no screen or carries the audio (422) (=handlers/voice_engine_calls.rs= =show_call_on=; =vcp_m1k_show_on_sends_the_call_to_a_surface_with_a_screen=); the client's =showVoiceCallOn= and =display= frame, and a tab opening a call shown on its own surface at =/calls/{id}?display=large= (=rings.ts= =onDisplay=, =AppShell.tsx=; =rings.test.ts=, =app-shell-rings.test.tsx=). Open: the list in the call panel, waiting on the definition of an online surface (Proposed 2026-12-11)
     - [ ] The display-only page for TV browsers too old for the WebUI's bundle: the same call and verdict components at a legacy build target, whose engine is a build setting
-    - [X] Storybook first (ux-home, 2026-11-30): =Calls/LargeScreen= at a 1920 × 1080 viewport over =stand-ins/calls.ts=, with no network: a call in progress, the verdict card, "Done" with Undo, a companion display and a ring banner (=components/calls/large-screen/=, =large-screen.test.tsx=; for ux-home's review before the page uses them)
+    - [X] Storybook first (ux-home, 2026-11-30): =Calls/LargeScreen= at a 1920 × 1080 viewport over =stand-ins/calls.ts=, with no network: a call in progress, the verdict card, "Done" with Undo, a companion display and a ring banner (=components/calls/large-screen/=, =large-screen.test.tsx=; for ux-home's review before the page uses them). ux-home's review of 2026-12-09 (not yet: 3 blocking points, 4 smaller) is addressed: text only in =--text-primary= on the page, the primary buttons an edge and an icon rather than a fill, the ring banner in the call's flow (a story's play function checks it covers nothing), the 7:1 pair and its substitutes in the theme test (=large-screen-tokens.test.ts=, =theme-contrast.test.ts=), Back out of Change, and the missing stories. Its re-review is requested
 
 *** Verification
     - test_name: vcp_m1k_large_screen_layout
@@ -390,7 +390,7 @@
    :END:
 
 *** Deliverables
-    - [ ] WCALL-AREQ10 on the ring, the call panel and bar, the verdict review and card, the inbox voice mode and the calls settings. Done: a key press as the ring takes the focus does not answer; Back closes the verdict editor, then collapses the panel; the arrows move the focus on the panel, the bar and the verdict review, and keep their role in text fields and composite widgets; the large verdict card starts on Confirm (=lib/voice/calls/keys.ts=, =keys.test.ts=, =ring-toast.test.tsx=, =call-panel.test.tsx=)
+    - [ ] WCALL-AREQ10 on the ring, the call panel and bar, the verdict review and card, the inbox voice mode and the calls settings. Done: a key press as the ring takes the focus does not answer; Back closes the verdict editor, then collapses the panel; the arrows move the focus on the panel, the bar and the verdict review, and keep their role in text fields and composite widgets; in large-screen mode the arrows always move the focus, the mode always holds the focus, and Back leaves it for the docked call without hanging up (=ActiveCall.tsx=; =active-call-large.test.tsx=); the large verdict card starts on Confirm (=lib/voice/calls/keys.ts=, =keys.test.ts=, =ring-toast.test.tsx=, =call-panel.test.tsx=)
 
 *** Verification
     - test_name: vcp_m1l_keyboard_only

@@ -38,9 +38,12 @@
 //! ([`applies_to`]), file references ([`read_file_reference`]) — are here.
 //! The neutral tool vocabulary and its one mapping per agent, which
 //! subagents, permission rules and hook matchers share, is [`tools`]; the
-//! model-tier resolver commands and subagents share is [`model_tiers`].
+//! model-tier resolver commands and subagents share (the operator's
+//! `model-tiers`, else ah-lib's world data limited to the agent version's
+//! built-in model catalog) is [`model_tiers`].
 
 pub mod agent_sandbox;
+pub mod agent_specific;
 pub mod commands;
 pub mod delivery;
 pub mod hooks;
@@ -48,6 +51,7 @@ pub mod instructions;
 pub mod keyed_files;
 pub mod lsp;
 pub mod model_tiers;
+pub mod native;
 pub mod pending;
 pub mod permissions;
 pub mod promoted_forms;
@@ -63,6 +67,7 @@ pub mod ui_promoted;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use ah_config_types::agent_config::agents::{config_agent, config_agent_name};
 use ah_config_types::agent_config::{AgentConfigResolution, ConsentLookup, LayerRef};
 use ah_domain_types::AgentSoftware;
 use ah_extensions::ExtensionManifest;
@@ -216,15 +221,20 @@ pub fn shadow<T: NamedItem>(
     kept
 }
 
-/// Whether an item restricted to `agents` (`--agent` spellings) is for
-/// `target`. `None` or an empty list: every agent.
+/// Whether an item restricted to `agents` is for `target`. `None` or an
+/// empty list: every agent.
+///
+/// The names are Shared Agent Configuration's agent names
+/// (`Agent-Specific.md` § Agent names), not the `ah <agent>` launcher
+/// spellings: `cursor` is the Cursor GUI here, while `ah cursor` runs the
+/// Cursor CLI, so the launcher's flexible parsing must not be used.
 pub fn applies_to(agents: Option<&[String]>, target: AgentSoftware) -> bool {
     match agents {
         None => true,
         Some([]) => true,
-        Some(list) => list.iter().any(|name| {
-            AgentSoftware::from_str_flexible(name).is_some_and(|agent| agent == target)
-        }),
+        Some(list) => list
+            .iter()
+            .any(|name| config_agent(name).is_some_and(|agent| agent.software == target)),
     }
 }
 
@@ -359,6 +369,13 @@ pub struct LaunchFacts {
     /// in this launch, which reports it `unsupported`; the value itself
     /// never depends on the mode.
     pub non_interactive: Option<bool>,
+    /// The ah-lib overlay chain the launch's trusted configuration layers
+    /// select, which the model-tier resolver reads world data through
+    /// ([`model_tiers::ModelTiers`];
+    /// `specs/ah-lib/ah-lib-overview.md` § 5 "World Data"). `None` reads the
+    /// world data embedded in this release only (a plan made with no
+    /// configuration, as unit tests make).
+    pub world_data: Option<ah_lib_loader::AhLib>,
 }
 
 impl LaunchFacts {
@@ -388,12 +405,23 @@ pub fn plan_for_launch(
     let mut report = LaunchReport::new(target.agent.cli_arg(), target.version.clone());
     let mut planner = DeliveryPlanner::new(context);
     planner.set_launch(launch.clone());
+    // The section as this agent receives it: its per-agent forms over the
+    // shared values (`README.md` § Per-agent forms and precedence). Every
+    // emitter reads this view, so none of them needs to know the forms.
+    let projected = inputs.resolution.for_agent(config_agent_name(target.agent));
+    let inputs = &AgentConfigInputs {
+        resolution: &projected,
+        extensions: inputs.extensions.clone(),
+        consent: inputs.consent,
+        hook_runtime: inputs.hook_runtime.clone(),
+    };
     for emitter in EMITTERS {
         emitter.plan(inputs, target, &mut planner, &mut report);
     }
     // After every emitter: commands and subagents both use the tiers.
     model_tiers::report_model_tiers(inputs.resolution, target, &mut report);
     report_resolution_outcomes(inputs.resolution, &mut report);
+    name_the_forms(inputs.resolution, &mut report);
     AgentConfigPlan {
         report,
         delivery: planner.finish(),
@@ -444,6 +472,64 @@ fn report_resolution_outcomes(resolution: &AgentConfigResolution, report: &mut L
     }
 }
 
+/// Name the form that supplied each value (`README.md` § Capability facets
+/// and the launch report: "the form that supplied it (shared, per-agent or
+/// native)"): a line a per-agent form supplied names that key and its layer,
+/// and the shared value it shadowed; a line of a deprecated alias's key
+/// carries the deprecation. Lines with neither came from the shared form
+/// (native leaves name themselves, `native (<layer>)`).
+fn name_the_forms(resolution: &AgentConfigResolution, report: &mut LaunchReport) {
+    for line in &mut report.lines {
+        let notes: Vec<_> = resolution
+            .forms_applied
+            .iter()
+            .filter(|note| {
+                line.key == note.key
+                    || line
+                        .key
+                        .strip_prefix(note.key.as_str())
+                        .is_some_and(|rest| rest.starts_with('.'))
+            })
+            .collect();
+        let Some(note) = notes.last() else { continue };
+        line.key = format!("{}{}", note.per_agent_key, &line.key[note.key.len()..]);
+        let agent_table = note
+            .per_agent_key
+            .trim_start_matches("agent-config.")
+            .rsplit_once(&format!(
+                ".{}",
+                note.key.trim_start_matches("agent-config.")
+            ))
+            .map_or(note.per_agent_key.as_str(), |(table, _)| table)
+            .to_string();
+        let mut layer = format!("{agent_table} ({})", note.layer);
+        if let Some((value, shared_layer)) = &note.shadowed {
+            layer.push_str(&format!("; shared value {value} ({shared_layer}) shadowed"));
+        }
+        line.layer = layer;
+    }
+    for deprecated in &resolution.deprecated {
+        let mut annotated = false;
+        for line in report.lines.iter_mut().filter(|line| line.key == deprecated.replacement) {
+            line.key = deprecated.key.clone();
+            line.detail = format!("{}; {}", line.detail, deprecated.describe());
+            annotated = true;
+        }
+        if !annotated {
+            report.push(ReportLine {
+                key: deprecated.key.clone(),
+                kind: "setting".to_string(),
+                name: deprecated.key.trim_start_matches("agent-config.").to_string(),
+                result: ReportResult::Ignored,
+                detail: deprecated.describe(),
+                native_name: None,
+                layer: deprecated.layer.to_string(),
+                required: false,
+            });
+        }
+    }
+}
+
 /// The report kind of a dotted `agent-config.*` key.
 fn kind_of_key(key: &str) -> &'static str {
     let rest = key.trim_start_matches("agent-config.");
@@ -463,19 +549,90 @@ mod tests {
     use super::*;
 
     #[test]
-    fn agent_filters_use_the_flexible_spellings() {
+    fn agent_filters_use_the_configuration_names() {
+        let list = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
         assert!(applies_to(None, AgentSoftware::Claude));
         assert!(applies_to(Some(&[]), AgentSoftware::Claude));
+        assert!(applies_to(Some(&list(&["claude"])), AgentSoftware::Claude));
         assert!(applies_to(
-            Some(&["claude".to_string()]),
+            Some(&list(&["claude-code"])),
             AgentSoftware::Claude
         ));
+        assert!(!applies_to(Some(&list(&["gemini"])), AgentSoftware::Claude));
+        // The `-cli` rule (Agent-Specific.md § Agent names): every spelling
+        // reaches its agent and no other.
+        let cases: &[(&str, AgentSoftware, AgentSoftware)] = &[
+            ("cursor", AgentSoftware::Cursor, AgentSoftware::CursorCli),
+            (
+                "cursor-gui",
+                AgentSoftware::Cursor,
+                AgentSoftware::CursorCli,
+            ),
+            (
+                "cursor-app",
+                AgentSoftware::Cursor,
+                AgentSoftware::CursorCli,
+            ),
+            (
+                "cursor-cli",
+                AgentSoftware::CursorCli,
+                AgentSoftware::Cursor,
+            ),
+            (
+                "cursor-agent",
+                AgentSoftware::CursorCli,
+                AgentSoftware::Cursor,
+            ),
+            (
+                "antigravity",
+                AgentSoftware::Antigravity,
+                AgentSoftware::AntiGravity,
+            ),
+            (
+                "antigravity-gui",
+                AgentSoftware::Antigravity,
+                AgentSoftware::AntiGravity,
+            ),
+            (
+                "antigravity-app",
+                AgentSoftware::Antigravity,
+                AgentSoftware::AntiGravity,
+            ),
+            (
+                "antigravity-cli",
+                AgentSoftware::AntiGravity,
+                AgentSoftware::Antigravity,
+            ),
+            (
+                "agy",
+                AgentSoftware::AntiGravity,
+                AgentSoftware::Antigravity,
+            ),
+            (
+                "minimax-code",
+                AgentSoftware::MinimaxCode,
+                AgentSoftware::Claude,
+            ),
+            ("mcode", AgentSoftware::MinimaxCode, AgentSoftware::Claude),
+        ];
+        for (name, reaches, not) in cases {
+            assert!(
+                applies_to(Some(&list(&[name])), *reaches),
+                "`{name}` reaches {reaches:?}"
+            );
+            assert!(
+                !applies_to(Some(&list(&[name])), *not),
+                "`{name}` is not {not:?}"
+            );
+        }
+        // The launcher's looser spellings are not configuration names.
         assert!(!applies_to(
-            Some(&["gemini".to_string()]),
-            AgentSoftware::Claude
+            Some(&list(&["Cursor"])),
+            AgentSoftware::CursorCli
         ));
-        assert!(applies_to(
-            Some(&["cursor-cli".to_string()]),
+        assert!(!applies_to(Some(&list(&["Cursor"])), AgentSoftware::Cursor));
+        assert!(!applies_to(
+            Some(&list(&["cursorcli"])),
             AgentSoftware::CursorCli
         ));
     }

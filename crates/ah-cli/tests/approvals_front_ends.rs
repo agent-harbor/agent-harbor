@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use ah_cli::approvals_cmd::{self, DecisionKeys, DecisionProof, FrontEndApi};
+use ah_cli::approvals_cmd::{self, DecisionKeys, DecisionProof, FrontEndApi, RequestView};
 use ah_rest_api_contract::{
     ApprovalDecisionRequest, ApprovalFrontEnd, ApprovalFrontEndList, ApprovalVerdict,
     DecisionChallenge, EnrolApprovalFrontEnd,
@@ -138,8 +138,12 @@ impl FrontEndApi for FakeServer {
         Ok(())
     }
 
-    async fn request_summary(&self, request_id: &str) -> Result<String> {
-        Ok(format!("send the reply in {request_id}"))
+    async fn request_summary(&self, request_id: &str) -> Result<RequestView> {
+        Ok(RequestView {
+            step: format!("send the reply in {request_id}"),
+            category: "email".to_string(),
+            session_id: Some("s-41".to_string()),
+        })
     }
 
     async fn challenge(
@@ -259,8 +263,13 @@ async fn deciding_signs_only_bytes_bound_to_this_request_and_decision() {
     let prompts = keys.prompts();
     assert_eq!(prompts.len(), 1, "one confirmation per decision");
     assert!(
-        prompts[0].contains("Approve") && prompts[0].contains("send the reply in req-7"),
-        "the confirmation names the verdict and the request: {}",
+        prompts[0].contains("Approve")
+            && prompts[0].contains("req-7")
+            && prompts[0].contains("send the reply in req-7")
+            && prompts[0].contains("session s-41")
+            && prompts[0].contains("front-end codetracer"),
+        "the confirmation names the verdict, the request, its session and the front-end \
+         (Note 1219: a spoofed prompt at least reads differently): {}",
         prompts[0]
     );
 
@@ -330,14 +339,15 @@ async fn revoking_removes_the_key_only_after_the_server_revoked() {
     );
 }
 
-/// Where this host holds no decision key store (macOS and Windows in this
-/// build; Linux without the key-custody broker running, as here), asking for
+/// Where this host holds no decision key store (Windows in this build; Linux
+/// without the key-custody broker running, as here), asking for
 /// it is refused with a reason that names what is missing (APR-AREQ12:
 /// Secure Enclave, Windows Hello, the Linux decision helper), never with a
 /// key held in software.
 ///
 /// @tag ah-cli approvals
 /// @spec specs/Interactive-Login-Requests.md#apr-areq12-an-operator-trusted-front-end-decides-approval-requests-itself-statusproposed
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn no_platform_key_store_is_available_yet() {
     let refused = approvals_cmd::platform_decision_keys();

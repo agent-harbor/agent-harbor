@@ -670,7 +670,7 @@ pub fn run_filtering_resolver(cfg: &ResolverConfig, ready_fd: RawFd) -> std::io:
 pub fn build_dynamic_egress_nft_ruleset(
     upstream: SocketAddr,
     mark: u32,
-    allow_ips: &[IpAddr],
+    allow: &[super::EgressNetwork],
 ) -> String {
     let up_ip = upstream.ip();
     let up_port = upstream.port();
@@ -698,15 +698,13 @@ pub fn build_dynamic_egress_nft_ruleset(
     r.push_str(&format!(
         "    meta mark 0x{mark:x} {daddr_kw} {ip_str} tcp dport {up_port} accept\n"
     ));
-    // IP-literal base URLs never issue a DNS query, so they cannot populate the
-    // dynamic sets. Admit those immutable launch-time destinations directly;
-    // this also preserves them when hostname rules or a runtime broker activate
-    // the dynamic resolver in the same session.
-    for ip in allow_ips {
-        match ip {
-            IpAddr::V4(ip) => r.push_str(&format!("    ip daddr {ip} accept\n")),
-            IpAddr::V6(ip) => r.push_str(&format!("    ip6 daddr {ip} accept\n")),
-        }
+    // IP-literal base URLs and allowlisted address ranges never issue a DNS
+    // query, so they cannot populate the dynamic sets. Admit those immutable
+    // launch-time destinations directly; this also preserves them when
+    // hostname rules or a runtime broker activate the dynamic resolver in the
+    // same session.
+    for network in allow {
+        r.push_str(&format!("    {} accept\n", network.nft_match()));
     }
     // The dynamic, timeout-flagged sets the resolver populates on allowed
     // resolutions (CDN rotation is tracked because every re-resolution refreshes
@@ -946,7 +944,15 @@ mod tests {
         let up: SocketAddr = "10.0.2.3:53".parse().unwrap();
         let allowed_v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 44));
         let allowed_v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 44));
-        let r = build_dynamic_egress_nft_ruleset(up, RESOLVER_FW_MARK, &[allowed_v4, allowed_v6]);
+        let range =
+            super::super::EgressNetwork::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 0)), 24)
+                .expect("a valid range");
+        let r = build_dynamic_egress_nft_ruleset(
+            up,
+            RESOLVER_FW_MARK,
+            &[allowed_v4.into(), allowed_v6.into(), range],
+        );
+        assert!(r.contains("ip daddr 198.51.100.0/24 accept"));
         assert!(r.contains("policy drop"));
         assert!(r.contains("oifname \"lo\" accept"));
         assert!(r.contains("meta mark 0x1 ip daddr 10.0.2.3 udp dport 53 accept"));

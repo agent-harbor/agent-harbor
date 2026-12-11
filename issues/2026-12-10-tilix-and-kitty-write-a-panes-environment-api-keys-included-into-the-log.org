@@ -1,0 +1,65 @@
+#+TITLE: Tilix and kitty write a pane's environment, API keys included, into the log
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux/src/tilix.rs (=split_pane=, =run_command=), crates/ah-mux/src/utils.rs (=build_env_wrapped_command=), crates/ah-mux/src/kitty.rs (=run_kitty_command=, =split_pane=)
+  :spec: =specs/Logging-Guidelines.md= § Sensitive Data Handling
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :class: security
+  :END:
+
+* Observed
+  - Tilix =split_pane= logs =opts.env= with ={:?}= at INFO (=crates/ah-mux/src/tilix.rs:211-214@6f500b6726=),
+    and =run_command= at DEBUG (:272). =CommandOptions= derives =Debug=
+    (=crates/ah-mux-core/src/lib.rs:191-195@6f500b6726=), so the values are printed.
+    =build_env_wrapped_command= logs the pairs at DEBUG (=crates/ah-mux/src/utils.rs:122-127@6f500b6726=).
+  - kitty passes the environment as =--env KEY=VALUE= arguments (=crates/ah-mux/src/kitty.rs:803-809@6f500b6726=).
+    =run_kitty_command= records =args= in its tracing span (:161), so every event inside it carries
+    them, including the =error!= records of a failed call (:192-239), and =split_pane= logs them at
+    DEBUG (:828).
+  - The environment the launcher passes to =split_pane= is =prepared.env=
+    (=crates/ah-tui-multiplexer/src/session_launcher.rs:350-358,613-623@6f500b6726=; also
+    =crates/ah-tui-multiplexer/src/lib.rs:322,354-361= for Tilix), which holds =ANTHROPIC_API_KEY=,
+    =OPENAI_API_KEY=, =AZURE_OPENAI_API_KEY=, =GH_TOKEN=, =GITHUB_TOKEN=, the proxy variables and
+    every =AH_*=, =CLAUDE_*= and =CODEX_*= variable (=crates/ah-core/src/local_task_manager.rs:1975-2020@6f500b6726=).
+  - The log writer scrubs "only secrets recognised by their own shape" and states that "Call sites
+    already avoid logging credentials" (=crates/ah-logging/src/redacting_writer.rs:7-15@6f500b6726=).
+
+  Impact: A dashboard launch under Tilix, or a split launch under kitty, writes the agent's
+  environment into the log; the file log scrubs secrets it recognises by their shape, so provider
+  keys of a known form are masked, but values of other forms (an Azure key, proxy credentials,
+  =AH_*= settings) are written as they are. The same defect under WezTerm is recorded as =medium=,
+  and the reach here is the same.
+
+* Expected
+  - =specs/Logging-Guidelines.md:119-123@6f500b6726=: "Never log sensitive information: API keys,
+    passwords, tokens".
+  - =crates/ah-mux-core/src/lib.rs:151-154@6f500b6726=: =WindowOptions= elides environment values in
+    its =Debug= output because "printing values risks writing credentials into logs"; names may be kept.
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  - =rg -n 'opts.env|env_slice|args = \?args' crates/ah-mux/src/tilix.rs crates/ah-mux/src/utils.rs crates/ah-mux/src/kitty.rs=
+
+* Suggested direction
+  Log names only (as =WindowOptions='s =Debug= does) and skip =args= in =run_kitty_command='s span.
+
+* Related
+  - =issues/2026-12-10-wezterm-split-pane-and-run-command-write-the-panes-environment-values-and-whole-command-lines-into-the-log.org=
+    (the same defect in WezTerm; its proposed eliding =Debug= for =CommandOptions= would also fix
+    the Tilix =info!=)
+  - =issues/2026-12-10-tilix-open-window-drops-the-environment-it-is-given-so-an-agent-in-a-new-tilix-tab-runs-without-the-prepared-variables.org=
+
+* Confirmation
+  Not yet confirmed.
+
+  Capture tracing output in a test, call Tilix =split_pane= (fake =tilix= on =PATH=) and kitty
+  =split_pane= (fake =kitty= that exits 1) with =env: Some(&[("AZURE_OPENAI_API_KEY", "0123abcd"),
+  ("ANTHROPIC_API_KEY", "sk-ant-x")])=, and assert that neither value appears in the captured
+  records.

@@ -178,7 +178,7 @@ use and keep the record. _Approved 2026-12-07 by ZK (VUC correction: all live, l
   the purpose `voice.contextual_pass`, the `fast` tier, `answer = json` (the `Correction` records) and
   the deadline below, in a warm one-shot session where the agent offers one; the conversation-kind
   router makes the same kind of call
-  ([External-Conversation-Routing.md → CKR-AREQ1](External-Conversation-Routing.md#ckr-areq1-a-cheap-model-sends-a-new-conversation-to-the-manager-or-to-web-chat)).
+  ([External-Conversation-Routing.md → CKR-AREQ1](External-Conversation-Routing.md#ckr-areq1-one-routing-call-sends-a-new-conversation-to-the-manager-or-to-web-chat)).
   Its typed failures are logged as rejections (`late` for `timeout`, `no_model` for
   `no_fast_model` and `no_one_shot_mode`, `failed` otherwise).
   The account or subscription is chosen automatically by the
@@ -187,19 +187,25 @@ use and keep the record. _Approved 2026-12-07 by ZK (VUC correction: all live, l
   request. The model is the **`fast` tier** of the user's default agent,
   `agent-config.model-tiers.fast.<agent>`
   ([Session-Settings.md → Model and reasoning effort](Shared-Agent-Configuration/Session-Settings.md#model-and-reasoning-effort)),
-  which, unless configured, comes from ah-lib's world data and differs per agent (for example
-  Codex `gpt-6-luna` as of 2026-12-08). An agent for which the tier resolves to no model needs one
-  configured; until it has one, strategy 4 is skipped and logged
-  (`no_model`), never run on a larger model in its place
+  which, unless the operator configures it, the tier resolver takes from ah-lib's world data: the
+  `fast` models of the provider catalog for the agent's provider, limited to the models the installed
+  version of the agent offers
+  ([ah-lib-overview.md → AHLIB-AREQ1](ah-lib/ah-lib-overview.md#ahlib-areq1)). The model names live
+  in that world data, per provider, and in the agent's own catalog, per version; not in this spec.
+  Every LLM provider has a fast model, so a tier that resolves to no model is a gap in that data
+  ([the issue](../issues/2026-12-07-the-shipped-model-tiers-leave-out-codex-whose-own-model-catalog-names-gpt-6-luna-its-fast-model.org)),
+  not a missing model. Strategy 4 is then skipped and logged as `no_model`; it never runs on a
+  larger model in its place
   ([Model-Selection.md](Model-Selection.md)).
+  _Approved 2026-12-10 by ZK (VUC fast tier via the SAC-M14 resolver)._
 - **A pin, by configuration only:** `contextual_pass_model` may name another tier or a model, and
   `contextual_pass_agent` another agent than the user's default. An endpoint such as an inference
   node is pinned through an agent that supports it itself, or with `contextual_pass_provider`, the
-  user's own `[[llm-provider]]` entry, through the direct path
-  ([One-Shot-LLM-Calls.md → A pinned endpoint](One-Shot-LLM-Calls.md#a-pinned-endpoint)). Agent
-  Harbor never presents a harness's subscription credential to it. _The agent pin: approved
-  2026-12-08 by ZK (one-shot calls through the harness, warm sessions, client-side router)._
-  _The direct path: approved 2026-12-08 by ZK (One-Shot-LLM-Calls, final)._
+  user's own `[[llm-provider]]` entry, which the launch gives the LLM API proxy as its upstream
+  ([One-Shot-LLM-Calls.md → A configured provider as the proxy's upstream](One-Shot-LLM-Calls.md#a-configured-provider-as-the-proxys-upstream)).
+  Agent Harbor never presents a harness's subscription credential to it. _The agent pin: approved
+  2026-12-08 by ZK (one-shot calls through the harness, warm sessions, client-side router)._ _The
+  provider pin: approved 2026-12-09 by ZK (One-Shot: provider as proxy upstream; warm recorded)._
 - **Redaction:** it receives only text, never audio, and that text and its context pass first through
   the redaction of [Real-Use Data Collection](#real-use-data-collection) (the secret scanner and the
   context exclusion list), whether or not collection is enabled. This matters more here than for a
@@ -409,7 +415,7 @@ compound_terms = true            # strategy 3
 contextual_pass = true           # strategy 4, a one-shot call of the user's agent (Strategy 4 live)
 contextual_pass_model = "fast"   # a model tier (agent-config.model-tiers) or a model name
 contextual_pass_agent = ""       # the agent to launch; "" = the user's default agent (One-Shot-LLM-Calls)
-contextual_pass_provider = ""    # the user's own [[llm-provider]] for the direct path; "" = launch the agent
+contextual_pass_provider = ""    # the user's own [[llm-provider]], the proxy's upstream for the call; "" = the agent's own provider
 contextual_pass_budget_ms = 800  # the read-back waits no longer for strategy 4
 log = true                       # the correction log (The correction log)
 

@@ -6,8 +6,10 @@
 
 > **Status:** proposed 2026-12-06 by the FES-M2 driver (Note 1044), awaiting
 > the operator's approval. The commands are implemented. On Linux the key store
-> is the key-custody broker (APR-AREQ14, 2026-12-08); on macOS and Windows none
-> is yet, so enrolling and deciding there are refused with the reason below.
+> is the key-custody broker (APR-AREQ14, 2026-12-08). On macOS it is a Secure
+> Enclave key kept as the enclave's wrapped blob (2026-12-08; provisional, with
+> its limits, in APR-AREQ12). On Windows there is none yet, so enrolling and
+> deciding there are refused with the reason below.
 > Behaviour is specified in
 > [Interactive-Login-Requests.md](../Interactive-Login-Requests.md) APR-AREQ12.
 
@@ -99,9 +101,12 @@ DESCRIPTION
      the challenge and the SHA-256 of the decision. Other bytes are refused
      and nothing is signed, so a server cannot have the person sign another
      request's decision.
-  3. Have the platform sign them. It shows its own confirmation, naming the
-     verdict and the request ("Approve approval request ID: …"), and signs
-     nothing without it.
+  3. Have the platform sign them. It shows its own confirmation and signs
+     nothing without it. The confirmation names the verdict, the request,
+     the front-end, the step, its category and its session ("Approve approval
+     request ID for front-end NAME: STEP (CATEGORY, session SESSION)"), so
+     that a prompt another process raised with its own wording reads
+     differently.
   4. Send the decision (POST /api/v1/approval-requests/{id}/decision) with the
      `Ah-Front-End`, `Ah-Decision-Challenge` and `Ah-Decision-Signature`
      headers.

@@ -434,37 +434,6 @@ impl AgentStartArgs {
         }
     }
 
-    /// EX8b: compute the effective `allow_network` and the per-host egress
-    /// **host allowlist** for a Linux launch from the trust-tier posture.
-    ///
-    /// - No per-host allowlist ⇒ `(posture.effective_allow_network(requested), [])`
-    ///   (first-party unrestricted; a hostless third-party set keeps the coarse
-    ///   clamp inside the posture).
-    /// - A per-host allowlist ⇒ keep network on and pass the declared HOSTS
-    ///   through. Unlike EX8, the launch does **not** pre-resolve them to static
-    ///   IPs: the in-netns filtering DNS resolver resolves them dynamically at
-    ///   session time and tracks CDN rotation on every re-resolution. Deny-by-
-    ///   default still holds — a host that never resolves is simply never
-    ///   reachable (no launch-time clamp needed).
-    #[cfg(target_os = "linux")]
-    pub(super) fn resolve_extras_egress(
-        &self,
-        posture: &crate::agent::extensions_launch::ExtensionsSandboxPosture,
-    ) -> (bool, Vec<String>) {
-        let requested = self.sandbox_settings.effective_allow_network();
-        let effective = posture.effective_allow_network(requested);
-        if !effective || posture.egress_hosts.is_empty() {
-            return (effective, Vec::new());
-        }
-        tracing::info!(
-            target: "ah::agent::extensions",
-            hosts = ?posture.egress_hosts,
-            "EX8b: restricting session egress to the declared MCP host(s) via the \
-             in-netns filtering DNS resolver (dynamic allowlist, CDN-rotation aware)"
-        );
-        (true, posture.egress_hosts.clone())
-    }
-
     /// Resolve every credential target the resolved Extensions declare from the
     /// vault: `env` placeholders folded into `config.env_vars`, `file` targets
     /// written under the isolated home (0600), and `keychain` targets stored in

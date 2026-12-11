@@ -190,6 +190,7 @@ async fn start(options: Options) -> Fixture {
         config.rate_limit = RateLimitConfig {
             requests_per_minute: limit,
             burst_size: 1,
+            ..RateLimitConfig::default()
         };
     }
     let mut state = DefaultServerDependencies::new(config.clone())

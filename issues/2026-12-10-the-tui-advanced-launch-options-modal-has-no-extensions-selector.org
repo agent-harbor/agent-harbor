@@ -1,0 +1,74 @@
+#+TITLE: The TUI Advanced Launch Options modal has no Extensions selector
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f0
+  :area: crates/ah-tui/src/view/launch_options_modal.rs, crates/ah-tui/src/view_model/agents_selector_model.rs (launch configuration)
+  :spec: specs/Task-Entry-TUI-PRD.md §6.3.4; specs/TUI-PRD.md § Advanced Task Launch Options Modal, Extensions
+  :kind: gap
+  :severity: medium
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The modal's rows are built in =crates/ah-tui/src/view/launch_options_modal.rs:225-480@3ea0520f0=:
+  Sandbox Profile, Working Copy Mode, FS Snapshots, Starting Point,
+  Devcontainer Path/Tag, the Allow-* toggles, Agent Configuration (with one
+  Account row per agent, =:408-412=), Interactive Mode, Output Format, Agent UI
+  Style, Task Executor, Record Session, Arena Mode, Timeout, LLM Provider,
+  Environment Variables, Task Management, Delivery Method, Target Branch,
+  Create Metadata Commits, Notifications, Labels and Fleet. None of them is an
+  Extensions row. =rg -n -i 'extension' crates/ah-tui/src/view/launch_options_modal.rs=
+  finds nothing. The launch configuration in =agents_selector_model.rs= carries
+  no per-task Extension selection either. Its only Extensions code is the
+  Settings dialog's per-scope default editor (=SettingsTab::Extensions=,
+  =view_model/settings_dialog.rs:118-121=, "Per-scope Extensions default-set
+  editor (EX17)").
+
+  So a task launched from the TUI cannot turn an Extension on or off for that
+  task (=--with= / =--without=). It cannot set per-task option values or choose
+  Extensions per role (=--role-with=). It always runs with the resolved scope
+  defaults.
+
+* Expected
+
+  =specs/Task-Entry-TUI-PRD.md:392-418@3ea0520f0= (§6.3.4, Extensions Selector):
+  "Opened from the Advanced Launch Options modal, this dialog selects the
+  Extensions applied to the task." It lists a Session Extensions Checklist
+  ("toggling maps to per-task =--with= / =--without=; removals always win"), a
+  Per-Extension Options Form ("Values are per-task overrides"), a Scope Picker,
+  a Per-Role Selection ("mapping to =--role-with <role>:<extension>="),
+  Disabled-Extension Surfacing, and per-draft Persistence.
+
+  =specs/TUI-PRD.md:974-1000= (the modal's "Extensions" section) says the same.
+  =specs/Extensions.md:1146= says the TUI "mirrors the settings and launch
+  dialogs". None of these marks the per-task selector as planned.
+
+* Evidence
+
+  Found by reading code at 3ea0520f0; nothing was run.
+
+  - Searches:
+    =rg -n -i 'extensions_checklist|ExtensionChecklist|task_extensions|ExtensionsRequest|role_with' crates/ah-tui/src=
+    finds nothing.
+    =rg -n -i 'extension' crates/ah-tui/src/view_model/agents_selector_model.rs=
+    finds only unrelated hits (=:5036=, =:7542=) and the Settings tab dispatch
+    (=:11331=).
+  - This is inferred from the code. It was not measured.
+
+* Related
+
+  - milestones/Extras.milestones.org EX5 (=partially_completed=; covers the CLI,
+    REST and WebUI surfaces)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: a TUI view-model test that opens the Advanced Launch Options modal,
+  selects an "Extensions" row, toggles a session-affecting Extension off and
+  launches. It then asserts that the launched =CreateTaskRequest= carries it in
+  =extensions.without=. Today there is no such row.

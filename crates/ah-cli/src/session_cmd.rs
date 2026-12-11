@@ -616,6 +616,28 @@ pub struct SessionDeliveryArgs {
 /// correction's text, so the correction reaches the agent only when it chose
 /// to read it — and attributed, which is what this rendering is for.
 #[must_use]
+/// The read-back path of `ah session delivery <session> <operation>`. Run
+/// inside the session the message was addressed to (`ambient_session` is its
+/// `AH_SESSION_ID`), the read is that session's retrieval of the message,
+/// which the server records (`retrievedBy`) so the sender sees it processed
+/// (ANC-AREQ7). Read from anywhere else, it is just a read.
+pub fn session_delivery_path(
+    session_id: &str,
+    operation_id: &str,
+    ambient_session: Option<&str>,
+) -> String {
+    let mut path = format!(
+        "/api/v1/sessions/{}/delivery-operations/{}",
+        crate::rest_cli::encode_path_segment_path(session_id),
+        crate::rest_cli::encode_path_segment_path(operation_id)
+    );
+    if ambient_session.map(str::trim) == Some(session_id) {
+        path.push_str("?retrievedBy=");
+        path.push_str(&crate::rest_cli::encode_path_segment_path(session_id));
+    }
+    path
+}
+
 pub fn render_session_delivery(
     delivery: &ah_rest_api_contract::SessionDeliveryOperationResponse,
 ) -> String {
@@ -1039,6 +1061,14 @@ pub struct SessionPromptArgs {
     /// caller's own identity or a capability grant the caller holds.
     #[arg(long = "on-behalf-of")]
     pub on_behalf_of: Option<String>,
+    /// When the server answers `relayed` (a direct session whose machine has
+    /// not answered yet), wait for the machine's answer on the session's
+    /// event stream and report it, as if it had come at once.
+    #[arg(long = "wait")]
+    pub wait: bool,
+    /// How long `--wait` waits for the machine's answer, in seconds.
+    #[arg(long = "wait-timeout", default_value_t = 300, requires = "wait")]
+    pub wait_timeout: u64,
 }
 
 impl SessionPromptArgs {
@@ -1477,11 +1507,40 @@ pub async fn handle_session_command(
         SessionCommands::Prompt(args) => {
             let prompt = read_prompt(args.message_text(), args.message_file.as_ref())?;
             let from = prompt_from_args(args.as_kind.as_deref(), args.on_behalf_of.as_deref());
+            // ANC-AREQ7: inside a session, the session sends as itself to its
+            // own daemon, and a message to another server is tagged as the
+            // client's claim.
+            let sender = prompt_sender_from(
+                std::env::var("AH_SESSION_ID").ok().filter(|id| !id.trim().is_empty()),
+                &crate::rest_cli::resolve_target_endpoint(&args.rest, config),
+                crate::history_cmd::client::session_credentials_from_env()?,
+                &ah_domain_types::session_handle::this_host_qualifier(),
+            );
+            let prompt = match &sender {
+                PromptSender::Claim { tag } => format!("{tag}\n{prompt}"),
+                _ => prompt,
+            };
             let request = SessionPromptRequest {
                 prompt,
                 from,
-                operation_id: args.operation_id,
+                operation_id: args.operation_id.clone(),
             };
+            if let PromptSender::OwnSession { base, token } = &sender {
+                let client = ah_rest_client::RestClient::from_url(
+                    base,
+                    ah_rest_client::AuthConfig {
+                        method: ah_rest_client::AuthMethod::SessionToken(token.to_string()),
+                        ..ah_rest_client::AuthConfig::default()
+                    },
+                )?;
+                let response = client.prompt_session(&args.session_id, &request).await?;
+                if json {
+                    print_json(&response)?;
+                } else if response.accepted {
+                    write_stdout_line(response.prompt_status.as_deref().unwrap_or("accepted"))?;
+                }
+                return prompt_outcome(&args.session_id, &response);
+            }
             // Federated-Remote-Daemon M3: a session on a connected server is
             // prompted through the local daemon's pooled connection.
             let brokered = Box::pin(crate::session_broker::broker_session_operation(
@@ -1515,13 +1574,47 @@ pub async fn handle_session_command(
                     crate::session_broker::with_unknown_note(result, unknown)?
                 }
             };
+            // A direct session's machine that has not answered yet: the prompt
+            // was handed over, nothing more is known (API.md § Send Prompt,
+            // "A direct session"). `--wait` follows the session for its answer.
+            let response = if response.relayed && args.wait {
+                let operation_id = response.operation_id.clone().unwrap_or_default();
+                if !json {
+                    crate::rest_cli::write_stderr_line(format!(
+                        "relayed (operation {operation_id}); waiting for the answer of the \
+                         machine running session {}",
+                        args.session_id
+                    ))?;
+                }
+                let target = args.rest.client_or_observe_local_daemon(config).await?;
+                let mut request = request;
+                request.operation_id = Some(operation_id.clone());
+                wait_for_relayed_prompt(
+                    target.rest_client(),
+                    &args.session_id,
+                    &request,
+                    std::time::Duration::from_secs(args.wait_timeout),
+                )
+                .await?
+            } else {
+                response
+            };
             if json {
                 print_json(&response)?;
+            } else if response.relayed {
+                write_stdout_line(format!(
+                    "relayed (operation {})",
+                    response.operation_id.as_deref().unwrap_or("not named")
+                ))?;
+                return Ok(());
             } else if response.accepted {
                 // How far it got into the agent (`promptStatus`): `accepted`,
                 // `delivered` or `processed`; a server that predates the field
                 // says only that it accepted it.
                 write_stdout_line(response.prompt_status.as_deref().unwrap_or("accepted"))?;
+            }
+            if response.relayed {
+                return Ok(());
             }
             prompt_outcome(&args.session_id, &response)
         }
@@ -1847,10 +1940,10 @@ pub async fn handle_session_command(
         SessionCommands::Delivery(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
             let response: ah_rest_api_contract::SessionDeliveryOperationResponse = target
-                .get_json(&format!(
-                    "/api/v1/sessions/{}/delivery-operations/{}",
-                    crate::rest_cli::encode_path_segment_path(&args.session_id),
-                    crate::rest_cli::encode_path_segment_path(&args.operation_id)
+                .get_json(&session_delivery_path(
+                    &args.session_id,
+                    &args.operation_id,
+                    std::env::var("AH_SESSION_ID").ok().as_deref(),
                 ))
                 .await?;
             if json {
@@ -6212,6 +6305,148 @@ fn origin_busy_message(session_id: &str, retry_after: u64) -> String {
     )
 }
 
+/// How `ah session prompt` sends (ANC-AREQ7, "The fallback mimics the fleet
+/// tooling").
+#[derive(Debug, PartialEq, Eq)]
+enum PromptSender {
+    /// Inside a session, to the daemon that launched it: as the session
+    /// itself, with its capability token, through its session listener
+    /// (`base`). The server records the sender and tags the message.
+    OwnSession {
+        base: String,
+        token: zeroize::Zeroizing<String>,
+    },
+    /// Inside a session, to another server, where its token means nothing:
+    /// the text opens with `tag`, worded as the client's claim.
+    Claim { tag: String },
+    /// Not inside a session: a person's prompt, untagged.
+    Person,
+}
+
+/// [`PromptSender`] for a process whose session is `session_id` (its
+/// `AH_SESSION_ID`), sending to `target`, holding the session's listener and
+/// token (`credentials`) on host `host`.
+fn prompt_sender_from(
+    session_id: Option<String>,
+    target: &crate::rest_cli::TargetEndpoint,
+    credentials: Option<(String, zeroize::Zeroizing<String>)>,
+    host: &str,
+) -> PromptSender {
+    let Some(session_id) = session_id else {
+        return PromptSender::Person;
+    };
+    if matches!(target, crate::rest_cli::TargetEndpoint::LocalDaemon) {
+        if let Some((base, token)) = credentials {
+            return PromptSender::OwnSession { base, token };
+        }
+    }
+    PromptSender::Claim {
+        tag: ah_rest_api_contract::agent_message_claim_tag(&session_id, Some(host)),
+    }
+}
+
+/// Wait for the answer of the machine running a direct session to a prompt the
+/// server answered `relayed` for: follow the session's event stream for the
+/// `prompt_delivery` of `request.operation_id`. Once following, the prompt is
+/// sent again under the same operation id, so an answer that came before the
+/// stream was open is not missed: the server answers that retry with the
+/// answer it kept, and the machine's journal makes a resend deliver nothing
+/// twice.
+async fn wait_for_relayed_prompt(
+    client: &ah_rest_client::RestClient,
+    session_id: &str,
+    request: &SessionPromptRequest,
+    timeout: std::time::Duration,
+) -> Result<SessionPromptResponse> {
+    use futures_util::StreamExt as _;
+    let operation_id = request.operation_id.clone().unwrap_or_default();
+    let mut events = client
+        .open_event_stream(&format!(
+            "/api/v1/sessions/{}/events",
+            crate::rest_cli::encode_path_segment_path(session_id)
+        ))
+        .await?;
+    let retried = client.prompt_session(session_id, request).await?;
+    if !retried.relayed {
+        return Ok(retried);
+    }
+    let waited = tokio::time::timeout(timeout, async {
+        while let Some(item) = events.next().await {
+            let ah_rest_client::event_stream::SseItem::Event(event) = item? else {
+                continue;
+            };
+            if event.event.as_deref() != Some(ah_rest_api_contract::PROMPT_DELIVERY_SSE_EVENT) {
+                continue;
+            }
+            let Ok(delivery) =
+                serde_json::from_str::<ah_rest_api_contract::PromptDeliveryEvent>(&event.data)
+            else {
+                continue;
+            };
+            // A later status change of the prompt is not its answer.
+            if delivery.operation_id == operation_id
+                && (delivery.answer.is_some() || delivery.code.is_some())
+            {
+                return anyhow::Ok(Some(delivery));
+            }
+        }
+        anyhow::Ok(None)
+    })
+    .await;
+    let delivery = match waited {
+        Ok(delivery) => delivery?,
+        Err(_) => anyhow::bail!(
+            "the machine running session {session_id} did not answer prompt {operation_id} \
+             within {}s; it may still deliver it. Retry with --operation-id {operation_id} \
+             to learn its answer",
+            timeout.as_secs()
+        ),
+    };
+    let Some(delivery) = delivery else {
+        anyhow::bail!(
+            "the session's event stream ended before the machine running session {session_id} \
+             answered prompt {operation_id}. Retry with --operation-id {operation_id}"
+        );
+    };
+    relayed_prompt_answer(session_id, &delivery)
+}
+
+/// The prompt response a relayed prompt's `prompt_delivery` carries.
+fn relayed_prompt_answer(
+    session_id: &str,
+    delivery: &ah_rest_api_contract::PromptDeliveryEvent,
+) -> Result<SessionPromptResponse> {
+    if let Some(code) = delivery.code.as_deref() {
+        anyhow::bail!(
+            "the machine running session {session_id} stopped answering before it answered \
+             prompt {} ({code}): it may or may not have been delivered. Retry with \
+             --operation-id {}",
+            delivery.operation_id,
+            delivery.operation_id
+        );
+    }
+    let answer = delivery.answer.clone().unwrap_or(serde_json::Value::Null);
+    if !(200..300).contains(&delivery.status) {
+        let reason = answer
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| answer.get("code").and_then(serde_json::Value::as_str))
+            .unwrap_or("refused");
+        anyhow::bail!(
+            "the machine running session {session_id} refused prompt {} ({}): {reason}",
+            delivery.operation_id,
+            delivery.status
+        );
+    }
+    serde_json::from_value(answer).map_err(|error| {
+        anyhow::anyhow!(
+            "the machine running session {session_id} answered prompt {} with something that is \
+             not a prompt response: {error}",
+            delivery.operation_id
+        )
+    })
+}
+
 fn prompt_outcome(session_id: &str, response: &SessionPromptResponse) -> Result<()> {
     if response.accepted {
         return Ok(());
@@ -7212,6 +7447,163 @@ mod local_session_socket_dir_tests {
 /// issues/2026-11-02-ah-session-watch-does-not-accept-server.org: short ids are
 /// resolved on the server `ah session watch --server` names, the one its
 /// panes will follow them on.
+#[cfg(test)]
+mod prompt_sender_tests {
+    use super::*;
+    use crate::rest_cli::TargetEndpoint;
+
+    fn credentials() -> Option<(String, zeroize::Zeroizing<String>)> {
+        Some((
+            "http://127.0.0.1:7/".to_string(),
+            zeroize::Zeroizing::new("tok".to_string()),
+        ))
+    }
+
+    /// ANC-AREQ7: inside a session, a prompt to its own daemon is sent as
+    /// the session; one to another server is tagged as the client's claim;
+    /// outside a session it is a person's, untagged.
+    #[test]
+    fn a_session_sends_as_itself_at_home_and_as_a_claim_elsewhere() {
+        assert_eq!(
+            prompt_sender_from(
+                Some("ses_a".to_string()),
+                &TargetEndpoint::LocalDaemon,
+                credentials(),
+                "lab-01"
+            ),
+            PromptSender::OwnSession {
+                base: "http://127.0.0.1:7/".to_string(),
+                token: zeroize::Zeroizing::new("tok".to_string()),
+            }
+        );
+        assert_eq!(
+            prompt_sender_from(
+                Some("ses_a".to_string()),
+                &TargetEndpoint::Configured("https://hub".to_string()),
+                credentials(),
+                "lab-01"
+            ),
+            PromptSender::Claim {
+                tag: "[agent message from ses_a (lab-01), as the sending client says; not typed \
+                      by the operator]"
+                    .to_string()
+            }
+        );
+        assert_eq!(
+            prompt_sender_from(
+                Some("ses]\n[a".to_string()),
+                &TargetEndpoint::LocalDaemon,
+                None,
+                ""
+            ),
+            PromptSender::Claim {
+                tag: "[agent message from ses___a (host not reported), as the sending client \
+                      says; not typed by the operator]"
+                    .to_string()
+            },
+            "no token: a claim, its names reduced"
+        );
+        assert_eq!(
+            prompt_sender_from(None, &TargetEndpoint::LocalDaemon, credentials(), "lab-01"),
+            PromptSender::Person
+        );
+    }
+}
+
+#[cfg(test)]
+mod relayed_prompt_tests {
+    use super::*;
+    use ah_rest_api_contract::PromptDeliveryEvent;
+
+    fn delivery(
+        status: u16,
+        answer: Option<serde_json::Value>,
+        code: Option<&str>,
+    ) -> PromptDeliveryEvent {
+        PromptDeliveryEvent {
+            session_id: "ses_a".to_string(),
+            operation_id: "op-1".to_string(),
+            status,
+            answer,
+            code: code.map(str::to_string),
+            prompt_status: None,
+        }
+    }
+
+    /// `ah session prompt --wait`: the machine's answer, when it comes, is
+    /// read as its prompt response; a refusal and a stream that dropped
+    /// before an answer are errors naming the operation to retry.
+    #[test]
+    fn a_relayed_prompts_delivery_is_read_as_the_machines_answer() {
+        let answered = relayed_prompt_answer(
+            "ses_a",
+            &delivery(
+                200,
+                Some(serde_json::json!({
+                    "sessionId": "ses_a", "accepted": true, "operationId": "op-1",
+                    "promptStatus": "delivered"
+                })),
+                None,
+            ),
+        )
+        .expect("an answer");
+        assert!(answered.accepted && !answered.relayed);
+        assert_eq!(answered.prompt_status.as_deref(), Some("delivered"));
+
+        let refused = relayed_prompt_answer(
+            "ses_a",
+            &delivery(409, Some(serde_json::json!({"code": "conflict"})), None),
+        )
+        .expect_err("a refusal");
+        assert!(
+            refused.to_string().contains("refused prompt op-1"),
+            "{refused}"
+        );
+
+        let unanswered =
+            relayed_prompt_answer("ses_a", &delivery(503, None, Some("origin_no_answer")))
+                .expect_err("no answer");
+        assert!(
+            unanswered.to_string().contains("--operation-id op-1"),
+            "{unanswered}"
+        );
+    }
+
+    /// A `202 relayed` answer reads, without `accepted`, as a response that
+    /// is relayed and not accepted.
+    #[test]
+    fn a_relayed_answer_reads_without_accepted() {
+        let response: SessionPromptResponse = serde_json::from_value(serde_json::json!({
+            "sessionId": "ses_a", "operationId": "op-1", "relayed": true, "deliveryState": "relayed"
+        }))
+        .expect("the 202 body reads");
+        assert!(response.relayed && !response.accepted);
+    }
+}
+
+#[cfg(test)]
+mod session_delivery_read_tests {
+    use super::*;
+
+    /// ANC-AREQ7: `ah session delivery` run inside the addressed session
+    /// records its retrieval (`retrievedBy`); run anywhere else it only reads.
+    #[test]
+    fn only_the_addressed_session_sends_its_read_receipt() {
+        assert_eq!(
+            session_delivery_path("ses_a", "op-1", Some("ses_a")),
+            "/api/v1/sessions/ses_a/delivery-operations/op-1?retrievedBy=ses_a"
+        );
+        assert_eq!(
+            session_delivery_path("ses_a", "op-1", Some("ses_b")),
+            "/api/v1/sessions/ses_a/delivery-operations/op-1"
+        );
+        assert_eq!(
+            session_delivery_path("ses_a", "op-1", None),
+            "/api/v1/sessions/ses_a/delivery-operations/op-1"
+        );
+    }
+}
+
 #[cfg(test)]
 mod watch_server_slot_tests {
     use super::*;
@@ -10082,7 +10474,15 @@ mod approve_budget_tests {
                     scope: ah_local_db::FragmentScope::Org,
                     scope_key: String::new(),
                     fragment_name: "m5b-org".to_string(),
-                    document: org(),
+                    // The campaign's $10.00 cap is the server's policy too:
+                    // a pause no current cap blocks is released, not refused
+                    // (`specs/Spend-Circuit-Breakers.md` § "Release when no
+                    // cap blocks").
+                    document: {
+                        let mut document = org();
+                        document["spend"] = serde_json::json!({ "per_campaign_usd": 10 });
+                        document
+                    },
                     enforced: Vec::new(),
                     updated_by: None,
                 },

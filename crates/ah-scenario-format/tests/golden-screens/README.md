@@ -235,3 +235,34 @@ message of the failed Google sign-in under them. Nothing was chosen.
 `test_gemini_authentication_dialog_is_recognized_as_a_dialog` in
 `../agent_question_tui.rs` asserts the recognizer reads it as a dialog with
 those options and that message.
+
+## Claude Code's plan approval
+
+`claude_2_1_322_plan_approval.screen` and `claude_2_1_322_plan_approval_whole.screen`
+are captures (`tmux capture-pane`) of Claude Code 2.1.322 started with
+`--permission-mode plan` in a temporary directory holding a one-function
+`calc.py`, and asked to plan a second function. Claude stops at its
+`ExitPlanMode` dialog: "Ready to code?", the plan between two dashed rules,
+"Would you like to proceed?" and three numbered options, the last taking typed
+feedback. The first is 80×24: the plan does not fit, so its box has no closing
+rule and shows a `↓`. The second is 80×50 and holds a shorter plan whole. Each
+leaves out the pane's first row, the tail of the request above the dialog: a
+file of the pane's height ends in a newline that scrolls the test screen up
+one row. The plan was not approved; Escape left the dialog.
+`test_claude_plan_approval_is_recognized_as_a_plan_approval` and
+`test_claude_plan_approval_carries_the_whole_plan` in `../agent_question_tui.rs`
+assert the recognizer reads them as plan approvals, with the plan as the
+`detail` only when it is whole.
+
+## Codex CLI's plan approval
+
+`codex_0_169_0_plan_approval.screen` is a capture (`tmux capture-pane`, 80×24)
+of Codex CLI 0.169.0 switched to Plan mode (`/plan`) in a temporary directory
+holding a one-function `calc.py`, and asked to plan a second function. Codex
+shows the "Proposed Plan" in its transcript and opens "Implement this plan?"
+under it, with three numbered options and a description beside each, the
+second wrapped onto a second row. It leaves out the pane's first row, the
+user's request, for the reason given above. "No, stay in Plan mode" was
+chosen. `test_codex_plan_approval_is_recognized_as_a_plan_approval` in
+`../agent_question_tui.rs` asserts the recognizer reads it as a plan approval
+with the plan as the `detail`.

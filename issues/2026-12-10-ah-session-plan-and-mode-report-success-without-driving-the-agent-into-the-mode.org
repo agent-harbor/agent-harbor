@@ -1,0 +1,107 @@
+#+TITLE: ah session plan and ah session mode print the resolved entry mechanism and exit 0 without driving the agent into the mode
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Capability-Model.md, crates/ah-cli/src/session_cmd.rs, crates/ah-cli/src/session_feature.rs
+  :kind: divergence
+  :severity: medium
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Capability-Model.md vs ah-cli session feature commands
+  :END:
+
+* Observed
+
+  The spec. =specs/Agent-Capability-Model.md= § "=ah session <feature>=
+  Commands" → "Design" (lines 694 and 702-705 @0abed1535a):
+
+  #+begin_quote
+  - **`ah session plan <session-id>`** — drive the session's agent into plan mode.
+  [...]
+  Each command resolves the session's agent+version (from the REST session record),
+  looks the requested feature up in the capability model, and — when available — issues
+  the corresponding drive (slash command / set_mode / launch flag) over the session's
+  active transport.
+  #+end_quote
+
+  And § "Capability-derived feedback" (line 722-724): the commands must not be
+  "silently doing the wrong thing".
+
+  The code. =crates/ah-cli/src/session_feature.rs=, =resolve_session_feature=
+  (lines 157-180 @0abed1535a) returns
+  =SessionFeatureOutcome::Drive(FeatureAction::EnterMode { mode_id, mechanism })=
+  for every mode whose recorded entry is a slash command, key chord or ACP
+  =set_mode=, and for the default mode (with =SlashCommand("")=).
+  =crates/ah-cli/src/session_cmd.rs=, =run_session_feature=, arm
+  =FeatureAction::EnterMode= (lines 5147-5155 @0abed1535a) only prints:
+
+  #+begin_example
+  `{feature}` resolves to {software} mode `{mode_id}` via {mechanism:?}; drive it
+  through the native-TUI recorder session for {software} ({version})
+  #+end_example
+
+  and returns =Ok(())=, so the command exits 0. Nothing is sent to the
+  session: no slash command, no keystroke, no =session/set_mode=. The comment
+  above the arm says so ("Report the resolved plan; a REST session has no
+  keystroke-injection endpoint"). The same arm serves =ah session mode <id>=
+  (=SessionCommands::Mode=, line 2308).
+
+  A concrete case: MiniMax Code's plan mode is recorded with
+  =ModeEntryMechanism::SlashCommand("/plan on")=
+  (=crates/ah-scenario-format/src/agent_question/modes.rs=, =MODES=, line 244
+  ff.), so =ah session plan <minimax-session>= prints the line above and exits
+  0 while the agent stays in its default mode. A script that runs
+  =ah session plan= over a fleet and checks the exit code sees success for
+  sessions that were never switched.
+
+  The milestone records the choice: =milestones/Agent-Capability-Model.milestones.org=
+  CM2 (completed) says "native mode-switches report the resolved native
+  mechanism to apply through the native-TUI recorder session". The spec was
+  not changed to match, and lists no such gap.
+
+* Expected
+
+  Per the spec: when the capability model resolves the feature, the command
+  issues the drive over the session's active transport and reports the
+  outcome; when it cannot drive the agent, it reports a capability- or
+  transport-derived message and exits non-zero (§ "Capability-derived
+  feedback": "rather than failing opaquely", "cleanly reports which sessions
+  can and cannot honor it").
+
+* Evidence
+
+  Inferred from reading at 0abed1535a; nothing was run. Read:
+  =specs/Agent-Capability-Model.md= §§ "=ah session <feature>= Commands";
+  =crates/ah-cli/src/session_cmd.rs= (=SessionCommands::Plan/Mode=,
+  =run_session_feature=); =crates/ah-cli/src/session_feature.rs=
+  (=resolve_session_feature=, its tests); =crates/ah-scenario-format/src/agent_question/modes.rs=
+  (=MODES=, =resolve_feature=); =milestones/Agent-Capability-Model.milestones.org= CM2.
+  Unchanged at =origin/agents= =e7c6710207=.
+
+* Suggested direction
+
+  Either drive the mechanism over the session's transport (send the slash
+  command as a prompt where the agent reads one, =session/set_mode= on an ACP
+  session, a key chord through the session's terminal where AH owns it), or,
+  until a transport can do it, return a non-drive outcome so the command
+  exits non-zero with a transport-derived message. The second is a small
+  change and keeps the exit code honest; the spec's § Design would then need
+  to say which transports can drive which mechanisms.
+
+* Related
+
+  =milestones/Agent-Capability-Model.milestones.org= CM2. No open issue found
+  (searched =issues/= for =ah session plan=, =session_feature=,
+  =run_session_feature=).
+
+* Confirmation
+
+  Not yet confirmed. Test idea: in =crates/ah-cli/tests/= (or the
+  =session_feature= unit tests plus a CLI integration test against the mock
+  REST server), create a session whose agent is MiniMax Code at a version
+  the =MODES= table covers, run =ah session plan <id>=, and assert (1) the
+  exit code is non-zero, or (2) if the command claims success, that the
+  session received the =/plan on= input (observe the mock's prompt log).
+  Today (1) fails: exit 0, and (2) fails: no input recorded. Exact
+  comparison; platform-independent.

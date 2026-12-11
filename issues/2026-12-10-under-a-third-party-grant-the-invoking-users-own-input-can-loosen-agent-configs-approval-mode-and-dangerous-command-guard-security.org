@@ -1,0 +1,99 @@
+#+TITLE: Under a third-party grant the invoking user's own input can loosen agent-config's approval mode and dangerous-command guard (security)
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: crates/ah-config-types/src/agent_config/resolve.rs (=Resolver::state_of=, =apply_permissions=, =apply_promoted=), crates/ah-config-types/src/policy_floor.rs (=AgentConfigPermissionsApprovalMode=, =AgentConfigDangerousCommandGuard=)
+  :spec: specs/Shared-Agent-Configuration/README.md § Security; specs/Configuration.md § Security-critical keys and the monotonic policy floor
+  :kind: divergence
+  :severity: high
+  :class: security
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =Resolver::state_of= decides each gated (widening) security-critical value of the
+  =[agent-config]= section. Under a grant it first asks the policy floor
+  (=apply_policy_floor=) and then returns =Trusted= for every =Configured= and =InvokingUser=
+  layer; only an =Untrusted= layer is refused (=ConfigScopeTier::Untrusted if granted=).
+
+  The floor refuses the invoking user's input only for keys whose grant rule is
+  =GrantFloor::ConfiguredScopesOnly=. =agent-config.permissions.approval-mode= and
+  =agent-config.dangerous-command-guard= have =GrantFloor::LatticeOnly=, whose
+  =floor_violation= is always =None=, and stage 1 lets an =InvokingUser= scope relax
+  (=may_relax_without_grant=). So under =SessionPolicy::THIRD_PARTY= an =environment=,
+  =cli-config= (=--config=) or =command-line= layer that sets
+  =[agent-config.permissions] approval-mode = "never-ask"= or
+  =[agent-config] dangerous-command-guard = false= (or either key's per-agent form) is
+  =Trusted= and in effect, and the permissions emitter renders the agent's own never-ask mode.
+  The same layer's =permissions.allow= rules, =env=, hooks and MCP servers are refused,
+  because their grant rule is =ConfiguredScopesOnly=: a looser approval mode achieves what the
+  refused =allow= rules could not.
+
+  The grant test (=a_third_party_grant_refuses_hooks_from_the_invoking_user_and_the_repository=)
+  checks hooks only.
+
+* Expected
+
+  README § Security: "Under a third-party grant the floor treats them as it treats
+  =branch.post-create=: a value from a repository or workspace layer, or from the invoking
+  user's own flags, environment or =--config=, is refused (=third_party_repo_hook_forbidden= for
+  hooks, =third_party_repo_agent_config_forbidden= for the rest), and consent cannot admit it."
+  "Them" is the security-critical list, which names =agent-config.permissions= and
+  =agent-config.dangerous-command-guard=. Narrowing values still apply from any layer: "=deny=
+  and =ask= rules, a stricter =approval-mode= and =strict = true= narrow, and apply from any
+  layer without consent."
+
+  Configuration.md § Security-critical keys and the monotonic policy floor: "The invoking
+  user's own input (=ENV=, =--config=, flags) may relax for their own session but *not* under a
+  third-party grant".
+
+  So under a grant, a looser =approval-mode= and =dangerous-command-guard = false= from the
+  invoking user's input are refused with =third_party_repo_agent_config_forbidden=, as the same
+  input's =allow= rules are.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  Inferred from reading at agents 3ea0520f; nothing was run.
+  - =specs/Shared-Agent-Configuration/README.md=: lines 421-434 (the security-critical keys),
+    464-465 (narrowing values), 477-482 (the grant rule).
+  - =specs/Configuration.md=: lines 777-786 and 805-813.
+  - =crates/ah-config-types/src/agent_config/resolve.rs=: lines 913-942 (=state_of=: =Trusted=
+    for =InvokingUser= at 933), 1061-1086 (=approval-mode=: only an untrusted layer's
+    no-looser value takes the narrowing path; every other value goes through =gate=),
+    1241-1256 (=dangerous-command-guard=: =false= goes through =monotonic= → =gate=),
+    2908-2944 (the grant test, hooks only).
+  - =crates/ah-config-types/src/policy_floor.rs=: lines 1906-1911 and 2038-2042 (both keys
+    =GrantFloor::LatticeOnly=), 3421-3463 (=floor_violation=; =LatticeOnly= → =None= at 3463),
+    442-462 (=ConfiguredScopesOnly=: why the invoking user's own input is refused under a
+    grant), 112-117 (=may_relax_without_grant=).
+  - =crates/config-core/src/provenance.rs=: line 179 (=Managed=, =Env=, =CliConfig=, =Flags= are
+    =InvokingUser=).
+
+* Suggested direction
+
+  In =state_of=, refuse a gated value from an =InvokingUser= layer when a grant is present, as
+  for an =Untrusted= one (narrowing values never reach =state_of= and stay in effect); or give
+  the two keys a grant rule that refuses a looser value from the invoking user's input.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. A unit test beside
+  =a_third_party_grant_refuses_hooks_from_the_invoking_user_and_the_repository= in
+  =crates/ah-config-types/src/agent_config/resolve.rs=: one =cli-config= layer at
+  =ConfigScopeTier::InvokingUser= with =approval-mode = "never-ask"= under
+  =[agent-config.permissions]= and =dangerous-command-guard = false= under =[agent-config]=,
+  resolved with =SessionPolicy::THIRD_PARTY=. Assert that =permissions.approval_mode= and
+  =dangerous_command_guard= are =None= and that both security values are
+  =RefusedByGrant { id: "third_party_repo_agent_config_forbidden" }=; today both apply as
+  =Trusted=. Negative controls: =approval-mode = "ask"= from the same layer applies under the
+  grant, and the =never-ask= value applies without the grant (=SessionPolicy::UNRESTRICTED=).
