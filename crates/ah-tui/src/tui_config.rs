@@ -18,6 +18,11 @@ pub struct TuiConfig {
     pub terminal_multiplexer: Option<String>,
     /// Default editor command
     pub editor: Option<String>,
+    /// The interface language (`locale`, environment `AH_LOCALE`): a BCP 47
+    /// tag or `auto` (specs/Localization.md § Locale negotiation and fallback).
+    pub locale: Option<String>,
+    /// `[l10n]`: the `files` catalog provider's directory (`l10n.dir`).
+    pub l10n: Option<TuiL10nConfig>,
     /// TUI symbol style (unicode/nerdfont/ascii)
     pub tui_font_style: Option<String>,
     /// TUI font name for advanced terminal font customization
@@ -167,4 +172,13 @@ pub struct TuiKeymapConfig {
     /// Session viewer task entry operations
     pub move_to_next_snapshot: Option<String>,
     pub move_to_previous_snapshot: Option<String>,
+}
+
+/// The `[l10n]` section as the TUI reads it (specs/Localization.md § Catalog
+/// providers; the key's scope admits only the host's own files).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub struct TuiL10nConfig {
+    /// A directory of `<locale>/tui.ftl` catalog files.
+    pub dir: Option<String>,
 }
