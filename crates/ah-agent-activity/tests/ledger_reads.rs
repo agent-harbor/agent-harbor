@@ -307,3 +307,50 @@ fn a_withdrawn_ledger_is_known_and_empty_once_the_agent_exits() {
         }
     }
 }
+
+/// The ledger dates each signal by its line's own `timestamp`, as Claude Code
+/// writes it (`2026-11-05T10:00:00.123Z`; fraction optional, `Z` or
+/// `+00:00`), so a transcript read again after a restart yields the same
+/// deadlines. The fraction counts to the millisecond, the civil date is read
+/// across month, year, century and leap-day boundaries, and any other offset
+/// or shape is refused rather than misread, as is an instant before 1970.
+#[test]
+fn transcript_timestamps_are_read_to_the_millisecond_or_refused() {
+    for (text, epoch_ms) in [
+        ("1970-01-01T00:00:00Z", 0),
+        ("2026-11-11T20:00:00Z", T0),
+        ("2026-11-11T20:00:00.123Z", T0 + 123),
+        ("2026-11-11T20:00:00.123+00:00", T0 + 123),
+        ("2026-11-11T20:00:00.5Z", T0 + 500),
+        ("2026-11-11T20:00:00.123456Z", T0 + 123),
+        ("2026-01-31T12:34:56.007Z", 1_769_862_896_007),
+        ("2024-02-29T23:59:59.999Z", 1_709_251_199_999),
+        ("2000-01-01T00:00:00Z", 946_684_800_000),
+        ("2000-03-01T00:00:00Z", 951_868_800_000),
+        ("1999-12-31T23:59:59.5Z", 946_684_799_500),
+        ("2100-12-31T23:59:59Z", 4_133_980_799_000),
+        // A leap second is the next day's first instant.
+        ("2016-12-31T23:59:60Z", 1_483_228_800_000),
+    ] {
+        assert_eq!(parse_rfc3339_ms(text), Some(epoch_ms), "{text}");
+    }
+    for text in [
+        "",
+        "2026-11-11",
+        "2026-11-11 20:00:00Z",
+        "2026-11-11T20:00:00",
+        "2026-11-11T20:00:00+01:00",
+        "2026-11-11T20:00Z",
+        "2026-00-11T20:00:00Z",
+        "2026-13-11T20:00:00Z",
+        "2026-11-00T20:00:00Z",
+        "2026-11-32T20:00:00Z",
+        "2026-11-11T24:00:00Z",
+        "2026-11-11T20:60:00Z",
+        "2026-11-11T20:00:61Z",
+        "2026-11-11T20:00:00.1a3Z",
+        "1969-12-31T23:59:59Z",
+    ] {
+        assert_eq!(parse_rfc3339_ms(text), None, "{text:?} is refused");
+    }
+}
