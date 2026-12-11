@@ -2180,6 +2180,87 @@ mod tests {
             assert!(!r.auto_remove_terminated);
         }
     }
+
+    /// The defaults are the documented ones (a five-minute timeout, room for
+    /// a hundred processes, terminated processes removed, the feature on,
+    /// alternatives shown), each builder sets its own switch, and the
+    /// manager answers with the configuration it was given.
+    #[test]
+    fn the_default_config_and_its_builders() {
+        let config = ManagerConfig::default();
+        assert_eq!(DEFAULT_TIMEOUT, Duration::from_secs(5 * 60));
+        assert_eq!(config.default_timeout, DEFAULT_TIMEOUT);
+        assert_eq!(config.max_processes, DEFAULT_MAX_PROCESSES);
+        assert!(config.auto_remove_terminated);
+        assert!(config.enabled);
+        assert!(config.show_alternatives);
+
+        let changed = ManagerConfig::default().with_enabled(false).with_show_alternatives(false);
+        assert!(!changed.enabled);
+        assert!(!changed.show_alternatives);
+        let manager = BackgroundProcessManager::new(changed);
+        assert!(!manager.config().enabled);
+        assert!(!manager.config().show_alternatives);
+    }
+
+    /// A configuration written before `enabled` and `show_alternatives`
+    /// existed reads both as on.
+    #[test]
+    fn a_config_without_the_newer_switches_reads_them_as_on() {
+        let config: ManagerConfig = serde_json::from_str(
+            r#"{"default_timeout": 90.5, "max_processes": 7, "auto_remove_terminated": false}"#,
+        )
+        .expect("an older configuration parses");
+        assert!(config.enabled);
+        assert!(config.show_alternatives);
+        assert_eq!(config.default_timeout, Duration::from_millis(90_500));
+        assert_eq!(config.max_processes, 7);
+    }
+
+    /// The per-id updates report whether the id was registered: an unknown
+    /// id changes nothing and answers `false`.
+    #[test]
+    fn updates_of_an_unknown_id_answer_false() {
+        let mut manager = BackgroundProcessManager::default();
+        let unknown = Uuid::new_v4();
+        assert!(!manager.refresh_timeout(unknown));
+        assert!(!manager.update_status(unknown, ProcessStatus::WaitingForInput));
+        assert!(!manager.update_snapshot(unknown, PtySnapshot::empty()));
+        assert!(manager.is_empty());
+    }
+
+    /// An exact id wins over a prefix match, so a command id that is a prefix
+    /// of another one is still reachable; a prefix of both is ambiguous.
+    #[cfg(unix)]
+    #[test]
+    fn an_exact_command_id_wins_over_a_longer_one_it_prefixes() {
+        let mut manager = BackgroundProcessManager::default();
+        let short = manager.register_as(1, "short".to_string(), "cmd-1");
+        let long = manager.register_as(2, "long".to_string(), "cmd-12");
+        assert_eq!(manager.resolve("cmd-1").ok(), Some(short));
+        assert_eq!(manager.resolve("cmd-12").ok(), Some(long));
+        assert!(matches!(
+            manager.resolve("cmd"),
+            Err(InteractError::AmbiguousId(_))
+        ));
+    }
+
+    /// The manager's `Debug` form says whether a hand-over observer is
+    /// installed; a closure has no `Debug` of its own.
+    #[cfg(unix)]
+    #[test]
+    fn the_debug_form_says_whether_an_observer_is_installed() {
+        let plain = format!("{:?}", BackgroundProcessManager::default());
+        assert!(plain.contains("handover_observer: None"), "{plain}");
+        let observed = format!(
+            "{:?}",
+            BackgroundProcessManager::default().with_handover_observer(Box::new(|_| {}))
+        );
+        assert!(
+            observed.contains("handover_observer: Some(<observer>)"),
+            "{observed}"
+        );
+    }
 }
 
 /// Real-process coverage for the `auto_background` takeover's containment and
@@ -6296,5 +6377,24 @@ sleep 100000;
         drop(reopened);
         drop(endpoint);
         let _ = handler.manager().terminate_all();
+    }
+
+    /// A reservation that cannot be adopted is terminated instead: the whole
+    /// reserved tree dies, and no pid is reported alive afterwards. The other
+    /// tests end reservations by releasing or adopting them, so what
+    /// `PreparedTakeover::terminate` kills and reports went unchecked.
+    #[test]
+    fn a_terminated_reservation_ends_the_tree_and_reports_no_survivors() {
+        let mut log = TestLog::new("a_terminated_reservation_ends_the_tree");
+        let mut tree = ProcessTree::new("bgproc_terminate_reservation");
+        let root = spawn_tree(&mut tree, &mut log);
+        let members = TreeContainment::attach(root).expect("attach").members();
+
+        let manager = BackgroundProcessManager::default();
+        let prepared = manager.prepare_take_over(root, None).expect("reserve the tree");
+        let survivors = prepared.terminate();
+        log.line(format!("survivors reported: {survivors:?}"));
+        assert!(survivors.is_empty(), "no pid survives: {survivors:?} {log}");
+        assert_tree_dead(root, &members, &mut log);
     }
 }
