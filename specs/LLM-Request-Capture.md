@@ -1360,7 +1360,7 @@ llm-api-proxy serve-remote --state-dir DIR --public-name NAME... \
     [--ca-watch-interval SECONDS] [--advertised-url URL] \
     [--listen ADDR] [--route HOST=URL]... [--upstream-ca-cert PEM] [--credentials-config FILE] [--credentials-dir DIR] \
     [--capture-session-idle-ttl SECONDS] [--capture-session-max-age SECONDS] \
-    [--capture-sessions-per-device COUNT] \
+    [--capture-sessions-per-device COUNT] [--cutover-buffer DURATION] \
     [--admin-auth disabled|none|token-file:FILE|token-hashes:FILE | --admin-token-file FILE] \
     [--admin-listen ADDR]
 llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
@@ -1403,6 +1403,14 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   take the proxy's usage posts, `usage-backlog.json`, the usage records it
   has not delivered yet ([LRC-AREQ1](#lrc-areq1), "Remote proxy"); no other
   file is needed.
+- `--cutover-buffer` (default `30m`; 1 minute to 24 hours, unit `s`, `m` or
+  `h`) is how long a hub stop the proxy's usage backlog is sized to ride out
+  ([LRC-AREQ1](#lrc-areq1), "Remote proxy"). It is the quantity of the
+  daemon's `[hub] cutover-buffer`, with the same grammar, range and default
+  ([Configuration.md § `[hub]`](Configuration.md#hub-section)), and a deployment
+  sets both from its rehearsal's measured stop-to-healthy time plus a margin
+  (`docs/PostgreSQL-Deployment.md`). It is read once at start; a value out of
+  range or unparsable is refused, logged as an error, and the default is used.
 - `serve-remote rotate-ca` replaces the key, certificate and metadata, each
   written to a temporary file at its final mode and renamed into place
   (`ca.json` last). With the OS store the new key is stored (and read back)
@@ -2633,8 +2641,22 @@ compaction delivers each record once, live.
   `llm-usage:write` scope ([REST API § Remote LLM Proxy](REST-Service/API.md#remote-llm-proxy)).
   The posting never delays a request: a bounded queue drops and counts what does
   not fit. What the hub has not taken waits in the proxy's backlog, bounded by
-  size (32,768 items and 32 MiB, the oldest dropped first and logged), never by
-  time or by the number of posts: a post that gets no answer within the
+  size, never by time or by the number of posts. The bound is sized for a hub
+  stop of `--cutover-buffer`: `items = max(32,768, ceil(minutes x 200 x 2))`
+  and `bytes = max(32 MiB, items x 1 KiB)`, capped at 262,144 items and
+  256 MiB. 200 records a minute is three times the one measured peak, one
+  proxy's ~66 a minute during the hub outage of 2026-11-22 (395 records in
+  under six minutes), for the account pool's growth; x2 is headroom; 1 KiB an
+  item is the floor's own ratio. The floor is the bound before the setting,
+  so the default `30m` (12,000 items) keeps it; the bound passes the floor
+  from about 82 minutes (2 hours: 48,000 items, 47 MiB). The cap keeps the
+  proxy's memory, and the backlog file it reads at start (at most twice the
+  byte bound), known: a `--cutover-buffer` whose bound would pass it (about
+  11 hours and more) gets the cap, and a warning at start names the buffer,
+  the bound it would need and the cap. A later measured peak revises the
+  200, not the shape. Past the bound the oldest records are dropped first,
+  counted in `ah_llm_proxy_usage_feed_dropped_total{reason="backlog_full"}`
+  and logged: a post that gets no answer within the
   proxy's 10-second limit (or a transient one: `408`, `429`, `5xx`) leaves its
   records at the front of the backlog, posted again after a wait that doubles
   from 1 s to at most 30 s, so a hub outage of any length loses only what the
