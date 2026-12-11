@@ -62,6 +62,12 @@ pub enum ActKind {
     AnswerQuestion,
     /// Deciding a permission gate, `permissions` (`allow_answer_permission`).
     DecidePermission,
+    /// Answering an async feedback request, one the session sent and keeps
+    /// working past rather than one it is held on: `feedback`
+    /// (`allow_async_feedback`; `specs/REST-Service/API.md` § A Manager
+    /// session's own claim and `specs/Manager-Agent.md` § The evaluation
+    /// scheduler, q7, approved 2026-12-10).
+    AnswerFeedback,
 }
 
 impl ActKind {
@@ -70,6 +76,7 @@ impl ActKind {
             ActKind::Prompt => "prompt it",
             ActKind::AnswerQuestion => "answer its questions",
             ActKind::DecidePermission => "decide its permission requests",
+            ActKind::AnswerFeedback => "answer its feedback requests",
         }
     }
 
@@ -78,6 +85,7 @@ impl ActKind {
             ActKind::Prompt => "any auto-answer category",
             ActKind::AnswerQuestion => "`questions`",
             ActKind::DecidePermission => "`permissions`",
+            ActKind::AnswerFeedback => "`feedback`",
         }
     }
 }
@@ -104,6 +112,7 @@ pub fn consent_permits(block: Option<&ManagerRequest>, act: ActKind) -> bool {
         ActKind::Prompt => boundary.allow_continue,
         ActKind::AnswerQuestion => boundary.allow_answer_blocking,
         ActKind::DecidePermission => boundary.allow_answer_permission,
+        ActKind::AnswerFeedback => boundary.allow_async_feedback,
     }
 }
 
@@ -130,11 +139,12 @@ pub fn act_for_item(kind: ah_inbox::InboxItemKind, has_question: bool) -> Option
             }
         }
         InboxItemKind::EndedTurn => Some(ActKind::Prompt),
+        // An async feedback request is answered under `feedback` (q7).
+        InboxItemKind::AsyncFeedback => Some(ActKind::AnswerFeedback),
         InboxItemKind::LoginRequest
         | InboxItemKind::LoginExpired
         | InboxItemKind::ApprovalRequest
         | InboxItemKind::BudgetApprovalRequired
-        | InboxItemKind::AsyncFeedback
         | InboxItemKind::SecurityApproval
         | InboxItemKind::AreqApproval
         | InboxItemKind::InteractiveCommand
@@ -1062,6 +1072,38 @@ pub mod guarded {
         RespondToFeedbackResponse, SessionPromptRequest,
     };
 
+    /// The act a Manager's answer to `request` on `session_id` is: deciding a
+    /// held permission gate (`permissions`), answering a question the session
+    /// is held on (`questions`), or answering an async feedback request it
+    /// sent and kept working past (`feedback`; q7, approved 2026-12-10).
+    async fn answer_act(
+        state: &AppState,
+        tenant_ctx: &TenantContext,
+        session_id: &str,
+        request: &str,
+    ) -> ServerResult<ActKind> {
+        if session_question_answer::request_is_permission_gate(state, session_id, request).await? {
+            return Ok(ActKind::DecidePermission);
+        }
+        if session_question_answer::request_is_held(state, session_id, request).await? {
+            return Ok(ActKind::AnswerQuestion);
+        }
+        // Not held on it: a feedback request of the session is async; any
+        // other id stays a question, as before.
+        let feedback = match request.parse::<i64>() {
+            Ok(fid) => FeedbackRequestStore::for_database(state.db.as_ref(), tenant_ctx)
+                .get(FeedbackRequestId(fid))
+                .await?
+                .is_some_and(|record| record.session_id.as_deref() == Some(session_id)),
+            Err(_) => false,
+        };
+        Ok(if feedback {
+            ActKind::AnswerFeedback
+        } else {
+            ActKind::AnswerQuestion
+        })
+    }
+
     /// Whether the caller's send is the user's: neither a Manager's (its
     /// token names its session) nor an agent's (a session capability token
     /// or an SDK token). Only the user's send wins over a composing Manager,
@@ -1286,11 +1328,8 @@ pub mod guarded {
         // A gate's answer decides a permission, not a question: it needs
         // `permissions`, whichever route carries it (`answer_text` maps "Allow
         // once", `confirm` and the like onto a gate's options).
-        let act = if caller.is_some_and(|caller| caller.0.is_some())
-            && session_question_answer::request_is_permission_gate(&state, &session_id, &request_id)
-                .await?
-        {
-            ActKind::DecidePermission
+        let act = if caller.is_some_and(|caller| caller.0.is_some()) {
+            answer_act(&state, &tenant_ctx, &session_id, &request_id).await?
         } else {
             ActKind::AnswerQuestion
         };
@@ -1336,14 +1375,11 @@ pub mod guarded {
             if let Some(record) = record {
                 match record.session_id.as_deref() {
                     Some(session_id) => {
-                        enforce_manager_consent(
-                            &state,
-                            &tenant_ctx,
-                            caller,
-                            session_id,
-                            ActKind::AnswerQuestion,
-                        )
-                        .await?;
+                        let act =
+                            answer_act(&state, &tenant_ctx, session_id, &record.id.0.to_string())
+                                .await?;
+                        enforce_manager_consent(&state, &tenant_ctx, caller, session_id, act)
+                            .await?;
                     }
                     None => {
                         return Err(ServerError::Forbidden(
