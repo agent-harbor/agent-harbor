@@ -4,7 +4,8 @@
  *
  * A call after it ended (WCALL-AREQ7), Storybook first, from the stand-in's
  * records with no network: an answered urgent call with its verdict,
- * transcript and brief; an answered call request with a verdict to confirm;
+ * brief and transcript; an answered call request whose verdict waits, with
+ * Confirm, Edit and Discard, and the same where the hub refused an answer;
  * and an unanswered one.
  */
 
@@ -28,9 +29,22 @@ export const AnsweredUrgentCall: Story = {
   render: () => <CallRecord record={byId('urgent-answered')} />,
 };
 
-/** An answered call request whose verdict waits to be confirmed. */
+/** An answered call request whose verdict waits: Confirm, Edit and Discard. */
 export const VerdictToConfirm: Story = {
-  render: () => <CallRecord record={byId('request-answered')} />,
+  render: () => (
+    <CallRecord record={byId('request-answered')} onAnswerVerdict={() => Promise.resolve()} />
+  ),
+};
+
+/** The same, after the hub refused an answer (it no longer holds the call). */
+export const VerdictAnswerRefused: Story = {
+  render: () => (
+    <CallRecord
+      record={byId('request-answered')}
+      onAnswerVerdict={() => Promise.resolve()}
+      verdictError="no such call"
+    />
+  ),
 };
 
 /** A call request nobody answered. */

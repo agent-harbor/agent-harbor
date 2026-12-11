@@ -9578,6 +9578,47 @@ valid VCS repository checked out at the delta's ancestor commit. Response fields
 include `success`, `layersApplied`, `untrackedFilesWritten`,
 `binaryFilesWritten`, optional `error`, and optional `conflictLayer`.
 
+**Who may apply, and where.** ☐ Proposed (2026-12-10; security fix for
+the audit's delta/apply finding: before it, any tenant of a hosted server
+could write into any checkout the server could write).
+The route writes a host path the caller names, so it is a route of a server
+that hosts its owner's checkouts (a single-user daemon, or the REST access
+point of a container or VM that the owner launched), never a tenant-facing one:
+
+- **Multi-tenant and hosted deployments do not serve it.** The route is not
+  mounted: a caller the server authenticates gets `404`, and one it does not
+  gets the authentication refusal (`401`, or `403` for a local daemon
+  credential). The handler refuses a multi-tenant server `403` if it is ever
+  reached anyway, as the other host-filesystem routes are refused. Nothing is
+  written either way.
+- **On a single-user server it needs the owner's REST credential** (`ApiKey`
+  or `Bearer`, validated by the tenant middleware), and only when REST
+  authentication is configured; a server without REST authentication cannot
+  verify one and refuses every request `401`, as it does on the data
+  endpoints. A session capability token, a UI credential and an SDK token are
+  refused `403`: an agent session must not write into the owner's checkouts.
+  No credential, or an unknown scheme, is `401`.
+- **The target is confined to the owner's workspace roots**: the server's
+  `workspace_root` and each `execution.allowed_workspace_prefixes` entry. A
+  server with none configured refuses every request `403`. The server
+  canonicalizes the roots and `workspacePath` (resolving `..` and every
+  symbolic link) and requires the canonical path to lie inside a canonical root,
+  by path component. It then requires the root of the repository it opens
+  there, and that repository's git directory (a symbolic-linked `.git`, a
+  linked worktree's or a submodule's `gitdir`, and a worktree's `commondir`),
+  to lie inside the same roots, so neither an enclosing repository nor git
+  metadata elsewhere is written. It writes through the canonical path. A path
+  outside every root, including one that leaves a root through a symbolic link,
+  is `403`, and nothing is written. A delta entry inside `.git` (any case) is
+  `400`: the delta never writes the repository's metadata.
+- The confinement is checked once, before the writes; a local process that can
+  rename directories inside a root between the check and the writes is not
+  defended against. The roots are the owner's own directories.
+
+The host's client (`ah_workspace_delta::apply_delta_remote`) therefore needs
+the environment's owner credential, and the environment's server needs a
+workspace root that covers its checkout.
+
 #### Draft Task Management
 
 Drafts allow users to save incomplete task configurations for later completion and persistence across browser sessions.
@@ -11415,6 +11456,38 @@ M6b's: a client reads a server that predates them with `""`, `""`, `""`, `standa
   - The tray tags its requests on these routes as tray traffic, so they do not
     hold the daemon awake
     ([Auto-Daemonization.md](../Auto-Daemonization.md)).
+
+- **Fleet remedies** (☐ proposed with FBAL-M4 of
+  `milestones/2026-11-18-Fleet-Balance-Feed.milestones.org`;
+  [Remedies.md → REST](../Fleet-Balance/Remedies.md#rest); contract in
+  `ah_rest_api_contract::fleet_remedies`).
+  `GET /api/v1/fleet/remedies[?status=&kind=]` returns the caller's
+  organization's remedies in rank order as `{"items": [...]}`, filtered by
+  `status` and `kind`; an unknown, empty or repeated value is `400`
+  (`.../errors/fleet-remedies/invalid-request`). With `status=offered` each
+  item is the popup's projection, `{id, kind, action, pool, summary,
+runs_inline, href}`, with no options and so never a price
+  ([Remedies.md → Prices](../Fleet-Balance/Remedies.md#prices)); `href` is
+  `null` until the remedy page is specified. Otherwise the items are the
+  full records ([Remedies.md → The remedy record](../Fleet-Balance/Remedies.md#the-remedy-record)).
+  `GET /api/v1/fleet/remedies/{id}` returns one record with its options,
+  prices and evidence. `POST /api/v1/fleet/remedies/{id}/dismiss` with
+  `{"snooze": "24h"}`, `{"rule": true}` or an empty body dismisses an
+  offered remedy, or declines one in progress or waiting on a person, and
+  snoozes the action for the pool (`fleet.balance.remedies.snooze`, default
+  24 hours; a whole number of `s`, `m`, `h` or `d`, at most 365 days) or
+  records the standing rule; it returns the record. An unknown id is `404`
+  (`.../not-found`) and a step the lifecycle refuses is `409`
+  (`.../conflict`). Accepting a remedy (`POST …/accept`) is FBAL-M5's and
+  not served yet. Each stored change is a `remedy` event on the fleet event
+  stream, its data the record after the change.
+  - Visibility and authentication are the fleet balance's: a caller who may
+    not see the organization's fleet gets the balance's `403`
+    (`.../errors/fleet-balance/forbidden`), another organization's remedy
+    reads as `404`, and the tree is a **data endpoint** of the
+    `account-limits` source for every method.
+  - Only the popup's read, `GET /api/v1/fleet/remedies?status=offered`, is
+    tray traffic; one record (with prices) and the dismissal are not.
 
 - Tracing: provision → run → delivery spans with session id.
 
