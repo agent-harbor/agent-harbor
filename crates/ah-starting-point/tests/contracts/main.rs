@@ -18,6 +18,7 @@
 
 mod auto_select;
 mod branch_maintenance;
+mod cloud_image_adapter;
 mod cost;
 mod host_fs;
 mod support;
