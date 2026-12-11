@@ -33,17 +33,18 @@
 //!    missing and then drops. Because the drop is last, an interruption never
 //!    loses data.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ah_domain_types::conversation::ADAPTER_SOURCES;
 use ah_vault_crypto::SymmetricKey;
 use sqlx::{Executor as _, Row as _};
 
 use super::fts_sessions::TOMBSTONE_BACKFILLED;
-use super::fts_store::Fts5HistoryStore;
+use super::fts_store::{Fts5HistoryStore, history_database_path_beside};
 use super::{EncryptedHistoryStore, HistoryError, HistoryFilter, HistoryResult, HistoryStore as _};
-use crate::chat_history::EncryptedChatHistoryStore;
+use crate::chat_history::{ChatHistoryError, EncryptedChatHistoryStore};
 
 /// The OS-credential-store entry for the key that encrypts `daemon.sqlite`
 /// (SDS3). It follows the same storage policy as the chat-history master key
@@ -373,14 +374,29 @@ pub async fn verify_backup_copied(
     backup: &BackupRecordIds,
     target: &Fts5HistoryStore,
 ) -> HistoryResult<CopyVerification> {
+    verify_backup_copied_excluding(daemon, backup, target, &SkippedRecords::default()).await
+}
+
+/// [`verify_backup_copied`], not counting the records the skip report lists
+/// (`skipped`, [`SkippedRecords`]).
+pub(crate) async fn verify_backup_copied_excluding(
+    daemon: &sqlx::AnyPool,
+    backup: &BackupRecordIds,
+    target: &Fts5HistoryStore,
+    skipped: &SkippedRecords,
+) -> HistoryResult<CopyVerification> {
     let mut verification = CopyVerification::default();
     for (id, source) in &backup.conversations {
-        if ADAPTER_SOURCES.contains(&source.as_str()) && !target.has_conversation(id).await? {
+        if ADAPTER_SOURCES.contains(&source.as_str())
+            && !skipped.conversations.contains(id)
+            && !target.has_conversation(id).await?
+        {
             verification.conversations_missing += 1;
         }
     }
     for id in &backup.sessions {
-        if !target.has_session_record(id).await?
+        if !skipped.sessions.contains(id)
+            && !target.has_session_record(id).await?
             && !session_record_removed(daemon, target, id).await?
         {
             verification.sessions_missing += 1;
@@ -437,6 +453,18 @@ pub async fn session_record_removed(
 /// `20261114000200`). See [`backfill_session_tombstones`].
 const DELETION_RECORD_TABLES: [&str; 2] = ["session_deletions", "direct_session_deletions"];
 
+/// A server's own record of session deletions beyond `daemon.sqlite`'s
+/// tables ([`DELETION_RECORD_TABLES`]): whether the session with the given id
+/// was deleted. The REST server's is the marker `deleted.json` that every
+/// deletion through it has left in the session's recording directory since
+/// 2026-11-11, on a server that keeps recordings (`recording_marked_deleted`
+/// in `ah-rest-server`'s `session_deletion` module).
+/// [`backfill_session_tombstones`] counts it as a deletion record
+/// (landing-mgr's ruling of 2026-12-11, issue #71). It is called only for
+/// sessions `history.sqlite` lacks, and should answer without waiting long:
+/// the takeover calls it from an async task.
+pub type DeletionCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// Which of [`DELETION_RECORD_TABLES`] the database behind `daemon` has: a
 /// database its migrations have not reached yet lacks them, and records no
 /// deletion.
@@ -480,12 +508,13 @@ async fn deletion_recorded(
 /// Record a tombstone ([`TOMBSTONE_BACKFILLED`]) for each chat-session record
 /// that the legacy tables of `legacy`'s database or the pre-migration
 /// `backup` (as [`BackupRecordIds::read`] read it) list, that `target`
-/// lacks, and whose deletion `legacy`'s database records (a row in
-/// `session_deletions` or `direct_session_deletions`), unless its removal is
-/// accounted for already ([`session_record_removed`]). Returns how many were
-/// added.
+/// lacks, and whose deletion is recorded, unless its removal is accounted for
+/// already ([`session_record_removed`]). A deletion is recorded by a row in
+/// `legacy`'s `session_deletions` or `direct_session_deletions`, or by the
+/// opener's own record, `deleted_elsewhere` ([`DeletionCheck`]: the server's
+/// recording marker). Returns how many were added.
 ///
-/// For a host an older build migrated (issue #71; landing-mgr's ruling of
+/// For a host an older build migrated (issue #71; landing-mgr's rulings of
 /// 2026-12-11 on deleted sessions). That build removed a deleted session's
 /// record from `history.sqlite` and recorded nothing there, so a record
 /// `history.sqlite` lacks may be a deleted session or a record that build's
@@ -505,9 +534,10 @@ pub async fn backfill_session_tombstones(
     legacy: &EncryptedChatHistoryStore,
     backup: Option<&BackupRecordIds>,
     target: &Fts5HistoryStore,
+    deleted_elsewhere: Option<&DeletionCheck>,
 ) -> HistoryResult<u64> {
     let evidence = deletion_record_tables(legacy.pool()).await?;
-    if evidence.is_empty() {
+    if evidence.is_empty() && deleted_elsewhere.is_none() {
         return Ok(0);
     }
     let mut listed = legacy.all_session_ids().await?;
@@ -520,7 +550,8 @@ pub async fn backfill_session_tombstones(
     for id in listed {
         if !target.has_session_record(&id).await?
             && !session_record_removed(legacy.pool(), target, &id).await?
-            && deletion_recorded(legacy.pool(), &evidence, &id).await?
+            && (deletion_recorded(legacy.pool(), &evidence, &id).await?
+                || deleted_elsewhere.is_some_and(|deleted| deleted(&id)))
         {
             deleted.push(id);
         }
@@ -850,21 +881,206 @@ pub async fn verify_copy(
     legacy: &EncryptedHistoryStore,
     target: &Fts5HistoryStore,
 ) -> HistoryResult<CopyVerification> {
+    verify_copy_excluding(legacy, target, &SkippedRecords::default()).await
+}
+
+/// [`verify_copy`], not counting the records the skip report lists
+/// (`skipped`, [`SkippedRecords`]).
+pub(crate) async fn verify_copy_excluding(
+    legacy: &EncryptedHistoryStore,
+    target: &Fts5HistoryStore,
+    skipped: &SkippedRecords,
+) -> HistoryResult<CopyVerification> {
     let filter = HistoryFilter::of_sources(ADAPTER_SOURCES);
     let mut verification = CopyVerification::default();
     for id in legacy.conversation_ids(&filter).await? {
-        if !target.has_conversation(&id).await? {
+        if !skipped.conversations.contains(&id) && !target.has_conversation(&id).await? {
             verification.conversations_missing += 1;
         }
     }
     for id in legacy.inner().all_session_ids().await? {
-        if !target.has_session_record(&id).await?
+        if !skipped.sessions.contains(&id)
+            && !target.has_session_record(&id).await?
             && !session_record_removed(legacy.inner().pool(), target, &id).await?
         {
             verification.sessions_missing += 1;
         }
     }
     Ok(verification)
+}
+
+/// The skip report beside `history` (`<history.sqlite>.sds3-skipped`): the
+/// records a takeover passed over because they cannot be read
+/// ([`SkippedRecords`]).
+#[must_use]
+pub fn skipped_records_path(history: &Path) -> PathBuf {
+    sidecar(history, ".sds3-skipped")
+}
+
+/// The legacy records a takeover of an older build's copy passed over because
+/// their payload cannot be decrypted or decoded, which it does only when the
+/// operator asks (issue #71, fleet-review-1's Low of 2026-12-11; the
+/// `skip_unreadable_records` of the history open's takeover options). This is
+/// what the skip report beside `history.sqlite` lists
+/// ([`skipped_records_path`]).
+///
+/// The copy does not try a listed record again, and the check does not count
+/// it as missing, so the copy can verify and the pre-migration backup go: a
+/// record no key of the store opens would otherwise keep the takeover failing
+/// at every start. The record is lost with the backup; the report stays, as
+/// the record of what was given up.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SkippedRecords {
+    /// Adapter conversations, by id.
+    pub conversations: BTreeSet<String>,
+    /// Chat-session records, by id.
+    pub sessions: BTreeSet<String>,
+}
+
+impl SkippedRecords {
+    /// The start of a report line naming an adapter conversation.
+    const CONVERSATION: &'static str = "conversation ";
+    /// The start of a report line naming a chat-session record.
+    const SESSION: &'static str = "session ";
+
+    /// Whether no record is listed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.conversations.is_empty() && self.sessions.is_empty()
+    }
+
+    /// The skip report beside `history`; with no report, an empty one.
+    ///
+    /// # Errors
+    ///
+    /// [`HistoryError::Index`] when the report cannot be read, or holds a line
+    /// that names neither kind of record.
+    pub fn read_beside(history: &Path) -> HistoryResult<Self> {
+        let path = skipped_records_path(history);
+        let failed = |what: String| {
+            HistoryError::Index(format!("the skip report {}: {what}", path.display()))
+        };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(error) => return Err(failed(error.to_string())),
+        };
+        let mut skipped = Self::default();
+        for line in text.lines().filter(|line| !line.is_empty()) {
+            if let Some(id) = line.strip_prefix(Self::CONVERSATION) {
+                skipped.conversations.insert(id.to_string());
+            } else if let Some(id) = line.strip_prefix(Self::SESSION) {
+                skipped.sessions.insert(id.to_string());
+            } else {
+                return Err(failed(format!("a line names no record: {line:?}")));
+            }
+        }
+        Ok(skipped)
+    }
+
+    /// Write the report beside `history`, one record per line, readable by its
+    /// owner only, in place of any earlier report.
+    ///
+    /// # Errors
+    ///
+    /// [`HistoryError::Index`] when it cannot be written, or an id holds a
+    /// line break (the report could not name it).
+    pub fn write_beside(&self, history: &Path) -> HistoryResult<()> {
+        let path = skipped_records_path(history);
+        let mut text = String::new();
+        for (kind, ids) in [
+            (Self::CONVERSATION, &self.conversations),
+            (Self::SESSION, &self.sessions),
+        ] {
+            for id in ids {
+                if id.contains(['\n', '\r']) {
+                    return Err(HistoryError::Index(format!(
+                        "a record passed over has an id the skip report cannot name: {id:?}"
+                    )));
+                }
+                text.push_str(kind);
+                text.push_str(id);
+                text.push('\n');
+            }
+        }
+        replace_owner_only(&path, text.as_bytes()).map_err(|error| {
+            HistoryError::Index(format!("the skip report {}: {error}", path.display()))
+        })
+    }
+}
+
+/// Whether `error` is a record's payload that cannot be read: a seal no key of
+/// the store opens, a frame or a compressed payload that is not one, or a
+/// payload that is not the record. A database or key error is not: passing
+/// over a record for one would hide a failure the next start may not have.
+fn record_unreadable(error: &HistoryError) -> bool {
+    matches!(
+        error,
+        HistoryError::Store(
+            ChatHistoryError::Crypto(_)
+                | ChatHistoryError::Compression(_)
+                | ChatHistoryError::InvalidFraming(_)
+                | ChatHistoryError::Serde(_)
+        )
+    )
+}
+
+/// Replace `path` with `bytes`: written readable by its owner only to a
+/// temporary file beside it, then renamed over it, so a reader never finds
+/// half a file.
+fn replace_owner_only(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let temporary = sidecar(path, ".tmp");
+    match std::fs::remove_file(&temporary) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let mut file = crate::connection::create_owner_only(&temporary)?;
+    let written = std::io::Write::write_all(&mut file, bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = written.and_then(|()| std::fs::rename(&temporary, path)) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// The flag beside `history.sqlite` that says a takeover wrote records back
+/// into the legacy tables of the `daemon.sqlite` beside it
+/// ([`legacy_tables_refilled_beside`]): `<history.sqlite>.sds3-legacy-refilled`.
+fn legacy_refill_flag_path(history: &Path) -> PathBuf {
+    sidecar(history, ".sds3-legacy-refilled")
+}
+
+/// Whether a takeover of an older build's copy wrote records back into the
+/// legacy tables of the `daemon.sqlite` at `daemon`
+/// ([`restore_backup_only_records`]) since `drop-legacy-history` last dropped
+/// them (issue #71, fleet-review-1's Low of 2026-12-11). On a host where that
+/// step had run (the hub), the tables hold records again, which
+/// `history.sqlite` holds as well once the copy is verified, so the step needs
+/// to run again. [`drop_legacy_history_tables_only`] clears it.
+#[must_use]
+pub fn legacy_tables_refilled_beside(daemon: &Path) -> bool {
+    std::fs::symlink_metadata(legacy_refill_flag_path(&history_database_path_beside(
+        daemon,
+    )))
+    .is_ok()
+}
+
+/// Record that the takeover wrote `restored` back into the legacy tables of
+/// the `daemon.sqlite` beside `history` ([`legacy_tables_refilled_beside`]).
+pub(crate) fn flag_legacy_tables_refilled(
+    history: &Path,
+    restored: RestoredRecords,
+) -> std::io::Result<()> {
+    let text = format!(
+        "the SDS3 takeover wrote {} conversations and {} chat-session records back into \
+         daemon.sqlite's legacy tables; run drop-legacy-history again once the copy is verified\n",
+        restored.conversations, restored.sessions
+    );
+    replace_owner_only(&legacy_refill_flag_path(history), text.as_bytes())
 }
 
 fn sidecar(path: &Path, suffix: &str) -> PathBuf {
@@ -977,6 +1193,28 @@ pub async fn copy_conversations_paced(
     target: &Fts5HistoryStore,
     pacing: CopyPacing,
 ) -> HistoryResult<MigrationReport> {
+    copy_conversations_skipping(
+        legacy,
+        target,
+        pacing,
+        false,
+        &mut SkippedRecords::default(),
+    )
+    .await
+}
+
+/// [`copy_conversations_paced`], passing over each record `skipped` lists,
+/// and, with `skip_unreadable`, each record whose payload cannot be read
+/// ([`record_unreadable`]), which it adds to `skipped` instead of failing
+/// ([`SkippedRecords`], issue #71). What it passed over before a failure stays
+/// in `skipped`.
+pub(crate) async fn copy_conversations_skipping(
+    legacy: &EncryptedHistoryStore,
+    target: &Fts5HistoryStore,
+    pacing: CopyPacing,
+    skip_unreadable: bool,
+    skipped: &mut SkippedRecords,
+) -> HistoryResult<MigrationReport> {
     target.adopt_adapter_id_key(legacy.inner().keys().blind_index_key()).await?;
     // The adapter sources (SDS9). Agent Harbor's own sources are chat-session
     // records, carried by `copy_session_records`, and derived from them on
@@ -986,12 +1224,24 @@ pub async fn copy_conversations_paced(
     let mut report = MigrationReport::default();
     for page in ids.chunks(COPY_PAGE) {
         for id in page {
-            if target.has_conversation(id).await? {
+            if target.has_conversation(id).await? || skipped.conversations.contains(id) {
                 report.skipped += 1;
                 continue;
             }
-            let Some(transcript) = legacy.transcript(id, &filter).await? else {
-                continue;
+            let transcript = match legacy.transcript(id, &filter).await {
+                Ok(Some(transcript)) => transcript,
+                Ok(None) => continue,
+                Err(error) if skip_unreadable && record_unreadable(&error) => {
+                    tracing::warn!(
+                        conversation_id = %id,
+                        error = %error,
+                        "chat history: passed over an adapter conversation that cannot be read, \
+                         as asked"
+                    );
+                    skipped.conversations.insert(id.clone());
+                    continue;
+                }
+                Err(error) => return Err(error),
             };
             let started = std::time::Instant::now();
             target.upsert_transcript(&transcript).await?;
@@ -1002,16 +1252,19 @@ pub async fn copy_conversations_paced(
     let (copied, dropped) = copy_sync_cursors(legacy, target).await?;
     report.cursors_copied = copied;
     report.cursors_dropped = dropped;
-    let (copied, skipped) = copy_session_records(legacy.inner(), target, pacing).await?;
+    let (copied, passed) =
+        copy_session_records(legacy.inner(), target, pacing, skip_unreadable, skipped).await?;
     report.sessions_copied = copied;
-    report.sessions_skipped = skipped;
+    report.sessions_skipped = passed;
     Ok(report)
 }
 
 /// Copy every chat-session record of the legacy `chat_sessions` into
-/// `target`'s, skipping one already there and one removed from it on purpose
-/// ([`session_record_removed`], issue #71). Returns how many were copied and
-/// skipped.
+/// `target`'s, skipping one already there, one removed from it on purpose
+/// ([`session_record_removed`], issue #71) and one the skip report lists, and
+/// with `skip_unreadable`, passing over one that cannot be read, which it adds
+/// to `skipped` ([`copy_conversations_skipping`]). Returns how many were
+/// copied and skipped.
 ///
 /// The record carries what the conversation model has no place for (the
 /// origin and surface, the profile, the account key and label, the source
@@ -1025,32 +1278,45 @@ async fn copy_session_records(
     legacy: &EncryptedChatHistoryStore,
     target: &Fts5HistoryStore,
     pacing: CopyPacing,
+    skip_unreadable: bool,
+    skipped: &mut SkippedRecords,
 ) -> HistoryResult<(u64, u64)> {
-    let (mut copied, mut skipped) = (0u64, 0u64);
+    let (mut copied, mut passed) = (0u64, 0u64);
     for id in legacy.all_session_ids().await? {
-        if target.has_session_record(&id).await? {
-            skipped += 1;
+        if target.has_session_record(&id).await? || skipped.sessions.contains(&id) {
+            passed += 1;
             continue;
         }
         // Issue #71: a record removed from `history.sqlite` on purpose stays
         // removed; the legacy table still holds it, since the online path
         // drops nothing there.
         if session_record_removed(legacy.pool(), target, &id).await? {
-            skipped += 1;
+            passed += 1;
             continue;
         }
-        let Some(record) = legacy.session_record(&id).await? else {
-            continue;
+        let record = match legacy.session_record(&id).await.map_err(HistoryError::from) {
+            Ok(Some(record)) => record,
+            Ok(None) => continue,
+            Err(error) if skip_unreadable && record_unreadable(&error) => {
+                tracing::warn!(
+                    session_id = %id,
+                    error = %error,
+                    "chat history: passed over a chat-session record that cannot be read, as asked"
+                );
+                skipped.sessions.insert(id);
+                continue;
+            }
+            Err(error) => return Err(error),
         };
         let started = std::time::Instant::now();
         if target.put_session_record(&record).await? {
             copied += 1;
             pacing.pause_after(started.elapsed()).await;
         } else {
-            skipped += 1;
+            passed += 1;
         }
     }
-    Ok((copied, skipped))
+    Ok((copied, passed))
 }
 
 /// Copy the legacy store's sync cursors into `target`, keeping any cursor
@@ -1138,9 +1404,26 @@ pub const LEGACY_HISTORY_TABLES: [&str; 6] = [
 /// which every write failed after the busy timeout. Call this only while the
 /// server is stopped (`ah server maintenance drop-legacy-history`); the
 /// server's own open never drops anything (`open_history_backend`).
+///
+/// Once the tables are dropped, it clears the flag that a takeover wrote
+/// records back into them ([`legacy_tables_refilled_beside`], issue #71); a
+/// flag it cannot clear is logged.
 pub async fn drop_legacy_history_tables_only(pool: &sqlx::AnyPool) -> HistoryResult<()> {
     for table in LEGACY_HISTORY_TABLES {
         pool.execute(format!("DROP TABLE IF EXISTS {table}").as_str()).await?;
+    }
+    if let Some(daemon) = super::open::sqlite_file(pool).await? {
+        let flag = legacy_refill_flag_path(&history_database_path_beside(&daemon));
+        match std::fs::remove_file(&flag) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(
+                error = %error,
+                flag = %flag.display(),
+                "chat history: dropped the legacy tables, but could not clear the flag that a \
+                 takeover wrote records back into them"
+            ),
+        }
     }
     Ok(())
 }

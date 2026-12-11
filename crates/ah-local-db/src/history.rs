@@ -68,10 +68,12 @@ pub use fts_store::{
     Fts5HistoryStore, HISTORY_DATABASE_FILE_NAME, history_database_key,
     history_database_path_beside,
 };
+pub use migration::{DeletionCheck, SkippedRecords, legacy_tables_refilled_beside};
 pub use open::{
-    HistoryBackend, MARKER_UNVERIFIED, MARKER_VERIFIED, MigrationRecord,
-    forget_this_process_check_for_tests, migration_record_beside, migration_recorded_beside,
-    open_history_backend, open_history_backend_with,
+    HistoryBackend, HistoryOpenOptions, MARKER_UNVERIFIED, MARKER_VERIFIED, MigrationRecord,
+    TakeoverOptions, forget_this_process_check_for_tests, migration_record_beside,
+    migration_recorded_beside, open_history_backend, open_history_backend_with,
+    open_history_backend_with_options,
 };
 pub use pg_session_index::PgSessionIndex;
 pub use pg_store::{CodingSessionGate, NoCodingSessions, PgContentStore};
