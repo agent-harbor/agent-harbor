@@ -447,7 +447,12 @@ mod tests {
     /// holds it ([`crate::test_inheritance`]). A `pipe` followed by
     /// `fcntl(FD_CLOEXEC)` left a window in which such a child kept the read
     /// end across its `exec`, and could read the secrets written into it next.
-    #[cfg(target_os = "linux")]
+    ///
+    /// It runs on macOS too, where the secrets pipe is a FIFO
+    /// ([`crate::cloexec::secret_pipe`]) and every other pipe still has the
+    /// window: it goes red there when `secret_pipe` returns
+    /// [`crate::cloexec::pipe`]'s pipe instead.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     #[serial_test::serial(inheritance_race)]
     fn a_child_another_thread_spawns_never_holds_the_secrets_pipe() {

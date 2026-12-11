@@ -274,7 +274,7 @@ pub mod session_join;
 pub mod stdin_handoff;
 // The race of #666 (descriptors made while another thread spawns), for the
 // tests of each place that makes one.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod test_inheritance;
 #[cfg(all(test, unix))]
 mod test_log;

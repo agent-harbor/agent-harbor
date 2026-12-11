@@ -15,8 +15,10 @@
 //! runs; a removed FIFO's can be, by a later FIFO the test made, which a child
 //! would equally hold only if it inherited a descriptor the test made.
 //!
-//! Linux only: `stat` of `/proc/<pid>/fd/<n>` is that of the file the child
+//! On Linux, `stat` of `/proc/<pid>/fd/<n>` is that of the file the child
 //! holds (<https://man7.org/linux/man-pages/man5/proc_pid_fd.5.html>).
+//! macOS has no `/proc`, so there each child reports its own descriptors
+//! (see the macOS [`spawn_children`]), and pipes are compared by inode alone.
 //!
 //! A test runs the race through [`no_child_holds_what_was_made`], which runs
 //! it in a process of its own: every child forked in the race holds, until
@@ -94,6 +96,19 @@ pub(crate) fn no_child_holds_what_was_made(
 /// A pipe's identity: its device and inode.
 type PipeId = (u64, u64);
 
+/// The identity of the file with device `dev` and inode `ino`.
+#[cfg(target_os = "linux")]
+fn identity(dev: u64, ino: u64) -> PipeId {
+    (dev, ino)
+}
+
+/// The identity of the file with inode `ino`, alone: a child's report on
+/// macOS gives no more (see the macOS [`spawn_children`]).
+#[cfg(target_os = "macos")]
+fn identity(_dev: u64, ino: u64) -> PipeId {
+    (0, ino)
+}
+
 /// The identity of the pipe `fd` is an end of (through a close-on-exec copy
 /// of it, which is closed again).
 pub(crate) fn pipe_id(fd: impl AsFd) -> Result<PipeId, String> {
@@ -105,11 +120,12 @@ pub(crate) fn pipe_id(fd: impl AsFd) -> Result<PipeId, String> {
     let metadata = std::fs::File::from(copy)
         .metadata()
         .map_err(|e| format!("fstat a descriptor: {e}"))?;
-    Ok((metadata.dev(), metadata.ino()))
+    Ok(identity(metadata.dev(), metadata.ino()))
 }
 
 /// The pipes (anonymous or FIFOs) process `pid` holds, by its
 /// `/proc/<pid>/fd`.
+#[cfg(target_os = "linux")]
 fn pipes_held_by(pid: u32) -> Result<BTreeSet<PipeId>, String> {
     use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
     let directory = format!("/proc/{pid}/fd");
@@ -121,7 +137,7 @@ fn pipes_held_by(pid: u32) -> Result<BTreeSet<PipeId>, String> {
             continue;
         };
         if metadata.file_type().is_fifo() {
-            held.insert((metadata.dev(), metadata.ino()));
+            held.insert(identity(metadata.dev(), metadata.ino()));
         }
     }
     Ok(held)
@@ -132,6 +148,7 @@ fn pipes_held_by(pid: u32) -> Result<BTreeSet<PipeId>, String> {
 /// the pipes they held other than their own standard input.
 /// Fails, instead of passing vacuously, when a child's own standard input
 /// (a pipe this thread made) is not found among its descriptors.
+#[cfg(target_os = "linux")]
 fn spawn_children(spawns: usize) -> Result<BTreeSet<PipeId>, String> {
     let mut held = BTreeSet::new();
     for _ in 0..spawns {
@@ -155,6 +172,56 @@ fn spawn_children(spawns: usize) -> Result<BTreeSet<PipeId>, String> {
             ));
         }
         held.extend(pipes.into_iter().filter(|inode| *inode != own));
+    }
+    Ok(held)
+}
+
+/// Spawn `spawns` children, one after another, each of which reports its own
+/// descriptors after its `exec` (`stat -L -f %i /dev/fd/*`: the inode of
+/// each), and return the inodes they reported other than their standard
+/// input's.
+///
+/// A report goes to an unnamed file, not a pipe. An anonymous pipe's inode on
+/// macOS is a hash of the kernel's structure for that end, and the kernel
+/// reuses a freed one, so a pipe of the child's own could match one the makers
+/// made and closed. Every child's standard input is the same FIFO
+/// ([`crate::cloexec::fifo_pipe`]). Fails, instead of passing vacuously, when
+/// a report does not name it.
+#[cfg(target_os = "macos")]
+fn spawn_children(spawns: usize) -> Result<BTreeSet<PipeId>, String> {
+    use std::io::{Read as _, Seek as _};
+    let (marker, _writer) =
+        crate::cloexec::fifo_pipe().map_err(|e| format!("make the standard-input FIFO: {e}"))?;
+    let own = pipe_id(&marker)?;
+    let mut held = BTreeSet::new();
+    for _ in 0..spawns {
+        let mut report = tempfile::tempfile().map_err(|e| format!("make a report file: {e}"))?;
+        let stdin = marker.try_clone().map_err(|e| format!("duplicate the FIFO: {e}"))?;
+        let stdout = report.try_clone().map_err(|e| format!("duplicate the report: {e}"))?;
+        // `stat` fails on the descriptor the glob read `/dev/fd` through,
+        // closed by then, so its exit status says nothing.
+        let _status = std::process::Command::new("/bin/sh")
+            .args(["-c", "exec /usr/bin/stat -L -f %i /dev/fd/*"])
+            .stdin(std::process::Stdio::from(stdin))
+            .stdout(std::process::Stdio::from(stdout))
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map_err(|e| format!("run sh: {e}"))?;
+        let mut text = String::new();
+        report.rewind().map_err(|e| format!("rewind the report: {e}"))?;
+        report.read_to_string(&mut text).map_err(|e| format!("read the report: {e}"))?;
+        let mut reported = BTreeSet::new();
+        for line in text.lines() {
+            let inode: u64 = line.trim().parse().map_err(|e| format!("parse {line:?}: {e}"))?;
+            reported.insert(identity(0, inode));
+        }
+        if !reported.contains(&own) {
+            return Err(format!(
+                "vacuity guard: a child's report does not name its standard input (FIFO \
+                 {own:?}): {text:?}"
+            ));
+        }
+        held.extend(reported.into_iter().filter(|id| *id != own));
     }
     Ok(held)
 }

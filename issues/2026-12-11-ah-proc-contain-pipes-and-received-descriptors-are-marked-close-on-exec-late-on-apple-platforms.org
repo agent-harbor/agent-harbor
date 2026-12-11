@@ -70,11 +70,13 @@
 
 * Not run: the macOS concurrent-spawn test
 
-  The manager wants it run before landing. It is not yet written, because it
-  could not be run in the session that fixed the secrets pipe. Design:
+  The manager wants it run on a macOS host before landing, and the fix does
+  not land without that run. It is written but NOT RUN, because the session
+  that wrote it had no macOS host. It type-checks for =aarch64-apple-darwin=
+  (clippy, =-D warnings=). Design:
 
-  - Enable =launch_secrets::tests::a_child_another_thread_spawns_never_holds_the_secrets_pipe=
-    and =test_inheritance= on =target_os = "macos"=, with a macOS
+  - =launch_secrets::tests::a_child_another_thread_spawns_never_holds_the_secrets_pipe=
+    and =test_inheritance= are enabled on =target_os = "macos"=, with a macOS
     =spawn_children=.
   - Each child is =/bin/sh -c 'exec /usr/bin/stat -L -f %i /dev/fd/*'=, so it
     reports its own descriptors after its =exec=.
