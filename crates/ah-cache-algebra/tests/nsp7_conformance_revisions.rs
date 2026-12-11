@@ -21,8 +21,9 @@
 //!   reject a broken one. It is the shipped composable reference backend
 //!   for every operation, plus a delivery bundle of its own simple format
 //!   (the artifact's reference bundle, the delivered checkouts' files and a
-//!   restore entry), and its broken variant changes one rule: it delivers
-//!   every repository of the layout.
+//!   restore entry). Each broken variant changes one rule: it delivers
+//!   every repository of the layout, or its `inspect` reads a delivery as
+//!   restoring into roots that are unsorted, named twice or relative.
 //! - `allowed_mocks`: `OlderRevision`, a transport over the shipped
 //!   composable reference backend that reports an earlier schema revision
 //!   and answers what that revision did not define as a backend of it would
@@ -71,6 +72,44 @@ struct DeliveringBackend {
     inner: StoreBackend,
     /// The broken variant: every repository of the layout travels.
     leaks_layout: bool,
+    /// The roots its `inspect` reads a delivery as restoring into.
+    roots: Roots,
+}
+
+/// The roots a [`DeliveringBackend`] reports for a delivery. The manifest's
+/// roots are absolute and sorted, by role and then path (the role order is
+/// that of [`RootRole`]'s variants: workspace, store, action-cache,
+/// software, home).
+#[derive(Clone, Copy, Debug)]
+enum Roots {
+    /// The delivery's workspace root alone.
+    Workspace,
+    /// The workspace root and a store root, in that order: sorted.
+    WorkspaceAndStore,
+    /// The same two roots, the store's first: unsorted.
+    StoreFirst,
+    /// The workspace root twice: not strictly sorted.
+    WorkspaceTwice,
+    /// The workspace root and a relative store root.
+    RelativeStore,
+}
+
+impl Roots {
+    fn of(self, workspace_root: &str) -> Vec<BundleRoot> {
+        let root = |role, path: &str| BundleRoot {
+            role,
+            path: path.to_string(),
+        };
+        let workspace = root(RootRole::Workspace, workspace_root);
+        let store = root(RootRole::Store, "/nix/store");
+        match self {
+            Roots::Workspace => vec![workspace],
+            Roots::WorkspaceAndStore => vec![workspace, store],
+            Roots::StoreFirst => vec![store, workspace],
+            Roots::WorkspaceTwice => vec![workspace.clone(), workspace],
+            Roots::RelativeStore => vec![workspace, root(RootRole::Store, "nix/store")],
+        }
+    }
 }
 
 fn protocol(code: ErrorCode, message: impl Into<String>) -> ProtocolError {
@@ -201,10 +240,7 @@ impl DeliveringBackend {
             artifacts: envelope.artifacts,
             repositories: envelope.checkouts.keys().cloned().collect(),
             software: false,
-            roots: vec![BundleRoot {
-                role: RootRole::Workspace,
-                path: envelope.workspace_root,
-            }],
+            roots: self.roots.of(&envelope.workspace_root),
             restore: Some(RestoreEntry {
                 entry: "restore.sh".to_string(),
                 requires: vec!["sh".to_string()],
@@ -416,6 +452,7 @@ fn test_conformance_suite_holds_revision_3_laws() {
             Ok::<_, ProtocolError>(DeliveringBackend {
                 inner: composable(store)?,
                 leaks_layout: false,
+                roots: Roots::Workspace,
             })
         }),
         revision: None,
@@ -453,6 +490,7 @@ fn test_conformance_suite_holds_revision_3_laws() {
         Ok::<_, ProtocolError>(DeliveringBackend {
             inner: composable(store)?,
             leaks_layout: true,
+            roots: Roots::Workspace,
         })
     }));
     assert_eq!(
@@ -467,6 +505,46 @@ fn test_conformance_suite_holds_revision_3_laws() {
             "{reason}"
         ),
         other => panic!("{other:?}"),
+    }
+}
+
+/// A delivery's roots are absolute and strictly sorted, by role and then
+/// path. A delivery read as restoring into a workspace root and then a store
+/// root passes. The same roots unsorted, a root named twice or a relative
+/// root each fail `export-delivery-conforms` alone, which names the roots.
+/// @tag nsp7
+/// @tag cache-algebra
+#[test]
+fn test_conformance_suite_requires_sorted_absolute_delivery_roots() {
+    let delivering = |roots: Roots| {
+        suite(&InProcessFactory(move |store: &Path| {
+            Ok::<_, ProtocolError>(DeliveringBackend {
+                inner: composable(store)?,
+                leaks_layout: false,
+                roots,
+            })
+        }))
+    };
+    let report = delivering(Roots::WorkspaceAndStore);
+    assert!(report.passed(), "{}", summary(&report));
+    for roots in [
+        Roots::StoreFirst,
+        Roots::WorkspaceTwice,
+        Roots::RelativeStore,
+    ] {
+        let report = delivering(roots);
+        assert_eq!(
+            failed(&report),
+            BTreeSet::from([checks::EXPORT_DELIVERY]),
+            "{roots:?}:\n{}",
+            summary(&report)
+        );
+        match report.outcome(checks::EXPORT_DELIVERY) {
+            Some(CheckOutcome::Failed(reason)) => {
+                assert!(reason.contains("with the roots"), "{roots:?}: {reason}")
+            }
+            other => panic!("{roots:?}: {other:?}"),
+        }
     }
 }
 
