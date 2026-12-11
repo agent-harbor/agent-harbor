@@ -867,6 +867,8 @@ impl MitmInterceptor {
         let plaintext_recorder = match config.plaintext_artifacts.as_ref() {
             Some(resolved) => Some(Arc::new(PlaintextRecorder::new(
                 resolved.dir().to_path_buf(),
+                resolved.max_bytes(),
+                resolved.removes_recorded_exchanges(),
             )?)),
             None => None,
         };
@@ -956,6 +958,8 @@ impl MitmInterceptor {
         let plaintext_recorder = match config.plaintext_artifacts.as_ref() {
             Some(resolved) => Some(Arc::new(PlaintextRecorder::new(
                 resolved.dir().to_path_buf(),
+                resolved.max_bytes(),
+                resolved.removes_recorded_exchanges(),
             )?)),
             None => None,
         };
@@ -4149,6 +4153,7 @@ where
         &capture.origin_host,
         &request_body,
     );
+    release_plaintext_exchange(&context, plaintext_exchange.as_ref()).await;
     // A cut stream was published above as the exchange it was; its traffic
     // capture is left to publish itself incomplete, and the error ends the
     // connection as it always did.
@@ -4637,6 +4642,7 @@ async fn handle_h2_request(
         &capture.origin_host,
         &request_body,
     );
+    release_plaintext_exchange(&context, plaintext_exchange.as_ref()).await;
     // A cut stream was published above as the exchange it was; its traffic
     // capture is left to publish itself incomplete, and the error ends the
     // connection as it always did.
@@ -5518,6 +5524,9 @@ where
         local_answer: false,
     };
     publish_capture(&context, &capture, None);
+    drop(plaintext_request_body);
+    drop(plaintext_response_body);
+    release_plaintext_exchange(&context, plaintext_exchange.as_ref()).await;
     Ok(())
 }
 
@@ -7127,24 +7136,69 @@ fn emit_rehydration_events(context: &MitmProxyContext, session_id: &str, outcome
     );
 }
 
+/// The per-exchange plaintext writer (`plaintext/<seq>.request.txt`,
+/// `.request.body`, `.response.txt`, `.response.body`).
+///
+/// Its bodies exist for one reader, the recorder's fallback, which rebuilds a
+/// session's `LlmRequest` events from them when none of its live events
+/// reached the recording (`specs/LLM-Request-Capture.md` LRC-AREQ8). So an
+/// exchange's files are removed once its events went to a connected recorder
+/// ([`release_plaintext_exchange`]), and what is left is capped
+/// ([`PlaintextCap`]): past the cap the oldest exchanges are evicted first,
+/// each eviction appended to `body-evictions.ndjson` beside `plaintext/`.
 struct PlaintextRecorder {
     dir: PathBuf,
     next_id: AtomicU64,
+    cap: Option<PlaintextCap>,
+    /// [`release_plaintext_exchange`] removes the files of an exchange whose
+    /// events went to a connected recorder.
+    remove_recorded: bool,
 }
 
+/// LRC-AREQ8's per-session cap on the bodies [`PlaintextRecorder`] keeps.
+///
+/// The directory is measured by listing it, so the files the release removed
+/// and the responses written since are counted as they are on disk. A listing
+/// per request would cost a directory scan per request, so the writer lists
+/// it each time another thirty-second of the cap has been written: the
+/// directory exceeds the cap by at most that much, plus the responses
+/// written since the last listing.
+struct PlaintextCap {
+    max_bytes: u64,
+    /// Bytes written since the directory was last measured.
+    unmeasured: std::sync::Mutex<u64>,
+    /// `body-evictions.ndjson`: one line per evicted exchange.
+    eviction_log: PathBuf,
+}
+
+/// The file name of [`PlaintextCap::eviction_log`], beside `plaintext/`.
+pub const BODY_EVICTIONS_FILE: &str = "body-evictions.ndjson";
+
 struct PlaintextExchange {
+    id: u64,
+    request_head_path: PathBuf,
     request_body_path: PathBuf,
     response_head_path: PathBuf,
     response_body_path: PathBuf,
 }
 
 impl PlaintextRecorder {
-    fn new(dir: PathBuf) -> Result<Self> {
+    fn new(dir: PathBuf, max_bytes: Option<u64>, remove_recorded: bool) -> Result<Self> {
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("create plaintext capture directory {}", dir.display()))?;
+        let eviction_log = dir
+            .parent()
+            .map(|parent| parent.join(BODY_EVICTIONS_FILE))
+            .unwrap_or_else(|| dir.join(BODY_EVICTIONS_FILE));
         Ok(Self {
             dir,
             next_id: AtomicU64::new(1),
+            cap: max_bytes.map(|max_bytes| PlaintextCap {
+                max_bytes,
+                unmeasured: std::sync::Mutex::new(0),
+                eviction_log,
+            }),
+            remove_recorded,
         })
     }
 
@@ -7176,6 +7230,7 @@ impl PlaintextRecorder {
             request_head.push_str("\r\n");
         }
         request_head.push_str("\r\n");
+        let written = (request_head.len() + body.len()) as u64;
 
         tokio::fs::write(&request_head_path, request_head).await.with_context(|| {
             format!(
@@ -7189,16 +7244,178 @@ impl PlaintextRecorder {
                 request_body_path.display()
             )
         })?;
+        self.enforce_cap(id, written).await;
 
         Ok(PlaintextExchange {
+            id,
+            request_head_path,
             request_body_path,
             response_head_path,
             response_body_path,
         })
     }
+
+    /// Count `written` bytes of exchange `current` and, each time another
+    /// thirty-second of the cap has been written, measure the directory and
+    /// evict the oldest exchanges before `current` until it is within the cap
+    /// ([`PlaintextCap`]). Failures are logged: the cap never fails a request.
+    async fn enforce_cap(&self, current: u64, written: u64) {
+        let Some(cap) = self.cap.as_ref() else {
+            return;
+        };
+        {
+            let mut unmeasured = cap.unmeasured.lock().unwrap_or_else(|p| p.into_inner());
+            *unmeasured = unmeasured.saturating_add(written);
+            if *unmeasured < (cap.max_bytes / 32).max(1) {
+                return;
+            }
+            *unmeasured = 0;
+        }
+        let dir = self.dir.clone();
+        let log = cap.eviction_log.clone();
+        let max_bytes = cap.max_bytes;
+        let measured = tokio::task::spawn_blocking(move || {
+            evict_oldest_exchanges(&dir, max_bytes, current, &log)
+        })
+        .await;
+        if let Err(error) = measured {
+            tracing::warn!(%error, "the plaintext capture cap could not be enforced");
+        }
+    }
+}
+
+/// The exchange id a `plaintext/` file belongs to: the leading digits of
+/// `<seq>.request.body` and its siblings.
+fn plaintext_exchange_id(name: &str) -> Option<u64> {
+    let (seq, rest) = name.split_once('.')?;
+    if rest.is_empty() || seq.is_empty() || !seq.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    seq.parse().ok()
+}
+
+/// LRC-AREQ8: measure `dir` and, while it holds more than `max_bytes`, remove
+/// the oldest exchange before `current`, appending
+/// `{"outcome":"body_evicted","seq":N,"bytes":B,"at_ms":T}` to `log` for each.
+/// Returns the evicted ids.
+fn evict_oldest_exchanges(dir: &Path, max_bytes: u64, current: u64, log: &Path) -> Vec<u64> {
+    let mut sizes: std::collections::BTreeMap<u64, (u64, Vec<PathBuf>)> =
+        std::collections::BTreeMap::new();
+    let mut total = 0u64;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::warn!(dir = %dir.display(), %error, "cannot measure the plaintext capture");
+            return Vec::new();
+        }
+    };
+    for entry in entries.flatten() {
+        let Some(id) = entry.file_name().to_str().and_then(plaintext_exchange_id) else {
+            continue;
+        };
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        total = total.saturating_add(meta.len());
+        let slot = sizes.entry(id).or_default();
+        slot.0 = slot.0.saturating_add(meta.len());
+        slot.1.push(entry.path());
+    }
+    let mut evicted = Vec::new();
+    let mut lines = String::new();
+    for (id, (bytes, files)) in sizes {
+        if total <= max_bytes || id >= current {
+            break;
+        }
+        for file in &files {
+            if let Err(error) = std::fs::remove_file(file) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(file = %file.display(), %error, "cannot evict a plaintext body");
+                }
+            }
+        }
+        total = total.saturating_sub(bytes);
+        evicted.push(id);
+        lines.push_str(&format!(
+            "{{\"outcome\":\"body_evicted\",\"seq\":{id},\"bytes\":{bytes},\"at_ms\":{}}}\n",
+            Utc::now().timestamp_millis()
+        ));
+    }
+    if !evicted.is_empty() {
+        tracing::info!(
+            dir = %dir.display(),
+            count = evicted.len(),
+            first = evicted.first().copied().unwrap_or_default(),
+            last = evicted.last().copied().unwrap_or_default(),
+            max_bytes,
+            "evicted the oldest plaintext capture bodies past the session's cap"
+        );
+        let appended = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, lines.as_bytes()));
+        if let Err(error) = appended {
+            tracing::warn!(log = %log.display(), %error, "cannot log the evicted plaintext bodies");
+        }
+    }
+    evicted
+}
+
+/// LRC-AREQ8: remove an exchange's `plaintext/` files once its events went to
+/// a connected recorder, when the writer was asked to
+/// (`PlaintextArtifactDir::removing_recorded_exchanges`, which the capture
+/// wrapper does). A connected recorder is a subscriber of the notification
+/// channel: each recorder connection, inbound or to its sink, subscribes. The recorder's fallback reads these files only for a
+/// session none of whose live events reached the recording, so a session
+/// whose recorder is attached never needs them; a session without one keeps
+/// them, within the cap, for the fallback.
+async fn release_plaintext_exchange(
+    context: &MitmProxyContext,
+    exchange: Option<&PlaintextExchange>,
+) {
+    let Some(exchange) = exchange else {
+        return;
+    };
+    if !context
+        .plaintext_recorder
+        .as_ref()
+        .is_some_and(|recorder| recorder.remove_recorded)
+    {
+        return;
+    }
+    if context.event_tx.as_ref().is_none_or(|tx| tx.receiver_count() == 0) {
+        return;
+    }
+    exchange.remove().await;
 }
 
 impl PlaintextExchange {
+    /// Remove the exchange's files. One that is missing (never written, or
+    /// already evicted) is not an error; another failure is logged.
+    async fn remove(&self) {
+        for path in [
+            &self.request_head_path,
+            &self.request_body_path,
+            &self.response_head_path,
+            &self.response_body_path,
+        ] {
+            if let Err(error) = tokio::fs::remove_file(path).await {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        seq = self.id,
+                        file = %path.display(),
+                        %error,
+                        "cannot remove a recorded plaintext body"
+                    );
+                }
+            }
+        }
+    }
+
     async fn begin_request_body_append(&self) -> Result<tokio::fs::File> {
         tokio::fs::OpenOptions::new()
             .create(true)

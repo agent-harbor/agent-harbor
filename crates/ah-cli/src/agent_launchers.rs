@@ -594,6 +594,10 @@ fn recording_infrastructure_env_vars() -> Vec<String> {
         "AH_REQUEST_CAPTURE_ROUTE",
         "AH_REQUEST_CAPTURE_ORIGINS",
         "AH_REQUEST_CAPTURE_OUT_DIR",
+        "AH_REQUEST_CAPTURE_ROOT",
+        "AH_REQUEST_CAPTURE_MAX_BYTES",
+        "AH_REQUEST_CAPTURE_RETENTION_DAYS",
+        "AH_REQUEST_FIXTURES",
         "AH_REQUEST_CAPTURE_UPSTREAM_CA_CERT",
         "AH_REQUEST_CAPTURE_CODEX_API_KEY",
         "AH_LLM_API_PROXY_BIN",
@@ -2581,6 +2585,14 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     // supplied one) its notification socket here. A launch that cannot write
     // them, such as one in a read-only static sandbox, is not captured: it
     // fails open rather than handing the agent a wrapper that cannot start.
+    // LRC-AREQ8: the closed sessions' directories past their retention are
+    // removed by the next launch, before it makes its own.
+    let capture_settings = crate::llm_proxy_client::local_capture_settings_from_env();
+    llm_api_proxy::capture_dir::remove_expired_session_dirs(
+        &llm_api_proxy::capture_dir::default_capture_root(),
+        std::time::Duration::from_secs(u64::from(capture_settings.retention_days) * 86_400),
+        std::time::SystemTime::now(),
+    );
     let out_dir = request_capture_out_dir(agent, session_id);
     if !capture_dir_is_writable(&out_dir) {
         return None;
@@ -2661,8 +2673,14 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     //
     // The marker classifier errs toward `Present`, so a marker spelling nobody
     // anticipated omits the flag rather than requesting the writer.
-    if ah_config_types::session_trust::third_party_grant_presence_from_env()
-        == ah_config_types::session_trust::ThirdPartyGrantPresence::Absent
+    //
+    // LRC-AREQ8 (`specs/LLM-Request-Capture.md`): and only when fixtures are
+    // asked for. The writer makes four files per request; on arch on
+    // 2026-12-10 about 190,000 of them exhausted the btrfs metadata of
+    // `/home` and turned it read-only. An ordinary session writes none.
+    if capture_settings.request_fixtures
+        && ah_config_types::session_trust::third_party_grant_presence_from_env()
+            == ah_config_types::session_trust::ThirdPartyGrantPresence::Absent
     {
         wrapper_args.push("--plaintext-artifacts".to_string());
     }
@@ -2694,6 +2712,14 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     wrapper_args.extend(agent_overload_timing_args(agent, agent_version));
     wrapper_args.push("--request-log".to_string());
     wrapper_args.push(out_dir.join("requests.jsonl").to_string_lossy().to_string());
+    // LRC-AREQ8: the log keeps whole bodies only when fixtures are asked for
+    // (`llm-proxy.request-fixtures`, `AH_REQUEST_FIXTURES=1`), and the
+    // recovery bodies are capped per session.
+    if capture_settings.request_fixtures {
+        wrapper_args.push("--request-fixtures".to_string());
+    }
+    wrapper_args.push("--capture-dir-max-bytes".to_string());
+    wrapper_args.push(capture_settings.max_bytes.to_string());
     // NATIVE-TUI single-wrapper-hop (this proxy launches the AGENT directly, NO
     // intermediate `ah tui acp-client`): strip the command-trace passthrough
     // skip-guard from the agent child so the agent's OWN tool commands are still
@@ -7969,6 +7995,61 @@ mod tests {
                 .any(|pair| pair[0] == "--request-log" && pair[1] == expected_log),
             "expected --request-log {expected_log} in {args:?}"
         );
+    }
+
+    /// LRC-AREQ8: an ordinary launch asks the wrapper for no request bodies,
+    /// neither the per-request `plaintext/` files nor bodies in the request
+    /// log, and caps what it keeps; `AH_REQUEST_FIXTURES=1` asks for both.
+    #[test]
+    #[serial_test::serial(env)]
+    fn request_capture_wrapper_asks_for_bodies_only_with_fixtures() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
+        let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
+        let existing_file = existing_test_file();
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
+        let _shim = EnvGuard::set("AH_CMDTRACE_SHIM_PATH", &existing_file);
+        let _routes = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTES");
+        let _route = EnvGuard::set(
+            "AH_REQUEST_CAPTURE_ROUTE",
+            "api.openai.com=https://api.openai.com",
+        );
+        let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
+        let out_dir = std::env::temp_dir().join("agent-harbor-fixtures-flags-test");
+        let _out = EnvGuard::set("AH_REQUEST_CAPTURE_OUT_DIR", &out_dir.to_string_lossy());
+        let _grant = EnvGuard::unset(ah_config_types::session_trust::THIRD_PARTY_GRANT_ENV);
+        let _max = EnvGuard::unset(crate::llm_proxy_client::CAPTURE_MAX_BYTES_ENV);
+        let wrap = || {
+            wrap_command_with_transparent_request_capture(
+                AgentSoftware::Codex,
+                "codex".to_string(),
+                vec!["exec".to_string(), "say hi".to_string()],
+                "session",
+                Some("0.137.0"),
+            )
+            .expect("wrapper should be configured")
+            .1
+        };
+
+        let _fixtures = EnvGuard::unset(crate::llm_proxy_client::REQUEST_FIXTURES_ENV);
+        let ordinary = wrap();
+        assert!(
+            !ordinary.iter().any(|arg| arg == "--plaintext-artifacts"),
+            "an ordinary session writes no plaintext/ files: {ordinary:?}"
+        );
+        assert!(!ordinary.iter().any(|arg| arg == "--request-fixtures"));
+        assert!(
+            ordinary
+                .windows(2)
+                .any(|pair| pair[0] == "--capture-dir-max-bytes"
+                    && pair[1] == (2u64 << 30).to_string()),
+            "the default 2 GiB cap: {ordinary:?}"
+        );
+
+        let _fixtures = EnvGuard::set(crate::llm_proxy_client::REQUEST_FIXTURES_ENV, "1");
+        let fixtures = wrap();
+        assert!(fixtures.iter().any(|arg| arg == "--plaintext-artifacts"));
+        assert!(fixtures.iter().any(|arg| arg == "--request-fixtures"));
     }
 
     /// HD-AREQ7: a Codex session at a version the capability record measured
