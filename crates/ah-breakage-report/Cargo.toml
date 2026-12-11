@@ -60,6 +60,10 @@ name = "client_gate"
 required-features = ["client"]
 
 [[test]]
+name = "client_credential"
+required-features = ["client"]
+
+[[test]]
 name = "client_sender"
 required-features = ["client"]
 
