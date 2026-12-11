@@ -837,14 +837,22 @@ pub(super) mod tests {
     /// The setuid helpers' search tries NixOS's wrappers first among the
     /// system directories (the system profile's `newuidmap` has no setuid
     /// bit), then the same ones as the network helpers' search, which never
-    /// looks in the wrappers.
+    /// looks in the wrappers. It searches the same `PATH` and judges every
+    /// entry by the same rule as the launcher's search: only root's entries
+    /// qualify, never the caller's own (`only_entries_root_controls_qualify`).
     #[test]
     fn newuidmap_search_starts_at_the_nixos_setuid_wrappers() {
         let wrappers = PathBuf::from("/run/wrappers/bin");
-        let setuid = HelperSearch::for_setuid_helpers(None);
-        let network = HelperSearch::for_launcher(None);
+        let path = OsStr::new("/home/user/.local/bin:/usr/bin");
+        let setuid = HelperSearch::for_setuid_helpers(Some(path));
+        let network = HelperSearch::for_launcher(Some(path));
         assert_eq!(setuid.system_dirs.first(), Some(&wrappers));
         assert_eq!(&setuid.system_dirs[1..], network.system_dirs.as_slice());
         assert!(!network.system_dirs.contains(&wrappers));
+        assert_eq!(setuid.search_path, network.search_path);
+        assert_eq!(
+            format!("{:?}", setuid.control),
+            format!("{:?}", RootControl::of_this_process())
+        );
     }
 }

@@ -27,6 +27,9 @@
 //! The inner one is the launcher. In its own mount namespace it:
 //! - binds those files over `/etc/subuid` and `/etc/subgid`. A launch then
 //!   maps through the helpers whatever the host's files say;
+//! - hides the host's own `newuidmap` and `newgidmap` (binds `/dev/null` over
+//!   each), so every host runs the same scenario: NixOS's setuid wrappers, a
+//!   distribution's `uidmap` package, or none at all;
 //! - (optionally) mounts a tmpfs on a root-owned directory and puts stand-ins
 //!   for the system's helpers there. They are the root-controlled
 //!   `newuidmap`/`newgidmap` a launch must run, standing for the setuid ones
@@ -35,9 +38,13 @@
 //!   path under test.
 //!
 //! Inside the inner namespace, files of the outer user read as root's. So the
-//! planted directory is world-writable (mode 0777), which the root-control
-//! rule refuses whatever its owner. On a host it would be the user's own
-//! directory, which the rule refuses for its owner.
+//! planted directory is group-writable without the sticky bit (mode 0770),
+//! which the root-control rule refuses whatever its owner. On a host it would
+//! be the user's own directory, which the rule refuses for its owner. It sits
+//! in the test's state directory (mode 0700), so no other user can put
+//! anything in either. The outer process runs `unshare`, and the launch runs
+//! `true`, by the absolute path the outer process's own `PATH` gives, never
+//! through the `PATH` it builds with the planted directory first.
 //!
 //! Every fake records its run in a marker file: its name, its arguments, and
 //! whether it saw the launcher's environment. Then it exits 1. The launch
@@ -48,6 +55,7 @@
 //! to mount on. A missing requirement is recorded as a skip
 //! (`ci_skip_tracker`) and in the test's log.
 
+use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -64,6 +72,10 @@ const STATE_ENV: &str = "AH_SANDBOX_CORE_ID_MAP_HARDENING_STATE";
 /// The root-owned directory the inner process mounts its stand-ins for the
 /// system's helpers on. Empty for a test without them.
 const TRUSTED_ENV: &str = "AH_SANDBOX_CORE_ID_MAP_HARDENING_TRUSTED";
+/// The outer process's own `PATH`, without the planted and stand-in
+/// directories: where the inner process finds the host's helpers to hide,
+/// and `true`.
+const HOST_PATH_ENV: &str = "AH_SANDBOX_CORE_ID_MAP_HARDENING_HOST_PATH";
 /// A variable of the launcher's environment. A helper run with the fixed
 /// environment does not see it.
 const CANARY_ENV: &str = "AH_SANDBOX_CORE_ID_MAP_HARDENING_CANARY";
@@ -83,7 +95,8 @@ const SUBGID_START: u32 = 200_000;
 const TRUSTED_DIR_CANDIDATES: [&str; 4] = ["/mnt", "/srv", "/opt", "/media"];
 /// Where a host keeps these helpers, spelled out here rather than taken from
 /// the code under test: NixOS's setuid wrappers, its system profile, then the
-/// standard system directories.
+/// standard system directories. The inner process hides the helpers it finds
+/// there and on the host's `PATH`.
 const HOST_HELPER_DIRS: [&str; 6] = [
     "/run/wrappers/bin",
     "/run/current-system/sw/bin",
@@ -103,6 +116,8 @@ const TRUSTED_MARKER: &str = "trusted-ran";
 const LAUNCH_FILE: &str = "launch";
 /// Why the inner process could not run the scenario, when it could not.
 const NOT_RUN_FILE: &str = "not-run";
+/// The host's helpers the inner process hid, one per line.
+const HIDDEN_FILE: &str = "hidden";
 
 // ---------------------------------------------------------------------------
 // The tests.
@@ -151,11 +166,10 @@ fn newuidmap_control_root_controlled_helpers_run() {
     assert_helpers_ran_with_the_mapping(&outcome.trusted_runs());
 }
 
-/// With fake `newuidmap` and `newgidmap` planted first on `PATH` and no
-/// root-controlled ones added, the planted ones never run. Where the host has
-/// no `newuidmap`/`newgidmap` at all, the launch fails before the sandbox
-/// forks and names the planted candidates (it cannot map the subordinate
-/// ranges safely); elsewhere it runs the host's own.
+/// With fake `newuidmap` and `newgidmap` planted first on `PATH`, and no
+/// root-controlled ones (the host's own are hidden), the planted ones never
+/// run: the launch fails before the sandbox forks, since nothing can map the
+/// subordinate ranges safely, and names the planted candidates.
 #[test]
 fn newuidmap_only_planted_never_runs_and_fails_closed() {
     const NAME: &str = "newuidmap_only_planted_never_runs_and_fails_closed";
@@ -170,17 +184,17 @@ fn newuidmap_only_planted_never_runs_and_fails_closed() {
         outcome.planted_ran, None,
         "the launch ran a newuidmap/newgidmap planted on PATH"
     );
-    if !outcome.host_has_helpers {
-        let launch = outcome.launch.as_deref().unwrap_or_default();
-        let planted = outcome.planted_dir.as_deref().expect("planted");
+    let launch = outcome.launch.as_deref().unwrap_or_default();
+    let planted = outcome.planted_dir.as_deref().expect("planted");
+    assert!(
+        launch.starts_with("Err") && launch.contains("newuidmap"),
+        "with only planted helpers, the launch must refuse to map the subordinate ranges, \
+         naming newuidmap: {launch}"
+    );
+    for helper in HELPERS {
         assert!(
-            launch.starts_with("Err") && launch.contains("newuidmap"),
-            "with only planted helpers on this host, the launch must refuse to map the \
-             subordinate ranges, naming newuidmap: {launch}"
-        );
-        assert!(
-            launch.contains(&planted.join("newuidmap").display().to_string()),
-            "the refusal names the skipped planted candidate: {launch}"
+            launch.contains(&planted.join(helper).display().to_string()),
+            "the refusal names the skipped planted {helper}: {launch}"
         );
     }
 }
@@ -227,9 +241,6 @@ struct Outcome {
     launch: Option<String>,
     /// The planted directory, if any.
     planted_dir: Option<PathBuf>,
-    /// Whether any `newuidmap`/`newgidmap` exists on the host's own `PATH`
-    /// or in [`HOST_HELPER_DIRS`]: a launch may then run it.
-    host_has_helpers: bool,
 }
 
 impl Outcome {
@@ -260,14 +271,16 @@ fn run_outer(name: &str, planting: Planting, trusted: Trusted) -> Option<Outcome
         log.record(format_args!("SKIPPED: {reason}"));
         ci_skip_tracker::record_skipped_test(name, reason);
     };
-    if !can_unshare() {
+    let host_path = std::env::var_os("PATH").unwrap_or_default();
+    let Some(unshare) = find_in_path(&host_path, "unshare").filter(|unshare| can_unshare(unshare))
+    else {
         skip(
             &mut log,
             "`unshare --user --map-root-user --mount` is unavailable (util-linux or user \
              namespaces)",
         );
         return None;
-    }
+    };
     let trusted_dir = match trusted {
         Trusted::Mounted => match TRUSTED_DIR_CANDIDATES.iter().find(|dir| Path::new(dir).is_dir())
         {
@@ -284,8 +297,10 @@ fn run_outer(name: &str, planting: Planting, trusted: Trusted) -> Option<Outcome
     };
 
     let state = tempfile::tempdir().expect("the state directory");
-    // Whoever runs a fake (the inner namespace's root) can append to it.
-    std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o777))
+    // Private to the test's user. The inner namespace's root is that same
+    // user, so it and the fakes it runs can write here; nobody else can plant
+    // or link anything here.
+    std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o700))
         .expect("chmod the state directory");
     for (file, start) in [("subuid", SUBUID_START), ("subgid", SUBGID_START)] {
         // The caller's id is 0 in the inner namespace; a numeric entry
@@ -293,11 +308,10 @@ fn run_outer(name: &str, planting: Planting, trusted: Trusted) -> Option<Outcome
         std::fs::write(state.path().join(file), format!("0:{start}:65536\n"))
             .expect("write a subordinate-range file");
     }
-    let planted =
-        (planting == Planting::FirstOnPath).then(|| plant(&state.path().join(PLANTED_MARKER)));
+    let planted = (planting == Planting::FirstOnPath)
+        .then(|| plant(state.path(), &state.path().join(PLANTED_MARKER)));
 
-    let host_path = std::env::var_os("PATH").unwrap_or_default();
-    let mut path: Vec<PathBuf> = planted.iter().map(|dir| dir.path().to_path_buf()).collect();
+    let mut path: Vec<PathBuf> = planted.iter().cloned().collect();
     path.extend(trusted_dir.clone());
     path.extend(std::env::split_paths(&host_path));
     let path = std::env::join_paths(path).expect("join PATH");
@@ -307,7 +321,7 @@ fn run_outer(name: &str, planting: Planting, trusted: Trusted) -> Option<Outcome
     let module = module_path!().split_once("::").map_or(module_path!(), |(_, m)| m);
     let stdout_path = state.path().join("inner-stdout");
     let stderr_path = state.path().join("inner-stderr");
-    let mut command = std::process::Command::new("unshare");
+    let mut command = std::process::Command::new(&unshare);
     command
         .args(UNSHARE_ARGS)
         .arg(&exe)
@@ -319,6 +333,7 @@ fn run_outer(name: &str, planting: Planting, trusted: Trusted) -> Option<Outcome
             TRUSTED_ENV,
             trusted_dir.as_deref().map(Path::as_os_str).unwrap_or_default(),
         )
+        .env(HOST_PATH_ENV, &host_path)
         .env(CANARY_ENV, CANARY)
         .env("PATH", &path)
         .stdin(std::process::Stdio::null())
@@ -336,8 +351,7 @@ fn run_outer(name: &str, planting: Planting, trusted: Trusted) -> Option<Outcome
         planted_ran: read(PLANTED_MARKER),
         trusted_ran: read(TRUSTED_MARKER),
         launch: read(LAUNCH_FILE),
-        planted_dir: planted.as_ref().map(|dir| dir.path().to_path_buf()),
-        host_has_helpers: host_has_helpers(&host_path),
+        planted_dir: planted,
     };
     log.record(format_args!(
         "planted helpers ran: {:?}",
@@ -348,10 +362,9 @@ fn run_outer(name: &str, planting: Planting, trusted: Trusted) -> Option<Outcome
         outcome.trusted_ran
     ));
     log.record(format_args!("launch: {:?}", outcome.launch));
-    log.record(format_args!(
-        "host has helpers: {}",
-        outcome.host_has_helpers
-    ));
+    if let Some(hidden) = read(HIDDEN_FILE) {
+        log.record(format_args!("host helpers hidden: {hidden:?}"));
+    }
     if let Some(not_run) = read(NOT_RUN_FILE) {
         skip(&mut log, &format!("NOT RUN: {not_run}"));
         return None;
@@ -402,8 +415,8 @@ fn run_with_deadline(
 }
 
 /// Whether `unshare` can give this process new user and mount namespaces.
-fn can_unshare() -> bool {
-    std::process::Command::new("unshare")
+fn can_unshare(unshare: &Path) -> bool {
+    std::process::Command::new(unshare)
         .args(UNSHARE_ARGS)
         .arg("true")
         .stdin(std::process::Stdio::null())
@@ -413,13 +426,37 @@ fn can_unshare() -> bool {
         .is_ok_and(|status| status.success())
 }
 
-/// Whether a `newuidmap` or `newgidmap` exists on `host_path` or in
-/// [`HOST_HELPER_DIRS`], whoever controls it.
-fn host_has_helpers(host_path: &std::ffi::OsStr) -> bool {
-    std::env::split_paths(host_path)
-        .chain(HOST_HELPER_DIRS.iter().map(PathBuf::from))
+/// The first executable regular file `name` in the absolute entries of
+/// `path`. The tests look programs up in the outer process's own `PATH`
+/// with this, never through the `PATH` they build, whose first entry is the
+/// planted directory.
+fn find_in_path(path: &OsStr, name: &str) -> Option<PathBuf> {
+    std::env::split_paths(path)
         .filter(|dir| dir.is_absolute())
-        .any(|dir| HELPERS.iter().any(|helper| dir.join(helper).exists()))
+        .map(|dir| dir.join(name))
+        .find(|file| {
+            std::fs::metadata(file)
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
+}
+
+/// The host's own `newuidmap` and `newgidmap`: those on `host_path` (the
+/// outer process's `PATH`) and in [`HOST_HELPER_DIRS`], whoever controls
+/// them, each once.
+fn host_helper_files(host_path: &OsStr) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let dirs = std::env::split_paths(host_path)
+        .chain(HOST_HELPER_DIRS.iter().map(PathBuf::from))
+        .filter(|dir| dir.is_absolute());
+    for dir in dirs {
+        for helper in HELPERS {
+            let file = dir.join(helper);
+            if std::fs::metadata(&file).is_ok() && !files.contains(&file) {
+                files.push(file);
+            }
+        }
+    }
+    files
 }
 
 /// A fake helper's script: it appends one line to `marker` and fails, so
@@ -443,12 +480,15 @@ fn write_fakes(dir: &Path, marker: &Path) {
     }
 }
 
-/// The planted fakes, in a directory the agent can write (see the module
-/// documentation for why it is world-writable).
-fn plant(marker: &Path) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("the planted directory");
-    write_fakes(dir.path(), marker);
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777))
+/// The planted fakes, in a directory the agent can write: group-writable
+/// without the sticky bit, which the root-control rule refuses whatever its
+/// owner (see the module documentation). It sits in the private `state`
+/// directory, so no other user can put anything in it.
+fn plant(state: &Path, marker: &Path) -> PathBuf {
+    let dir = state.join("planted");
+    std::fs::create_dir(&dir).expect("the planted directory");
+    write_fakes(&dir, marker);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770))
         .expect("chmod the planted directory");
     dir
 }
@@ -457,11 +497,13 @@ fn plant(marker: &Path) -> tempfile::TempDir {
 // The inner process: root of a new user and mount namespace.
 // ---------------------------------------------------------------------------
 
-/// Prepare the launcher's view (subordinate ranges, stand-ins) and launch a
-/// sandbox with a user namespace and the default ID map. Writes the launch's
-/// result, or why it could not run, into the state directory.
+/// Prepare the launcher's view (subordinate ranges, the host's helpers
+/// hidden, stand-ins) and launch a sandbox with a user namespace and the
+/// default ID map. Writes the launch's result, or why it could not run, into
+/// the state directory.
 fn run_inner() {
     let state = PathBuf::from(std::env::var_os(STATE_ENV).expect("the state directory"));
+    let host_path = std::env::var_os(HOST_PATH_ENV).expect("the host's PATH");
     let not_run = |reason: String| {
         std::fs::write(state.join(NOT_RUN_FILE), &reason).expect("write the not-run file");
     };
@@ -475,6 +517,21 @@ fn run_inner() {
             return not_run(format!("cannot bind a file over {target}: {e}"));
         }
     }
+    // The host's own helpers, hidden: `/dev/null` is no executable file, so a
+    // launch can neither resolve one nor run it.
+    let hidden = host_helper_files(&host_path);
+    for file in &hidden {
+        if let Err(e) = bind(Path::new("/dev/null"), file) {
+            return not_run(format!("cannot hide the host's {}: {e}", file.display()));
+        }
+    }
+    let hidden: Vec<String> = hidden.iter().map(|file| file.display().to_string()).collect();
+    std::fs::write(state.join(HIDDEN_FILE), hidden.join("\n")).expect("write the hidden file");
+    let Some(true_program) =
+        find_in_path(&host_path, "true").and_then(|program| program.to_str().map(str::to_string))
+    else {
+        return not_run("no `true` on the host's PATH".to_string());
+    };
     let trusted = std::env::var_os(TRUSTED_ENV).filter(|dir| !dir.is_empty()).map(PathBuf::from);
     if let Some(dir) = &trusted {
         if let Err(e) = mount_tmpfs(dir) {
@@ -488,7 +545,7 @@ fn run_inner() {
     // all the same.
     let _user_env = crate::scratch_user_env::ScratchUserEnv::new();
     let result = ProcessManager::with_config(ProcessConfig {
-        command: vec!["true".to_string()],
+        command: vec![true_program],
         ..Default::default()
     })
     .with_namespace_config(NamespaceConfig {
