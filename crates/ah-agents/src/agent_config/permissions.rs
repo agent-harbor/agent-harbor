@@ -3056,6 +3056,38 @@ mod tests {
         assert!(found.narrowing.is_some());
     }
 
+    /// OpenCode merges the active console organisation's configuration after
+    /// `OPENCODE_CONFIG_CONTENT`, so `opencode.db` is a native `permission`
+    /// source when its `account_state` records an active organisation, and
+    /// not when the account has none (`active_org_id` NULL).
+    #[test]
+    fn an_opencode_database_is_a_source_only_with_an_active_organisation() {
+        let root = tempfile::tempdir().unwrap();
+        let at = opencode_at(root.path());
+        std::fs::create_dir_all(&at.data).unwrap();
+        let db = at.data.join("opencode.db");
+        let connection = rusqlite::Connection::open(&db).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE account_state (id INTEGER PRIMARY KEY, active_org_id TEXT);
+                 INSERT INTO account_state (id, active_org_id) VALUES (1, NULL);",
+            )
+            .unwrap();
+        let sources = opencode_native_permission_sources(&at, &no_var);
+        assert!(sources.is_empty(), "no active organisation: {sources:?}");
+
+        connection
+            .execute_batch("UPDATE account_state SET active_org_id = 'org_1' WHERE id = 1;")
+            .unwrap();
+        let sources = opencode_native_permission_sources(&at, &no_var);
+        assert!(
+            sources.len() == 1
+                && sources[0].contains("console organisation")
+                && sources[0].contains(&*db.display().to_string()),
+            "{sources:?}"
+        );
+    }
+
     /// An inherited inline configuration with a `permission` of its own is
     /// left alone: appending Agent Harbor's would drop its rules.
     #[test]
