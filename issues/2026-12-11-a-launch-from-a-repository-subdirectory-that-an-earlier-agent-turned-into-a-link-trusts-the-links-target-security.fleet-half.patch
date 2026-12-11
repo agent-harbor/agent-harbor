@@ -1,4 +1,4 @@
-From 62e6792b55187e971c1e6afdd09062bbdc00dea1 Mon Sep 17 00:00:00 2001
+From 0663b187bed7ec7a0567e778fb9ee6c013a0c224 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Fri, 11 Dec 2026 20:30:35 +0000
 Subject: [PATCH] fix(ah-core, ah-cli): refuse a launch directory a link in its
@@ -9,11 +9,13 @@ branch, adds ah_proc_contain::task_root).
 
 - ah-core: repository_isolation::check_launch_directory makes the launch
   directory absolute by its text and walks it from the outermost workspace
-  or repository root above it without following a link
-  (task_root::resolve_launch_task_root); workspace_root and
-  RepositoryIsolation::discover run it before they canonicalize, so a link
-  an earlier session's agent turned a subdirectory into is refused instead
-  of its target becoming the workspace.
+  or repository root above it without following a link out of it
+  (task_root::resolve_launch_task_root; on Linux, a link openat2 shows
+  stays inside the root is admitted). A launch directory with no root
+  above it is refused: a missing marker must not mean nothing to check.
+  workspace_root and RepositoryIsolation::discover run it before they
+  canonicalize, so a link an earlier session's agent turned a subdirectory
+  into is refused instead of its target becoming the workspace.
 - ah-cli agent start (run_launch): --cwd goes through check_launch_directory
   and the checked path is used; without --cwd the launch directory as the
   user named it (PWD, task_root::logical_current_dir) is checked.
@@ -26,16 +28,16 @@ a_launch_through_a_subdirectory_linked_out_of_the_repository_is_refused.
 
 Security: agent launch: the trusted task root is r
 ---
- crates/ah-cli/src/agent/start.rs           |  15 ++-
- crates/ah-cli/src/sandbox.rs               |  24 +++-
- crates/ah-core/src/repository_isolation.rs | 137 +++++++++++++++++++--
- 3 files changed, 161 insertions(+), 15 deletions(-)
+ crates/ah-cli/src/agent/start.rs           |  17 ++-
+ crates/ah-cli/src/sandbox.rs               |  25 +++-
+ crates/ah-core/src/repository_isolation.rs | 157 +++++++++++++++++++--
+ 3 files changed, 184 insertions(+), 15 deletions(-)
 
 diff --git a/crates/ah-cli/src/agent/start.rs b/crates/ah-cli/src/agent/start.rs
-index 995cbfbe25..6bd920a916 100644
+index 995cbfbe25..b85259642d 100644
 --- a/crates/ah-cli/src/agent/start.rs
 +++ b/crates/ah-cli/src/agent/start.rs
-@@ -10051,11 +10051,24 @@ impl AgentStartArgs {
+@@ -10051,11 +10051,26 @@ impl AgentStartArgs {
          // started. Resolve it once, here: everything below compares it with
          // absolute branch paths, and a launch re-run inside a branch view
          // starts somewhere else (see `rerun_arguments`).
@@ -45,9 +47,11 @@ index 995cbfbe25..6bd920a916 100644
 +        // Extensions are materialized into it. It is taken as the user named
 +        // it (`--cwd`, else the shell's `PWD`, since `getcwd` has already
 +        // followed any link) and walked from the outermost enclosing
-+        // repository root without following a link. A subdirectory an
-+        // earlier session's agent turned into a link is therefore refused,
-+        // never trusted (`ah_core::repository_isolation::check_launch_directory`).
++        // repository root without following a link out of it. A subdirectory
++        // an earlier session's agent turned into a link is therefore refused,
++        // never trusted, and so is a launch directory with no repository or
++        // workspace root above it
++        // (`ah_core::repository_isolation::check_launch_directory`).
          if let Some(cwd) = self.cwd.take() {
              self.cwd = Some(
 -                std::path::absolute(&cwd)
@@ -62,17 +66,18 @@ index 995cbfbe25..6bd920a916 100644
  
          let attached_branch = match self.branch.clone() {
 diff --git a/crates/ah-cli/src/sandbox.rs b/crates/ah-cli/src/sandbox.rs
-index 0f30b2d31a..e2822b3673 100644
+index 0f30b2d31a..33be3eacae 100644
 --- a/crates/ah-cli/src/sandbox.rs
 +++ b/crates/ah-cli/src/sandbox.rs
-@@ -1853,8 +1853,15 @@ impl SandboxRunArgs {
+@@ -1853,8 +1853,16 @@ impl SandboxRunArgs {
          // `dunce` resolves identically and drops the prefix whenever the
          // result is still a valid ordinary Win32 path; elsewhere it is
          // `std::fs::canonicalize`.
 +        // The launch directory as the user named it (`PWD`): `getcwd` has
 +        // already followed a link an earlier session's agent may have put in
 +        // the repository, and the workspace below is found from this path.
-+        // A launch directory such a link leads out of is refused
++        // A launch directory such a link leads out of is refused, and so is
++        // one with no repository or workspace root above it
 +        // (`ah_core::repository_isolation::check_launch_directory`).
 +        let named_launch_path = ah_proc_contain::task_root::logical_current_dir()
 +            .context("Failed to get current working directory")?;
@@ -82,7 +87,7 @@ index 0f30b2d31a..e2822b3673 100644
          )
          .context("Failed to resolve launch directory")?;
          // Snapshot the workspace; preserve the independent launch cwd.
-@@ -5157,7 +5164,20 @@ pub(crate) fn plan_sandbox_view_binding(
+@@ -5157,7 +5165,20 @@ pub(crate) fn plan_sandbox_view_binding(
  /// Git metadata outside that root is never added as another writable bind.
  #[cfg(target_os = "linux")]
  pub fn live_git_binds(working_dir: &Path, provider: Option<&SnapshotProviderKind>) -> Vec<PathBuf> {
@@ -105,7 +110,7 @@ index 0f30b2d31a..e2822b3673 100644
      if let Some(view) = crate::branch_context::inherited_branch_view() {
          if working_dir.starts_with(view.visible_path())
 diff --git a/crates/ah-core/src/repository_isolation.rs b/crates/ah-core/src/repository_isolation.rs
-index cc9b3bc13f..2279d3dad3 100644
+index cc9b3bc13f..bd21932a56 100644
 --- a/crates/ah-core/src/repository_isolation.rs
 +++ b/crates/ah-core/src/repository_isolation.rs
 @@ -95,22 +95,63 @@ pub fn usable_worktree(cwd: &Path) -> Result<Option<PathBuf>> {
@@ -137,26 +142,26 @@ index cc9b3bc13f..2279d3dad3 100644
 +/// or `ah_proc_contain::task_root::logical_current_dir`). It is made absolute
 +/// by its text (`logical_absolute`) and walked from the outermost workspace
 +/// or repository root above it, without following a link
-+/// (`ah_proc_contain::task_root::resolve_launch_task_root`). The caller works
-+/// in the returned path. A canonical path holds no link, so it passes
-+/// unchanged; this check refuses only what a named path shows.
++/// (`ah_proc_contain::task_root::resolve_launch_task_root`). On Linux a link
++/// that `openat2(RESOLVE_BENEATH)` shows stays inside that root is admitted.
++/// A launch directory with no workspace or repository root above it is
++/// refused: an agent can delete a repository's markers, and a missing marker
++/// must not mean that nothing needs checking. The caller works in the
++/// returned path. A canonical path holds no link, so it is never refused for
++/// one; this check refuses only what a named path shows.
 +///
 +/// # Errors
 +///
-+/// A link between that root and the launch directory (the error names it
-+/// and where it points), a component that is not a directory, or one that
-+/// cannot be examined.
++/// A link between that root and the launch directory that leaves the root
++/// (the error names it and where it points), no root above the launch
++/// directory, a component that is not a directory, or one that cannot be
++/// examined.
 +pub fn check_launch_directory(launch: &Path) -> Result<PathBuf> {
 +    use ah_proc_contain::task_root;
 +    let launch = task_root::logical_absolute(launch).context("resolve launch directory")?;
 +    let is_root =
 +        |dir: &Path| has_workspace_marker(dir) || fs::symlink_metadata(dir.join(".git")).is_ok();
-+    Ok(
-+        match task_root::resolve_launch_task_root(&launch, is_root)? {
-+            Some(task_root) => task_root.path().to_path_buf(),
-+            None => launch,
-+        },
-+    )
++    Ok(task_root::resolve_launch_task_root(&launch, is_root)?.path().to_path_buf())
 +}
 +
  /// Find an enclosing declared workspace, as repro/repo-tool lays it out.
@@ -197,7 +202,7 @@ index cc9b3bc13f..2279d3dad3 100644
          let repository = if let Some(worktree) = usable_worktree(&cwd)? {
              let git_dir = git_path(&cwd, &["rev-parse", "--absolute-git-dir"])?;
              let common_dir = git_path(
-@@ -725,6 +769,75 @@ mod tests {
+@@ -725,6 +769,95 @@ mod tests {
          assert!(isolation.relocate(&clone).is_err());
      }
  
@@ -264,6 +269,26 @@ index cc9b3bc13f..2279d3dad3 100644
 +            outside.display()
 +        );
 +
++        // No workspace or repository root above it: refused, not taken to
++        // mean that nothing needs checking.
++        for (what, outcome) in [
++            (
++                "check_launch_directory",
++                check_launch_directory(&outside).err(),
++            ),
++            ("workspace_root", workspace_root(&outside).err()),
++            ("discover", RepositoryIsolation::discover(&outside).err()),
++        ] {
++            let message = outcome.map(|error| format!("{error:#}"));
++            assert!(
++                message
++                    .as_deref()
++                    .is_some_and(|message| message.contains("no repository or workspace root")),
++                "{what} from {} (no root above it): {message:?}",
++                outside.display()
++            );
++        }
++
 +        let src = repo.join("src");
 +        assert_eq!(check_launch_directory(&src).unwrap(), src);
 +        assert_eq!(workspace_root(&src).unwrap(), repo);
@@ -274,7 +299,7 @@ index cc9b3bc13f..2279d3dad3 100644
      #[test]
      #[serial_test::parallel(env)]
 
-base-commit: fd6c5095123ac97d4a0976a8fd6df19b4952c417
+base-commit: bae55f3249e8100400fcc87a01d9105c74ab7204
 -- 
 2.43.0
 

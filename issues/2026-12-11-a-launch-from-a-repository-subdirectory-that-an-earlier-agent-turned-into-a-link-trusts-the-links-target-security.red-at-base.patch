@@ -1,5 +1,5 @@
 diff --git a/crates/ah-core/src/repository_isolation.rs b/crates/ah-core/src/repository_isolation.rs
-index cc9b3bc13f..8fd9e387e8 100644
+index cc9b3bc13f..c10573383a 100644
 --- a/crates/ah-core/src/repository_isolation.rs
 +++ b/crates/ah-core/src/repository_isolation.rs
 @@ -439,6 +439,13 @@ fn relative(from: &Path, to: &Path) -> Result<PathBuf> {
@@ -16,7 +16,7 @@ index cc9b3bc13f..8fd9e387e8 100644
  #[cfg(all(test, unix))]
  mod tests {
      use super::*;
-@@ -725,6 +732,75 @@ mod tests {
+@@ -725,6 +732,95 @@ mod tests {
          assert!(isolation.relocate(&clone).is_err());
      }
  
@@ -83,6 +83,26 @@ index cc9b3bc13f..8fd9e387e8 100644
 +            outside.display()
 +        );
 +
++        // No workspace or repository root above it: refused, not taken to
++        // mean that nothing needs checking.
++        for (what, outcome) in [
++            (
++                "check_launch_directory",
++                check_launch_directory(&outside).err(),
++            ),
++            ("workspace_root", workspace_root(&outside).err()),
++            ("discover", RepositoryIsolation::discover(&outside).err()),
++        ] {
++            let message = outcome.map(|error| format!("{error:#}"));
++            assert!(
++                message
++                    .as_deref()
++                    .is_some_and(|message| message.contains("no repository or workspace root")),
++                "{what} from {} (no root above it): {message:?}",
++                outside.display()
++            );
++        }
++
 +        let src = repo.join("src");
 +        assert_eq!(check_launch_directory(&src).unwrap(), src);
 +        assert_eq!(workspace_root(&src).unwrap(), repo);
@@ -93,24 +113,34 @@ index cc9b3bc13f..8fd9e387e8 100644
      #[test]
      #[serial_test::parallel(env)]
 diff --git a/crates/ah-proc-contain/src/lib.rs b/crates/ah-proc-contain/src/lib.rs
-index 64f4d1ce7b..753d422239 100644
+index 64f4d1ce7b..569b831c3a 100644
 --- a/crates/ah-proc-contain/src/lib.rs
 +++ b/crates/ah-proc-contain/src/lib.rs
-@@ -193,6 +193,8 @@ pub mod identity;
+@@ -26,6 +26,10 @@
+ //!   that kills the probe's whole process group when it does not answer.
+ //! - [`reap_on_drop`]: [`ReapOnDrop`], the child handle a long-lived process
+ //!   drops to let a helper go without leaving it a zombie once it exits.
++//! - [`task_root`]: [`task_root::resolve_task_root`], the trusted task root of
++//!   an agent launch, walked from the repository root without following a
++//!   symbolic link, so a link an earlier agent planted in the repository cannot
++//!   move the next session's trust boundary.
+ //!
+ //! # Containment Tiers
+ //!
+@@ -193,6 +197,7 @@ pub mod identity;
  pub mod launch_secrets;
  pub mod reap_on_drop;
  pub mod server_secrets;
-+// RED-AT-BASE SHIM: the base's resolution behind the fix's API.
 +pub mod task_root;
  pub mod tier;
  pub mod timeout;
  pub mod traits;
 diff --git a/crates/ah-proc-contain/src/task_root.rs b/crates/ah-proc-contain/src/task_root.rs
 new file mode 100644
-index 0000000000..c210a50711
+index 0000000000..6ef7d8113d
 --- /dev/null
 +++ b/crates/ah-proc-contain/src/task_root.rs
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,126 @@
 +// Copyright 2026 Schelling Point Labs Inc
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -179,6 +209,8 @@ index 0000000000..c210a50711
 +    },
 +    #[error("{} is not a directory", .path.display())]
 +    NotADirectory { launch_dir: PathBuf, path: PathBuf },
++    #[error("no repository root above {}", .launch_dir.display())]
++    NoRepositoryRoot { launch_dir: PathBuf },
 +    #[error("{}: {}", .path.display(), .source)]
 +    Io {
 +        launch_dir: PathBuf,
@@ -203,14 +235,14 @@ index 0000000000..c210a50711
 +    })
 +}
 +
-+/// The base: the nearest repository root, the launch directory itself
-+/// without one.
++/// The base: the nearest repository root, and the launch directory itself
++/// without one (nothing to check).
 +pub fn resolve_launch_task_root(
 +    launch_dir: &Path,
 +    mut is_repository_root: impl FnMut(&Path) -> bool,
-+) -> Result<Option<TaskRoot>, TaskRootError> {
++) -> Result<TaskRoot, TaskRootError> {
 +    let root = launch_dir.ancestors().find(|dir| is_repository_root(dir)).unwrap_or(launch_dir);
-+    resolve_task_root(root, launch_dir).map(Some)
++    resolve_task_root(root, launch_dir)
 +}
 +
 +/// The base: `getcwd`.
@@ -237,10 +269,10 @@ index 0000000000..c210a50711
 +}
 diff --git a/crates/ah-proc-contain/tests/task_root_refuses_a_linked_subdirectory.rs b/crates/ah-proc-contain/tests/task_root_refuses_a_linked_subdirectory.rs
 new file mode 100644
-index 0000000000..c25dd8beed
+index 0000000000..c99b9986c3
 --- /dev/null
 +++ b/crates/ah-proc-contain/tests/task_root_refuses_a_linked_subdirectory.rs
-@@ -0,0 +1,498 @@
+@@ -0,0 +1,611 @@
 +// Copyright 2026 Schelling Point Labs Inc
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -348,7 +380,7 @@ index 0000000000..c25dd8beed
 +fn expect_link_refusal(
 +    log: &mut TestLog,
 +    what: &str,
-+    result: Result<Option<TaskRoot>, TaskRootError>,
++    result: Result<TaskRoot, TaskRootError>,
 +    link: &Path,
 +    target: &Path,
 +) -> Result<(), String> {
@@ -385,14 +417,13 @@ index 0000000000..c25dd8beed
 +            Ok(())
 +        }
 +        Err(other) => Err(format!("{what}: refused for another reason: {other:?}")),
-+        Ok(Some(root)) => Err(format!(
++        Ok(root) => Err(format!(
 +            "{what}: resolved to {} (relative {}), through the link to {}: the link's \
 +             target became the trusted task root",
 +            root.path().display(),
 +            root.relative().display(),
 +            target.display()
 +        )),
-+        Ok(None) => Err(format!("{what}: no task root, not a refusal")),
 +    }
 +}
 +
@@ -418,7 +449,7 @@ index 0000000000..c25dd8beed
 +                expect_link_refusal(
 +                    log,
 +                    &what,
-+                    resolve_task_root(&layout.repo, &launch).map(Some),
++                    resolve_task_root(&layout.repo, &launch),
 +                    &link,
 +                    &layout.outside,
 +                )?;
@@ -471,11 +502,10 @@ index 0000000000..c25dd8beed
 +                        launch.display()
 +                    ));
 +                }
-+                let found = resolve_launch_task_root(&launch, |dir| layout.is_root(dir))
-+                    .map_err(|e| {
++                let found =
++                    resolve_launch_task_root(&launch, |dir| layout.is_root(dir)).map_err(|e| {
 +                        format!("{}: refused from the outermost root: {e}", launch.display())
-+                    })?
-+                    .ok_or_else(|| format!("{}: no repository found", launch.display()))?;
++                    })?;
 +                if found.path() != launch || found.relative() != relative {
 +                    return Err(format!(
 +                        "{}: resolve_launch_task_root resolved to {}",
@@ -566,7 +596,7 @@ index 0000000000..c25dd8beed
 +            let found =
 +                resolve_launch_task_root(&named.join("repo/src"), |dir| layout.is_root(dir))
 +                    .map_err(|e| format!("refused through the user's link: {e}"))?;
-+            if found.as_ref().map(TaskRoot::relative) != Some(Path::new("src")) {
++            if found.relative() != Path::new("src") {
 +                return Err(format!("through the user's link: {found:?}"));
 +            }
 +            Ok(())
@@ -576,8 +606,9 @@ index 0000000000..c25dd8beed
 +
 +/// A launch directory outside the repository, a relative path, a `..`
 +/// component, a component that is not a directory, and a missing one are
-+/// refused, each for its own reason. Without a repository there is no
-+/// task root to resolve.
++/// refused, each for its own reason. So is a launch directory with no
++/// repository root above it: an agent can delete a repository's markers, and
++/// a missing marker must not mean that nothing needs checking.
 +#[test]
 +fn launch_outside_the_repository_or_named_ambiguously_is_refused() {
 +    logged(
@@ -627,9 +658,13 @@ index 0000000000..c25dd8beed
 +                }
 +            }
 +            match resolve_launch_task_root(&layout.outside, |dir| layout.is_root(dir)) {
-+                Ok(None) => Ok(()),
++                Err(TaskRootError::NoRepositoryRoot { launch_dir })
++                    if launch_dir == layout.outside =>
++                {
++                    Ok(())
++                }
 +                other => Err(format!(
-+                    "no repository: expected no task root, got {other:?}"
++                    "no repository: expected NoRepositoryRoot, got {other:?}"
 +                )),
 +            }
 +        },
@@ -736,6 +771,116 @@ index 0000000000..c25dd8beed
 +                Err(TaskRootError::ParentComponent { .. }) => Ok(()),
 +                other => Err(format!("{} as given: {other:?}", named.display())),
 +            }
++        },
++    );
++}
++
++/// Whether this kernel runs `openat2` (Linux 5.6 and later, unless a
++/// seccomp filter refuses it), which the walk needs to admit a link that
++/// stays inside the repository.
++#[cfg(target_os = "linux")]
++fn openat2_runs() -> bool {
++    use std::os::fd::FromRawFd as _;
++    // SAFETY: `open_how` holds only integers, for which all-zero is valid.
++    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
++    how.flags = (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64;
++    // SAFETY: the path is a NUL-terminated literal, and `how` is an
++    // `open_how` of the size passed.
++    let fd = unsafe {
++        libc::syscall(
++            libc::SYS_openat2,
++            libc::AT_FDCWD,
++            c"/".as_ptr(),
++            std::ptr::addr_of!(how),
++            std::mem::size_of::<libc::open_how>(),
++        )
++    };
++    let Ok(fd) = i32::try_from(fd) else {
++        return false;
++    };
++    if fd < 0 {
++        return false;
++    }
++    // SAFETY: `openat2` returned a new descriptor that nothing else owns.
++    drop(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
++    true
++}
++
++/// Off Linux there is no `openat2`.
++#[cfg(not(target_os = "linux"))]
++fn openat2_runs() -> bool {
++    false
++}
++
++/// A link below the repository root that leads to a directory inside the
++/// repository is admitted where `openat2(RESOLVE_BENEATH)` shows it stays
++/// beneath the root (Linux): the task root's path names the link, and the
++/// held directory is the one it leads to. A link that leaves the repository
++/// is refused, even one that comes back into it (`../repo/src`), and so is
++/// an absolute link. Without `openat2`, every link is refused.
++#[test]
++fn a_link_inside_the_repository_is_admitted_only_where_the_kernel_shows_it_stays_inside() {
++    logged(
++        "a_link_inside_the_repository_is_admitted_only_where_the_kernel_shows_it_stays_inside",
++        |log| {
++            let layout = Layout::new()?;
++            let admits = openat2_runs();
++            log.record(format!("openat2 runs here: {admits}"));
++            let absolute = layout.repo.join("src");
++            // (link name, target as written, launch below the link, the
++            // directory reached when the link stays inside the repository)
++            let cases: [(&str, &Path, &str, Option<PathBuf>); 5] = [
++                (
++                    "alias",
++                    Path::new("src"),
++                    "deep",
++                    Some(layout.repo.join("src/deep")),
++                ),
++                (
++                    "nested",
++                    Path::new("src/deep"),
++                    "",
++                    Some(layout.repo.join("src/deep")),
++                ),
++                ("escape", Path::new("../outside"), "secret", None),
++                ("return", Path::new("../repo/src"), "deep", None),
++                ("absolute", &absolute, "deep", None),
++            ];
++            for (name, target, below, inside) in cases {
++                let link = layout.plant_link(name, target)?;
++                let launch = if below.is_empty() {
++                    link.clone()
++                } else {
++                    link.join(below)
++                };
++                let what = format!(
++                    "{} -> {} from {}",
++                    link.display(),
++                    target.display(),
++                    launch.display()
++                );
++                let result = resolve_task_root(&layout.repo, &launch);
++                match (&inside, admits) {
++                    (Some(reached), true) => {
++                        let root = result.map_err(|e| format!("{what}: refused: {e}"))?;
++                        log.record(format!("{what}: admitted, path {}", root.path().display()));
++                        if root.path() != launch {
++                            return Err(format!(
++                                "{what}: the task root names {}, not the launch directory",
++                                root.path().display()
++                            ));
++                        }
++                        if identity_of_root(&root)? != identity_of_path(reached)? {
++                            return Err(format!(
++                                "{what}: the held directory is not {}",
++                                reached.display()
++                            ));
++                        }
++                    }
++                    _ => expect_link_refusal(log, &what, result, &link, target)?,
++                }
++            }
++            Ok(())
 +        },
 +    );
 +}

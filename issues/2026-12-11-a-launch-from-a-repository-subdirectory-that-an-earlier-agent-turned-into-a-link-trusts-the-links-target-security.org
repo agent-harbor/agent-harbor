@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (ah-proc-contain half fixed on branch =claude/agent-symlink-trust-boundary-j85dsu=, not landed; the ah-core and ah-cli callers are the fleet half beside this file)
+  :status: open (the leaf half is on branch =claude/agent-symlink-trust-boundary-j85dsu=, not landed; nothing calls it until the fleet half beside this file lands)
   :recorded: 2026-12-11
   :observed_in: agent-harbor @ 28c1ddc24d
   :area: crates/ah-core/src/repository_isolation.rs, crates/ah-cli/src/agent/start.rs, crates/ah-cli/src/sandbox.rs, crates/ah-proc-contain/src/task_root.rs
@@ -10,7 +10,7 @@
   :class: security
   :severity: high
   :source: the #579 family (audit-mgr numbers it), handed to a cloud session by the campaign manager; reproduced there by the tests below
-  :fix: commits 728beefa6d and fd6c509512 on branch =claude/agent-symlink-trust-boundary-j85dsu= (ah-proc-contain); the fleet half, this file's =.fleet-half.patch=
+  :fix: commits 728beefa6d, fd6c509512 and bae55f3249 on branch =claude/agent-symlink-trust-boundary-j85dsu= (ah-proc-contain); the fleet half, this file's =.fleet-half.patch=
   :END:
 
 * Observed
@@ -102,13 +102,14 @@
     (=dunce::canonicalize(current_dir())=; =live_git_binds=).
   - The tests of
     =crates/ah-proc-contain/tests/task_root_refuses_a_linked_subdirectory.rs=
-    (fd6c509512), run at the base 28c1ddc24d with
+    (bae55f3249), run at the base 28c1ddc24d with
     [[file:2026-12-11-a-launch-from-a-repository-subdirectory-that-an-earlier-agent-turned-into-a-link-trusts-the-links-target-security.red-at-base.patch]]
     applied. The patch adds to the base the =task_root= API the tests call,
     built from what the base does: the launch directory as given, opened by
     its path; the nearest repository root; =getcwd= for the launch directory;
-    =std::path::absolute= for =--cwd=. Five of the seven tests fail, for the
-    reasons under Confirmation.
+    =std::path::absolute= for =--cwd=; every link followed; and the launch
+    directory itself when no root is known. Six of the eight tests fail, for
+    the reasons under Confirmation.
   - The fleet half's test, run at the base with the same patch. The patch
     adds the test to =repository_isolation='s tests, and a stand-in for
     =check_launch_directory= that returns its path unchecked (the base
@@ -119,24 +120,30 @@
 
 * Suggested direction
 
-  Resolve the task root from the repository root with no link followed, and
-  refuse one that leaves the repository through a link. The fix is in two
-  halves:
+  Resolve the task root from the repository root, follow no link out of
+  it, and refuse a launch it cannot check. The fix is in two halves:
 
   - *Leaf* (this branch, =ah-proc-contain=, which ah-core and ah-cli already
     depend on): =ah_proc_contain::task_root=.
     - =resolve_task_root(repo_root, launch_dir)= opens the repository root by
       its path, then examines each component below it with
       =fstatat(AT_SYMLINK_NOFOLLOW)= and opens it with
-      =openat(O_NOFOLLOW | O_DIRECTORY)= from the directory before. It
-      refuses a link (=TaskRootError::ThroughALink=, which names the link,
-      where it points and the repository), a relative path, a =..=
-      component, a launch directory outside the repository, and a component
-      that is not a directory. The returned =TaskRoot= holds the reached
-      directory open.
+      =openat(O_NOFOLLOW | O_DIRECTORY)= from the directory before. A link
+      is followed only by Linux's =openat2= with =RESOLVE_BENEATH= and
+      =RESOLVE_NO_MAGICLINKS=, from the root's descriptor: it admits a link
+      that stays inside the repository and fails (=EXDEV=) for one that
+      leaves it. Without =openat2= every link is refused
+      (=TaskRootError::ThroughALink=, which names the link, where it points
+      and the repository). So are a relative path, a =..= component, a
+      launch directory outside the repository, and a component that is not
+      a directory. The returned =TaskRoot= holds the reached directory open.
     - =resolve_launch_task_root(launch_dir, is_repository_root)= walks from
       the *outermost* enclosing root. A link to a directory with its own
-      =.git= would otherwise pose as the nearest repository root.
+      =.git= would otherwise pose as the nearest repository root. With no
+      root above the launch directory it refuses
+      (=TaskRootError::NoRepositoryRoot=): an agent can delete a
+      repository's markers, and a missing marker must not mean that nothing
+      needs checking.
     - =logical_current_dir()= recovers the launch directory as the user
       named it from =PWD= (POSIX =pwd -L=), because =getcwd= hides the link.
     - =logical_absolute= makes a named path absolute by its text, as =cd=
@@ -148,6 +155,8 @@
     from here: it is crate-private to =ah-agents=, which sits above
     =ah-proc-contain=, and it has not landed.
   - *Fleet* (ah-core, ah-cli): the call sites, under "FLEET half" below.
+    Until they land, nothing in production calls the leaf, and the defect
+    stays open.
 
 * Related
 
@@ -162,20 +171,25 @@
 
 * FLEET half
 
-  The resolution lives in ah-core (=repository_isolation=) and ah-cli
-  (=agent start=, =sandbox=), which this session may not change or build
-  (ah-cli). The change is the patch
+  The launch path resolves the task root in ah-core (=repository_isolation=)
+  and ah-cli (=agent start=, =sandbox=). This task keeps every crate but
+  =ah-proc-contain= out of scope, and =ah-cli= may not be built here, so the
+  wiring is the patch
   [[file:2026-12-11-a-launch-from-a-repository-subdirectory-that-an-earlier-agent-turned-into-a-link-trusts-the-links-target-security.fleet-half.patch]]
-  (=git am= on top of fd6c509512; one commit):
+  (=git am= on top of bae55f3249; one commit). Until it lands, nothing in
+  production calls the leaf, and the hole stays open.
 
   - =crates/ah-core/src/repository_isolation.rs=: the workspace markers move
     into =has_workspace_marker=. New =check_launch_directory(launch)=: makes
     =launch= absolute by its text (=task_root::logical_absolute=), walks it
     with =task_root::resolve_launch_task_root= from the outermost directory
     that holds a workspace marker or a =.git= entry, and returns the path to
-    work in. =workspace_root= and =RepositoryIsolation::discover= call it
-    before =fs::canonicalize=. A canonical path holds no link, so callers
-    that pass one are unaffected; only a named path can be refused.
+    work in. It refuses a link out of that root, and a launch directory
+    with no root above it. =workspace_root= and
+    =RepositoryIsolation::discover= call it before =fs::canonicalize=, so
+    they refuse the same, and no longer fall back to a directory outside
+    any repository. A canonical path holds no link, so it is never refused
+    for one.
   - =crates/ah-cli/src/agent/start.rs= (=run_launch=, where =--cwd= is
     already made absolute once): =--cwd= goes through
     =check_launch_directory=, and the checked path becomes =self.cwd=.
@@ -187,62 +201,72 @@
     for a refused one, instead of falling back to binding it (the link's
     target).
   - Other callers of =workspace_root= and =discover= now refuse a named path
-    through such a link as well: =ah branch create='s source directory
-    (=rest_branch_cmd.rs=) and =ah agent workspace='s repository path
-    (=agent/workspace.rs=). Each passes the path it was given, and a
-    snapshot boundary found from a link's target would be the same defect.
-    Callers that pass a canonical path (=branch_context.rs=, =review=) are
-    unchanged.
+    through such a link, or outside any repository, as well: =ah branch
+    create='s source directory (=rest_branch_cmd.rs=) and =ah agent
+    workspace='s repository path (=agent/workspace.rs=). Callers that pass a
+    canonical path (=branch_context.rs=, =review=) are refused only outside
+    any repository.
   - Regression test, in =repository_isolation='s tests:
     =a_launch_through_a_subdirectory_linked_out_of_the_repository_is_refused=.
     A repository whose =sub= links to a directory outside it is refused by
     =check_launch_directory=, =workspace_root= and =discover=, from =sub=
-    and from below it, with the link named. A plain =src= still resolves.
+    and from below it, with the link named. So is the outside directory
+    itself, which has no root above it. A plain =src= still resolves. The
+    test goes red without the wiring: at the base, and under FM1 to FM3
+    (Confirmation).
 
   To run on the fleet: =just test-rust-package-focused ah-core a_launch_through_a_subdirectory_linked_out_of_the_repository_is_refused=,
   =just test-rust-package ah-core=, a build of =ah-cli= with its
   =sandbox_repository_boundary= tests, and the pre-commit and pre-push hooks.
+  =ah-cli= was not built here.
 
-  Run here, on the patch's commit (=62e6792b55= in this session, on top of
-  fd6c509512): =cargo test -p ah-core --lib repository_isolation= passes
-  all nine tests of the module, the new one included (Confirmation).
-  =ah-cli= was not built.
+  Follow-ups, in order (owner decisions of 2026-12-11):
+
+  1. *Blocking.* Act on the held directory (=TaskRoot::directory=) instead
+     of its path: the agent's working directory (=fchdir= in the child),
+     the Extensions written under the task root (=openat= from it), and the
+     sandbox's workspace bind. The patch still checks a path and then uses
+     it by name, which a link swapped in between can redirect. That is more
+     than a small change to =ah-cli='s launch, so it is not in the patch.
+  2. Audit the REST server's and the TUI's task-creation paths. They start
+     =ah agent start= without =--cwd= and without a =PWD= that names the
+     launch directory, so the check sees =getcwd='s resolved path and has
+     nothing to refuse. They should pass the directory as the user named
+     it. Not changed here.
+  3. Record the repository root at the first launch, so that a later
+     launch can still be checked after an agent deletes the markers (today
+     that launch is refused).
+  4. On Linux, walk with =O_PATH | O_NOFOLLOW= plus
+     =fstatat(AT_SYMLINK_NOFOLLOW)=, which needs no read permission, so a
+     directory the user can enter but not list is walked instead of
+     refused. It fails closed today, which the owner accepted.
 
 * Left open
 
-  - A launcher that starts =ah agent start= without =--cwd=, and without a
-    =PWD= that names its directory (the REST server, the TUI, a script that
-    changes directory itself), hands over =getcwd='s resolved path. No link
-    can be seen in that path, so the walk passes it. Such launchers should
-    pass the directory as the user named it. The REST server's task
-    creation path was not audited here.
-  - The outermost root is a choice. A user whose home directory is itself a
-    Git worktree (=~/.git=) has every link below =~= refused, a project
-    link such as =~/proj -> /data/proj= included. Launching from the link's
-    target works. The nearest root would let a link to a directory with its
-    own =.git= through (the test
-    =link_to_a_directory_with_its_own_repository_is_refused_from_the_outermost_root=).
-  - A link that stays inside the repository is refused too: the walk does
-    not resolve where a link leads. On Linux, =openat2(RESOLVE_BENEATH)=
-    could admit it; other platforms would need their own mechanism.
-  - An agent can remove the repository's own markers (=.git=, a workspace
-    marker) from the tree it writes. A directory without markers is no
-    repository, so nothing above a planted link is then known to be inside
-    one.
-  - The fleet half works in the checked *path*. =TaskRoot= holds the reached
-    directory open, but no caller uses the descriptor yet, so a link swapped
-    in between the check and the use (only possible while another session
-    writes the same tree) is caught only by the Linux sandbox's own
-    pinning, which pins the canonical form at that moment.
+  - Q-2309-1, in the owner's decision window: the walk starts from the
+    *outermost* root, so a user whose home directory is itself a Git
+    worktree (=~/.git=) has every link below =~= refused. Until the owner
+    decides, it keeps refusing (fail closed). The two options:
+    - A, the outermost root (today). Every link between =~= and the launch
+      directory is refused, the user's own included
+      (=~/proj -> /data/proj=); launching from the link's target works. A
+      link planted below a repository, to a directory with its own =.git=,
+      cannot pose as the root (the test
+      =link_to_a_directory_with_its_own_repository_is_refused_from_the_outermost_root=).
+    - B, the home directory is never a root. =$HOME= and its ancestors are
+      left out of the candidates, so the walk starts at the outermost root
+      below =$HOME=, and links between =~= and that root are followed as
+      the user's own. A link planted below that root is still refused.
+      What it gives up: a session whose writable workspace is =~= itself (a
+      launch from =~= with =~/.git=) can plant a link anywhere below =~=,
+      and a later launch would follow it.
+  - Off Linux, and on Linux before 5.6, a link that stays inside the
+    repository is still refused (no =openat2=). On Linux, an absolute link
+    and one that leaves the repository to come back (=../repo/src=) are
+    refused too: =RESOLVE_BENEATH= stops them on the way out.
   - The =O_NOFOLLOW= on the open that follows =fstatat= closes a race that no
     test drives (it would need a hook between the two calls). Mutation M1
     removes both checks together.
-  - The walk opens each directory =O_RDONLY=, which needs read permission. A
-    directory below the repository root that the user may enter but not
-    list (search permission without read) is refused with the open's error,
-    not walked: the walk fails closed.
-    Linux's =O_PATH= would admit it, but the held descriptor could then not
-    list the directory.
   - Off Unix the walk examines each component with =symlink_metadata= and
     holds nothing open. It was neither compiled nor run here (Linux only).
 
@@ -254,11 +278,50 @@
   =timeout= command, and each result is tied to the commit or tree it ran
   at.
 
+  - The rework, at bae55f3249 (=openat2= admission, =NoRepositoryRoot=):
+    - =timeout 1800 cargo test -p ah-proc-contain --test task_root_refuses_a_linked_subdirectory --no-fail-fast=
+      exited 0, with 8 passed (11 s, build included). The new test's log
+      shows that =openat2= runs here: =alias= and =nested= were admitted
+      with the reached directory held, and =escape=, =return= and
+      =absolute= were refused.
+    - Mutations, each run once with that command and then reverted. Each
+      exited 101 (2 to 3 s). M5, no root means nothing to check: 1 failed,
+      =launch_outside_the_repository_or_named_ambiguously_is_refused=. M6,
+      =openat2= without =RESOLVE_BENEATH=: 3 failed, the new test, the main
+      test and the own-=.git= test. M7, every link refused: 1 failed, the
+      new test. M1, follow links again: the same 3 as M6.
+    - =timeout 3000 cargo test -p ah-proc-contain --no-fail-fast= exited
+      101 (27 s), with the base's 14 failures and no other (the failing sets
+      diff empty). =cargo fmt --check -p ah-proc-contain= exited 0, and
+      =cargo clippy -p ah-proc-contain -- -D warnings= exited 0 (2 s; 6 s
+      with =--all-targets=).
+    - Red at the base: the leaf command at 28c1ddc24d with the red-at-base
+      patch applied (tree 032c1394e8) exited 101 (2 s), with 2 passed and
+      6 failed. The new test fails at =escape=: "resolved to …/repo/escape/secret
+      (relative escape/secret), through the link to ../outside: the link's
+      target became the trusted task root". The base follows every link, so
+      =alias= and =nested= pass there. The other five failures are those
+      listed below for the earlier version. The no-root case was not
+      reached: that test fails earlier, on =outside=. The two controls
+      passed.
+    - The fleet half at 0663b187be, the patch's commit on bae55f3249:
+      =timeout 3000 cargo test -p ah-core --lib repository_isolation=
+      exited 0, with 9 passed (119 s). FM3, =check_launch_directory= falls
+      back to the launch directory when no root is known: exit 101 (26 s),
+      "check_launch_directory from …/outside (no root above it): None".
+      Red at the base: the same command, limited to the test, at
+      28c1ddc24d with the red-at-base patch (tree 032c1394e8) exited 101
+      (82 s), with the message under Observed. Lint:
+      =timeout 1800 cargo clippy -p ah-core --all-targets --no-deps -- -D warnings=
+      exited 101 (87 s) on the same four lints as below, none in
+      =repository_isolation.rs=.
+    The runs below are from before the rework, at 728beefa6d and
+    fd6c509512, and their red-at-base used the patch's earlier version.
   - Green at the fix: =timeout 1800 cargo test -p ah-proc-contain --test task_root_refuses_a_linked_subdirectory --no-fail-fast=
     exited 0 at fd6c509512, with 7 passed (2 s). At 728beefa6d, before
     =logical_absolute= and its test, 6 passed (3 s).
   - Red at the base: the same command at 28c1ddc24d with the red-at-base
-    patch applied (tree da4951d7ab) exited 101, with 2 passed and 5 failed
+    patch's earlier version applied (tree da4951d7ab) exited 101, with 2 passed and 5 failed
     (2 s). An earlier run on the patch's =ah-proc-contain= part alone (tree
     5d98c964fc) had the same result. The failures:
     - =launch_from_inside_a_subdirectory_linked_out_of_the_repository_is_refused=:
@@ -324,7 +387,7 @@
       at the patch's commit 62e6792b55 exited 0, with all 9 tests of the
       module passing (34 s).
     - Red at the base: =timeout 3000 cargo test -p ah-core --lib repository_isolation::tests::a_launch_through_a_subdirectory_linked_out_of_the_repository_is_refused=
-      at 28c1ddc24d with the red-at-base patch applied (tree da4951d7ab)
+      at 28c1ddc24d with the red-at-base patch's earlier version applied (tree da4951d7ab)
       exited 101 (87 s), with the message under Observed.
     - Falsifying mutations in =crates/ah-core/src/repository_isolation.rs=,
       each run once at 62e6792b55 with the same command and then reverted.
