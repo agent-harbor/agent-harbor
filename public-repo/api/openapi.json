@@ -17654,6 +17654,17 @@
             ],
             "description": "The request the agent parked under, when it named one: the feedback\nrequest an answer to the item resolves (not an LLM request id). A\nManager's scheduler on another server reads it, and so this and the\ntwo fields below (`specs/Inbox-Prioritization.md` § \"A fleet's inbox\nthrough the local daemon\")."
           },
+          "rotation": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxLoginRotation",
+                "description": "The credential rotation of an [`InboxItemKind::LoginExpired`] item\n(`specs/Session-Activity-States.md` § An expired login)."
+              }
+            ]
+          },
           "security": {
             "oneOf": [
               {
@@ -17671,6 +17682,13 @@
               "null"
             ],
             "description": "The connected server the item lives on, on a daemon that merges its\nfleet's inboxes into its own (the `[servers.<name>]` name); absent for\nthe daemon's own items. The pair (`server`, `id`) identifies an item."
+          },
+          "serverOrigin": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The base URL of the connected server the item lives on, alongside\n`server`: the catalog entry's `url` with any path prefix, and no\nuserinfo, query, fragment or trailing `/`. A client opens an item with\nno `session` under it (an `unreviewed_note` at\n`<serverOrigin>/notes?note=<id>`). Absent for the daemon's own items\n(`specs/REST-Service/API.md` § Inbox; approved 2026-12-10)."
           },
           "session": {
             "oneOf": [
@@ -17703,6 +17721,40 @@
           "call_verdict",
           "unreviewed_note"
         ]
+      },
+      "InboxLoginRotation": {
+        "type": "object",
+        "description": "The credential rotation of an [`InboxItemKind::LoginExpired`] item\n(`specs/Session-Activity-States.md` § An expired login): what rotation did\nabout the session's expired login, and what it leaves to the operator.",
+        "required": [
+          "outcome"
+        ],
+        "properties": {
+          "actions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What the operator can do besides completing the login request:\n`send_login` (send `/login` to the agent, whose sign-in then waits as\na `login` prompt)."
+          },
+          "loginRequestId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The login request rotation raised to renew the session's login\n(`GET /api/v1/login-requests/{id}`), for `login_requested`."
+          },
+          "outcome": {
+            "type": "string",
+            "description": "`rotating` while rotation runs; `login_requested` once it could not\nswitch the account and raised a login request to renew the login\n([`InboxLoginRotation::login_request_id`]), whose completion resumes\nthe session; `needs_operator` when it could do neither. A rotation\nthat switched the account, or whose login request completed, resumes\nthe session, whose wait then leaves the inbox."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why rotation left the item to the operator: `holder_unreachable` (no\nremote proxy of the organization serves the session, such as the\nagent's own login behind this host's local proxy), `no_alternate`,\n`pinned` (the session was launched with a named account), or the\nswitch's other failure codes."
+          }
+        }
       },
       "InboxManagerComposing": {
         "type": "object",
