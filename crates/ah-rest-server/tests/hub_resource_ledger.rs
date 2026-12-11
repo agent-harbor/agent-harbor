@@ -151,17 +151,45 @@ async fn delete_branch(state: &AppState, id: &str) -> bool {
     .is_ok()
 }
 
+/// A fixed test key: no test reaches the OS credential store.
+fn daemon_key() -> ah_local_db::SymmetricKey {
+    ah_local_db::SymmetricKey::from_bytes([0x6b; 32])
+}
+
+/// The host's `daemon.sqlite` as the daemon makes it before it builds its REST
+/// server (`key_daemon_database` in the daemon's runtime, SDS3): created
+/// encrypted under the daemon key, and the key installed for every later open
+/// of the file in this process.
+async fn encrypted_host_ledger(path: &Path, install: bool) -> Database {
+    let (ledger, keying) =
+        Database::open_daemon_database(path, &ah_local_db::PoolConfig::default(), daemon_key())
+            .await
+            .expect("the daemon's keyed open");
+    assert!(
+        matches!(keying, ah_local_db::DaemonDatabaseKeying::Keyed),
+        "a new daemon.sqlite is created encrypted"
+    );
+    let header = std::fs::read(path).expect("read the host file");
+    assert!(
+        !header.starts_with(b"SQLite format 3"),
+        "the host file is SQLCipher, not plaintext"
+    );
+    if install {
+        ah_local_db::daemon_db_key::install_daemon_database_key(path, daemon_key());
+    }
+    ledger
+}
+
 /// Every writer path on a hub lands in the host's ledger, the reconciler's,
-/// and PostgreSQL's `resource_intents` stays empty.
+/// and PostgreSQL's `resource_intents` stays empty. The host file is
+/// encrypted, as on a real hub.
 #[tokio::test]
 #[serial_test::serial(env)]
 async fn on_a_postgres_hub_every_intent_writer_uses_the_host_ledger() {
     let url = fresh_hub().await;
     let dir = tempfile::tempdir().expect("state directory");
     let ledger_path = dir.path().join("daemon.sqlite");
-    let ledger = Database::open_sqlite_path(&ledger_path, &ah_local_db::PoolConfig::default())
-        .await
-        .expect("the host's ledger");
+    let ledger = encrypted_host_ledger(&ledger_path, true).await;
     let state = hub_state(&url, dir.path(), Some(&ledger_path)).await;
 
     // The session snapshot intent route.
@@ -316,5 +344,30 @@ async fn a_hosted_postgres_servers_ledger_stays_its_postgres_database() {
         intents_in_postgres(&url).await,
         1,
         "the hosted intent is in PostgreSQL"
+    );
+}
+
+/// The REST server's ledger open depends on the key the daemon installs before
+/// it builds the server: an encrypted host file with no key installed fails
+/// the server's construction rather than being read or written unkeyed.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn an_encrypted_host_ledger_without_the_daemon_key_fails_the_server() {
+    let url = fresh_hub().await;
+    let dir = tempfile::tempdir().expect("state directory");
+    let ledger_path = dir.path().join("daemon.sqlite");
+    drop(encrypted_host_ledger(&ledger_path, false).await);
+    let mut config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("bind addr"),
+        recordings_dir: Some(dir.path().join("recordings")),
+        ..ServerConfig::default()
+    }
+    .with_single_owner_postgres(&url)
+    .expect("single-owner PostgreSQL configuration");
+    config.host_resource_ledger = Some(ledger_path.clone());
+    let built = DefaultServerDependencies::new_read_only_single_owner_postgres(config).await;
+    assert!(
+        built.is_err(),
+        "an encrypted host ledger is never opened without its key"
     );
 }

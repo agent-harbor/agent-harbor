@@ -50,8 +50,10 @@ pub async fn open(
 pub fn require(state: &AppState) -> Result<&Database, ServerError> {
     state.resource_ledger.as_deref().ok_or_else(|| {
         ServerError::Internal(
-            "this hub's REST server was given no host resource ledger (the daemon's file), and \
-             a resource intent is never recorded in the hub's PostgreSQL database"
+            "configuration error of this hub: its REST server runs in single-owner PostgreSQL \
+             mode but was given no host resource ledger (the daemon's daemon.sqlite, \
+             ServerConfig::host_resource_ledger), and a resource intent is never recorded in \
+             the hub's PostgreSQL database"
                 .to_string(),
         )
     })
