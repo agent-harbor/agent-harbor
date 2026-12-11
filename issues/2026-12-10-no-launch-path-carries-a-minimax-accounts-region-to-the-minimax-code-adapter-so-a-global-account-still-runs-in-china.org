@@ -56,7 +56,9 @@
      export =AH_MINIMAX_REGION= from the account's =region= companion, and
      add it to the MiniMax Code forward list in =agent_launchers.rs= and to
      =launcher_env.rs=. The adapter already reads it, so no launch builder
-     changes.
+     changes. Set it after every caller-supplied environment entry (or drop
+     caller-supplied ones): the adapter's =for_launch= takes the last
+     =AH_MINIMAX_REGION= in =env_vars=.
   2. Alternative: a typed field on =AgentLaunchConfig= (for example
      =minimax_region=) set by the launch builders. It is checked at compile
      time, but means changing the roughly 40 places that build an
@@ -77,10 +79,13 @@
 
 * Confirmation
 
-  The regression test the fix owes projects a MiniMax account sealed with
-  =region=cn= into a MiniMax Code launch and asserts that the prepared
-  =mcode= command carries =MAVIS_REGION=cn=. Today it carries =en=. The
-  control is an account with no =region=, which carries =en= before and after.
+  Today no launch names the account's region, so the adapter fails closed
+  and every prepared =mcode= command carries no =MAVIS_REGION= (=mcode= then
+  means China), whatever the account's region. The regression test the fix
+  owes projects MiniMax accounts into MiniMax Code launches and asserts
+  =MAVIS_REGION=en= for an account sealed with =region=global= and for one
+  with no =region= companion, and =MAVIS_REGION=cn= for one sealed with
+  =region=cn=.
 
 * Related
 
