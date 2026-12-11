@@ -545,6 +545,18 @@ mod tests {
         assert_eq!(values.platform_token.as_deref(), Some("t"));
     }
 
+    /// A child that asks late, after the serving thread has looked for it and
+    /// found nobody several times, is still served: the recorder waits for its
+    /// child for as long as `SERVE_TIMEOUT`, not for one look.
+    #[test]
+    fn a_child_that_asks_late_is_still_served() {
+        let path = serve_once(both()).unwrap();
+        // The serving thread looks every 20 ms; this is ten looks.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let values = unix::read_socket(&path).expect("served to a child that asked late");
+        assert_eq!(values.vault_passphrase.as_deref(), Some("p"));
+    }
+
     #[test]
     fn the_debug_form_says_nothing_of_the_values() {
         let shown = format!("{:?}", both());
@@ -552,5 +564,131 @@ mod tests {
             !shown.contains("\"p\"") && !shown.contains("\"t\""),
             "{shown}"
         );
+    }
+
+    /// The `Debug` form does say which values are present, and the names of
+    /// the shield's variables, so a log line shows what a launch was handed.
+    #[test]
+    fn the_debug_form_names_what_is_present() {
+        let shown = format!("{:?}", both());
+        assert!(
+            shown.contains("vault_passphrase: true") && shown.contains("platform_token: true"),
+            "{shown}"
+        );
+        assert!(shown.contains("\"AH_SHIELD_SECRET\""), "{shown}");
+        assert!(!shown.contains("s2"), "a shield value: {shown}");
+        let nothing = format!("{:?}", LaunchSecrets::default());
+        assert!(
+            nothing.contains("vault_passphrase: false")
+                && nothing.contains("platform_token: false")
+                && nothing.contains("shield: []"),
+            "{nothing}"
+        );
+    }
+
+    /// Each value alone is something to hand over: only values holding none
+    /// of the three are empty.
+    #[test]
+    fn any_one_value_is_something_to_hand_over() {
+        assert!(LaunchSecrets::default().is_empty());
+        let one_each = [
+            LaunchSecrets {
+                vault_passphrase: Some("p".into()),
+                ..LaunchSecrets::default()
+            },
+            LaunchSecrets {
+                platform_token: Some("t".into()),
+                ..LaunchSecrets::default()
+            },
+            LaunchSecrets {
+                shield: vec![("AH_SHIELD_SECRET".into(), "s".into())],
+                ..LaunchSecrets::default()
+            },
+        ];
+        for values in one_each {
+            assert!(!values.is_empty(), "{values:?}");
+        }
+    }
+
+    /// A payload of exactly the limit is handed over intact, read through the
+    /// descriptor as a launch inherits it (close-on-exec cleared, as
+    /// [`attach_descriptor`] leaves it in the child); one byte more is refused
+    /// before anything is written.
+    #[test]
+    fn a_payload_of_exactly_the_limit_is_handed_over_and_one_byte_more_is_refused() {
+        use std::os::fd::IntoRawFd;
+        let with_passphrase_of = |length: usize| LaunchSecrets {
+            vault_passphrase: Some("p".repeat(length)),
+            ..LaunchSecrets::default()
+        };
+        let overhead = serde_json::to_vec(&with_passphrase_of(0)).unwrap().len();
+        let at_limit = with_passphrase_of(MAX_PAYLOAD_BYTES - overhead);
+        assert_eq!(
+            serde_json::to_vec(&at_limit).unwrap().len(),
+            MAX_PAYLOAD_BYTES,
+            "the payload is exactly the limit"
+        );
+        let fd = open_descriptor(&at_limit)
+            .expect("a payload of exactly the limit")
+            .into_raw_fd();
+        // SAFETY: `fd` is the open read end this test now owns; clearing its
+        // close-on-exec flag is what the launch's `pre_exec` does.
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) }, 0);
+        // `read_descriptor` takes the descriptor over and closes it.
+        let received = unix::read_descriptor(&fd.to_string()).expect("the inherited pipe is read");
+        assert_eq!(received.vault_passphrase, at_limit.vault_passphrase);
+
+        let refused = open_descriptor(&with_passphrase_of(MAX_PAYLOAD_BYTES - overhead + 1))
+            .expect_err("one byte over the limit");
+        assert_eq!(
+            refused.kind(),
+            std::io::ErrorKind::InvalidInput,
+            "{refused}"
+        );
+    }
+
+    /// The server holds something worth asking about as soon as it holds any
+    /// one value a launch can need: the passphrase, the token or one of the
+    /// shield's variables.
+    #[test]
+    #[serial_test::serial]
+    fn any_one_value_the_server_holds_is_worth_asking_about() {
+        for name in [
+            "AH_VAULT_PASSPHRASE",
+            "AH_PLATFORM_TOKEN",
+            "AH_SHIELD_SECRET",
+        ] {
+            // SAFETY: serialized against the other tests in this binary that
+            // change the environment, as `only_what_the_launch_needs_is_handed_over` is.
+            unsafe { std::env::set_var(name, "v") };
+            let holds = LaunchSecrets::server_holds_any();
+            // SAFETY: as above.
+            unsafe { std::env::remove_var(name) };
+            assert!(holds, "with {name} set, the server holds nothing");
+        }
+    }
+
+    /// What a launch is handed through the inherited descriptor is read at
+    /// start: [`held`] answers it from then on, and the variable that named
+    /// the descriptor is gone, so nothing this process starts inherits it.
+    /// This is the only test in this binary that sets what [`held`] answers.
+    #[test]
+    #[serial_test::serial]
+    fn the_values_handed_at_start_are_held_and_their_variable_removed() {
+        use std::os::fd::IntoRawFd;
+        let fd = open_descriptor(&both()).unwrap().into_raw_fd();
+        // SAFETY: serialized against the other tests in this binary that
+        // change the environment; nothing else here reads `FD_ENV`.
+        unsafe { std::env::set_var(FD_ENV, fd.to_string()) };
+        take_at_process_start();
+        assert_eq!(
+            std::env::var_os(FD_ENV),
+            None,
+            "the variable was left in place"
+        );
+        let held = held().expect("the values handed over are held");
+        assert_eq!(held.vault_passphrase.as_deref(), Some("p"));
+        assert_eq!(held.platform_token.as_deref(), Some("t"));
+        assert_eq!(held.shield_value("AH_SHIELD_SECRET"), Some("s\u{1f}s2"));
     }
 }
