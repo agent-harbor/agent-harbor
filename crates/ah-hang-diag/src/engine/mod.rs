@@ -314,6 +314,87 @@ pub fn merge_classifications(
     }
 }
 
+/// The share of one core the command's tree must use over the progress
+/// window for a busy loop.
+const BUSY_LOOP_CPU: f64 = 0.8;
+/// The share of one core that counts as a full core's demand when the tree
+/// made no system call over the window, so it never blocked: the host, not
+/// the loop, held it below a full core.
+const BUSY_LOOP_DEMAND_CPU: f64 = 0.1;
+/// The share of one core under which the tree waits rather than works.
+const IDLE_CPU: f64 = 0.05;
+/// The highest confidence a set-aside busy-loop reading keeps as
+/// `WaitingForEvent`, and as `Unknown`.
+const WAITING_CAP: f32 = 0.6;
+const UNDECIDED_CAP: f32 = 0.4;
+
+/// Keep a `BusyLoop` reading only on what makes one
+/// (`specs/Agent-Anti-Halting.md` § "What a busy loop is", the operator's
+/// ruling of 2026-12-10): the tree used close to a full core over the
+/// progress window (or wanted one, having never blocked), and L2's stack
+/// sampling itself named a busy loop: the platform's stack classifier, which
+/// judges the hot thread, saw it stay in one place at a busy loop's CPU.
+/// Otherwise the reading is set aside: a tree at under
+/// 5% of a core waits (`WaitingForEvent`), and any other stays `Unknown` at
+/// lower confidence. The evidence says which condition was missing.
+fn settle_busy_loop(report: &mut Report, progress: &TreeProgress) {
+    if report.classification.category != BlockedCategory::BusyLoop {
+        return;
+    }
+    let measured = progress.evidence().filter(|evidence| evidence.window_ms > 0);
+    #[allow(clippy::cast_precision_loss)]
+    let cpu = measured
+        .as_ref()
+        .map(|evidence| evidence.cpu_time_ms as f64 / evidence.window_ms as f64);
+    let never_blocked = measured.as_ref().is_some_and(|evidence| evidence.syscalls == Some(0));
+    let high_cpu = cpu
+        .is_some_and(|cpu| cpu >= BUSY_LOOP_CPU || (never_blocked && cpu >= BUSY_LOOP_DEMAND_CPU));
+    if high_cpu && report.stack_busy_loop {
+        return;
+    }
+    let observed = match (&measured, cpu) {
+        (Some(evidence), Some(cpu)) => format!(
+            "the command used {} ms of CPU over {} ms ({:.0}% of a core)",
+            evidence.cpu_time_ms,
+            evidence.window_ms,
+            cpu * 100.0
+        ),
+        _ => "the command's CPU was not measured".to_string(),
+    };
+    let (category, cap, why) = if cpu.is_some_and(|cpu| cpu < IDLE_CPU) {
+        (
+            BlockedCategory::WaitingForEvent,
+            WAITING_CAP,
+            "it waits, waking up now and then; a busy loop uses a full core",
+        )
+    } else if !high_cpu {
+        (
+            BlockedCategory::Unknown,
+            UNDECIDED_CAP,
+            "not close to a full core, which a busy loop uses",
+        )
+    } else {
+        (
+            BlockedCategory::Unknown,
+            UNDECIDED_CAP,
+            "its stacks were not seen to stay in one place (L2 did not sample them, or they \
+             moved)",
+        )
+    };
+    let classification = &mut report.classification;
+    classification.evidence.push(format!(
+        "the busy-loop reading ({:.0}%) is set aside: {observed}; {why}",
+        classification.confidence * 100.0
+    ));
+    classification.category = category;
+    classification.confidence = classification.confidence.min(cap);
+    for thread in &mut classification.threads {
+        if thread.category == BlockedCategory::BusyLoop {
+            thread.category = category;
+        }
+    }
+}
+
 /// Bundle pieces accumulated across the ladder.
 struct Report {
     classification: Classification,
@@ -321,6 +402,9 @@ struct Report {
     levels: Vec<LevelRecord>,
     degraded: Vec<String>,
     stacks: Option<crate::evidence::StackEvidence>,
+    /// Whether L2 named a busy loop from stacks it sampled (not a reading it
+    /// carried when it could not sample them).
+    stack_busy_loop: bool,
     network: Option<crate::network::NetworkDiagnostics>,
     runtime: Vec<crate::runtime::RuntimeDiagnostic>,
 }
@@ -353,6 +437,15 @@ impl Report {
     }
 
     fn absorb(&mut self, findings: LevelFindings, level: DiagnosticLevel) -> bool {
+        if level == DiagnosticLevel::L2
+            && findings.stacks.is_some()
+            && findings
+                .classification
+                .as_ref()
+                .is_some_and(|classification| classification.category == BlockedCategory::BusyLoop)
+        {
+            self.stack_busy_loop = true;
+        }
         self.degrade(findings.degraded);
         if findings.stacks.is_some() {
             self.stacks = findings.stacks;
@@ -466,7 +559,13 @@ impl HangDiagnosticEngine {
         // Confidence stops the ladder only about something it can name: a
         // confident `Unknown` is the state the next level exists to
         // resolve, not a reason to skip it.
+        // A busy loop is concluded only on a stack that stays in one place
+        // (`settle_busy_loop`), which only L2 shows: before L2 no confidence
+        // in one stops the ladder.
+        let awaits_stacks = report.classification.category == BlockedCategory::BusyLoop
+            && level.as_u8() < DiagnosticLevel::L2.as_u8();
         if confident
+            && !awaits_stacks
             && report.classification.category != BlockedCategory::Unknown
             && report.classification.confidence >= self.config.early_stop_confidence
         {
@@ -511,6 +610,7 @@ impl HangDiagnosticEngine {
             levels: Vec::new(),
             degraded: Vec::new(),
             stacks: None,
+            stack_busy_loop: false,
             network: None,
             runtime: Vec::new(),
         };
@@ -706,6 +806,10 @@ impl HangDiagnosticEngine {
             self.refresh_tree_pids(root_pid, &mut tree_pids);
             progress.sample(self.backend.progress_sampler(), &tree_pids);
             self.apply_output_patterns(&mut report, request);
+            // Settled before the level reports and before the stop decision,
+            // so that a reading set aside neither shows as L2's nor ends the
+            // ladder before L3.
+            settle_busy_loop(&mut report, &progress);
             report.record(
                 level,
                 "completed",
@@ -730,6 +834,9 @@ impl HangDiagnosticEngine {
             }
         }
         self.record_skip(&mut report, level, &stopped_by);
+        // A ladder that stopped before L2 (its budget, its maximum level, a
+        // command that exited) never sampled the stacks.
+        settle_busy_loop(&mut report, &progress);
 
         // ── L3 ────────────────────────────────────────────────────────────
         let level = DiagnosticLevel::L3;

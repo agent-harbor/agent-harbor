@@ -1,0 +1,66 @@
+#+TITLE: The reference cloud adapter accepts any protocol_version and drops request_id, and ErrorCode cannot parse vendor_* codes
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a29
+  :area: crates/ah-cloud-adapter-proto (error.rs, battery.rs), crates/ah-cloud-adapter-noop/src/main.rs
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  1. =ah-cloud-adapter-noop/src/main.rs:62@0abed1535a29= (=main= -> =dispatch=) answers every parsed
+     request without looking at its =protocol_version=; ={"op":"version","protocol_version":99}= gets a
+     success response. No code path anywhere emits =protocol_version_unsupported= with =details.max_version=
+     (=rg ProtocolVersionUnsupported= finds only the enum, exit-code map and a battery =matches!=).
+  2. Every response is written with =request_id: None= (=write_response_ok= -> =Response::ok=, line 249;
+     =write_envelope_error(err, None)=, line 64), although requests carry =request_id=
+     (=provision.rs:17=, =lifecycle.rs:18=).
+  3. =ErrorCode= (=ah-cloud-adapter-proto/src/error.rs:24@0abed1535a29=) is a closed
+     =#[serde(rename_all = "snake_case")]= enum with no catch-all variant, so a response whose
+     =error.code= is =vendor_aws_spot_capacity_unavailable= fails to deserialize as a =Response= at all
+     (=battery.rs= =parse_response=) instead of being treated as =internal_error=. The doc comment on the
+     enum (lines 20-22) restates the spec rule the type cannot honour.
+  4. The contract battery (=battery.rs=) has no negative case for an unknown =protocol_version=, a
+     missing =request_id= echo, or a vendor code, so all three pass certification.
+
+  Severity: no production adapter binary exists yet, but the reference adapter
+  and battery are what Phase 3 adapters copy and are certified against.
+
+* Expected
+
+  - =specs/Cloud-VM-Adapter-Protocol.md:79-83@0abed1535a29= (§1 "protocol_version field"): "Adapters MUST
+    reject requests whose =protocol_version= is unknown to them by responding with
+    =error.code = "protocol_version_unsupported"= and the highest version the adapter understands in
+    =error.details.max_version=."
+  - §3.2 response: =request_id: string, // echoed from request=.
+  - §5.1 (lines after the canonical table): "Adapters MAY add cloud-specific codes by prefixing them with
+    =vendor_<provider>_= ... Daemons treat unknown codes as =internal_error= for retry logic."
+
+* Evidence
+
+  Found by reading code at 0abed1535a29; nothing was run. Re-checked unchanged
+  at 3ea0520f0533.
+
+  Read =main.rs=, =error.rs=, =lib.rs= (=Response=, =ResponseBody=), =battery.rs= (=run_unknown_op=).
+
+  - battery case =negative:unknown_protocol_version=: send ={"op":"version","protocol_version":999}= to
+    =ah-cloud-noop=; assert =error.code == protocol_version_unsupported=, =details.max_version == 1=, exit 4.
+  - =serde_json::from_str::<Response>(r#"{"protocol_version":1,"error":{"code":"vendor_aws_x","message":"m","permanent":false}}"#)=
+    should succeed and map to an unknown/internal code.
+  - provision with =request_id:"r-7"= -> response =request_id == "r-7"=.
+
+* Related
+
+  specs/Cloud-VM-Adapter-Protocol.md §1, §3.2, §5; milestones/Cloud-VM-Adapters.status.md CV13 (marked completed);
+  milestones/Cloud-VM-Adapter-Protocol.milestones.org (M0-M10 do not cover these items).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test ideas (fail today):

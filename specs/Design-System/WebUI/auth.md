@@ -158,7 +158,8 @@ and role".
 
 - **AUTH-40** The card names the organization, the inviter and the role
   ("Jane Smith invited you to join **Acme Corp** as Member") and the invited
-  email.
+  email. Today the page ignores the invitation details and shows generic
+  copy: fails the spec and the review.
 - **AUTH-41** Loading: a skeleton of the details lines (not a blank card).
 - **AUTH-42** Primary "Accept invitation" (busy "Accepting…"); secondary
   links "Sign in to accept" and, when the server asks, "Create an account to
@@ -347,17 +348,15 @@ the `phone-width` story); themes dark and light.
 | `pages-auth-deviceverification--default`      | 900, 1280       |                         |
 | `pages-auth-deviceverification--approved`     | 1280            | needs play (below)      |
 | `pages-auth-deviceverification--expired`      | 1280            | needs play (below)      |
-| `pages-auth-inviteaccept--valid-invitation`   | 1280            | needs play (below)      |
-| `pages-auth-inviteaccept--loading`            | 1280            |                         |
-| `pages-auth-inviteaccept--expired-invitation` | 1280            | needs play (below)      |
-| `pages-auth-inviteaccept--invalid-link`       | 1280            |                         |
-| `pages-auth-inviteaccept--loading-details`    | 1280            |                         |
-| `pages-auth-inviteaccept--expired-details`    | 1280            | needs play (below)      |
-| `pages-auth-inviteaccept--no-longer-valid`    | 1280            | needs play (below)      |
-| `pages-auth-inviteaccept--already-used`       | 1280            | needs play (below)      |
-| `pages-auth-inviteaccept--used-signed-in`     | 1280            | needs play (below)      |
-| `pages-auth-inviteaccept--sign-out-fails`     | 1280            | needs play (below)      |
-| `pages-auth-inviteaccept--another-account`    | 900, 1280       | needs play (below)      |
+| `pages-auth-inviteaccept--valid-invitation`   | 1280            | AUTH-40                 |
+| `pages-auth-inviteaccept--details-loading`    | 1280            | AUTH-41                 |
+| `pages-auth-inviteaccept--loading`            | 1280            | needs play (below)      |
+| `pages-auth-inviteaccept--expired-invitation` | 1280            | AUTH-44                 |
+| `pages-auth-inviteaccept--refused-acceptance` | 1280            | needs play (below)      |
+| `pages-auth-inviteaccept--invalid-link`       | 1280            | AUTH-43                 |
+| `pages-auth-inviteaccept--revoked-invitation` | 1280            | AUTH-43                 |
+| `pages-auth-inviteaccept--already-accepted`   | 1280            | AUTH-47                 |
+| `pages-auth-inviteaccept--another-account`    | 1280            | AUTH-46                 |
 | `pages-auth-verifyemail--loading`             | 1280            |                         |
 | `pages-auth-verifyemail--success`             | 1280            |                         |
 | `pages-auth-verifyemail--error`               | 1280            |                         |
@@ -372,13 +371,11 @@ Story defects to fix before the baseline (the capture-tooling agent):
 - (Done 2026-11-24: the three pages are Views over page ViewModels whose
   stories run on the stand-in auth services, `stand-ins/auth.ts`, on a
   hosted deployment; `--approved`, `--expired`, `--loading` and
-  `--expired-invitation` press Approve or Accept in their play functions.)
+  `--refused-acceptance` press Approve or Accept in their play functions.)
 - `pages-auth-deviceverification--*`: add `--denied`
   (play clicks Deny), `--submitting` (a never-resolving response),
   `--error-retryable` (500) and `--no-device-details` (no `device_name`).
-- `pages-auth-inviteaccept--*`: add `--needs-account` and `--success`. The
-  details stories wait in their play functions for the details or the state
-  they name (`--valid-invitation` for the details lines).
+- `pages-auth-inviteaccept--*`: add `--needs-account` and `--success`.
 - Missing: `pages-auth-hostedunavailable--default` (HostedRouteUnavailable)
   and `pages-auth-forbidden--default` (needs a page first, AUTH-64).
 

@@ -2,426 +2,196 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The invitation page (auth.md § 2.5): the production View over the
- * production ViewModel and the stand-in auth services. The card names the
- * organization, the inviter, the role and the invited email (AUTH-40); a
- * signed-in account with another email is told so and offered to sign in as
- * the invited one (AUTH-46); an expired, unknown or used invitation shows its
- * state with no Accept (AUTH-43, AUTH-44, AUTH-47). Each test writes its log
- * before it waits for the page, so a wait that times out names it too.
+ * The invitation page (specs/Design-System/WebUI/auth.md §2.5): the card names
+ * who invited whom to what (AUTH-40), a link opened under another account says
+ * so and offers to switch (AUTH-46), and a revoked, expired or used
+ * invitation offers no Accept (AUTH-43, AUTH-44, AUTH-47). The ViewModel runs
+ * over the stand-in auth services; the View is the production page.
  */
 
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { randomUUID } from 'node:crypto';
-
-import { cleanup, fireEvent, render, screen } from '@solidjs/testing-library';
-import { createRoot, createSignal } from 'solid-js';
-import { afterEach, describe, expect, it } from 'vitest';
+import { MetaProvider } from '@solidjs/meta';
+import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
+import { cleanup, render, screen } from '@solidjs/testing-library';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { FixedPlatformProvider } from '../../../contexts/PlatformContext';
-import { createStandInAuthPageServices, type StandInAuthOptions } from '../../../stand-ins/auth';
 import { HOSTED_CAPABILITIES } from '../../../stand-ins/capabilities';
+import { createStandInAuthPageServices, type StandInAuthOptions } from '../../../stand-ins/auth';
 import { InviteAcceptPageView } from '../InviteAcceptPageView';
-import { createInviteAcceptPageVM, roleLabel } from '../invite-accept-page-vm';
-import type { AuthPageServices, InvitationDetails } from '../services';
+import { createInviteAcceptPageVM, type InviteAcceptPageVM } from '../invite-accept-page-vm';
+import type { InvitationLookup } from '../invitation-details';
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+});
 
-const settle = () => new Promise(done => setTimeout(done, 0));
+const TOKEN = 'invite tok/1';
 
-/** A test's log file: written at once, rewritten by `add`; `path` goes in every message. */
-function testLog(name: string) {
-  const logDir = resolve(process.cwd(), '../../target/test-logs/webui');
-  mkdirSync(logDir, { recursive: true });
-  const file = resolve(logDir, `invite-accept-${name}-${Date.now()}-${randomUUID()}.log`);
-  const lines: string[] = [`test: ${name}`];
-  writeFileSync(file, `${lines.join('\n')}\n`);
-  return {
-    path: `log: ${file}`,
-    add(...more: string[]) {
-      lines.push(...more);
-      writeFileSync(file, `${lines.join('\n')}\n`);
-    },
-  };
-}
-
-/** Await a `findBy…`, naming the log when it times out. */
-async function found<T>(log: { path: string }, query: Promise<T>): Promise<T> {
-  try {
-    return await query;
-  } catch (error) {
-    throw new Error(`${error instanceof Error ? error.message : String(error)}\n${log.path}`);
-  }
-}
-
-const ALICE = {
-  organization: 'Acme Corp',
-  role: 'member',
-  email: 'alice@example.com',
-  inviter: 'Jane Smith',
-  status: 'pending' as const,
-  expiresAt: '2026-12-24T12:00:00.000Z',
+/** Acme Corp's pending invitation of alice@example.com, sent by Jane Smith. */
+const PENDING: InvitationLookup = {
+  kind: 'found',
+  details: {
+    organization: 'Acme Corp',
+    inviter: 'Jane Smith',
+    role: 'member',
+    email: 'alice@example.com',
+    status: 'pending',
+  },
 };
 
-function setup(
-  options: StandInAuthOptions,
-  token: () => string = () => 'tok-1',
-  change: (services: AuthPageServices) => void = () => undefined,
-) {
-  const services = createStandInAuthPageServices(options);
-  change(services);
-  let signOuts = 0;
-  const signOut = services.signOut;
-  services.signOut = async () => {
-    signOuts += 1;
-    return signOut();
-  };
-  const visits: string[] = [];
-  const vm = createInviteAcceptPageVM(services, token, path => visits.push(path));
-  return { vm, visits, signOuts: () => signOuts };
+function vmFor(options: StandInAuthOptions): {
+  vm: InviteAcceptPageVM;
+  navigate: ReturnType<typeof vi.fn>;
+} {
+  const navigate = vi.fn();
+  const vm = createInviteAcceptPageVM(
+    createStandInAuthPageServices(options),
+    () => TOKEN,
+    navigate,
+  );
+  return { vm, navigate };
 }
 
-function renderPage(
-  options: StandInAuthOptions,
-  change: (services: AuthPageServices) => void = () => undefined,
-) {
-  let page!: ReturnType<typeof setup>;
-  // A hosted deployment, as the stories' AuthPageFrame: the page needs the auth feature.
-  render(() => {
-    page = setup(options, () => 'tok-1', change);
-    return (
-      <FixedPlatformProvider capabilities={HOSTED_CAPABILITIES}>
-        <InviteAcceptPageView vm={page.vm} />
-      </FixedPlatformProvider>
-    );
-  });
-  return page;
+/** Render the production page over a loaded ViewModel on a hosted deployment. */
+async function renderPage(options: StandInAuthOptions) {
+  const { vm } = vmFor(options);
+  const history = createMemoryHistory();
+  history.set({ value: '/auth/invite/x' });
+  const utils = render(() => (
+    <MetaProvider>
+      <MemoryRouter history={history}>
+        <Route
+          path="*"
+          component={() => (
+            <FixedPlatformProvider capabilities={HOSTED_CAPABILITIES}>
+              <InviteAcceptPageView vm={vm} />
+            </FixedPlatformProvider>
+          )}
+        />
+      </MemoryRouter>
+    </MetaProvider>
+  ));
+  await vi.waitFor(() => expect(vm.state()).not.toBe('loading'));
+  return { ...utils, vm };
 }
 
-const card = () => screen.getByTestId('invite-accept');
-const footerLink = () => screen.queryByRole('link', { name: 'Sign in to a different account' });
-
-describe('the invitation page (auth.md § 2.5)', () => {
+describe('WBG-M8: an invitation opened under another account says so', () => {
   it('an_invitation_for_another_email_offers_to_switch_account', async () => {
-    const vmLog = testLog('another-account-vm');
-    await createRoot(async dispose => {
-      const { vm, visits, signOuts } = setup({
-        invitation: ALICE,
-        signedInEmail: 'bob@example.com',
-      });
-      await settle();
-      vmLog.add(`link=${vm.link()} mismatch=${JSON.stringify(vm.mismatch())}`);
-      expect(vm.link(), vmLog.path).toBe('another-account');
-      expect(vm.mismatch(), vmLog.path).toEqual({
-        invited: 'alice@example.com',
-        signedIn: 'bob@example.com',
-      });
-      await vm.switchAccount();
-      vmLog.add(`signOuts=${signOuts()} visits=${JSON.stringify(visits)}`);
-      expect(signOuts(), vmLog.path).toBe(1);
-      // Back to this invitation, its token kept, through the sign-in page.
-      expect(visits, vmLog.path).toEqual(['/auth/login?invite=tok-1']);
-      dispose();
+    const { vm, navigate } = vmFor({
+      invitationDetails: PENDING,
+      signedInEmail: 'bob@example.com',
+      signOut: true,
+    });
+    await vm.load();
+
+    // The mismatch, with both emails, and the switch as the only action.
+    expect(vm.state()).toBe('other-account');
+    expect(vm.invitation()?.email).toBe('alice@example.com');
+    expect(vm.signedInEmail()).toBe('bob@example.com');
+    expect(vm.primaryAction()).toBe('switch-account');
+    // The switch signs out and returns to this invitation with its token.
+    expect(vm.switchAccountHref()).toBe(`/auth/login?invite=${encodeURIComponent(TOKEN)}`);
+    await vm.switchAccount();
+    expect(navigate).toHaveBeenCalledWith(`/auth/login?invite=${encodeURIComponent(TOKEN)}`, {
+      replace: true,
     });
 
-    const log = testLog('another-account-view');
-    renderPage({ invitation: ALICE, signedInEmail: 'bob@example.com' });
-    const switchButton = await found(
-      log,
-      screen.findByRole('button', { name: 'Sign in as alice@example.com' }),
-    );
-    log.add(card().textContent ?? '');
-    expect(card().textContent, log.path).toContain(
-      'This invitation is for alice@example.com; you are signed in as bob@example.com.',
-    );
-    expect(switchButton.className, log.path).toContain('btn-primary');
-    expect(screen.queryByRole('button', { name: 'Accept invitation' }), log.path).toBeNull();
-    // The card's own sign-in replaces the footer's.
-    expect(footerLink(), log.path).toBeNull();
-  });
-
-  it('signed in as the invited email, Accept invitation is the primary action (control)', async () => {
-    const log = testLog('same-account');
-    renderPage({ invitation: ALICE, signedInEmail: 'Alice@Example.com' });
-    const accept = await found(log, screen.findByRole('button', { name: 'Accept invitation' }));
-    log.add(card().textContent ?? '');
-    expect(screen.queryByRole('button', { name: /^Sign in as/ }), log.path).toBeNull();
-    expect(accept.className, log.path).toContain('btn-primary');
-  });
-
-  it('a sign-out that fails says so, keeps the page and moves focus to the message', async () => {
-    const log = testLog('sign-out-fails');
-    let answer!: (signedOut: boolean) => void;
-    const { visits } = renderPage({ invitation: ALICE, signedInEmail: 'bob@example.com' }, s => {
-      s.signOut = () => new Promise<boolean>(done => (answer = done));
+    // A sign-out the server cannot confirm keeps the page and says so.
+    const stuck = vmFor({
+      invitationDetails: PENDING,
+      signedInEmail: 'bob@example.com',
+      signOut: false,
     });
-    const button = await found(
-      log,
-      screen.findByRole('button', { name: 'Sign in as alice@example.com' }),
-    );
-    fireEvent.click(button);
-    await settle();
-    log.add(
-      `busy: ${button.textContent ?? ''} disabled=${String(button.hasAttribute('disabled'))}`,
-    );
-    expect(button.textContent, log.path).toBe('Signing out…');
-    expect(button.hasAttribute('disabled'), log.path).toBe(true);
-    answer(false);
-    const message = await found(log, screen.findByTestId('invite-switch-error'));
-    await settle();
-    log.add(`message: ${message.textContent ?? ''}`, `visits=${JSON.stringify(visits)}`);
-    expect(message.textContent, log.path).toContain('Could not sign out');
-    expect(document.activeElement, log.path).toBe(message);
-    expect(visits, log.path).toEqual([]);
+    await stuck.vm.load();
+    await stuck.vm.switchAccount();
+    expect(stuck.navigate).not.toHaveBeenCalled();
+    expect(stuck.vm.state()).toBe('other-account');
+    expect(stuck.vm.message()).toMatch(/could not sign out/i);
+
+    // Control: signed in as the invited address (in another case), Accept is the primary action.
+    const same = vmFor({ invitationDetails: PENDING, signedInEmail: 'Alice@Example.com' });
+    await same.vm.load();
+    expect(same.vm.state()).toBe('idle');
+    expect(same.vm.primaryAction()).toBe('accept');
   });
 
   it('an_invitation_names_its_organization_inviter_and_role', async () => {
-    const log = testLog('names');
-    renderPage({ invitation: ALICE, signedInEmail: null });
-    // While the details load: a still skeleton of the lines, no Accept (AUTH-41, AUTH-113).
-    const skeleton = card().querySelector('[data-skeleton]');
-    log.add(`loading: ${card().innerHTML}`);
-    expect(skeleton, log.path).not.toBeNull();
-    expect(skeleton?.querySelector('.animate-pulse'), log.path).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Accept invitation' }), log.path).toBeNull();
-    const accept = await found(log, screen.findByRole('button', { name: 'Accept invitation' }));
+    await renderPage({ invitationDetails: PENDING, signedInEmail: null });
+
+    // AUTH-3/40: the heading names the organization; the card names the
+    // inviter, the role and the invited email, before the accept action.
+    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Join Acme Corp');
     const details = screen.getByTestId('invite-details');
-    log.add(card().textContent ?? '');
-    expect(details.textContent, log.path).toContain(
-      'Jane Smith invited you to join Acme Corp as Member',
-    );
-    expect(details.textContent, log.path).toContain('alice@example.com');
-    expect(screen.getByTestId('invite-read-status').textContent, log.path).toBe(
-      'Invitation to Acme Corp loaded.',
-    );
-    // The heading names the organization (AUTH-3).
-    expect(screen.getByRole('heading', { level: 1 }).textContent, log.path).toBe('Join Acme Corp');
-    // The details come before the accept action.
-    expect(
-      details.compareDocumentPosition(accept) & Node.DOCUMENT_POSITION_FOLLOWING,
-      log.path,
-    ).toBeTruthy();
-  });
+    expect(details.textContent).toContain('Jane Smith invited you to join Acme Corp as Member');
+    expect(details.textContent).toContain('alice@example.com');
+    const accept = screen.getByRole('button', { name: 'Accept invitation' });
+    expect(details.compareDocumentPosition(accept) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    cleanup();
 
-  it('an invitation without an inviter names the organization and role', async () => {
-    const log = testLog('no-inviter');
-    const { inviter: _inviter, ...noInviter } = ALICE;
-    renderPage({ invitation: noInviter, signedInEmail: null });
-    await found(log, screen.findByRole('button', { name: 'Accept invitation' }));
-    log.add(card().textContent ?? '');
-    expect(screen.getByTestId('invite-details').textContent, log.path).toContain(
-      "You've been invited to join Acme Corp as Member",
-    );
-  });
-
-  it('details that cannot be read leave Accept with the generic copy', async () => {
-    const log = testLog('unreadable');
-    renderPage({ signedInEmail: null }, s => {
-      s.readInvitation = () => Promise.reject(new Error('The invitation could not be read (500).'));
+    // Control: expired (AUTH-44), revoked or unknown (404, AUTH-43) and
+    // already accepted (AUTH-47) each show their own state and no Accept.
+    const expired = await renderPage({
+      invitationDetails: { kind: 'found', details: { ...PENDING.details, status: 'expired' } },
     });
-    await found(log, screen.findByRole('button', { name: 'Accept invitation' }));
-    log.add(card().textContent ?? '');
-    expect(screen.queryByTestId('invite-details'), log.path).toBeNull();
-    expect(card().textContent, log.path).toContain('You have been invited to join an organization');
-    expect(screen.getByRole('heading', { level: 1 }).textContent, log.path).toBe(
-      'Join an organization',
-    );
-  });
+    expect(expired.container.textContent).toMatch(/invitation has expired/i);
+    expect(expired.container.textContent).toMatch(/ask the organization admin/i);
+    expect(screen.queryByRole('button', { name: 'Accept invitation' })).toBeNull();
+    cleanup();
 
-  it('an expired, unknown or accepted invitation shows its state and no Accept (control)', async () => {
-    const cases: {
-      name: string;
-      options: StandInAuthOptions;
-      text: RegExp;
-      link?: [string, string];
-    }[] = [
-      {
-        name: 'expired',
-        options: { invitation: { ...ALICE, status: 'expired' }, signedInEmail: null },
-        text: /has expired/i,
-      },
-      {
-        name: 'not-found',
-        options: { invitation: 'not-found', signedInEmail: null },
-        text: /no longer valid/i,
-      },
-      {
-        // Signed out: the plain sign-in, since the invitation's own leads back here.
-        name: 'accepted',
-        options: { invitation: { ...ALICE, status: 'accepted' }, signedInEmail: null },
-        text: /already been used/i,
-        link: ['Sign in', '/auth/login'],
-      },
-      {
-        name: 'accepted-signed-in',
-        options: {
-          invitation: { ...ALICE, status: 'accepted' },
-          // The invited account, whatever the case of its email.
-          signedInEmail: 'Alice@Example.com',
-        },
-        text: /already been used/i,
-        link: ['Go to dashboard', '/'],
-      },
-      {
-        // Another account is not a member: no dashboard to promise it.
-        name: 'accepted-other-account',
-        options: {
-          invitation: { ...ALICE, status: 'accepted' },
-          signedInEmail: 'bob@example.com',
-        },
-        text: /already been used/i,
-        link: ['Sign in', '/auth/login'],
-      },
-    ];
-    for (const { name, options, text, link } of cases) {
-      const log = testLog(`state-${name}`);
-      renderPage(options);
-      // The visible message, not the status region that announces it.
-      await found(log, screen.findByText(text, { ignore: '.sr-only, script, style' }));
-      log.add(card().textContent ?? '');
-      expect(screen.queryByRole('button', { name: 'Accept invitation' }), log.path).toBeNull();
-      if (link) {
-        expect(screen.getByRole('link', { name: link[0] }).getAttribute('href'), log.path).toBe(
-          link[1],
-        );
-        expect(footerLink(), log.path).toBeNull();
-        expect(screen.getByTestId('invite-read-status').textContent, log.path).toBe(
-          'The invitation to Acme Corp has already been used.',
-        );
-      }
-      cleanup();
-    }
-  });
+    const revoked = await renderPage({ invitationDetails: { kind: 'not-found' } });
+    expect(revoked.container.textContent).toMatch(/no longer valid/i);
+    expect(revoked.container.textContent).toMatch(/ask the organization admin/i);
+    expect(screen.queryByRole('button', { name: 'Accept invitation' })).toBeNull();
+    cleanup();
 
-  it('a new token starts afresh and drops the answers for the old one', async () => {
-    const log = testLog('token-change');
-    const reads = new Map<string, (details: InvitationDetails | 'not-found') => void>();
-    let accepted!: (result: Awaited<ReturnType<AuthPageServices['acceptInvitation']>>) => void;
-    let signedOut!: (done: boolean) => void;
-    let accountReads = 0;
-    const [token, setToken] = createSignal('tok-a');
-    await createRoot(async dispose => {
-      const { vm, visits } = setup({}, token, s => {
-        s.readInvitation = t => new Promise(done => reads.set(t, done));
-        // bob for tok-a's and tok-b's reads, both before the sign-out ends;
-        // nobody once it has.
-        s.signedInEmail = async () => {
-          accountReads += 1;
-          return accountReads <= 2 ? 'bob@example.com' : null;
-        };
-        s.acceptInvitation = () => new Promise(done => (accepted = done));
-        s.signOut = () => new Promise(done => (signedOut = done));
-      });
-      await settle();
-      // tok-a: its details, an acceptance and a sign-out all still in flight.
-      void vm.accept();
-      void vm.switchAccount();
-      log.add(`tok-a: link=${vm.link()} state=${vm.state()} switching=${vm.switching()}`);
-      expect(vm.state(), log.path).toBe('submitting');
-      expect(vm.switching(), log.path).toBe(true);
-
-      // tok-b: its account read answers bob at once; its details wait.
-      setToken('tok-b');
-      await settle();
-      log.add(`tok-b: link=${vm.link()} state=${vm.state()} switching=${vm.switching()}`);
-      expect(vm.link(), log.path).toBe('loading');
-      expect(vm.state(), log.path).toBe('idle');
-      expect(vm.switching(), log.path).toBe(false);
-
-      // The sign-out ends the session after tok-b's account read: the account
-      // is read again, and nothing navigates.
-      signedOut(true);
-      await settle();
-      log.add(`after sign-out: accountReads=${accountReads} visits=${JSON.stringify(visits)}`);
-      expect(accountReads, log.path).toBe(3);
-
-      // tok-b's details land first, tok-a's late answers after them.
-      reads.get('tok-b')?.({ ...ALICE, organization: 'Beta Ltd' });
-      await settle();
-      reads.get('tok-a')?.('not-found');
-      accepted({ status: 'success', fieldErrors: {}, serverError: '', result: { message: 'ok' } });
-      await settle();
-      log.add(
-        `end: link=${vm.link()} org=${vm.invitation()?.organization ?? ''} state=${vm.state()}`,
-        `signedIn=${String(vm.signedInEmail())} visits=${JSON.stringify(visits)}`,
-      );
-      // Not tok-a's not-found, and not bob, who signed out before tok-b's read answered.
-      expect(vm.link(), log.path).toBe('ready');
-      expect(vm.invitation()?.organization, log.path).toBe('Beta Ltd');
-      expect(vm.signedInEmail(), log.path).toBeNull();
-      expect(vm.state(), log.path).toBe('idle');
-      expect(vm.switching(), log.path).toBe(false);
-      expect(visits, log.path).toEqual([]);
-      dispose();
+    const accepted = await renderPage({
+      invitationDetails: { kind: 'found', details: { ...PENDING.details, status: 'accepted' } },
     });
+    expect(accepted.container.textContent).toMatch(/already been used/i);
+    expect(screen.getByRole('link', { name: 'Sign in' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Accept invitation' })).toBeNull();
   });
 
-  it('a sign-out that ends after the new token was read shows nobody signed in', async () => {
-    const log = testLog('sign-out-after-read');
-    let signedOut!: (done: boolean) => void;
-    let accountReads = 0;
-    const [token, setToken] = createSignal('tok-a');
-    await createRoot(async dispose => {
-      const { vm, visits } = setup({ invitation: ALICE }, token, s => {
-        // bob until the sign-out ends; nobody after it.
-        s.signedInEmail = async () => {
-          accountReads += 1;
-          return accountReads <= 2 ? 'bob@example.com' : null;
-        };
-        s.signOut = () => new Promise(done => (signedOut = done));
-      });
-      await settle();
-      void vm.switchAccount();
-      // tok-b is read completely, as bob, while the sign-out is still in flight.
-      setToken('tok-b');
-      await settle();
-      log.add(`tok-b read: link=${vm.link()} signedIn=${String(vm.signedInEmail())}`);
-      expect(vm.link(), log.path).toBe('another-account');
-      expect(vm.signedInEmail(), log.path).toBe('bob@example.com');
-
-      // The session ends: the page reads the account again and shows its answer.
-      signedOut(true);
-      await settle();
-      log.add(
-        `after sign-out: link=${vm.link()} signedIn=${String(vm.signedInEmail())}`,
-        `accountReads=${accountReads} visits=${JSON.stringify(visits)}`,
-      );
-      expect(vm.signedInEmail(), log.path).toBeNull();
-      expect(vm.link(), log.path).toBe('ready');
-      expect(visits, log.path).toEqual([]);
-      dispose();
+  it('a_refused_acceptance_under_another_account_shows_the_switch_state', async () => {
+    // The page could not tell at load (the account was unknown); the server
+    // refuses the acceptance, and the account is then another one.
+    const emails = [null, 'bob@example.com'];
+    const { vm } = vmFor({
+      invitationDetails: PENDING,
+      signedInEmail: () => emails.shift() ?? null,
+      acceptInvitation: { ok: false, error: 'This invitation was sent to a different email.' },
     });
-  });
+    await vm.load();
+    expect(vm.primaryAction()).toBe('accept');
+    await vm.accept();
+    expect(vm.state()).toBe('other-account');
+    expect(vm.signedInEmail()).toBe('bob@example.com');
+    expect(vm.primaryAction()).toBe('switch-account');
 
-  it('a refused acceptance moves focus to its message', async () => {
-    const log = testLog('accept-refused');
-    renderPage({
-      invitation: ALICE,
+    // Control: a refusal while signed in as the invited address stays a plain error.
+    const same = vmFor({
+      invitationDetails: PENDING,
       signedInEmail: 'alice@example.com',
-      acceptInvitation: { ok: false, error: 'This invitation has expired.' },
+      acceptInvitation: { ok: false, error: 'Seat limit reached for this plan' },
     });
-    fireEvent.click(await found(log, screen.findByRole('button', { name: 'Accept invitation' })));
-    const message = await found(log, screen.findByTestId('invite-accept-error'));
-    await settle();
-    log.add(`message: ${message.textContent ?? ''}`);
-    expect(message.textContent, log.path).toContain('This invitation has expired.');
-    expect(document.activeElement, log.path).toBe(message);
+    await same.vm.load();
+    await same.vm.accept();
+    expect(same.vm.state()).toBe('error');
+    expect(same.vm.message()).toBe('Seat limit reached for this plan');
   });
 
-  it('a role reads as words with a capital', () => {
-    const log = testLog('role-label');
-    const labels = ['member', 'org_admin', 'team-admin'].map(roleLabel);
-    log.add(JSON.stringify(labels));
-    expect(labels, log.path).toEqual(['Member', 'Org admin', 'Team admin']);
-  });
-
-  it('Accept still accepts once the details are read', async () => {
-    const log = testLog('accept');
-    const { visits } = renderPage({ invitation: ALICE, signedInEmail: 'alice@example.com' });
-    fireEvent.click(await found(log, screen.findByRole('button', { name: 'Accept invitation' })));
-    await settle();
-    log.add(`visits=${JSON.stringify(visits)}`);
-    expect(visits, log.path).toEqual(['/']);
+  it('an_invitation_whose_lookup_rejects_still_offers_accept', async () => {
+    // Services that reject (not the live ones, which answer `unavailable`)
+    // must not leave the page loading: it offers Accept without the details.
+    const services = createStandInAuthPageServices({});
+    const vm = createInviteAcceptPageVM(
+      { ...services, invitationDetails: () => Promise.reject(new Error('offline')) },
+      () => TOKEN,
+      vi.fn(),
+    );
+    await vm.load();
+    expect(vm.state()).toBe('idle');
+    expect(vm.invitation()).toBeNull();
+    expect(vm.primaryAction()).toBe('accept');
   });
 });

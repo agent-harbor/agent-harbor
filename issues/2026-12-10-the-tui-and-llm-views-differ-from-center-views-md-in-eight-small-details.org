@@ -1,0 +1,110 @@
+#+TITLE: The TUI and LLM views differ from center-views.md in eight small details
+# cspell:ignore Menlo Shiki focusable llmtraffic rawllmview tabindex
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/components/task-details/TerminalPanel.tsx=, =TerminalSeekPreview.tsx=, =webui/app/src/components/llm-traffic/= (=BodyViewer.tsx=, =DiffTab.tsx=, =TrafficTable.tsx=, =LlmTrafficView.tsx=, =ChatBlocks.tsx=), =webui/app/src/app.css=
+  :spec: =specs/Design-System/WebUI/center-views.md= VIEW-2, VIEW-3, VIEW-4, VIEW-27, VIEW-29, VIEW-31, VIEW-54, VIEW-59
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  Each item can be fixed and ticked off on its own. For each, either the code or the spec should change.
+
+  - [ ] *VIEW-2, terminal font family.* Spec
+    (=specs/Design-System/WebUI/center-views.md:102@70a2eb2cae=): "Fixed font: 13 px JetBrains Mono". Code:
+    =fontFamily: 'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace'=
+    in =TerminalPanel.tsx:739-740@70a2eb2cae= and =TerminalSeekPreview.tsx:79-80@70a2eb2cae=. The size is
+    right (=TERMINAL_FONT_PX=, 13 px). TSIZE-AREQ1 itself says only "13 px, monospace"
+    (=specs/WebUI-Terminal-Size.md:51-52=), so the family is a brief-only rule.
+
+  - [ ] *VIEW-4, terminal background token.* Spec (=center-views.md:113-117@70a2eb2cae=): the terminal uses
+    the page background, "or it is a deliberate, slightly recessed =--surface-inset= panel". Code: a third
+    token, =--terminal-bg=: dark =#0b1222= (=app.css:373@70a2eb2cae=), which is neither =--surface-page=
+    =#05070d= (=:250=) nor =--surface-inset= =#080d18= (=:362=); light =#151a24= (=:582=), a framed dark
+    panel. The light choice is documented (Themes.md, =terminal-theme.ts:12-15=). Either the spec names
+    =--terminal-bg= as the allowed third option, or the dark token aliases =--surface-inset=.
+
+  - [ ] *VIEW-3, the grid-size note.* Spec (=center-views.md:106-112@70a2eb2cae=): "a small muted note in a
+    corner ... on hover or for 3 s after a resize". Code: =sizeNote= is shown whenever the grid is larger
+    than the pane, as a chip in the strip row above the grid, with the long text only in =title=
+    (=TerminalPanel.tsx:1335-1347@70a2eb2cae=, =data-testid="terminal-size-note"=). The edge fades the code
+    adds (=:1400-1424=) are not in the spec.
+
+  - [ ] *VIEW-29, JSON tree toggle and redacted values.* Spec (=center-views.md:222-226@70a2eb2cae=):
+    "redacted values marked (=[redacted]= in a muted chip) ... disclosure triangles ≥ 16 px hit areas". Code:
+    the toggle is =<button class="inline-block w-3 text-muted">= in a =leading-4= row
+    (=BodyViewer.tsx:125-138@70a2eb2cae=), a 12 × 16 px target. A redacted header value is only
+    =italic text-muted= (=:524=), plus "· some redacted" on the Headers summary (=:512=); no chip.
+
+  - [ ] *VIEW-31, Diff tab colours.* Spec (=center-views.md:230-232@70a2eb2cae=): "the diff tokens of the right
+    sidebar's diff viewer (added/removed tints, word highlights)". Code: whole lines tinted with
+    =bg-status-success/10 text-status-success= and =bg-status-error/10 text-status-error-text=
+    (=DiffTab.tsx:84-90@70a2eb2cae=), with no intra-line highlight. The shared diff viewer uses
+    =--diff-add-bg=, =--diff-del-bg=, =--diff-add-hl=, =--diff-del-hl=
+    (=webui/shared/src/components/task-details/DiffViewer.tsx:93-108@70a2eb2cae=).
+
+  - [ ] *VIEW-54, focus on the exchange list.* Spec (=center-views.md:294-299@70a2eb2cae=): "a focused list
+    row is visibly focused (the focus ring, 3 px =--focus-ring-width= ...), distinct from selected". Code:
+    the row (=TrafficTable.tsx:270-281@70a2eb2cae=, =tabindex= 0 when selected) and the list scroller
+    (=TrafficTable.tsx:548-552=, made focusable at =LlmTrafficView.tsx:561-564=) carry no =focus-ring=
+    utility, so only the browser's default outline shows.
+
+  - [ ] *VIEW-59, JSON colours.* Spec (=center-views.md:315-316@70a2eb2cae=): "JSON and code colours in LLM use
+    the same syntax tokens as the diff viewer and the feed's code blocks". Code: keys =text-brand=
+    (=BodyViewer.tsx:141@70a2eb2cae=), strings =text-status-success= (=:82=), numbers and literals
+    =text-status-warning-text= (=:151=). Code blocks use the Shiki =--syntax-token-*= set and =--cmd-*=
+    tokens (=app.css=), so a JSON string is green in LLM and teal (=--cmd-string=) in a code block.
+
+  - [ ] *VIEW-27, "a role-coloured rule".* Spec (=center-views.md:207-208@70a2eb2cae=): chat blocks "with role
+    labels and a role-coloured rule"; LTV-AREQ4 says the same
+    (=specs/LLM-Traffic-Visualizer.md:485@70a2eb2cae=, "a role-coloured rule marks each message"). Code
+    marks the role by the label's colour only, "not a left-edge rule" (=ChatBlocks.tsx:49-60@70a2eb2cae=,
+    =ROLE_TONE=), following Design-System.md rule 7 "No left-edge accent bars"
+    (=specs/Design-System/Design-System.md:112@70a2eb2cae=). If "rule" means a left rule, the two specs
+    contradict each other and the wording should go; if it means a horizontal rule, the code lacks it.
+
+  Severity: low. Each is a visual or polish delta; none blocks a task.
+
+* Expected
+
+  As quoted per item above. Where the code is the deliberate choice (VIEW-2 family, VIEW-3 placement,
+  VIEW-4 token, VIEW-27 wording), the spec line should be amended instead.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  Read the cited files at =70a2eb2cae= (no file under =webui/= that these items touch changed between the
+  audit sha =0abed1535a= and the tip). Inferred from source, not exercised.
+
+* Related
+
+  - =issues/2026-12-10-jetbrains-mono-is-never-loaded-so-webui-code-text-falls-back-to-fira-code-or-the-system-mono.org=
+    (session ah-ds-a): even where =font-mono= asks for JetBrains Mono, it is not loaded. The terminal does
+    not ask for it at all (VIEW-2 above).
+  - =issues/2026-12-10-the-instruction-card-and-center-views-briefs-state-a-today-the-code-has-left.org=
+    (session ah-ds-a) covers VIEW-4's stale "Today it is a hard-coded =#0b0f14=" sentence; this issue covers
+    the remaining token choice.
+  - =issues/2026-12-10-the-llm-detail-sets-prose-at-12px-and-code-at-11px-where-view-49-asks-13-14-and-12-13.org=
+    (session ah-ds-a, VIEW-49 sizes in the same BodyViewer and DiffTab blocks).
+  - =issues/2026-12-10-the-status-bar-shows-no-contextual-hints-in-the-tui-and-llm-views.org= (session ah-ds-a)
+    covers the hint half of VIEW-54; this issue covers only the focus ring.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test ideas, per item:
+  - VIEW-2: assert the xterm =fontFamily= option starts with the JetBrains Mono token.
+  - VIEW-29: in =components-llmtraffic-rawllmview--*=, the JSON toggle's bounding box is ≥ 16 × 16 px;
+    a header whose value contains =REDACTED= renders a =.chip=.
+  - VIEW-31: a =--diff-tab= story where a changed word carries =--diff-add-hl=.
+  - VIEW-54: focus the list with Tab and assert a 3 px outline from =--focus-ring-width=.
+  - VIEW-59: a JSON string span uses a =--syntax-token-*= colour.

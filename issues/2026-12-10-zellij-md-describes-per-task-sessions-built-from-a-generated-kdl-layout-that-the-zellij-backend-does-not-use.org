@@ -1,0 +1,72 @@
+#+TITLE: Zellij.md describes per-task sessions built from a generated KDL layout, which the zellij backend does not use
+# cspell:ignore kdl
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux/src/zellij.rs (=open_window=, =focus_window=, =focus_pane=, =split_pane=)
+  :spec: =specs/Terminal-Multiplexers/Zellij.md= § Capabilities Summary, § Creating a New Tab With Split Layout, § Focusing an Existing Task's Pane/Window, § Example: TUI Follow Flow
+  :kind: stale
+  :severity: low
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  The backend's model (=crates/ah-mux/src/zellij.rs@6f500b6726=):
+  - A window is a zellij /session/: =open_window= returns the session name (:1029, :1060),
+    =list_windows= lists sessions (:629-675), =current_window= is =$ZELLIJ_SESSION_NAME= (:1526-1531).
+  - Inside zellij, =open_window= opens a tab in the current session with
+    =action new-tab --name <title> [--cwd] -- sh -c <command>= (:900-962); the tab is named with
+    the caller's title (=ah-<tool>-<session>=, =ah-attach-<session>=, =ah-task-<id>=, =editor=), not
+    =ah-<TASK_ID>=. A split is =zellij run --direction down|right [--cwd] -- sh -lc <command>=
+    (:1093-1127). No KDL layout is written anywhere; the only =--layout= is =new-tab --layout default=
+    for a tab without a command (:938-944).
+  - Panes are found by their name, which carries the markers (=tag_pane=, =find_tagged_panes=,
+    :1407-1475), and focused with =action focus-pane-id= (:1347-1359). =go-to-tab=,
+    =go-to-tab-name= and =move-focus= are never used. =focus_window= does nothing inside the same
+    session (:1316-1318) and otherwise runs =zellij attach <session>= with its output captured and a
+    30 s timeout (:1319-1338), which cannot attach anything.
+  - Outside zellij, the window's /title/ is taken as the session name (:907). When no session of
+    that name exists, =open_window= runs =zellij --session <title> [--cwd <cwd>]= with its output
+    captured (:1032-1060): an interactive client started without a terminal, given neither
+    =opts.init_command= nor =opts.env=.
+
+  Impact: Documentation of AH's own zellij model; a script written from it looks for sessions and
+  tabs AH never creates, and the page hides that opening a window from outside zellij cannot run the
+  window's command.
+
+* Expected
+  =specs/Terminal-Multiplexers/Zellij.md@6f500b6726=:
+  - :16, :118, :170 sessions named =ah-<TASK_ID>=; :42, :130 tabs named =ah-{TASK_ID}= "so
+    =go-to-tab-name= can be used reliably";
+  - :18, :120-128 focus by =zellij attach ah-<TASK_ID>=, then =go-to-tab[-name]= and =move-focus=;
+  - :31-71 a per-task KDL layout that "Agent-harbor generates ... from a template, substituting
+    ={PROJECT_ROOT}= and ={TASK_ID}=" (:60), started with =zellij --session "ah-${TASK_ID}" --layout=;
+    "If the session exists, the layout adds tabs; otherwise, it creates a new session" (:71);
+    :163-196 the same as a create-or-focus flow;
+  - :24-29 says this recipe "remains the backend's primitive" for opening a tool beside the session
+    pane; for zellij that primitive is =zellij run=, not a layout.
+  The page should describe the session-as-window mapping, tabs named after the placement, pane-name
+  markers and =focus-pane-id=, =zellij run= for splits, and what happens outside zellij (or the
+  backend should refuse =open_window= there rather than start a client without a terminal).
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  - =sed -n 899,1061p crates/ah-mux/src/zellij.rs=; =sed -n 1308,1360p ...=; =sed -n 1522,1531p ...=
+  - =rg -n -i 'kdl|--layout|go-to-tab|move-focus' crates/ah-mux/src/zellij.rs=
+  - =sed -n 14,71p specs/Terminal-Multiplexers/Zellij.md=; =sed -n 116,131p ...=
+
+* Related
+  - =issues/2026-12-10-the-multiplexer-pages-recipes-run-ah-tui-follow-an-option-ah-tui-does-not-have.org=
+    (the =ah tui --follow= commands in this page's layout and recipes)
+  - =issues/2026-12-10-zellij-md-disables-an-unsupported-zellij-with-a-minimum-version-message-but-a-zellij-below-0-44-stays-in-use-and-fails-without-one.org=
+
+* Confirmation
+  Not yet confirmed.
+
+  For the outside-zellij path: call =open_window= with no =ZELLIJ_SESSION_NAME= and a title naming
+  no session, with an =init_command= that creates a file; today it times out or fails, and the file
+  never appears.

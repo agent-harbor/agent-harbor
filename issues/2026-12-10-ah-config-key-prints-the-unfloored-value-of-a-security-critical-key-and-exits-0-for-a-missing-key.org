@@ -1,0 +1,92 @@
+#+TITLE: =ah config <KEY>= displays the layered value of a policy-floored key, not the floored one =ah config get= prints, and exits 0 for a missing key
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/config_commands.rs= (=run_positional=, =show_config=; compare =get_config_value= / =resolved_value=)
+  :spec: =specs/CLI/config.md= § "ah config" Usage Patterns (=ah config <KEY>=) and § "ah config compatibility subcommands"
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The documented get form, =ah config <KEY>=, goes to =show_config=
+  (crates/ah-cli/src/config_commands.rs:162@0abed1535a, =run_positional=):
+
+  #+begin_src rust
+  (Some(key), None, false) => show_config(Some(&key), show_origin, repo, global_config).await,
+  #+end_src
+
+  which prints the layered merge and succeeds whether or not the key exists
+  (config_commands.rs:225-246@0abed1535a, =show_config=):
+
+  #+begin_src rust
+  println!("Configuration:");
+  if let Some(filter) = key_filter {
+      if let Some(value) = get_nested_value(resolved.json, filter) {
+          ... println!("{}={}", filter, value);
+      } else {
+          println!("Configuration key '{}' not found", filter);
+      }
+  #+end_src
+
+  The compatibility form =ah config get <KEY>= instead goes through
+  =resolved_value=, which for a security-critical key returns the value the
+  monotonic policy floor leaves (=floored_value=), and exits 1 when the key is
+  not set (config_commands.rs:360-392@0abed1535a, =get_config_value=,
+  =resolved_value=). Commit d011dea39 ("print the floored value of a
+  security-critical key in ah config get", 2026-12-04) fixed only =get=: its
+  message says a repository's =.agents/config.toml= saying
+  =intents.from-links.session-popup = "open"= over the user's ="ask"= made the
+  command print ="open"=, "so a repository could turn off a confirmation the
+  user asked for". =ah config intents.from-links.session-popup= still prints
+  ="open"= in that situation. The defect is in the display only:
+  =show_config= only prints the layered merge, and the runtime takes the
+  floored value from the loader, so no confirmation is actually turned off.
+  A person or script reading =ah config <KEY>= is told a value the runtime
+  does not use.
+
+  So the two get forms disagree on (a) the displayed value of a policy-floored
+  key a repository tries to relax, (b) the exit status of a missing key (0 vs 1) and
+  (c) the output (=Configuration:= header plus =key=value= vs the bare value).
+
+* Expected
+
+  specs/CLI/config.md:40@0abed1535a: "=ah config <KEY>= - Get the value of a
+  configuration key"; config.md:119@0abed1535a: the compatibility subcommands
+  "are implemented compatibility forms around the same configuration loader"
+  and "Every subcommand — =show=, =get=, =explain=, … — reads and writes the
+  same repository". specs/Configuration.md § Monotonic evaluation (cited by
+  d011dea39): "The constrained value reaches the consumers". The accepted
+  Git-like form should report the same effective value as =get=; a reader of
+  =ah config <KEY>= (person or script) is shown a value the runtime does not
+  use. =git config <key>= exits 1 for a missing key, which the "Git-like"
+  surface implies.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading, not measured. =grep -n 'floored_value\|resolved_value'
+  crates/ah-cli/src/config_commands.rs= shows the floor applied in
+  =resolved_value= (used by =get_config_value=) but never in =show_config=.
+  The regression test added by d011dea39,
+  crates/ah-cli/tests/config_get_security_floor.rs, runs only =ah config get=.
+
+* Related
+
+  - d011dea39 (the =get=-only fix).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Extend =config_get_security_floor.rs=: with the user's
+  =intents.from-links.session-popup = "ask"= and the repository's ="open"=,
+  run =ah config intents.from-links.session-popup= in the repository and
+  assert it reports =ask= — it reports =open= today. Also assert
+  =ah config no.such.key= exits non-zero — it exits 0 today.

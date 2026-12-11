@@ -1,0 +1,51 @@
+#+TITLE: A voice note kept with no user on a hub with users is reached by no one and its transcript is never purged
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor branch =notes-origin-and-own-listing= at =126542669f= (on =agents= =2eaeb76eff=); found in the inbox lane's review of the notes ownership change
+  :area: =crates/ah-rest-server/src/voice_notes.rs= (=NoteStore::list_of=, =audio_of=, =delete_of=, retention); =crates/ah-rest-server/src/handlers/voice_notes.rs=; specs/Organizations-and-Teams.md § Resource Ownership; specs/REST-Service/API.md (voice notes routes)
+  :kind: gap
+  :severity: medium
+  :source: tmux-ah-buttons review of notes-origin-and-own-listing (2026-12-10), note 2; operator request relayed by voice-mgr
+  :END:
+
+* Observed
+
+  Notes stored before the hub kept the uploading user (before 2026-12-07)
+  have no user. On a hub with users, the notes routes now reach only the
+  caller's own notes, so such a note:
+
+  - is in no one's listing and no one's inbox;
+  - answers =404= to every caller on its audio and delete routes;
+  - loses its audio to retention after =retention_days=, as any note does;
+  - keeps its transcript for ever, because a transcript stays until its
+    note is reviewed or deleted, and no one can do either.
+
+  No placement action exists for notes, and the organization operators'
+  access (the =owner= filter) is not built yet.
+
+* Expected
+
+  [[file:../specs/Organizations-and-Teams.md][Organizations-and-Teams.md § Resource Ownership]]
+  says a row with no recorded creator is marked =placement_pending= and
+  listed for an organization owner to place in a team or a personal
+  profile, and that until then only organization operators reach it.
+  [[file:../specs/REST-Service/API.md][API.md]] (approved 2026-12-10) says
+  such a note waits =placement_pending= and is listed to no one until it is
+  placed.
+
+  An organization owner should be able to find these notes and place each
+  one on a member's personal profile, or delete it, so that no transcript
+  stays on the hub with no one able to reach it.
+
+* Notes
+
+  - The two specs differ on who reaches a =placement_pending= note before
+    it is placed (organization operators, or no one). The spec owner has to
+    settle which holds for notes.
+  - The fix belongs with the org-team placement work, or with the notes'
+    owner filter.
+  - Notes on a single-user hub are not affected: every note there is the
+    local owner's.

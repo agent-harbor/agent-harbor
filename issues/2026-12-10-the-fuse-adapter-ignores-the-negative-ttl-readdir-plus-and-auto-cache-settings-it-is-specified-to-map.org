@@ -1,0 +1,77 @@
+#+TITLE: The FUSE adapter ignores the negative_ttl_ms, enable_readdir_plus and auto_cache settings it is specified to map, though FUSE.status.md records negative_timeout as configured
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/agentharborfs-fuse-host/src/adapter.rs= (=AgentHarborFsFuse::with_core=, =init=, =lookup=, =readdir=); =crates/agentharborfs-fuse-host/src/main.rs=; =crates/agentharborfs-fuse/src/main.rs=; =crates/agentharborfs-core/src/config.rs= (=CachePolicy=)
+  :spec: =specs/AgentHarborFS/AgentHarborFS-FUSE-Adapter.md= (Initialization; =readdir=; Caching and Options)
+  :kind: gap
+  :severity: low
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =CachePolicy= has =negative_ttl_ms=, =enable_readdir_plus= and =auto_cache=
+  (=crates/agentharborfs-core/src/config.rs:81-86@3ea0520f05=; defaults 1000 /
+  =true= / =true= at =:132-141=). In the FUSE adapter:
+
+  - =negative_ttl= is computed and stored but marked "future use" and
+    =#[allow(dead_code)]= (=crates/agentharborfs-fuse-host/src/adapter.rs:544-546=,
+    =:683=). Every miss in =lookup= is a bare =reply.error(ENOENT)=
+    (=adapter.rs:2796-2958=); no negative entry is ever returned, so the kernel
+    never caches one.
+  - =enable_readdir_plus= and =auto_cache= are read only to print the
+    "Cache policy" log line (=crates/agentharborfs-fuse-host/src/main.rs:292-298=,
+    =crates/agentharborfs-fuse/src/main.rs:266-272=). =init=
+    (=adapter.rs:2633-2768=) negotiates no =FUSE_DO_READDIRPLUS=, and the
+    adapter has no =readdirplus= callback (=rg 'fn readdirplus'= finds none), so
+    every listed entry costs the kernel a separate =LOOKUP=.
+
+  =milestones/AgentHarborFS/FUSE.status.md:30,37@3ea0520f05= records "Cache knobs
+  (attr_timeout, entry_timeout, negative_timeout) properly configured" and "Added
+  cache configuration mapping from =FsConfig.cache= to =fuse_config= (...,
+  negative_timeout)".
+
+  Severity: performance and misleading configuration; no wrong data.
+
+* Expected
+
+  =specs/AgentHarborFS/AgentHarborFS-FUSE-Adapter.md:14@3ea0520f05= ("set
+  =fuse_config= cache knobs based on =FsConfig.cache= (entry_timeout,
+  negative_timeout, attr_timeout, ...)"), =:83= ("If flags includes
+  =FUSE_READDIR_PLUS= and core supports readdir_plus: prefetch attrs") and
+  =:127-130= (map =negative_timeout=; "When =auto_cache= is true, set to reflect
+  changes immediately"). =AgentHarborFS-Core.md:261-263,622= define the three
+  fields for exactly this mapping.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  - Either implement the three (negative entries are a =reply.entry= with
+    inode 0 and =negative_ttl=; readdir+ needs the =FUSE_DO_READDIRPLUS=
+    capability and a =readdirplus= callback), or drop them from the FUSE
+    spec, the config documentation and the milestone record. For the
+    negative-entry half, every call that makes a name must invalidate the
+    parent's entry for it, as =create= (=adapter.rs:4047-4057=) and =mknod=
+    already do.
+  - The spec is also written against libfuse's high-level path API
+    (=struct fuse_operations=, =use_ino=, =readdir_ino=, =fuse_context=); the
+    adapter uses =fuser='s low-level inode API, where =use_ino= and
+    =readdir_ino= have no meaning. Worth a sentence in the spec.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Mount with =negative_ttl_ms: 5000= and count FUSE =LOOKUP= requests (the
+  adapter's op profiler, =AGENTHARBORFS_FUSE_PROFILE_OPS_FILE=) for 1000 =stat=
+  calls of one missing name: today 1000, expected 1 within the TTL. For
+  readdir+: =ls -l= of a 1000-entry directory issues 1000 =LOOKUP=s today.

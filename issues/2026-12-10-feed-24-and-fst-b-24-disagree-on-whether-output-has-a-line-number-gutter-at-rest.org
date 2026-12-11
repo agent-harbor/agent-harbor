@@ -1,0 +1,36 @@
+#+TITLE: FEED-24 allows an output line-number gutter only when expanded, while FST-B-24 (and the code) show it at rest too
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =specs/Design-System/WebUI/activity-feed.md= (FEED-24) vs =specs/Design-System/WebUI/activity-feed-gui.md= (FST-B-24)
+  :spec: =specs/Design-System/WebUI/activity-feed.md= FEED-24, § 2.3 Row kinds
+  :severity: low -- spec contradiction; the code follows FST-B-24
+  :END:
+
+* Observed
+
+  =Output= (=ActivityFeedView.tsx:596-598@0abed1535a=): "FST-B-24: line numbers
+  at rest AND open, the gutter sized for the full content's last number".
+
+* Expected
+
+  =activity-feed.md:264-266@0abed1535a= (FEED-24): "Output sits in a code block
+  … a line-number gutter only when expanded past the clamp".
+  =activity-feed-gui.md:380-384@0abed1535a= (FST-B-24): "output, file text and
+  diffs show their line-number gutter at rest and open". activity-feed.md is
+  the yardstick the GUI styles are judged by, so one must be amended.
+
+* Evidence
+
+  Spec reading; code comment and =CodeLines= =gutterDigits= at rest.
+
+* Reproduction / test idea
+
+  n/a (spec edit).
+
+* Related
+
+  FEED-25 draft of this audit.

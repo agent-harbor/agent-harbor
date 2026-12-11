@@ -1,0 +1,77 @@
+#+TITLE: The sidebar resize handles have a 4 px hit area where three briefs require at least 8 px
+# cspell:ignore focusable taskdetails
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/shared/src/components/task-details/TaskDetailsShell.tsx= (=ResizeHandle=), =webui/shared/src/lib/shell-layout.ts= (=RESIZE_HANDLE_PX=, =SIDEBARS_SIDE_BY_SIDE_MIN_PX=, =SIDEBAR_OVERLAY_BELOW_PX=)
+  :spec: =specs/Design-System/WebUI/right-sidebar.md= RSB-45 (Resize handle); also =left-sidebar.md= LSB-29 and =task-details.md= TDP-24
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  There is one resize handle component for both sidebars, on every shell page.
+  Its whole box is the hit area, and that box is 4 px wide.
+
+  - =webui/shared/src/components/task-details/TaskDetailsShell.tsx:452-469@70a2eb2cae=: the comment says
+    "At rest a 1 px subtle line in a 4 px transparent hit area". The separator's class is
+    =group relative w-1 flex-none cursor-col-resize ... before:w-px ... before:bg-bdr-subtle=.
+    =w-1= is 4 px. There is no padding, negative margin or pseudo-element that widens the pointer target.
+  - =webui/shared/src/lib/shell-layout.ts:24@70a2eb2cae=: =export const RESIZE_HANDLE_PX = 4;= ("The width of a
+    resize handle between two columns (its =w-1=)").
+  - The same constant feeds the shell breakpoints (=shell-layout.ts:27-32@70a2eb2cae=):
+    =SIDEBARS_SIDE_BY_SIDE_MIN_PX = 2 * SIDEBAR_MIN_WIDTH_PX + 2 * RESIZE_HANDLE_PX + CENTER_MIN_WIDTH_PX= (808)
+    and =SIDEBAR_OVERLAY_BELOW_PX= (584). So widening the box itself would move the 808/584 px breakpoints of
+    WUI-SH-12. A wider hit area that does not take layout space (a transparent =after:= extension or a
+    negative margin) would not.
+
+  The rest of the handle matches the briefs: =role="separator"=, focusable, ←/→ by =RESIZE_KEY_STEP= = 24 px
+  (=TaskDetailsShell.tsx:374@70a2eb2cae=), Enter and double-click toggle full width, brand tint on hover
+  and focus.
+
+  Severity: low. The handle works with mouse and keyboard, but a 4 px target
+  is hard to grab, especially on touch and high-DPI screens.
+
+* Expected
+
+  - =specs/Design-System/WebUI/right-sidebar.md:357-361@70a2eb2cae= (RSB-45, "Resize handle"): "a 4 px line
+    drawn in =--border-subtle= ... its hit area is ≥ 8 px wide (invisible padding), cursor =col-resize=".
+  - =specs/Design-System/WebUI/left-sidebar.md:280-282@70a2eb2cae= (LSB-29): "the resize handle is the shared
+    one of RSB-45 (4 px line, ≥ 8 px hit area, focusable, arrows ±24 px)".
+  - =specs/Design-System/WebUI/task-details.md:193-195@70a2eb2cae= (TDP-24, Gutters): "the resize hit area is
+    ≥ 8 px wide even if the visible line is 1 px".
+
+  WUI-SH-4 (=specs/Design-System/WebUI-Design-Brief.md:131-134@70a2eb2cae=) says "4 px resize handles" with no
+  hit-area clause. It does not forbid a wider hit area, but it should say the same thing as the three
+  page briefs.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  Read =TaskDetailsShell.tsx= and =shell-layout.ts= at =70a2eb2cae=. Inferred from the source; nothing was
+  measured.
+
+* Related
+
+  - =specs/Design-System/WebUI/spec-audit.md:131-135@70a2eb2cae= (RSB-45, TDP-40): records that no PRD
+    requirement states the ≥ 8 px hit area. That is the spec gap; this issue is the implementation gap.
+  - One defect reported three times in the G6 audit: LSB-29 (left-sidebar), RSB-45 (right-sidebar),
+    TDP-24 (task-details).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction: in Storybook =pages-taskdetails--default=, read the bounding box of
+  =[data-testid=task-details-left-resize-handle]= and =[data-testid=task-details-right-resize-handle]=; both are
+  4 px wide. =document.elementFromPoint(handleCentreX + 3, y)= returns the neighbouring column, not the
+  separator.
+
+  Test idea: a component test that renders the shell and asserts that =elementFromPoint= at the handle's
+  centre ±4 px hits the separator, and that =SIDEBARS_SIDE_BY_SIDE_MIN_PX= stays 808.

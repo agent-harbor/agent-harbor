@@ -1,0 +1,46 @@
+#+TITLE: SC8 and SC16 name the removed ah-daemon crate, so SC16's verification commands fail
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-server/src/uploader.rs (AhrUploader, EncodedFrame)
+  :spec: =specs/SC16-Stabilization-Report.md= "Verification commands"; =specs/SC8-In-VM-Recording.md= "Upload path", "References"
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  There is no =crates/ah-daemon= at 421bab188b. Commit 52c38bb1af
+  (2026-09-19, "rename ah-daemon to ah-server") moved it. The uploader is
+  =crates/ah-server/src/uploader.rs=, and the in-VM service imports
+  =ah_server::uploader::{AhrUploader, EncodedFrame}=
+  (=crates/ah-cli/src/server/in_vm_local_services.rs:95@421bab188b=).
+
+* Expected
+  specs/SC16-Stabilization-Report.md:170@421bab188b gives
+  =cargo nextest run -p ah-daemon= as a verification command and lists
+  =ah-daemon= in its crate tables (lines 10, 24, 198).
+  specs/SC8-In-VM-Recording.md:59 names =ah_daemon::uploader::EncodedFrame=
+  and line 180 points at =crates/ah-daemon/src/uploader.rs::AhrUploader=.
+  Both should name =ah-server= / =ah_server=.
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  =git ls-tree origin/agents crates/ah-daemon= prints nothing;
+  =cargo nextest run -p ah-daemon= would fail with "package ID specification
+  ... did not match any packages" (inferred, not run).
+
+* Related
+  None found. Searched issues/ for "ah-daemon".
+
+* Confirmation
+  Not yet confirmed. A doc check: for every =crates/<name>/...= path and
+  =cargo ... -p <name>= in =specs/SC8-In-VM-Recording.md= and
+  =specs/SC16-Stabilization-Report.md=, assert the crate exists at
+  origin/agents. It fails today on =ah-daemon= (the lines named under
+  Expected). Control: the same check on =crates/ah-server/src/uploader.rs=
+  and =-p ah-server= passes.

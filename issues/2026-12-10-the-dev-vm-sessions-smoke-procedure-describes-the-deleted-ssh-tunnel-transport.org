@@ -1,0 +1,53 @@
+#+TITLE: The Dev-VM-Sessions smoke procedure describes the deleted SSH-tunnel transport
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: specs/Dev-VM-Sessions.smoke-procedure.md
+  :kind: stale
+  :severity: medium
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =specs/Dev-VM-Sessions.smoke-procedure.md= ("Draft, Needs-Operator-Run";
+  :18, :97-122, :210, :227@3f2dea326c) describes the SSH =-R= tunnel,
+  =ensure_credential_mounts=, scp of =ah-vm-cred-bootstrap=, the
+  =ah_cli::agent::in_vm_tunnel= log target and
+  =crates/ah-cli/tests/agent_start_vm_smoke.rs=.
+  =specs/Dev-VM-Sessions.md:12-45= says all of that was deleted in LR4;
+  the files are gone (=legacy_files_removed.rs=). =run_vm_task=
+  (=crates/ah-cli/src/agent/start.rs:19682=) uses the daemon
+  =/api/v1/vm-sessions/launch=.
+
+  Severity: medium. An operator following it tests a path that no longer
+  exists.
+
+* Expected
+
+  The procedure describes the daemon VM-session launch path, or is
+  retired.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item DVS-1 in
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  - =issues/2026-11-21-macos-guest-fskit-and-sip-prerequisites-are-misdescribed.org=
+    (its FSKit prose only).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: it is documentation text the code
+  has moved past. It is confirmed by an independent reader re-checking the
+  quotes in * Observed against the cited code at the current tip, and
+  closed by the edit to the document.

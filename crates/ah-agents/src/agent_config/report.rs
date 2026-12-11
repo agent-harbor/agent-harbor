@@ -16,7 +16,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+use ah_world_data::ModelTier;
 use serde::{Deserialize, Serialize};
+
+use super::model_tiers::{TierOrigin, TierUse, WorldDataTier};
 
 /// What became of one item or setting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -96,12 +99,17 @@ pub struct LaunchReport {
     pub agent_version: Option<String>,
     /// One line per item or setting, in a stable order.
     pub lines: Vec<ReportLine>,
-    /// The model tiers the delivered items used, by tier: `subagent <name>`,
-    /// `command <native name>`. Recorded by the emitters and read by the
-    /// model-tier lines (`super::model_tiers::report_model_tiers`); not part
-    /// of the report's text or JSON.
+    /// The model tiers the delivered items used, each with the item
+    /// (`subagent <name>`, `command <native name>`). Recorded by the emitters
+    /// and read by the model-tier lines
+    /// (`super::model_tiers::report_model_tiers`); not part of the report's
+    /// text or JSON.
     #[serde(skip)]
-    tier_uses: BTreeMap<String, BTreeSet<String>>,
+    tier_uses: Vec<(TierUse, String)>,
+    /// The refused world-data copies the tier resolver read, as
+    /// `(asset, report line)`; read by the model-tier lines.
+    #[serde(skip)]
+    world_data_refusals: BTreeSet<(String, String)>,
 }
 
 impl LaunchReport {
@@ -111,19 +119,70 @@ impl LaunchReport {
             agent: agent.into(),
             agent_version,
             lines: Vec::new(),
-            tier_uses: BTreeMap::new(),
+            tier_uses: Vec::new(),
+            world_data_refusals: BTreeSet::new(),
         }
     }
 
     /// Record that `item` (`subagent <name>`, `command /<name>`) was
-    /// delivered with the model of `tier`.
-    pub fn use_model_tier(&mut self, tier: &str, item: impl Into<String>) {
-        self.tier_uses.entry(tier.to_string()).or_default().insert(item.into());
+    /// delivered with the model `used` resolved a tier to.
+    pub fn use_model_tier(&mut self, used: &TierUse, item: impl Into<String>) {
+        self.tier_uses.push((used.clone(), item.into()));
     }
 
-    /// The items that used `tier`, in name order, or `None` when none did.
-    pub fn model_tier_uses(&self, tier: &str) -> Option<Vec<String>> {
-        self.tier_uses.get(tier).map(|items| items.iter().cloned().collect())
+    /// The items that used `tier` through the configured
+    /// `model-tiers.<tier>.<agent>` value keyed by the spelling `agent`, in
+    /// name order, or `None` when none did.
+    pub fn configured_tier_uses(&self, tier: &str, agent: &str) -> Option<Vec<String>> {
+        let items: BTreeSet<&String> = self
+            .tier_uses
+            .iter()
+            .filter(|(used, _)| {
+                used.tier.as_str() == tier
+                    && matches!(&used.origin, TierOrigin::Configured { agent: spelling, .. } if spelling == agent)
+            })
+            .map(|(_, item)| item)
+            .collect();
+        (!items.is_empty()).then(|| items.into_iter().cloned().collect())
+    }
+
+    /// Each world-data tier model the items used, with the items that used
+    /// it in name order; in tier order.
+    pub fn world_data_tier_uses(&self) -> Vec<(TierUse, Vec<String>)> {
+        let mut grouped: BTreeMap<(ModelTier, String, WorldDataTier), BTreeSet<String>> =
+            BTreeMap::new();
+        for (used, item) in &self.tier_uses {
+            if let TierOrigin::WorldData(world) = &used.origin {
+                grouped
+                    .entry((used.tier, used.model.clone(), world.clone()))
+                    .or_default()
+                    .insert(item.clone());
+            }
+        }
+        grouped
+            .into_iter()
+            .map(|((tier, model, world), items)| {
+                (
+                    TierUse {
+                        tier,
+                        model,
+                        origin: TierOrigin::WorldData(world),
+                    },
+                    items.into_iter().collect(),
+                )
+            })
+            .collect()
+    }
+
+    /// Record a refused copy of the world-data file `asset` and its report
+    /// line (`ah_world_data::WorldDataLoad::report_lines`).
+    pub fn note_world_data_refusal(&mut self, asset: &str, line: &str) {
+        self.world_data_refusals.insert((asset.to_string(), line.to_string()));
+    }
+
+    /// The refused world-data copies recorded, as `(asset, report line)`.
+    pub fn world_data_refusals(&self) -> impl Iterator<Item = &(String, String)> {
+        self.world_data_refusals.iter()
     }
 
     /// Add a line.

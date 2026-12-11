@@ -1034,7 +1034,22 @@ Body: one AHH1 bundle, format version 2, at most 80 MiB
   `ah chat-history import --json` without `file`: `dryRun`, `sourceDevice`,
   `recipientDevice`, `createdAt`, `sessionCount`, `inserted`, `updated`,
   `skipped` with its four reasons, and `sessions` with each session's
-  `action` and `reason`.
+  `action` and `reason`; and `uploader`, who sent the bundle ("How a device
+  obtains the import token", "The uploader is recorded"), an object whose
+  `kind` says which credential it was:
+  - `{"kind": "enrollment", "executorId"}`: an enrollment's
+    `chat_history_import` token, and the executor id it carries;
+  - `{"kind": "api-key", "principal", "keyName"?}`: the owner's API key.
+    `principal` is the user a per-user key (`[auth.api_keys]`) attributes
+    requests to, else the deployment owner `single-user`; `keyName` is the
+    client name of a named key, absent otherwise;
+  - `{"kind": "login-session", "principal", "keyName"?}`: a login session
+    (`ah login`, a `Bearer` token). `principal` is its subject; `keyName` is
+    the named key it was exchanged for, absent otherwise.
+
+  Amended in HSS6 step 2: the field the uploader bullet below requires.
+  _Decided (session-search-mgr, 2026-12-09)._
+
 - **Errors.** The route's own refusals have the body
   `{"error": {"code", "message"}}`, with the codes of the import
   ([CLI/chat-history.md → "Errors"](CLI/chat-history.md#errors)) and the
@@ -1086,8 +1101,15 @@ vault, and a multi-tenant server does not serve it.
   from the SVID, as for `session_import`. The token names no session, and
   it has the lifetime of a recording-upload token (at most an hour). The
   gateway refuses it on a multi-tenant server (recognised as for
-  `session_import`, `authoritative_executor_tenant`), since the route
-  answers `501` there.
+  `session_import`, `authoritative_executor_tenant`: a PostgreSQL store,
+  except the single-owner PostgreSQL hub's own database, whose hub is
+  single-user and serves the route; the gateway tells them apart by
+  `Database::is_single_owner_postgres`), since the route answers `501`
+  there. It refuses it to a per-session VM's session-scoped identity too,
+  as it refuses that identity a `session_import` token: the VM serves one
+  agent session, and an agent session must not write the owner's chat
+  history. Amended in HSS6 step 2: the single-owner exception and the
+  per-session VM. _Decided (session-search-mgr, 2026-12-09)._
 - **Where it is accepted.** The tenant middleware accepts the scope only on
   `POST /api/v1/chat-history/import`, and only on a single-user server;
   every other route refuses it, and the recording handlers refuse it on
@@ -1125,7 +1147,13 @@ vault, and a multi-tenant server does not serve it.
   so a bad bundle can be traced to its device: for this token, the
   executor id it carries (the value the gateway took from the SVID); for a
   configured API key or login session, that credential's own principal.
-  The uploader is in the import's log line and in the `200` body.
+  The uploader is in the route's log line, of an import and of a refused
+  bundle alike, and in the `200` body (`uploader`, "The ingestion route",
+  "Response `200`"). The route imports nothing it cannot attribute: a
+  request whose credential does not resolve to an uploader is answered
+  `401`, which no credential the layers before the handler admit can
+  reach. Amended in HSS6 step 2: the refusal's log line, since a bad bundle
+  is refused, and the `401`. _Decided (session-search-mgr, 2026-12-09)._
 - **Milestone.** HSS6 step 1 built the scope, its minting
   (`RecordingUploadTokens`) and its acceptance; its tests mint tokens
   directly. The control message, the gateway's answer and the control-socket

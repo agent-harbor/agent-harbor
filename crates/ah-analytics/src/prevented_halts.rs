@@ -10,8 +10,9 @@
 //!
 //! 1. **selects** the qualifying objective events already recorded by the source
 //!    subsystems (proxy credential rotation succeeded, proxy rate-limit absorbed,
-//!    loop-driver dispatcher restart, anti-halting resume-confirmed, and the
-//!    existing `SessionResumed{deliverer=Manager}` lifecycle event), and
+//!    loop-driver dispatcher restart, anti-halting resume-confirmed, the
+//!    existing `SessionResumed{deliverer=Manager}` lifecycle event, and the
+//!    recorder's resumed overload-resume episode), and
 //! 2. **dedups** each source by its natural per-episode identity (the "dedup
 //!    key" column of the Prevented-Halts-Metric.md Counted-Events table), so one
 //!    episode counts once no matter how many internal retries it took, and
@@ -45,10 +46,10 @@
 use crate::processor::{Derivation, SessionContext};
 use crate::store::{AnalyticsStore, Metric, Scope};
 use ah_rest_api_contract::{
-    AwaitingInputKind, ProxyHoldReason, SessionDeliverer, SessionEvent,
-    SessionPreventedHaltLeafCount,
+    AwaitingInputKind, OVERLOAD_RESUME_STATE_CLOSED, OVERLOAD_RESUME_STATE_WAKE, ProxyHoldReason,
+    SessionDeliverer, SessionEvent, SessionPreventedHaltLeafCount,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 /// The source of a counted episode: one row of the
@@ -77,6 +78,12 @@ pub mod source {
     /// (`specs/Agent-Safety-Prompts.md`, `specs/Prevented-Halts-Metric.md`
     /// § "Counted Events").
     pub const ANTI_HALTING: &str = "anti_halting";
+    /// A session a provider overload stopped, resumed by its recorder: an
+    /// overload-resume episode that closed `llm_traffic_succeeded` after
+    /// Agent Harbor typed its resume prompt (HD-AREQ6,
+    /// `specs/Halt-Discovery.md` § "Resuming after an overload the proxy
+    /// could not absorb").
+    pub const OVERLOAD_RESUME: &str = "overload_resume";
 }
 
 /// The prevented-halts **leaves**: the one table of each leaf's key,
@@ -140,8 +147,8 @@ pub mod leaf {
     pub const PROXY_OVERLOAD: &str = "proxy.overload";
     /// Credential rotation succeeded.
     pub const PROXY_ROTATION: &str = "proxy.rotation";
-    /// The overload resume of Halt-Discovery HD-AREQ6, once it is counted.
-    /// Nothing counts it yet: another campaign adds that source.
+    /// The overload resume of Halt-Discovery HD-AREQ6: an overload-resume
+    /// episode the recorder resumed ([`super::source::OVERLOAD_RESUME`]).
     pub const PROXY_OVERLOAD_RESUME: &str = "proxy.overload_resume";
     /// Dispatcher restarted.
     pub const LOOP_DISPATCHER_RESTART: &str = "loop.dispatcher_restart";
@@ -423,6 +430,11 @@ struct FoldState {
     /// Refinements read before the episode they refine (same key format): the
     /// leaf to count that episode in when it arrives.
     early_refinements: HashMap<String, &'static leaf::Leaf>,
+    /// Per session, the overload-resume episodes whose prompt was typed (a
+    /// `wake` with `prompted`) and that have not closed yet: the resumed
+    /// turns. An episode counts only when it closes from here, and the
+    /// session's absorbed overloads fold into it meanwhile.
+    resumed_turns: HashMap<String, HashSet<String>>,
 }
 
 /// One counted episode in [`FoldState::counted`].
@@ -445,6 +457,39 @@ struct CountedEpisode {
 #[derive(Default)]
 pub struct PreventedHaltsDerivation {
     state: Mutex<FoldState>,
+}
+
+/// The overload-resume episode `event` closes as a prevented halt
+/// ([`source::OVERLOAD_RESUME`], counted in [`leaf::PROXY_OVERLOAD_RESUME`]),
+/// keyed by its episode id, or what it does to `resumed_turns` (the
+/// session's open resumed turns): a prompted wake opens one, a close ends
+/// one.
+fn overload_resume_episode(
+    resumed_turns: &mut HashSet<String>,
+    event: &ah_rest_api_contract::SessionOverloadResumeEvent,
+) -> Option<Episode> {
+    let episode = String::from_utf8_lossy(&event.episode_id).into_owned();
+    if event.state == OVERLOAD_RESUME_STATE_WAKE.as_bytes() {
+        if event.prompted {
+            resumed_turns.insert(episode);
+        }
+        return None;
+    }
+    if event.state != OVERLOAD_RESUME_STATE_CLOSED.as_bytes() {
+        return None;
+    }
+    let resumed = resumed_turns.remove(&episode);
+    (resumed && event.reason == b"llm_traffic_succeeded").then(|| resumed_overload_episode(event))
+}
+
+/// The prevented-halt episode of an overload-resume close that
+/// [`overload_resume_episode`] counts: its leaf, source row and identity.
+fn resumed_overload_episode(event: &ah_rest_api_contract::SessionOverloadResumeEvent) -> Episode {
+    Episode {
+        leaf: leaf::by_key(leaf::PROXY_OVERLOAD_RESUME),
+        source: source::OVERLOAD_RESUME,
+        dedup_key: String::from_utf8_lossy(&event.episode_id).into_owned(),
+    }
 }
 
 impl PreventedHaltsDerivation {
@@ -600,7 +645,9 @@ impl PreventedHaltsDerivation {
                 match e.kind {
                     AwaitingInputKind::QuestionPending => leaf::MANAGER_ANSWER,
                     AwaitingInputKind::TurnEnded => leaf::MANAGER_CONTINUE,
-                    AwaitingInputKind::Unknown => return None,
+                    // A resume after credential rotation is not a Manager's
+                    // answer or continue.
+                    AwaitingInputKind::Unknown | AwaitingInputKind::LoginExpired => return None,
                 },
             ),
             _ => return None,
@@ -639,6 +686,15 @@ impl PreventedHaltsDerivation {
     /// (`PreventedHaltsExporter`, feature `otel`) the `ah.prevented_halts.count`
     /// counter, and [`SessionPreventedHalts`] the published count, so all of
     /// them count exactly the same episodes in the same leaves.
+    ///
+    /// Two sources need the session's history, which is why this and not
+    /// [`Self::episode_of`] is the rule. A resumed overload
+    /// ([`source::OVERLOAD_RESUME`], leaf [`leaf::PROXY_OVERLOAD_RESUME`]) is
+    /// an `OverloadResume` episode that closed `llm_traffic_succeeded` after a
+    /// `wake` that had the recorder type its prompt; and while such a resumed
+    /// turn is open, the session's `ProxyRateLimitAbsorbed` is that turn's own
+    /// answer, folded into the episode rather than counted again
+    /// (`specs/Prevented-Halts-Metric.md` § "Counted Events").
     pub fn sight(&self, ctx: &SessionContext, event: &SessionEvent) -> Option<Sighting> {
         let mut state = match self.state.lock() {
             Ok(guard) => guard,
@@ -667,7 +723,21 @@ impl PreventedHaltsDerivation {
                 episode_key: key,
             });
         }
-        let episode = Self::episode_of(event)?;
+        let episode = match event {
+            SessionEvent::OverloadResume(resume) => overload_resume_episode(
+                state.resumed_turns.entry(ctx.session_id.clone()).or_default(),
+                resume,
+            )?,
+            SessionEvent::ProxyRateLimitAbsorbed(_)
+                if state
+                    .resumed_turns
+                    .get(&ctx.session_id)
+                    .is_some_and(|turns| !turns.is_empty()) =>
+            {
+                return None;
+            }
+            _ => Self::episode_of(event)?,
+        };
         let key = Self::episode_key(ctx, episode.source, &episode.dedup_key);
         if state.counted.contains_key(&key) {
             return None;
@@ -924,9 +994,14 @@ impl SessionPreventedHalts {
                 leaf, episode_key, ..
             } => {
                 // A `Counted` sighting comes only from an event
-                // `episode_of` selects (a refinement never counts), so this
-                // always matches; staying total costs nothing.
-                if let Some(episode) = PreventedHaltsDerivation::episode_of(event) {
+                // `episode_of` selects, or from an overload-resume close the
+                // fold counted (a refinement never counts), so this always
+                // matches; staying total costs nothing.
+                let episode = match event {
+                    SessionEvent::OverloadResume(resume) => Some(resumed_overload_episode(resume)),
+                    _ => PreventedHaltsDerivation::episode_of(event),
+                };
+                if let Some(episode) = episode {
                     at.insert(episode_key.clone(), episodes.len());
                     episodes.push(FoldedEpisode {
                         timestamp: event.timestamp(),
@@ -1252,6 +1327,182 @@ mod tests {
         let mut store = AnalyticsStore::new();
         processor.process(&ctx, &events, &mut store);
         assert_eq!(count(&store, "s1", leaf::MANAGER_CONTINUE), 1);
+    }
+
+    /// One overload-resume event of episode `episode` (sequence `seq`).
+    fn resume(episode: &str, state: &str, reason: &str, ts: u64) -> SessionEvent {
+        SessionEvent::overload_resume(episode, state, reason, "seq", 1, 50, ts)
+    }
+
+    /// A wake of `episode` whose probe `probe` found, `prompted` when it
+    /// had the recorder type the resume prompt.
+    fn wake(episode: &str, attempt: u32, prompted: bool, ts: u64) -> SessionEvent {
+        let mut event = resume(episode, "wake", "", ts);
+        if let SessionEvent::OverloadResume(wake) = &mut event {
+            wake.attempt = attempt;
+            wake.probe = if prompted {
+                b"recovered".to_vec()
+            } else {
+                b"overloaded".to_vec()
+            };
+            wake.prompted = prompted;
+        }
+        event
+    }
+
+    /// The proxy's hand-off of sequence `seq`: not itself a prevented halt
+    /// (the overload reached the agent).
+    fn handed_off() -> SessionEvent {
+        SessionEvent::ProxyOverloadHold(ah_rest_api_contract::SessionProxyOverloadHoldEvent {
+            sequence_id: b"seq".to_vec(),
+            phase: b"handed_off".to_vec(),
+            outcome: Vec::new(),
+            transport: b"mitm-http".to_vec(),
+            attempts: 1,
+            waited_ms: 50,
+            retry_after_secs: 1,
+            handoffs: 1,
+            held_ms: 50,
+            timestamp: 5,
+        })
+    }
+
+    fn closed(episode: &str, reason: &str, ts: u64) -> SessionEvent {
+        resume(episode, "closed", reason, ts)
+    }
+
+    /// Fold `events` of session `s1` through one derivation; the store.
+    fn fold(events: &[SessionEvent]) -> AnalyticsStore {
+        fold_sessions(&[("s1", events)])
+    }
+
+    /// Fold each session's events, in turn, through ONE derivation, as the
+    /// analytics endpoint replays every in-scope session through one
+    /// processor.
+    fn fold_sessions(sessions: &[(&str, &[SessionEvent])]) -> AnalyticsStore {
+        let mut processor = MetricProcessor::empty();
+        processor.register(Box::new(PreventedHaltsDerivation::new()));
+        let mut store = AnalyticsStore::new();
+        for (session, events) in sessions {
+            processor.process(&SessionContext::new(*session), events, &mut store);
+        }
+        store
+    }
+
+    fn total(store: &AnalyticsStore, session: &str) -> u64 {
+        let scope = Scope::Session(session.to_string());
+        store
+            .counters()
+            .filter(|c| c.scope == scope && c.metric == Metric::PreventedHalt)
+            .map(|c| c.value)
+            .sum()
+    }
+
+    /// D6: an overload-resume episode that closed `llm_traffic_succeeded`
+    /// after the recorder typed its prompt is ONE prevented halt, however
+    /// many wakes it took, and a re-recorded close does not count again.
+    #[test]
+    fn a_resumed_overload_episode_counts_once() {
+        let store = fold(&[
+            handed_off(),
+            resume("seq#1", "opened", "turn_ended_after_handoff", 10),
+            wake("seq#1", 1, false, 20),
+            wake("seq#1", 2, true, 30),
+            closed("seq#1", "llm_traffic_succeeded", 40),
+            closed("seq#1", "llm_traffic_succeeded", 40),
+        ]);
+        assert_eq!(count(&store, "s1", leaf::PROXY_OVERLOAD_RESUME), 1);
+        assert_eq!(total(&store, "s1"), 1, "nothing else counted");
+    }
+
+    /// A prompted episode that ended any other way prevented nothing: a
+    /// human took over, the session ended, or the attempts ran out. An
+    /// episode that closed `llm_traffic_succeeded` with no prompt typed
+    /// (the agent's own re-send got through) was not resumed by Agent
+    /// Harbor. Neither counts.
+    #[test]
+    fn an_episode_not_resumed_by_its_prompt_does_not_count() {
+        for reason in ["human_input", "session_ended", "attempts_exhausted"] {
+            let store = fold(&[
+                resume("seq#1", "opened", "turn_ended_after_handoff", 10),
+                wake("seq#1", 1, true, 20),
+                closed("seq#1", reason, 30),
+            ]);
+            assert_eq!(total(&store, "s1"), 0, "{reason}");
+        }
+        let store = fold(&[
+            resume("seq#1", "opened", "turn_ended_after_handoff", 10),
+            wake("seq#1", 1, false, 20),
+            closed("seq#1", "llm_traffic_succeeded", 30),
+        ]);
+        assert_eq!(total(&store, "s1"), 0, "no prompt was typed");
+    }
+
+    /// The resumed turn's request may itself meet an overload the proxy
+    /// absorbs: its `ProxyRateLimitAbsorbed` is the answer that ends the
+    /// held sequence and closes the episode, one halt prevented, counted
+    /// once as the episode. An absorbed overload outside that window (before
+    /// the prompt, after the close) is its own episode and counts.
+    #[test]
+    fn the_resumed_turns_absorbed_overload_folds_into_the_episode() {
+        let store = fold(&[
+            SessionEvent::proxy_rate_limit_absorbed("req-before", 1, 50, 5),
+            resume("seq#1", "opened", "turn_ended_after_handoff", 10),
+            wake("seq#1", 1, true, 20),
+            SessionEvent::proxy_rate_limit_absorbed("req-resumed", 2, 100, 30),
+            closed("seq#1", "llm_traffic_succeeded", 31),
+            SessionEvent::proxy_rate_limit_absorbed("req-after", 1, 50, 40),
+        ]);
+        assert_eq!(count(&store, "s1", leaf::PROXY_OVERLOAD_RESUME), 1);
+        assert_eq!(
+            count(&store, "s1", leaf::PROXY_RATE_LIMIT),
+            2,
+            "the absorbed overloads before the prompt and after the close"
+        );
+        assert_eq!(total(&store, "s1"), 3);
+    }
+
+    /// D6b: an episode closed `abandoned` (it outlived its schedule, or the
+    /// recorder that took the recording over found it open) is no resumed
+    /// session, and its close ends the window: the session's absorbed
+    /// overloads after it count again as their own episodes.
+    #[test]
+    fn an_abandoned_episode_ends_the_fold_and_does_not_count() {
+        let store = fold(&[
+            resume("seq#1", "opened", "turn_ended_after_handoff", 10),
+            wake("seq#1", 1, true, 20),
+            SessionEvent::proxy_rate_limit_absorbed("req-resumed", 1, 50, 25),
+            closed("seq#1", "abandoned", 30),
+            SessionEvent::proxy_rate_limit_absorbed("req-after", 1, 50, 40),
+        ]);
+        assert_eq!(count(&store, "s1", leaf::PROXY_OVERLOAD_RESUME), 0);
+        assert_eq!(
+            count(&store, "s1", leaf::PROXY_RATE_LIMIT),
+            1,
+            "the absorbed overload after the close"
+        );
+        assert_eq!(total(&store, "s1"), 1);
+    }
+
+    /// One derivation replays many sessions: a resumed turn open in one
+    /// session folds only that session's absorbed overloads, and the same
+    /// episode id in two sessions is two episodes.
+    #[test]
+    fn a_resume_window_belongs_to_its_session() {
+        let a = [
+            resume("seq#1", "opened", "turn_ended_after_handoff", 10),
+            wake("seq#1", 1, true, 20),
+        ];
+        let b = [
+            SessionEvent::proxy_rate_limit_absorbed("req-b", 1, 50, 25),
+            resume("seq#1", "opened", "turn_ended_after_handoff", 30),
+            wake("seq#1", 1, true, 31),
+            closed("seq#1", "llm_traffic_succeeded", 32),
+        ];
+        let store = fold_sessions(&[("s1", &a), ("s2", &b)]);
+        assert_eq!(total(&store, "s1"), 0, "still resuming");
+        assert_eq!(count(&store, "s2", leaf::PROXY_RATE_LIMIT), 1);
+        assert_eq!(count(&store, "s2", leaf::PROXY_OVERLOAD_RESUME), 1);
     }
 
     #[test]

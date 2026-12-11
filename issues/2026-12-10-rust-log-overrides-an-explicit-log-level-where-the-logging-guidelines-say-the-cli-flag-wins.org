@@ -1,0 +1,51 @@
+#+TITLE: RUST_LOG overrides an explicit --log-level, where Logging-Guidelines says the CLI flag wins
+# cspell:ignore initialises
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-logging/src/lib.rs= (=init_to_file_with_config=, =init_with_writer=, =CliLoggingArgs::init_with_default_level=)
+  :severity: medium
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =CliLoggingArgs::init_with_default_level= (crates/ah-logging/src/lib.rs:475-506@0abed1535a)
+  resolves =self.log_level.unwrap_or(default_level)= (:481) and passes it to =init_to_file= or
+  =init= as the default level only. Both writers then build their filter with
+  =EnvFilter::try_from_default_env().unwrap_or_else(|_| … default_level …)=
+  (=init_to_file_with_config=, :899-901; =init_with_writer=, :984-986). When =RUST_LOG= is set,
+  the filter comes from =RUST_LOG= alone and the explicit =--log-level= is dropped. The doc
+  comments of these functions describe the level as "Default log level when RUST_LOG is not
+  set". =ah= reaches this path through =crates/ah-cli/src/main.rs:796@0abed1535a=, as does every
+  binary that uses =CliLoggingArgs=.
+
+* Expected
+
+  specs/Logging-Guidelines.md:659-665@0abed1535a (§ Environment Variable Integration): "CLI
+  arguments MUST work alongside `RUST_LOG` environment variable … # CLI takes precedence over
+  RUST_LOG / RUST_LOG=debug ./binary --log-level info  # Uses INFO level".
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged at 61eecd26de (re-checked at 61eecd26de; code read,
+  not run). No test asserts the precedence. The
+  effect is already visible in issues/2026-11-16-access-point-test-fixtures-inherit-rust-log-and-read-an-empty-log.org,
+  where a fixture's requested level is replaced by an inherited =RUST_LOG=.
+
+* Related
+
+  issues/2026-11-16-access-point-test-fixtures-inherit-rust-log-and-read-an-empty-log.org
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a test in =crates/ah-logging/tests= that
+  initialises with =log_level: Some(CliLogLevel::Info)= under =RUST_LOG=debug= into a capturing
+  writer, emits one =debug!= and one =info!=, and asserts that only the =info!= record is
+  written. It fails today because the =debug!= record is written too. Control: the same setup
+  with =log_level: None= under =RUST_LOG=debug= writes both records, as the spec allows. By
+  hand: =RUST_LOG=debug ah --log-level info session list= should print no DEBUG records;
+  today it prints them.

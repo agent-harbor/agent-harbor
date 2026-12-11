@@ -1,0 +1,45 @@
+#+TITLE: OpenCode.md's live-upgrade declaration says there is no AH_OPENCODE_BINARY override, but the resolver and the pending-upgrade probe honour it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit ah-3p-b, code reading)
+  :area: =crates/ah-agents/src/binary_resolver.rs= (=launch_resolution=), =crates/ah-agents/src/recovery_probe.rs=
+  :spec: =specs/3rd-Party-Agents/OpenCode.md= § Live-upgrade declaration, =quirks= row
+  :severity: low -- stale declaration; the declared quirk would make an LU check skip a supported override
+  :classification: DIFFERS
+  :END:
+
+* Observed
+  =binary_resolver.rs:636-639@0abed1535a= (=launch_resolution=):
+  #+begin_src rust
+  AgentSoftware::Opencode => LaunchResolution {
+      fallback_names: &["opencode-local"],
+      ..preferred("opencode", "AH_OPENCODE_BINARY")
+  },
+  #+end_src
+  =recovery_probe.rs:128@0abed1535a= resolves the probed binary through
+  =launch_resolution(software)=, so the override applies there too.
+  =OpenCode::new= (=opencode.rs:453@0abed1535a=) says "Honor the
+  AH_OPENCODE_BINARY override first". Tests set it
+  (=crates/ah-cli/tests/fs_snapshot_leak_zfs.rs:1085=, =start_tests.rs:3988=).
+
+* Expected
+  =specs/3rd-Party-Agents/OpenCode.md:641@0abed1535a=: "=quirks= | no
+  =AH_OPENCODE_BINARY= override, so the pending-upgrade check resolves it from
+  the search path only."
+
+* Evidence
+  Inferred from code reading, not executed.
+  - =rg -n 'AH_OPENCODE_BINARY' crates --type rust=
+  - =sed -n 120,135p crates/ah-agents/src/recovery_probe.rs=
+
+* Reproduction / test idea
+  Doc fix: drop the quirk (or replace with "=AH_OPENCODE_BINARY=, then
+  =opencode=, then =opencode-local="). A unit test in =recovery_probe.rs=
+  asserting =launch_resolution(Opencode).override_env_var == "AH_OPENCODE_BINARY"=
+  already effectively exists via =start_tests.rs:3988=.
+
+* Related
+  - =specs/Live-Upgrades.md= § Per-agent declarations

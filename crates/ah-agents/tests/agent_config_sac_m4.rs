@@ -33,9 +33,6 @@ use ah_agents::agent_config::tools::{
     permission_keys, restrict,
 };
 use ah_agents::agent_config::{AgentConfigInputs, AgentConfigPlan, TargetAgent, plan};
-use ah_config_types::agent_config::defaults::{
-    BUILTIN_MODEL_TIERS_ASSET, builtin_model_tiers_document,
-};
 use ah_config_types::agent_config::validate::{NEUTRAL_TOOLS, NeutralTool};
 use ah_config_types::agent_config::{AgentConfigResolution, ConsentQuery, resolve_agent_config};
 use ah_config_types::policy_floor::{ConfigScopeTier, ScopeRef, SessionPolicy};
@@ -375,9 +372,10 @@ effort = "max"
 max-turns = 5
 "#;
 
-/// A tier resolves through `agent-config.model-tiers.<tier>.<agent>`; a tier
-/// the agent has no model for, and a field the facet records as partial, are
-/// partial losses; the tier values are reported.
+/// A tier resolves through `agent-config.model-tiers.<tier>.<agent>`, else
+/// through ah-lib's world data (here the copy embedded in the build) limited
+/// to the agent version's built-in catalog; a field the facet records as
+/// partial is a partial loss; the tier values are reported.
 #[test]
 fn sac_m4_model_tiers_resolve_per_agent() {
     let mut log = TestLog::new("sac_m4_model_tiers_resolve_per_agent");
@@ -411,11 +409,24 @@ fn sac_m4_model_tiers_resolve_per_agent() {
     let launch = Launch::new();
     let gemini = launch.plan(&resolution, AgentSoftware::Gemini, "0.68.0");
     log.record("gemini", &gemini.report);
+    // No `model-tiers.fast.gemini` is configured: the world data's `fast`
+    // tier for Google, limited to Gemini CLI 0.68.0's catalog, which offers
+    // `gemini-3.1-flash-lite` and not `gemini-4-hydrogen`.
     let scout = line(&gemini, "scout");
-    assert_eq!(scout.result, ReportResult::Partial, "{scout:?}");
     assert!(
-        scout.detail.contains("the `fast` tier has no model for gemini"),
-        "{scout:?}"
+        !scout.detail.contains("tier has no model"),
+        "the world data fills the tier: {scout:?}"
+    );
+    let world = gemini
+        .report
+        .lines
+        .iter()
+        .find(|line| line.kind == "world-data" && line.name == "model-tiers.fast.gemini")
+        .expect("the world-data tier model is reported");
+    assert_eq!(world.result, ReportResult::Delivered, "{world:?}");
+    assert!(
+        world.detail.contains("`gemini-3.1-flash-lite` for subagent scout"),
+        "{world:?}"
     );
     // The subagent's own file: since SAC-M3 the plan may hold others (Gemini
     // CLI's `agents-md` settings for the default `agents-md = true`).
@@ -429,7 +440,7 @@ fn sac_m4_model_tiers_resolve_per_agent() {
         String::from_utf8(file.contents.clone()).unwrap()
     };
     let text = scout_file(&gemini);
-    assert!(!text.contains("model:"), "{text}");
+    assert!(text.contains("model: gemini-3.1-flash-lite"), "{text}");
     assert!(text.contains("- read_file"), "{text}");
     assert!(text.contains("max_turns: 5"), "{text}");
 
@@ -459,42 +470,6 @@ fn agents_json(plan: &AgentConfigPlan) -> serde_json::Value {
     serde_json::from_str(&args[at + 1]).expect("the --agents JSON")
 }
 
-/// The built-in defaults layer holding the model tiers that ship in ah-lib,
-/// read from the repository's `ah-lib/` and checked by the loader's parser.
-fn shipped_tiers_layer() -> ConfigLayerView {
-    let asset = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../ah-lib")
-        .join(BUILTIN_MODEL_TIERS_ASSET);
-    let text = fs::read_to_string(&asset).expect("the shipped model tiers");
-    ConfigLayerView {
-        scope: ScopeRef::new("built-in", ConfigScopeTier::Configured),
-        origin: Some("built-in defaults (ah-lib)".to_string()),
-        document: builtin_model_tiers_document(&text).expect("the shipped tiers are valid"),
-    }
-}
-
-/// Resolve the shipped tiers under one user-layer document.
-fn resolve_over_shipped_tiers(toml_text: &str) -> AgentConfigResolution {
-    let user: serde_json::Value =
-        serde_json::to_value(toml::from_str::<toml::Value>(toml_text).expect("valid TOML"))
-            .expect("TOML as JSON");
-    let layers = [
-        shipped_tiers_layer(),
-        ConfigLayerView {
-            scope: ScopeRef::new("user", ConfigScopeTier::Configured),
-            origin: None,
-            document: user,
-        },
-    ];
-    let resolution = resolve_agent_config(
-        &layers,
-        SessionPolicy::UNRESTRICTED,
-        &ah_config_types::agent_config::NoConsent,
-    );
-    assert!(resolution.faults.is_empty(), "{:?}", resolution.faults);
-    resolution
-}
-
 const SHIPPED_TIERS: &str = r#"
 [agent-config.model-tiers.balanced]
 claude = "claude-sonnet-of-the-user"
@@ -515,27 +490,29 @@ prompt = "Review $ARGUMENTS"
 model = "strongest"
 "#;
 
-/// The model tiers that ship in ah-lib resolve for a subagent and for a
-/// command (one resolver); a user layer overrides a shipped value; an agent
-/// the defaults leave out gets a `partial` line; a shipped value no item of
-/// the launch uses is not reported, a used one is.
+/// The model tiers that ship in ah-lib, now its world data (SAC-M14), resolve
+/// for a subagent and for a command (one resolver); a user layer's
+/// `model-tiers` value overrides the world data and the report says so; an
+/// agent whose provider is unknown (OpenCode with no model) gets a `partial`
+/// line with the reason; a world-data tier no item of the launch uses is not
+/// reported, a used one is, with its catalog's copy and `as-of` date.
 #[test]
 fn sac_m4_shipped_model_tiers_resolve_for_subagents_and_commands() {
     let mut log = TestLog::new("sac_m4_shipped_model_tiers_resolve_for_subagents_and_commands");
-    let resolution = resolve_over_shipped_tiers(SHIPPED_TIERS);
+    let resolution = resolve_user(SHIPPED_TIERS);
 
     let launch = Launch::new();
     let claude = launch.plan(&resolution, AgentSoftware::Claude, "2.1.322 (Claude Code)");
     log.record("claude", &claude.report);
     let agents = agents_json(&claude);
-    // Shipped: `fast` is `haiku` for Claude Code.
+    // World data: `fast` is `haiku` for Anthropic, which Claude Code offers.
     assert_eq!(agents["scout"]["model"], "haiku", "{agents}");
-    // The user's own value wins over the shipped `sonnet`.
+    // The user's own value wins over the world data's `sonnet`.
     assert_eq!(
         agents["planner"]["model"], "claude-sonnet-of-the-user",
         "{agents}"
     );
-    // A command's tier goes through the same resolver: shipped `strongest`.
+    // A command's tier goes through the same resolver: `strongest`.
     let review = claude
         .delivery
         .files
@@ -547,27 +524,40 @@ fn sac_m4_shipped_model_tiers_resolve_for_subagents_and_commands() {
     let tier = |plan: &AgentConfigPlan, name: &str| {
         plan.report.lines.iter().find(|line| line.name == name).cloned()
     };
-    let fast = tier(&claude, "model-tiers.fast.claude").expect("a used shipped tier is reported");
+    let fast =
+        tier(&claude, "model-tiers.fast.claude").expect("a used world-data tier is reported");
     assert_eq!(fast.result, ReportResult::Delivered, "{fast:?}");
+    assert_eq!(fast.kind, "world-data", "{fast:?}");
     assert!(
-        fast.detail.contains("`haiku` for subagent scout"),
+        fast.detail.contains("`haiku` for subagent scout")
+            && fast.detail.contains("anthropic's `fast` tier as of 2026-12-08"),
         "{fast:?}"
     );
-    assert!(fast.layer.starts_with("built-in layer"), "{fast:?}");
+    assert!(
+        fast.layer
+            .starts_with("world data ah-lib://world-data/providers/anthropic.toml"),
+        "{fast:?}"
+    );
     let strongest = tier(&claude, "model-tiers.strongest.claude").expect("reported");
     assert!(
-        strongest.detail.contains("command /review"),
+        strongest.detail.contains("`opus` for command /review"),
         "{strongest:?}"
     );
     let balanced = tier(&claude, "model-tiers.balanced.claude").expect("reported");
     assert!(balanced.layer.starts_with("user layer"), "{balanced:?}");
     assert!(
-        tier(&claude, "model-tiers.fast.gemini").is_none(),
-        "an unused shipped value is not reported: {:#?}",
+        balanced.detail.contains("overrides the world data"),
+        "{balanced:?}"
+    );
+    assert_eq!(
+        claude.report.lines.iter().filter(|line| line.kind == "world-data").count(),
+        2,
+        "only the world-data tiers an item used are reported: {:#?}",
         claude.report
     );
 
-    // Gemini CLI has shipped tiers too; its subagent files carry them.
+    // Gemini CLI resolves through Google's world data; its subagent files
+    // carry the model.
     let launch = Launch::new();
     let gemini = launch.plan(&resolution, AgentSoftware::Gemini, "0.68.0");
     log.record("gemini", &gemini.report);
@@ -580,15 +570,17 @@ fn sac_m4_shipped_model_tiers_resolve_for_subagents_and_commands() {
     let text = String::from_utf8(scout.contents.clone()).unwrap();
     assert!(text.contains("model: gemini-3.1-flash-lite"), "{text}");
 
-    // OpenCode has no shipped tier: the subagent and the command each get a
-    // `partial` line and run on the session's model.
+    // OpenCode's provider is its model's prefix, and this launch names no
+    // model: the subagent and the command each get a `partial` line, with
+    // the reason, and run on the session's model.
     let launch = Launch::new();
     let opencode = launch.plan(&resolution, AgentSoftware::Opencode, "1.19.5");
     log.record("opencode", &opencode.report);
     let scout = line(&opencode, "scout");
     assert_eq!(scout.result, ReportResult::Partial, "{scout:?}");
     assert!(
-        scout.detail.contains("the `fast` tier has no model for opencode"),
+        scout.detail.contains("the `fast` tier has no model for opencode")
+            && scout.detail.contains("names no model"),
         "{scout:?}"
     );
     let review = opencode

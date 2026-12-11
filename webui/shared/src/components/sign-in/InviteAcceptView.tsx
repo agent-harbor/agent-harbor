@@ -3,16 +3,20 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * `InviteAcceptView`: the `/auth/invite/:token` page, drawn in the sign-in
- * family's `SignInShell` (AUTH-1/2/3, AUTH-40–47). The card names the
- * organization, the inviter, the role and the invited email (AUTH-40), with a
- * skeleton of those lines while they load (AUTH-41). A link without a token,
- * or one the server does not know, says so and offers no Accept (AUTH-43); so
- * does an expired invitation (AUTH-44) and one already used, which offers
- * the plain "Sign in", or the dashboard to the invited account (AUTH-47). An
- * invitation for another email than the signed-in account's names both and
- * offers to sign in as the invited one (AUTH-46). A refused acceptance shows the server's reason and no Accept or
- * retry, only the way back (AUTH-44). A pure View: the route owns the
- * requests.
+ * family's `SignInShell` (specs/Design-System/WebUI/auth.md §2.5, AUTH-1/2/3,
+ * AUTH-40 to AUTH-47). Each state:
+ * - `loading`: a skeleton of the details lines (AUTH-41);
+ * - `idle` / `submitting`: the card names the inviter, the organization, the
+ *   role and the invited email, then Accept (AUTH-40, AUTH-42);
+ * - `other-account` / `switching`: the invitation is for another address than
+ *   the signed-in one; both are named and the action is "Sign in as <invited
+ *   email>" (AUTH-46);
+ * - `invalid` (no token, or a token the server does not know), `expired` and
+ *   `accepted`: what happened and what to do, with no Accept (AUTH-43, AUTH-44,
+ *   AUTH-47);
+ * - `error`: the server's reason for refusing, and the way back or to sign-up;
+ * - `success`: the welcome and the dashboard link (AUTH-45).
+ * A pure View: the route's ViewModel owns the requests.
  */
 
 import type { JSX } from 'solid-js';
@@ -21,288 +25,214 @@ import { Match, Show, Switch } from 'solid-js';
 import { SIGN_IN_LINK_CLASS, SignInButton, SignInMessage } from './SignInParts.js';
 import { SignInShell } from './SignInShell.js';
 
-/** The acceptance request: not sent, in flight, accepted or refused. */
-export type InviteAcceptViewState = 'idle' | 'submitting' | 'success' | 'error';
-
-/**
- * What the invitation's details say about the link (AUTH-41–47): still
- * loading; acceptable (`ready`); unknown to the server (`invalid`, a 404);
- * `expired`; already `accepted`; or acceptable only by another account than
- * the signed-in one (`another-account`).
- */
-export type InviteLinkState =
+export type InviteAcceptViewState =
   | 'loading'
-  | 'ready'
+  | 'idle'
+  | 'submitting'
+  | 'success'
+  | 'error'
   | 'invalid'
   | 'expired'
   | 'accepted'
-  | 'another-account';
+  | 'other-account'
+  | 'switching';
 
 /** The invitation as the card names it (AUTH-40). */
-export interface InviteDetails {
+export interface InviteAcceptInvitation {
   organization: string;
-  /** The role's display name ("Member"). */
-  role: string;
-  /** The email the invitation was issued to. */
-  email: string;
-  /** The inviter's display name, when the server names one. */
+  /** The inviter's display name, when the server reports it. */
   inviter?: string;
+  /** The role, as written on the card ("Member"). */
+  role: string;
+  /** The invited address. */
+  email: string;
 }
 
 export interface InviteAcceptViewProps {
   state: InviteAcceptViewState;
   /** False when the link carries no invitation token. */
   hasToken: boolean;
-  /** The link's state from the invitation's details; `ready` when not given. */
-  link?: InviteLinkState;
-  /** The invitation's details; the card falls back to generic copy without them. */
-  details?: InviteDetails | null;
-  /** The signed-in account's email, named in the `another-account` state. */
-  signedInEmail?: string | null;
-  /** The signed-in account is the invited one: a used invitation then leads to the dashboard. */
-  signedInAsInvited?: boolean;
-  /** The outcome's copy: the welcome, or the reason the acceptance failed. */
+  /** The outcome's copy: the welcome, the reason the acceptance failed, a failed sign-out. */
   message: string;
+  /** The invitation's details; absent until read, or when they cannot be. */
+  invitation?: InviteAcceptInvitation | null;
+  /** The signed-in account's address, for `other-account`. */
+  signedInEmail?: string | null;
   /** The server asked for an account first: offer to create one. */
   needsAccount?: boolean;
   onAccept: () => void;
-  /** Sign out and return to this invitation through the sign-in page (AUTH-46). */
+  /** "Sign in as <invited email>": signs out, then signs in with the token. */
   onSwitchAccount?: () => void;
-  /** The sign-out of `onSwitchAccount` is in flight. */
-  switching?: boolean;
-  /** Why the sign-out of `onSwitchAccount` failed, when it did. */
-  switchError?: string;
-  /** The sign-in page carrying this invitation's token (the accept flow's sign-in). */
   signInHref: string;
   signUpHref: string;
   homeHref?: string;
-  /** The plain sign-in page, for an invitation already used (AUTH-47); `/auth/login` by default. */
-  loginHref?: string;
+  /** Plain sign-in, for an invitation already used (AUTH-47). */
+  plainSignInHref?: string;
 }
 
-/**
- * The lines of the details while they load (AUTH-41): no blank card, no
- * Accept. Static: nothing infinite moves on these pages but an in-flight
- * spinner (AUTH-113).
- */
-function DetailsSkeleton(): JSX.Element {
-  return (
-    <div class="space-y-2" aria-hidden="true" data-skeleton="">
-      <div class="h-4 w-3/4 rounded bg-surface-skeleton" />
-      <div class="h-4 w-1/2 rounded bg-surface-skeleton" />
-    </div>
-  );
-}
+const PRIMARY_LINK_CLASS = 'btn btn-primary h-10 w-full';
 
-/**
- * An error message that takes focus when it appears, so a keyboard or
- * screen-reader user is taken to it (AUTH-111); each new error re-creates it.
- */
-function FocusedOnArrival(props: { testId: string; children: JSX.Element }): JSX.Element {
+/** "Jane Smith invited you to join **Acme Corp** as Member", then the invited address. */
+function InvitationLines(props: { invitation: InviteAcceptInvitation }): JSX.Element {
   return (
-    <div
-      tabIndex={-1}
-      class="focus-ring rounded-lg"
-      data-testid={props.testId}
-      ref={element => queueMicrotask(() => element.isConnected && element.focus())}
-    >
-      {props.children}
-    </div>
-  );
-}
-
-/** The organization, the inviter, the role and the invited email (AUTH-40). */
-function Details(props: { details: InviteDetails }): JSX.Element {
-  return (
-    <div class="space-y-1 text-sm text-text-secondary" data-testid="invite-details">
+    <div data-testid="invite-details" class="flex flex-col gap-1 text-sm text-text-secondary">
       <p>
-        {props.details.inviter
-          ? `${props.details.inviter} invited you to join `
-          : "You've been invited to join "}
-        <strong class="font-semibold text-text-primary">{props.details.organization}</strong>
-        {` as ${props.details.role}`}
+        {props.invitation.inviter
+          ? `${props.invitation.inviter} invited you`
+          : "You've been invited"}{' '}
+        to join{' '}
+        <strong class="font-semibold text-text-heading">{props.invitation.organization}</strong> as{' '}
+        {props.invitation.role}.
       </p>
       <p>
-        Invitation for <span class="font-medium text-text-primary">{props.details.email}</span>
+        Invitation for{' '}
+        <span class="font-medium break-all text-text-heading">{props.invitation.email}</span>
       </p>
     </div>
   );
 }
 
 export function InviteAcceptView(props: InviteAcceptViewProps): JSX.Element {
-  const link = () => props.link ?? 'ready';
-  // A link that can still be accepted, by this account or another one.
-  const open = () =>
-    props.hasToken &&
-    props.state !== 'error' &&
-    (link() === 'loading' || link() === 'ready' || link() === 'another-account');
-  // The footer's way to another account: the states that offer their own hide it.
-  const footerLink = () =>
-    props.state !== 'success' && link() !== 'another-account' && link() !== 'accepted';
-  const readStatus = () => {
-    if (link() === 'loading') return 'Loading the invitation…';
-    if (props.details && (link() === 'ready' || link() === 'another-account')) {
-      return `Invitation to ${props.details.organization} loaded.`;
-    }
-    if (props.details && link() === 'accepted') {
-      return `The invitation to ${props.details.organization} has already been used.`;
-    }
-    return '';
-  };
-  // AUTH-3: the heading names the organization once the details say which.
+  const state = (): InviteAcceptViewState => (props.hasToken ? props.state : 'invalid');
+  const refused = () => ['error', 'invalid', 'expired'].includes(state());
+  /** The context line is for an invitation still to answer, not a refused or used one. */
+  const invited = () => !refused() && state() !== 'accepted';
   const heading = () =>
-    props.details ? `Join ${props.details.organization}` : 'Join an organization';
-  const backHome = () => (
-    <a href={props.homeHref ?? '/'} class="btn btn-secondary h-10 w-full">
-      Back to dashboard
-    </a>
-  );
+    props.invitation && !refused()
+      ? `Join ${props.invitation.organization}`
+      : 'Join an organization';
+  const footer = () =>
+    ['loading', 'idle', 'submitting', 'error', 'invalid', 'expired'].includes(state());
   return (
     <SignInShell
       heading={heading()}
-      {...(open() ? { context: "You've been invited to Agent Harbor." } : {})}
+      {...(invited() ? { context: "You've been invited to Agent Harbor." } : {})}
       testId="invite-accept"
       footer={
-        <Show when={footerLink()}>
+        <Show when={footer()}>
           <a href={props.signInHref} class={SIGN_IN_LINK_CLASS}>
             Sign in to a different account
           </a>
         </Show>
       }
     >
-      <Show
-        when={props.hasToken}
+      <Switch
         fallback={
-          <SignInMessage tone="error" title="This invitation link is incomplete.">
-            Open the link from your invitation email again, or ask the person who invited you to
-            send a new one.
-          </SignInMessage>
+          <>
+            <Show
+              when={props.invitation}
+              fallback={
+                <p class="text-sm text-text-secondary">
+                  You have been invited to join an organization on Agent Harbor. Accept to join it
+                  with the account you are signed in with.
+                </p>
+              }
+            >
+              {invitation => <InvitationLines invitation={invitation()} />}
+            </Show>
+            <SignInButton
+              type="button"
+              label="Accept invitation"
+              busyLabel="Accepting…"
+              busy={state() === 'submitting'}
+              onClick={() => props.onAccept()}
+            />
+          </>
         }
       >
-        <Show
-          when={props.state !== 'success'}
-          fallback={
-            <>
-              <SignInMessage tone="success" role="status">
-                {props.message}
-              </SignInMessage>
-              <a href={props.homeHref ?? '/'} class="btn btn-primary h-10 w-full">
-                Go to dashboard
-              </a>
-            </>
-          }
-        >
-          <Show
-            when={props.state !== 'error'}
-            fallback={
-              <>
-                <FocusedOnArrival testId="invite-accept-error">
-                  <SignInMessage tone="error" title="This invitation can't be accepted.">
-                    {props.message}
-                  </SignInMessage>
-                </FocusedOnArrival>
-                <Show when={props.needsAccount} fallback={backHome()}>
-                  <a href={props.signUpHref} class="btn btn-primary h-10 w-full">
-                    Create an account to accept
-                  </a>
-                </Show>
-              </>
-            }
+        <Match when={state() === 'invalid'}>
+          <SignInMessage
+            tone="error"
+            title="This invitation link is incomplete or no longer valid."
           >
-            {/* One status region for the whole read: it says the read is under way,
-                then which invitation it found, or that it has been used. An
-                expired or unknown link says so in its own alert. */}
-            <p class="sr-only" role="status" data-testid="invite-read-status">
-              {readStatus()}
-            </p>
-            <Switch>
-              <Match when={link() === 'loading'}>
-                <DetailsSkeleton />
-              </Match>
-              <Match when={link() === 'invalid'}>
-                <SignInMessage tone="error" title="This invitation link is no longer valid.">
-                  It may have been revoked or mistyped. Ask the organization admin to send a new
-                  one.
-                </SignInMessage>
-                {backHome()}
-              </Match>
-              <Match when={link() === 'expired'}>
-                <SignInMessage tone="error" title="This invitation has expired.">
-                  Ask the organization admin to send a new one.
-                </SignInMessage>
-                {backHome()}
-              </Match>
-              <Match when={link() === 'accepted'}>
+            Open the link from your invitation email again, or ask the organization admin to send
+            you a new invitation.
+          </SignInMessage>
+        </Match>
+        <Match when={state() === 'loading'}>
+          <div
+            data-testid="invite-details-skeleton"
+            role="status"
+            aria-busy="true"
+            class="flex flex-col gap-2"
+          >
+            <span class="sr-only">Loading the invitation…</span>
+            <div
+              aria-hidden="true"
+              class="h-4 w-full rounded bg-surface-skeleton motion-safe:animate-pulse"
+            />
+            <div
+              aria-hidden="true"
+              class="h-4 w-2/3 rounded bg-surface-skeleton motion-safe:animate-pulse"
+            />
+          </div>
+        </Match>
+        <Match when={state() === 'expired'}>
+          <SignInMessage tone="error" title="This invitation has expired.">
+            Ask the organization admin to send you a new one.
+          </SignInMessage>
+        </Match>
+        <Match when={state() === 'accepted'}>
+          <SignInMessage tone="info" role="status" title="This invitation has already been used.">
+            Sign in with the invited account to reach the organization.
+          </SignInMessage>
+          <a href={props.plainSignInHref ?? '/auth/login'} class={PRIMARY_LINK_CLASS}>
+            Sign in
+          </a>
+        </Match>
+        <Match when={state() === 'other-account' || state() === 'switching'}>
+          <Show when={props.invitation}>
+            {invitation => (
+              <>
+                <InvitationLines invitation={invitation()} />
                 <SignInMessage
-                  tone="info"
+                  tone="warning"
                   role="status"
-                  title="This invitation has already been used."
+                  testId="invite-other-account"
+                  title={`This invitation is for ${invitation().email}; you are signed in as ${props.signedInEmail ?? 'another account'}.`}
                 >
-                  {props.signedInAsInvited
-                    ? 'Its organization is on your dashboard.'
-                    : 'Sign in to reach the organization.'}
+                  Sign in as {invitation().email} to accept it.
                 </SignInMessage>
-                {/* Signed in as the invited account, the way on is the dashboard;
-                    otherwise the plain sign-in, since the invitation's own would
-                    lead back here. */}
-                <Show
-                  when={props.signedInAsInvited}
-                  fallback={
-                    <a href={props.loginHref ?? '/auth/login'} class="btn btn-primary h-10 w-full">
-                      Sign in
-                    </a>
-                  }
-                >
-                  <a href={props.homeHref ?? '/'} class="btn btn-primary h-10 w-full">
-                    Go to dashboard
-                  </a>
-                </Show>
-              </Match>
-              <Match when={link() === 'another-account'}>
-                <Show when={props.details}>{details => <Details details={details()} />}</Show>
-                <SignInMessage tone="warning">
-                  This invitation is for {props.details?.email}; you are signed in as{' '}
-                  {props.signedInEmail}.
-                </SignInMessage>
-                <Show when={props.switchError}>
-                  <FocusedOnArrival testId="invite-switch-error">
-                    <SignInMessage tone="error" role="alert">
-                      {props.switchError}
-                    </SignInMessage>
-                  </FocusedOnArrival>
+                <Show when={props.message}>
+                  <SignInMessage tone="error">{props.message}</SignInMessage>
                 </Show>
                 <SignInButton
                   type="button"
-                  label={`Sign in as ${props.details?.email ?? 'the invited account'}`}
+                  label={`Sign in as ${invitation().email}`}
                   busyLabel="Signing out…"
-                  busy={props.switching === true}
+                  busy={state() === 'switching'}
                   onClick={() => props.onSwitchAccount?.()}
                 />
-              </Match>
-              <Match when={link() === 'ready'}>
-                <Show
-                  when={props.details}
-                  fallback={
-                    <p class="text-sm text-text-secondary">
-                      You have been invited to join an organization on Agent Harbor. Accept to join
-                      it with the account you are signed in with.
-                    </p>
-                  }
-                >
-                  {details => <Details details={details()} />}
-                </Show>
-                <SignInButton
-                  type="button"
-                  label="Accept invitation"
-                  busyLabel="Accepting…"
-                  busy={props.state === 'submitting'}
-                  onClick={() => props.onAccept()}
-                />
-              </Match>
-            </Switch>
+              </>
+            )}
           </Show>
-        </Show>
-      </Show>
+        </Match>
+        <Match when={state() === 'success'}>
+          <SignInMessage tone="success" role="status">
+            {props.message}
+          </SignInMessage>
+          <a href={props.homeHref ?? '/'} class={PRIMARY_LINK_CLASS}>
+            Go to dashboard
+          </a>
+        </Match>
+        <Match when={state() === 'error'}>
+          <SignInMessage tone="error" title="This invitation can't be accepted.">
+            {props.message}
+          </SignInMessage>
+          <Show
+            when={props.needsAccount}
+            fallback={
+              <a href={props.homeHref ?? '/'} class="btn btn-secondary h-10 w-full">
+                Back to dashboard
+              </a>
+            }
+          >
+            <a href={props.signUpHref} class={PRIMARY_LINK_CLASS}>
+              Create an account to accept
+            </a>
+          </Show>
+        </Match>
+      </Switch>
     </SignInShell>
   );
 }

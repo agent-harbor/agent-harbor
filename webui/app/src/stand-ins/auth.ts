@@ -11,40 +11,45 @@
 import type { AuthSubmissionState } from '@agent-harbor/platform-contract/viewmodel/auth-vm';
 import type { SubmitDecisionResult } from '@agent-harbor/platform-contract/viewmodel/device-verification-vm';
 
-import type { AuthPageServices, InvitationDetails } from '../pages/auth/services';
+import type { InvitationLookup } from '../pages/auth/invitation-details';
+import type { AuthPageServices } from '../pages/auth/services';
 
 export type StandInOutcome<T> = { ok: true; result: T } | { ok: false; error: string } | 'pending';
 
 export interface StandInAuthOptions {
   verifyEmail?: StandInOutcome<{ message: string }>;
   acceptInvitation?: StandInOutcome<{ message: string }>;
+  /**
+   * What the server says about the invitation; default: Jane Smith's pending
+   * invitation of alice@example.com to Acme Corp as a member.
+   */
+  invitationDetails?: InvitationLookup | 'pending';
+  /**
+   * The signed-in account's address (`null`: signed out); a function answers
+   * each ask in turn. Default: `null`.
+   */
+  signedInEmail?: string | null | (() => string | null);
+  /** Whether signing out succeeds; default: it does. */
+  signOut?: boolean | 'pending';
   /** The account calls' refusal (e.g. wrong password); default: each succeeds. */
   accountError?: string;
   /** The device decision's result; default: the decision taken. */
   decideDevice?: SubmitDecisionResult | 'pending';
-  /**
-   * The invitation's details (`GET /api/v1/auth/invite/:token`): the server
-   * does not know the token (`not-found`) or never answers (`pending`);
-   * default: a pending invitation to Acme Corp for alice@example.com.
-   */
-  invitation?: InvitationDetails | 'not-found' | 'pending';
-  /** The signed-in account's email; default: nobody signed in. */
-  signedInEmail?: string | null;
-  /** Whether the sign-out ends the session; default: it does. */
-  signOut?: boolean;
 }
 
-/** The stand-in invitation: pending, to Acme Corp, from Jane Smith. */
-export const STAND_IN_INVITATION: InvitationDetails = {
-  organization: 'Acme Corp',
-  role: 'member',
-  email: 'alice@example.com',
-  inviter: 'Jane Smith',
-  status: 'pending',
-  expiresAt: '2026-12-24T12:00:00.000Z',
-};
-
 const never = <T>() => new Promise<T>(() => {});
+
+/** The invitation the stand-in describes unless a story chooses another answer. */
+export const STAND_IN_INVITATION: InvitationLookup = {
+  kind: 'found',
+  details: {
+    organization: 'Acme Corp',
+    inviter: 'Jane Smith',
+    role: 'member',
+    email: 'alice@example.com',
+    status: 'pending',
+  },
+};
 
 function submission<T>(outcome: StandInOutcome<T>): Promise<AuthSubmissionState<T>> {
   if (outcome === 'pending') return never();
@@ -91,6 +96,19 @@ export function createStandInAuthPageServices(options: StandInAuthOptions = {}):
             options.acceptInvitation ?? { ok: true, result: { message: 'Invitation accepted.' } },
           )
         : missingToken('This invitation link is invalid.'),
+    invitationDetails: async token => {
+      const answer = options.invitationDetails ?? STAND_IN_INVITATION;
+      if (answer === 'pending') return never();
+      return token ? answer : { kind: 'not-found' };
+    },
+    signedInEmail: async () => {
+      const email = options.signedInEmail;
+      return typeof email === 'function' ? email() : (email ?? null);
+    },
+    signOut: async () => {
+      if (options.signOut === 'pending') return never();
+      return options.signOut ?? true;
+    },
     decideDevice: async decision => {
       const result = options.decideDevice;
       if (result === 'pending') return never();
@@ -99,12 +117,5 @@ export function createStandInAuthPageServices(options: StandInAuthOptions = {}):
         ? { state: 'approved', message: 'Device approved. You can return to your device.' }
         : { state: 'denied', message: 'Device denied. The login request was rejected.' };
     },
-    readInvitation: async () => {
-      const invitation = options.invitation ?? STAND_IN_INVITATION;
-      if (invitation === 'pending') return never();
-      return invitation;
-    },
-    signedInEmail: async () => options.signedInEmail ?? null,
-    signOut: async () => options.signOut ?? true,
   };
 }

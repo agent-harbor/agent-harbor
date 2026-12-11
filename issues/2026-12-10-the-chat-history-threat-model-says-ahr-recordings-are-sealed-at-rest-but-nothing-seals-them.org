@@ -1,0 +1,59 @@
+#+TITLE: The chat-history threat model says =.ahr= recordings are sealed at rest, but nothing seals them
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: specs/Encrypted-Chat-History-Database.md, specs/ah-agent-record.md, specs/Local-Mode.md, crates/ah-local-db/src/chat_history.rs
+  :kind: divergence
+  :severity: high
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :class: security
+  :END:
+
+* Observed
+
+  =encrypt_ahr_archive= / =decrypt_ahr_archive_or_passthrough=
+  (=crates/ah-local-db/src/chat_history.rs:607, :631@3f2dea326c=) have no
+  caller outside =chat_history.rs= and the =lib.rs= re-export (their
+  wrappers =encrypt_session_ahr= / =decrypt_session_ahr_or_passthrough=
+  have none either); every recording is written as plaintext =AHRC=.
+  =specs/ah-agent-record.md= (:70, :146) and =specs/Local-Mode.md= (:101)
+  repeat the claim.
+
+  Severity: high. The security claim is overstated: recordings are
+  plaintext on disk.
+
+* Expected
+
+  =specs/Encrypted-Chat-History-Database.md= §1 :179 ("=.ahr= files ...
+  are additionally sealed at rest in an =AHRE= v1 key-committing AEAD
+  envelope") and the §2.1 row :208 (offline disk / backup compromise incl.
+  =recordings/*.ahr=: "Yes") state current protection; the status table
+  (:14) says "⚠ Library functions only; the recorder does not call them
+  yet". The threat model and the other specs should say recordings are not
+  yet protected (or the recorder should seal them).
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only.
+
+* Related
+
+  - =issues/2026-12-10-the-ahre-envelope-header-and-aad-differ-from-the-chat-history-spec.org= (the envelope's format, once something calls it).
+  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding ECHD-2.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  An integration test that records a short session with the history key
+  available and reads the stored =recording.ahr=. Expected: the first 4
+  bytes are =AHRE= and the file opens with
+  =decrypt_session_ahr_or_passthrough= (fails today: the first 4 bytes are
+  =AHRC=). Control: a legacy =AHRC= file still replays. If the resolution
+  is instead to narrow the threat model, the record is closed by the edit
+  to the three specs, re-checked by a reader.

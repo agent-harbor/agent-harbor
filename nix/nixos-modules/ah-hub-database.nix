@@ -307,7 +307,10 @@ let
         SQL
         echo "ah-hub-db: restored cluster ${cfg.scope} to $horizon; raising the restore barrier (restore_id $restore_id)" >&2
         export PGHOST=${socketDir} PGPORT=${toString cfg.port} PGUSER=postgres PGDATABASE=${lib.escapeShellArg cfg.hub.database}
-        export AH_HUB_POSTGRES_URL=${lib.escapeShellArg "postgresql:///${cfg.hub.database}?host=${socketDir}&port=${toString cfg.port}&user=postgres"}
+        # The URL logs in as postgres (peer authentication on the socket) and
+        # acts as the hub's role (`-c role=…`, percent-encoded), so the hub's
+        # migrations, which `raise` applies first, create objects the hub owns.
+        export AH_HUB_POSTGRES_URL=${lib.escapeShellArg "postgresql:///${lib.escapeURL cfg.hub.database}?host=${socketDir}&port=${toString cfg.port}&user=postgres&options=-c%20role%3D${lib.escapeURL cfg.hub.user}"}
         export AH_RESTORE_ID="$restore_id" AH_RESTORE_HORIZON="$horizon"
         export PATH=${lib.makeBinPath (restoreCfg.barrierPackages ++ [ pkgs.coreutils ])}:$PATH
         # Fail closed: any non-zero exit, including "command not found" while
@@ -1145,13 +1148,21 @@ in
           called as
           `<barrierCommand> --restore-id <uuid> --horizon <targetTime|latest>`
           with `PGHOST`, `PGPORT`, `PGUSER=postgres`, `PGDATABASE` (the hub's
-          database), `AH_HUB_POSTGRES_URL` (the same, as a URL),
-          `AH_RESTORE_ID` and `AH_RESTORE_HORIZON` set.
+          database), `AH_HUB_POSTGRES_URL`, `AH_RESTORE_ID` and
+          `AH_RESTORE_HORIZON` set.
+
+          `AH_HUB_POSTGRES_URL` logs in as postgres but acts as the hub's role
+          (`hub.user`, through `options=-c role=…`), so whatever the hook
+          creates, such as the tables of the hub migrations the default
+          command applies first, is owned by the hub. The `PG*` variables stay
+          a plain superuser connection: a custom hook that creates objects
+          with psql must `SET ROLE` to the hub's role itself, or they end up
+          owned by postgres and the hub cannot use them.
 
           The default names the product command that writes the restore row
-          of specs/Durable-Execution-State-and-HA.md § 3 (Durable-HA M20).
-          Until that command exists the call fails, and so does the restore:
-          the barrier fails closed.
+          of specs/Durable-Execution-State-and-HA.md § 3 (Durable-HA M20); put
+          the `ah` package in `barrierPackages` for it. Without it the call
+          fails, and so does the restore: the barrier fails closed.
         '';
       };
       barrierPackages = lib.mkOption {

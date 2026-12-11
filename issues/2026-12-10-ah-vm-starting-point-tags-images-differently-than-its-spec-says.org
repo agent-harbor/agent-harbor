@@ -1,0 +1,52 @@
+#+TITLE: ah vm starting-point tags its images differently than its spec says
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/vm/recipe.rs= (=starting_point_tag_suffix=, =run_vm_starting_point=)
+  :spec: =specs/CLI/vm.md= § ah vm starting-point (SC11), DESCRIPTION, lines 431-438 @0abed1535a
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =run_vm_starting_point= derives the tag with =starting_point_tag_suffix=
+  (=crates/ah-cli/src/vm/recipe.rs:5497@0abed1535a=):
+  =startingpoint-<short-sha>-<materialization-key>= for =--clean= and
+  =startingpoint-<short-sha>-dirty-<materialization-key>= for =--dirty=. The tag
+  overrides the recipe's =output_image_pattern= tag, so the image is named like
+  =ah-linux-nixos-agent-harbor:startingpoint-abc123-deadbeef= (Docker) or
+  =ah-linux-nixos-24.11-agent-harbor-startingpoint-abc123-deadbeef= (a QEMU
+  store file), per the unit tests near line 15360. The function's own doc
+  comment (line 4531) says =<recipe.name>-startingpoint-<sha>-<materialization-hash>=.
+  The =--dry-run= output prints only that suffix as =tag:=.
+
+* Expected
+
+  =specs/CLI/vm.md:431-438@0abed1535a=: "The output image is tagged
+  =<recipe.name>:startingpoint-<short-sha>= (clean mode) or
+  =<recipe.name>:startingpoint-<short-sha>-dirty= (dirty mode)". A script that
+  looks a starting point up by that name does not find it.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading: =sed -n 5497,5503p crates/ah-cli/src/vm/recipe.rs=;
+  the tests at lines 15360-15380 show the full names.
+
+* Related
+
+  None found.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah vm starting-point --dry-run= prints =tag: startingpoint-<sha>-<key>=;
+  after a real run, =ah vm inspect <recipe.name>:startingpoint-<sha>= reports
+  the image not found.

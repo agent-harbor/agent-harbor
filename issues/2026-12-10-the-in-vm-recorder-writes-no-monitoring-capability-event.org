@@ -1,0 +1,57 @@
+#+TITLE: The in-VM recorder writes no monitoring capability event, so a VM session's AHR does not say what was or was not captured
+# cspell:ignore capabilit
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-cli/src/server/in_vm_local_services.rs (InVmLocalServices::execute_agent)
+  :spec: =specs/SC8-In-VM-Recording.md= "Observers (re-used wholesale from the local path)"
+  :severity: medium
+  :kind: gap
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =InVmLocalServices::execute_agent=
+  (=crates/ah-cli/src/server/in_vm_local_services.rs:5597@421bab188b=)
+  builds a =PassthroughRecorderConfig= (line 6311) and runs it (line 6407).
+  It never calls =PassthroughRecorder::write_session_info_record= and never
+  builds a =monitoring_capabilities= event. The file has no reference to
+  =monitoring_capabilities= or =AH_MONITORING_CAPABILITIES=.
+
+  The host paths do write it: the foreground recorder calls
+  =write_monitoring_capabilities_event= (=crates/ah-tui/src/record.rs:13416=)
+  and the headless one calls =recorder.write_session_info_record(0, payload)=
+  (=record.rs:9941=). The recorder itself writes nothing on its own; the
+  caller has to (=crates/ah-recorder/src/passthrough_recorder.rs:2098-2107=).
+
+  When the trace shim is missing, the in-VM path only logs a warning
+  (=in_vm_local_services.rs:5996-6002=). When MITM is off, it logs at debug.
+
+* Expected
+  specs/SC8-In-VM-Recording.md:41-49@421bab188b: without the shim "recording
+  continues with PTY + session-file observation only and the monitoring
+  capability event marks =tool_boundary_source: session-file=", and for the
+  MITM proxy "SC8 records its absence in the monitoring capability event".
+  The same section says the in-VM recorder has "the same shape =ah agent
+  start= uses on the host".
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading. A hub then cannot tell an uncaptured VM
+  session from one whose capture it has not received.
+
+* Related
+  None found. Searched issues/ for "monitoring capabilit" with "in-vm",
+  =InVmLocalServices=; audit-claim ledger for =in_vm_local_services=.
+
+* Confirmation
+  Not yet confirmed. Launch any agent in a VM executor, then read the
+  uploaded =events.ahr= on the host and look for an =EVENT_TAG_SESSION_INFO=
+  record of kind =monitoring_capabilities=. Expected: one, with
+  =llm_request_capture= and =tool_boundary_source= set. Actual (inferred):
+  none. Control: a host recording of the same agent (headless or foreground
+  =ah agent start=) contains the event today.

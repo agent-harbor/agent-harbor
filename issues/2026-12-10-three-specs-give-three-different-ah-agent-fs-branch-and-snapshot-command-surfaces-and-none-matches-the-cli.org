@@ -1,0 +1,88 @@
+#+TITLE: Three specs give three different ah agent fs branch and snapshot command surfaces, and none of them matches the CLI
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/ah-cli/src/agent/fs.rs= (=AgentHarborFsCommands=, =BranchCommands=, =SnapshotsOptions=)
+  :spec: =specs/AgentHarborFS/AgentHarborFS-CLI.md= (Command Overview, Examples); =specs/CLI/server.md= (filesystem utilities list after =ah agent fs snapshot=); =specs/AgentHarborFS/Branch-Directory-Architecture.md= (CLI Commands)
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The shipped surface (=crates/ah-cli/src/agent/fs.rs:170-262@3ea0520f05=):
+
+  | Command                    | Shipped form                                                                   |
+  |----------------------------+--------------------------------------------------------------------------------|
+  | take a snapshot            | =ah agent fs snapshot [--label L] [--activity ...] [--recorder-socket P]= (provider-based; no =--name=, no =--mount=) |
+  | list snapshots             | =ah agent fs snapshots [SESSION_ID] [--mount M] [--json]=                       |
+  | create a branch            | =ah agent fs branch create <SNAPSHOT_ID> [-n NAME] [--mount M]=                |
+  | list branches              | =ah agent fs branch list [--mount M] [--json]=                                 |
+  | enter a branch             | =ah agent fs branch enter <BRANCH_ID> [--mount M] <COMMAND>...=                |
+  | interpose                  | =ah agent fs interpose get/set [--mount M] [--enabled B] [--max-copy-bytes N] [--require-reflink B]= |
+
+  =--mount= is optional and defaults to =$XDG_RUNTIME_DIR/agentharborfs=
+  (=crates/ah-cli/src/agent/agentharborfs_helpers.rs:31=). The exception is
+  =interpose=, which requires it.
+
+  Severity: every documented invocation of =ah agent fs snapshot create=,
+  =snapshot list=, =branch create --from=, =branch enter --branch=, =branch
+  bind=, =branch exec= and =branch path= fails to parse.
+
+* Expected
+
+  Each of three specs documents a different surface, and none of them is the
+  shipped one:
+
+  - =specs/AgentHarborFS/AgentHarborFS-CLI.md:19-57@3ea0520f05=:
+    =snapshot create [--name] --mount=, =snapshot list --mount=,
+    =branch create --from <SNAPSHOT_ID> [--name] --mount=,
+    =branch enter --branch <BRANCH_ID> --mount -- CMD=,
+    =branch list --mount= (=--mount= required everywhere), plus the
+    =backstore=, =policy= and =snapshot copy-active= commands. Its examples
+    (=:134-146=) use =--from= and =--branch=.
+  - =specs/CLI/server.md:4108-4111@3ea0520f05=:
+    =ah agent fs snapshots <SESSION_ID>=, =branch create <SNAPSHOT_ID> [--name]=,
+    =branch bind <BRANCH_ID>= and =branch exec <BRANCH_ID> -- CMD=. There is no
+    =bind= or =exec= subcommand, and the list ends with "TODO: Use the consistent
+    style".
+  - =specs/AgentHarborFS/Branch-Directory-Architecture.md:290-330@3ea0520f05=:
+    =branch create --mount (required) --name --from <SNAPSHOT> (default: current default branch state) --materialization lazy|eager=,
+    with output "Branch ID and path"; =branch list --mount --format table|json|paths=;
+    and =branch path --mount --id|--name=. There is no =--materialization=, no
+    =--format=, no =branch path=, and =branch create= requires a snapshot.
+
+  =AgentHarborFS-Per-process-FS-mounts.md:83,260@3ea0520f05= uses a fourth
+  spelling, =branch create --from-snapshot <id>= (=:260= passes a snapshot
+  *name*, =clean=). Its =:88= sends readers to =AgentHarborFS-CLI.md= "for
+  complete CLI documentation".
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  Pick one owner for the =ah agent fs= surface (server.md's CLI section, or
+  AgentHarborFS-CLI.md), rewrite it to the shipped form or change the code to
+  it, and make the other two link to it. The missing control operations
+  themselves are filed separately:
+  =issues/2026-12-10-the-backstore-policy-snapshot-native-copy-active-and-interpose-control-operations-are-specified-but-no-server-serves-them.org=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah agent fs branch create --from <id> --mount <M>= is refused with "unexpected
+  argument '--from'". =ah agent fs snapshot create --name x= is taken as a rollout
+  payload, not as a subcommand. =ah agent fs branch exec <id> -- true= is refused
+  as an unknown subcommand.
+
+  Test idea: a clap-level test that parses every command line the specs show.
+  Keep the specs and that test in sync.

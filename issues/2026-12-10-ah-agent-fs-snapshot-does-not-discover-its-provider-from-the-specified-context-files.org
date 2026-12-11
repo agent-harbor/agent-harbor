@@ -1,0 +1,45 @@
+#+TITLE: =ah agent fs snapshot= does not discover its provider from =/.agentharborfs/context= or =.ah/branch-context=, relies on =AH_SNAPSHOT_PROVIDER=, and lets the sandbox context override an explicit =--fs-snapshots=
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a29
+  :area: crates/ah-cli/src/agent/fs.rs (AgentHarborFsCommands::snapshot); crates/ah-snapshot-service/src/lib.rs; crates/agentharborfs-core/src/path_classify.rs
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  In the snapshot path of =crates/ah-cli/src/agent/fs.rs@0abed1535a29=:
+  - =:520= reads =ah_snapshot_service::read_sandbox_context()= (=/run/ah/sandbox-context=, =crates/ah-snapshot-service/src/lib.rs:39=).
+  - =:595= =if let Some(ctx) = sandbox_context { request.provider = ctx.provider; … }= — taken whenever the file exists, before and regardless of the global =--fs-snapshots= flag (that flag only gates the take/skip decision at =:527= and is applied at =:618= in the =else= arm).
+  - =:609= otherwise uses the =AH_SNAPSHOT_PROVIDER= environment variable, then the selected/configured provider, then auto-detection.
+  Nothing reads a =/.agentharborfs/context= file — AgentHarborFS serves only =/.agentharborfs= and =/.agentharborfs/control= (=crates/agentharborfs-core/src/path_classify.rs:106-117@0abed1535a29=) — and nothing writes or reads =.ah/branch-context= (=rg 'branch-context' crates= has no such file path).
+
+  Severity: a hook or sub-agent that did not inherit the environment snapshots
+  with an auto-detected provider, and an explicit provider choice is ignored
+  inside a sandbox.
+
+* Expected
+
+  =specs/Composable-Branch-Agent-Workflow.md:268-281@0abed1535a29= (§ Discovery Priority): "1. =--fs-snapshots <PROVIDER>= CLI flag (explicit override) 2. =/.agentharborfs/context= virtual file (AgentHarborFS branch) 3. =/run/ah/sandbox-context= file (sandbox) 4. =.ah/branch-context= file in workspace root (non-AgentHarborFS branch) 5. =ah_fs_snapshots::provider_for(&cwd)=". Line 222: AgentHarborFS serves =/.agentharborfs/context= with =provider=, =branch_id=, =workspace_token=, =daemon_socket=; line 253: non-AgentHarborFS branches get a physical =.ah/branch-context=. Line 286: "the *snapshot provider identity* must be discoverable from the filesystem, not the environment."
+
+* Evidence
+
+  Found by reading code at 0abed1535a29; nothing was run. Re-checked unchanged
+  at 3ea0520f0533.
+
+  Read the snapshot function and grepped for the three context paths across =crates/=. No milestone or issue plans the two missing files. Not run.
+
+* Related
+
+  specs/FS-Snapshots/FS-Snapshots-Overview.md § Continuous snapshots are opt-in; specs/Composable-Branch-Agent-Workflow.md § Context Discovery.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: inside an =ah branch exec= of a Git branch, run =env -u AH_SNAPSHOT_PROVIDER -u AH_BRANCH_EXEC_PATH ah agent fs snapshot= and assert the snapshot is taken by the branch's provider; and with a sandbox context file naming =git=, =ah --fs-snapshots zfs agent fs snapshot= must use (or fail on) ZFS.

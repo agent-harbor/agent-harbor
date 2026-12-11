@@ -1,0 +1,79 @@
+#+TITLE: A metadata-only change to a lower-only file copies all of its data up, and the copyup_mode setting that should prevent it is never read
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/agentharborfs-core/src/vfs.rs= (=ensure_overlay_copy_up=, =set_mode=, =set_owner=, =set_times=, =xattr_set=, =xattr_remove=), =crates/agentharborfs-core/src/config.rs= (=OverlayConfig::copyup_mode=)
+  :spec: =specs/AgentHarborFS/AgentHarborFS.md= (§ Copy-up Triggers & Whiteouts; § Security, "Metadata Initialization"); =specs/AgentHarborFS/AgentHarborFS-Core-Testing.md= (U9)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - =set_mode=, =set_owner=, =set_times=, =xattr_set= and =xattr_remove= all
+    start with =self.ensure_overlay_copy_up(pid, path)?=
+    (=crates/agentharborfs-core/src/vfs.rs:15158=, =:4907=, =:12488=,
+    =:13913=, =:13970@3ea0520f05=). For a path only the lower layer has,
+    =ensure_overlay_copy_up= calls =copy_up_from_lower=
+    (=vfs.rs:3021-3048=). That copies the file's content (reflink, or
+    =read_to_end= into memory and =storage.allocate=, =vfs.rs:2964-2985=)
+    before the metadata change is applied. No metadata-only upper entry
+    exists. After a =chmod=, reads come from the copy, not from the lower
+    file.
+  - =OverlayConfig.copyup_mode: CopyUpMode= ("Copy-up policy for
+    metadata-only changes"; =Lazy=: "Copy up on first data write only",
+    =Eager=: "Copy up immediately on any metadata change",
+    =crates/agentharborfs-core/src/config.rs:968-969=, =:1013-1021@3ea0520f05=)
+    is set in literals (=agentharborfs-daemon/src/daemon.rs:1339=, =:1506=,
+    =agentharborfs-backstore-macos= tests) and read nowhere: =rg copyup_mode=
+    finds no read in =agentharborfs-core/src/vfs.rs= or any other crate. The
+    default =Lazy= therefore behaves as =Eager=.
+
+  Severity: right result, wrong cost: =chmod +x= or =touch -m= on a large
+  workspace file copies the whole file (into daemon memory when the backstore
+  cannot clone), and a documented setting has no effect.
+
+* Expected
+
+  - =specs/AgentHarborFS/AgentHarborFS.md:121@3ea0520f05=: "*Metadata-only
+    changes* (chmod/chown/utimens/xattr set) create a *metadata overlay*
+    entry without copying file data. Subsequent reads of file data continue
+    to pass through to lower until the first data write occurs."
+  - =AgentHarborFS.md:277=: "Once a metadata overlay (chmod/chown/utimens/xattr
+    set) exists, checks consult the *upper metadata* even if data still
+    passes through from lower."
+  - =specs/AgentHarborFS/AgentHarborFS-Core-Testing.md:121-124= (U9): "Call
+    =chmod("/x", 0600)= on an unmodified =/x= → creates metadata overlay
+    only. =stat("/x")= reports =0600=, but =read("/x")= continues to pass
+    through to lower until first data write."
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  - Two ways out: implement the metadata overlay (an upper node whose
+    stream still names the lower object until the first data write, which
+    =copyup_mode = Lazy= describes), or drop the "metadata overlay" text,
+    U9 and =CopyUpMode= and say that every mutation copies up.
+
+* Related
+
+  - A read-only open also copies up
+    (issues/2026-12-10-a-read-only-open-of-a-lower-only-file-through-a-branch-copies-it-up-into-the-branch-and-re-owns-it-to-the-reader.org,
+    and the draft
+    =2026-12-10-agentharborfs-md-contradicts-itself-on-whether-a-read-may-copy-a-lower-file-into-the-branch.org=).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  U9 as written: an overlay core over a lower directory with =/x= ("L",
+  several MiB). =set_mode(pid, "/x", 0o600)=. Assert that =copy_up_stats=
+  recorded no reflink and no byte copy, that =getattr= reports =0600=, and
+  that a later change to the lower =/x= is visible through a read. Today
+  the first assertion fails (one copy is recorded) and so does the last
+  (the branch reads its copy).

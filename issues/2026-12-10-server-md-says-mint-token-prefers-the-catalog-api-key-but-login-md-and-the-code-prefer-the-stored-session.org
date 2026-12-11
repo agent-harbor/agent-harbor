@@ -1,0 +1,66 @@
+#+TITLE: server.md says =ah executors mint-token= authenticates with the catalog entry's API key, but login.md and the code present the stored session first
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =crates/ah-cli/src/server_access.rs= (=resolve_server_access=), =crates/ah-cli/src/executor/mint_token.rs= (=MintTokenArgs::run=)
+  :spec: =specs/CLI/server.md= § ah executors mint-token, =--server= option, lines 1393-1397 @0abed1535a; =specs/CLI/login.md= "Using the stored session", lines 175-179 @0abed1535a
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =MintTokenArgs::run= (crates/ah-cli/src/executor/mint_token.rs:92@0abed1535a)
+  resolves the server with =RestTargetArgs::default().client_for_server=, which
+  calls =resolve_server_access= (crates/ah-cli/src/server_access.rs:194@0abed1535a).
+  That function presents a stored =ah login= session for the server's URL when
+  one exists. It uses the catalog entry's =api_key= only when there is no
+  session (=(None, Some(key))=, line 235). A catalog entry with
+  =api_key=/=api_key_file= therefore authenticates with =Authorization: Bearer=
+  whenever a session for that URL is also stored.
+
+* Expected
+
+  The two specs disagree:
+
+  - specs/CLI/server.md:1393-1397@0abed1535a (§ ah executors mint-token,
+    =--server=): "An =api_key=/=api_key_file= entry authenticates with
+    =Authorization: ApiKey <key>=; any other entry uses the bearer session
+    =ah login= stored for that URL." In this text the key wins.
+  - specs/CLI/login.md:175-179@0abed1535a ("Using the stored session"), which
+    names =ah executors mint-token=: the command "presents the session stored
+    for it, else the catalog entry's API key". In this text the session wins.
+    The =ah servers proxy= section of server.md (lines 1430-1435) says the same.
+
+  The code follows login.md. The difference matters because minting needs
+  =executor.admin= / =ManageExecutors=. An operator whose catalog entry carries
+  an admin API key, and who also has a less privileged signed-in session for
+  that URL, gets a 403 although server.md says the key is used. The
+  mint-token text should be brought in line with login.md, or the precedence
+  should change for this command.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run. First seen at
+  0abed1535a; the cited paths are unchanged since.
+
+  Inferred from code reading of =resolve_server_access=, lines 221-237: the
+  match on =(stored, target.api_key)= puts =Some(stored)= first.
+
+* Related
+
+  - specs/Self-Hosted-Fleet.md §3.5 (the shared resolver)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Configure =[servers.hub]= with =api_key_file= and also run
+  =ah login --server <same URL>= as a non-admin user. Then run
+  =ah executors mint-token --server hub= and observe that the request
+  carries =Bearer= (server log, or a test double for
+  =POST /api/v1/executors/bootstrap-token=) and is refused with 403.

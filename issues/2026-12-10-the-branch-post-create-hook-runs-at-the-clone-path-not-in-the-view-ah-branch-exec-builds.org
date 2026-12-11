@@ -1,0 +1,73 @@
+#+TITLE: The branch post-create hook runs at the clone path, not in the path-preserving view ah branch exec builds
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/rest_branch_cmd.rs= (=RestBranchCreateArgs::run_local=, =run_branch_hook=)
+  :spec: =specs/CLI/snapshot.md= § ah branch, "Lifecycle hooks", lines 127-130 @0abed1535a; =specs/Configuration.md= § [branch], lines 5405 and 5417-5418 @0abed1535a
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =RestBranchCreateArgs::run_local=
+  (=crates/ah-cli/src/rest_branch_cmd.rs:1574-1615=@0abed1535a) runs
+  =post-create= in one of three ways:
+  - =run_branch_hook_bound= for an interpose branch, which matches =exec=;
+  - =run_branch_hook_confined= for an untrusted hook under a session
+    sandbox;
+  - otherwise =run_branch_hook= (:2163), a plain =Command= with
+    =current_dir(output.exec_path)=.
+
+  The context is =BranchContext::at_provider_path= (:1576), so
+  =AH_BRANCH_PATH= = =AH_BRANCH_EXEC_PATH= = the clone's path. For a
+  =cow-overlay= ZFS or Btrfs branch (or an AgentHarborFS kernel-transport
+  branch) on Linux, =ah branch exec= instead builds the path-preserving
+  view: =run_in_branch= → =BranchView::BoundOverSourcePath= (=crates/ah-cli/src/branch_context.rs:1153=).
+  That view shows the branch at the source path. =ah branch create --exec=
+  uses that view too (:1664-1683). The hook does not. A bootstrap hook that
+  warms build caches or writes absolute paths therefore records the clone
+  path, which the view exists to avoid.
+
+* Expected
+
+  The two specs disagree:
+  - =specs/CLI/snapshot.md:127-130=@0abed1535a: "=[branch] post-create=
+    runs *inside* the new branch *after* allocation to bootstrap it,
+    through the launcher =ah branch exec= uses (bound to the branch when
+    the branch is isolated by process interposition)". That launcher
+    path-preserves a =cow-overlay= clone (:321-335: "Absolute paths, build
+    caches and compiler artifacts therefore stay valid").
+  - =specs/Configuration.md:5405=, =:5417-5418=@0abed1535a:
+    "post-create ... (cwd = exec_path)", "current directory = the branch's
+    =exec_path=". It also says hooks get "the same branch context that
+    =ah branch exec= exports" (:5426-5428), but =exec= exports
+    =AH_BRANCH_PATH= = the source path in a bound view.
+
+  The code follows Configuration.md. One rule should be chosen. The
+  snapshot.md rule matches what =--exec= and =ah branch exec= do.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading of the three hook call sites at
+  =rest_branch_cmd.rs:1593-1615=, compared with the =--exec= branch at
+  =:1664-1683=.
+
+* Related
+
+  - =specs/FS-Snapshots/FS-Snapshots-Overview.md= (path stability requirement).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On Linux ZFS: =ah branch create --working-copy cow-overlay --branch-post-create 'pwd > .hook-pwd; echo $AH_BRANCH_PATH >> .hook-pwd'=,
+  then =ah branch exec <id> -- cat .hook-pwd=. Under snapshot.md both
+  lines would be the source path. Predicted: both are the clone's
+  mountpoint.

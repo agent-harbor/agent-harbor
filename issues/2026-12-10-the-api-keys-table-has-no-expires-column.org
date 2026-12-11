@@ -1,0 +1,58 @@
+#+TITLE: The API keys table has no Expires column, so a key's expiry date is never shown
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/components/portal/PortalApiKeyManager.tsx= (keys table)
+  :spec: =specs/Design-System/WebUI/portal-and-admin.md= PORT-11 (Table)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  The table header (=PortalApiKeyManager.tsx:435-470=) has Key, Description,
+  Status, Created, Last Used and an unlabelled actions column. The rows
+  (=:473-515=) use =key.expires_at= only inside the status cell
+  (=!isExpired(key.expires_at)=, =:490=) to choose Active or Expired. The
+  create form asks for an "Expiration Date (optional)" (=:284-294=), so the
+  value is known, but it is never displayed. There is no "Expiring" state.
+
+  Severity: medium. A user who set an expiry when creating a key cannot see
+  when it ends until it shows "Expired"; there is no "Expiring" warning
+  either.
+
+* Expected
+
+  =portal-and-admin.md:136-142= PORT-11: "Columns Key (prefix in mono code
+  chip + description), Created, Last used, Expires, Status, actions; (...)
+  dates relative with absolute on hover; status per SET-32 (Active /
+  Expiring / Expired / Revoked as dot + word". PORT-90 (=:304-305=) treats
+  Expires as the first column to collapse on narrow widths, which assumes it
+  exists.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git show origin/agents:webui/app/src/components/portal/PortalApiKeyManager.tsx | sed -n 435,470p=.
+
+* Related
+
+  - WBG-M3 (=milestones/2026-11-30-WebUI-Brief-Gaps.milestones.org:69-88=)
+    records the expired key's Revoke and the lost create answer, not the
+    missing column.
+  - Header padding and =text-muted= headers are in the portal-and-admin
+    small-details issue of 2026-12-10.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea (inferred from source, not run): render with a key whose
+    =expires_at= is seven days ahead; assert a column header "Expires" and a
+    cell with the relative date whose =title= is the absolute date, and the
+    status "Expiring". A key with no =expires_at= shows "Never".

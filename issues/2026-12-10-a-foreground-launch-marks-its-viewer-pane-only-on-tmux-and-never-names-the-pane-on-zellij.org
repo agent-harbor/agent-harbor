@@ -1,0 +1,50 @@
+#+TITLE: A foreground launch marks its viewer pane only on tmux; on zellij the pane name is never set
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/detach.rs= (=tag_viewer_pane=)
+  :severity: low
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =tag_viewer_pane= (detach.rs:885-922@0abed1535a) returns at once when =TMUX=
+  is unset (:893) or =TMUX_PANE= is empty. Otherwise it sets
+  =@ah_attach_session=, =@ah_agent_pid= and =@ai_tool= with
+  =tmux set-option -p=. There is no zellij branch:
+  =git grep -n -i zellij origin/agents -- crates/ah-cli/src/detach.rs= finds
+  no hit, and no other code in =crates/ah-cli/src= names the launch's pane
+  on zellij (the zellij =rename-pane= calls live in =crates/ah-mux/src/zellij.rs=
+  and serve placements, not this launch).
+
+* Expected
+
+  specs/Live-Upgrades.md:659-664@0abed1535a, § What the foreground viewer
+  still owes the person who launched it, "Pane marker": "The launch tags its
+  pane the way placements already do (=@ah_attach_session=<id>= on tmux, the
+  pane name on zellij, CLI/session.md § PLACEMENT) and adds =@ah_agent_pid=,
+  so crash respawn (§ Viewer Upgrades) and a session-restoring script […] can
+  find the session without the agent being the pane's descendant."
+
+* Evidence
+
+  Code reading at 0abed1535a, re-checked at 455b516656, unchanged (code read, not run). No test
+  covers zellij.
+
+* Related
+
+  issues/2026-11-03-closing-the-viewer-of-an-ah-agent-launch-ends-its-agent.org
+  (the viewed launch is opt-in through =AH_FOREGROUND_VIEWER=1=).
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a Linux test in =crates/ah-cli/tests=
+  that, in a zellij pane, runs =AH_FOREGROUND_VIEWER=1 ah claude= (or a test agent) and
+  lists the panes (=zellij action list-panes=), asserting the launch's pane is named for
+  the session as placements name theirs. It fails today: the pane's name is unchanged and
+  nothing names the session. Control: the same launch in a tmux pane sets
+  =@ah_attach_session= and =@ah_agent_pid= on the pane, which passes.

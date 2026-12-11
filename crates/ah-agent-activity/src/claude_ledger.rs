@@ -55,6 +55,10 @@ const STOP_HOOK_FEEDBACK_PREFIX: &str = "Stop hook feedback";
 /// turn is over, `Stop` hooks included (§ Turn starts).
 const TURN_END_SUBTYPE: &str = "turn_duration";
 
+/// The `error` code of Claude Code's `<synthetic>` API-error line for an
+/// expired or missing login.
+const LOGIN_EXPIRED_ERROR: &str = "authentication_failed";
+
 /// Interprets Claude Code transcript lines as activity signals.
 #[derive(Clone, Debug, Default)]
 pub struct ClaudeTaskLedger {
@@ -171,10 +175,19 @@ impl ClaudeTaskLedger {
                 == Some("<synthetic>")
                 || line.get("isApiErrorMessage").and_then(Value::as_bool).unwrap_or(false);
             if synthetic {
-                out.push(Signal::ParkedAt {
-                    kind: ParkKind::TurnEnded,
-                    at_ms,
-                });
+                // Claude Code names an expired or missing login
+                // `error: "authentication_failed"` ("Login reached its time
+                // limit · Please run /login" in 2.1.322, "Not logged in ·
+                // Please run /login" in 2.1.198). The code is read, not the
+                // wording, which changes between releases
+                // (`specs/Session-Activity-States.md` § An expired login).
+                let kind = if line.get("error").and_then(Value::as_str) == Some(LOGIN_EXPIRED_ERROR)
+                {
+                    ParkKind::LoginExpired
+                } else {
+                    ParkKind::TurnEnded
+                };
+                out.push(Signal::ParkedAt { kind, at_ms });
                 return;
             }
             out.push(Signal::TurnEvidence { at_ms });
@@ -544,7 +557,9 @@ pub fn ledger_projection(line: &Value) -> Option<Value> {
     copy_fields(line, &mut out, &["timestamp", "isSidechain"]);
     match kind {
         "assistant" => {
-            copy_fields(line, &mut out, &["isApiErrorMessage"]);
+            // `error` is Claude Code's error code (`authentication_failed`,
+            // `rate_limit`), never the message's text.
+            copy_fields(line, &mut out, &["isApiErrorMessage", "error"]);
             let mut message = Map::new();
             if line.pointer("/message/model").and_then(Value::as_str) == Some("<synthetic>") {
                 message.insert("model".into(), "<synthetic>".into());

@@ -1,0 +1,50 @@
+#+TITLE: The [memory] configuration section of Agent Memory is declared nowhere and read by no code
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Memory.md, specs/Configuration.md, crates/ah-semantic-index/src/scanner.rs
+  :kind: divergence
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Memory.md vs configuration and ah-semantic-index
+  :END:
+
+* Observed
+  - =specs/Agent-Memory.md= § "Configuration", lines 266-270@0abed1535a:
+    #+begin_src toml
+    [memory]
+    directory = ".ah/memory"    # relative to workspace root
+    index_with_semantic = true  # index memory files in the Semantic Index
+    #+end_src
+  - =specs/Configuration.md= and =specs/configuration-keys-inventory.md= declare no =[memory]=
+    section and no =memory.directory= / =memory.index_with_semantic= key
+    (=rg -n '\[memory\]|memory\.directory|index_with_semantic'= over both files: no match).
+  - Code: no reader of either key (=rg -n 'index_with_semantic|index-with-semantic'= over =crates=:
+    no match). The memory directory is hard-coded: =crates/ah-semantic-index/src/scanner.rs= line 83
+    (=PathBuf::from(".ah/memory")=), =crates/ah-rest-server/src/handlers/manager_agent.rs= line 128,
+    =crates/ah-rest-server/src/handlers/sdk.rs= line 4379 (=MEMORY_RELATIVE_DIRECTORY=).
+
+* Expected
+  Either the keys exist as Configuration.md requires of every user-facing knob (scope, flag form,
+  inventory entry, a test; kebab-case like the other keys) and the scanner and the other readers use
+  them, or Agent-Memory drops the section and states that the directory is fixed at =.ah/memory=.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read: Agent-Memory § Configuration,
+  Configuration.md, configuration-keys-inventory.md, the three code sites above.
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Drop the section from Agent-Memory (cheapest, matches the code and the spec's "no special
+  configuration" spirit), or declare =memory.directory= / =memory.index-with-semantic= in
+  Configuration.md and thread them through the scanner and both REST readers.
+
+* Related
+  specs/Configuration.md; specs/Semantic-Index.md.
+
+* Confirmation
+  Not yet confirmed. Test idea (=crates/ah-semantic-index= scanner tests): a workspace with
+  =[memory] directory = "notes/memory"= in its =.ah/config.toml= and a markdown file there; the spec
+  expects the scanner to yield it with =DocType::Memory=; the code yields nothing from that directory.
+  Exact comparison; all platforms.

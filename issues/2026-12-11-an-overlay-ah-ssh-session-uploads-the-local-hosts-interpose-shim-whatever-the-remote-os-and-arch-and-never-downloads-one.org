@@ -1,0 +1,92 @@
+#+TITLE: An overlay =ah ssh= session uploads the local host's interpose shim to the remote whatever the remote OS and arch, and never downloads one
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-cli/src/task.rs (open_remote_session_and_env), crates/ah-remote-session/src/lib.rs (RemoteSession::open), crates/ah-remote-session/src/deploy.rs (shim_provision_source)
+  :spec: =specs/SSH-Remote-Sessions.md= "1.3 v1 scope (decided)", "4.6 Filesystem consistency"
+  :severity: medium
+  :class: security
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  - =crates/ah-cli/src/task.rs:2821-2824@56b0a9b1b7= (=open_remote_session_and_env=):
+    for =--agentharborfs= and =--sandbox= the shim to deploy is
+    =Some(shim_path.clone())=, where =shim_path= is
+    =find_agentharborfs_interpose_shim()= (=crates/ah-cli/src/sandbox.rs:8066@56b0a9b1b7=),
+    the library built for the local host. It is the one the local agent
+    preloads.
+  - =crates/ah-remote-session/src/lib.rs:264-280@56b0a9b1b7= (=RemoteSession::open=)
+    provisions that file with =deploy::shim_provision_source(&provision_source)=.
+    The daemon next to it is picked for the probed remote platform
+    (=probe::resolve_portable_daemon(&platform)=, lines 211-221); the shim is
+    not. Nothing compares the shim's format or architecture with the probe.
+  - =crates/ah-remote-session/src/deploy.rs:543-545@56b0a9b1b7=
+    (=shim_provision_source=) always returns =ProvisionSource::Auto { fallback: None }=,
+    so =--daemon-url= never applies to the shim. Its doc comment (lines
+    538-541) says that when the local host lacks a matching binary "the shim is
+    likewise absent and provisioning surfaces a clear error". That does not
+    happen: =task.rs= refuses to start without a local shim (2773-2780), so
+    one is always present and is always uploaded.
+  - The daemon then preloads it into every command-exec child:
+    =crates/ah-remote-session-daemon/src/command_exec.rs:231@56b0a9b1b7=
+    (=LoopbackFsEnv::env_entries=) sets =LD_PRELOAD= to it on Linux.
+
+  On a Linux remote whose architecture or OS differs from the local host (a
+  Mac laptop, or an x86_64 client with an aarch64 server), =ld.so= cannot load
+  the uploaded library, prints a warning and runs the command without it. The
+  command then reads and writes the real remote disk, not the daemon's
+  =FsCore= overlay that the agent's own forwarded file ops use.
+
+* Expected
+  =specs/SSH-Remote-Sessions.md:361-364@56b0a9b1b7= (§ 1.3): "**Provisioning:**
+  the daemon and (for overlay/sandbox modes) the interpose shim are provisioned
+  on the target. The provisioner uploads them over the transport **or downloads
+  them from a release URL on the target itself** (§4.3) — useful when the local
+  host lacks a binary matching the remote OS/arch."
+
+  § 4.3 (lines 492-494): the uploaded binary is "matched to the remote
+  OS/arch".
+
+  =specs/SSH-Remote-Sessions.md:571-574@56b0a9b1b7= (§ 4.6): "The agent's
+  forwarded file ops and any remote command's file ops must observe a single
+  AgentHarborFS state. We guarantee this by having the remote daemon serve
+  **one** =FsCore= instance and wiring remote children to it via the daemon's
+  loopback socket with the interpose shim".
+
+  =milestones/SSH-Remote-Sessions.milestones.org:488@56b0a9b1b7= (M11,
+  completed) marks done: "Provisioner can fetch the daemon (and shim, for
+  overlay/sandbox) from a release URL **on the target** ... keyed by the probed
+  OS/arch". Only the daemon download exists.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  - =issues/2026-11-30-a-remote-sandbox-request-runs-the-agent-without-its-sandbox-profile.org=
+    (the =--sandbox= profile is not applied; separate defect, same mode).
+  - =milestones/SSH-Remote-Sessions.milestones.org= M5 and M6 (planned) cover
+    macOS and Windows remotes; neither has a shim-per-remote-platform
+    deliverable.
+  - Searched =issues/= for "shim_provision_source", "fs_shim_binary",
+    "cross-arch", "wrong ELF"; and the audit ledger. None found.
+
+* Confirmation
+  Not yet confirmed. Repro idea: from an x86_64 Linux client, run
+  =ah ssh user@aarch64-host --agentharborfs --workdir /srv/ws --agent codex --
+  "create probe.txt with echo hi > probe.txt"= (or any routed command that
+  writes a file). Expected: the session refuses to start, or deploys an
+  aarch64 shim; the file lands in the overlay and not in =/srv/ws=. By the
+  code: =daemon.log= / the command output shows =ld.so= ignoring the preload,
+  and =/srv/ws/probe.txt= exists on the remote disk. A unit-level test: give
+  =RemoteSession::open= a =MockRemoteExecutor= whose =uname -sm= answers
+  =Linux aarch64= and check which shim file is uploaded. Control: in the same
+  test the daemon uploaded is the one =resolve_portable_daemon= picks for
+  =Linux aarch64=, and a probe answering the local host's OS/arch makes the
+  local shim the right upload.

@@ -1,0 +1,52 @@
+#+TITLE: The activity view's "Save as default" writes the numbered =ui.activity.verbosity= setting, not =ui.activity.style=
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: webui/shared/src/lib/ui-settings.ts, webui/app/src/pages/task-details/TaskDetailsPageView.tsx, webui/shared/src/lib/activity-feed/gui-style.ts
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =webui/shared/src/lib/ui-settings.ts:43@3f2dea326c= maps
+  =ui.activity.verbosity= to the localStorage key
+  =ah.ui.activity.verbosity=;
+  =webui/app/src/pages/task-details/TaskDetailsPageView.tsx= (:760, :797)
+  saves the numbered verbosity and the page reads =?verbosity=N=,
+  translated through =VERBOSITY_FOR_STYLE=
+  (=webui/shared/src/lib/activity-feed/gui-style.ts=).
+
+* Expected
+
+  =specs/Executive-Turn-Summary.md= ETS-AREQ1/3 (:75-77,
+  :150-158@3f2dea326c): the default is saved as =ui.activity.style= in
+  personal config, and the URL carries =?style==.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only (reported by the section-7 reviewer; the settings key was
+  re-checked).
+
+* Related
+
+  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding ETS-1.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A test in =webui/shared/src/lib/ui-settings.test.ts= (or a component
+  test of the GUI style menu) chooses Executive and activates Save as
+  default. Expected: the personal-config write is
+  =ui.activity.style = "executive"= and the local copy is under
+  =ah.ui.activity.style=; a page opened with =?style=compact= renders
+  Compact. Today: =ah.ui.activity.verbosity= holds a number and only
+  =?verbosity=N= is read. Control: no key named =ui.activity.verbosity=
+  is written.

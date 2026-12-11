@@ -1,0 +1,40 @@
+#+TITLE: The left sidebar tree has no keyboard navigation: no roving tabindex, arrows or Right/Left expand
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/sidebar/WorkspaceSidebar.tsx= (=Row=, =WorkspaceSidebar=)
+  :spec: =specs/Design-System/WebUI/left-sidebar.md= LSB-47, § 6 Interaction states
+  :severity: medium -- a numbered keyboard requirement is unimplemented; keyboard users Tab through every row, pie and count
+  :END:
+
+* Observed
+
+  Every row is a plain =<button>= (=Row=, WorkspaceSidebar.tsx:194-210@0abed1535a) in the Tab order,
+  with the pie and count as further tab stops. No key handler exists in the sidebar:
+  =grep -rn "keydown\|onKeyDown\|tabindex\|tabIndex\|ArrowDown" webui/app/src/components/sidebar/=
+  returns nothing. The nav has no =role="tree"=/=treeitem=.
+
+* Expected
+
+  left-sidebar.md:390-393@0abed1535a, LSB-47: "Keyboard: Tab enters the tree at the selected row (roving
+  tabindex), Up/Down move, Right/Left expand/collapse a sub-tree, Enter opens, Shift+Enter on the
+  toggle maximizes; the filter box's keys as RSB-72." (Shift+Enter on the toggle exists in
+  =TaskDetailsShell.tsx=; the tree part does not.)
+
+* Evidence
+
+  The grep above. spec-audit.md:106-108 records only that WHOME-AREQ2 is silent on this (a spec gap),
+  not the missing implementation. Inferred from code reading.
+
+* Reproduction / test idea
+
+  Add =components-workspacesidebar--keyboard-focus= (listed as missing, left-sidebar.md:527-528): play
+  tabs into the tree and expects focus on the =aria-current= row; ArrowDown moves to the next row;
+  ArrowLeft on an expanded row sets its count's =aria-expanded= to false.
+
+* Related
+
+  spec-audit.md "LSB-47"; WUI-HF-9.

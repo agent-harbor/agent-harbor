@@ -1,0 +1,74 @@
+#+TITLE: The loop driver marks a task completed when the Start-Up Agent picks RESEARCH or SPEC_WRITING, though it does no research and writes no spec
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =packages/loop-driver/src/driver.ts= (=executeStrategy=, =executeStrategyStub=, =executeResearchStrategy=, =executeSpecWritingStrategy=), =packages/loop-driver/src/strategies/index.ts= (=isStrategyImplemented=)
+  :severity: high
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =isStrategyImplemented= (packages/loop-driver/src/strategies/index.ts:90-100@0abed1535a)
+  returns false for =RESEARCH= and =SPEC_WRITING=. =executeStrategy=
+  (packages/loop-driver/src/driver.ts:654-657@0abed1535a) then calls
+  =executeStrategyStub= (:893-908), which dispatches to:
+
+  - =executeResearchStrategy= (:920-938): logs the research questions, logs
+    "RESEARCH strategy stub - actual logic comes in M15-M16" and calls
+    =transitionTo('completed', 'RESEARCH stub completed')= (:937).
+  - =executeSpecWritingStrategy= (:983-1005): logs the spec-writing config, logs
+    "SPEC_WRITING strategy stub" and calls
+    =transitionTo('completed', 'SPEC_WRITING stub completed')= (:1004).
+
+  No agent session is launched, no research report or spec is written, and the run
+  ends in the same =completed= phase a finished task ends in; =run()= returns
+  =success: true=. The Start-Up Agent prompt still offers both strategies
+  (packages/loop-driver/src/prompts/startup-prompt.ts:126-190, decision schema at
+  :240), so a Start-Up Agent that follows its prompt reaches this path without any
+  forced strategy.
+
+* Expected
+
+  specs/Long-Horizon-Task-Execution.md:856-866@0abed1535a (§RESEARCH Strategy):
+  "Research session conducts web search first", "Synthesizes findings into a
+  research report", "Transitions to PLANNING with research context injected".
+  :941-953 (§SPEC_WRITING Strategy): the Manager runs =ah research new= → =ah research
+  refine= → =ah spec new= → =ah spec refine= "and only then enters =ah plan=".
+  :676-700 (§Task Lifecycle) uses =completed= as the successful terminal state,
+  alongside =failed= and =cancelled=. :65-68 says local deployments still accept
+  this engine.
+
+  Implementing the two strategies is planned (Long-Horizon-Loop-Driver.plan.org
+  M15/M16). Until then a selected-but-unimplemented strategy must end the task as
+  =failed= (or reject the decision), not as =completed=.
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged at 455b516656 (no diff under
+  packages/loop-driver/); re-checked at 455b516656, code read, not run.
+  packages/loop-driver/tests/driver.test.ts:45-77 uses
+  =forceStrategy: 'SPEC_WRITING'= as a convenient no-op and asserts
+  =result.success= is true and =state.phase= is ='completed'=, so the false success
+  is locked in by a test about loop-state persistence.
+
+* Related
+
+  - Long-Horizon-Loop-Driver.plan.org M15/M16 (implementing RESEARCH and SPEC_WRITING).
+  - =strategies/index.ts:59-74= =getStrategy= already throws "not yet implemented" for
+    both; only the driver's stub path turns that into success.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a test in packages/loop-driver/tests that
+  runs =LoopDriver= with =forceStrategy: 'RESEARCH'=, and again with
+  =forceStrategy: 'SPEC_WRITING'=, against any REST base URL, and asserts that each run
+  ends in =failed= with a "strategy not implemented" reason, =run()= returns
+  =success: false=, and loop-state.json does not show =phase: completed=. Today =run()=
+  returns =success: true= and loop-state.json shows =phase: completed= with no session
+  created. The persistence test in driver.test.ts:45-77 must then use a strategy that is
+  implemented. Control: the same driver with =forceStrategy= set to an implemented
+  strategy (for example PLANNING) against the same stub server reaches its normal path.

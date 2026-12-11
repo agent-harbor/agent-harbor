@@ -1,0 +1,82 @@
+#+TITLE: The proxy stops scanning a response for tool calls after 256 KiB, so a later tool command runs on the wrong host
+# cspell:ignore populator
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 421bab188b
+  :area: =crates/llm-api-proxy/src/mitm.rs= (=ALLOWLIST_SCAN_BYTES=, =AllowlistPopulator::observe_and_insert=, =tool_commands_from_response=)
+  :spec: =specs/Proxy-Driven-Command-Routing.md= § Happens-before handshake, § Sources compose; the capture decides the mode
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-7, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =AllowlistPopulator::observe_and_insert= appends each response chunk to
+  =scan_buf= only while it is under =ALLOWLIST_SCAN_BYTES= (256 KiB) and
+  silently drops the rest (crates/llm-api-proxy/src/mitm.rs:7352,7384-7388@455b516656):
+
+  #+begin_src rust
+  if self.scan_buf.len() < ALLOWLIST_SCAN_BYTES {
+      let room = ALLOWLIST_SCAN_BYTES - self.scan_buf.len();
+      self.scan_buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
+  }
+  #+end_src
+
+  The buffer holds the raw SSE bytes from the start of the response, so a
+  streamed response whose text or reasoning deltas exceed 256 KiB before its
+  tool call (SSE framing multiplies the text size) never yields that tool
+  call to =tool_commands_from_response=; nothing is inserted and nothing is
+  logged. The launch is in allowlist mode, so the shim finds no entry and
+  the declared tool command runs on the launcher's host.
+
+* Expected
+
+  specs/Proxy-Driven-Command-Routing.md:176-181@455b516656: on a complete
+  =tool_use= block the proxy inserts the entry before forwarding it, "a
+  partial tool_use never reaches the agent ahead of its allowlist entry";
+  :198: "The proxy =tool_use= is the source for every launch whose provider
+  traffic the proxy MITMs". :212-215 says a miss "is not safe, it is
+  wrong-host execution".
+
+* Evidence
+
+  Inferred from reading the specifications and the code at =agents=
+  455b516656 (line numbers without a commit suffix refer to it); nothing
+  was built or run. =crates/llm-api-proxy/src/mitm.rs= changed between
+  421bab188b and 455b516656; the finding also holds at 421bab188b, where
+  =ALLOWLIST_SCAN_BYTES= is 256 KiB (mitm.rs:6980@421bab188b) and
+  =AllowlistPopulator= drops the bytes past it with the same code
+  (mitm.rs:7013-7016@421bab188b).
+
+* Suggested direction
+
+  Scan per SSE event (or per tool-call block) instead of a whole-response
+  prefix, keeping only the open tool-call fragments; if a bound is still
+  needed, fail closed (hold the stream or log and refuse) rather than
+  forward an unregistered tool call.
+
+* Related
+
+  - 2026-12-10-the-proxy-never-allowlists-an-anthropic-streamed-tool-use.org
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: the test idea recorded with
+  the finding, as a unit test in the =mitm.rs= test module (beside
+  =allowlist_populator_inserts_before_release_and_is_idempotent=): feed
+  =AllowlistPopulator= an OpenAI chat SSE stream of 300 KiB of
+  =delta.content= frames followed by one =tool_calls= frame with
+  ={"command":"touch /tmp/m"}=; today the shared allowlist stays empty. The
+  test asserts the specified outcome: the allowlist holds =touch /tmp/m=
+  before the frame that completes the tool call is released to the agent
+  (or, if a bound is kept, the stream is held or refused and the miss is
+  logged, never forwarded silently).
+
+  Control: the same stream with only 1 KiB of =delta.content= before the
+  tool call inserts =touch /tmp/m= today and must keep doing so. Variants:
+  the same layout as an OpenAI Responses stream and, once the Anthropic
+  streaming gap is closed, as a Messages stream. Platform-independent.
