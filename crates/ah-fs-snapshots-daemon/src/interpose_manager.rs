@@ -1733,11 +1733,17 @@ while true; do sleep 1; done
             UserRoot::at_unchecked(&std::env::temp_dir(), uid, gid)
         }
 
+        /// A request for the identity the tests run as. The daemon acts as
+        /// the requested identity through descriptors (`fchown` of the
+        /// contained runtime directory), so a non-root run can serve only
+        /// itself, exactly as the dispatcher's identity rule allows.
         fn sample_request(repo: &Path) -> AgentHarborFsInterposeMountRequest {
+            // SAFETY: geteuid and getegid have no preconditions.
+            let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
             AgentHarborFsInterposeMountRequest {
                 repo_root: repo.to_string_lossy().into_owned().into_bytes(),
-                uid: 0,
-                gid: 0,
+                uid,
+                gid,
                 mount_timeout_ms: 10_000,
             }
         }
