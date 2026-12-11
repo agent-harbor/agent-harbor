@@ -966,4 +966,62 @@ mod tests {
              {WRITERS} distinct indices per round"
         ));
     }
+
+    /// `save_rotation_state` creates the missing parent directories of
+    /// `rotation-state.toml` before it takes the rotation-state lock and
+    /// publishes: the first save into a credentials directory that does not
+    /// exist yet succeeds, and a later load returns the saved index.
+    ///
+    /// Every other test here saves into a directory that already exists, so
+    /// none of them notices when the directory is not created. Without it the
+    /// `.rotation-state.toml.lock` file beside the state file cannot be opened,
+    /// and the save fails with `NotFound`.
+    #[tokio::test]
+    async fn save_rotation_state_creates_missing_parent_directories() {
+        let log = TestLog::new("save_rotation_state_creates_missing_parent_directories");
+        let temp_dir = TempDir::new().expect("create a temporary directory");
+        // Two levels that do not exist yet, so the creation has to be recursive.
+        let storage = temp_dir.path().join("fresh-home").join("credentials");
+        let config = CredentialsConfig {
+            storage_path: Some(storage.clone()),
+            ..CredentialsConfig::default()
+        };
+        assert!(
+            !storage.exists(),
+            "precondition: {} must not exist before the first save; log: {}",
+            storage.display(),
+            log.path().display()
+        );
+
+        let mut state = RotationState::new();
+        state.set_index(&AgentSoftware::Codex, 4);
+        if let Err(error) = save_rotation_state(&config, &state).await {
+            log.append(format!("save_rotation_state failed: {error}"));
+            panic!(
+                "save_rotation_state must create the missing directory {} before it locks and \
+                 publishes, but failed: {error}; log: {}",
+                storage.display(),
+                log.path().display()
+            );
+        }
+        assert!(
+            storage.is_dir(),
+            "save_rotation_state succeeded without creating {}; log: {}",
+            storage.display(),
+            log.path().display()
+        );
+
+        let loaded = load_rotation_state(&config).await.expect("load the saved rotation state");
+        let index = loaded.get_index(&AgentSoftware::Codex);
+        log.append(format!(
+            "the first save created {}; the codex index loads back as {index}",
+            storage.display()
+        ));
+        assert_eq!(
+            index,
+            4,
+            "the state saved into the freshly created directory did not load back; log: {}",
+            log.path().display()
+        );
+    }
 }
