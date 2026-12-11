@@ -158,7 +158,12 @@ fn launch_config(home: &Path, work: &Path) -> AgentLaunchConfig {
 }
 
 /// Prepare an Amp launch of `config`: its argv, and everything it logged.
-async fn prepare(config: AgentLaunchConfig) -> (Vec<String>, String) {
+///
+/// The launch runs to completion on a current-thread runtime of its own, so
+/// the tests stay synchronous and hold `ENV_LOCK` in plain code, never across
+/// an await point (`clippy::await_holding_lock`). `block_on` polls on this
+/// thread, where the capturing subscriber is the default.
+fn prepare(config: AgentLaunchConfig) -> (Vec<String>, String) {
     let logs = CapturedLogs::default();
     let writer = logs.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -167,7 +172,13 @@ async fn prepare(config: AgentLaunchConfig) -> (Vec<String>, String) {
         .with_ansi(false)
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
-    let cmd = AmpAgent::new().prepare_launch(config).await.expect("prepare_launch succeeds");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build the test's runtime");
+    let cmd = runtime
+        .block_on(AmpAgent::new().prepare_launch(config))
+        .expect("prepare_launch succeeds");
     let args = cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
     (args, logs.text())
 }
@@ -210,8 +221,8 @@ fn files_under(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-#[tokio::test]
-async fn amp_mcp_servers_reach_amp_through_an_owner_only_file_never_argv() {
+#[test]
+fn amp_mcp_servers_reach_amp_through_an_owner_only_file_never_argv() {
     let _env = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut log = TestLog::new("amp_mcp_config_isolated_home");
     let root = tempfile::tempdir().expect("tempdir");
@@ -219,7 +230,7 @@ async fn amp_mcp_servers_reach_amp_through_an_owner_only_file_never_argv() {
     let work = root.path().join("work");
     std::fs::create_dir_all(&work).expect("create the work dir");
 
-    let (args, logs) = prepare(launch_config(&home, &work)).await;
+    let (args, logs) = prepare(launch_config(&home, &work));
     let on_argv = args.iter().any(|arg| arg.contains(SECRET));
     let in_logs = logs.contains(SECRET);
     log.line(format!(
@@ -250,8 +261,8 @@ async fn amp_mcp_servers_reach_amp_through_an_owner_only_file_never_argv() {
     );
 }
 
-#[tokio::test]
-async fn a_host_home_amp_launch_writes_its_mcp_config_outside_home_once_per_launch() {
+#[test]
+fn a_host_home_amp_launch_writes_its_mcp_config_outside_home_once_per_launch() {
     let _env = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut log = TestLog::new("amp_mcp_config_host_home");
     let root = tempfile::tempdir().expect("tempdir");
@@ -263,8 +274,8 @@ async fn a_host_home_amp_launch_writes_its_mcp_config_outside_home_once_per_laun
     // The launch home IS the caller's HOME: a `--home-isolation host` launch.
     let (first, second) = {
         let _home = HomeOverride::set(&home);
-        let first = prepare(launch_config(&home, &work)).await;
-        let second = prepare(launch_config(&home, &work)).await;
+        let first = prepare(launch_config(&home, &work));
+        let second = prepare(launch_config(&home, &work));
         (first, second)
     };
     for (args, logs) in [&first, &second] {
