@@ -1672,9 +1672,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// `issues/2026-11-30-the-minimax-code-adapter-never-sets-mavis-region-…`:
-    /// `mcode` picks its region from `MAVIS_REGION` and falls back to China
-    /// when it is unset (spec § "Measured behaviour", Hosts), so every launch
+    /// Regression test for the adapter that set no `MAVIS_REGION` (spec
+    /// § "Known issues and quirks", recorded 2026-11-30): `mcode` picks its
+    /// region from `MAVIS_REGION` and falls back to China when it is unset
+    /// (spec § "Measured behaviour", Hosts), so every launch
     /// surface carries the account's region: `en` for a `global` account (the
     /// default when the launch names none), `cn` for a `cn` one. A region the
     /// launch's own `env_vars` spell as `MAVIS_REGION` does not displace the
