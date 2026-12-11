@@ -1055,7 +1055,9 @@ language, change}` (`added`, `edited`, `removed`). The operator has another
   no decision, [Fleet-Popup.md → Remedies](Fleet-Popup.md#remedies)) and
   `href` (the WebUI path of the remedy's page). The WebUI remedy page itself
   is not specified yet; until it is, `href` points at the page that owns the
-  action (the account limits page, the inbox item).
+  action (the account limits page, the inbox item), and is `null` when no such
+  page exists yet. A reader renders a remedy whose `href` is `null` without a
+  link (FBAL-M4, 2026-12-10).
 - **Executor presence** (`available`, `degraded`, `lost`) is tracked by the
   server (`executor_presence.rs`) and not exposed; the machines row shows
   `online` from the activity frame until the snapshot's verdicts are served.

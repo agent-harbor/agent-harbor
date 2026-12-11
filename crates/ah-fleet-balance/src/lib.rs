@@ -24,7 +24,9 @@
 //! * [`state`]: the binding resource, the state, the deficit and the
 //!   `fleet.balance.window` hysteresis;
 //! * [`pools`]: requirement classes and their pool identifiers;
-//! * [`BalanceModel`]: the snapshot from all of them.
+//! * [`BalanceModel`]: the snapshot from all of them;
+//! * [`remedies`]: the remedy lifecycle, verification, ranking and the
+//!   `near_limit` state (Remedies.md; FBAL-M4).
 //!
 //! **Rounding.** Every supply is reported to two decimals, as the approved
 //! fixtures are, and the throughput, state and deficit are computed from the
@@ -41,6 +43,7 @@ pub mod inference;
 pub mod inputs;
 pub mod operator;
 pub mod pools;
+pub mod remedies;
 pub mod state;
 
 pub use balance::BalanceModel;

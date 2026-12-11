@@ -82,7 +82,19 @@ impl LayeredSetting {
         T: FromStr,
         T::Err: Display,
     {
-        self.effective_of(provenance, false)
+        self.effective_of(provenance, Accept::Strings)
+    }
+
+    /// [`Self::effective`] for a setting that is a switch, which a file
+    /// writes as a TOML boolean (`model-fallback = false`) and the
+    /// environment as its text: a boolean is read as its text, and the
+    /// setting's own parser still decides whether it is valid.
+    pub fn effective_flag<T>(&self, provenance: &Provenance) -> Result<Option<(Scope, T)>>
+    where
+        T: FromStr,
+        T::Err: Display,
+    {
+        self.effective_of(provenance, Accept::Bools)
     }
 
     /// [`Self::effective`] for a setting that is a count, which a file may
@@ -94,10 +106,10 @@ impl LayeredSetting {
         T: FromStr,
         T::Err: Display,
     {
-        self.effective_of(provenance, true)
+        self.effective_of(provenance, Accept::Numbers)
     }
 
-    fn effective_of<T>(&self, provenance: &Provenance, numbers: bool) -> Result<Option<(Scope, T)>>
+    fn effective_of<T>(&self, provenance: &Provenance, accept: Accept) -> Result<Option<(Scope, T)>>
     where
         T: FromStr,
         T::Err: Display,
@@ -106,9 +118,9 @@ impl LayeredSetting {
         let mut set = if self.env_key.is_empty() {
             Vec::new()
         } else {
-            self.validated(provenance, self.env_key, true, numbers)?
+            self.validated(provenance, self.env_key, true, accept)?
         };
-        set.extend(self.validated(provenance, self.file_key, false, numbers)?);
+        set.extend(self.validated(provenance, self.file_key, false, accept)?);
         // A stable sort keeps each scope's own order (`changes` lists layers
         // lowest precedence first), so the last entry is the effective value.
         set.sort_by_key(|(scope, _)| *scope);
@@ -122,7 +134,7 @@ impl LayeredSetting {
         provenance: &Provenance,
         key: &str,
         env_only: bool,
-        numbers: bool,
+        accept: Accept,
     ) -> Result<Vec<(Scope, T)>>
     where
         T: FromStr,
@@ -143,7 +155,10 @@ impl LayeredSetting {
             }
             let text = match value {
                 serde_json::Value::String(text) => Some(text.clone()),
-                serde_json::Value::Number(number) if numbers => Some(number.to_string()),
+                serde_json::Value::Number(number) if accept == Accept::Numbers => {
+                    Some(number.to_string())
+                }
+                serde_json::Value::Bool(flag) if accept == Accept::Bools => Some(flag.to_string()),
                 _ => None,
             };
             match text.as_deref().map(str::parse::<T>) {
@@ -170,4 +185,16 @@ impl LayeredSetting {
             other => format!("the {} configuration layer", other.policy_tag()),
         }
     }
+}
+
+/// Which non-string values a file layer may hold for a setting: each is read
+/// as its text, and the setting's own parser decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Accept {
+    /// Strings only.
+    Strings,
+    /// Strings and TOML numbers (a count).
+    Numbers,
+    /// Strings and TOML booleans (a switch).
+    Bools,
 }

@@ -104,6 +104,7 @@ pub mod fleet_assignment;
 pub mod fleet_balance;
 pub mod fleet_feed;
 pub mod fleet_lifecycle_relay;
+pub mod fleet_remedies;
 pub mod fleet_upstream;
 pub mod gate_decisions;
 pub mod gateway_event_ingest;

@@ -42,6 +42,7 @@ fn seed(watches: bool) -> SeedAssembly {
         sandbox: ManagerSandbox::LocalWithNetwork,
         account: None,
         model: None,
+        model_fallback: true,
     }
 }
 
@@ -469,4 +470,92 @@ fn the_launch_reads_the_workspaces_manager_model() {
         workspace_manager_model(unset.path()).expect("resolves"),
         None
     );
+}
+
+/// With `manager.model-fallback = false`, S, the operator's fork and the
+/// registered launch configuration (so every event fork) carry
+/// `CLAUDE_CODE_NO_MODEL_FALLBACK=1`, and `--print-seed` says so; with the
+/// default, none of them does (Manager-Agent.md § The seed script, "When the
+/// model is refused").
+#[test]
+fn a_seeded_manager_without_model_fallback_holds_every_process_to_its_model() {
+    let with = |model_fallback: bool| {
+        let mut seed = seed(false);
+        seed.model = Some("opus".into());
+        seed.model_fallback = model_fallback;
+        let launch = plan(
+            &seed,
+            Path::new("/home/op/dotfiles"),
+            Path::new("/state"),
+            S,
+            F,
+            &resume,
+        )
+        .unwrap();
+        (seed, launch)
+    };
+    let (seed, held) = with(false);
+    assert_eq!(
+        held.baseline.env_set.get("CLAUDE_CODE_NO_MODEL_FALLBACK").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        held.fork.env_set.get("CLAUDE_CODE_NO_MODEL_FALLBACK").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        registration(&held, Path::new("/home/op/m/manager"))["launchConfig"]["env"]["CLAUDE_CODE_NO_MODEL_FALLBACK"],
+        "1"
+    );
+    assert_eq!(printed_seed(&seed)["modelFallback"], false);
+    let (seed, free) = with(true);
+    assert!(!free.baseline.env_set.contains_key("CLAUDE_CODE_NO_MODEL_FALLBACK"));
+    assert!(!free.fork.env_set.contains_key("CLAUDE_CODE_NO_MODEL_FALLBACK"));
+    assert!(
+        registration(&free, Path::new("/home/op/m/manager"))["launchConfig"]
+            .get("env")
+            .and_then(|env| env.get("CLAUDE_CODE_NO_MODEL_FALLBACK"))
+            .is_none()
+    );
+    assert_eq!(printed_seed(&seed)["modelFallback"], true);
+}
+
+/// The launch reads `manager.model-fallback` from the workspace's own
+/// configuration, `true` when it sets none, and refuses a value that is not a
+/// boolean, naming its layer.
+#[test]
+#[serial_test::serial(env)]
+fn the_launch_reads_the_workspaces_model_fallback() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    let home = tempfile::tempdir().expect("tempdir");
+    for (var, value) in [
+        ("HOME", home.path().as_os_str()),
+        ("AH_HOME", home.path().join("ah").as_os_str()),
+        ("XDG_CONFIG_HOME", home.path().join("config").as_os_str()),
+    ] {
+        unsafe { std::env::set_var(var, value) };
+    }
+    for var in [
+        crate::manager_session_agent::MANAGER_MODEL_FALLBACK_ENV_VAR,
+        ah_rest_server::task_config::TASK_CONFIG_ENV,
+    ] {
+        unsafe { std::env::remove_var(var) };
+    }
+    let workspace = |config: &str| {
+        let root = tempfile::tempdir_in(home.path()).expect("workspace");
+        std::fs::create_dir_all(root.path().join(".git")).expect(".git");
+        std::fs::create_dir_all(root.path().join(".agents")).expect(".agents");
+        std::fs::write(root.path().join(".agents/config.toml"), config).expect("config");
+        root
+    };
+    let held = workspace("[manager]\nmodel-fallback = false\n");
+    assert!(!workspace_model_fallback(held.path()).expect("resolves"));
+    let unset = workspace("");
+    assert!(workspace_model_fallback(unset.path()).expect("resolves"));
+    let bad = workspace("[manager]\nmodel-fallback = \"maybe\"\n");
+    let error = format!(
+        "{:#}",
+        workspace_model_fallback(bad.path()).expect_err("refused")
+    );
+    assert!(error.contains("[manager] model-fallback"), "{error}");
 }

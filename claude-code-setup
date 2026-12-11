@@ -22,7 +22,7 @@
 #   1. The setup script runs as root *before* Claude Code launches and the
 #      environment's variables are NOT set yet.
 #   2. Its filesystem result is snapshotted and reused by later sessions for
-#      ~7 days, so it must stay task-agnostic (no task branch, no task URLs).
+#      ~2 days, so it must stay task-agnostic (no task branch, no task URLs).
 #   3. A non-zero exit fails the session start.
 #
 # So this script does only the task-agnostic, cacheable provisioning:
