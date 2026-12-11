@@ -8,10 +8,15 @@
 //! asserts the LLM-callable surface matches the typed Rust API the
 //! shim wraps.
 
+mod common;
+
 use ah_domain_types::scheduled_task::{RunState, ScheduledTaskStatus, TenantId};
 use ah_local_db::{Database, PoolConfig, ScheduledTasksStore};
 use ah_manager_agent::{ManagerAgentToolRegistry, ToolContext, ToolError as MaToolError};
-use ah_scheduled_tasks_tools::manager_shim::{ALL_TOOL_NAMES, register_all};
+use ah_scheduled_tasks_tools::manager_shim::{
+    ALL_TOOL_NAMES, register_all, register_all_with_task_canceller,
+};
+use common::{FailureLog, WorkspaceTasks, mark_running_with_task};
 use serde_json::json;
 use serial_test::file_serial;
 use tempfile::TempDir;
@@ -260,6 +265,77 @@ async fn manager_trigger_tool_inserts_pending_run() {
     let runs = store.list_runs(TENANT, &id, 10).await.unwrap();
     assert_eq!(runs.len(), 1);
     assert!(matches!(runs[0].state, RunState::Pending));
+}
+
+/// Create a `Replace` task through the `reg` tools and fire it once; leave
+/// that run as the Runner leaves a dispatched `task` fire's run while its
+/// downstream task `downstream_task_id` runs. Returns the task's id and the
+/// run's.
+async fn replace_task_with_running_previous_fire(
+    reg: &ManagerAgentToolRegistry,
+    ctx: &ToolContext<'_>,
+    downstream_task_id: &str,
+) -> (String, String) {
+    let mut payload = simple_create_payload("replace-running", "0 * * * *");
+    payload["concurrency_policy"] = json!("Replace");
+    let create = reg
+        .dispatch("manager.scheduled_task.create", payload, ctx)
+        .await
+        .expect("create");
+    let id = create["id"].as_str().expect("task id").to_string();
+    let first = reg
+        .dispatch("manager.scheduled_task.trigger", json!({ "id": &id }), ctx)
+        .await
+        .expect("first trigger");
+    let run_id = first["run"]["id"].as_str().expect("run id").to_string();
+    mark_running_with_task(ctx.pool, TENANT, &run_id, downstream_task_id).await;
+    (id, run_id)
+}
+
+/// Regression (issue 2026-11-08, "A manager-tool trigger under Replace leaves
+/// the replaced run's task running"): the `manager.scheduled_task.trigger`
+/// tool, registered with the server's task-cancel hook, cancels the
+/// downstream task of the run it replaces under `Replace`.
+#[tokio::test]
+#[file_serial(scheduled_tasks_tools)]
+async fn manager_trigger_tool_under_replace_cancels_the_replaced_runs_task() {
+    let mut log = FailureLog::new(
+        "manager_shim_integration",
+        "manager_trigger_tool_under_replace_cancels_the_replaced_runs_task",
+    );
+    let (db, _dir) = fresh_db().await;
+    let tasks = WorkspaceTasks::new();
+    let mut reg = ManagerAgentToolRegistry::new();
+    register_all_with_task_canceller(&mut reg, tasks.clone());
+    let tenant: TenantId = TENANT.into();
+    let ctx = ToolContext::new(&tenant, db.pool());
+    let downstream = tasks.start("downstream-task-shim");
+    let (id, previous_run_id) =
+        replace_task_with_running_previous_fire(&reg, &ctx, "downstream-task-shim").await;
+    log.record(format_args!(
+        "task {id}: previous run {previous_run_id} Running with downstream-task-shim"
+    ));
+
+    let resp = reg
+        .dispatch("manager.scheduled_task.trigger", json!({ "id": &id }), &ctx)
+        .await
+        .expect("replacing trigger");
+    log.record(format_args!("the replacing trigger answered {resp}"));
+    log.record(format_args!("cancel requests: {:?}", tasks.requests()));
+
+    assert!(
+        downstream.stops().await,
+        "the replaced run's downstream task is still running after the Replace trigger returned"
+    );
+    assert_eq!(
+        tasks.requests(),
+        vec![(TENANT.to_string(), "downstream-task-shim".to_string())]
+    );
+    assert_eq!(resp["replaced_run_ids"], json!([previous_run_id]));
+    assert_eq!(resp["run"]["state"], "Pending");
+    let store = ScheduledTasksStore::new(db.pool());
+    let replaced = store.get_run(TENANT, &previous_run_id).await.unwrap().expect("previous run");
+    assert_eq!(replaced.state, RunState::Replaced);
 }
 
 #[tokio::test]

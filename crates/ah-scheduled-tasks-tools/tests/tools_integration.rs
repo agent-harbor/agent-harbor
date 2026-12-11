@@ -7,6 +7,8 @@
 //! Each test gets its own on-disk SQLite database (per-test `tempfile`
 //! path) per the S.1 convention -- never `:memory:`.
 
+mod common;
+
 use ah_domain_types::scheduled_task::{
     ConcurrencyPolicy, HistoryRetention, MisfirePolicy, RunState, ScheduleSpec, ScheduleTrigger,
     ScheduledTaskSpec, ScheduledTaskStatus,
@@ -16,8 +18,10 @@ use ah_scheduled_tasks_tools::{
     CreateInput, ListInput, ScheduledTaskTools, ToolError, TriggerInput, UpdateInput,
 };
 use chrono::{Duration as ChronoDuration, Timelike, Utc};
+use common::{DownstreamTask, FailureLog, WorkspaceTasks, mark_running_with_task};
 use serde_json::json;
 use serial_test::file_serial;
+use sqlx::AnyPool;
 use tempfile::TempDir;
 
 const TENANT: &str = "00000000-0000-0000-0000-00000000000a";
@@ -479,6 +483,89 @@ async fn tool_trigger_replace_flips_in_flight_runs() {
     let prev = runs.iter().find(|r| r.id == first.run.id).expect("first row present");
     assert!(matches!(prev.state, RunState::Replaced));
     assert_eq!(prev.skipped_reason.as_deref(), Some("ConcurrencyReplace"));
+}
+
+/// A `Replace` task whose previous fire was dispatched and whose
+/// downstream task runs.
+struct RunningPreviousFire {
+    task_id: String,
+    /// The previous fire's run: `Running`, with the downstream task's id.
+    run_id: String,
+    downstream: DownstreamTask,
+}
+
+/// Create a `Replace` task through `tools` and fire it once; leave that run
+/// as the Runner leaves a dispatched `task` fire's run while its downstream
+/// task `downstream_task_id` (started in `tasks`) runs.
+async fn replace_task_with_running_previous_fire(
+    pool: &AnyPool,
+    tools: &ScheduledTaskTools<'_>,
+    tasks: &WorkspaceTasks,
+    downstream_task_id: &str,
+) -> RunningPreviousFire {
+    let mut input = simple_task_input("replace-running", "0 * * * *");
+    input.concurrency_policy = ConcurrencyPolicy::Replace;
+    let task = tools.create(input).await.expect("create");
+    let previous = tools.trigger(&task.id, TriggerInput::default()).await.expect("first trigger");
+    let downstream = tasks.start(downstream_task_id);
+    mark_running_with_task(pool, TENANT, &previous.run.id, downstream_task_id).await;
+    RunningPreviousFire {
+        task_id: task.id,
+        run_id: previous.run.id,
+        downstream,
+    }
+}
+
+/// Regression (issue 2026-11-08, "A manager-tool trigger under Replace leaves
+/// the replaced run's task running"): under `Replace`, a trigger whose
+/// previous run's downstream task is running cancels that task, through the
+/// task-cancel hook, as the REST trigger and the Runner's own `Replace` do
+/// (`specs/Scheduled-Tasks.md` § "Concurrency policy", verification point 14).
+#[tokio::test]
+#[file_serial(scheduled_tasks_tools)]
+async fn tool_trigger_replace_cancels_the_replaced_runs_running_task() {
+    let mut log = FailureLog::new(
+        "tools_integration",
+        "tool_trigger_replace_cancels_the_replaced_runs_running_task",
+    );
+    let (db, _dir) = fresh_db().await;
+    let tasks = WorkspaceTasks::new();
+    let tools =
+        ScheduledTaskTools::new(db.pool(), TENANT.into()).with_task_canceller(tasks.clone());
+    let previous =
+        replace_task_with_running_previous_fire(db.pool(), &tools, &tasks, "downstream-task-1")
+            .await;
+    log.record(format_args!(
+        "task {}: previous run {} Running with downstream-task-1",
+        previous.task_id, previous.run_id
+    ));
+
+    let replacing = tools
+        .trigger(&previous.task_id, TriggerInput::default())
+        .await
+        .expect("trigger");
+    log.record(format_args!("the replacing trigger answered {replacing:?}"));
+    log.record(format_args!("cancel requests: {:?}", tasks.requests()));
+
+    assert!(
+        previous.downstream.stops().await,
+        "the replaced run's downstream task is still running after the Replace trigger returned"
+    );
+    assert_eq!(
+        tasks.requests(),
+        vec![(TENANT.to_string(), "downstream-task-1".to_string())],
+        "the trigger must cancel the replaced run's task, once, in the task's organization"
+    );
+    assert_eq!(replacing.replaced_run_ids, vec![previous.run_id.clone()]);
+    assert!(!replacing.skipped);
+    assert_eq!(replacing.run.state, RunState::Pending);
+    let store = ScheduledTasksStore::new(db.pool());
+    let replaced = store.get_run(TENANT, &previous.run_id).await.unwrap().expect("previous run");
+    assert_eq!(replaced.state, RunState::Replaced);
+    assert_eq!(
+        replaced.skipped_reason.as_deref(),
+        Some("ConcurrencyReplace")
+    );
 }
 
 #[tokio::test]

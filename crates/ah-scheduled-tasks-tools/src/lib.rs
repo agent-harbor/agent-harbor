@@ -62,6 +62,7 @@ use ah_scheduled_tasks_parser::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::AnyPool;
+use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 
@@ -108,6 +109,46 @@ impl From<ScheduledTasksDbError> for ToolError {
     fn from(e: ScheduledTasksDbError) -> Self {
         ToolError::Storage(e.to_string())
     }
+}
+
+// ---------------------------------------------------------------------
+// Task-cancel hook
+// ---------------------------------------------------------------------
+
+/// Why a [`TaskCanceller`] could not cancel a downstream task.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{detail}")]
+pub struct TaskCancelError {
+    /// What went wrong, for the log.
+    pub detail: String,
+}
+
+impl TaskCancelError {
+    /// Wrap any displayable cause.
+    pub fn new(detail: impl std::fmt::Display) -> Self {
+        Self {
+            detail: detail.to_string(),
+        }
+    }
+}
+
+/// The task-cancel route through which the tools can stop a run's
+/// downstream workspace task.
+///
+/// A `task` fire's run stays in flight while its downstream task runs. The
+/// tools hold only a pool and a tenant, so the server that registers them
+/// supplies this hook ([`ScheduledTaskTools::with_task_canceller`],
+/// [`manager_shim::register_all_with_task_canceller`]). A server implements
+/// it as its fire dispatcher's `cancel` does for the Runner's own fires: in
+/// process, through the body of the task-cancel route
+/// (`DELETE /api/v1/tasks/{id}`).
+///
+/// An implementation answers `Ok(())` for a task that no longer exists: the
+/// task may have ended between the tools' read of the run and the cancel.
+#[async_trait::async_trait]
+pub trait TaskCanceller: Send + Sync {
+    /// Cancel the workspace task `task_id` of organization `org_id`.
+    async fn cancel_task(&self, org_id: &str, task_id: &str) -> Result<(), TaskCancelError>;
 }
 
 // ---------------------------------------------------------------------
@@ -270,6 +311,8 @@ pub struct ScheduledTaskTools<'a> {
     store: ScheduledTasksStore<'a>,
     org_id: TenantId,
     wakeup_tx: Option<UnboundedSender<()>>,
+    /// The route that stops a run's downstream task; see [`TaskCanceller`].
+    task_canceller: Option<Arc<dyn TaskCanceller>>,
 }
 
 impl<'a> ScheduledTaskTools<'a> {
@@ -279,7 +322,15 @@ impl<'a> ScheduledTaskTools<'a> {
             store: ScheduledTasksStore::new(pool),
             org_id,
             wakeup_tx: None,
+            task_canceller: None,
         }
+    }
+
+    /// Attach the server's [`TaskCanceller`], the route through which the
+    /// tools can stop a run's downstream task.
+    pub fn with_task_canceller(mut self, canceller: Arc<dyn TaskCanceller>) -> Self {
+        self.task_canceller = Some(canceller);
+        self
     }
 
     /// Attach a [`Runner`] wake-up channel so writes that should

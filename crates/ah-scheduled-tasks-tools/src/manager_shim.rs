@@ -58,14 +58,15 @@
 //! | `Storage(_)`                             | `Internal { detail }`           |
 
 use crate::{
-    CreateInput, ListInput, ParsedScheduleOutput, ScheduledTaskTools, ShowOutput, ToolError,
-    TriggerInput, TriggerOutput, UpdateInput,
+    CreateInput, ListInput, ParsedScheduleOutput, ScheduledTaskTools, ShowOutput, TaskCanceller,
+    ToolError, TriggerInput, TriggerOutput, UpdateInput,
 };
 use ah_domain_types::scheduled_task::{ScheduledTask, ScheduledTaskRun};
 use ah_manager_agent::{ManagerAgentToolRegistry, Tool, ToolContext, ToolError as MaToolError};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::json;
+use std::sync::Arc;
 
 // ---------------------------------------------------------------------
 // Error mapping
@@ -414,7 +415,23 @@ impl Tool for ScheduledTaskResumeTool {
 }
 
 /// `manager.scheduled_task.trigger`
-pub struct ScheduledTaskTriggerTool;
+///
+/// Carries the server's [`TaskCanceller`], when the tools were registered
+/// with one ([`register_all_with_task_canceller`]), to the
+/// [`ScheduledTaskTools`] each call builds.
+#[derive(Default)]
+pub struct ScheduledTaskTriggerTool {
+    task_canceller: Option<Arc<dyn TaskCanceller>>,
+}
+
+impl ScheduledTaskTriggerTool {
+    /// A trigger tool whose calls stop downstream tasks through `canceller`.
+    pub fn with_task_canceller(canceller: Arc<dyn TaskCanceller>) -> Self {
+        Self {
+            task_canceller: Some(canceller),
+        }
+    }
+}
 
 #[async_trait]
 impl Tool for ScheduledTaskTriggerTool {
@@ -449,7 +466,11 @@ impl Tool for ScheduledTaskTriggerTool {
     ) -> Result<serde_json::Value, MaToolError> {
         let env: TriggerEnvelope = parse_input(input)?;
         let (id, payload) = env.into_payload();
-        let out: TriggerOutput = build_tools(ctx).trigger(&id, payload).await.map_err(map_err)?;
+        let mut tools = build_tools(ctx);
+        if let Some(canceller) = &self.task_canceller {
+            tools = tools.with_task_canceller(Arc::clone(canceller));
+        }
+        let out: TriggerOutput = tools.trigger(&id, payload).await.map_err(map_err)?;
         to_value(&out)
     }
 }
@@ -597,13 +618,34 @@ impl Tool for ScheduledTaskParseNaturalTool {
 /// Registration order matches the spec's "Manager-Agent tool surface"
 /// table so deterministic prompts are achievable.
 pub fn register_all(registry: &mut ManagerAgentToolRegistry) {
+    register_with_trigger(registry, ScheduledTaskTriggerTool::default());
+}
+
+/// [`register_all`], with the server's [`TaskCanceller`]: the route through
+/// which the tools can stop a run's downstream task.
+pub fn register_all_with_task_canceller(
+    registry: &mut ManagerAgentToolRegistry,
+    canceller: Arc<dyn TaskCanceller>,
+) {
+    register_with_trigger(
+        registry,
+        ScheduledTaskTriggerTool::with_task_canceller(canceller),
+    );
+}
+
+/// Register every tool, in [`ALL_TOOL_NAMES`] order, with `trigger` as the
+/// `manager.scheduled_task.trigger` tool.
+fn register_with_trigger(
+    registry: &mut ManagerAgentToolRegistry,
+    trigger: ScheduledTaskTriggerTool,
+) {
     registry.register(Box::new(ScheduledTaskCreateTool));
     registry.register(Box::new(ScheduledTaskListTool));
     registry.register(Box::new(ScheduledTaskShowTool));
     registry.register(Box::new(ScheduledTaskUpdateTool));
     registry.register(Box::new(ScheduledTaskPauseTool));
     registry.register(Box::new(ScheduledTaskResumeTool));
-    registry.register(Box::new(ScheduledTaskTriggerTool));
+    registry.register(Box::new(trigger));
     registry.register(Box::new(ScheduledTaskDeleteTool));
     registry.register(Box::new(ScheduledTaskShowRunsTool));
     registry.register(Box::new(ScheduledTaskCancelRunTool));
