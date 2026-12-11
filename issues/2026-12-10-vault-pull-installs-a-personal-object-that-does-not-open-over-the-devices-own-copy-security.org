@@ -4,7 +4,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: provisional
+  :status: open
   :recorded: 2026-12-10
   :observed_in: agent-harbor @ daf6460d2b
   :area: crates/ah-vault-sync-client/src/client.rs (=pull=, =pull_decision=, =install=, =resolve_conflict=), crates/ah-vault/src/vault.rs (=write_sealed_object=), crates/ah-cli/src/credentials/sync.rs (=sync_pass=), crates/ah-cli/src/credentials/vault_bridge.rs (=sealable_payload=)
@@ -176,9 +176,39 @@
 
 * Confirmation
 
-  Not yet confirmed.
+  Confirmed 2026-12-11 for the first case, at =9d1a84af20= (the base of
+  branch =claude/vault-format2-wiring-security-iff2tg=, which has the
+  rollback floors) on Linux, by the scenario of
+  =a_copy_that_does_not_open_never_replaces_the_devices_own=
+  (=crates/ah-vault-sync-client/tests/format2_sync.rs=) written against the
+  base's API: an unlocked device that never migrated, holding
+  =acct_work_claude= at version 1, was served another vault's copy of it at
+  version 2, and the pull reported it as pulled, with no relay integrity
+  alert.
 
-  A test in =crates/ah-vault-sync-client/tests/= (beside
+  The format-2 wiring on that branch (=a0a77fbf7f=) fixes that case: an
+  unlocked pull opens each personal copy under the listed id and version
+  before installing it (=Vault::open_pulled_object=; in format 1 under the
+  UMK) and refuses one that does not open with
+  =RelayIntegrityViolation::Unauthenticated=, keeping the local copy, its
+  ledger entry and its floor, and a locked vault installs nothing
+  (=SyncReport::deferred=). The test passes at =7d3a22246c= and fails when
+  the format-1 open is skipped. A sync-client pass in both directions after
+  the refusal completes; =ah-cli='s =sync_pass= was not run.
+
+  Still open:
+  - a copy that opens is still installed under a local-only id (=session_=,
+    =payment_=): format 1 binds no id, so the relay can relabel another
+    object of the same vault (the refusal covers a local-only id whose body
+    does not open; that case was not tested separately);
+  - a body sent as a shared object naming a team the device does not know
+    still replaces a personal object (=client.rs=, the =TeamNotFound= arm of
+    the pull);
+  - a local object that does not open still ends =resolve_conflict= with an
+    error (=open_for_conflict(vault, &local_object)=), and the reconcile.
+
+  The test proposed when this was recorded, before the wiring: a test in
+  =crates/ah-vault-sync-client/tests/= (beside
   =shared_object_sync.rs=, which defends the shared case) with one unlocked
   device vault holding a personal =svc_= object at version 1 and an
   in-process relay that lists the same id at version 2 with a body that does
