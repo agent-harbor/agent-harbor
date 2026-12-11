@@ -806,7 +806,9 @@ impl AntiHaltingMonitor {
     /// ladder finds progressing is extended again: a working command is never
     /// concluded stalled (`specs/Agent-Anti-Halting.md` `AAH-AREQ3`). A
     /// stalled one is concluded, and its bundle says how many extensions it
-    /// was granted. A command whose process is
+    /// was granted. A `max_timeout_extensions` of 0 turns extensions off: the
+    /// diagnosis is then not progress-aware, and a command past its deadline
+    /// is concluded however it works. A command whose process is
     /// gone is not concluded (there is no stall, its end will arrive); a
     /// process the engine cannot inspect at all is concluded with a degraded
     /// bundle that says so (`specs/Agent-Anti-Halting.md` § "Safety
@@ -895,8 +897,9 @@ impl AntiHaltingMonitor {
         // the diagnosis early with an extension. Once they are used up, the
         // full ladder runs, for the classification a conclusion would carry,
         // but progress it sees still extends the deadline (AAH-AREQ3): only
-        // a command the ladder finds stalled is concluded.
-        let progress_aware = self.config.progress_aware;
+        // a command the ladder finds stalled is concluded. A maximum of 0
+        // turns extensions off: progress is not asked about at all.
+        let progress_aware = self.config.progress_aware && self.config.max_timeout_extensions > 0;
         let full_ladder = process.extension_count >= self.config.max_timeout_extensions;
         let request =
             Self::diagnosis_request(process, progress_aware).with_full_ladder(full_ladder);

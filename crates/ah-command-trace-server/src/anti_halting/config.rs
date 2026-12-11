@@ -297,6 +297,9 @@ pub struct AntiHaltingConfig {
     /// concluded with the number of extensions it was granted in its
     /// evidence.
     ///
+    /// 0 turns extensions off: a command past its deadline is diagnosed
+    /// without regard to progress and concluded.
+    ///
     /// Default: 10
     pub max_timeout_extensions: u32,
 
