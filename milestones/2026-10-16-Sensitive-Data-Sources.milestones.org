@@ -412,6 +412,10 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
   file: crates/ah-local-db/tests/sds3_migration.rs
   description: Issue #71, landing-mgr's ruling of 2026-12-11: the records an older build's copy missed are copied. A conversation an older binary wrote to the legacy tables after that copy is taken over at the next start. A conversation only the backup holds (with the legacy tables in place and dropped) is written back into daemon.sqlite and copied, and only then is the backup removed. Each copy is then verified.
   status: passing 2026-12-11 (Linux)
+- test_name: on_a_converted_host_a_record_only_the_plaintext_backup_holds_is_copied_before_it_goes
+  file: crates/ah-local-db/tests/sds3_migration.rs
+  description: Issue #71, a host where the older build also ran encrypt-database, which kept the backup: daemon.sqlite is keyed, the backup is the plaintext copy from before, and the legacy tables were dropped, so a record that build's copy missed exists only in the plaintext backup. The first start attaches the backup as plaintext beside the keyed database (KEY ''), writes the record back into the keyed database, copies it, verifies the copy and removes the backup; the database stays keyed.
+  status: passing 2026-12-11 (Linux)
 - test_name: an_older_builds_copy_whose_backup_cannot_be_read_keeps_its_marker_and_the_backup
   file: crates/ah-local-db/tests/sds3_migration.rs
   description: Issue #71, FIX A of the lander's assessment. When the takeover or the check of an older build's copy fails (here the backup is no database), the older build's marker stays as it was instead of becoming an unverified one, the backup is kept and drop-legacy-history refuses; the next start takes the copy over again, and once the unreadable backup is gone it verifies the copy.
