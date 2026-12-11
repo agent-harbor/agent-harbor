@@ -392,6 +392,17 @@ fn main() -> Result<()> {
             let _ = writeln!(std::io::stderr(), "Error: {error:?}");
             std::process::exit(failed.exit_code());
         }
+        // `ah server restore-barrier`: a refusal exits 3 and a closed
+        // barrier's `status` exits 4 (`specs/CLI/server.md`
+        // § "ah server restore-barrier"), so the restore hook and scripts can
+        // tell them from a failure.
+        if let Some(exit) =
+            error.downcast_ref::<ah_cli::server::restore_barrier::RestoreBarrierExit>()
+        {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "Error: {error}");
+            std::process::exit(exit.code);
+        }
         // A Manager tool run outside a Manager session (specs/CLI/manager.md:
         // "refused (exit 2, naming the reason)").
         if error.downcast_ref::<ah_cli::agent_manager_cmd::ManagerOnlyRefused>().is_some() {
@@ -664,6 +675,14 @@ async fn run() -> Result<()> {
         }
     }
 
+    // LRC-AREQ8 (`specs/LLM-Request-Capture.md`): the local capture keys of
+    // `[llm-proxy]`, exported so every process this one starts (the capture
+    // wrapper's launcher, the recorder, the daemon) finds a session's capture
+    // directory in the same place and applies the same cap, retention and
+    // body policy. A variable already set for this launch wins.
+    // Safety: single-threaded startup, before any agent/proxy launch.
+    unsafe { ah_cli::llm_proxy_client::export_local_capture_settings(&config_result) };
+
     // Determine if this is a command that should log to file
     let should_log_to_file = match &cli.command {
         None => true,
@@ -690,7 +709,8 @@ async fn run() -> Result<()> {
         Some(Commands::Browser(_)) => true,
         // Server runs are long-lived services; harnesses and service managers
         // pass AH_LOG_FILE so startup and health evidence lands in a file.
-        Some(Commands::Server(_)) => true,
+        // `restore-barrier` is the exception: a one-shot hook command.
+        Some(Commands::Server(args)) => !args.logs_to_stderr(),
         Some(Commands::Daemon(_)) => true,
         Some(Commands::Agent { subcommand }) => matches!(
             subcommand.as_ref(),
@@ -716,7 +736,10 @@ async fn run() -> Result<()> {
         ),
         // ACP client (bridges to external agent) logs to file
         Some(Commands::Acp(ref args))
-            if matches!(args.command, ah_cli::acp::AcpSubcommands::Client(_)) =>
+            if matches!(
+                args.command,
+                ah_cli::acp::AcpSubcommands::Client(_) | ah_cli::acp::AcpSubcommands::Agent(_)
+            ) =>
         {
             true
         }
@@ -752,7 +775,7 @@ async fn run() -> Result<()> {
                     || matches!(s.daemonize, ah_cli::acp::DaemonizeMode::Auto | ah_cli::acp::DaemonizeMode::Never))
     );
     is_access_point = is_access_point
-        || matches!(cli.command, Some(Commands::Server(_)))
+        || matches!(cli.command, Some(Commands::Server(ref args)) if !args.logs_to_stderr())
         || matches!(
             cli.command,
             Some(Commands::Agent { ref subcommand }) if matches!(subcommand.as_ref(), AgentCommands::AccessPoint(_))
@@ -933,6 +956,9 @@ async fn run() -> Result<()> {
                 server_args.apply_config_defaults(defaults).run().await
             }
             ah_cli::acp::AcpSubcommands::Client(client_args) => client_args.run().await,
+            ah_cli::acp::AcpSubcommands::Agent(agent_args) => {
+                agent_args.run(&config_result.config).await
+            }
         },
         Some(Commands::Config {
             subcommand: Some(ah_cli::config_commands::ConfigCommands::Reload { rest, subsystem }),
@@ -1119,20 +1145,36 @@ async fn run() -> Result<()> {
                     args.terminal_status = Some(settlement.recorder_status());
                     settlement.own_run_directory();
                 }
-                args.anti_halting = ah_cli::live_anti_halting::setup_for_recording(
-                    args.session_id.as_deref(),
-                    args.no_monitoring,
-                    args.repo.as_deref().map(std::path::Path::new),
-                    &ah_cli::live_anti_halting::with_process_timeouts_mode_flag(
+                let anti_halting_settings =
+                    ah_cli::live_anti_halting::with_process_timeouts_mode_flag(
                         ah_cli::live_anti_halting::settings_from_resolved(
                             &config_result.resolved_json,
                         ),
                         args.process_timeouts_mode.as_deref(),
-                    ),
+                    );
+                // HD-AREQ6: the recording's overload-resume rule runs under
+                // `[anti_halting.overload_resume]`.
+                args.overload_resume =
+                    Some(ah_cli::live_anti_halting::floored_overload_resume_config(
+                        &config_result,
+                        &anti_halting_settings,
+                    ));
+                args.anti_halting = ah_cli::live_anti_halting::setup_for_recording(
+                    args.session_id.as_deref(),
+                    args.no_monitoring,
+                    args.repo.as_deref().map(std::path::Path::new),
+                    &anti_halting_settings,
                     args.agent_software.as_deref(),
                 )
                 .await
                 .map(Box::new);
+                // HD-AREQ2/HD-AREQ6: the session's Class 1 publisher, for its
+                // silence incidents and its exhausted overload resumes.
+                if args.proxy_silence_notifier.is_none() {
+                    args.proxy_silence_notifier =
+                        ah_cli::live_anti_halting::recording_notifier(args.session_id.as_deref())
+                            .await;
+                }
                 // LRC-AREQ1: a recorded agent in remote-proxy mode has its
                 // usage records from the hub that vouches for the proxy. A
                 // direct launcher that runs the recorder in-process hands it

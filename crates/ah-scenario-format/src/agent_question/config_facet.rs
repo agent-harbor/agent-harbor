@@ -55,6 +55,7 @@
 //! the table still holds one record per agent and key.
 
 pub mod agent_specific;
+pub mod model_catalog;
 pub mod promoted;
 pub mod session_settings;
 

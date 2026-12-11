@@ -1,0 +1,77 @@
+#+TITLE: ACP.extensions gives the snapshot and branch methods two names, `_ah/…` in the headings and `harbor/…` in the examples, against its own `_ah/*` rule
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/ACP.extensions.md, crates/loop-driver-poc/src/acp_extensions.rs
+  :kind: contradiction
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/ACP.extensions.md vs crates/ah-rest-server/src/acp, crates/loop-driver-poc
+  :END:
+
+* Observed
+  =specs/ACP.extensions.md=, introduction (line 3@0abed1535a): "The
+  extensions follow ACP's extensibility rules: method names are namespaced
+  (`_ah/*`, leading underscore per spec)".
+
+  The same document then names methods both ways:
+  - § "=_ah/snapshot_create=" (heading line 286) whose example request is
+    ="method": "harbor/snapshot_create"= (line 294);
+  - § "=_ah/branch_create=" (line 311) whose example is
+    ="method": "harbor/branch_create"= (line 319);
+  - § "=harbor/branch_list=, =harbor/branch_delete=" (line 357) and
+    § "=harbor/session_seek=" (lines 361, 369), with no =_ah/= form at all;
+  - § "Multi-Agent Launch Semantics" step 1 (line 516): "Client calls
+    `harbor/branch_create`"; § "Policy & Security Hooks" (line 529):
+    "`harbor/snapshot_create` supports a `locked: true` flag";
+  - § "Future Extensions" (lines 535-539) proposes =harbor/snapshot_diff=,
+    =harbor/branch_rebase=, =harbor/agent_followers= "following the same
+    namespacing … established above".
+
+  (The =harbor/*= notification names under § "Notifications" are
+  =customType= values inside =session/update=, not method names, and are not
+  part of this contradiction.)
+
+  The only code that calls these methods,
+  =crates/loop-driver-poc/src/acp_extensions.rs=, uses the =_ah/= form
+  (=send_request("_ah/snapshot_create", …)= line 482, ="_ah/branch_create"=
+  line 554). No server implements either form yet (the ACP gateway answers
+  only =_ah/terminal/follow|write|detach=,
+  =crates/ah-rest-server/src/acp/transport.rs= lines 216-218), so the spec is
+  what an implementer of the server side would follow, and it gives two
+  answers. A =harbor/…= method without the leading underscore is also not an
+  extension method under ACP's rule the document cites; the ACP bridge's
+  parser treats only underscore-prefixed methods as extensions
+  (=crates/ah-acp-bridge/src/parsing.rs=, =parse_request_or_notification=,
+  =method.strip_prefix('_')=).
+
+* Expected
+  One name per method, following the document's own rule: =_ah/snapshot_create=,
+  =_ah/snapshot_list=, =_ah/branch_create=, =_ah/branch_list=,
+  =_ah/branch_delete=, =_ah/session_seek= (and =_ah/…= for the future ones).
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read the whole of
+  =specs/ACP.extensions.md=, =crates/loop-driver-poc/src/acp_extensions.rs=
+  (the =send_request= calls), =crates/ah-rest-server/src/acp/transport.rs=
+  (extension dispatch) and =crates/ah-acp-bridge/src/parsing.rs=. Searched
+  =issues/=, the deleted issue names and =milestones/ACP.server.status.md= for
+  =harbor/snapshot_create= / =harbor/branch_create=: none. Unchanged at the
+  GitHub tip f358c1fb7f.
+
+* Suggested direction
+  Rewrite the =harbor/…= method names (examples, headings, lines 516, 529,
+  535-537) to =_ah/…=, matching the introduction and the existing client.
+  Keep =harbor/*= only as =customType= values of notifications.
+
+* Related
+  - [[file:../specs/ACP.extensions.md][ACP.extensions.md]].
+  - [[file:../milestones/ACP.server.status.md][ACP.server.status.md]] (plans the =_ah/workspace/*= and =_ah/tool_pipeline_*= methods).
+  - =2026-12-10-acp-harness-notifications-are-never-sent-and-the-bridge-could-not-read-them-as-specified.org= (this audit).
+
+* Confirmation
+  Not yet confirmed. A spec lint over =specs/ACP.extensions.md=: collect
+  every ="method": "…"= value and every method heading, and assert each
+  starts with =_ah/=. Today =harbor/snapshot_create=, =harbor/branch_create=
+  and =harbor/session_seek= fail. Exact string check; platform independent.

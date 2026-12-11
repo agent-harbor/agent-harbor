@@ -1,0 +1,51 @@
+#+TITLE: Automation-Session-Lifecycle's exit-code table says info on a missing entity exits 2, while the same spec and the code exit 69
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Automation-Session-Lifecycle.md, crates/ah-cli/src/browser.rs, crates/ah-cli/src/use_cmd/desktop/session.rs
+  :kind: contradiction
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Automation-Session-Lifecycle.md vs ah browser / ah desktop
+  :END:
+
+* Observed
+  =specs/Automation-Session-Lifecycle.md= § "Exit codes" (line 268@0abed1535a):
+
+  #+begin_quote
+  | 2    | Health-check failure (=doctor=, =info= on a missing entity, etc.).         |
+  #+end_quote
+
+  The same spec, § "Default-resolution algorithm" step 4 (line 25@0abed1535a): "Lifecycle and
+  introspection commands (=info=, =attach=, =kill=) error out with =EX_UNAVAILABLE=", and
+  § "Idle reaping" (line 89@0abed1535a): "Commands that subsequently target a reaped ID receive
+  the same =EX_UNAVAILABLE= (exit 69) as commands targeting an ID that never existed."
+
+  The code exits 69: =InfoInstanceArgs::run= prints "Browser instance not found" and calls
+  =std::process::exit(EXIT_UNAVAILABLE)= (=crates/ah-cli/src/browser.rs:944-952@0abed1535a=,
+  =EXIT_UNAVAILABLE = 69= at line 44); =InfoSessionArgs::run= calls =exit_session_not_found=,
+  which exits =EXIT_UNAVAILABLE= (=crates/ah-cli/src/use_cmd/desktop/session.rs:1092-1098=,
+  =:2661-2663@0abed1535a=).
+
+* Expected
+  One exit code for =info <ID>= on a missing or reaped entity. The spec's narrative and the
+  code agree on 69; the exit-code table's "=info= on a missing entity" example under code 2
+  should be removed (code 2 kept for =doctor=).
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read the spec sections cited and the
+  two =info= handlers.
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Fix the spec table (the code matches the rest of the spec).
+
+* Related
+  specs/Browser-Automation/Browser-Command.md § =ah browser doctor= (exit 2 for doctor only).
+
+* Confirmation
+  Not yet confirmed. Test idea: in =crates/ah-cli/tests/browser_instance.rs= and
+  =crates/ah-cli/tests/desktop_session.rs=, run =ah browser instance info no-such-id= and
+  =ah desktop session info no-such-id= with an empty =AH_AUTOMATION_SESSIONS_DIR= and assert the
+  exit status is 69 (exact). Expected to pass today; it pins the code side once the table is fixed.

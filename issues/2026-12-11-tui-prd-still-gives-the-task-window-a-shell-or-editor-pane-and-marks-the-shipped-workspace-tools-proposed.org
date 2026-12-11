@@ -1,0 +1,89 @@
+#+TITLE: TUI-PRD still gives a launched task's window a shell or editor pane beside the agent, and marks the shipped one-pane window and workspace tools as proposed
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 56b0a9b1b
+  :area: specs/TUI-PRD.md, specs/Configuration.md
+  :spec: specs/TUI-PRD.md § Task Window and Workspace Tools (TWT-AREQ1..3), § Task Creation Workflow (Local Mode, Connected Servers Mode); specs/Configuration.md § "[workspace-tools] Section"
+  :kind: stale
+  :severity: medium
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  TUI-PRD describes the task window two ways, and states the built one as a
+  proposal:
+
+  - § Task Window and Workspace Tools opens with "☐ Proposed (2026-10-23)"
+    (=specs/TUI-PRD.md:49@56b0a9b1b=), and TWT-AREQ1 (=:61-66=) says "Launching
+    a task opens one pane, running the session TUI; no shell or editor pane is
+    opened beside it." Configuration.md's =[workspace-tools]= section also
+    opens "☐ Proposed (2026-10-23)" (=specs/Configuration.md:4874@56b0a9b1b=).
+  - § Task Creation Workflow, Local Mode (=specs/TUI-PRD.md:829-831@56b0a9b1b=):
+    "Multiplexer Integration: Upon successful task creation, TUI creates new
+    multiplexer window with split panes: Left Pane: Terminal/editor attached to
+    workspace (may run shell or configured editor); Right Pane: Executes =ah
+    agent record= wrapping =ah agent start <task_id>=".
+  - Connected Servers Mode, step 3 (=:842=): "For locally executed tasks:
+    Creates split-pane multiplexer windows (workspace terminal/editor + agent
+    activity)."
+
+  The one-pane window and the tools are built.
+  =milestones/2026-11-17-TUI-Workspace-Tools.milestones.org= (read with
+  =git show 56b0a9b1b:=) has M0 to M4 =completed=, M0 with "A regression test
+  proves =ah task= under tmux creates exactly one pane in the task window,
+  marked =@ah_attach_session=, and no shell or editor pane, also when
+  =tui-user-shell= is set"; only M4b (the replay viewer's tools) and M5
+  (remote sessions) are planned. The code has the leader followers
+  (=OpenWorkspaceTerminal=, =OpenWorkspaceChanges=, =OpenWorkspaceEditor=,
+  =crates/ah-tui/src/settings.rs:288-311=) and the =[workspace-tools]= schema
+  (=crates/config-core/src/schema.rs=, =workspace_tools=).
+
+* Expected
+
+  One description of the task window, matching the code. TWT-AREQ1, approved
+  by the operator on 2026-11-27 (milestone M0, commit 517fd20090), is the
+  current decision: =specs/TUI-PRD.md:38-42@56b0a9b1b= "Launching a new task
+  from the dashboard opens one pane per session, running only the Agent
+  Harbor session TUI [...] No second pane is opened for a shell or an
+  editor." The status markers of the built parts should say they are
+  implemented, as the status-marker convention elsewhere in the specs does
+  (=[status:implemented]= or ✅).
+
+* Evidence
+
+  Found by reading the specs and the milestone at 56b0a9b1b; nothing was run.
+
+  - Read TUI-PRD.md § Auto-Attach (lines 32-45), § Task Window and Workspace
+    Tools (47-175) and § Task Creation Workflow (818-846).
+  - =git show 56b0a9b1b:milestones/2026-11-17-TUI-Workspace-Tools.milestones.org=
+    (statuses at lines 43-45, 106-108, 263-265, 709-711, 1011-1013, 1115-1117,
+    1154-1156).
+  - Inferred from the documents, not measured.
+
+* Suggested direction
+
+  Replace the Left Pane / Right Pane step and the Connected Servers step with
+  a pointer to TWT-AREQ1, and mark § Task Window and Workspace Tools and
+  Configuration.md's =[workspace-tools]= as implemented except the replay
+  viewer's tools (M4b) and remote sessions (M5).
+
+* Related
+
+  - milestones/2026-11-17-TUI-Workspace-Tools.milestones.org
+  - specs/Terminal-Multiplexers/tmux.md (task window layout)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  This is a documentation contradiction; a test cannot show it. What would
+  settle it is a review of the two sections against the M0 regression test
+  (the one-pane assertion named in the milestone): if that test passes at the
+  current tip, the Left Pane / Right Pane text and the "☐ Proposed" markers
+  are stale, and the record closes when the spec is corrected. Control: if the
+  M0 test fails at that tip, the one-pane window has regressed, and the text is
+  not the defect.

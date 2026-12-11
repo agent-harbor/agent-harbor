@@ -258,6 +258,8 @@ pub mod command_supervisor;
 #[cfg(unix)]
 pub mod deferral;
 #[cfg(unix)]
+pub mod fd_passing;
+#[cfg(unix)]
 pub mod private_socket;
 #[cfg(unix)]
 pub mod retirement;
@@ -265,6 +267,8 @@ pub mod retirement;
 pub mod runner_env;
 #[cfg(unix)]
 pub mod session_join;
+#[cfg(unix)]
+pub mod stdin_handoff;
 #[cfg(all(test, unix))]
 mod test_log;
 #[cfg(unix)]

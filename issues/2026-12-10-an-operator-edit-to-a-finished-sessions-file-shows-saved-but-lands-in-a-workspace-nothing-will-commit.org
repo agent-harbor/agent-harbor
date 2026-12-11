@@ -1,0 +1,124 @@
+#+TITLE: An operator edit to a finished session's file shows "saved" but lands in a workspace nothing will commit
+
+* Issue
+  :PROPERTIES:
+  :status: provisional (awaiting decision)
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 85225edc19
+  :area: specs/UI-Actions-On-Session-Files.md, webui/app/src/components/changes-sidebar/spec-renderers/catalog-edits.ts, webui/app/src/components/changes-sidebar/spec-renderers/FeatureCatalogRenderer.tsx
+  :kind: contradiction
+  :severity: medium
+  :source: review-ah-p5, spec deep review, 2026-12-10
+  :spec: specs/UI-Actions-On-Session-Files.md UIA-AREQ7 "After applying, the holder tells the session's agent", UIA-AREQ8 "An unreachable holder refuses the action; nothing is queued", UIA-AREQ12 "AREQ approve, reject and reword are actions when a session holds the card"; specs/Agent-Notification-Channel.md (=resumable=); specs/Session-Activity-States.md
+  :END:
+
+* Observed
+
+  For feature files, UI-Actions-On-Session-Files.md writes to a session that
+  is not running and reports it saved. "**A session that is not running**
+  (paused, stopped, finished, but its workspace still on its holder) gets
+  the event in its queue all the same; it is read when the session resumes.
+  The response says which (=agent.notification=: =queued= with
+  =monitorAttached=, or =not_running=)." (lines 228-231).
+
+  For AREQ cards, the same spec sends the action elsewhere: "**Held by no
+  live session** (the card is on a mainline only, or its branch has no
+  running session): the server's landing path stands" (lines 322-325).
+
+  UIA-AREQ8 gives as a reason for refusing queued edits that "the operator
+  would read "saved" for an edit that is not in the file the agent reads"
+  (lines 244-245).
+
+  A finished session does not resume. Agent-Notification-Channel.md
+  (lines 1505-1506): "=resumable= — =true= when the session can be resumed
+  (=stopped= or =interrupted=), else =false=." Session-Activity-States.md
+  (line 46) lists =completed=, =failed=, =cancelled=, =finished= and
+  =reclaimed= as ended. =ah session resume --agent= starts a new session with
+  =continuesFrom= and its own queue (specs/CLI/session.md lines 1164 and
+  1182), so the queued event is never read. Nothing in the spec commits or
+  lands the edit.
+
+  The built WebUI marks the row saved on =applied= whatever
+  =agent.notification= says
+  (webui/app/src/components/changes-sidebar/spec-renderers/catalog-edits.ts
+  lines 103-105). It offers the editor for any session
+  (webui/app/src/components/changes-sidebar/spec-renderers/FeatureCatalogRenderer.tsx lines 65-73).
+
+  The difference also cuts the other way. A paused or stopped session will
+  resume, yet its AREQ card goes to the landing path, which makes the second
+  copy that lines 327-328 forbid.
+
+  Trigger: an =ah research= run completes and its workspace is still on its
+  holder. The operator drags =export-formats= from P7 to P5 in its catalog.
+  The holder writes the file and answers =not_running=, and the row says
+  "was P7 · saved". The catalog on the session's branch, and on the mainline
+  once it lands, still says P7.
+
+  Bound: a Git worktree is removed when its session reaches a terminal state
+  (specs/Task-Resource-Management.md lines 338-340), and such a session gets
+  =410 workspace_gone=. The loss happens to ended sessions whose workspace
+  survives until the reaper (specs/CLI/session.md lines 2906-2909).
+
+* Expected
+
+  Not specified. Proposed: an action on a session whose status is final
+  (=completed=, =failed=, =cancelled=, =finished=, =reclaimed=) is refused with
+  =409 session_ended=, and nothing is written. The UI offers the comment
+  path, as it does for =410 workspace_gone=. A =stopped= or =interrupted=
+  session takes the action, the row says the agent reads it on resume, and
+  AREQ cards follow the same rule as feature files.
+
+* Evidence
+
+  Inferred from reading at agents 85225edc19. Nothing was run. The server
+  and holder side is not built (UI-Actions-On-Session-Files.md status banner,
+  lines 13-17). The WebUI side is.
+
+  An independent reader (a separate sub-agent, given only the claim and its
+  citations) re-read every cite at 85225edc and upheld the finding, narrowed
+  as recorded under "Bound". It added the =continuesFrom= point and the
+  reverse asymmetry for paused sessions' AREQ cards, both used above, and
+  rated it medium.
+
+* Related
+
+  - docs/audits/2026-12-10-spec-deep-review-review-ah-p5.md
+
+* Confirmation
+
+  Not yet confirmed. Nothing can be tested against the holder until it is
+  built. The WebUI half is testable today in =webui/app= (the catalog-edits
+  unit tests).
+
+  WebUI test: drive =catalog-edits= with an =applied= outcome that carries
+  =agent.notification: not_running= for a session whose status is
+  =completed=. Assert that the row is not plain "saved" and says the edit
+  will not reach the session's branch. This fails today. The test encodes the
+  proposal above and says so in its header.
+
+  Holder test, once built: an action on a =completed= session with its
+  workspace present answers =409 session_ended= and leaves the file
+  unchanged.
+
+  Control: the same action on a =running= session answers =applied= with
+  =queued=, and the row says saved.
+
+* Decision needed
+
+  What does an action on a session that has ended, but whose workspace still
+  exists, do?
+
+  - (a) Refuse it (=409 session_ended=) and offer the comment path (proposed
+    above). The rule is simple and the operator never sees "saved" for a lost
+    edit.
+  - (b) Apply it and have the holder commit it to the session's branch, then
+    land it through the landing path. This keeps the edit, but it needs a
+    committer and a landing rule the spec does not have.
+  - (c) Route it like AREQ cards: no live session means the server's landing
+    path. That makes feature files and AREQ cards consistent, but it needs a
+    server-side writer for feature files.
+
+  UIA-AREQ7 and UIA-AREQ12 are both in this draft, and neither records an
+  approval, so the project's order of authority does not settle it. The
+  answer changes UIA-AREQ7, UIA-AREQ12, the error table, and the WebUI's
+  outcome states.

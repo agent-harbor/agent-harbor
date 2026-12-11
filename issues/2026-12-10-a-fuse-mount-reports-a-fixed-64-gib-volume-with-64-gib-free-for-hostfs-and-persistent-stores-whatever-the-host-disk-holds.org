@@ -1,0 +1,80 @@
+#+TITLE: A FUSE mount reports a fixed 64 GiB volume with 64 GiB free for HostFs and persistent stores, whatever the disk holding the store has
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/agentharborfs-fuse-host/src/adapter.rs= (=statfs=); =crates/agentharborfs-core/src/vfs.rs= (=FsCore::statfs=, =statfs_in_branch=, =fstatfs=); =crates/agentharborfs-core/src/storage.rs= (=HostFsBackend=)
+  :spec: =specs/AgentHarborFS/AgentHarborFS-FUSE-Adapter.md= (=statfs=); =specs/AgentHarborFS/AgentHarborFS-Snapshots-and-Branching.md= (Statfs and Capacity Reporting)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The FUSE =statfs= callback returns =FsCore::statfs= as is
+  (=crates/agentharborfs-fuse-host/src/adapter.rs:3092-3121@3ea0520f05=).
+  =FsCore::statfs= ignores its path and computes
+  (=crates/agentharborfs-core/src/vfs.rs:16445-16486=):
+
+  #+begin_src rust
+  const DEFAULT_TOTAL_BYTES: u64 = 64 * 1024 * 1024 * 1024; // 64 GiB
+  let total_bytes = self.capacity_bytes().unwrap_or(DEFAULT_TOTAL_BYTES);
+  ...
+  let used_bytes = self.storage.usage_bytes().unwrap_or(0);
+  #+end_src
+
+  Only =InMemoryBackend= reports a capacity and a usage
+  (=storage.rs:302-309=, =:401-403=). =HostFsBackend= (=storage.rs:936=) keeps
+  the trait defaults, =None= for both (=storage.rs:67-69=, =:81-83=), and the
+  persistent store is a =HostFsBackend= too (=vfs.rs:927=). So for the
+  =persistent= store (the host's default, =agentharborfs-fuse-host/src/main.rs:146-157=)
+  and for =hostfs=, =df <mount>= reports 64 GiB total and 64 GiB free, always:
+  no write changes it, and the disk under the store is never consulted.
+  =statfs_in_branch= and =fstatfs= return the same numbers (=vfs.rs:16489-16494=,
+  =:18654-18665=); =f_files= / =f_ffree= are derived from the same fiction.
+
+  Severity: wrong free-space answer on the default Linux store: df and space
+  pre-checks see 64 GiB free on a nearly full disk (or 64 GiB on a large one),
+  and writes then fail ENOSPC.
+
+* Expected
+
+  =specs/AgentHarborFS/AgentHarborFS-FUSE-Adapter.md:64-65@3ea0520f05=: "Fill from
+  =FsCore::stats()= and limits/spill directory."
+  =specs/AgentHarborFS/AgentHarborFS-Snapshots-and-Branching.md:95=: "if using
+  disk, report underlying disk available space. It's important that copying
+  large files to the FS either respects actual limits or at least doesn't report
+  infinite space. We will likely use the backing temp directory's free space as
+  the limiting factor".
+
+  The WinFsp adapter fixed the same defect for Windows: it reports the host
+  volume holding the store (=GetDiskFreeSpaceExW= of the HostFs/persistent root,
+  =crates/agentharborfs-winfsp-host/src/main.rs:5440-5470=, "Until 2026-10-05 every
+  store reported the fixed 1 GiB ... fixed in =838b6c5efd="). Proposed: on Unix,
+  =statvfs= the store root for HostFs and persistent stores (=f_bavail= from the
+  host, so quotas and reserved blocks apply), and keep the configured ceiling for
+  in-memory stores.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  The code side is wrong. =FsCore::statfs='s comment explains the 64 GiB as a
+  guard against "=df=-style capacity checks" tripping in large builds; reporting
+  the real disk satisfies those checks whenever the disk really has the space.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Put a persistent store on a small filesystem (a 1 GiB tmpfs or loop device),
+  mount a FUSE host over it and compare =df -B1 <mount>= with =df -B1 <store-root>=:
+  today the mount says 64 GiB free. Write 512 MiB and run =df= again: the mount's
+  free space does not move.

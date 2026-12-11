@@ -1,0 +1,72 @@
+#+TITLE: The SAC specs give skills, MCP servers and instructions an agents field the schema refuses
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: specs/Shared-Agent-Configuration/README.md, specs/Shared-Agent-Configuration/Agent-Specific.md, crates/ah-config-types/src/agent_config/schema.rs (=SkillEntry=, =McpServerEntry=, =InstructionsEntry=)
+  :spec: specs/Shared-Agent-Configuration/README.md § Per-agent forms and precedence, § Skills and MCP servers; specs/Shared-Agent-Configuration/Agent-Specific.md § Agent names
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =SkillEntry= (=path=, =enabled=, =required=), =McpServerEntry= (=type=, =url=, =command=,
+  =args=, =env=, =headers=, =enabled=, =required=) and =InstructionsEntry= (=text=, =files=,
+  =agents-md=, =inherit=) have no =agents= field, and each is =deny_unknown_fields=. An
+  Extension's =[[skills]]= and =[[mcp_servers]]= have none either. So
+  =[agent-config.skills.notes] agents = ["claude"]= is a schema fault, and the configuration
+  loader drops the whole layer for it (a discovered file is skipped with a warning, a
+  =--config= file is refused), not just the item. With no per-agent form and no =agents= field,
+  a skill or an MCP server cannot be limited to some agents at all.
+
+* Expected
+
+  The pages disagree:
+  - README § Per-agent forms and precedence: "The named items (=commands=, =rules=, =skills=,
+    =mcp-servers=, =subagents=, =output-styles=, =lsp.servers=), =hooks= and =instructions= are
+    restricted to agents by their =agents= field (a rule with =apply = "always"= is per-agent
+    instructions)", and earlier "Named items (=commands.<name>=, …) are restricted to agents by
+    their =agents= field instead."
+  - Agent-Specific.md § Agent names: "every =agents = [...]= list of an item (commands, skills,
+    rules, subagents, hooks, MCP and LSP servers, output styles)".
+  - README § Skills and MCP servers lists the fields of both without =agents=, and
+    Instructions-and-Rules.md § Keys lists =instructions= without one.
+
+  Not specified which holds. Proposed: =skills.<name>= and =mcp-servers.<name>= take
+  =agents= "as for commands" (README § Skills and MCP servers and the schema add it), since
+  without it they have no per-agent restriction; and § Per-agent forms says per-agent
+  instructions are rules with =apply = "always"=, not an =agents= field of =instructions=.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  Inferred from reading at agents 3ea0520f; nothing was run.
+  - =specs/Shared-Agent-Configuration/README.md=: lines 215-216, 248-254, 499-508.
+  - =specs/Shared-Agent-Configuration/Agent-Specific.md=: lines 55-58.
+  - =specs/Shared-Agent-Configuration/Instructions-and-Rules.md=: lines 28-36.
+  - =crates/ah-config-types/src/agent_config/schema.rs=: lines 383-394 (=InstructionsEntry=),
+    442-452 (=SkillEntry=), 469-489 (=McpServerEntry=).
+  - =crates/ah-extensions/src/schema.rs=: lines 166-206 (=Skill=, =McpServer=).
+  - =crates/config-core/src/loader.rs=: lines 183-221 (=parse_layer=: a schema fault makes the
+    layer invalid); =crates/config-core/src/lib.rs=: lines 568-623 (=load_file_layer=).
+
+* Related
+
+  - =issues/2026-12-10-skills-and-mcp-servers-declared-in-agent-config-are-never-delivered-and-no-milestone-schedules-them.org=:
+    the delivery these items lack.
+
+* Confirmation
+
+  Not yet confirmed. A check over the documents that fails while both statements stand: the
+  fields listed for =skills.<name>= and =mcp-servers.<name>= in README § Skills and MCP
+  servers include =agents= exactly when README § Per-agent forms names them among the items
+  restricted by =agents=. Against the code (=crates/config-core/tests/=): =parse_layer= at
+  =Scope::User= of a layer whose =[agent-config.skills.notes]= table sets =path= and
+  =agents = ["claude"]= is accepted under the proposal; today it returns a fault. Negative
+  control: the same =agents= list in a complete =[agent-config.commands.review]= definition is
+  accepted today.

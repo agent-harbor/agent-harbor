@@ -1,0 +1,54 @@
+#+TITLE: tmux =send_text= is not literal: text that names a key is sent as that key, and text starting with a dash is parsed as a =send-keys= flag
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux/src/tmux.rs (=send_text=, =run_command=)
+  :spec: =specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md= § Low-Level Trait (=send_text=)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =send_text= runs =tmux send-keys -t <pane> <text>= (=crates/ah-mux/src/tmux.rs:1505-1510@6f500b6726=),
+  and =run_command= runs =send-keys -t <pane> <cmd> C-m= (:1499-1502), both without =-l= and
+  without =--=. tmux looks each argument up as a key name first: =send_text(pane, "Enter")= presses
+  Enter, ="C-c"= sends an interrupt, ="Escape"=, ="Tab"=, ="F1"= ... are keys. An
+  argument beginning with =-= (e.g. text ="-l"= or a command line ="-v foo"=) is parsed by tmux as
+  an option of =send-keys=, so the call fails or changes meaning. The only test sends ="some input text"=
+  (:3550), which is no key name.
+
+  Impact: No production caller passes arbitrary text through this backend today, but any that does
+  (=AwMultiplexer::send_to_pane=) can press keys it never meant to.
+
+* Expected
+  =specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md:69@6f500b6726= and
+  =crates/ah-mux-core/src/lib.rs:246@6f500b6726=: "Send literal text to a pane (including newlines)."
+  (tmux.md:94 documents key names for the separate "scripted answers" use, where =send-keys=
+  without =-l= is intended.)
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726. It was first read at 3ea0520f05; none of the files it cites changed
+  between the two commits, so its line numbers hold at 6f500b6726.
+  Inferred from code reading and tmux(1) =send-keys= ("-l disables key name lookup"), not executed.
+  - =sed -n 1493,1511p crates/ah-mux/src/tmux.rs=
+
+* Suggested direction
+  Use =send-keys -l -t <pane> -- <text>= (and for =run_command=, the literal text followed by a separate
+  =send-keys -t <pane> C-m=); add those two cases to the tmux unit test.
+
+* Related
+  - =crates/ah-tui-multiplexer/src/lib.rs:522-533= (=send_to_pane=)
+  - =crates/ah-agent-activity/src/probe_tmux.rs:129-131@6f500b6726= already sends text as
+    =send-keys -t probe -l -- <text>= and keys separately (=send_key=, :134-136): the pattern to follow.
+
+* Confirmation
+  Not yet confirmed.
+
+  On a private test socket, open a pane running =cat -v=, call =send_text(&pane, "Enter")= and
+  =send_text(&pane, "-l")=; capture the pane: today a newline and a tmux error instead of the
+  literal words.

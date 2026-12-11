@@ -1,0 +1,39 @@
+#+TITLE: Cloud-Coding-Agents-Summary.md's matrix says Claude Code has no CLI for cloud tasks, and it links Gemini-CLI.md as Jules's local CLI
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading in a spec-vs-implementation audit; not measured)
+  :area: specs/3rd-Party-Agents/Cloud-Coding-Agents-Summary.md; code: crates/ah-claude-cloud/src/launcher.rs
+  :spec: specs/3rd-Party-Agents/Cloud-Coding-Agents-Summary.md § Comparison Matrix; § Related Documentation
+  :severity: low -- contradiction in spec text with no behavioural effect
+  :END:
+
+* Observed
+
+  The Claude Code cloud launcher drives the CLI: crates/ah-claude-cloud/src/launcher.rs:811@0abed1535a
+  runs claude with `["--cloud", prompt]`, and `ah cloud` (crates/ah-cli/src/main.rs:1499)
+  is the registry over it and the /v1/code/sessions API (crates/ah-claude-cloud/src/api.rs).
+
+* Expected
+
+  The summary contradicts itself:
+  - Cloud-Coding-Agents-Summary.md:21@0abed1535a, matrix row: "Claude Code | ✅ Yes |
+    ❌ No | ✅ Yes | ✅ OAuth | CLI start; HTTP list and events" (CLI for Cloud
+    Tasks = No, Browser Automation = Yes).
+  - :12 "Claude Code is driven through claude --cloud and the /v1/code/sessions API";
+    :126 "Cloud Method: claude --cloud ..."; :129 "the browser covers only the
+    first login and the GitHub connection".
+  Also :259 lists "[Gemini-CLI.md](Gemini-CLI.md) - Jules local CLI"; Gemini-CLI.md
+  is the Gemini CLI integration note and does not describe Jules.
+
+* Evidence
+
+  Code reading and reading the linked spec. Fix: set the Claude Code row's CLI
+  column to a CLI mark (start via claude --cloud) and Browser Automation to
+  "login only"; relabel the Gemini-CLI.md link "Gemini local CLI".
+
+* Related
+
+  - specs/3rd-Party-Agents/Claude-Code-Web.md (verified surface).

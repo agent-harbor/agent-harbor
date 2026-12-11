@@ -1,0 +1,67 @@
+#+TITLE: task-details.md keeps sidebar states and the right tab on Next, where PLB-AREQ8 and RS-AREQ13 change them per item
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/lib/sidebar-state.ts= (=SessionSidebarState=), =webui/app/src/pages/task-details/task-details-page-vm.ts= (=wantFiles=, =setWantFiles=), =webui/app/src/components/changes-sidebar/ChangesSidebar.tsx= (=chooseInitialTab=)
+  :spec: =specs/Design-System/WebUI/task-details.md= TDP-10 (§ 2.2 Page-level states)
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  - The right sidebar's open state is kept per session. =lib/sidebar-state.ts= is "keyed by
+    session id" (=webui/app/src/lib/sidebar-state.ts:5-31@70a2eb2cae=). The page reads the
+    stored state of the session it shows and falls back to the global =ui.sidebar.right=
+    setting only for a session the store has never seen
+    (=webui/app/src/pages/task-details/task-details-page-vm.ts:496-518@70a2eb2cae=, =wantFiles=).
+    So on Next, a session seen before restores its own right-sidebar state.
+  - The right sidebar's tab is chosen per item: it opens on Requirements when approvals wait,
+    else on the first tab with changes (=webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:286-296@70a2eb2cae=, =chooseInitialTab=, RS-AREQ13; tested in =__tests__/changes-vm.test.ts:229=).
+    So the tab changes on Next by design.
+
+  Severity: medium. Four specs give three answers to what Next keeps; the code
+  follows two of them.
+
+* Expected
+
+  The specs disagree:
+  - =specs/Design-System/WebUI/task-details.md:117-119@70a2eb2cae= (TDP-10): on Next "column
+    widths, sidebar open/closed states and the right sidebar's tab are unchanged".
+  - =specs/WebUI-Task-Page-Load-Budget.md:192-197@70a2eb2cae= (PLB-AREQ8): "The sidebar state is
+    the files sidebar's visibility, per session, and it must survive a remount of the page, a
+    switch to another task and back, and a reload of the tab."
+  - =specs/Task-Details-Review-Sidebar.md:310-315@70a2eb2cae= (RS-AREQ13): "it opens on the
+    Requirements tab when its approval block has content, else on the scope's first tab with
+    changes".
+  - =specs/Design-System/WebUI-Design-Brief.md:166-168@70a2eb2cae= (WUI-SH-10): "the user's choice
+    is one setting per sidebar (=ui.sidebar.left=, =ui.sidebar.right=) that holds on every
+    page". This is a global choice, which also conflicts with PLB-AREQ8's per-session state.
+
+  The code follows PLB-AREQ8 and RS-AREQ13. TDP-10 should drop "sidebar open/closed states"
+  and "the right sidebar's tab", or say they follow PLB-AREQ8 and RS-AREQ13. WUI-SH-10 should
+  say how the global right-sidebar setting and the per-session store combine.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Read the lines above at =70a2eb2cae=.
+  - Inferred from source, not exercised.
+
+* Related
+
+  - =issues/2026-12-10-dragged-sidebar-widths-and-a-maximized-sidebar-are-lost-on-next-in-inbox.org=
+    (the column-width part of TDP-10, which no other spec contradicts and the code breaks).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea: once decided, an e2e step in =e2e_task_details_instant_next.spec.ts= that closes
+    the right sidebar on item A, opens item B (seen before with the sidebar open) with Next,
+    and asserts the agreed state.

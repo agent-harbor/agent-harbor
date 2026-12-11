@@ -113,7 +113,20 @@ the `agents` of the previous morning: the range carries 567 files merged from
 | Commit of `.pre-commit-config.yaml`                                              | every `verify-*` hook suite                                                                                                                                              | about 20 min                                                                                                |              |                                                                |
 | The landing queue's gate on nixos-ci-bare-004, 170 landings, 2026-12-06 to 12-09 | full pre-push gate over the merged batch                                                                                                                                 | median 8.8 min, 90th percentile 12.3 min, longest 16.6 min                                                  | 14 GiB lease |                                                                |
 
-The musl check is rebuilt on almost every triggered push: its Nix source is
+The musl check was rebuilt on almost every triggered push: its Nix source was
 the whole Rust workspace and the WebUI bundle (`rustWorkspaceSource`,
-nix/packages.nix), so any crate or WebUI change that lands on `agents` gives
-it a new derivation.
+nix/packages.nix), so any crate or WebUI change that landed on `agents` gave
+it a new derivation. Its source is now the workspace without the bundle
+(`rustWorkspaceSourceWithoutWebui`), since none of its crates embeds it.
+Measured on gpu-server-001 on 2026-12-09 (load about 45), one build at a time,
+the check alone:
+
+| Build of `sandbox-crates-musl`              | With the WebUI bundle (8f44adc65e)                                      | Without it       |
+| ------------------------------------------- | ----------------------------------------------------------------------- | ---------------- |
+| Cold (derivations built)                    | 1189 s (6, among them the WebUI's three and the cargo vendor directory) | 747 s (1)        |
+| Peak memory of all Nix builders on the host | 16.3 GB                                                                 | 11.1 GB          |
+| Free disk lost during the build             | 13 GB                                                                   | 8 GB             |
+| Warm (nothing to build)                     | 30 s                                                                    | 22 s             |
+| After a WebUI-only change                   | 4 derivations rebuilt, the check among them                             | nothing to build |
+
+The builders' memory includes other sessions' builds on the host.

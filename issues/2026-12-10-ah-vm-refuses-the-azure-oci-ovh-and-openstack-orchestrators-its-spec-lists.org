@@ -1,0 +1,59 @@
+#+TITLE: ah vm refuses the azure-vm, oci-compute, ovh-cloud and openstack orchestrators its spec lists
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/vm/mod.rs= (=resolve_orchestrators=, =pick_primary_for_recipe=)
+  :spec: =specs/CLI/vm.md= § 11 VM Management, GLOBAL FLAGS =--orchestrator=, lines 26-49 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =resolve_orchestrators= (=crates/ah-cli/src/vm/mod.rs:364@0abed1535a=)
+  constructs =tart=, =lima=, =qemu=, =hyperv=, =docker=, =gosti=, =aws-ec2=,
+  =gcp-compute=, =hetzner-cloud= and =digitalocean=. Any other id falls to
+  =other => bail!("Unknown orchestrator '{}'. Valid options: …
+  azure-vm / oci-compute / ovh-cloud / openstack are registered for the `ah agent
+  start --sandbox vm --vm-orchestrator <id>` path.")= (line 465). So every
+  =ah vm= subcommand fails for those four ids before it does anything.
+  =pick_primary_for_recipe= (line 655 onward) bails for the same four too.
+
+* Expected
+
+  =specs/CLI/vm.md:26@0abed1535a=: "=--orchestrator
+  <auto|tart|lima|qemu|hyperv|gosti|aws-ec2|gcp-compute|azure-vm|oci-compute|hetzner-cloud|digitalocean|ovh-cloud|openstack>=:
+  Select backend … Cloud backends (SC13) construct from environment-variable
+  credentials", followed by the variables for each of the eight, including
+  =azure-vm= (=AZURE_SUBSCRIPTION_ID= + =AZURE_RESOURCE_GROUP= +
+  =AZURE_LOCATION= + =AZURE_ACCESS_TOKEN=), =oci-compute=, =ovh-cloud= and
+  =openstack= (lines 40-49). The SC13 milestone
+  (=milestones/AH-Server-Consolidation.plan.org:1150-1154@0abed1535a=) also
+  records that "=create_vm_orchestrator=, =resolve_orchestrators=, and
+  =pick_primary_for_recipe= recognise the eight cloud ids".
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading: =sed -n 425,480p crates/ah-cli/src/vm/mod.rs=
+  (the explicit match arms and the =other => bail!= fallback, whose own text
+  says the four are only on the =ah agent start= path).
+
+* Related
+
+  =specs/Cloud-VM-Adapters.md= (credential discovery);
+  =milestones/AH-Server-Consolidation.plan.org= SC13.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  With the spec's variables set, =ah vm list --orchestrator azure-vm= exits 1
+  with "Unknown orchestrator 'azure-vm'". Test idea: a unit test that calls
+  =resolve_orchestrators("openstack")= with the =OS_*= variables set and expects
+  an orchestrator, not the "Unknown orchestrator" error.

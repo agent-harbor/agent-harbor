@@ -1,0 +1,107 @@
+#+TITLE: An approval keys a raised per_campaign ceiling by the approved session's campaign, so sessions paused on another campaign's raised ceiling are not resumed
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/budget_approval.rs (approve, sessions_paused_on, retract_pages); crates/ah-rest-server/src/budget_pause.rs (ceiling_key)
+  :spec: =specs/Spend-Circuit-Breakers.md= "Authority Check and Audit Trail" (M5 status (round D) item 6; round G1 item 2)
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  After the ledger transaction, =approve=
+  (=crates/ah-rest-server/src/budget_approval.rs:1418-1455@56b0a9b1b7=)
+  builds the pause key of every other ceiling it raised, so that the
+  sessions paused on that ceiling are resumed:
+
+  #+begin_example
+  let campaign = paused.target.campaign.as_deref();
+  ...
+  let owner = match (ancestor.key.window_kind, ancestor.level) {
+      (SpendWindowKind::PerBranch, _) => ancestor.key.window_id.as_str(),
+      (_, SpendScopeKind::Branch) => ancestor.key.scope_id.as_str(),
+      _ => paused.session.id.as_str(),
+  };
+  key: crate::budget_pause::ceiling_key(&scope, window, owner, campaign),
+  #+end_example
+
+  =ceiling_key= (=crates/ah-rest-server/src/budget_pause.rs:96@56b0a9b1b7=)
+  names a =per_campaign= window by its =campaign= argument. So a raised
+  =per_campaign= ceiling always gets the approved session's campaign. The
+  raised window's own campaign, =ancestor.key.window_id=, is not used.
+  Without a campaign the session id is used instead.
+
+  Since round G1 the raised ceilings include the own ceilings of every
+  resumed sibling (=sibling_ceilings=, line 994). Each sibling's ceilings
+  are keyed with that sibling's campaign (=other_ceilings=, line 923). The
+  siblings of a pause on a calendar window of a role, a department or the
+  organization (=org|daily|=) can belong to other campaigns. When an
+  explicit top-up raises such a sibling's =campaign=, =role:<id>= or
+  =department:<id>= =per_campaign= ceiling of campaign B, the resume key is
+  written with campaign A (for example =campaign|per_campaign|A=), not B.
+  Then:
+  - =sessions_paused_on= (line 1552) does not match a session paused on
+    the raised B ceiling. That session is not resumed, gets no
+    =BudgetOverrideApproved=, and is missing from the response's =resumed=.
+  - =retract_pages= (line 1492) looks up the wrong correlation key. It
+    leaves that pause's page open, and could retract an open page of
+    campaign A's own =per_campaign= pause, which the approval did not raise.
+  - Approving that session's own pause meanwhile is refused
+    =409 spend_pause_already_approved= ("its sessions are resuming", line
+    1352), because its window now has a top-up made after its trip
+    (=SpendLedgerStore::approve_budget= check 1,
+    =crates/ah-local-db/src/spend_ledger.rs:1154@56b0a9b1b7=).
+
+  The release pass (=budget_release::release_unblocked_pauses=) releases
+  the session within 30 seconds, with =BudgetConstraintExpired= and deliverer
+  =system=. It does so only where the pass lists the session's tenant.
+
+* Expected
+  =specs/Spend-Circuit-Breakers.md:2003-2008@56b0a9b1b7= (round D item 6):
+  "A raised ancestor's window has a top-up made after any trip of that
+  ceiling, so an approval of a session paused on it would be refused as
+  =spend_pause_already_approved=. The approval therefore also resumes every
+  session of the organization paused on a raised ancestor ceiling (its
+  =pause_key=), each with a =BudgetOverrideApproved= of the ceiling it was
+  paused on, and retracts those pauses' pages."
+
+  =specs/Spend-Circuit-Breakers.md:2088-2095@56b0a9b1b7= (round G1 item 2)
+  adds a sibling's own ceilings "with the sibling's own role, campaign,
+  department and branch". Round B item 4 (line 1925) and
+  § "Smart Inbox Escalation & Notification Routing" round A (lines
+  1447-1449) key a =per_campaign= pause by its own campaign.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  - =issues/2026-12-09-a-cap-restored-after-a-budget-pause-was-released-by-its-removal-re-trips-without-a-pause-or-a-page.org=
+    (open): another =pause_key= / =episode_key= edge.
+  - Milestone M5 round G1 (=milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org=),
+    =test_an_approval_checks_each_resumed_siblings_own_ceilings=. Its
+    siblings share one campaign, so it does not reach this case.
+  - Searched =issues/= for =ceiling_key=, =raised ancestor= and =sibling=
+    with =budget=, and the claim ledger for =budget_approval= and
+    =per_campaign=.
+
+* Confirmation
+  Not yet confirmed. Test idea, after
+  =test_an_approval_checks_each_resumed_siblings_own_ceilings=
+  (=crates/ah-rest-server/tests/sdk_budget.rs=): an organization daily USD
+  cap of $10. Campaigns A and B each have a $3 =per_campaign_usd= cap. S1
+  (campaign A) and S2 (campaign B) are paused on =org daily= (S2's settled
+  turn crossed both caps, and its first trip is the organization's). S3
+  (campaign B) is paused on =campaign per_campaign= of B. B's campaign
+  window is spent at $3.04. Approve S1 with =+$5= and =--top-up campaign=+$1=.
+  Expected: S1, S2 and S3 are in =resumed=, and S3 gets
+  =BudgetOverrideApproved= for =campaign per_campaign=. Actual: S3 is not
+  resumed, and =POST /sessions/S3/approve-budget= answers
+  =409 spend_pause_already_approved= until the next release pass.
+  Control: S1 and S2 are resumed in the same run, and the existing test, whose
+  siblings share one campaign, passes.

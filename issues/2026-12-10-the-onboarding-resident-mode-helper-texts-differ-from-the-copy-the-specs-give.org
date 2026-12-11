@@ -1,0 +1,57 @@
+#+TITLE: The onboarding resident-mode helper texts differ from the copy Auto-Daemonization and User-Onboarding give
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-cli/src/onboard/wizard.rs, electron-app/src/main/onboarding-wizard/fleet-steps.ts, specs/Auto-Daemonization.md, specs/User-Onboarding.md
+  :kind: divergence
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Auto-Daemonization.md vs the CLI and Electron onboarding wizards
+  :END:
+
+* Observed
+  specs/Auto-Daemonization.md § The two choices onboarding presents, lines 2570–2578@0abed1535a, gives each checkbox
+  a helper sentence:
+  - "Start Agent Harbor automatically when this computer starts" — "Keeps your shortcuts, the menu-bar icon, and
+    your running sessions available without opening a terminal first."
+  - "Let me start tasks on this computer from anywhere" — "Adds this computer to your fleet on agent-harbor.com, so
+    you can start and attach to agent sessions here from the web dashboard or from another machine. Only you can do
+    this, until you choose to share the computer with a team."
+  specs/User-Onboarding.md lines 822–828 and 1598–1606@0abed1535a repeat the same helpers.
+
+  The labels match, but the helpers do not:
+  - crates/ah-cli/src/onboard/wizard.rs, =mode_help=, line 1992@0abed1535a: "One setting covers the server and the
+    menu-bar icon. With this off, nothing starts when you sign in, and every `ah` command still starts the server
+    on demand." and "Only you can start tasks here. Turning this off keeps everything else working."
+  - electron-app/src/main/onboarding-wizard/fleet-steps.ts, =MODE_HELP=, line 33@0abed1535a: "With this off, every
+    `ah` command still starts it on demand." and "Only you can start tasks here. Turning this off keeps everything
+    else working."
+  The CLI and the GUI also differ from each other for the first helper. No shipped text says what the second
+  checkbox does (adds the computer to the fleet, reachable from the web dashboard or another machine), or that
+  sharing with a team is how the scope widens.
+
+* Expected
+  The helper copy the two specs give, or specs that record the shipped copy. The wording rules in § The two choices
+  (user as actor, scope named, mechanism unnamed) are met by the shipped strings. The divergence is in the copy,
+  not in those rules.
+
+* Evidence
+  Inferred from reading wizard.rs =mode_label=/=mode_help= and fleet-steps.ts =MODE_LABELS=/=MODE_HELP= at
+  0abed1535a, and from =rg -n 'Keeps your shortcuts|Adds this computer|Only you can start tasks|One setting covers'=
+  over specs/, crates/ah-cli/src and electron-app/src. Nothing was run.
+
+  Re-checked at f358c1fb7f: still present. The helpers are at wizard.rs:1995 and :1998, and fleet-steps.ts:34
+  and :36.
+
+* Suggested direction
+  Pick one helper per checkbox, use it in both wizards, and update both specs. The spec's second helper says what
+  the checkbox does. The shipped one says only who may use it.
+
+* Related
+  specs/User-Onboarding.md (same copy); milestones/Fleet-Connect.milestones.org M6.
+
+* Confirmation
+  Not yet confirmed. Test idea: in crates/ah-cli/tests/onboard_wizard_e2e.rs and
+  electron-app/src/main/onboarding-wizard/__tests__/fleet-steps.test.ts, assert that the rendered helper under each
+  checkbox equals the spec's sentence (exact string comparison; all platforms). Today both fail.

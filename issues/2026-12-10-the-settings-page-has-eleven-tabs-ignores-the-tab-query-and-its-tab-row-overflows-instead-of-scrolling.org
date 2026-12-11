@@ -1,0 +1,83 @@
+#+TITLE: The Settings page has eleven tabs, ignores =?tab=, and its tab row overflows instead of scrolling
+# cspell:ignore nowrap tablist
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/pages/settings/settings-page-vm.ts= (=SETTINGS_TABS=, =createSettingsPageVM=), =webui/app/src/pages/settings/SettingsPageView.tsx= (tab =nav=), =webui/app/src/routes/(app)/settings.tsx=, =webui/app/src/app.css= (=.tab=)
+  :spec: =specs/Design-System/WebUI/settings.md= SET-50 (Tab bar), SET-34 (Tabs)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  Three separate deltas from SET-50, all in the tab bar.
+
+  1. Tab set. =SETTINGS_TABS= (=settings-page-vm.ts:14-27=) has eleven
+     entries: General, Voice, Calls, *Notifications* (=id: 'notifications'=,
+     line 19, this device's Web Push, =SettingsPageView.tsx:316-320=),
+     Keyboard Shortcuts, Agent Settings, Active Agents, Extensions,
+     *Capability policy* (=id: 'capability-policy'=, line 24,
+     =CapabilityPolicySettings=), Telemetry, Public Badge. SET-50 names nine;
+     neither Notifications nor Capability policy appears in settings.md or in
+     spec-audit.md's proposed Settings section.
+  2. No =?tab== deep link. The open tab is a VM signal seeded once from a
+     component prop: =createSignal<TabId>(options.initialTab ?? 'general')=
+     (=settings-page-vm.ts:46=); the route passes =props.initialTab=
+     (=routes/(app)/settings.tsx:15-19=). Nothing reads =location.search= and
+     clicking a tab (=onClick={() => setActiveTab(tab.id)}=,
+     =SettingsPageView.tsx:252=) does not write it. =git grep "tab=\|searchParams"=
+     over =pages/settings= and the route finds nothing.
+  3. No scroller. The row is =<nav class="flex gap-1" aria-label="Settings tabs" role="tablist">=
+     (=SettingsPageView.tsx:248=) with no =overflow-x-auto=, and =.tab= is
+     =flex: none; white-space: nowrap= (=app.css:2669-2681=). When eleven tabs
+     do not fit, the row cannot shrink or scroll, so it pushes past the
+     column.
+
+  Severity: medium. A deep link to a tab opens General; at 900 px the tab row
+  widens the page.
+
+* Expected
+
+  =settings.md:251-257= SET-50: "Nine tabs: General, Voice, Calls, Keyboard
+  Shortcuts, Agent Settings, Active Agents, Extensions, Telemetry, Public
+  Badge, per SET-34. At 900 px all nine fit or scroll without wrapping (...).
+  The selected tab is also in the URL (=?tab=voice=) so a deep link and the
+  story =initialTab= agree."
+
+  =settings.md:237-238= SET-34: "Tabs that do not fit scroll horizontally
+  with fade edges or collapse into a "More" menu; they never wrap onto a
+  second line."
+
+  For the two extra tabs: not specified. Proposed: SET-50 lists
+  Notifications (after Calls) and Capability policy (after Extensions), or
+  the owner moves them elsewhere; either way the brief and =SETTINGS_TABS=
+  name the same set.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git show origin/agents:webui/app/src/pages/settings/settings-page-vm.ts | sed -n 14,27p=
+  - =git grep -n "tab=" origin/agents -- webui/app/src/pages/settings 'webui/app/src/routes/(app)/settings.tsx'= → nothing.
+
+* Related
+
+  - =specs/Design-System/WebUI/spec-audit.md:328-334= proposes eight tabs and =?tab=<id>=.
+  - The tab-size contradiction between SET-34 and PORT-120 and the tab
+    keyboard semantics are separate 2026-12-10 issues.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Reproduction (inferred from source, not run): open =/settings?tab=voice=; General opens.
+
+  - Test ideas: a route test that renders =/settings?tab=voice= and asserts
+    the Voice tab is =aria-selected=, then clicks Telemetry and asserts
+    =location.search= is =?tab=telemetry=; a Playwright check at 900 px on
+    =pages-settings--default= that =document.scrollingElement.scrollWidth <= innerWidth=.

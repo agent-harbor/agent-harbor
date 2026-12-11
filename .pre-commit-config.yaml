@@ -886,6 +886,18 @@ repos:
         files: ^(?:\.pre-commit-config\.yaml|Cargo\.toml|crates/[^/]+/Cargo\.toml|nix/packages\.nix|scripts/hooks/(?:check-sandbox-musl\.sh|test_sandbox_musl_trigger\.py))$
         pass_filenames: false
 
+      # The same requirement on the evaluated derivation closure: the check
+      # builds no WebUI derivation (specs/Agents-Branch-Gates.md AGG-AREQ1).
+      # An evaluation takes tens of seconds and needs a clean checkout, so it
+      # is manual: `prek run --hook-stage manual verify-sandbox-musl-source`.
+      - id: verify-sandbox-musl-source
+        name: the sandbox-crates-musl check builds no WebUI derivation
+        entry: python3 -m unittest scripts/test_sandbox_musl_source.py
+        language: system
+        always_run: true
+        pass_filenames: false
+        stages: [manual]
+
       - id: clippy-workspace
         name: clippy (whole workspace)
         entry: *clippy-entry

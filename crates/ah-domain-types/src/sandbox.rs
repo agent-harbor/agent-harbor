@@ -939,7 +939,8 @@ spelled_enum! {
         Full => "full",
         /// The system runtime read view only.
         System => "system",
-        /// The workspace and a fresh scratch area only.
+        /// The workspace, a fresh scratch area, and the program runtime (the
+        /// system's binaries and shared libraries) read-only.
         None => "none",
     }
 }
@@ -1046,10 +1047,12 @@ pub enum MatrixCell {
 /// `host_os` (`std::env::consts::OS` spelling).
 ///
 /// Measured: the `local` backend on Linux, macOS and Windows
-/// (`crates/ah-cli/tests/sandbox_path_classes.rs`). Unmeasured until SBP-M4
-/// measures them: `devcontainer` and `vm`. `disabled` enforces nothing, and a
-/// `local` backend on another OS has no measured cell. Changing a cell here
-/// must follow the spec's matrix, which it mirrors.
+/// (`crates/ah-cli/tests/sandbox_path_classes.rs`). Unmeasured, so refused
+/// for any non-default value: `devcontainer` and `vm` (no end-to-end test has
+/// observed the path classes inside them; `ah_sandbox::spec_admission`
+/// refuses them the same way). `disabled` enforces nothing, and a `local`
+/// backend on another OS has no measured cell. Changing a cell here must
+/// follow the spec's matrix, which it mirrors.
 pub fn path_class_cell(kind: SandboxKind, host_os: &str) -> MatrixCell {
     match (kind, host_os) {
         (SandboxKind::Local, "linux" | "macos" | "windows") => MatrixCell::Measured,

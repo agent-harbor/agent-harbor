@@ -1,0 +1,73 @@
+#+TITLE: The macOS mmap-exec allowlist grants whole listed paths and takes one scope's list, instead of matching the running binary across scopes
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-macos-launcher/src/lib.rs (=seatbelt_profile=); crates/ah-sandbox-macos/src/lib.rs (=allow_file_map_executable_subpath=); crates/ah-config-types/src/sandbox_profiles.rs (list settings)
+  :spec: specs/Sandboxing/Local-Sandboxing-on-macOS.md § 10.1 "Executable mmap policy"
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Under =--mmap-exec-policy deny-with-allowlist= the launcher emits, for each
+  allowlist entry =P=, =(allow file-map-executable (subpath "P"))= and
+  =(allow file-read* (subpath "P"))=. It does not resolve the running binary
+  or match it against the list, it has no form for a code-signing
+  identifier, and it grants no "adjacent =.dylib= directory": an entry that
+  names a directory grants executable mappings for everything below it, and
+  every process of the session may map those files, not only the listed
+  executable. The list itself is a path-list setting that each later layer
+  assigns over the earlier one (=self.mmap_allowlist = p=), so an
+  organisation's list and a user's list are not combined.
+
+* Expected
+
+  § 10.1: "List entries are paths to executables or code-signed
+  identifiers. The launcher resolves the running binary and matches it
+  against the list before inserting =file-map-executable= rules." "Separate
+  lists may be provided per organization/project/user scope ...; effective
+  list is the union of active scopes." "only the matched executable's
+  location (and its adjacent =.dylib= directory) is granted
+  =file-map-executable=". Either the launcher does that, or § 10.1 describes
+  what it does (a list of path subtrees, the highest scope's list).
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - crates/ah-macos-launcher/src/lib.rs:506-518 (=MmapExecPolicy= →
+    =allow_file_map_executable_subpath= per entry).
+  - crates/ah-sandbox-macos/src/lib.rs:222-226, 353-357 (the subpath rules).
+  - crates/ah-config-types/src/sandbox_profiles.rs:633-635
+    (=mmap-exec-allowlist= is a =Setting::Paths=), 814 (assigned, not
+    merged).
+  - crates/ah-cli/src/sandbox.rs:6145-6147 (the list passed as given).
+  - specs/Sandboxing/Local-Sandboxing-on-macOS.md:679-691.
+
+* Related
+
+  - The =ah <agent>= macOS arm passes =MmapExecPolicy::Allow= whatever is
+    configured; that is part of the audit's claim on Sandbox-Spec.md (macOS
+    and Windows accept and ignore process fields).
+  - issues filed by the CLI audit the same day on =sandbox.md='s
+    =--mmap-exec-policy= value names.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On macOS: =ah sandbox --mmap-exec-policy deny-with-allowlist
+  --mmap-exec-allow /usr/lib -- /bin/echo ok=, and the same with a
+  user-layer ~mmap-exec-allowlist = ["/usr/lib"]~ plus a repository-layer
+  list naming another directory. Check: the generated profile
+  (=ah_macos_launcher::seatbelt_profile_text=) grants only the matched
+  executable's location and the union of both lists. Today, by the code, it
+  grants each listed subtree to every process, and only the repository
+  layer's list. Negative control: =--mmap-exec-policy allow= emits a single
+  =(allow file-map-executable)=.

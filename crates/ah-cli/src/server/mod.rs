@@ -104,6 +104,7 @@ pub mod export_key;
 pub mod first_start;
 pub mod healthcheck;
 pub mod import_census;
+pub mod restore_barrier;
 pub mod tls_internal;
 
 use anyhow::Result;
@@ -303,6 +304,11 @@ pub enum ServerCommands {
     /// fingerprint, the `_fp_` suffix of the bootstrap token.
     #[command(name = "tls-internal")]
     TlsInternal(tls_internal::TlsInternalArgs),
+    /// The durable database-restore barrier of a hub on PostgreSQL: `raise`
+    /// (the restore hook's command), `status`, and the operator's `approve`
+    /// (Durable-Execution-State-and-HA.md § 3).
+    #[command(name = "restore-barrier")]
+    RestoreBarrier(restore_barrier::RestoreBarrierArgs),
     /// Decision A of the cloud launchers: at boot, read the launcher's
     /// `/etc/ah/hub-launcher.env`, select the TLS mode and the database of the
     /// OSS Hub appliance, record the choice on the data volume and publish it
@@ -332,6 +338,17 @@ impl ServerArgs {
         };
         (args.no_access_point_loop && args.fleet_listen.is_none())
             .then(|| crate::daemon::resolve_pid_file_path(args.pid_file.as_deref()))
+    }
+
+    /// Whether this command logs to stderr rather than to the server's log
+    /// file: `restore-barrier`. The database manager runs `raise` as its
+    /// restore hook, under its own service user, whose home need not be
+    /// writable; the hook's messages belong in the caller's log (the database
+    /// manager's journal), and an unwritable log directory must not fail a
+    /// restore. An explicit `--log-file`, `--log-dir` or `AH_LOG_FILE` still
+    /// selects a file.
+    pub fn logs_to_stderr(&self) -> bool {
+        matches!(self.command, Some(ServerCommands::RestoreBarrier(_)))
     }
 
     /// Whether this is the per-user startup service: `ah server start
@@ -397,6 +414,7 @@ impl ServerArgs {
             Some(ServerCommands::ExportKey(args)) => args.run().await,
             Some(ServerCommands::BackupHistoryDatabase(args)) => args.run().await,
             Some(ServerCommands::TlsInternal(args)) => args.run().await,
+            Some(ServerCommands::RestoreBarrier(args)) => args.run().await,
             #[cfg(unix)]
             Some(ServerCommands::HubSelect(args)) => args.run().await,
             Some(ServerCommands::Healthcheck(args)) => args.run().await,

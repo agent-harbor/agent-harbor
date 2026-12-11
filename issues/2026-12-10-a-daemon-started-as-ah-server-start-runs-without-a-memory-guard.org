@@ -1,0 +1,104 @@
+#+TITLE: A daemon started as ah server start (the login startup service) runs without a memory guard or growth limit
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 421bab188b
+  :area: =crates/ah-cli/src/memory_guard.rs= (=guarded_component=, =start_for=), =crates/ah-cli/src/lib.rs= (=runs_the_daemon=, =daemon_run_pid_file=), =crates/ah-cli/src/daemon/modes.rs= (=daemon_autostart_spec=)
+  :spec: =specs/Process-Memory-Bounds.md= PMB-AREQ2, § The memory guard (component table), § Growth
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-7, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =guarded_component= (crates/ah-cli/src/memory_guard.rs:37-64@421bab188)
+  gives the =daemon= component only to =ah daemon serve=:
+
+  #+begin_src rust
+  Commands::Daemon(args) if matches!(args.command, DaemonSubcommands::Serve(_)) => {
+      Some("daemon")
+  }
+  _ => None,
+  #+end_src
+
+  =ah= itself knows five other ways to run the daemon:
+  =runs_the_daemon= (crates/ah-cli/src/lib.rs:1302-1340@421bab188) is true
+  for =ah server start=, =ah server executor-gateway=, the flat
+  =ah server <flags>=, =ah acp server --daemon-child= and
+  =ah agent access-point=, and those get the daemon's =Host= runtime and
+  arena limit but no guard. The per-user login startup service runs
+  =ah server start --no-access-point-loop --at-startup=
+  (crates/ah-cli/src/daemon/modes.rs:205-227, =daemon_autostart_spec=),
+  so the daemon a systemd/launchd login registration starts has no
+  footprint cap, no soft-limit trim and no growth limit
+  (=GrowthLimit::for_component("daemon")=). The startup unit sets no
+  =MemoryMax= either (no match in crates/ah-core/src/resident/autostart.rs),
+  so nothing bounds it.
+
+  The wrappers =ah zcode= and =ah minimax-code= (=Commands::ZcodeAgent=,
+  =Commands::MinimaxCodeAgent=, lib.rs:795-798) are sized =Session= like
+  every other wrapper (lib.rs:1423-1424) but are also missing from
+  =guarded_component=, so they run unguarded too.
+
+* Expected
+
+  specs/Process-Memory-Bounds.md:57-64@421bab188 (PMB-AREQ2):
+
+  #+begin_example
+  Whatever a defect makes a wrapper or the daemon allocate, the process itself
+  stops it before the host runs out of memory or thrashes swap. Each process
+  watches its own memory against a cap that is configurable and has a sane
+  default relative to the host's memory.
+  #+end_example
+
+  :15-18: the spec "Applies to every long-lived `ah` process: the agent
+  wrappers (`ah claude`, `ah codex`, …) [...] and the daemon". The
+  component table at :326-330 lists only =ah daemon serve= for =daemon=,
+  which predates =ah server start= becoming the startup service's command
+  (Auto-Daemonization.md AD-AREQ7); the table should name every command
+  that runs the daemon.
+
+* Evidence
+
+  Inferred from reading the specifications and the code at =agents=
+  421bab188; nothing was built or run. The reading: =guarded_component=
+  (memory_guard.rs:37-64@421bab188), =runs_the_daemon=
+  (lib.rs:1302-1340@421bab188) and =daemon_autostart_spec=
+  (modes.rs:205-227@421bab188), and no =MemoryMax= in
+  crates/ah-core/src/resident/autostart.rs.
+
+* Suggested direction
+
+  Derive the daemon case from =ah_cli::runs_the_daemon= instead of
+  matching =DaemonSubcommands::Serve=, add the missing wrappers (or
+  derive wrappers from the same list =runtime_size= uses), and update
+  the spec's component table.
+
+* Related
+
+  - 2026-12-04-the-recorders-memory-guard-ends-the-whole-agent-session-when-its-agent-builds.org
+  - specs/Auto-Daemonization.md AD-AREQ7
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it:
+
+  - A unit test beside =guarded_component= in
+    =crates/ah-cli/src/memory_guard.rs= that parses
+    =ah server start --no-access-point-loop --at-startup=,
+    =ah server executor-gateway=, the flat =ah server <flags>=,
+    =ah acp server --daemon-child= and =ah agent access-point= and asserts
+    =Some("daemon")= for each, and parses =ah zcode= and
+    =ah minimax-code= and asserts =Some("agent-recorder")=. Today all of
+    them yield =None=. Control: =ah daemon serve= yields =Some("daemon")=
+    and =ah claude= yields =Some("agent-recorder")=, before and after the
+    fix.
+  - End to end on Linux: register the login startup service
+    (onboarding's start-automatically setting), reboot or
+    =systemctl --user start= the unit, and assert the =memory guard started=
+    line in the daemon log and an =ah-memory-guard= thread in
+    =/proc/<pid>/task/*/comm=. Today both are absent. Control: the same
+    checks against a daemon started with =ah daemon serve= pass.

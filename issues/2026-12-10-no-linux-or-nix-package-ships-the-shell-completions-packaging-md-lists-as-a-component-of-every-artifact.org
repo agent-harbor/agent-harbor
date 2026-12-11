@@ -1,0 +1,81 @@
+#+TITLE: No Linux or Nix package ships the shell completions Packaging.md lists as a component of every artifact
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 421bab188b
+  :area: =packaging/nfpm/agent-harbor.yaml= (=contents=), =scripts/package-portable-linux-tarballs.sh=, =nix/packages.nix= (=ah-binary=, =ah-release=, =agent-harbor=), =crates/ah-cli/src/completions.rs= (=ShellCompletionCommands=)
+  :spec: =specs/Packaging.md= § Package Components; § Packaged Component Upgrade Stance; § Cleanup, Final Uninstall, and Forced Destructive Uninstall
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-7, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  No package build writes a completion file. The =agent-harbor= nFPM
+  =contents= list (packaging/nfpm/agent-harbor.yaml:285-470@421bab188) installs
+  launchers, payloads, systemd and OpenRC units, the polkit action, ah-lib, the
+  Electron tree, the desktop entry, icons and the AppArmor profile, and nothing
+  under =/usr/share/bash-completion=, =/usr/share/zsh/site-functions= or
+  =/usr/share/fish/vendor_completions.d=. The portable and static tarballs
+  (scripts/package-portable-linux-tarballs.sh:45-80@421bab188) copy binaries,
+  ah-lib and the polkit action only. =nix/packages.nix= has no
+  =installShellCompletion= and no completion path at all (a grep for
+  "completion" in =nix/= finds nothing).
+
+  Completions exist only at run time: =ah shell-completion script <shell>= and
+  =ah shell-completion install= (crates/ah-cli/src/completions.rs:24-45@421bab188),
+  which the user has to run.
+
+* Expected
+
+  specs/Packaging.md:1343-1364@421bab188:
+
+  #+begin_example
+  Every distributable artifact is composed from these components:
+  ...
+  | Shell completions | bash/zsh/fish completions | All | Generated via `clap_complete` at build time |
+  #+end_example
+
+  The upgrade-stance table (specs/Packaging.md:1955@421bab188) lists "Shell
+  completions, desktop entries, URL handlers" as packaged in "Native Linux,
+  Homebrew, Electron installers", and the Linux native packages' final
+  uninstall removes "completions" (specs/Packaging.md:1855@421bab188). Either
+  the packages generate the scripts at build time and install them, or the
+  spec says that completions are installed by the user with
+  =ah shell-completion install= and drops them from the component tables.
+
+* Evidence
+
+  Inferred from reading the specifications and the code at =agents=
+  421bab188; nothing was built or run. The reading: the nFPM =contents=
+  (packaging/nfpm/agent-harbor.yaml:285-470@421bab188), the tarball script
+  (scripts/package-portable-linux-tarballs.sh:45-80@421bab188) and
+  =grep -ri completion nix/= (no match).
+
+* Related
+
+  - milestones/Packaging.plan.org REQ-PC5 (shell completions; only the retired
+    Homebrew formula's M10 included them)
+  - specs/CLI/completion.md
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it, on Linux (x86_64 and
+  aarch64) for each artifact:
+
+  - =dpkg-deb -c agent-harbor_<ver>_amd64.deb | grep -i completion= (and
+    the =.rpm=, =.apk= and Arch equivalents) lists a bash, a zsh and a fish
+    completion file, as specs/Packaging.md:1364 says; today it prints
+    nothing.
+  - =tar -tzf agent-harbor-portable-<ver>-x86_64-linux.tar.gz | grep -i completion=
+    lists them; today it prints nothing.
+  - =ls $(nix build --print-out-paths .#agent-harbor)/share= has
+    =bash-completion=, =zsh= and =fish=; today it has none.
+
+  The check belongs in =scripts/check_nfpm_packages.py= (and its test),
+  requiring the three files. Control: the same listing of the package and
+  of the tarballs finds the polkit action, before and after the fix, so
+  the check reads the right archive.

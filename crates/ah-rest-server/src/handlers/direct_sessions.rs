@@ -1089,6 +1089,20 @@ pub async fn daemon_channel_answer(
         let (done, finished) = tokio::sync::oneshot::channel();
         let body: crate::daemon_channel::AttachBody =
             Box::pin(body.into_data_stream().map(|chunk| chunk.map_err(|err| err.to_string())));
+        // FHA-M9 (G2): the attachment awaiting this answer may be on another
+        // replica; the answer streams there, with the device it came from,
+        // for as long as the attachment lasts.
+        if let Some(node) = state.daemon_channels.answer_belongs_to_peer(&request_id) {
+            return match state
+                .daemon_channels
+                .forward_attach_answer(&node, &org_id, &origin, &request_id, body)
+                .await
+            {
+                Ok(true) => Ok(StatusCode::OK.into_response()),
+                Ok(false) => Err(StatusCode::NOT_FOUND.into_response()),
+                Err(error) => Err(origin_unreachable_response(&error)),
+            };
+        }
         if state
             .daemon_channels
             .answer_attach(&org_id, &origin, &request_id, AttachDelivery { body, done })
@@ -1107,6 +1121,21 @@ pub async fn daemon_channel_answer(
     let answer: DaemonDiffAnswer = serde_json::from_slice(&bytes).map_err(|err| {
         ServerError::BadRequest(format!("malformed answer: {err}")).into_response()
     })?;
+    // FHA-M9 (G2): on a hub of several replicas the answer may reach a replica
+    // other than the one awaiting it. The id names that replica, and the
+    // answer goes there with the device this request authenticated as; that
+    // replica accepts it only from the device the request was sent to.
+    if let Some(node) = state.daemon_channels.answer_belongs_to_peer(&request_id) {
+        return match state
+            .daemon_channels
+            .forward_answer(&node, &org_id, &origin, &request_id, answer)
+            .await
+        {
+            Ok(true) => Ok(StatusCode::OK.into_response()),
+            Ok(false) => Err(StatusCode::NOT_FOUND.into_response()),
+            Err(error) => Err(origin_unreachable_response(&error)),
+        };
+    }
     if !state.daemon_channels.answer_json(&org_id, &origin, &request_id, answer) {
         return Err(StatusCode::NOT_FOUND.into_response());
     }

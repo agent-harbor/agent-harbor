@@ -1,0 +1,85 @@
+#+TITLE: Cursor is offered as a "Paste an API key" provider, but every add path refuses the key
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/handlers/login/onboarding.rs, crates/ah-credentials/src/onboarding.rs, webui/app/src/viewmodel/onboarding-vm.ts, crates/ah-cli/src/accounts.rs
+  :kind: divergence
+  :severity: medium
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Account-Onboarding.md vs ah-rest-server login onboarding catalog / WebUI
+  :END:
+
+* Observed
+  The descriptor gives Cursor a preferred `api_key` method.
+  =crates/ah-rest-server/src/handlers/login/onboarding.rs= =onboarding_methods_for=, arm ="cursor"=
+  (line 305@0abed1535a), builds `method(OnboardingMethodKind::ApiKey, CredentialKind::LongLivedIssuedToken, true, "API key", …)`
+  followed by `browser_session()`.
+
+  Neither add path accepts a Cursor key. =key_submission= (same file) turns the method into a
+  =KeySubmission= only through `KeyPlan::from_provider(&caps.provider)`.
+  =crates/ah-credentials/src/onboarding.rs= =KeyPlan::from_provider= (lines 106-114@0abed1535a)
+  knows only `kimi`, `kimi-platform`, `zai` and `minimax`. For `cursor` the call therefore
+  fails with =SubmissionError::NotKeyShaped=: "Cursor is added with `API key`, which `ah accounts
+  add` / `POST /api/v1/accounts` do not drive yet; use `ah credentials add` or `ah credentials
+  import`". The REST handler (=crates/ah-rest-server/src/handlers/credentials.rs= =add_account=,
+  line 372@0abed1535a) maps that error to 400.
+
+  The WebUI does not check whether the server can take the key:
+  - =webui/app/src/viewmodel/onboarding-vm.ts= =pickerProviders= (line 55@0abed1535a) labels
+    Cursor "Paste an API key", because the listing's =preferredMethod= is `api_key`.
+  - =onboardingForm= (line 105@0abed1535a) returns the `api_key` form.
+  - =CredentialsPageView.tsx= (lines 163-174@0abed1535a) renders =ApiKeyOnboardingForm=, which
+    posts =createAccount=.
+
+  A user who picks Cursor pastes a key, and the server then refuses it with 400. Before OB6, Cursor
+  went to the browser sign-in (=FALLBACK_PROVIDERS= still says "Sign in"). `ah accounts add cursor`
+  refuses in the same way.
+
+* Expected
+  specs/Account-Onboarding.md:
+  - §Provider catalog (line 119@0abed1535a): `cursor` | | `api_key`, `browser_session`.
+  - Intro (line 10): "adds a provider account in one step … a pasted API key (MiniMax, Kimi, Z.ai
+    GLM, xAI, Cursor)".
+  - §WebUI (lines 618-621): "An `api_key` method renders a password input per secret field …"
+    and "Providers whose preferred method is a login keep the existing sign-in and enroll path."
+
+  The Status note for OB3 (line 653) says the `api_key` path was implemented "for the `api_key`
+  methods of Kimi, Z.ai and MiniMax" only, so Cursor's key path is not done. The descriptor
+  nevertheless advertises it as preferred, and the WebUI renders a form for it.
+
+* Evidence
+  Inferred from reading the code at 0abed1535a; nothing was run. Read:
+  - =onboarding.rs= (=onboarding_methods_for=, =key_submission=, =submission_plan=);
+  - =ah_credentials::onboarding::KeyPlan=;
+  - =handlers/credentials.rs= =add_account=;
+  - =onboarding-vm.ts= and =CredentialsPageView.tsx=.
+
+  No test covers a Cursor submission: `rg -n cursor crates/ah-rest-server/src/handlers/login/onboarding.rs`
+  only finds the catalog entry, and `webui/app/src/viewmodel/__tests__/onboarding-vm.test.ts` was
+  not found to exercise Cursor.
+
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Two options:
+  - Until a Cursor `KeyPlan` (probe through the Cursor collector, seal as a `cursor`
+    `LongLivedIssuedToken`) exists, make `browser_session` Cursor's preferred method, or have
+    the WebUI render the key form only for providers the server reports as drivable.
+  - Implement the Cursor key path, as the spec intends.
+
+* Related
+  specs/Account-Onboarding.md OB3, OB5, OB6; specs/3rd-Party-Agents/Cursor-CLI.md §Credentials
+  (`CURSOR_API_KEY`).
+
+* Confirmation
+  Not yet confirmed. Test ideas:
+  - In =crates/ah-rest-server/src/handlers/credentials.rs= =create_account_tests=: call =add_account=
+    with an in-memory provider and `CreateAccountRequest { provider: "cursor", method: None,
+    fields: {"api_key": "x"} }`. Today it returns `ServerError::BadRequest` containing "do not drive
+    yet". The assertion that holds once the defect is fixed is either a stored account or that
+    `login_capabilities_for("cursor").onboarding_method(None).kind != ApiKey`.
+  - A WebUI view-model test: `onboardingForm(caps("cursor"))` must not be `api_key` while the
+    server refuses it.
+
+  Exact comparison; all platforms.

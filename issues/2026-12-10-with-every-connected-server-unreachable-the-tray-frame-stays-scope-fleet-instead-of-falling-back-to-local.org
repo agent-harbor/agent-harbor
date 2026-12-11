@@ -1,0 +1,49 @@
+#+TITLE: With every connected server unreachable, the daemon's merged tray frame stays scope "fleet" instead of falling back to "local"
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/tray_metrics.rs
+  :kind: divergence
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Auto-Daemonization.md vs ah-rest-server tray_metrics
+  :END:
+
+* Observed
+  crates/ah-rest-server/src/tray_metrics.rs, =MultiServerAggregator::merge= (line 1025@0abed1535a), returns
+  =scope: TrayScope::Fleet= (line 1063) and =degraded: any_offline.then_some(true)= whatever the servers' state. When
+  every configured server is offline, and also when a server was just added and has not connected yet
+  (=configure= inserts it with =online: false=), the frame is =scope: "fleet", degraded: true=. It counts only the
+  local sessions. =degraded_to_local= (line 822), which would produce =scope: "local"=, has no caller outside
+  tests (=rg -n 'degraded_to_local\(' crates= → crates/ah-rest-server/tests/fleet_token_metrics_m7.rs:149 only).
+
+* Expected
+  specs/Auto-Daemonization.md § Local scope vs. fleet scope, table line 2802@0abed1535a: "All remote servers
+  unreachable | `local` | Falls back to local workstation sessions, with `degraded: true`." The fleet scope with
+  `degraded: true` is specified only for "Some servers connected, but one or more unreachable" (line 2801). The
+  spec's test plan agrees (§ Testing, "Fleet tray scope", lines 3475–3480@0abed1535a): after the upstream connection
+  is killed, the stream "degrades to `scope: "local"`, `degraded: true`, `activeAgents: 1`".
+
+* Evidence
+  Inferred from reading =MultiServerAggregator::{configure, merge}= and =MultiServerSubscriber::merged= at
+  0abed1535a; nothing was run. Whether the trays ever receive this frame depends on the scope defect recorded
+  separately (2026-12-10-the-tray-never-shows-the-fleet-because-the-daemon-merges-connected-servers-only-for-scope-fleet-and-no-tray-asks-for-it.org). This one is about the frame's content once they do.
+
+  Re-checked at f358c1fb7f: still present. =merge= is at tray_metrics.rs:1028 (=scope: TrayScope::Fleet= at
+  :1066) and =degraded_to_local= at :825.
+
+* Suggested direction
+  In =merge=, when no server is online, return =degraded_to_local(local)=. Otherwise change the table and the test
+  plan to say "fleet, degraded" for the all-offline row. The spec's choice tells the user plainly that no fleet is
+  being counted.
+
+* Related
+  2026-12-10-the-tray-never-shows-the-fleet-because-the-daemon-merges-connected-servers-only-for-scope-fleet-and-no-tray-asks-for-it
+  (draft, same audit); milestones/Fleet-Connect.milestones.org M7 (Deviations: the degradation test drives the state
+  machine directly).
+
+* Confirmation
+  Not yet confirmed. Unit test in crates/ah-rest-server/src/tray_metrics.rs (all platforms): =configure= one enabled
+  server, =mark_offline= it, call =merge("This Workstation (Local)", local_frame_with(1))=, then assert
+  =scope == TrayScope::Local= (actual: Fleet), =degraded == Some(true)= and =active_agents == 1= (exact).

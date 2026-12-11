@@ -1,0 +1,69 @@
+#+TITLE: server.md describes the removed in-VM =ah webui= / =POST /api/v1/tasks= flow for the VM sandbox, contradicting its own unified =vm-sessions/launch= text
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =specs/CLI/server.md= § ah agent start, VM Sandbox; =crates/ah-cli/src/agent/start.rs= (=run_in_vm=, =run_in_vm_prepared=, =run_vm_task=)
+  :spec: =specs/CLI/server.md= § ah agent start, "VM Sandbox (--sandbox-type vm)", Execution flow steps 3-5, lines 2719-2723 @0abed1535a; same page, "Devcontainer Sandbox", lines 2637-2651 @0abed1535a
+  :kind: stale
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  A VM launch goes through =AgentStartArgs::run_in_vm= →
+  =run_in_vm_prepared= → =run_vm_task=
+  (=crates/ah-cli/src/agent/start.rs:19460-19800@0abed1535a=). =run_vm_task=
+  discovers the local daemon and posts =POST /api/v1/vm-sessions/launch=
+  (LR3), which mints the BI1 bootstrap payload, boots the VM and waits for
+  the in-VM daemon to enroll over the fleet QUIC port; without a daemon it
+  falls back to the in-process LR2 enrolled-VM flow. Nothing starts
+  =ah webui= in the guest or posts =/api/v1/tasks= to it: =git grep -n 9080
+  -- crates/ah-cli/src crates/ah-vm/src= finds nothing, and
+  =milestones/Dev-VM-Sessions.status.md:214-270= records that the
+  "bootstrap-=ah webui=-in-VM flow" was replaced and its helpers deleted
+  (it cites a regression test =run_vm_task_does_not_bootstrap_in_vm_webui=,
+  which is no longer in the tree). A daemon-less fallback refuses
+  devcontainers and Linux/Lima/QEMU backends (=validate_lr2_fallback_supported=).
+
+* Expected
+
+  =specs/CLI/server.md:2719-2723@0abed1535a= (Execution flow):
+  "3. Bootstrap REST access point: Starts =ah webui --host 0.0.0.0 --port 9080=
+  inside the VM ... Polls the health endpoint (=/api/v1/healthz=) ... 4. Create
+  task via REST API: Sends a task creation request to the VM's REST API
+  (=POST /api/v1/tasks=) ... 5. Stream output: Polls the VM's REST API for
+  task status".
+
+  The same page, =server.md:2637-2651= (Devcontainer Sandbox), says "both
+  substrates route through the host server's =POST /api/v1/vm-sessions/launch=
+  endpoint, which mints a BI1 bootstrap payload", and the env-var list at
+  =server.md:2812-2840= is written for that path. The VM steps 3-5 contradict
+  it and the code; they should describe the =vm-sessions/launch= +
+  enrollment flow.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run. First seen at
+  0abed1535a; the cited paths are unchanged since.
+
+  Inferred from code reading of =start.rs:19460-19800= (doc comment of
+  =run_vm_task=: "Default path (LR3): discover the local daemon's REST port
+  and POST to =POST /api/v1/vm-sessions/launch= ... Fallback path (LR2)")
+  and the milestone status record cited above.
+
+* Related
+
+  - =milestones/Dev-VM-Sessions.status.md= (the replacement of the in-VM =ah webui= bootstrap).
+  - =specs/Dev-VM-Sessions.md=, =specs/Project-VM-Recipes.md= § In-container bootstrap.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Run =ah agent start --agent claude --sandbox-profile vm --prompt x= on a
+  Tart host with =RUST_LOG=info=: the log shows "LR3: launching VM session
+  via daemon REST endpoint", and no =ah webui= process runs in the guest.

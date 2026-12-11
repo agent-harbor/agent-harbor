@@ -1,0 +1,66 @@
+#+TITLE: The sandbox's sensitive-data set omits history.sqlite, so the history store the daemon now serves is visible to sandboxed agents (SECURITY)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 421bab188b (code reading, spec-implementation audit audit/ah-top-9-1210; not run)
+  :area: =crates/ah-domain-types/src/agent_harbor_state.rs= (=SENSITIVE_STATE_FILE_NAMES=)
+  :spec: =specs/Sensitive-Data-Sources.md= "Session availability: three conditions, all required" (SDS-AREQ1, SDS-AREQ4, SDS1)
+  :severity: medium
+  :class: security
+  :END:
+
+* Observed
+  Since SDS3 cutover step 3 the daemon serves the history from
+  =history.sqlite= beside =daemon.sqlite=:
+  =open_backend_for_tenant= (=crates/ah-rest-server/src/handlers/chat_history.rs:346@421bab188b=)
+  calls =open_history_backend_with= (line 374), which opens
+  =history_database_path_beside(&daemon)=
+  (=crates/ah-local-db/src/history/open.rs:239@421bab188b=;
+  =HISTORY_DATABASE_FILE_NAME = "history.sqlite"=,
+  =crates/ah-local-db/src/history/fts_store.rs:109@421bab188b=).
+
+  The sensitive-data set names the files of a state root one by one,
+  =SENSITIVE_STATE_FILE_NAMES=
+  (=crates/ah-domain-types/src/agent_harbor_state.rs:76@421bab188b=):
+  =daemon.sqlite= and its companions, =state.db=, the key files and
+  =step-up-factors.json=. =history.sqlite= and its =-wal= / =-shm=
+  companions are not in it, and no other entry covers them.
+
+  Where hiding is entry by entry, the file is therefore visible to the
+  workload: the macOS Seatbelt deny rules and the Windows AgentHarborFS
+  blacklist are built from =host_agent_harbor_sensitive_paths()=
+  (=crates/ah-cli/src/sandbox.rs:3143@421bab188b=,
+  =crates/ah-sandbox/src/path_policy_builder.rs:226@421bab188b=). On Linux
+  the state root is hidden whole since 2026-11-27, except the roots the spec
+  lists as keeping entry-by-entry hiding (a root that is or contains =HOME=,
+  an =AH_HOME= that is the workload's =HOME=, a root the launcher skipped).
+
+* Expected
+  specs/Sensitive-Data-Sources.md:551@421bab188b ("The sandbox removes every
+  other path"): all profiles hide "Agent Harbor's state: the daemon database
+  (=daemon.sqlite=) and CLI state database (=state.db=) with their SQLite
+  companions, the key files ...". The history now lives in =history.sqlite=,
+  so the store SDS-AREQ1 protects is not in the set.
+  specs/Encrypted-Chat-History-Database.md:285@421bab188b says plainly:
+  "Sandboxed sessions cannot read the key file or the databases: they are in
+  the sensitive-data path set every sandbox profile hides".
+
+* Evidence
+  Inferred from code reading. The macOS Seatbelt deny rules are built from
+  =host_agent_harbor_sensitive_paths()=, which does not name =history.sqlite=,
+  so a sandboxed workload is not refused that file as it is =daemon.sqlite=.
+  A unit test
+  idea: assert that =agent_harbor_sensitive_paths(StatePlatform::MacOs, ..)=
+  contains =<data dir>/history.sqlite=; it fails today.
+  The file is page-encrypted, so the copy is ciphertext while the key stays
+  out of reach (SDS-AREQ16 on macOS). On Windows the key is in the user's
+  credential store; whether a sandboxed workload can reach it there was not
+  checked.
+
+* Related
+  specs/Encrypted-Chat-History-Database.md § Key storage (the claim above).
+  issues/2026-12-10-the-sandbox-sensitive-data-set-omits-the-webui-password-and-passkey-files-beside-daemon-sqlite-security.org
+  (same list, other files). Searched issues/ and milestones/ for
+  =history.sqlite= with sandbox or hide: none.

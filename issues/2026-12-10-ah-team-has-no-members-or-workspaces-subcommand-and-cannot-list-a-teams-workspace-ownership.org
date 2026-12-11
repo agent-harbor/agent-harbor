@@ -1,0 +1,68 @@
+#+TITLE: =ah team= has no =members= or =workspaces= subcommand, and cannot list a team's workspace ownership at all
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/team_cmd.rs= (=TeamCommands=, =TeamMemberCommands=, =TeamWorkspaceCommands=, =TeamCommonArgs::resolve_org=), =crates/ah-rest-client/src/client.rs=
+  :spec: =specs/CLI/team.md= § ah team, lines 18-29 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =TeamCommands= (=crates/ah-cli/src/team_cmd.rs:41-56@0abed1535a=) is =list=,
+  =create=, =rename=, =delete=, =member=, =workspace=, =executor=.
+  - Members are listed with =ah team member list <TEAM>=
+    (=TeamMemberCommands::List=, team_cmd.rs:129); =ah team members <TEAM>= is
+    refused as an unrecognized subcommand.
+  - =ah team workspace= has a single verb, =move= (=TeamWorkspaceCommands::Move=,
+    team_cmd.rs:216-220). Nothing lists a team's workspace ownership, and the REST
+    client has no reader for it (=client.rs= has =list_teams= at 2716 and
+    =list_team_members= at 2749, no team-workspace listing).
+  - =--org= falls back only to the =AH_PLATFORM_ORG= environment variable and
+    otherwise fails with "no org specified"
+    (=TeamCommonArgs::resolve_org=, team_cmd.rs:71-78; the variable is read by
+    =platform_org_from_env=, =crates/ah-cli/src/agent/extensions_entitlement.rs:170=).
+    The command does not read an active organization from the platform login.
+
+* Expected
+
+  =specs/CLI/team.md:18-29@0abed1535a=:
+
+  #+begin_example
+  ah team <SUBCOMMAND> [OPTIONS]
+    list                         List teams in the active organization
+    members <TEAM>               List members and assigned roles of a team
+    workspaces <TEAM>            List workspace ownership mappings for a team
+    --org <ORG_ID>               Target organization (defaults to active platform context)
+    --json                       Output results in structured JSON format
+  #+end_example
+
+  =ah team list=, =--org= and =--json= (the global flag, passed by
+  =main.rs:1517=) are as specified apart from the =--org= default.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading: =git show origin/agents:crates/ah-cli/src/team_cmd.rs | sed -n '40,240p'=;
+  =git grep -n "fn .*team.*workspace\|fn list_team" origin/agents -- crates/ah-rest-client/src=.
+
+* Related
+
+  - Org-Team milestone OT7 (the module doc of =team_cmd.rs=).
+  - The create/rename/delete/member add|invite|role|remove/executor enroll|revoke
+    verbs the binary has are not in team.md (an unspecified surface, not part of
+    this defect).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah team members t1 --org o1= and =ah team workspaces t1 --org o1= exit 2
+  ("unrecognized subcommand"). =ah team list= without =--org= or
+  =AH_PLATFORM_ORG= fails even when =ah login= has signed in to an organization.

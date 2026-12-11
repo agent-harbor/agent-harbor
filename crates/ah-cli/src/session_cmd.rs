@@ -6340,17 +6340,8 @@ fn prompt_sender_from(
             return PromptSender::OwnSession { base, token };
         }
     }
-    let host = (!host.trim().is_empty()).then_some(host);
     PromptSender::Claim {
-        tag: format!(
-            "[{} {} ({}), as the sending client says; not typed by the operator]",
-            ah_rest_api_contract::AGENT_MESSAGE_TAG_OPENING,
-            ah_rest_api_contract::tag_identifier(&session_id),
-            host.map_or_else(
-                || "host not reported".to_string(),
-                ah_rest_api_contract::tag_identifier
-            )
-        ),
+        tag: ah_rest_api_contract::agent_message_claim_tag(&session_id, Some(host)),
     }
 }
 

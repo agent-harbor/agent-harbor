@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The Fleet Balance remedies of an organization (`specs/Fleet-Balance/Remedies.md`;
-//! milestone FBAL-M4; migration `20261210000100_fleet_remedies`): the remedy
+//! milestone FBAL-M4; migration `20261211140000_fleet_remedies`): the remedy
 //! records, the snoozes dismissals start and the standing "Don't suggest this
 //! again" rules (Remedies.md § Delivery).
 //!

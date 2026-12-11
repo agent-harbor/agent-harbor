@@ -60,7 +60,9 @@ const RATE: &str = "$4.20/h";
 const CONTEXT: &str = "45% ctx";
 const SWITCH: &str = "F4 Switch to AH TUI";
 const SWITCH_SHORT: &str = "AH TUI";
-const CAPTION: &str = "Ctrl+6 then key";
+/// The leader caption: the `{leader}` widget and the default template's text
+/// `then` after it (SVSB-AREQ20).
+const CAPTION: &str = "Ctrl+6 then";
 const DOT: &str = " \u{2022} ";
 
 /// The `[tui.status-bar]` table of a user file, read as the viewer reads it.
@@ -221,7 +223,7 @@ fn the_default_templates_render_the_m16_layout_and_two_spacers_still_centre() {
     );
     assert_eq!(
         row(&mut live, 160).0,
-        laid_out(160, &format!("{CAPTION}  {LIVE_SHORTCUTS}"), &right)
+        laid_out(160, &format!("{CAPTION} {LIVE_SHORTCUTS}"), &right)
     );
     let previous = "template = \"{help} {spacer} {model} {cost} {cost-rate} {context} {halts} \
                     {changes} {shared} {spacer} {tools} {switch} {leader}\"";
@@ -490,16 +492,93 @@ fn live_row_with_inbox(table: &str, width: u16) -> String {
     row(&mut vm, width).0
 }
 
+/// M17 (SVSB-AREQ20): text a template writes after a widget is drawn with it,
+/// one space from it and one space before the next widget, and goes with it:
+/// after a widget the view does not supply, after one meaningless in the
+/// view (`{leader}` in the post-record viewer), after one given up by
+/// priority on a narrow row, and with the leader when the last leader
+/// command drops. Text shortens to `…` before any other label. A click on
+/// `then` enters leader mode, as a click on the leader does. Each case also
+/// shows the text while its widget is shown.
+#[test]
+fn m17_template_text_is_shown_and_dropped_with_its_entry() {
+    // Shown with its widget, one space on either side; `{{` is a brace.
+    assert_eq!(
+        post_record_row(
+            "template = \"{cost} so far {halts} {{beta}} {spacer} {context}\"",
+            120
+        ),
+        laid_out(120, &format!("{COST} so far {HALTS} {{beta}}"), CONTEXT)
+    );
+    // A widget the view does not supply (no hub: no runway), and the leader,
+    // meaningless in the post-record viewer: their text is not shown.
+    assert_eq!(
+        post_record_row(
+            "template = \"{runway} left {leader} then {help} {spacer} {context}\"",
+            120
+        ),
+        laid_out(120, HELP, CONTEXT)
+    );
+    // Narrowing: the text shortens to `…` first, then goes when its widget
+    // is given up by priority.
+    let table = "template = \"{halts:90} {cost:10} so far {spacer} {context:90}\"";
+    assert_eq!(
+        post_record_row(table, 120),
+        laid_out(120, &format!("{HALTS}{DOT}{COST} so far"), CONTEXT)
+    );
+    assert_eq!(
+        post_record_row(table, 28),
+        laid_out(28, &format!("{HALTS_SHORT}{DOT}{COST} \u{2026}"), CONTEXT)
+    );
+    assert_eq!(
+        post_record_row(table, 25),
+        laid_out(25, HALTS_SHORT, CONTEXT),
+        "the cost (10) is given up, and its text with it"
+    );
+    // The leader's text goes with the leader when the last leader command
+    // drops.
+    let live = |width: u16| {
+        let table =
+            "template-native-live = \"{leader} then {help:40} {spacer} {cost:80} {context:80}\"";
+        row(
+            &mut native(SessionViewerMode::LiveRecording, width, layout(table)),
+            width,
+        )
+    };
+    let right = format!("{COST}{DOT}{CONTEXT}");
+    let (wide, zones) = live(120);
+    assert_eq!(wide, laid_out(120, &format!("{CAPTION} {HELP}"), &right));
+    assert_eq!(
+        live(43).0,
+        laid_out(43, &format!("Ctrl+6 \u{2026} {HELP}"), &right)
+    );
+    assert_eq!(
+        live(40).0,
+        laid_out(40, "", &right),
+        "All shortcuts (40) given up: the leader and `then` go with it"
+    );
+    // A click on `then` enters leader mode.
+    let then = u16::try_from(wide.find(" then ").expect("then") + 1).unwrap();
+    assert!(
+        zones.iter().any(|(action, rect)| {
+            matches!(action, SessionViewerMouseAction::EnterLeader)
+                && rect.x <= then
+                && then < rect.x + rect.width
+        }),
+        "`then` is in the leader's hit zone: {zones:?}"
+    );
+}
+
 /// The live recorder's default row with an inbox (§ Layout, M16) as the
-/// cells show it: `caption` (none once the last leader command is gone) docked
-/// before the `left` shortcuts, the `right` indicators at the right gutter;
+/// cells show it: `caption` (none once the last leader command is gone), one
+/// space before the `left` shortcuts (SVSB-AREQ20), the `right` indicators at the right gutter;
 /// the bell is two columns wide, its second cell a blank symbol of its own.
 fn cells2(width: u16, caption: &str, left: &[&str], right: &[&str]) -> String {
     let left = left.join(DOT);
     let left = if caption.is_empty() {
         left
     } else {
-        format!("{caption}  {left}")
+        format!("{caption} {left}")
     };
     laid_out(width, &left, &right.join(DOT)).replace('\u{1f514}', "\u{1f514} ")
 }

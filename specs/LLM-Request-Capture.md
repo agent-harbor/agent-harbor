@@ -2574,7 +2574,17 @@ compaction delivers each record once, live.
   `compaction`, `auxiliary` and `side_reply` as `auxiliary`; Claude Code 2.1.312
   sends it when its gateway hint headers are on), Codex's `x-openai-subagent`
   (`compact` is `compaction`, `memory_consolidation` and `guardian` `auxiliary`,
-  any other value `subagent`); then a compaction body (the agents' summarization
+  any other value `subagent`), then the `thread_source` of Codex's
+  `x-codex-turn-metadata` (a JSON object Codex sends on every Responses
+  request and WebSocket handshake; `ThreadSource` in its
+  `codex-rs/protocol/src/protocol.rs`): `subagent` is `subagent`, `user` and
+  `automation` (a thread Codex's own analytics count as a user's) decide
+  nothing, and any other value is `auxiliary` (`guardian_review`,
+  `memory_consolidation`, the TUI's title call — `system` on 0.154.0,
+  `thread_title` on 0.167.1, which sends no `x-openai-subagent` — its recap
+  `system`, `tui_side_chat`, `ambient_suggestions`, `thread_sample`, or a
+  source a later Codex adds, which it marks as not the user's conversation);
+  then a compaction body (the agents' summarization
   prompts, a Codex remote compaction); then Claude Code's `x-claude-code-agent-id`,
   which it sends on every sub-agent request, as `subagent`; then the
   **side-call catalogue** (below); otherwise `main`. A tool-less request is
@@ -2999,6 +3009,117 @@ post, so a hub whose sessions all have recorders can leave it off.
 restarts the hub between the post and the read, and reads every record back
 on the session's event stream; the same test with the setting off reads a
 `seq` gap marker instead.
+
+<a id="lrc-areq8"></a>
+
+#### LRC-AREQ8: A session's local capture directory is on disk and bounded `[status:approved]`
+
+Proposed 2026-12-09 (milestone M2h of the status-row plan) from
+`issues/2026-12-09-the-local-request-capture-keeps-two-full-copies-of-every-request-body-in-tmp-and-fills-a-hosts-ram.org`;
+the operator decided the open choices on 2026-12-10 ("The specific values are
+good default. Everything could be configurable").
+
+The local capture wrapper (`llm-api-proxy raw-tls-mitm-launch`, which every
+`ah` launch with transparent capture runs) writes a directory per session.
+It used to be `$TMPDIR/agent-harbor/request-capture/<agent>/<session>/`, with
+two full copies of every request body: `plaintext/<seq>.request.body` (and
+the response), which the launcher asks for in every session without a
+third-party grant, and `requests.jsonl`, whose `body` is the whole request,
+which `--agent` turned on in every session. A request repeats the
+conversation so far, so each copy grows with the square of the
+conversation: on 2026-12-09 arch held 17 GB of them in its RAM-backed `/tmp`
+for 36 sessions, one directory 4.1 GB (2.1 GB in each copy, 15,728 requests
+of up to 2.1 MB), and on 2026-12-10 the per-user `/tmp` quota was exhausted
+twice, so writes failed with `EDQUOT` and sessions got `502`s. LRC-AREQ7 does
+not cover it: it governs the hub's database, not this directory.
+
+What reads the bodies:
+
+- `plaintext/` is read only by the recorder's fallback
+  (`ah_tui::record`, `llm_request_events_from_capture_artifacts`), which
+  rebuilds a session's `LlmRequest` events when none of its live events
+  reached the recording.
+- `requests.jsonl` bodies are read only by
+  `capture-agent-request-fixtures from-log`, which a developer runs by hand
+  to refresh the `agent-requests/` corpus
+  ([Agent-Request-Fixtures.md](Agent-Request-Fixtures.md)).
+- The context breakdown (LRC-AREQ4) keeps the last `main` body in memory and
+  reads neither.
+
+The requirement:
+
+- **On disk.** The root is the user's cache directory:
+  `$XDG_CACHE_HOME/agent-harbor/request-capture` (default
+  `~/.cache/agent-harbor/request-capture`) on Linux and the other Unix
+  systems, `~/Library/Caches/agent-harbor/request-capture` on macOS, and
+  `%TEMP%\agent-harbor\request-capture` on Windows, whose temporary
+  directory is on disk. Never a RAM-backed `/tmp`. Not under Agent Harbor's
+  state roots: a sandboxed agent cannot see those, and the agent reads the
+  launch's CA copy from this directory. `llm-proxy.capture-dir` moves the
+  root (`ah` exports it as `AH_REQUEST_CAPTURE_ROOT` at startup, so the
+  launcher, the recorder and the daemon find a session's directory in the
+  same place); `AH_REQUEST_CAPTURE_OUT_DIR` still names one launch's
+  directory outright. The directories keep their `0700` and the files their
+  `0600`.
+- **No request bodies in `requests.jsonl` unless fixtures are asked for.**
+  Each line of an ordinary session is the metadata record a granted session
+  writes (wire, tool count, the body's length and SHA-256, the time; no
+  body). `llm-proxy.request-fixtures = true`, or `AH_REQUEST_FIXTURES=1` for
+  one launch, makes the lines carry the whole request
+  (`raw-tls-mitm-launch --request-fixtures`) and turns the per-request
+  `plaintext/` writer on (`--plaintext-artifacts`); under a third-party grant that
+  is refused like every raw-body sink.
+- **No per-request files in an ordinary session.** The per-request
+  `plaintext/` files (four per request) are written only when fixtures are
+  asked for: an ordinary session writes a constant number of files whatever
+  its length (the capture log, the request log, the CA copy and the ledgers).
+  On 2026-12-10 about 190,000 such files, moved from `/tmp` to arch's
+  `/home` by hand, exhausted its btrfs metadata and turned `/home`
+  read-only, so moving the directory to disk must not move the file count
+  with it. An ordinary session whose live events never reached the
+  recording therefore has nothing for the fallback to rebuild them from; the
+  recorder reports the loss.
+- **Recovery bodies only while a reader may need them.** When the writer
+  runs, an exchange's `plaintext/` files are removed once its events went to
+  a connected recorder: the fallback reads them only for a session none of
+  whose live events reached the recording. A session without a connected
+  recorder keeps them, within the cap, for the fallback.
+- **A cap per session.** The `plaintext/` bodies a session keeps, when the
+  writer runs, are capped,
+  2 GiB by default (`llm-proxy.capture-max-bytes`,
+  `raw-tls-mitm-launch --capture-dir-max-bytes`). Past the cap the oldest
+  exchanges are evicted first; each eviction is logged, as a line
+  `{"outcome": "body_evicted", "seq": N, "bytes": B, "at_ms": T}` of
+  `body-evictions.ndjson` beside `plaintext/` and in the wrapper's log. The
+  fallback reports the requests it can no longer rebuild by `seq` and
+  rebuilds the rest. The directory is measured each time another
+  thirty-second of the cap has been written, so it exceeds the cap by at
+  most that much plus the responses written since.
+- **No delta or deduplicated storage.** A kept body is stored whole.
+- **Retention.** A closed session's directory is removed 30 days after its
+  last write (`llm-proxy.capture-retention-days`), by the next launch that
+  opens a capture directory. A live session's directory is never removed:
+  its launch holds it with a BSD lock, and the sweep leaves a directory
+  whose lock it cannot take.
+
+The four `llm-proxy` keys apply only from the layers the operator controls
+(the system and user configuration files, the environment and the command
+line), as `persist-usage` does: a repository cannot move the directory, lift
+the cap or turn request bodies on.
+
+**Rationale.** Every launch paid for two copies of every body, in RAM on
+hosts whose `/tmp` is a `tmpfs`, for a fallback that rarely runs and a
+developer tool that runs by hand.
+
+**Observation.** A launch's capture directory is under the cache directory;
+an ordinary session of 10 requests and one of 60 leave the same number of
+files, none of them in `plaintext/`, and no `body` in `requests.jsonl`; with
+fixtures asked for, a session whose recorder is connected leaves no
+`plaintext/` body; the same session with fixtures asked for keeps
+every request body in `requests.jsonl`, byte for byte; a session past its cap
+keeps its newest bodies within the cap and logs the evicted ones; a closed
+session's directory older than the retention period is gone after the next
+launch.
 
 <a id="lrc-areq2"></a>
 

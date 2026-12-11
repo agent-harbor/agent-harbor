@@ -1,0 +1,92 @@
+#+TITLE: On the single-user daemon a signed bearer token never identifies a budget approver
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/budget_approval.rs (caller, solo_operator, authorize_in); crates/ah-rest-server/src/middleware/tenant.rs (resolve_tenant_request)
+  :spec: =specs/Spend-Circuit-Breakers.md= "Authority Check and Audit Trail" (M5 status (round B), item 1 "Principal")
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  - =caller= (=crates/ah-rest-server/src/budget_approval.rs:329@56b0a9b1b7=)
+    reads the approver from the validated JWT claims only through
+    =RequestPrincipal= (line 354: =if let Some(claims) = claims.0.as_ref()=).
+    Outside multi-tenant mode its only other source is an
+    =Authorization: ApiKey= header (line 365). It never reads a =Bearer=
+    token itself.
+  - On the single-user daemon the tenant middleware never fills
+    =RequestPrincipal=. =resolve_tenant_request=
+    (=crates/ah-rest-server/src/middleware/tenant.rs:862@56b0a9b1b7=)
+    returns =None= for the claims in its =SingleUser= arm (line 875). The
+    =Bearer= branch of =resolve_single_user_tenant_context= (line 932)
+    calls =validate_jwt= and drops the claims.
+  - So a caller with a valid signed token gets =authenticated: false= and
+    =account: None=. In a solo workspace, =solo_operator= (line 449) passes
+    only when =caller.authenticated= is true, or when the local approver
+    credential is presented to the default tenant (line 453). In an =[org]=
+    workspace, =authorize_in= finds a person only when
+    =caller.authenticated= is true (line 534). The caller is refused
+    =403 spend_approval_forbidden= in both cases.
+  - The module docs claim the opposite (line 37): "on the single-user daemon
+    a caller that authenticated with an API key or a signed token". The
+    approval tests authenticate only with =ApiKey=
+    (=crates/ah-rest-server/tests/sdk_budget.rs:3594@56b0a9b1b7=).
+
+* Expected
+  =specs/Spend-Circuit-Breakers.md:1853-1858@56b0a9b1b7=, § "Authority Check
+  and Audit Trail", M5 status (round B), item 1: "The approver is the
+  authenticated account: a signed token's subject, the hosted principal, or
+  the user a per-user API key maps to. [...] In a solo workspace (no
+  =[org]=) on the single-user daemon, the operator is a caller that
+  authenticated with an API key or a signed token, or an unauthenticated
+  caller of the default tenant that presents the local approver
+  credential". With =[org]=, "the account must be a person of the
+  organization (=ah-user-ids=)", so a person whose =ah-user-ids= lists the
+  token's subject should be checked as that person.
+
+  The refusal fails closed, so this is not a bypass. But a single-user
+  daemon that authenticates with JWTs (=AuthConfig::requires_auth= is true
+  with only =jwt_secret= set) has no approval path for a signed-in person.
+  =ah session resume --approve-budget= sent to such a daemon from another
+  machine, where the CLI presents no local approver credential, is refused.
+  An =[org]= workspace there can approve only with per-user API keys.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  - =issues/2026-11-27-budget-approvals-resolve-the-approver-by-account-only-not-by-the-identity-chain.org=
+    (open): the same =authorize= path, about chat bindings, not JWT claims.
+  - =issues/2026-11-26-scoped-jwts-an-optional-scope-claim-enforced-deny-by-default.org=
+    (open): Manager sessions hold an owner JWT, which
+    =manager_consent::MANAGER_TOKEN_ALLOWLIST= keeps away from the
+    approve-budget routes. Honouring single-user signed tokens must keep
+    that refusal.
+  - Spec § "The approver in the WebUI" (M5-6, pending) adds UI
+    credentials. It does not cover signed tokens.
+  - Searched =issues/= for =signed token=, =RequestPrincipal=, =bearer=
+    with =approve=, and the claim ledger for =budget_approval=.
+
+* Confirmation
+  Not yet confirmed. Test idea (in =crates/ah-rest-server/tests/sdk_budget.rs=):
+  start a single-user server with
+  =jwt_secret= set and an =[org]= whose person =maria= holds
+  =spend.approve=, =ah-user-ids = ["user-maria"]= and an unlimited
+  envelope. Pause a session by budget as =sdk_budget.rs= does. Then
+  =POST /api/v1/sessions/{id}/approve-budget= with
+  =Authorization: Bearer <JWT sub=user-maria>= and
+  ={"unit":"usd","mode":"add","amount":5000000}=. Expected 200, approved by
+  =maria=. Actual: =403 spend_approval_forbidden=, "the caller is not
+  signed in as a person of the organization". In a solo workspace the same
+  request is refused with "approving a budget without signing in needs the
+  local approver credential". Control: the same request authenticated with
+  =Authorization: ApiKey= for a key mapped to =maria= is approved today, as
+  the existing approval tests do; a Manager-held owner JWT must still be
+  refused.

@@ -103,7 +103,7 @@ const TOOL_TIMEOUT: Duration = Duration::from_secs(60);
 const LEADER: &str = "C-^";
 
 /// The live recorder's leader caption: the viewer is up and reading keys.
-const LEADER_CAPTION: &str = "Ctrl+6 then key";
+const LEADER_CAPTION: &str = "Ctrl+6 then";
 
 /// The pane option a tool's pane carries (TWT-AREQ2).
 const MARKER: &str = "@ah_workspace_tool";

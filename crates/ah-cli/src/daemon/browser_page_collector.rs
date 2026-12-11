@@ -110,6 +110,36 @@ const PSEUDO_HOST: &str = "browser-page.local";
 /// (`EXIT_TEMPFAIL` in `crate::browser`).
 const EXIT_PROFILE_HELD: i32 = 75;
 
+/// `ah browser run-script`'s exit code for an instance it cannot find
+/// (`EXIT_UNAVAILABLE` in `crate::browser`). A host whose Agent Harbor app
+/// predates durable browser instances answers it, with nothing on stdout,
+/// for the instance `ah browser instance new` has just reported created.
+const EXIT_INSTANCE_UNAVAILABLE: i32 = 69;
+
+/// The [`BrowserRunError::Failed`] code of a run whose named instance the
+/// host did not keep (the script never ran).
+pub const INSTANCE_NOT_FOUND: &str = "instance_not_found";
+
+/// Which form a page script ran in ([`AhBrowserRunner::run_script_with_fallback`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptForm {
+    /// In a named instance (`ah browser instance new`, then `run-script
+    /// --instance`).
+    Instance,
+    /// In the instance `run-script --profile` starts for itself.
+    OneStep,
+}
+
+impl ScriptForm {
+    /// `instance` or `one-step`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Instance => "instance",
+            Self::OneStep => "one-step",
+        }
+    }
+}
+
 /// The usage runtime's base-URL override (`prepare_browser_script` in
 /// `crate::browser`), which the runner never inherits.
 const USAGE_BASE_URL_ENV: &str = "AH_BROWSER_USAGE_BASE_URL";
@@ -333,6 +363,21 @@ impl BrowserRunner for AhBrowserRunner {
         profile: &str,
         service: BrowserService,
     ) -> Result<Value, BrowserRunError> {
+        self.run_script(profile, service, CAPTURE_SCRIPT).await
+    }
+}
+
+impl AhBrowserRunner {
+    /// Run `script` (a usage-runtime call such as [`CAPTURE_SCRIPT`]) for
+    /// `service` in a fresh headless instance of `profile` and answer the
+    /// script's result. `ah cloud resets` runs its banked-reset scripts
+    /// through it (Claude-Code-Web.md § Design: banked resets).
+    pub async fn run_script(
+        &self,
+        profile: &str,
+        service: BrowserService,
+        script: &str,
+    ) -> Result<Value, BrowserRunError> {
         let deadline = tokio::time::Instant::now() + self.run_bound;
         let remaining = || deadline.saturating_duration_since(tokio::time::Instant::now());
         let name = format!("ah-limits-{}", uuid::Uuid::now_v7().simple());
@@ -376,18 +421,102 @@ impl BrowserRunner for AhBrowserRunner {
             ]);
             command.stdin(Stdio::piped());
             let child = command.spawn().map_err(|_| BrowserRunError::Failed("spawn"))?;
-            let output = output_within(child, Some(CAPTURE_SCRIPT), remaining()).await?;
+            let output = output_within(child, Some(script), remaining()).await?;
+            if output.status.code() == Some(EXIT_INSTANCE_UNAVAILABLE) && output.stdout.is_empty() {
+                // The host did not keep the instance it reported created: an
+                // app that predates durable instances. The script never ran.
+                return Err(BrowserRunError::Failed(INSTANCE_NOT_FOUND));
+            }
             payload_of_envelope(&output.stdout)
         }
         .await;
         self.kill_instance(&name).await;
         result
     }
+
+    /// [`Self::run_script`], rerun once in the one-step form (`run-script
+    /// --profile`, which starts an instance of its own) when the host did not
+    /// keep the named instance ([`INSTANCE_NOT_FOUND`]: an Agent Harbor app
+    /// that predates durable browser instances, such as m1-mini's on
+    /// 2026-12-11). The first run never reached the script, so rerunning it
+    /// is safe for a script that is not idempotent, such as a claim. Answers
+    /// the form the result came from, and logs the fallback.
+    pub async fn run_script_with_fallback(
+        &self,
+        profile: &str,
+        service: BrowserService,
+        script: &str,
+    ) -> (Result<Value, BrowserRunError>, ScriptForm) {
+        match self.run_script(profile, service, script).await {
+            Err(BrowserRunError::Failed(INSTANCE_NOT_FOUND)) => {
+                tracing::warn!(
+                    profile,
+                    "page script: the host kept no named browser instance (its Agent Harbor app \
+                     predates durable instances); rerunning it once in the one-step form"
+                );
+                (
+                    self.run_script_one_step(profile, service, script).await,
+                    ScriptForm::OneStep,
+                )
+            }
+            other => (other, ScriptForm::Instance),
+        }
+    }
+
+    /// `script` through `ah browser run-script --profile` alone. On a host
+    /// that predates durable instances that command leaves the instance it
+    /// started running, holding the profile (m1-mini, 2026-12-11), so the
+    /// instance the envelope names is killed afterwards when this run created
+    /// it (`instance_created`); one it reused belongs to someone else and is
+    /// left alone.
+    async fn run_script_one_step(
+        &self,
+        profile: &str,
+        service: BrowserService,
+        script: &str,
+    ) -> Result<Value, BrowserRunError> {
+        let timeout = SCRIPT_TIMEOUT_SECS.to_string();
+        let mut command = self.command(&[
+            "browser",
+            "run-script",
+            "--profile",
+            profile,
+            "--service",
+            service.as_str(),
+            "--timeout",
+            &timeout,
+            "--json",
+        ]);
+        command.stdin(Stdio::piped());
+        let child = command.spawn().map_err(|_| BrowserRunError::Failed("spawn"))?;
+        let output = output_within(child, Some(script), self.run_bound).await?;
+        if output.status.code() == Some(EXIT_PROFILE_HELD) {
+            return Err(BrowserRunError::ProfileLocked);
+        }
+        if let Some(id) = created_instance(&output.stdout) {
+            self.kill_instance(&id).await;
+        }
+        payload_of_envelope(&output.stdout)
+    }
 }
 
 /// The script's result from `ah browser run-script --json`'s envelope, or
 /// the fixed code of its error. The envelope's messages and events (which
 /// can quote the page) are never read.
+/// The instance a `run-script` envelope says that run created
+/// (`instance_created: true`, `instance_id`), when its id is one plain name.
+fn created_instance(stdout: &[u8]) -> Option<String> {
+    let envelope: Value = serde_json::from_slice(stdout).ok()?;
+    if envelope.get("instance_created").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let id = envelope.get("instance_id").and_then(Value::as_str)?;
+    (!id.is_empty()
+        && id.len() <= 64
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    .then(|| id.to_owned())
+}
+
 fn payload_of_envelope(stdout: &[u8]) -> Result<Value, BrowserRunError> {
     let envelope: Value =
         serde_json::from_slice(stdout).map_err(|_| BrowserRunError::Failed("envelope"))?;
@@ -748,6 +877,97 @@ impl AccountLimitCollector for BrowserPageCollector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fake `ah` for the runner: `instance new` succeeds; `run-script
+    /// --instance` answers as `$FAKE_INSTANCE_MODE` says (`gone`: exit 69 and
+    /// nothing on stdout, as a host whose app predates durable instances;
+    /// `kept`: the envelope); `run-script` without `--instance` answers the
+    /// envelope. Every call is appended to `$FAKE_CALLS`.
+    #[cfg(unix)]
+    fn fake_ah(dir: &std::path::Path, mode: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let calls = dir.join("calls.log");
+        let ah = dir.join("ah");
+        let envelope =
+            r#"{"status":"ok","result":{"payload":{"outcome":"json","org":"o"}},"error":null}"#;
+        let created = if mode == "reused" { "false" } else { "true" };
+        let one_step = format!(
+            r#"{{"instance_id":"b-one","instance_created":{created},"status":"ok","result":{{"payload":{{"outcome":"json","org":"o"}}}},"error":null}}"#
+        );
+        std::fs::write(
+            &ah,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{calls}'\ncase \"$*\" in\n  *'instance new'*) echo '{{}}'; exit 0;;\n  *'instance kill'*) exit 0;;\n  *run-script*--instance*) cat >/dev/null; if [ '{mode}' != kept ]; then echo 'Browser instance not found' >&2; exit 69; fi; echo '{envelope}'; exit 0;;\n  *run-script*) cat >/dev/null; echo '{one_step}'; exit 0;;\nesac\nexit 2\n",
+                calls = calls.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ah, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (ah, calls)
+    }
+
+    /// Live, m1-mini 2026-12-11: an Agent Harbor app that predates durable
+    /// instances does not keep the instance `instance new` reports, so
+    /// `run-script --instance` exits 69 with nothing on stdout. The runner
+    /// names that case, and the fallback reruns the script once in the
+    /// one-step form, then ends the instance that run created (not one it
+    /// reused); a host that keeps the instance never reaches the fallback.
+    /// Falsifying mutations: without the fallback, `run_script`'s answer
+    /// (`instance_not_found`) is all a caller gets; without the kill, the
+    /// one-step instance keeps holding the profile.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_page_script_falls_back_to_the_one_step_form_when_the_instance_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ah, calls) = fake_ah(dir.path(), "gone");
+        let runner = AhBrowserRunner::new(&ah).with_run_bound(Duration::from_secs(30));
+        assert_eq!(
+            runner.run_script("p", BrowserService::Claude, "return 1;").await,
+            Err(BrowserRunError::Failed(INSTANCE_NOT_FOUND)),
+            "the instance form alone fails"
+        );
+        std::fs::remove_file(&calls).unwrap();
+        let (result, form) =
+            runner.run_script_with_fallback("p", BrowserService::Claude, "return 1;").await;
+        assert_eq!(form, ScriptForm::OneStep);
+        assert_eq!(result.unwrap()["outcome"], "json");
+        let log = std::fs::read_to_string(&calls).unwrap();
+        let runs: Vec<&str> = log.lines().filter(|l| l.contains("run-script")).collect();
+        assert_eq!(runs.len(), 2, "the script is rerun once: {log}");
+        assert!(runs[0].contains("--instance") && !runs[1].contains("--instance"));
+        // m1-mini, 2026-12-11: the one-step run's instance stayed alive and
+        // held the profile, so every later run was refused as locked. The
+        // instance the one-step run created is killed after it.
+        assert!(
+            log.lines().any(|l| l.contains("instance kill b-one")),
+            "the one-step instance is ended: {log}"
+        );
+
+        // An instance the one-step run reused (someone else's) is left alone.
+        let reused = tempfile::tempdir().unwrap();
+        let (ah, calls) = fake_ah(reused.path(), "reused");
+        let runner = AhBrowserRunner::new(&ah).with_run_bound(Duration::from_secs(30));
+        let (result, form) =
+            runner.run_script_with_fallback("p", BrowserService::Claude, "return 1;").await;
+        assert_eq!(form, ScriptForm::OneStep);
+        assert!(result.is_ok());
+        let log = std::fs::read_to_string(&calls).unwrap();
+        assert!(
+            !log.lines().any(|l| l.contains("instance kill b-one")),
+            "{log}"
+        );
+
+        // A host that keeps the instance: no fallback, one run.
+        let kept = tempfile::tempdir().unwrap();
+        let (ah, calls) = fake_ah(kept.path(), "kept");
+        let runner = AhBrowserRunner::new(&ah).with_run_bound(Duration::from_secs(30));
+        let (result, form) =
+            runner.run_script_with_fallback("p", BrowserService::Claude, "return 1;").await;
+        assert_eq!(form, ScriptForm::Instance);
+        assert_eq!(result.unwrap()["org"], "o");
+        let log = std::fs::read_to_string(&calls).unwrap();
+        assert_eq!(log.lines().filter(|l| l.contains("run-script")).count(), 1);
+    }
 
     #[test]
     #[serial_test::parallel(env)]

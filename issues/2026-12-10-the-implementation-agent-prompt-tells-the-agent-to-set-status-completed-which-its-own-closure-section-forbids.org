@@ -1,0 +1,54 @@
+#+TITLE: Implementation-Agent.md's prompt tells the agent to set =:status: completed=, which its own Milestone Closure section forbids, and the prompt =ah implement= sends follows a third rule
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =ah-lib/agents/Implementation-Agent.md= (= =specs/Implementation-Agent.md=, a symlink), =ah-lib/workflows/milestone-execution/implementation.md=
+  :severity: low
+  :classification: CONTRADICTS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  The prompt =ah implement= sends, ah-lib/workflows/milestone-execution/implementation.md:6-9@0abed1535a,
+  says: "Do NOT edit the milestone's =:status:=, and do not run =ah milestone complete= or
+  =ah review milestone=. Closure is the supervisor's boundary call, made after review through
+  =ah review milestone=". The prompt block in Implementation-Agent.md is still used by
+  =crates/loop-driver-poc/src/prompt.rs:47=.
+
+* Expected
+
+  specs/Implementation-Agent.md (a symlink to ah-lib/agents/Implementation-Agent.md) says
+  three things:
+  - :47-48@0abed1535a (prompt step 4, "Update Status"): "When all deliverables are checked
+    and verification passes, update the milestone status to "completed"."
+  - :93@0abed1535a (§ Completion Detection): "Explicit Signal: Agent updates milestone status
+    to "completed" in the milestone file".
+  - :80-87@0abed1535a (§ Milestone Closure): "The implementation agent does *not* finalize a
+    milestone by hand-editing =:status:= to =completed=. Milestone closure goes through the
+    enforced =ah milestone complete <id>= gate ... the orchestrator (or the agent invoking
+    the command as a tool) runs =ah milestone complete=".
+
+  Proposed: rewrite step 4 and the explicit signal to match the shipped prompt (no status
+  edit; closure through =ah review milestone=), and name =ah review milestone= in § Milestone
+  Closure.
+
+* Evidence
+
+  Spec and prompt reading at 0abed1535a, unchanged at 61eecd26de (re-checked at 61eecd26de;
+  code read, not run).
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. By reading: the cited lines at 0abed1535a show step 4 and § Completion
+  Detection telling the agent to set the status to "completed", § Milestone Closure forbidding
+  that, and the shipped prompt forbidding any status edit; expected: one rule, the shipped
+  prompt's, stated in all three places. A cheap lint could flag the phrase "update the
+  milestone status to" in =ah-lib/agents/Implementation-Agent.md=; otherwise no program check
+  applies.

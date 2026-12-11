@@ -1,0 +1,87 @@
+#+TITLE: The Desktop App wizard runs no vault pull on a machine that is already signed in, unlike the TUI wizard
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f0
+  :area: crates/ah-cli/src/onboard/backend.rs (=CliOnboardingBackend::detect_platform_connection=, =start_sign_in=), crates/ah-rest-server/src/handlers/onboard.rs (=get_status=), electron-app/src/main/onboarding-wizard/wizard-window.ts
+  :spec: specs/User-Onboarding.md § GUI Step 2 "Trigger Condition", § GUI Design Principles 2, § Re-Running Behavior
+  :kind: gap
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The REST onboarding backend pulls the account's vault in exactly one place:
+  the task =start_sign_in= spawns after a sign-in it started itself
+  (=crates/ah-cli/src/onboard/backend.rs:518-550@3ea0520f0=). The summary goes
+  into =self.vault_sync=, and =detect_platform_connection= only reads that slot
+  (=backend.rs:606@3ea0520f0=). =GET /api/onboard/status= calls
+  =detect_platform_connection= and nothing else
+  (=crates/ah-rest-server/src/handlers/onboard.rs:529-535@3ea0520f0=).
+
+  When the Desktop App's wizard opens on a machine that already holds a
+  platform session, the connect step is left out
+  (=asksConnect=, =electron-app/src/main/onboarding-wizard/step-plan.ts:69-72=),
+  and nothing asks for a pull: =wizard:get-state= and =showWizard= only read the
+  status and the browser profiles
+  (=electron-app/src/main/onboarding-wizard/wizard-window.ts:85-104,133-150@3ea0520f0=).
+  =platformConnection.vaultSync= stays absent, so Agent Setup and the browser
+  step are decided on whatever the registry and the managed profile held
+  already, and the completion screen has no vault counts.
+
+  The TUI does what the spec says: =ah onboard= on a signed-in machine runs
+  =sync_account_vault_with_stored_session= (30 s bound) before detection
+  (=crates/ah-cli/src/onboard/mod.rs:449-457@3ea0520f0=).
+
+  What softens it: the daemon serving the REST API runs a background
+  credential sync with materialization every 5 minutes, first at its start
+  (=crates/ah-cli/src/daemon/vault_sync_startup.rs:334-416=, =run_interval=).
+  That pass starts only if the host qualified when the daemon started (vault
+  initialized and a session or API key present, =start_if_enrolled=), and it
+  is not tied to the wizard. So a credential added on another machine since the
+  last tick, or a daemon started before the user signed in, leaves the wizard
+  offering to import what the vault already holds.
+
+* Expected
+
+  =specs/User-Onboarding.md:1446-1449@3ea0520f0= (GUI Step 2, Trigger
+  Condition): "If a platform session already exists when the wizard starts, the
+  backend triggers a background vault pull on initialization and skips
+  directly to Step 3 (Theme), or to the next step that runs."
+
+  =specs/User-Onboarding.md:2010-2011@3ea0520f0=: "Already signed in → Skip
+  Connect step (still runs background vault pull)".
+
+  =specs/User-Onboarding.md:2812-2814@3ea0520f0= (Consistency): "TUI and GUI use
+  identical detection, vault-sync, and smart-skip routines".
+
+* Evidence
+
+  Found by reading code at 3ea0520f0; nothing was run.
+
+  - Code read: =backend.rs:495-616=, =onboard.rs:520-624=, =wizard-window.ts=,
+    =step-plan.ts=, =mod.rs:441-457=, =vault_sync_startup.rs=;
+    =rg -n 'sync_account_vault_with_stored_session' crates/= finds only the TUI's
+    caller.
+  - Inferred from code, not measured.
+
+* Related
+
+  - issues/2026-12-10-the-desktop-app-never-re-offers-a-wizard-abandoned-after-its-agent-step.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction: sign in with =ah login= while the daemon is running, seal a
+  Codex login into the vault from another machine, then open the Desktop App
+  with no onboarding record: Agent Setup shows Codex without "Synced from Vault
+  ✓" (and offers Import if a local =~/.codex/auth.json= exists), and =GET
+  /api/onboard/status= has no =platformConnection.vaultSync=.
+
+  Test idea: an =onboard_api_test= case with a stored session and a relay
+  holding one sealed login, asserting that the first =GET /api/onboard/status=
+  (or a new initialization call) leads to =vaultSync.syncedAgents= naming it.

@@ -1,0 +1,54 @@
+#+TITLE: The daemon never deletes a recording every server has finalized, and the daemon.recordings.keepLocalCopy setting the spec names does not exist
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-server/src/direct_upstream.rs, specs/Auto-Daemonization.md
+  :kind: stale
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Auto-Daemonization.md vs ah-server direct_upstream
+  :END:
+
+* Observed
+  specs/Auto-Daemonization.md § AHR streaming upstream, step 3, lines 2322–2326@0abed1535a: "the local file is kept
+  until session finalization for diff-recovery. After finalization + ack by every connected server, the daemon
+  deletes the local file unless `daemon.recordings.keepLocalCopy` is true."
+
+  In the code, the finalize step (crates/ah-server/src/direct_upstream.rs, step 3, lines 2971–3000@0abed1535a) sets
+  =outbox.finalized = true=, writes the outbox, and logs =upstream_session_finalized=. It removes nothing.
+  =rg -n 'remove_(file|dir_all)' crates/ah-server/src/direct_upstream.rs crates/ah-server/src/uploader.rs= finds no
+  removal of =events.ahr=. =rg -n -i 'keepLocalCopy|keep_local_copy' crates= finds nothing. Neither does a search of
+  the configuration types (=crates/ah-config-types/src=) or specs/Configuration.md for a =daemon.recordings= key.
+
+  The same section depends on the copy staying. § Daemon as local proxy, item 6 (line 2217@0abed1535a): the daemon
+  serves a registered session's diff, logs and files to a server "from its own copy of the session", including
+  "for an in-place session, its changes measured from the Git launch baseline only that machine records". A
+  completed session is still asked for these. Deleting the local recording after finalize would make them
+  unanswerable.
+
+* Expected
+  The spec and the code should agree on whether a finalized local recording is deleted. Today's behaviour (keep
+  it) is the one item 6 needs.
+
+* Evidence
+  Inferred from reading direct_upstream.rs (the per-session pass, step 3), uploader.rs and the config types at
+  0abed1535a; nothing was run.
+
+  Re-checked at f358c1fb7f: still present. The finalize step is at direct_upstream.rs:2980–3000.
+
+* Suggested direction
+  Rewrite step 3 to say the daemon keeps the local recording after finalization, because the reverse stream serves
+  the session from it, and drop =daemon.recordings.keepLocalCopy=. Retention belongs to the local recording-retention
+  rules, if any. Implementing the deletion instead would break item 6 for completed sessions.
+
+* Related
+  specs/Auto-Daemonization.md § Daemon as local proxy item 6; issues/2026-11-29-switch-os-finalizes-the-recording-of-a-session-that-continues-under-the-same-id-so-the-server-refuses-every-event-after-the-handoff.org
+  (quotes the same step, but about finalize semantics, not deletion).
+
+* Confirmation
+  Not yet confirmed. Test idea in crates/ah-server/tests (beside direct_upstream_m20.rs, Linux and macOS): run a
+  session to completion against a stub server that acknowledges every append and the finalize, and wait for
+  =upstream_session_finalized=. Assert that =recordings_dir/{id}/events.ahr= still exists (today's behaviour). If
+  the spec is kept as written, the assertion is reversed and fails today. A second assertion: the daemon still
+  answers a =diff= request for that session on the daemon channel.

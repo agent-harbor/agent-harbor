@@ -1,0 +1,44 @@
+#+TITLE: Auto-Daemonization § On-demand spawn / § Graceful shutdown cite a Windows refusal that was replaced and acp.rs / task_manager_wire.rs line ranges that no longer hold that code
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Auto-Daemonization.md, crates/ah-server/src/spawn.rs, crates/ah-cli/src/acp.rs, crates/ah-core/src/task_manager_wire.rs
+  :kind: stale
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Auto-Daemonization.md vs ah-server::spawn
+  :END:
+
+* Observed
+  - Line 1067–1069@0abed1535a: "On Windows, `setsid()` is not available; we use the same fallback used today by ACP —
+    return a clear error and require manual start, until a `CREATE_NEW_PROCESS_GROUP`-based equivalent lands."
+    Code: crates/ah-server/src/spawn.rs:188–214@0abed1535a, `#[cfg(windows)] fn spawn_detached_inner`, spawns with
+    `creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS)`; the equivalent has landed.
+  - Lines 1027 and 1265: "[`acp.rs:1199–1249`]" (the `pre_exec(setsid)` spawn) and "the existing `SocketCleanup` Drop
+    guard, [`acp.rs:1190–1197`]". crates/ah-cli/src/acp.rs@0abed1535a contains neither `setsid`/`pre_exec` nor
+    `SocketCleanup` (`rg -n 'SocketCleanup|setsid|pre_exec' crates/ah-cli/src/acp.rs` → no hits); lines 1190–1200 are
+    the inline-fallback branch of the UDS forwarder. The spawn lives in `ah_server::spawn::spawn_detached`.
+  - Line 1479: "already in [`task_manager_wire.rs:23–47`]" for `InjectInput`, `Signal`; the enum
+    `TaskManagerMessage` now starts at crates/ah-core/src/task_manager_wire.rs:59 (`InjectInput` :67, `Signal` :81).
+
+* Expected
+  References that point at the code they describe, and a Windows bullet matching the implemented detached spawn.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read: spawn.rs 60–230; acp.rs 1170–1220 and a grep of the
+  whole file; task_manager_wire.rs 55–90.
+
+  Re-checked at f358c1fb7f: still present. The Windows spawn is at spawn.rs:181–214.
+
+* Suggested direction
+  Replace line ranges with symbol references (`ah_server::spawn::spawn_detached`, `TaskManagerMessage`), name the
+  current PID-file/socket cleanup guard, and rewrite the Windows bullet to describe the
+  `CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS` spawn.
+
+* Related
+  None.
+
+* Confirmation
+  Not yet confirmed. Spec-only fix; verify by `rg -n 'acp.rs:1' specs/Auto-Daemonization.md` returning nothing and
+  the Windows bullet naming `spawn_detached`.

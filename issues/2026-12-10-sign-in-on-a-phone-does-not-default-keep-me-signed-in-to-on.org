@@ -1,0 +1,58 @@
+#+TITLE: Sign-in on a phone does not default "Keep me signed in" to on
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 421bab188b
+  :area: =webui/app/src/pages/sign-in/password-sign-in-page-vm.ts=, =webui/app/src/pages/sign-in/passkey-sign-in-page-vm.ts= (=keepSignedIn= signal)
+  :spec: =specs/Phone-PWA.md= § Sign-In
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-7, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Both sign-in page models start the checkbox off on every device:
+  =const [keepSignedIn, setKeepSignedIn] = createSignal(false);=
+  (webui/app/src/pages/sign-in/password-sign-in-page-vm.ts:24@455b516656,
+  passkey-sign-in-page-vm.ts:29). Nothing reads =pointer: coarse=, the
+  standalone display mode or the platform to change it. An installed iOS
+  app has storage separate from Safari, so a phone user who signs in
+  without ticking it is signed out when the short session ends and must
+  sign in again inside the app. No milestone of
+  milestones/2026-11-27-Agent-Harbor-Phone.milestones.org carries this.
+
+* Expected
+
+  specs/Phone-PWA.md:188-190@455b516656: "An installed app on iOS has its
+  own storage, separate from Safari, so the user signs in once inside it.
+  Sign-in on a phone defaults \"Keep me signed in\" to on."
+
+* Evidence
+
+  Inferred from reading the specifications and the code at =agents=
+  455b516656 (line numbers without a commit suffix refer to it); nothing
+  was built or run. None of the cited files changed between 421bab188b and
+  455b516656.
+
+* Related
+
+  - =webui/app/src/lib/pwa/install-offer.ts= (already detects a touch phone and the installed app)
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it:
+
+  - A view-model test beside
+    =webui/app/src/pages/sign-in/password-sign-in-page-vm.ts= and
+    =passkey-sign-in-page-vm.ts= that creates each page model given a
+    phone host (coarse pointer, or the installed standalone app) and
+    asserts =keepSignedIn()= is initially =true=, as
+    specs/Phone-PWA.md:188-190 says. Today it is =false=.
+  - Playwright, phone-ios profile: open the sign-in page and assert the
+    "Keep me signed in" checkbox is checked. Today it is unchecked.
+
+  Control: the same test given a desktop host (fine pointer, browser tab)
+  asserts the checkbox starts unchecked, before and after the fix.

@@ -1520,6 +1520,9 @@ pub async fn data_endpoint_auth_middleware(
     if is_chat_history_import_route(&path) {
         return authorize_chat_history_import(&state, req, next).await;
     }
+    if is_delta_apply_route(&path) {
+        return authorize_delta_apply(&state, req, next).await;
+    }
     if is_breakage_reports_route(&path) {
         return authorize_breakage_reports_route(&state, req, next, &path).await;
     }
@@ -1744,6 +1747,70 @@ async fn authorize_chat_history_import(state: &AppState, mut req: Request, next:
         event = "chat_history_import_auth_failure",
         reason = %refusal,
         "refused a chat-history import request"
+    );
+    refusal.into_response()
+}
+
+/// Whether `path` is the workspace delta application route
+/// (`POST /api/v1/delta/apply`), whatever the method: every method of it goes
+/// through [`authorize_delta_apply`].
+pub fn is_delta_apply_route(path: &str) -> bool {
+    path == crate::handlers::delta::DELTA_APPLY_PATH
+}
+
+/// The credential check of the workspace delta application route
+/// (`specs/REST-Service/API.md` § Workspace Delta Application, "Who may apply,
+/// and where"). The route writes a host path the caller names, so it admits
+/// only the deployment owner:
+///
+/// * a multi-tenant or hosted server does not mount the route, and the
+///   handler refuses it there; this layer leaves that to them, so an unmounted
+///   route answers `404` (it runs on the router's fallback too);
+/// * the owner's REST credential (`ApiKey` or `Bearer`), which the tenant
+///   middleware then validates, only when REST authentication is configured:
+///   otherwise it would prove nothing, and the request is `401`;
+/// * a session capability token, a UI credential (GUI token or WebUI cookie)
+///   and an SDK token are refused `403`: an agent session must not write into
+///   the owner's checkouts, and no person-facing surface applies deltas;
+/// * no credential, or a scheme the server does not know, is `401`.
+///
+/// It marks an admitted request with [`DataPrincipal::RestCredential`], which
+/// the handler requires, so a router that mounts the handler without this
+/// layer refuses every request.
+async fn authorize_delta_apply(state: &AppState, mut req: Request, next: Next) -> Response {
+    let refusal = match presented_credential(req.headers()) {
+        Presented::RestCredential => {
+            if crate::auth::AuthConfig::from_server_config(&state.config).requires_auth() {
+                req.extensions_mut().insert(DataPrincipal::RestCredential);
+                return next.run(req).await;
+            }
+            ServerError::DataAuthRequired(
+                "this server has no REST authentication configured, so an ApiKey or Bearer \
+                 credential cannot be verified; delta application needs the owner's verified \
+                 REST credential"
+                    .to_string(),
+            )
+        }
+        Presented::SessionToken(_) => ServerError::Forbidden(
+            "a session capability token cannot apply a delta to the owner's checkouts; delta \
+             application admits only the owner's REST credential"
+                .to_string(),
+        ),
+        Presented::UiToken(_) | Presented::SdkToken(_) => ServerError::Forbidden(
+            "delta application admits only the owner's REST credential".to_string(),
+        ),
+        Presented::None if ui_session_cookie(req.headers()).is_some() => ServerError::Forbidden(
+            "delta application admits only the owner's REST credential".to_string(),
+        ),
+        Presented::None | Presented::UnknownScheme => ServerError::DataAuthRequired(
+            "delta application needs the owner's REST credential (ApiKey or Bearer)".to_string(),
+        ),
+    };
+    tracing::warn!(
+        target: "ah_audit",
+        event = "delta_apply_auth_failure",
+        reason = %refusal,
+        "refused a delta application request"
     );
     refusal.into_response()
 }

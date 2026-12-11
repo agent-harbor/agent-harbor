@@ -211,16 +211,6 @@ const MUSE_BLOCKED: &str = "Muse 1.4.15 runs as a statically linked binary \
      failed: your API key from META_API_KEY was rejected\"), nothing captured; so the row \
      is never started, not even for --version";
 
-/// Why `ah` keeps the Grok row's launch prompt behind the session preamble
-/// ([`Case::launch_prompt_behind_preamble`]; observed 2026-12-09 on arch with
-/// Grok Build 1.0.77).
-const GROK_LAUNCH_PROMPT_BEHIND_PREAMBLE: &str = "Grok Build 1.0.77 is outside its \
-     TUI-injection row (verified 1.0.40..=1.0.52), so `ah` does not hand the launch prompt \
-     to the recorder and keeps it in the first turn, behind the session preamble \
-     (Configuration.md \"The launch prompt of an `assembly` launch\"); measured with the row \
-     extended to 1.0.77, the recorder never saw the preamble's turn end and the prompt was \
-     not typed, so the row was not extended";
-
 /// Why the Antigravity CLI row is not run (observed 2026-12-09 on arch). The
 /// row is not a credential block in the operator's sense (the agent starts);
 /// it is held as BLOCKED, with the observation, until the open issue
@@ -631,7 +621,7 @@ const MATRIX: &[Case] = &[
         software: AgentSoftware::Grok,
         standin_agent: "grok",
         extra_env: &[],
-        launch_prompt_behind_preamble: Some(GROK_LAUNCH_PROMPT_BEHIND_PREAMBLE),
+        launch_prompt_behind_preamble: None,
     },
     Case {
         name: "muse",
@@ -1609,11 +1599,17 @@ fn run_agent(case: &Case, root: &Path, drive: Drive, log: &mut FailureLog) -> Ou
 }
 
 /// Trust the fixture workspace in the private agent home, as a user who has
-/// worked in it before has: Gemini CLI's and Cursor CLI's interactive TUIs
-/// otherwise open a folder-trust dialog that takes the typed line as its
-/// answer (measured 2026-12-09: Gemini CLI 0.68.0 restarted to apply the
-/// trust and dropped the line; Cursor CLI 2026.11.10 read its `a` as "Trust
-/// this workspace"), and Gemini CLI loads hooks only in a trusted folder.
+/// worked in it before has: Gemini CLI's, Cursor CLI's and Grok Build's
+/// interactive TUIs otherwise open a folder-trust dialog that takes the typed
+/// line as its answer (measured 2026-12-09: Gemini CLI 0.68.0 restarted to
+/// apply the trust and dropped the line; Cursor CLI 2026.11.10 read its `a`
+/// as "Trust this workspace"), and Gemini CLI and Grok Build 1.0.77 load
+/// hooks only in a trusted folder. Grok Build's dialog, answered with `y`
+/// before the first turn, also held a launch prompt the recorder was to
+/// type: the recorder's composer model counted the `y` as unsent text in the
+/// agent's composer (`hold=Composing`, evidence
+/// `56264756-b0e6-42ce-ba1c-038a5e60e21c/grok-launch-prompt/logs/ah.log`;
+/// `issues/2026-12-09-a-key-that-answers-an-agents-startup-dialog-holds-the-typed-launch-prompt.org`).
 /// Each file is the one the agent writes when the user answers its dialog.
 fn seed_workspace_trust(software: AgentSoftware, agent_home: &Path, workspace: &Path) {
     let workspace = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
@@ -1643,6 +1639,26 @@ fn seed_workspace_trust(software: AgentSoftware, agent_home: &Path, workspace: &
             });
             std::fs::write(dir.join(".workspace-trusted"), marker.to_string())
                 .expect("write the trust marker");
+        }
+        // `~/.grok/trusted_folders.toml`, the unified folder-trust store
+        // (Grok Build 1.0.77's embedded docs/user-guide/10-hooks.md, "Trusting
+        // a project"): one `[folders."<path>"]` table per folder, as Grok
+        // Build 1.0.77 itself wrote it when its dialog was answered `y`.
+        AgentSoftware::Grok => {
+            let path = agent_home.join(".grok/trusted_folders.toml");
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("the .grok directory");
+            let mut folder = toml::Table::new();
+            folder.insert("trusted".into(), toml::Value::Boolean(true));
+            folder.insert("decided_at".into(), toml::Value::Integer(1_796_774_400));
+            let mut folders = toml::Table::new();
+            folders.insert(workspace_text.clone(), toml::Value::Table(folder));
+            let mut store = toml::Table::new();
+            store.insert("folders".into(), toml::Value::Table(folders));
+            std::fs::write(
+                &path,
+                toml::to_string(&store).expect("serialise the trust store"),
+            )
+            .expect("write trusted_folders.toml");
         }
         _ => {}
     }
@@ -1997,6 +2013,9 @@ fn hex_payloads(body: &[u8]) -> Vec<Vec<u8>> {
 /// folder, and the keys that answer "trust" (measured 2026-12-09): Gemini CLI
 /// 0.68.0 (option 1, "Trust folder", is selected), Cursor CLI 2026.11.10
 /// (`[a] Trust this workspace`) and Grok Build 1.0.77 (`Yes, proceed  y`).
+/// Each of the three has its trust seeded ([`seed_workspace_trust`]), so a
+/// dialog answered here is a fallback; for a launch-prompt run it holds the
+/// prompt (see there).
 const TRUST_DIALOGS: &[(&str, &[&str])] = &[
     ("Do you trust the files in this folder?", &["Enter"]),
     ("Workspace Trust Required", &["a"]),
@@ -2074,8 +2093,8 @@ fn run_tui(
     let mut settled = wait_for_tui(&tmux, dirs, argv, started);
     // A first run in a folder asks whether to trust it; the harness answers
     // as the user would, then waits for the TUI again. Gemini CLI and Cursor
-    // CLI have their trust seeded ([`seed_workspace_trust`]), so this is for
-    // the agents whose trust store is not (Grok Build), and a fallback.
+    // CLI and Grok Build have their trust seeded ([`seed_workspace_trust`]),
+    // so this is a fallback.
     for _ in 0..3 {
         let Some((question, keys)) =
             TRUST_DIALOGS.iter().find(|(question, _)| settled.contains(question))
@@ -3089,17 +3108,17 @@ mod harness_tests {
     /// prompt handed to the recorder, or a first turn that lost it, fails.
     #[test]
     fn a_launch_prompt_outside_the_verified_range_stays_behind_the_preamble() {
-        let grok = MATRIX.iter().find(|case| case.name == "grok").expect("grok row");
-        assert_eq!(
-            grok.launch_prompt_behind_preamble,
-            Some(GROK_LAUNCH_PROMPT_BEHIND_PREAMBLE)
-        );
-        for case in MATRIX.iter().filter(|case| case.name != "grok") {
+        // Every TUI row's installed version is verified now (Grok Build
+        // 1.0.77 since SAC-M8's measurement, 2026-12-09), so each is held to
+        // the typed-turn check; the fallback stays for a row whose next
+        // release is not.
+        for case in MATRIX {
             assert_eq!(case.launch_prompt_behind_preamble, None, "{}", case.name);
         }
+        const OUTSIDE: &str = "Grok Build 1.0.78 is outside its TUI-injection row";
         let run = |bodies: &[&str], ah_log: &str| Evidence {
             drive: format!("{:?}", Drive::TuiPrompt),
-            behind_preamble: Some(GROK_LAUNCH_PROMPT_BEHIND_PREAMBLE),
+            behind_preamble: Some(OUTSIDE),
             ah_log: ah_log.to_string(),
             ..evidence(bodies, &[("agent-config.commands.review", "delivered")], 0)
         };
@@ -3277,7 +3296,8 @@ mod harness_tests {
         assert_eq!(changes, vec!["changed: /a", "removed: /b", "created: /c"]);
     }
 
-    /// The workspace-trust files are where Gemini CLI and Cursor CLI look,
+    /// The workspace-trust files are where Gemini CLI, Cursor CLI and Grok
+    /// Build look,
     /// and a TUI that has drawn only the recorder's footer has not settled.
     #[test]
     fn the_workspace_is_trusted_where_each_tui_looks() {
@@ -3300,6 +3320,21 @@ mod harness_tests {
             .join(".workspace-trusted");
         let marker: Value = serde_json::from_slice(&std::fs::read(marker).unwrap()).unwrap();
         assert_eq!(marker["workspacePath"], canonical.as_str());
+        seed_workspace_trust(AgentSoftware::Grok, &home, &workspace);
+        let store: toml::Table = std::fs::read_to_string(home.join(".grok/trusted_folders.toml"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            store["folders"][canonical.as_str()]["trusted"].as_bool(),
+            Some(true),
+            "{store}"
+        );
+        // The store Grok Build 1.0.77 wrote when its dialog was answered,
+        // read the same way.
+        let written: toml::Table =
+            "[folders.\"/w/s\"]\ntrusted = true\ndecided_at = 1796842880\n".parse().unwrap();
+        assert_eq!(written["folders"]["/w/s"]["trusted"].as_bool(), Some(true));
         assert!(!tui_has_drawn("\n\n Ctrl+6 then key  ? All shortcuts\n"));
         assert!(tui_has_drawn("logo\nprompt\nmodel\nfooter\n"));
     }

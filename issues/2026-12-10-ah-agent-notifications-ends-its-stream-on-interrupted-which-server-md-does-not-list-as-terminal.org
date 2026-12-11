@@ -1,0 +1,62 @@
+#+TITLE: =ah agent notifications= ends its stream (exit 0) on an =interrupted= session, which server.md does not list as a terminal status
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =crates/ah-notification-routing/src/agent_session_records.rs= (=TERMINAL_STATUSES=, =lifecycle_of_status=), read by =crates/ah-cli/src/agent/monitor.rs= (=stream_from=)
+  :spec: =specs/CLI/server.md= § ah agent notifications, EXIT STATUS, lines 2091-2096 @0abed1535a
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The monitor's stream loop stops when =lifecycle_of_status= returns
+  =SessionLifecycle::Ended=
+  (crates/ah-notification-routing/src/agent_session_records.rs:186@0abed1535a).
+  =TERMINAL_STATUSES= (line 172) has seven entries: =completed=, =failed=,
+  =cancelled=, =stopped=, =finished=, =reclaimed= and =interrupted=. The last was added
+  for NI-OD5 and is kept in step with =SessionStatus::is_terminal=
+  (crates/ah-rest-api-contract/src/types.rs:379). So a monitor whose session
+  becomes =interrupted= exits 0.
+
+* Expected
+
+  specs/CLI/server.md:2091-2096@0abed1535a, § ah agent notifications, EXIT STATUS:
+  "0 once the session reaches a terminal status — =completed=, =failed=,
+  =cancelled=, =stopped=, =finished= or =reclaimed=. … A status this binary does not
+  recognize is treated as live".
+
+  =interrupted= is not in that list. specs/Session-Activity-States.md:45 also
+  describes =interrupted= as an execution that was lost and "is expected to resume".
+  A reader following server.md would treat the monitor's exit on =interrupted=
+  as the end of the work. =stopped=, which server.md does list, is equally
+  resumable (Session-Activity-States.md:44, "it is resumed on request"), and
+  =SessionStatus::is_terminal= treats the two alike, so the likely fix is the spec
+  list: add =interrupted=, and say what a reader should do when a session resumes.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run. Line references given
+  @0abed1535a are unchanged at 70a2eb2cae.
+
+  Inferred from code reading of =TERMINAL_STATUSES= and its comment ("A lost
+  execution reads as a stop did while it was written =stopped=
+  (specs/Session-Activity-States.md, NI-OD5)").
+
+* Related
+
+  specs/Session-Activity-States.md (=interrupted= row); specs/Agent-Notification-Channel.md
+  (does not enumerate terminal statuses).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Run =ah agent notifications --session <id>= and set the session's =status= to
+  =interrupted= in the daemon database. The monitor exits 0. Test idea: the
+  existing monitor tests that =UPDATE sessions SET status = 'completed'=
+  (monitor.rs ~2810), with =interrupted= instead.
