@@ -2643,3 +2643,123 @@ async fn an_unverified_copy_is_neither_copied_again_nor_taken_over() {
         "the legacy table keeps the record for the operator"
     );
 }
+
+/// #71, fleet-review-1's Low C: an older build's copy on a host whose
+/// `daemon.sqlite` was converted to encryption at rest before that build's
+/// SDS3 migration ran, so its pre-migration backup is a copy of the keyed
+/// file, keyed under the same key. A conversation left the legacy tables
+/// after the backup and before the copy, and the legacy tables were then
+/// dropped, so it exists only in that keyed backup. The new build's first
+/// start reads the backup on its first attempt, attached under the main
+/// database's key (SQLCipher's `ATTACH` without `KEY`), not as plaintext:
+/// it writes the conversation back, copies it, verifies the copy and
+/// removes the backup.
+#[tokio::test]
+async fn on_a_converted_host_a_backup_keyed_under_the_databases_key_is_read_before_it_goes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outside = tempfile::tempdir().expect("a directory outside the database's");
+    let daemon = dir.path().join("daemon.sqlite");
+    let (legacy, originals) = populate(&daemon).await;
+    drop(legacy);
+    // No copy is recorded and no pre-migration backup exists yet, so the
+    // conversion goes ahead before any SDS3 migration.
+    encrypt_database(&daemon, outside.path())
+        .await
+        .expect("the conversion of daemon.sqlite");
+
+    // The older build's migration on the keyed database: its backup (a copy
+    // of the keyed file), a conversation leaving the legacy tables before its
+    // copy, the copy, its marker, and then drop-legacy-history on that marker.
+    ah_local_db::history::migration::backup_before_migration(&daemon)
+        .expect("the older build's backup");
+    let db = Database::open_sqlite_path_keyed(
+        &daemon,
+        &PoolConfig::default(),
+        SymmetricKey::from_bytes(CONVERSION_KEY),
+    )
+    .await
+    .expect("open the keyed daemon.sqlite");
+    sqlx::query(
+        "DELETE FROM history_conversations WHERE conversation_id IN \
+         (SELECT conversation_id FROM history_conversations ORDER BY conversation_id LIMIT 1)",
+    )
+    .execute(db.pool())
+    .await
+    .expect("remove a legacy conversation");
+    let legacy = EncryptedHistoryStore::new(
+        EncryptedChatHistoryStore::open_with_master_key(
+            db.pool().clone(),
+            SymmetricKey::from_bytes(MASTER_KEY),
+        )
+        .await
+        .expect("open chat store"),
+    );
+    let target = Fts5HistoryStore::open(
+        &ah_local_db::history::history_database_path_beside(&daemon),
+        ah_local_db::history::history_database_key(&SymmetricKey::from_bytes(MASTER_KEY)),
+    )
+    .await
+    .expect("open target");
+    copy_conversations(&legacy, &target).await.expect("the older build's copy");
+    drop(target);
+    drop(legacy);
+    std::fs::write(marker_beside(&daemon), b"sds3 copy complete\n")
+        .expect("the older build's marker");
+    ah_local_db::history::migration::drop_legacy_history_tables_only(db.pool())
+        .await
+        .expect("drop the legacy tables");
+    db.close().await;
+    assert!(
+        !ah_local_db::sqlite_file_is_plaintext(&daemon).expect("header"),
+        "daemon.sqlite is keyed"
+    );
+    assert!(
+        !ah_local_db::sqlite_file_is_plaintext(&backup_path_for(&daemon)).expect("header"),
+        "its backup is a copy of the keyed file"
+    );
+    assert_eq!(
+        open_history_beside(&daemon).await.conversation_count().await.expect("count"),
+        originals.len() as u64 - 1,
+        "the older build's copy lacks the conversation only the backup holds"
+    );
+
+    let db = Database::open_sqlite_path_keyed(
+        &daemon,
+        &PoolConfig::default(),
+        SymmetricKey::from_bytes(CONVERSION_KEY),
+    )
+    .await
+    .expect("open the keyed daemon.sqlite");
+    let sync = EncryptedChatHistoryStore::open_with_master_key(
+        db.pool().clone(),
+        SymmetricKey::from_bytes(MASTER_KEY),
+    )
+    .await
+    .expect("open chat store");
+    drop(
+        ah_local_db::history::open_history_backend_with_options(sync, the_servers_open())
+            .await
+            .expect("open the history"),
+    );
+    db.close().await;
+
+    assert_eq!(
+        open_history_beside(&daemon).await.conversation_count().await.expect("count"),
+        originals.len() as u64,
+        "the conversation only the keyed backup held is copied"
+    );
+    assert_eq!(
+        std::fs::read_to_string(marker_beside(&daemon)).expect("a marker"),
+        "sds3 copy verified\n",
+        "the copy holds every record of the keyed backup, and is verified"
+    );
+    assert!(
+        leftover_backup_files(&daemon).is_empty(),
+        "the keyed backup is removed: {:?}",
+        leftover_backup_files(&daemon)
+    );
+    assert!(
+        !ah_local_db::sqlite_file_is_plaintext(&daemon).expect("header"),
+        "daemon.sqlite stays keyed"
+    );
+}
