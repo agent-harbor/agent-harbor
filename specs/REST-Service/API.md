@@ -2328,6 +2328,34 @@ with `ah <agent>` (`ah acp client` for `acp`, `ah agent start` for the
 internal types), which runs the selection, remote or local, before the agent
 process starts and binds the choice to the task's session.
 
+#### Create Task / Session: a one-off provider key
+
+A key no registered account owns (`llmProvider.apiKey`, or a provider key in
+the launching environment) is held in the vault for the session's recovery
+([Agent-Session-Supervision.md §3.1 rule 3](../Agent-Session-Supervision.md#31-what-a-launch-records-and-when-it-becomes-live)).
+
+_Manager decision 2026-12-10, pending the operator's review._ When the vault
+is locked, task creation is refused with `423 Locked`. The vault is checked
+before the task row is written, so a refused creation leaves no task,
+session, obligation, workspace or process:
+
+```json
+{
+  "type": "https://docs.agent-harbor.com/errors/vault-locked",
+  "title": "Vault locked",
+  "status": 423,
+  "code": "vault-locked",
+  "detail": "The vault is locked, so the launch's one-off key cannot be held for recovery. Unlock the vault and retry; nothing was started."
+}
+```
+
+_Operator decision 2026-12-10._ On a device with no vault, or with
+`supervision.retain-one-off-keys` off, the task is created without retaining
+the key, and the `201 Created` response carries a warning that the session
+cannot recover unattended. The warning's shape (proposed: a `warnings` array
+of `{ "code": "one-off-key-not-retained", "message" }`) is pending the
+operator's review.
+
 #### Create Task / Session: the Manager's baseline conversation
 
 ☐ Proposed (2026-11-15), for the operator; it implements the operator's decision of
