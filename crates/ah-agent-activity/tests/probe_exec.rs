@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use ah_agent_activity::{
     ExecutableIdentity, ExecutableProbeRunner, LiveUpgradeDeclaration, ProbeCache, ProbeCheck,
-    ProbeOutcome, ProbeStore, ProbeUnavailable, ScenarioDriver, ScenarioObservation,
+    ProbeOutcome, ProbeStore, ProbeUnavailable, ScenarioDriver, ScenarioObservation, VersionError,
     declaration_for, run_version,
 };
 
@@ -523,4 +523,46 @@ fn a_planted_temporary_file_is_not_followed() {
     let mut store = ProbeStore::open(&file);
     store.put("one", &ProbeOutcome::Probed);
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "precious");
+}
+
+/// A version is named whole only where a version can start: right after a
+/// digit, a dot or a letter (other than a version's own `v`) it is the tail of
+/// a longer version or word (`2.1.4` is not in `12.1.4`, `x2.1.4` or
+/// `1.2.1.4`), while punctuation before it leaves it whole.
+#[test]
+fn a_version_is_not_the_tail_of_a_longer_one() {
+    let dir = scratch();
+    let probe = |text: &str| {
+        let agent = script(dir.path(), "agent", &format!("echo '{text}'"));
+        run_version(&agent, "2.1.4", Duration::from_secs(10))
+    };
+    for longer in ["agent 12.1.4", "agent x2.1.4", "agent 1.2.1.4"] {
+        assert!(
+            matches!(probe(longer), Err(VersionError::WrongVersion { .. })),
+            "{longer} does not name 2.1.4"
+        );
+    }
+    for whole in ["(2.1.4)", "agent:2.1.4", "agent/2.1.4"] {
+        assert!(probe(whole).is_ok(), "{whole} names 2.1.4");
+    }
+}
+
+/// The probe's scratch home is the executable's own, for this run only: it is
+/// gone once the probe returns, so probing build after build leaves no homes
+/// (and nothing an executable wrote into one) behind.
+#[test]
+fn the_scratch_home_is_removed_once_the_probe_returns() {
+    let dir = scratch();
+    let agent = script(
+        dir.path(),
+        "agent",
+        "echo \"home=$HOME\"; touch \"$HOME/written\"; echo 'agent 1.0.0'",
+    );
+    let output = run_version(&agent, "1.0.0", Duration::from_secs(10)).unwrap();
+    let home = output
+        .lines()
+        .find_map(|line| line.strip_prefix("home="))
+        .expect("the executable names its home");
+    assert!(home.contains("probe-home-"), "{output}");
+    assert!(!Path::new(home).exists(), "{home} is removed");
 }

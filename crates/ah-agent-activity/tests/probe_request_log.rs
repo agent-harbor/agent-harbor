@@ -7,11 +7,12 @@
 //! logged after a mark has the first turn's text in its body.
 //!
 //! The lines below are what the real mock wrote on 2026-11-09 (claude 2.1.312
-//! wire, `POST /v1/messages`); the file tests use real files.
+//! wire, `POST /v1/messages`); the file tests use real files. The last test
+//! covers how the probe knows the mock is up before the agent starts.
 
 #![cfg(unix)]
 
-use ah_agent_activity::{RequestLog, log_bodies_mention};
+use ah_agent_activity::{RequestLog, ScenarioMock, log_bodies_mention};
 
 /// Two lines, as the real mock writes every request twice.
 const REAL: &str = r#"{"type":"request","timestamp":"2026-11-09T06:10:25.583232502+00:00","agent":"claude","version":"2.1.312","wire":"chat","request_id":"req-c7badea9","tools":[],"body":{"model":"m","max_tokens":10,"stream":false,"messages":[{"role":"user","content":"probe turn one"}]},"method":"POST","path":"/v1/messages","client_format":"Anthropic","scenario":"unknown","api_key":"default-session"}
@@ -90,4 +91,61 @@ fn every_needle_must_be_in_the_same_request() {
         &together,
         &["probe turn one", "probe turn two"]
     ));
+}
+
+/// Before the agent's first request the mock has written no log: such a log
+/// mentions nothing, which is the check's answer, not an error.
+#[test]
+fn a_log_not_written_yet_mentions_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = RequestLog::new(dir.path().join("requests.log"));
+    assert!(!log.mentions_since(0, &["probe turn one"]).unwrap());
+    assert!(!log.mentions_since(log.mark(), &["probe turn one"]).unwrap());
+}
+
+/// The mock is ready once its port answers `GET /health` with 200: the start
+/// returns then, with the port the probe points the agent at. Here a listener
+/// of the test's own answers for a stand-in that keeps running, so no real
+/// mock is needed.
+#[test]
+fn the_mock_is_ready_once_its_port_answers_health() {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let health = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        // The request's head, up to the blank line that ends it.
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 256];
+        while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+            let read = stream.read(&mut chunk).unwrap();
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&chunk[..read]);
+        }
+        stream.write_all(b"HTTP/1.0 200 OK\r\n\r\n").unwrap();
+        String::from_utf8_lossy(&request).into_owned()
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("mock");
+    std::fs::write(&binary, "#!/bin/sh\nexec sleep 60\n").unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mock = ScenarioMock::start(
+        &binary,
+        port,
+        &dir.path().join("scenario.yaml"),
+        "claude",
+        "2.1.312",
+        &dir.path().join("mock.log"),
+        None,
+    )
+    .expect("the mock is ready once /health answers 200");
+    assert_eq!(mock.port(), port);
+    let request = health.join().unwrap();
+    assert!(request.starts_with("GET /health "), "{request}");
+    drop(mock);
 }
