@@ -2817,11 +2817,12 @@ list`, `search`, `show` and `status` (its record counts, storage totals
     marker (and `history.sqlite`) does not copy again. Rows a process
     writes to the legacy tables (an older binary) after the marker are not
     copied; an update of a session already copied is not either (skip by
-    id).
-  - **The backup is removed once the copy verifies (issue #71, operator
-    decisions of 2026-12-11).** The backup is a complete copy of
-    `daemon.sqlite`, plaintext while the database is, and it used to outlive
-    both the migration and `ah server encrypt-database`.
+    id). A copy an older build recorded is the exception: it is taken over
+    once (issue #71, below).
+  - **The backup is removed once the copy verifies (issue #71).** The
+    backup is a complete copy of `daemon.sqlite`, plaintext while the
+    database is, and it used to outlive both the migration and
+    `ah server encrypt-database`.
     1. The backup is written readable by its owner only (`0600`, the copied
        `-wal` too). Every sandbox hides its four files by their exact names
        (`daemon.sqlite.pre-sds3.bak` and its `-wal`, `-shm` and `-journal`),
@@ -2836,11 +2837,12 @@ list`, `search`, `show` and `status` (its record counts, storage totals
        The marker records the result: `sds3 copy verified`, or
        `sds3 copy unverified: …` with what is missing.
        - Only a verified copy removes the backup and its sidecars
-         (`remove_pre_migration_backup`).
-       - Once a marker exists, nothing is copied again, whatever it records.
-         The store has served since, and the legacy tables keep every
-         record: a copy would bring back the sessions deleted since, and
-         take a new plaintext backup to do it.
+         (`remove_pre_migration_backup`), so the backup is never removed
+         while a record exists only in it.
+       - Once this build has recorded a copy, verified or not, nothing is
+         copied again: the store has served since, and a copy would take a
+         new plaintext backup. A copy an older build recorded is taken over
+         instead (step 4).
        - An unverified copy keeps the backup, and the check runs again once
          per process start, not on every open. What is missing does not
          arrive by itself, so the operator decides; the marker and the
@@ -2862,25 +2864,57 @@ list`, `search`, `show` and `status` (its record counts, storage totals
        - by the alias the chat-history sync writes in `daemon.sqlite`
          (`chat_session_aliases`) when it merges the record into another
          session and removes it;
-       - on a host an older build migrated (step 4), by a tombstone the first
-         check backfills (`backfill_session_tombstones`) for every
-         chat-session record that the legacy tables or the backup list and
-         `history.sqlite` lacks. That build's copy took every record over,
-         and its deletions recorded nothing, so such a record is taken as
-         deleted since; a record its copy missed is taken so as well.
-         Adapter conversations are not backfilled: nothing removes one from
-         `history.sqlite`.
-    4. **Hosts an older build migrated.** Such a host's marker reads
-       `sds3 copy complete` and vouches for a copy nothing checked.
+       - on a host an older build migrated (step 4), by a tombstone the
+         takeover backfills (`backfill_session_tombstones`) for each
+         chat-session record that the legacy tables or the backup list, that
+         `history.sqlite` lacks, and whose deletion `daemon.sqlite` records:
+         a row in `session_deletions` (which a single-user server writes in
+         the transaction that deletes the session, since migration
+         `20261205000300`) or in `direct_session_deletions` (a direct
+         session's deletion its origin has not acknowledged yet). That
+         build's deletions recorded nothing in `history.sqlite`, so only
+         such a row tells a deleted session from one its copy merely missed
+         (landing-mgr's ruling of 2026-12-11, on deleted sessions). A missing
+         `sessions` row does not count: a session is indexed without one. A
+         record with no deletion record is copied (step 4), so a session that
+         build deleted before `session_deletions` existed, or on a server
+         that does not write it, comes back. Adapter conversations are not
+         backfilled: nothing removes one from `history.sqlite`.
+    4. **Hosts an older build migrated** (landing-mgr's ruling of
+       2026-12-11: only sessions with a deletion record are taken as
+       deleted, the records that build's copy merely missed are copied, and
+       the backup is never removed while a record exists only in it). Such a
+       host's marker reads `sds3 copy complete` and vouches for a copy
+       nothing checked, which may have missed records.
        - When the daemon opens `daemon.sqlite` at start, it tightens the
          backup to `0600` (`tighten_pre_migration_backup`).
-       - The first history open then backfills the tombstones (step 3) and
-         checks the copy as in step 2, whether the legacy tables are still
+       - The first history open of each process start then takes the copy
+         over and checks it as in step 2, whether the legacy tables are still
          there or were dropped (when they were dropped, the backup is the
-         only other copy). It copies nothing. If the copy verifies, the open
-         removes the backup, logs the removal and records the copy as
-         verified, with no step left to the operator. If it does not, the
+         only other copy):
+         1. it backfills the tombstones of the recorded deletions (step 3);
+         2. it writes each record that only the backup still holds back into
+            the legacy tables of `daemon.sqlite`
+            (`restore_backup_only_records`): an adapter conversation, or a
+            chat-session record whose removal is not accounted for, that
+            neither `history.sqlite` nor the legacy tables hold. The row is
+            copied as stored, so nothing is decrypted there, and
+            `drop-legacy-history`, which the verified copy allows, drops it
+            again;
+         3. it copies every record of the legacy tables that
+            `history.sqlite` lacks and whose removal is not accounted for, as
+            the first copy does, and takes no new backup.
+       - If the copy verifies, the open removes the backup, logs the removal
+         and records the copy as verified, with no step left to the operator.
+         If it checks incomplete, the marker records it unverified, the
          backup is kept and the operator decides, as in step 2.
+       - If the takeover or the check fails (the backup cannot be read, a
+         record does not decrypt, a database error), the open keeps the older
+         build's marker and the backup, logs why, and the next start takes
+         the copy over again; step 5 refuses meanwhile. A record that never
+         decrypts leaves the host so until the operator acts: once written
+         back, it is in the legacy tables as well as in the backup, so
+         removing the backup alone does not end the retries.
     5. `ah server maintenance drop-legacy-history` refuses until the copy is
        verified (`migration_recorded_beside` holds only for a verified
        marker), and so does `ah server encrypt-database`, which removes the
