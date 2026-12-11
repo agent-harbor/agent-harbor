@@ -1,0 +1,69 @@
+#+TITLE: The voice capture fallback directory has a predictable name in the shared temp directory, so another user can create it first and turn the desktop's voice capture off
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 3a0f2ac34d (code reading; follow-up of the #571 fix, 89d7ff9c22 through 3a0f2ac34d)
+  :area: crates/ah-voice/src/voice_captures.rs (=VoiceCaptureStore::default_dir=, =ensure_private_dir=)
+  :kind: gap
+  :severity: low
+  :class: security
+  :source: review of the #571 fix (desktop voice recordings), 2026-12-11
+  :actor: another local OS user, on a host where the desktop runs without a cache directory
+  :END:
+
+* Observed
+
+  When =dirs::cache_dir()= returns =None=, =VoiceCaptureStore::default_dir=
+  falls back to =std::env::temp_dir().join("agent-harbor-voice-captures-<euid>")=
+  (=crates/ah-voice/src/voice_captures.rs:220-228@3a0f2ac34d=). For uid
+  1000 on Linux that is =/tmp/agent-harbor-voice-captures-1000=, a name any
+  local user can predict and create first.
+
+  =ensure_private_dir= then fails closed (lines 453-476). If the path is a
+  symlink, or a directory another user owns, =prepare= and every =write=
+  fail. The desktop reports an audio error on each hold-to-talk instead of
+  transcribing it. Nothing leaks, but another user can turn voice capture
+  off for the victim. That user can also make the failure persist, since
+  the name never changes.
+
+  On Linux, =cache_dir()= is =None= only when all of these hold:
+  - =XDG_CACHE_HOME= is unset or not absolute;
+  - =HOME= is unset or empty;
+  - the password database has no home directory for the user (for
+    example, an arbitrary uid in a container).
+
+  On macOS and Windows a cache directory always exists.
+
+* Expected
+
+  Another user cannot claim the fallback first. Options:
+  - use =$XDG_RUNTIME_DIR=, which the XDG Base Directory spec requires to
+    be owned by the user with mode 0700;
+  - create a fresh private directory with =mkdtemp(3)=. Its name is
+    unpredictable, but the next start cannot sweep it, so a clip whose
+    transcription failed stays until the temp directory is cleaned;
+  - keep the clip in memory only;
+  - turn capture off with an error that names the missing cache directory,
+    instead of a generic sweep failure.
+
+* Evidence
+
+  Found by reading the code at 3a0f2ac34d, while reviewing the #571 fix;
+  nothing was run. The behaviour when =cache_dir()= is =None= comes from
+  =dirs-sys= (=home_dir=: =$HOME=, then =getpwuid_r=; =cache_dir=: an
+  absolute =$XDG_CACHE_HOME=, then =<home>/.cache=). The fix's test
+  =voice_capture_store_refuses_a_directory_another_user_owns= pins the
+  fail-closed check this issue relies on.
+
+* Related
+
+  - issues/2026-12-11-recordings-an-older-desktop-build-wrote-to-the-tmp-agent-harbor-voice-captures-fallback-are-never-swept-or-tightened.org
+
+* Confirmation
+
+  Not yet confirmed. Reproduction: as user A, run
+  =mkdir /tmp/agent-harbor-voice-captures-<uid of B>=. Start the desktop as
+  user B with =HOME= unset and no password-database home directory. Every
+  hold-to-talk reports "belongs to uid <A>, not to this user".

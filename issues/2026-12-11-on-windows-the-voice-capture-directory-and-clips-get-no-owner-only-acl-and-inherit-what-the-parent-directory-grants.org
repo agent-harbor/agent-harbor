@@ -1,0 +1,64 @@
+#+TITLE: On Windows the voice capture directory and clips get no owner-only ACL and inherit what the parent directory grants
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 3a0f2ac34d (code reading; follow-up of the #571 fix, 89d7ff9c22 through 3a0f2ac34d)
+  :area: crates/ah-voice/src/voice_captures.rs (=create_owner_only_dir=, =create_owner_only_dir_all=, =open_new_owner_only=, =create_private_file=, =ensure_private_dir=)
+  :kind: gap
+  :severity: low
+  :class: security
+  :source: review of the #571 fix (desktop voice recordings), 2026-12-11
+  :actor: another local user of a Windows host whose cache directory, or a relocated one, grants them access
+  :END:
+
+* Observed
+
+  The unix protections are all =#[cfg(unix)]= only
+  (=crates/ah-voice/src/voice_captures.rs@3a0f2ac34d=):
+  - the 0700 directory mode (lines 507-525);
+  - the 0600 clip mode with =O_NOFOLLOW= (lines 535-539);
+  - the =fchmod= before the first write (line 497);
+  - the ownership check and the startup tightening (lines 465-484).
+
+  On Windows the directory is created with =CreateDirectoryW= and each
+  clip with =CreateFileW=, both without a security descriptor, so each
+  inherits the ACL of its parent. Under the default
+  =%LOCALAPPDATA%\agent-harbor\voice-captures=, the profile's ACL gives
+  access only to the user, =SYSTEM= and =Administrators=, so the clips are
+  private. Nothing checks or enforces that, though. Put the profile or the
+  cache directory somewhere with broader ACLs, such as a redirected
+  =AppData= folder or a shared drive, and the clips are open to whoever
+  that ACL admits. The startup pass reports nothing to tighten on Windows.
+  The fallback's comment ("The Windows temp directory is already
+  per-user", line 595) relies on the same inheritance.
+
+* Expected
+
+  A Windows counterpart of the unix contract:
+  - create the directory with an explicit protected DACL: full control
+    for the user's SID and =SYSTEM=, with parent inheritance cut off
+    (=CreateDirectoryW= with a =SECURITY_ATTRIBUTES=, or =SetSecurityInfo=
+    with =PROTECTED_DACL_SECURITY_INFORMATION=);
+  - at startup, check the existing directory's owner and DACL and reset
+    them;
+  - give each clip only the inherited owner-only ACEs.
+
+  Test on a Windows runner: read the DACL back with =GetNamedSecurityInfoW=
+  and assert that it names only the user and =SYSTEM=.
+
+* Evidence
+
+  Read at 3a0f2ac34d, while reviewing the #571 fix. Nothing was built or
+  run on Windows, because the review container is Linux. The fix asked for
+  "owner-only ACLs on Windows as far as testable", and nothing here could
+  test them. =cargo clippy -p ah-voice --all-targets -- -D warnings= has not
+  run for a Windows target either.
+
+* Confirmation
+
+  Not yet confirmed. Check on a Windows host: hold-to-talk with
+  =--voice-save-audio=, then =icacls %LOCALAPPDATA%\agent-harbor\voice-captures=
+  and =icacls= on a clip show the entries inherited from the profile, with
+  no protected DACL.

@@ -1,101 +1,102 @@
-#+TITLE: The desktop keeps every hold-to-talk recording in its cache by default, forever and with default file modes, and never lists it as a retained artifact the user can delete
+#+TITLE: The desktop never lists a kept hold-to-talk recording as a retained artifact the user can delete, and forgets the kept always-on ones at the next start
 
 * Issue
   :PROPERTIES:
   :status: provisional
   :recorded: 2026-12-11
-  :observed_in: agent-harbor @ b7b7b366b
-  :area: crates/ah-background/src/audio.rs (=VoiceDesktopConfig::default=, the hold-to-talk worker, the always-on listener, =write_capture_file=, =audio_capture_dir=); crates/ah-background/src/view_model.rs (=desktop_capture_artifacts=)
-  :spec: specs/Voice-Channel.md § WebUI And Desktop Voice Surfaces ("Desktop surfaces must disclose"); specs/Voice-Activation.md § Always-On Listening, § Configuration (=save_audio=)
+  :observed_in: agent-harbor @ b7b7b366b; narrowed at 3a0f2ac34d
+  :area: crates/ah-background/src/view_model.rs (=desktop_capture_artifacts=, =apply_audio_entry_event=); crates/ah-background/src/audio.rs (the hold-to-talk worker, the always-on listener)
+  :spec: specs/Voice-Channel.md § WebUI And Desktop Voice Surfaces ("Desktop surfaces must disclose"); specs/Voice-Activation.md § Always-On Listening, § Desktop recordings on disk
   :kind: divergence
-  :severity: medium
+  :severity: low
   :class: security
   :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
   :END:
 
+* Narrowed
+
+  The record first also covered how the clips were stored: kept by default,
+  kept forever, at 0644 in a 0755 directory. The #571 fix
+  (89d7ff9c22 through 3a0f2ac34d) fixes that part with
+  =ah_voice::VoiceCaptureStore=:
+  - the directory is created 0700 and the clips 0600, whatever the umask;
+  - existing directories and clips are tightened at startup;
+  - a clip is deleted once it is transcribed, unless =--voice-save-audio=
+    keeps it for =--voice-keep-audio-days= (30 by default);
+  - a clip whose transcription failed is kept for 24 hours;
+  - the clips found on the first start after upgrading are kept for the
+    keep window, then deleted.
+
+  =specs/Voice-Activation.md= § Desktop recordings on disk describes this.
+  Only the disclosure part remains. The severity drops from medium because
+  other users can no longer read the kept clips.
+
 * Observed
 
-  The desktop's audio entry writes each capture to
-  =dirs::cache_dir()/agent-harbor/voice-captures/<kind>-<pid>-<ms>.wav=
-  (=write_capture_file=, =audio_capture_dir=, =audio.rs:857-873@b7b7b366b=),
-  with =fs::create_dir_all= and =fs::write=: no mode is set, so the
-  directory and files take the process umask (0755 and 0644 under the common
-  022). =save_audio= defaults to =true= (=audio.rs:57-71=) and can be changed
-  only through =AH_BACKGROUND_VOICE_SAVE_AUDIO= (=audio.rs:110-112=).
+  At 3a0f2ac34d, the desktop keeps a clip in three cases: transcribed with
+  =--voice-save-audio= on, a failed transcription (24 hours), and a clip
+  from before the upgrade (the grace period). None of them is fully
+  disclosed:
 
-  - *Hold-to-talk.* After a transcript, the file is removed only when
-    =save_audio= is off (=audio.rs:696-703=); a failed transcription keeps it
-    "so the failure can be retried" (=audio.rs:711-715=). The worker sends a
-    =Transcript= event, never a =Sent= one.
-  - *Always-on.* An utterance that was sent is kept when =save_audio= is on
-    (=audio.rs:784-788=), and announced with =Sent { wav_path }=.
-  - *The disclosure.* The launcher lists retained captures from
-    =AudioEntryEvent::Sent= only (=view_model.rs:1726-1743=), in an in-memory
-    list that starts empty at each launch (=view_model.rs:1233=). So a kept
-    hold-to-talk recording is never listed and has no delete control, and an
-    always-on one drops out of the list at the next start while its file
-    stays.
-
-  Nothing deletes =voice-captures= later: =rg -n 'voice-captures|audio_capture_dir'
-  crates= finds only these two functions. With the defaults, every dictated
-  hold-to-talk clip accumulates there for good. On a Linux host whose home and
-  cache directories other users can traverse, they can read them.
+  - *Hold-to-talk.* The worker sends a =Transcript= event and never a
+    =Sent= event (=crates/ah-background/src/audio.rs:888@3a0f2ac34d=), so a
+    kept hold-to-talk clip is never listed and has no delete control.
+  - *Always-on.* A kept utterance is announced with =Sent { wav_path }=
+    (=audio.rs:976-977@3a0f2ac34d=), and the launcher lists it with a delete
+    control (=crates/ah-background/src/view_model.rs:1726-1745@3a0f2ac34d=).
+    That list lives in memory and starts empty at each launch
+    (=view_model.rs:1233=), so the clip drops out of it at the next start
+    while its file stays until the sweep deletes it.
+  - Clips kept after a failed transcription, and clips kept for the
+    upgrade grace period, are never listed.
 
 * Expected
 
-  =specs/Voice-Channel.md:821-831@b7b7b366b=: "Desktop surfaces must disclose:
-  … Recent capture events and retained artifacts, with delete controls
-  governed by the artifact-retention policy."
+  =specs/Voice-Channel.md:821-831@b7b7b366b=: "Desktop surfaces must
+  disclose: … Recent capture events and retained artifacts, with delete
+  controls governed by the artifact-retention policy."
 
-  =specs/Voice-Activation.md:94-97@b7b7b366b=: "Every origin uses the same
-  ASR/TTS backends and artifact-retention policy". No spec defines that
-  policy for the desktop; the one the project applies to kept voice audio
-  elsewhere is =specs/Voice-Transcription.md:349-351,361@b7b7b366b=: kept audio
-  lives in a directory of mode 0700 with files 0600, and "Records older than
-  =retention_days= (default 30) are deleted at the next start"; rough notes
-  follow the same modes and retention.
-
-  Proposed: every capture the desktop keeps is listed as a retained artifact
-  with its delete control, including after a restart (read from the
-  directory); the directory and files are created 0700 and 0600; and kept
-  captures expire under a stated retention, or are not kept by default.
+  Proposed:
+  - list every clip the store keeps, read from the capture directory
+    (=VoiceCaptureStore::dir=) at each start and after each sweep, each
+    with its delete control and the time it expires;
+  - delete through a store method that applies the same path checks as
+    =VoiceCaptureStore::finish=.
 
 * Evidence
 
-  Found by reading code at b7b7b366b; nothing was built or run.
+  Found by reading code at b7b7b366b, and narrowed by reading it again at
+  3a0f2ac34d; nothing was built or run for the part that remains.
 
-  - Code read: =audio.rs:40-120=, =640-800=, =850-875=;
-    =view_model.rs:695-745=, =1220-1240=, =1700-1860=; =lib.rs:1210-1225= (the
-    delete control) and =1665-1775= (the list shown).
-  - =rg -n 'set_permissions|PermissionsExt|mode\(0o' crates/ah-background/src/audio.rs=
-    finds nothing.
-  - Searched =issues/= and the audit claim ledger for =voice-captures=,
-    =save_audio= and retention: the only record that names =save_audio= is the
-    =[voice.desktop]= configuration one below, about where the value is read.
-  - Inferred from code, not measured; whether other users can read the files
-    depends on the home and cache directory modes of the host.
+  - Code read: =view_model.rs:695-745=, =1220-1240=, =1700-1860=, and
+    =lib.rs:1210-1225= (the delete control) and =1665-1775= (the list
+    shown), at b7b7b366b; =audio.rs:860-990= and =view_model.rs:1694-1745=
+    at 3a0f2ac34d.
+  - At 3a0f2ac34d, the only consumer of the retained-artifact list is the
+    =Sent= event; nothing reads the capture directory into it.
 
 * Related
 
   - issues/2026-11-03-voice-channel-names-voice-desktop-always-on-keys-the-background-process-never-reads-and-the-leader-is-never-read-from-config.org
-    (=save_audio= is read only from the environment)
+    (the voice settings are read from flags and the environment, not from
+    =[voice.desktop]=)
   - issues/2026-12-10-the-launcher-hands-an-always-on-wake-to-a-cli-path-that-creates-a-task-with-no-read-back.org
 
 * Confirmation
 
   Not yet confirmed.
 
-  Reproduction: with the default settings, use the launcher's hold-to-talk
-  three times and restart the launcher: three =hold-to-talk-*.wav= files are
-  in =~/.cache/agent-harbor/voice-captures/= (Linux) with mode 0644 under
-  umask 022, and the launcher's retained-artifacts list is empty.
+  Reproduction: start the launcher with =--voice-save-audio=, use
+  hold-to-talk three times, and restart the launcher. Three
+  =hold-to-talk-*.wav= files (mode 0600) are in
+  =~/.cache/agent-harbor/voice-captures/= on Linux, and the launcher's
+  retained-artifacts list is empty.
 
-  Test idea: in =crates/ah-background=, drive the hold-to-talk worker with a
-  fake capture and runner (as the existing worker tests do) and assert that a
-  kept clip is announced as a retained artifact and created 0600 in a 0700
-  directory; and a view-model test that a restart lists the clips still on
+  Test idea: in =crates/ah-background=, drive the hold-to-talk worker with
+  a fake capture and runner (as the existing worker tests do), with
+  =save_audio= on. Assert that the kept clip is announced as a retained
+  artifact. Add a view-model test that a restart lists the clips still on
   disk.
 
-  Control: with =AH_BACKGROUND_VOICE_SAVE_AUDIO= off, the worker removes the
-  clip after its transcript today, so the deletion path the fix would reuse
-  works.
+  Control: with =--voice-save-audio= off (the default), the worker deletes
+  the clip after its transcript, so nothing is kept to list.

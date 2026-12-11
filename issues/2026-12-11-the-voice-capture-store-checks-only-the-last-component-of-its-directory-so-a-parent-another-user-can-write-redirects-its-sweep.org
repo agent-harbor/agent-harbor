@@ -1,0 +1,90 @@
+#+TITLE: The voice capture store checks only the last component of its directory path, so another user who can write a parent directory can redirect the sweep's deletes and chmods
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 3a0f2ac34d (code reading; follow-up of the #571 fix, 89d7ff9c22 through 3a0f2ac34d)
+  :area: crates/ah-voice/src/voice_captures.rs (=VoiceCaptureStore::ensure_private_dir=, =sweep_at=, =write=, =finish=)
+  :kind: gap
+  :severity: low
+  :class: security
+  :source: review of the #571 fix (desktop voice recordings), 2026-12-11
+  :actor: another local OS user who can write a directory above the capture directory that has no sticky bit
+  :END:
+
+* Observed
+
+  =ensure_private_dir= (=crates/ah-voice/src/voice_captures.rs:440-486@3a0f2ac34d=)
+  checks the capture directory with =fs::symlink_metadata(&self.dir)=
+  (line 453). It refuses the directory when it is a symlink or belongs to
+  another user, and tightens it to 0700. Every later operation names its
+  target by a full path again, so the kernel re-resolves every parent
+  component and follows symlinks in them:
+
+  - the sweep lists =fs::read_dir(&self.dir)= (line 274), then calls
+    =symlink_metadata=, =remove_file= and =set_permissions= on
+    =self.dir.join(name)= (lines 285, 309, 318);
+  - =write= creates =self.dir.join(..)= (lines 345-346), and =finish=
+    removes a clip by its path.
+
+  =O_NOFOLLOW= and =symlink_metadata= cover only the last component.
+  Suppose a directory above the capture directory is writable by another
+  user and has no sticky bit. That user can rename it away and put a symlink
+  in its place, either between the check and the operations, or ahead of
+  the check when the target already holds a =voice-captures= directory the
+  victim owns. The sweep then runs as the victim in a directory of the
+  attacker's choice:
+
+  - it deletes the regular =*.wav= files there that are older than the
+    retention window (24 hours by default);
+  - it chmods the victim's other files there to 0600;
+  - =ensure_private_dir= can chmod a victim-owned =voice-captures=
+    directory elsewhere to 0700 (line 479).
+
+  The default locations are not exposed. =~/.cache= and =~/Library/Caches=
+  belong to the user, and the fallback's parent is =/tmp=, which is sticky.
+  A parent is writable by others only through configuration, for example
+  =XDG_CACHE_HOME= or =HOME= pointing into a shared directory.
+
+* Expected
+
+  Open the capture directory once and work relative to that descriptor:
+
+  - on Linux, open it with =openat2(2)= and =RESOLVE_NO_SYMLINKS=, or walk
+    the path one component at a time with =O_DIRECTORY | O_NOFOLLOW=;
+  - =fstat= and =fchmod= that descriptor;
+  - handle the entries with =fstatat(AT_SYMLINK_NOFOLLOW)=, =unlinkat=,
+    and =openat(O_NOFOLLOW)= followed by =fchmod= (the =rustix= and
+    =cap-std= crates provide these).
+
+  A simpler fix is to refuse a capture directory when any ancestor can be
+  written by another user and is not sticky.
+
+* Evidence
+
+  Found by reading the code at 3a0f2ac34d, while reviewing the #571 fix;
+  nothing was run. The fix's test
+  =voice_capture_sweep_does_not_follow_symlinks_in_the_directory= covers
+  symlinks inside the directory, not above it.
+
+* Related
+
+  - issues/2026-12-11-recordings-an-older-desktop-build-wrote-to-the-tmp-agent-harbor-voice-captures-fallback-are-never-swept-or-tightened.org
+  - issues/2026-12-10-a-capture-directory-under-a-tmp-agent-harbor-another-user-created-hands-that-user-the-agents-plaintext-requests-and-token.org
+    (the same class of weakness in the llm-api-proxy capture directories)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea (unix, every directory owned by the test user):
+  1. Build a store under =<tmp>/shared/cache= and run =prepare=.
+  2. Replace =<tmp>/shared/cache= with a symlink to =<tmp>/victim=, which
+     holds an old =x.wav= and a =voice-captures= directory.
+  3. Run =sweep_at(now + retention window)=.
+  4. Assert that nothing outside the original directory was deleted or
+     chmodded.
+
+  The test demonstrates the weakness, so it stays a patch in this issue
+  until the fix lands.

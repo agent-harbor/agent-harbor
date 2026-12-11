@@ -1,0 +1,69 @@
+#+TITLE: Recordings an older desktop build wrote to the /tmp/agent-harbor/voice-captures fallback are never swept or tightened
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 3a0f2ac34d (code reading; follow-up of the #571 fix, 89d7ff9c22 through 3a0f2ac34d)
+  :area: crates/ah-voice/src/voice_captures.rs (=VoiceCaptureStore::default_dir=, =prepare=); crates/ah-background/src/audio.rs (the startup sweep)
+  :kind: gap
+  :severity: low
+  :class: security
+  :source: review of the #571 fix (desktop voice recordings), 2026-12-11
+  :actor: another local OS user on a multi-user Linux host with a shared /tmp
+  :END:
+
+* Observed
+
+  Before the #571 fix, the desktop wrote clips to
+  =dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("agent-harbor").join("voice-captures")=
+  (=crates/ah-background/src/audio.rs:857-873@00705f5201=) with
+  =fs::create_dir_all= and =fs::write=. Under the common umask 022 that
+  gives a 0755 directory and 0644 files, and =save_audio= kept them forever
+  by default. On a host without a cache directory, the path is
+  =/tmp/agent-harbor/voice-captures=, which every local user can read.
+
+  The fixed store falls back to a different path,
+  =/tmp/agent-harbor-voice-captures-<euid>=
+  (=crates/ah-voice/src/voice_captures.rs:220-228@3a0f2ac34d=). The startup
+  pass sweeps and tightens only that directory, so clips in the old location
+  stay world-readable until =/tmp= is cleaned. The upgrade grace
+  (=VOICE_CAPTURE_FIRST_SWEEP_MARKER=) handles the cache-directory location
+  correctly, because that path did not change.
+
+* Expected
+
+  When the store falls back to the temp directory, its startup pass also
+  checks the old =<temp>/agent-harbor/voice-captures=:
+  - if it and =<temp>/agent-harbor= are real directories owned by this
+    user, tighten them and their clips as the store does its own, and
+    delete the clips under the same policy (or move them into the store);
+  - if another user owns either one, leave it alone and report it.
+    =/tmp/agent-harbor= is a shared, predictable name (see the related
+    llm-api-proxy issue).
+
+  The cleanup must use descriptor-relative operations, as the
+  parent-symlink issue below asks, because =/tmp/agent-harbor= may be
+  writable by others.
+
+* Evidence
+
+  Found by reading the code at 3a0f2ac34d (and the pre-fix code at
+  00705f5201) while reviewing the #571 fix; nothing was run. The case is
+  narrow: it needs a host where the old build had no cache directory (see
+  the predictable-fallback issue for when =dirs::cache_dir()= is =None=).
+
+* Related
+
+  - issues/2026-12-11-the-voice-capture-store-checks-only-the-last-component-of-its-directory-so-a-parent-another-user-can-write-redirects-its-sweep.org
+  - issues/2026-12-11-the-voice-capture-fallback-directory-has-a-predictable-name-in-the-shared-temp-directory-so-another-user-can-turn-capture-off.org
+  - issues/2026-12-10-a-capture-directory-under-a-tmp-agent-harbor-another-user-created-hands-that-user-the-agents-plaintext-requests-and-token.org
+
+* Confirmation
+
+  Not yet confirmed. Reproduction:
+  1. On a host whose desktop user has no cache directory, record with the
+     build at 00705f5201.
+  2. Upgrade and start the fixed build.
+  3. =ls -l /tmp/agent-harbor/voice-captures= still lists the old clips at
+     0644.
