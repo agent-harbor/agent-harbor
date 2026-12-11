@@ -65,6 +65,11 @@
     - [ ] The answers arrive at once (=startBattle=), so a side cannot end while the other still writes and a cancel ends both; per-side streaming waits on the battle API.
     - [ ] A vote the services reject leaves the battle revealed with no models named (=onVote= has no rejection branch); the review of 582452e68c noted it beside this milestone, outside its scope.
     - [ ] Not run here: =arena-leaderboard-parity.test.tsx= (its imports load an =ah-recording:= fixture and =ah= is not on PATH), the Storybook captures of =pages-arena--side-failed= and =--cancelled= and the WebUI Playwright suites (fleet host).
+    - [ ] Proposed decisions, for the plan's owner (recorded 2026-12-11; not settled in the specs):
+      - Battle time-out: ten minutes, as built; ArenaMode.md names the length.
+      - Cancel: reaches the server, so a cancelled battle is never ranked or billed further.
+      - After an ended battle: New battle is the primary action and Retry the secondary, as built (the same primary as after a reveal).
+      - A vote the services reject: the vote buttons stay, with an inline error announced as an alert and focus kept on the pressed button, so the vote can be cast again.
 
 ** WBG-M2: An expanded group's members are windowed
    :PROPERTIES:
@@ -161,6 +166,10 @@
 *** Outstanding Tasks
     - [ ] Build the row with the attribution above, and its story (feedback.md section 9).
     - [ ] Not started in the 2026-12-10 run, blocked on three gaps: the task page does not know the signed-in account (WBG-M6's =self= and =owner= gap), so "You" cannot be decided; the REST client's =FeedbackResponseItem= carries no =respondedBy=; and FB-20 does not say how the answer's copy in the session's own events is told apart from the answered row, so "one row per answer" has no rule to dedupe by (spec and API decisions).
+    - [ ] Proposed decisions, for the plan's owner (recorded 2026-12-11; not settled in the specs):
+      - The viewer: the task page takes the signed-in account from the platform context (=/api/v1/user/me=), the same source WBG-M6's =self= needs.
+      - =FeedbackResponseItem= gains =respondedBy= (the account id and its display name).
+      - One row per answer: the answer's copy in the session's events carries the request id, and the answered request's row is the one shown; the copy is folded into it.
 
 ** WBG-M5: The cloud-coding wrapper never fetches tsx at run time
    :PROPERTIES:
@@ -241,6 +250,9 @@
     - [ ] No page passes =self= or =owner= to =ActivityFeed= yet: the WebUI's session data carries no owner account id and the task page does not hand the feed the signed-in account. Until it does, every =user_input= with an account id is an =operator= row and an unattributed one is =self= only in a session whose inputs carry no account id. Wiring both needs the session's owner in the REST session model (a spec and API decision).
     - [ ] Not run here (=ah= not on PATH): =gui-styles.test.ts= and =pipe-bytes.test.tsx= (their imports load an =ah-recording:= fixture), and the recorded fixtures' stories.
     - [ ] The fifth review (5e2c483d3c): a =session_resumed= =participant_id= is keyed as an account id (=id:=), so a hub that puts a display name there gives that person a second colour beside their name-only =user_input= rows (=name:=). The event names the field an id; whether the feed should match it against names is not settled (an API decision, with =hasOtherHuman= above).
+    - [ ] Proposed decisions, for the plan's owner (recorded 2026-12-11; not settled in the specs):
+      - A =session_resumed= =participant_id= is matched as an account id only. A hub that puts a display name there is fixed at the hub, not by matching names in the feed.
+      - The session's owner account id joins the REST session model, so the task page can pass =owner= and =self= to the feed.
 
 ** WBG-M7: Rows after a pending fork keep readable text
    :PROPERTIES:
@@ -340,6 +352,13 @@
     - [ ] The first deliverable waits on the sign-out: =switchAccount= ends the session through the hub's =POST /api/v1/auth/webui/sign-out= (=lib/webui-session.ts=), which counts a 401 as signed out, and the platform API has no sign-out route. A hosted deployment may answer 401 there and keep the platform session, so "Sign in as" would reach the sign-in page still signed in. Which route ends a hosted session is a spec decision; everything else in the deliverable is done.
     - [ ] Decide: AUTH-47 asks for a "Sign in" link on a used invitation; signed in as the invited account, the page shows "Go to dashboard" instead, which the spec does not cover (an AUTH-47 amendment would settle it). The read time-out (15 s) is this side's choice too. The page also reads =/api/v1/user/me= itself, though =PlatformContext= has read it already; the VM takes it through its services so a story can choose the account.
     - [ ] Not run here: =stories/__tests__/auth-stories.test.tsx= fails to load in this container (=ah-recording:codex_all_events= needs =ah=), on c7f30c7de2 too. A temporary copy that stubs =stand-ins/index= ran the invite stories, 8/8 on the tree of b190c9dede, 9/9 on ebb8aa8067, 11/11 on 3c49d293f4 and 11/11 on fe5f7df76a (AlreadyUsed's play waits for its "Sign in" link, since the used message also reaches the status region; on ea94eb2162 it found the text twice); it is not committed. The Storybook capture of =pages-auth-inviteaccept--another-account= runs on the fleet host.
+    - [ ] Proposed decisions, for the plan's owner (recorded 2026-12-11; not settled in the specs):
+      - A used invitation (AUTH-47): "Sign in", as the spec asks, for every viewer. The page shows "Go to dashboard" to the invited account; that branch goes once this is accepted.
+      - Ending a hosted session: a platform sign-out route that ends the platform session. On a hosted deployment only a 2xx from it counts as signed out, not a 401.
+      - A refusal because of the account: a 403 whose body names the invited email, which the page shows as the another-account state.
+      - The inviter: an optional =inviterName= in =InvitationDetailsResponse=, as the WebUI reads it.
+      - The read time-out: 15 s, then the generic copy with Accept, as built.
+      - The used invitation's announcement: one status region. =SignInMessage= gains a role-less form, so the notice is not announced a second time.
 
 ** WBG-M9: The leaderboard sorts, filters by task type, and tells a failed read from an empty one
    :PROPERTIES:
@@ -387,6 +406,9 @@
     - [ ] Not run here (fleet host): the Storybook captures of =pages-leaderboard--loading=, =--error=, =--sorted-by-win-rate=, =--research-leaderboard= and the WebUI Playwright suites.
     - [ ] The fifth review: a read that never answers keeps Retry at "Retrying…" until the filter changes; ARENA-29 sets no timeout for a read (a spec decision). The focus target after a successful Retry, the page heading, is also not named by the spec.
     - [ ] A return to a filter whose newest read failed reads again and shows "Retrying…" without a click; the banner and the stale caption both name the last read's time.
+    - [ ] Proposed decisions, for the plan's owner (recorded 2026-12-11; not settled in the specs):
+      - A read that never answers: it times out after 30 s and shows the error banner with Retry, so "Retrying…" cannot stay up indefinitely.
+      - Focus after a successful Retry: the page heading, as built (the banner and its button are gone).
 
 ** WBG-M10: A raw-LLM reference fixture whose Turn tab has content
    :PROPERTIES:
@@ -467,6 +489,9 @@
     - [ ] The crowded rule reads the left sidebar's width as drawn, so a wide left sidebar collapses the right one on a narrowing above 1015 px; TDP-18 names the even split but not whether a dragged left sidebar moves the threshold (a spec decision). A drag of either sidebar ends the rule for the shell's lifetime, as it ends the even split.
     - [ ] The rule holds for every resizable shell (the home and browse pages too, TDP-3): Storybook captures at a canvas under 1015 px show the right sidebar collapsed.
     - [ ] Not run here: the Storybook captures of the task page at 900 px and the WebUI Playwright suites (fleet host); and, of the files that render the shell, =task-details-fork=, =task-details-per-session-viewers=, =task-details-questions=, =task-details-reframed-question=, =task-details-reframed-terminal-keys=, =task-details-top-bar= and =stand-ins/task-details= (their imports load an =ah-recording:= fixture and =ah= is not on PATH). =SessionCard.money-forms= "no other module imports them" fails on origin/agents as here (a doc comment in =TaskHealthChips.tsx=, 9377790d5f, names =StatusRowChips=).
+    - [ ] Proposed decisions, for the plan's owner (recorded 2026-12-11; not settled in the specs):
+      - TDP-18 against TDP-AREQ10: TDP-AREQ10 wins. The right sidebar never covers the terminal; below the crowded width it collapses, as built. TDP-18's overlay sentence is withdrawn.
+      - The threshold follows the left sidebar's width as drawn, and a drag of either sidebar ends the rule for the shell's lifetime, as built.
 
 ** WBG-M13: A queued instruction can be sent with the pointer while the agent works
    :PROPERTIES:
@@ -555,6 +580,9 @@
     - [ ] Choosing the selected workspace in the popup while on another workspace's page does nothing (it is already selected); whether it should open the selected workspace's index page is not settled by WSIX-AREQ8 (a spec decision).
     - [ ] Not run here: =app-shell-layout.test.tsx=, =app-shell-rings.test.tsx= and =shell-top-bar-stories.test.tsx= (their imports load an =ah-recording:= fixture and =ah= is not on PATH), the Storybook captures and the WebUI Playwright suites (fleet host).
     - [ ] The fifth review: the live switcher services (=lib/workspace-switcher-live.ts=) list no workspaces, so in the live app the crumb names the page's workspace by its id (and initials from it), not its name. Naming it needs a workspace read the live services do not have yet.
+    - [ ] Proposed decisions, for the plan's owner (recorded 2026-12-11; not settled in the specs):
+      - No raw ids in the breadcrumb: until the workspace's name is read, the crumb shows a neutral placeholder (a skeleton, or "Workspace"), never the id or initials made from it.
+      - Choosing the selected workspace in the popup while on another workspace's page opens the selected workspace's index page (the least surprising result of a choice).
 
 ** WBG-M15: The status bar holds no page chip but the inbox strip
    :PROPERTIES:
@@ -578,3 +606,7 @@
 *** Outstanding Tasks
     - [ ] Write the test above first; it fails on today's page, which portals the handle chip, the upgrade badges and the selects.
     - [ ] Not started in the 2026-12-10 run. STAT-3 and TDP-AREQ21 move the sessions to the progress popup (TDP-AREQ19), whose rows navigate between the task's sessions, but say nothing of the Fork select (the diff of the session or of one of its forks), which has no other place on the page; and the session select focuses a session in place where the popup's rows navigate. Where the Fork select goes is a spec decision. The upgrade badges are also the agent-upgrades lanes' work on the same page.
+    - [ ] Proposed decisions, for the plan's owner (recorded 2026-12-11; not settled in the specs):
+      - The Fork select moves to the toolbar of the diff it chooses (it selects what the diff shows, not which session is focused); the session select's job goes to the progress popup's rows (TDP-AREQ19).
+      - The upgrade badges leave the status bar in the agent-upgrades lanes' change, not here.
+
