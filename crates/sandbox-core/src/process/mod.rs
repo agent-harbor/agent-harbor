@@ -46,7 +46,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::process::CommandExt;
-use std::process::{Command as StdCommand, Stdio};
+use std::process::Stdio;
 use tokio::process::Command as TokioCommand;
 use tracing::{debug, error, info, warn};
 
@@ -60,6 +60,14 @@ pub mod dns_filter;
 /// Regression tests for the resolver's confinement and the helper lookup.
 #[cfg(test)]
 mod dns_hardening_tests;
+/// Regression tests for `newuidmap`/`newgidmap`, which the launcher ran by
+/// bare name (audit #474).
+#[cfg(test)]
+mod id_map_hardening_tests;
+/// `newuidmap` and `newgidmap`, resolved before the fork through
+/// root-controlled entries and executed by absolute path with a fixed
+/// environment.
+mod id_map_helpers;
 /// `ip`, `nft` and `slirp4netns`, found only through root-controlled entries
 /// and executed by absolute path with a fixed environment.
 mod network_helpers;
@@ -281,7 +289,7 @@ pub(crate) struct LaunchedSandbox {
 ///
 /// Format in those files: `username:start:count` or `uid:start:count`
 /// Example: `alice:100000:65536` means user "alice" can use UIDs 100000-165535
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct SubordinateRange {
     /// Starting UID/GID in the subordinate range
     start: u32,
@@ -2003,14 +2011,41 @@ impl ProcessManager {
         // reached through root-controlled entries only, never to a program
         // the sandboxed agent could have planted on `PATH`
         // (see [`network_helpers`]).
+        let launcher_path = std::env::var_os("PATH");
         let has_net_ns = self.namespace_config.as_ref().map(|c| c.net_ns).unwrap_or(false);
         prepared.network_helpers = network_helpers::resolve_for_launch(
             has_net_ns,
             has_net_ns && self.config.allow_internet,
-            &network_helpers::HelperSearch::for_launcher(std::env::var_os("PATH").as_deref()),
+            &network_helpers::HelperSearch::for_launcher(launcher_path.as_deref()),
         )?;
         // The parent runs slirp4netns itself; `prepared` goes to the helper.
         let slirp4netns = prepared.network_helpers.slirp4netns.clone();
+
+        // Capture the caller's identity before forking (needed for the
+        // mappings in the parent and, inside the user namespace where
+        // getuid() reports the inside-ns id, for the children).
+        let host = HostIdentity::current();
+        let (uid, gid) = (host.uid, host.gid);
+        // A user namespace without a map of its own is mapped onto the
+        // caller's subordinate ranges through newuidmap/newgidmap, which the
+        // parent runs after the fork, on the host and outside the sandbox
+        // (audit #474). Decided here, once: both helpers are resolved through
+        // root-controlled entries only and later executed by absolute path,
+        // with a fixed environment, never looked up by name on a `PATH` the
+        // agent could have planted them on. A launch whose helpers exist only
+        // where something else controls them fails here, closed
+        // (see [`id_map_helpers`]).
+        let id_map = match self.namespace_config.as_ref() {
+            Some(ns) if ns.user_ns && ns.uid_map.is_none() && ns.gid_map.is_none() => {
+                let username = host.user.as_deref().unwrap_or("nobody");
+                id_map_helpers::plan(
+                    parse_subordinate_ids("/etc/subuid", username, uid),
+                    parse_subordinate_ids("/etc/subgid", username, gid),
+                    &network_helpers::HelperSearch::for_setuid_helpers(launcher_path.as_deref()),
+                )?
+            }
+            _ => None,
+        };
 
         // Create pipes for parent-child synchronization
         // child_to_parent: child signals when unshare() is complete
@@ -2024,11 +2059,6 @@ impl ProcessManager {
         let (parent_to_child_read, parent_to_child_write) = pipe2(OFlag::O_CLOEXEC)
             .map_err(|e| Error::Execution(format!("Failed to create parent->child pipe: {}", e)))?;
 
-        // Capture the caller's identity before forking (needed for the
-        // mappings in the parent and, inside the user namespace where
-        // getuid() reports the inside-ns id, for the children).
-        let host = HostIdentity::current();
-        let (uid, gid) = (host.uid, host.gid);
         // Our own PID, for the parent-death race check in the first child.
         let supervisor_pid = nix::unistd::getpid();
         // The supervisor's working directory, by path, for a launch that
@@ -2232,7 +2262,7 @@ impl ProcessManager {
                             ns_config,
                             uid,
                             gid,
-                            host.user.as_deref(),
+                            id_map.as_ref(),
                         ) {
                             Ok(has_uid_1) => has_uid_1,
                             Err(e) => {
@@ -2397,18 +2427,21 @@ impl ProcessManager {
     ///
     /// Returns `true` if 2+ UIDs were mapped (enabling privilege dropping to UID 1),
     /// or `false` if only a single UID was mapped (privilege dropping not possible).
+    ///
+    /// `id_map` is the launcher's decision from before the fork (see
+    /// [`id_map_helpers::plan`]): the caller's subordinate ranges and the
+    /// `newuidmap`/`newgidmap` resolved through root-controlled entries, or
+    /// `None` for the single-UID identity map. This runs no program it did not
+    /// resolve there, and none by name.
     fn write_child_mappings(
         &self,
         child_pid: Pid,
         config: &NamespaceConfig,
         parent_uid: u32,
         parent_gid: u32,
-        username: Option<&str>,
+        id_map: Option<&id_map_helpers::IdMapHelpers>,
     ) -> Result<bool> {
         let proc_path = format!("/proc/{}", child_pid);
-        // Captured before forking: reading the environment here would hold
-        // std's environment lock while sibling launches fork (see ChildEnv).
-        let username = username.unwrap_or("nobody");
 
         // Check if user-provided custom mappings are configured
         if config.uid_map.is_some() || config.gid_map.is_some() {
@@ -2453,10 +2486,15 @@ impl ProcessManager {
         // works correctly because the UID matches entries in /etc/passwd.
         //
         // See: https://man7.org/linux/man-pages/man1/newuidmap.1.html
-        let subuid_range = parse_subordinate_ids("/etc/subuid", username, parent_uid);
-        let subgid_range = parse_subordinate_ids("/etc/subgid", username, parent_gid);
-
-        if let (Some(subuid), Some(subgid)) = (&subuid_range, &subgid_range) {
+        //
+        // The ranges and the helpers were resolved before the fork
+        // (`id_map_helpers::plan`). The helpers run here, on the host and
+        // outside the sandbox, so only by the absolute paths resolved through
+        // root-controlled entries, with a fixed environment: never by name on
+        // the launcher's `PATH`, where the agent could have planted its own
+        // (audit #474).
+        if let Some(helpers) = id_map {
+            let (subuid, subgid) = (&helpers.subuid, &helpers.subgid);
             // We have subordinate ranges. Try newuidmap/newgidmap for devcontainer-like mapping:
             // - namespace UID 0 → subordinate UID (for root operations)
             // - namespace UID <parent_uid> → host UID <parent_uid> (real user identity)
@@ -2469,7 +2507,8 @@ impl ProcessManager {
             // We need two mappings:
             // - 0 → subuid.start (1 UID) for root operations
             // - parent_uid → parent_uid (1 UID) for real user identity
-            let newuidmap_result = StdCommand::new("newuidmap")
+            let newuidmap_result = helpers
+                .newuidmap()?
                 .arg(child_pid.to_string())
                 .arg("0")
                 .arg(subuid.start.to_string())
@@ -2479,7 +2518,8 @@ impl ProcessManager {
                 .arg("1")
                 .reliable_output();
 
-            let newgidmap_result = StdCommand::new("newgidmap")
+            let newgidmap_result = helpers
+                .newgidmap()?
                 .arg(child_pid.to_string())
                 .arg("0")
                 .arg(subgid.start.to_string())
@@ -2528,9 +2568,9 @@ impl ProcessManager {
             }
         } else {
             debug!(
-                "No subordinate UID/GID ranges found in /etc/subuid or /etc/subgid for user '{}' (uid {}). \
-                 Using single-UID mapping.",
-                username, parent_uid
+                "No subordinate UID/GID ranges, or no newuidmap/newgidmap, for uid {} (decided \
+                 before the fork). Using single-UID mapping.",
+                parent_uid
             );
         }
 
@@ -2542,8 +2582,8 @@ impl ProcessManager {
         // the caller as root while retaining the kernel's user-namespace
         // isolation. Privilege dropping is unnecessary with this mapping.
         debug!(
-            "UID mapping preparation: username={} parent_uid={} (single UID mapping, privilege drop disabled)",
-            username, parent_uid
+            "UID mapping preparation: parent_uid={} (single UID mapping, privilege drop disabled)",
+            parent_uid
         );
 
         // For direct writes, we must deny setgroups first (required since Linux 3.19)

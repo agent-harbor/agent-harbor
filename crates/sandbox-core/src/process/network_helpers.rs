@@ -54,6 +54,11 @@
 //!   launcher's environment (`LD_PRELOAD`, `LD_LIBRARY_PATH`, ...) can change
 //!   what the program loads.
 //!
+//! The same rule finds the setuid helpers that map a sandbox's user namespace
+//! onto the caller's subordinate ranges, `newuidmap` and `newgidmap` (see
+//! [`super::id_map_helpers`]). Their search also covers NixOS's setuid
+//! wrappers ([`HelperSearch::for_setuid_helpers`]).
+//!
 //! The same rule guards `ah sudo` against planted programs (`ah-sudo-broker`,
 //! "root-controlled PATH"). See
 //! <https://man7.org/linux/man-pages/man7/path_resolution.7.html> and
@@ -80,8 +85,17 @@ pub(crate) const SYSTEM_HELPER_DIRS: [&str; 5] = [
     "/bin",
 ];
 
+/// NixOS's setuid and capability wrappers (`security.wrappers`). The
+/// privileged `newuidmap` and `newgidmap` live only here: the copies in the
+/// system profile and the store have no setuid bit, because the store cannot
+/// hold one. Searched for those setuid helpers only, before
+/// [`SYSTEM_HELPER_DIRS`] (see [`HelperSearch::for_setuid_helpers`]). Under
+/// the rule of [`RootControl`] it is an ordinary root-owned directory: `/run`,
+/// the `/run/wrappers` tmpfs, the link `bin` and the directory it names.
+pub(crate) const SETUID_WRAPPER_DIR: &str = "/run/wrappers/bin";
+
 /// The whole `PATH` a helper runs with: the system directories only. None of
-/// the three helpers executes another program, so this is a safe default and
+/// the helpers executes another program, so this is a safe default and
 /// not a search path that matters.
 pub(crate) const HELPER_PATH: &str = "/run/current-system/sw/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
@@ -222,6 +236,18 @@ impl HelperSearch {
         }
     }
 
+    /// The search for a setuid helper (`newuidmap`, `newgidmap`): as
+    /// [`Self::for_launcher`], with NixOS's [`SETUID_WRAPPER_DIR`] searched
+    /// before the other system directories: on NixOS the system profile's
+    /// copy has no privilege, and an unprivileged copy cannot write the
+    /// subordinate map. A setuid bit is not required: Fedora gives these
+    /// helpers file capabilities instead.
+    pub(crate) fn for_setuid_helpers(search_path: Option<&OsStr>) -> Self {
+        let mut search = Self::for_launcher(search_path);
+        search.system_dirs.insert(0, PathBuf::from(SETUID_WRAPPER_DIR));
+        search
+    }
+
     /// A search over `search_path` only, judged by `control`: for tests,
     /// which must not find the host's own helpers.
     #[cfg(test)]
@@ -241,6 +267,15 @@ impl HelperSearch {
         &self,
         helper: NetworkHelper,
     ) -> std::result::Result<TrustedHelper, Vec<PathBuf>> {
+        self.find_program(helper.name()).map(|path| TrustedHelper { helper, path })
+    }
+
+    /// Find the program `name` (a file name, not a path) the way
+    /// [`Self::find`] finds a network helper: the symbolic-link free path of
+    /// the first candidate `<dir>/<name>` that resolves through
+    /// root-controlled entries only. `Err` lists the candidates that exist but
+    /// were skipped; an empty list means none exists where it looked.
+    pub(crate) fn find_program(&self, name: &str) -> std::result::Result<PathBuf, Vec<PathBuf>> {
         // A relative entry (`.`, an empty one) is resolved against whatever
         // the working directory is: never a trusted location.
         let path_dirs = self
@@ -250,12 +285,12 @@ impl HelperSearch {
             .filter(|dir| dir.is_absolute());
         let mut skipped = Vec::new();
         for dir in path_dirs.chain(self.system_dirs.iter().cloned()) {
-            let candidate = dir.join(helper.name());
+            let candidate = dir.join(name);
             if std::fs::symlink_metadata(&candidate).is_err() {
                 continue;
             }
             match self.control.resolve_executable(&candidate) {
-                Some(path) => return Ok(TrustedHelper { helper, path }),
+                Some(path) => return Ok(path),
                 None if !skipped.contains(&candidate) => skipped.push(candidate),
                 None => {}
             }
@@ -533,19 +568,20 @@ fn overflow_uid() -> Option<u32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     /// A temporary tree that tests treat as root-controlled down to its own
-    /// directory, with entries owned by the user running the test.
-    struct Tree {
-        dir: tempfile::TempDir,
-        control: RootControl,
+    /// directory, with entries owned by the user running the test. Shared
+    /// with the tests of `id_map_helpers`.
+    pub(crate) struct Tree {
+        pub(crate) dir: tempfile::TempDir,
+        pub(crate) control: RootControl,
     }
 
     impl Tree {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let dir = tempfile::tempdir().expect("tempdir");
             let control = RootControl::for_tests(vec![nix::unistd::geteuid().as_raw()], dir.path());
             Self { dir, control }
@@ -553,7 +589,7 @@ mod tests {
 
         /// A directory at `rel` with `mode`; the directories above it in the
         /// tree get `0o755` whatever the umask.
-        fn dir(&self, rel: &str, mode: u32) -> PathBuf {
+        pub(crate) fn dir(&self, rel: &str, mode: u32) -> PathBuf {
             let path = self.dir.path().join(rel);
             std::fs::create_dir_all(&path).expect("mkdir");
             for parent in path.ancestors().skip(1) {
@@ -568,14 +604,14 @@ mod tests {
         }
 
         /// An executable file at `rel` with `mode`.
-        fn file(&self, rel: &str, mode: u32) -> PathBuf {
+        pub(crate) fn file(&self, rel: &str, mode: u32) -> PathBuf {
             let path = self.dir.path().join(rel);
             std::fs::write(&path, "#!/bin/sh\nexit 0\n").expect("write");
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
             path
         }
 
-        fn search(&self, dirs: &[&Path]) -> HelperSearch {
+        pub(crate) fn search(&self, dirs: &[&Path]) -> HelperSearch {
             let path = std::env::join_paths(dirs).expect("join PATH");
             HelperSearch::only(Some(&path), self.control.clone())
         }
@@ -796,5 +832,19 @@ mod tests {
             helpers.require(NetworkHelper::Nft).unwrap().path(),
             dir.join("nft")
         );
+    }
+
+    /// The setuid helpers' search tries NixOS's wrappers first among the
+    /// system directories (the system profile's `newuidmap` has no setuid
+    /// bit), then the same ones as the network helpers' search, which never
+    /// looks in the wrappers.
+    #[test]
+    fn newuidmap_search_starts_at_the_nixos_setuid_wrappers() {
+        let wrappers = PathBuf::from("/run/wrappers/bin");
+        let setuid = HelperSearch::for_setuid_helpers(None);
+        let network = HelperSearch::for_launcher(None);
+        assert_eq!(setuid.system_dirs.first(), Some(&wrappers));
+        assert_eq!(&setuid.system_dirs[1..], network.system_dirs.as_slice());
+        assert!(!network.system_dirs.contains(&wrappers));
     }
 }
