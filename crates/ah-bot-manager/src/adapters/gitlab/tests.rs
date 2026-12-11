@@ -432,3 +432,49 @@ async fn gitlab_fetch_thread_with_discussions() {
     };
     let _ = serde_json::to_string(&dummy_refresh).expect("serialize");
 }
+
+/// The modern verifier accepts a delivery up to five minutes off the
+/// server clock in either direction and rejects anything further
+/// (`signature.rs`: "rejects timestamps more than 5 minutes off").
+#[test]
+fn gitlab_modern_signature_replay_window_is_five_minutes_either_way() {
+    let secret = b"super-secret-gitlab-webhook";
+    let body = br#"{"object_kind":"note","object_attributes":{"id":8}}"#;
+    let ts: i64 = 1_754_500_000;
+    let sig = compute_signature(secret, body, ts);
+
+    for now in [ts + 299, ts + 300, ts - 299, ts - 300] {
+        verify_signature(secret, body, Some(&sig), None, now)
+            .unwrap_or_else(|e| panic!("{}s of drift is inside the window: {e}", now - ts));
+    }
+    for now in [ts + 301, ts - 301] {
+        assert_eq!(
+            verify_signature(secret, body, Some(&sig), None, now),
+            Err(SignatureError::ReplayWindow),
+            "{}s of drift is outside the window",
+            now - ts
+        );
+    }
+}
+
+/// The legacy `X-Gitlab-Token` check compares every byte: a token of the
+/// secret's length that differs in one byte is rejected, wherever the
+/// difference is.
+#[test]
+fn gitlab_legacy_token_rejects_a_same_length_token() {
+    let secret = "shared-secret-legacy";
+    let body = br#"{"object_kind":"note"}"#;
+    let now: i64 = 1_754_500_000;
+    for wrong in [
+        "Shared-secret-legacy",
+        "shared-secret_legacy",
+        "shared-secret-legacx",
+    ] {
+        assert_eq!(wrong.len(), secret.len());
+        assert_eq!(
+            verify_signature(secret.as_bytes(), body, None, Some(wrong), now),
+            Err(SignatureError::LegacyMismatch),
+            "{wrong:?} must not match the configured secret"
+        );
+    }
+}
