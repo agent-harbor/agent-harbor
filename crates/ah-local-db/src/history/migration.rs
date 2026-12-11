@@ -306,12 +306,14 @@ pub(crate) fn tighten_pre_migration_backup_logged(source: &Path) {
 }
 
 /// The schema name a pre-migration backup is attached under while
-/// [`BackupRecordIds::read`] reads it.
+/// [`BackupRecordIds::read`] reads it or [`restore_backup_only_records`]
+/// restores from it.
 const BACKUP_SCHEMA: &str = "ah_pre_sds3_backup";
 
 /// The records a pre-migration backup holds, by id: what
 /// [`BackupRecordIds::read`] reads of the file, which [`verify_backup_copied`]
-/// checks and [`backfill_session_tombstones`] lists. They are read once per
+/// checks, [`backfill_session_tombstones`] lists and
+/// [`restore_backup_only_records`] restores from. They are read once per
 /// check: the backup is a complete copy of `daemon.sqlite`, tens of gigabytes
 /// on a hub.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -389,11 +391,13 @@ pub async fn verify_backup_copied(
 
 /// Whether the chat-session record `id`, which `target` lacks, left it on
 /// purpose (issue #71): a tombstone in `target` records its removal
-/// ([`Fts5HistoryStore::has_session_tombstone`]: a deleted session, or one an
-/// older build's copy no longer held), or the sync state in `daemon` merged
-/// it into another session (an alias in `chat_session_aliases`, which the
-/// merge writes as it removes the record). The copy does not bring such a
-/// record back, and its check does not count it as missing.
+/// ([`Fts5HistoryStore::has_session_tombstone`]: a session deleted since this
+/// build, or one an older build deleted and `daemon.sqlite` records the
+/// deletion of, [`backfill_session_tombstones`]), or the sync state in
+/// `daemon` merged it into another session (an alias in
+/// `chat_session_aliases`, which the merge writes as it removes the record).
+/// The copy does not bring such a record back, and its check does not count
+/// it as missing.
 ///
 /// # Errors
 ///
@@ -425,21 +429,74 @@ pub async fn session_record_removed(
     )
 }
 
+/// The tables of `daemon.sqlite` that record a session's deletion, each keyed
+/// by `session_id`: `session_deletions`, which a single-user server writes in
+/// the transaction that deletes the session (since migration
+/// `20261205000300`), and `direct_session_deletions`, which keeps a direct
+/// session's deletion until its origin acknowledges it (since migration
+/// `20261114000200`). See [`backfill_session_tombstones`].
+const DELETION_RECORD_TABLES: [&str; 2] = ["session_deletions", "direct_session_deletions"];
+
+/// Which of [`DELETION_RECORD_TABLES`] the database behind `daemon` has: a
+/// database its migrations have not reached yet lacks them, and records no
+/// deletion.
+async fn deletion_record_tables(daemon: &sqlx::AnyPool) -> HistoryResult<Vec<&'static str>> {
+    let mut present = Vec::new();
+    for table in DELETION_RECORD_TABLES {
+        let found =
+            sqlx::query("SELECT 1 AS one FROM sqlite_master WHERE type = 'table' AND name = ?")
+                .bind(table)
+                .fetch_optional(daemon)
+                .await?;
+        if found.is_some() {
+            present.push(table);
+        }
+    }
+    Ok(present)
+}
+
+/// Whether one of `tables` (the [`deletion_record_tables`] of `daemon`)
+/// records the deletion of the session `id`.
+async fn deletion_recorded(
+    daemon: &sqlx::AnyPool,
+    tables: &[&str],
+    id: &str,
+) -> HistoryResult<bool> {
+    for table in tables {
+        // `table` is one of the constant names above, never input.
+        let found = sqlx::query(&format!(
+            "SELECT 1 AS one FROM {table} WHERE session_id = ? LIMIT 1"
+        ))
+        .bind(id)
+        .fetch_optional(daemon)
+        .await?;
+        if found.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Record a tombstone ([`TOMBSTONE_BACKFILLED`]) for each chat-session record
 /// that the legacy tables of `legacy`'s database or the pre-migration
-/// `backup` (as [`BackupRecordIds::read`] read it) list and `target` lacks,
-/// unless its removal is accounted for already ([`session_record_removed`]).
-/// Returns how many were added.
+/// `backup` (as [`BackupRecordIds::read`] read it) list, that `target`
+/// lacks, and whose deletion `legacy`'s database records (a row in
+/// `session_deletions` or `direct_session_deletions`), unless its removal is
+/// accounted for already ([`session_record_removed`]). Returns how many were
+/// added.
 ///
-/// For a host an older build migrated (issue #71; operator decision of
-/// 2026-12-11). That build's copy took over every record the legacy tables
-/// held, and it later removed a deleted session's record from
-/// `history.sqlite` without recording the removal. A record listed there and
-/// missing from `history.sqlite` was therefore removed on purpose since.
-/// Without its tombstone the check would count it as missing for ever and
-/// keep the backup, and a copy would bring the deleted session back. Only
-/// chat-session records are backfilled: nothing removes an adapter
-/// conversation from `history.sqlite`, so one missing there is missing.
+/// For a host an older build migrated (issue #71; landing-mgr's ruling of
+/// 2026-12-11 on deleted sessions). That build removed a deleted session's
+/// record from `history.sqlite` and recorded nothing there, so a record
+/// `history.sqlite` lacks may be a deleted session or a record that build's
+/// copy merely missed. Only a deletion record tells them apart: the record is
+/// then taken as deleted, its tombstone keeps the copy from bringing it back,
+/// and the check does not count it as missing. Every other record
+/// `history.sqlite` lacks is copied ([`restore_backup_only_records`] and the
+/// copy). A missing `sessions` row is not taken as a deletion record: a
+/// session is indexed without one. Only chat-session records are backfilled:
+/// nothing removes an adapter conversation from `history.sqlite`, so one
+/// missing there is missing.
 ///
 /// # Errors
 ///
@@ -449,30 +506,212 @@ pub async fn backfill_session_tombstones(
     backup: Option<&BackupRecordIds>,
     target: &Fts5HistoryStore,
 ) -> HistoryResult<u64> {
+    let evidence = deletion_record_tables(legacy.pool()).await?;
+    if evidence.is_empty() {
+        return Ok(0);
+    }
     let mut listed = legacy.all_session_ids().await?;
     if let Some(backup) = backup {
         listed.extend(backup.sessions.iter().cloned());
     }
     listed.sort_unstable();
     listed.dedup();
-    let mut removed = Vec::new();
+    let mut deleted = Vec::new();
     for id in listed {
         if !target.has_session_record(&id).await?
             && !session_record_removed(legacy.pool(), target, &id).await?
+            && deletion_recorded(legacy.pool(), &evidence, &id).await?
         {
-            removed.push(id);
+            deleted.push(id);
         }
     }
-    Ok(target.record_session_tombstones(&removed, TOMBSTONE_BACKFILLED).await?)
+    Ok(target.record_session_tombstones(&deleted, TOMBSTONE_BACKFILLED).await?)
 }
 
-/// The adapter conversation ids (with their sources) and the chat-session ids
-/// the backup at `backup` holds, read on a connection of `daemon` (see
-/// [`BackupRecordIds::read`]).
-async fn backup_record_ids(
+/// What [`restore_backup_only_records`] wrote back into `daemon.sqlite`'s
+/// legacy tables.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RestoredRecords {
+    /// Adapter conversations (`history_conversations` rows).
+    pub conversations: u64,
+    /// Chat-session records (`chat_sessions` rows).
+    pub sessions: u64,
+}
+
+/// Write back into `daemon.sqlite`'s legacy tables (the database behind
+/// `daemon`) each record that only the pre-migration backup at
+/// `backup_path` still holds (`backup`, as [`BackupRecordIds::read`] read
+/// it), so that the copy ([`copy_conversations_paced`]) takes it over and the
+/// check then finds it in `target`. Returns how many were written back.
+///
+/// For a host an older build migrated (issue #71; landing-mgr's ruling of
+/// 2026-12-11: records that build's copy merely missed are copied, and the
+/// backup is never removed while a record exists only in it). Once
+/// `drop-legacy-history` has run, such a record exists only in the backup,
+/// and the copy reads the legacy tables only. A record only the backup holds
+/// is one `target` lacks and the legacy tables lack: an adapter conversation,
+/// or a chat-session record unless its removal is accounted for
+/// ([`session_record_removed`], which counts the tombstones
+/// [`backfill_session_tombstones`] wrote first).
+///
+/// Each row is copied as stored, by `INSERT … SELECT` of the columns both
+/// tables have (a column `daemon.sqlite` has gained since keeps its default),
+/// so nothing is decrypted here: the copy reads it through the SDS8 store, as
+/// it reads every legacy record. The backup is a copy of the same database,
+/// so the row is sealed under the keys the store holds, and the seals bind
+/// the record's id and source, not the row. A row already there is left
+/// alone. `pacing` paces the writes as it paces the copy's.
+///
+/// The backup is attached as [`BackupRecordIds::read`] attaches it, on one
+/// connection of `daemon`, and detached before that connection returns to the
+/// pool.
+///
+/// # Errors
+///
+/// A backup that can no longer be read, and a database error of either
+/// store. The rows written back before the error stay; the next run skips
+/// them.
+pub async fn restore_backup_only_records(
+    daemon: &sqlx::AnyPool,
+    backup_path: &Path,
+    backup: &BackupRecordIds,
+    target: &Fts5HistoryStore,
+    pacing: CopyPacing,
+) -> HistoryResult<RestoredRecords> {
+    let mut conversations = Vec::new();
+    for (id, source) in &backup.conversations {
+        if ADAPTER_SOURCES.contains(&source.as_str())
+            && !target.has_conversation(id).await?
+            && !legacy_row_exists(daemon, LegacyTable::CONVERSATIONS, id).await?
+        {
+            conversations.push(id.as_str());
+        }
+    }
+    let mut sessions = Vec::new();
+    for id in &backup.sessions {
+        if !target.has_session_record(id).await?
+            && !session_record_removed(daemon, target, id).await?
+            && !legacy_row_exists(daemon, LegacyTable::SESSIONS, id).await?
+        {
+            sessions.push(id.as_str());
+        }
+    }
+    if conversations.is_empty() && sessions.is_empty() {
+        return Ok(RestoredRecords::default());
+    }
+    let mut connection = attach_backup(daemon, backup_path).await?;
+    let restored = async {
+        Ok::<_, HistoryError>(RestoredRecords {
+            conversations: restore_rows(
+                &mut connection,
+                LegacyTable::CONVERSATIONS,
+                &conversations,
+                pacing,
+            )
+            .await?,
+            sessions: restore_rows(&mut connection, LegacyTable::SESSIONS, &sessions, pacing)
+                .await?,
+        })
+    }
+    .await;
+    detach_backup(connection).await;
+    restored
+}
+
+/// A legacy table [`restore_backup_only_records`] writes back into, with its
+/// key column.
+#[derive(Debug, Clone, Copy)]
+struct LegacyTable {
+    name: &'static str,
+    key: &'static str,
+}
+
+impl LegacyTable {
+    const CONVERSATIONS: Self = Self {
+        name: "history_conversations",
+        key: "conversation_id",
+    };
+    const SESSIONS: Self = Self {
+        name: "chat_sessions",
+        key: "session_id",
+    };
+}
+
+/// Whether `daemon.sqlite`'s legacy `table` holds the row `id`.
+async fn legacy_row_exists(
+    daemon: &sqlx::AnyPool,
+    table: LegacyTable,
+    id: &str,
+) -> HistoryResult<bool> {
+    let LegacyTable { name, key } = table;
+    Ok(
+        sqlx::query(&format!("SELECT 1 AS one FROM main.{name} WHERE {key} = ?"))
+            .bind(id)
+            .fetch_optional(daemon)
+            .await?
+            .is_some(),
+    )
+}
+
+/// The names of the columns of `schema`.`table`, in their order.
+async fn column_names(
+    connection: &mut sqlx::AnyConnection,
+    schema: &str,
+    table: &str,
+) -> HistoryResult<Vec<String>> {
+    // Both names are constants of this module, never input.
+    Ok(sqlx::query_scalar(&format!(
+        "SELECT name FROM pragma_table_info('{table}', '{schema}') ORDER BY cid"
+    ))
+    .fetch_all(&mut *connection)
+    .await?)
+}
+
+/// Copy the rows `ids` of `table` from the attached backup into
+/// `daemon.sqlite`'s table on `connection` (see
+/// [`restore_backup_only_records`]). Returns how many were written.
+async fn restore_rows(
+    connection: &mut sqlx::AnyConnection,
+    table: LegacyTable,
+    ids: &[&str],
+    pacing: CopyPacing,
+) -> HistoryResult<u64> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let LegacyTable { name, key } = table;
+    let backup_columns = column_names(connection, BACKUP_SCHEMA, name).await?;
+    let columns: Vec<String> = column_names(connection, "main", name)
+        .await?
+        .into_iter()
+        .filter(|column| backup_columns.contains(column))
+        .map(|column| format!("\"{}\"", column.replace('"', "\"\"")))
+        .collect();
+    let columns = columns.join(", ");
+    // `ON CONFLICT … DO NOTHING` leaves a row the table has gained since the
+    // ids were read, and, unlike `INSERT OR IGNORE`, still fails on any other
+    // constraint, so no row is passed over silently. The `WHERE` also keeps
+    // SQLite from reading `ON` as a join's.
+    let insert = format!(
+        "INSERT INTO main.{name} ({columns}) SELECT {columns} FROM {BACKUP_SCHEMA}.{name} \
+         WHERE {key} = ? ON CONFLICT ({key}) DO NOTHING"
+    );
+    let mut restored = 0;
+    for id in ids {
+        let started = std::time::Instant::now();
+        restored += sqlx::query(&insert).bind(*id).execute(&mut *connection).await?.rows_affected();
+        pacing.pause_after(started.elapsed()).await;
+    }
+    Ok(restored)
+}
+
+/// Attach the pre-migration backup at `backup` under [`BACKUP_SCHEMA`] on one
+/// connection of `daemon` (see [`BackupRecordIds::read`]), and return that
+/// connection; hand it to [`detach_backup`] when done.
+async fn attach_backup(
     daemon: &sqlx::AnyPool,
     backup: &Path,
-) -> HistoryResult<(Vec<(String, String)>, Vec<String>)> {
+) -> HistoryResult<sqlx::pool::PoolConnection<sqlx::Any>> {
     use sqlx::Connection as _;
     let name = backup
         .to_str()
@@ -482,7 +721,6 @@ async fn backup_record_ids(
     let detach = format!("DETACH DATABASE {BACKUP_SCHEMA}");
     let mut connection = daemon.acquire().await?;
     let mut refusal = String::new();
-    let mut attached = false;
     for key in ["", " KEY ''"] {
         let attach = format!("ATTACH DATABASE '{quoted}' AS {BACKUP_SCHEMA}{key}");
         if let Err(error) = connection.execute(attach.as_str()).await {
@@ -495,28 +733,41 @@ async fn backup_record_ids(
         .fetch_one(&mut *connection)
         .await;
         match readable {
-            Ok(_) => {
-                attached = true;
-                break;
-            }
+            Ok(_) => return Ok(connection),
             Err(error) => {
                 refusal = error.to_string();
                 if connection.execute(detach.as_str()).await.is_err() {
                     let _ = connection.detach().close().await;
-                    return Err(HistoryError::Index(format!(
-                        "the pre-migration backup {} cannot be read: {refusal}",
-                        backup.display()
-                    )));
+                    break;
                 }
             }
         }
     }
-    if !attached {
-        return Err(HistoryError::Index(format!(
-            "the pre-migration backup {} cannot be read: {refusal}",
-            backup.display()
-        )));
+    Err(HistoryError::Index(format!(
+        "the pre-migration backup {} cannot be read: {refusal}",
+        backup.display()
+    )))
+}
+
+/// Detach the backup [`attach_backup`] attached from `connection`, which then
+/// returns to the pool; a connection that cannot detach it is closed instead,
+/// so no connection that still has the backup attached is handed out again.
+async fn detach_backup(mut connection: sqlx::pool::PoolConnection<sqlx::Any>) {
+    use sqlx::Connection as _;
+    let detach = format!("DETACH DATABASE {BACKUP_SCHEMA}");
+    if connection.execute(detach.as_str()).await.is_err() {
+        let _ = connection.detach().close().await;
     }
+}
+
+/// The adapter conversation ids (with their sources) and the chat-session ids
+/// the backup at `backup` holds, read on a connection of `daemon` (see
+/// [`BackupRecordIds::read`]).
+async fn backup_record_ids(
+    daemon: &sqlx::AnyPool,
+    backup: &Path,
+) -> HistoryResult<(Vec<(String, String)>, Vec<String>)> {
+    let mut connection = attach_backup(daemon, backup).await?;
     let read = async {
         let tables: Vec<String> = sqlx::query_scalar(&format!(
             "SELECT name FROM {BACKUP_SCHEMA}.sqlite_master WHERE type = 'table' \
@@ -547,11 +798,7 @@ async fn backup_record_ids(
         Ok::<_, sqlx::Error>((conversations, sessions))
     }
     .await;
-    // Never hand a connection that still has the backup attached back to the
-    // pool.
-    if connection.execute(detach.as_str()).await.is_err() {
-        let _ = connection.detach().close().await;
-    }
+    detach_backup(connection).await;
     Ok(read?)
 }
 

@@ -32,10 +32,10 @@ use sqlx::Row as _;
 
 use super::fts_store::{Fts5HistoryStore, history_database_key, history_database_path_beside};
 use super::migration::{
-    BackupRecordIds, CopyPacing, CopyVerification, backfill_session_tombstones,
+    BackupRecordIds, CopyPacing, CopyVerification, RestoredRecords, backfill_session_tombstones,
     backup_before_migration, backup_files_for, backup_path_for, copy_conversations_paced,
-    remove_pre_migration_backup, tighten_pre_migration_backup_logged, verify_backup_copied,
-    verify_copy,
+    remove_pre_migration_backup, restore_backup_only_records, tighten_pre_migration_backup_logged,
+    verify_backup_copied, verify_copy,
 };
 use super::pg_session_index::PgSessionIndex;
 use super::pg_store::PgContentStore;
@@ -352,14 +352,16 @@ async fn migration_pending(
 ///
 /// Issue #71: a host an older build migrated has that build's marker, which
 /// vouches for a copy nothing checked, and its plaintext backup. The first
-/// open of each process start checks such a copy, and any backup still
-/// there, the same way (legacy tables present or dropped), and removes the
-/// backup once the copy verifies. Once a copy is recorded nothing is
-/// copied again, since a copy would bring back the sessions deleted since; a
-/// copy recorded unverified is checked again at the next start. On such a
-/// host the records the older build removed without recording it (deleted
-/// sessions) are recorded as removed before the check
-/// ([`backfill_session_tombstones`]).
+/// open of each process start takes such a copy over (landing-mgr's ruling
+/// of 2026-12-11), legacy tables present or dropped: the sessions
+/// `daemon.sqlite` records as deleted are recorded as removed
+/// ([`backfill_session_tombstones`]), the records only the backup still
+/// holds are written back into the legacy tables
+/// ([`restore_backup_only_records`]), the copy takes over every record
+/// `history.sqlite` lacks, and the copy is checked as this build's own copy
+/// is. If any of that fails, the older build's marker and the backup are
+/// kept, and the next start tries again. A copy this build recorded is not
+/// copied again: one recorded unverified is checked again at the next start.
 ///
 /// # Errors
 ///
@@ -421,11 +423,11 @@ async fn open_history_backend_unconfigured(
     // anything reads it (the daemon's start does the same).
     tighten_pre_migration_backup_logged(&daemon);
     let cache_key = CacheKey::of(&history_path, &key);
-    // The legacy check runs on every open until a verified copy is recorded
-    // in the marker, so rows an older binary wrote before then are taken
-    // over even when the store comes from the cache; a copy recorded
-    // unverified or unchecked, and a backup still there, are checked once per
-    // process start.
+    // The legacy check runs on every open until a copy is recorded in the
+    // marker, so rows an older binary wrote before then are taken over even
+    // when the store comes from the cache; a copy recorded unverified, one an
+    // older build recorded (taken over first), and a backup still there are
+    // checked once per process start.
     let legacy = migration_pending(sync.pool(), &daemon, &history_path).await?;
     if let Some(cached) = cache_key.as_ref().and_then(cached_store) {
         if legacy {
@@ -548,16 +550,18 @@ async fn migrate_on_first_open(
 }
 
 /// The migration's work, under its lock: copy what `daemon.sqlite` holds
-/// while no copy is recorded, check the copy ([`check_copy`]),
-/// record the result in the marker, and remove the pre-migration backup once
-/// the copy is verified.
+/// while no copy is recorded, take over a copy an older build recorded,
+/// check the copy ([`check_copy`]), record the result in the marker, and
+/// remove the pre-migration backup once the copy is verified.
 ///
 /// A marker is written only for a copy: this open's, or one an earlier open
 /// (or an older build) recorded. A backup found with nothing migrated (no
 /// legacy history and no marker) is checked and removed the same way, and no
 /// marker then vouches for a copy that never ran. A failure to record, check
 /// or remove never fails the open, which has served its purpose; it keeps
-/// the backup, and is logged with the backup's path.
+/// the backup, and is logged with the backup's path. When the takeover or
+/// the check of an older build's copy fails, its marker is kept as well, so
+/// the next start takes the copy over again (issue #71).
 async fn copy_and_check(
     sync: &EncryptedChatHistoryStore,
     target: &Fts5HistoryStore,
@@ -566,10 +570,10 @@ async fn copy_and_check(
 ) -> ChatHistoryResult<()> {
     // Another process may have migrated or checked while this one waited.
     let record = migration_record(history);
-    // Copy only while no copy is recorded (issue #71). Once a marker exists,
-    // the store has served, and sessions have been deleted from it since: a
-    // copy from daemon.sqlite's legacy tables, which keep every record, would
-    // bring them back, and would take a new plaintext backup to do so.
+    // Copy everything only while no copy is recorded (issue #71). Once this
+    // build has recorded a copy, the store has served: a copy again would
+    // take a new plaintext backup. An older build's copy is taken over
+    // instead (`check_copy`), without a new backup.
     let copy = record == MigrationRecord::None && has_legacy_history(sync.pool()).await?;
     let backup = backup_path_for(daemon);
     if !copy
@@ -601,10 +605,11 @@ async fn copy_and_check(
         );
     }
     let recorded = copy || record != MigrationRecord::None;
-    // An older build's marker: that build removed deleted sessions' records
-    // without recording it, so the check first records them as removed.
-    let backfill = record == MigrationRecord::Unchecked;
-    match check_copy(sync, target, daemon, backfill).await {
+    // An older build's marker: that build's copy may have missed records, and
+    // it removed deleted sessions' records without recording it, so the
+    // check first takes the copy over.
+    let take_over = record == MigrationRecord::Unchecked;
+    match check_copy(sync, target, daemon, take_over).await {
         Ok(check) if check.is_complete() => {
             if recorded {
                 // Only a recorded copy removes the backup: without the marker
@@ -624,6 +629,18 @@ async fn copy_and_check(
             }
             remove_backup_logged(daemon).await;
         }
+        // The takeover or the check of an older build's copy failed (the
+        // backup cannot be read, a record cannot be copied, a database
+        // error). Its marker stays, so the next start takes the copy over
+        // again; recording the failure would leave the copy to the
+        // unverified path, which copies nothing.
+        Err(reason) if take_over => tracing::warn!(
+            reason = %reason,
+            backup = %backup.display(),
+            "chat history: could not take over and check the copy an older build recorded; its \
+             marker and the pre-migration backup are kept, drop-legacy-history and \
+             encrypt-database refuse, and the next start tries again"
+        ),
         outcome => {
             let what = match outcome {
                 Ok(check) => check.to_string(),
@@ -686,16 +703,15 @@ impl std::fmt::Display for CopyCheck {
 /// where `drop-legacy-history` has run, they are empty, and the backup is the
 /// only other copy of what the copy took over (issue #71).
 ///
-/// With `backfill` (a copy an older build recorded), the records that build
-/// removed without a tombstone get one first
-/// ([`backfill_session_tombstones`]).
+/// With `take_over` (a copy an older build recorded), the copy is first taken
+/// over ([`take_over_older_copy`]).
 async fn check_copy(
     sync: &EncryptedChatHistoryStore,
     target: &Fts5HistoryStore,
     daemon: &Path,
-    backfill: bool,
+    take_over: bool,
 ) -> Result<CopyCheck, String> {
-    // The backup's ids are read once, for the backfill and the check: on a
+    // The backup's ids are read once, for the takeover and the check: on a
     // hub the backup is tens of gigabytes.
     let backup_path = backup_path_for(daemon);
     let backup = if backup_path.exists() {
@@ -707,17 +723,10 @@ async fn check_copy(
     } else {
         None
     };
-    if backfill {
-        let added = backfill_session_tombstones(sync, backup.as_ref(), target)
+    if take_over {
+        take_over_older_copy(sync, target, &backup_path, backup.as_ref())
             .await
             .map_err(|error| error.to_string())?;
-        if added > 0 {
-            tracing::info!(
-                added,
-                "chat history: recorded the chat-session records the older build's copy no \
-                 longer holds as removed on purpose (deleted sessions)"
-            );
-        }
     }
     let legacy = verify_copy(&EncryptedHistoryStore::new(sync.clone()), target)
         .await
@@ -729,6 +738,65 @@ async fn check_copy(
         None => CopyVerification::default(),
     };
     Ok(CopyCheck { legacy, backup })
+}
+
+/// Take over the copy an older build recorded (issue #71; landing-mgr's
+/// ruling of 2026-12-11), before it is checked: that build's copy may have
+/// missed records, which are copied now, and it removed deleted sessions'
+/// records from `history.sqlite` without recording it.
+///
+/// 1. The sessions `daemon.sqlite` records as deleted are recorded as removed
+///    ([`backfill_session_tombstones`]); nothing else is taken as deleted.
+/// 2. The records only the pre-migration backup at `backup_path` still holds
+///    (`backup`) are written back into `daemon.sqlite`'s legacy tables
+///    ([`restore_backup_only_records`]).
+/// 3. The copy takes over every record of the legacy tables that
+///    `history.sqlite` lacks and whose removal is not accounted for, as this
+///    build's own copy does, paced the same way. It takes no new backup: the
+///    older build's is still there if anything needs one, and the copy only
+///    reads `daemon.sqlite`.
+///
+/// Every step is idempotent, so a takeover that stops partway is run again
+/// whole at the next start.
+async fn take_over_older_copy(
+    sync: &EncryptedChatHistoryStore,
+    target: &Fts5HistoryStore,
+    backup_path: &Path,
+    backup: Option<&BackupRecordIds>,
+) -> super::HistoryResult<()> {
+    let tombstoned = backfill_session_tombstones(sync, backup, target).await?;
+    let restored = match backup {
+        Some(ids) => {
+            restore_backup_only_records(
+                sync.pool(),
+                backup_path,
+                ids,
+                target,
+                CopyPacing::BACKGROUND,
+            )
+            .await?
+        }
+        None => RestoredRecords::default(),
+    };
+    let report = copy_conversations_paced(
+        &EncryptedHistoryStore::new(sync.clone()),
+        target,
+        CopyPacing::BACKGROUND,
+    )
+    .await?;
+    tracing::info!(
+        deleted_sessions = tombstoned,
+        restored_sessions = restored.sessions,
+        restored_conversations = restored.conversations,
+        sessions = report.sessions_copied,
+        conversations = report.copied,
+        cursors = report.cursors_copied,
+        backup = %backup_path.display(),
+        "chat history: took over the copy an older build recorded: recorded the sessions \
+         daemon.sqlite records as deleted, wrote the records only the pre-migration backup held \
+         back into daemon.sqlite, and copied what history.sqlite lacked"
+    );
+    Ok(())
 }
 
 /// Remove the pre-migration backup of `daemon` and its sidecars once the copy

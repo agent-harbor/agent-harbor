@@ -265,8 +265,9 @@ const SCHEMA: &[&str] = &[
     // Issue #71: the chat-session records removed on purpose, by session id.
     // The session index records one when it removes an entry (a deleted
     // session, or a re-import that rebuilds the entry), and on a host an older
-    // build migrated the first check records every record that build's copy
-    // no longer holds (`super::migration::backfill_session_tombstones`). The
+    // build migrated the first takeover records each record that build's copy
+    // no longer holds and whose deletion daemon.sqlite records
+    // (`super::migration::backfill_session_tombstones`). The
     // SDS3 migration's copy does not bring such a record back from
     // daemon.sqlite's legacy tables, which keep it, and its check does not
     // count it as missing (`super::migration::session_record_removed`).

@@ -71,8 +71,9 @@ const SOURCE_COLUMN: &str = PAGED_SOURCE_COLUMN;
 /// entry (`Fts5HistoryStore::delete_entry`; issue #71).
 pub(crate) const TOMBSTONE_REMOVED: &str = "removed";
 
-/// The reason of a tombstone the first check on a host an older build
-/// migrated records for a record that build's copy no longer holds
+/// The reason of a tombstone the first takeover on a host an older build
+/// migrated records for a record that build's copy no longer holds and whose
+/// deletion `daemon.sqlite` records
 /// (`super::migration::backfill_session_tombstones`; issue #71).
 pub(crate) const TOMBSTONE_BACKFILLED: &str = "backfilled";
 
@@ -666,8 +667,9 @@ impl Fts5HistoryStore {
 
     /// Whether a tombstone records that the chat-session record `session_id`
     /// was removed on purpose (issue #71): the session index removed its
-    /// entry ([`TOMBSTONE_REMOVED`]), or the first check on a host an older
-    /// build migrated found it gone ([`TOMBSTONE_BACKFILLED`]). A record that
+    /// entry ([`TOMBSTONE_REMOVED`]), or the first takeover on a host an older
+    /// build migrated found it gone and its deletion recorded
+    /// ([`TOMBSTONE_BACKFILLED`]). A record that
     /// was written again since is stored as well; the SDS3 migration's copy
     /// and check look at a tombstone only for a record the store lacks.
     ///

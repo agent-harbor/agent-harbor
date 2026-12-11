@@ -1240,11 +1240,11 @@ async fn the_pre_migration_backup_is_written_owner_only() {
 
 /// #71, existing installs: a host an older build migrated keeps that build's
 /// plaintext backup, and its marker vouches for a copy nothing checked. The
-/// new build's next start checks the copy against both `daemon.sqlite` and
-/// the backup itself and, once `history.sqlite` holds every record of both,
-/// removes the backup and records the copy as verified. It does so whether
-/// the legacy tables are still there or were dropped (the hub's case, where
-/// the backup is the only other copy).
+/// new build's next start takes the copy over and checks it against both
+/// `daemon.sqlite` and the backup itself and, once `history.sqlite` holds
+/// every record of both, removes the backup and records the copy as
+/// verified. It does so whether the legacy tables are still there or were
+/// dropped (the hub's case, where the backup is the only other copy).
 #[tokio::test]
 async fn a_host_an_older_build_migrated_loses_its_plaintext_backup_at_the_next_start() {
     for dropped in [false, true] {
@@ -1289,25 +1289,46 @@ async fn a_host_an_older_build_migrated_loses_its_plaintext_backup_at_the_next_s
 }
 
 /// The control of the test above: when the backup holds a record that
-/// `history.sqlite` lacks (here the older build's copy missed one, and its
-/// legacy tables were dropped since, so the backup is the record's only copy),
-/// the new build's start tightens the backup to its owner and keeps it,
-/// records the copy as unverified, and the steps that would lose the record
-/// refuse: `drop-legacy-history` (which requires a verified copy) and
-/// `encrypt-database` (which would remove the backup).
+/// `history.sqlite` lacks and that cannot be copied (here the older build's
+/// copy missed one, its legacy tables were dropped since, so the backup is
+/// the record's only copy, and the record does not decrypt), the new build's
+/// start tightens the backup to its owner and keeps it, keeps the older
+/// build's marker (the next start tries again), and the steps that would
+/// lose the record refuse: `drop-legacy-history` (which requires a verified
+/// copy) and `encrypt-database` (which would remove the backup).
 #[tokio::test]
-async fn a_backup_holding_records_history_lacks_is_kept_owner_only_and_stops_the_later_steps() {
+async fn a_backup_holding_a_record_that_cannot_be_copied_is_kept_owner_only_and_stops_the_later_steps()
+ {
+    use sqlx::{ConnectOptions as _, Connection as _};
     let dir = tempfile::tempdir().expect("tempdir");
     let outside = tempfile::tempdir().expect("a directory outside the database's");
     let daemon = dir.path().join("daemon.sqlite");
     left_by_an_older_build(&daemon, 1, true).await;
+    // The record only the backup holds (`left_by_an_older_build` removed the
+    // first by id from daemon.sqlite) no longer decrypts.
+    let mut backup = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(backup_path_for(&daemon))
+        .connect()
+        .await
+        .expect("open the backup");
+    let damaged = sqlx::query(
+        "UPDATE history_conversations SET encrypted_payload = zeroblob(64) \
+         WHERE conversation_id = \
+         (SELECT conversation_id FROM history_conversations ORDER BY conversation_id LIMIT 1)",
+    )
+    .execute(&mut backup)
+    .await
+    .expect("damage the record");
+    assert_eq!(damaged.rows_affected(), 1);
+    backup.close().await.expect("close the backup");
 
     start_the_new_build(&daemon).await;
 
-    let marker = std::fs::read_to_string(marker_beside(&daemon)).expect("the marker");
-    assert!(
-        marker.starts_with("sds3 copy unverified"),
-        "a copy that lacks a record of the backup is not verified: {marker:?}"
+    assert_eq!(
+        std::fs::read_to_string(marker_beside(&daemon)).expect("the marker"),
+        "sds3 copy complete\n",
+        "a copy that cannot take a record of the backup over is not verified, and the older \
+         build's marker stays for the next start"
     );
     let kept = leftover_backup_files(&daemon);
     assert!(
@@ -1320,12 +1341,12 @@ async fn a_backup_holding_records_history_lacks_is_kept_owner_only_and_stops_the
     }
     assert!(
         !ah_local_db::history::migration_recorded_beside(&daemon),
-        "drop-legacy-history refuses an unverified copy"
+        "drop-legacy-history refuses a copy nothing verified"
     );
     let refused = encrypt_database(&daemon, outside.path()).await;
     assert!(
         refused.as_ref().is_err_and(|message| message.contains("not verified")),
-        "encrypt-database refuses while the copy is unverified: {refused:?}"
+        "encrypt-database refuses while the copy is not verified: {refused:?}"
     );
     assert!(
         ah_local_db::sqlite_file_is_plaintext(&daemon).expect("header"),
@@ -1601,14 +1622,30 @@ async fn a_session_deleted_before_the_copy_finished_is_not_copied_back() {
     );
 }
 
+/// How `daemon.sqlite` records a session's deletion, if at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeletionRecord {
+    /// Not at all: a deletion before `session_deletions` existed, or on a
+    /// hosted server, which does not write it.
+    None,
+    /// A `session_deletions` row, which a single-user server writes in the
+    /// transaction that deletes the session.
+    SessionDeletions,
+    /// A `direct_session_deletions` row, kept until the session's origin
+    /// acknowledges the deletion.
+    DirectSessionDeletions,
+}
+
 /// What an older build left on a host it migrated, with a session deleted
 /// since: two chat-session records copied, that build's unchecked marker, and
 /// one record removed from history.sqlite by that build's deletion, which
-/// recorded nothing. With `dropped`, the legacy tables were dropped since, as
-/// on the hub. Returns the kept and the deleted session's ids.
+/// recorded nothing there; `daemon.sqlite` records the deletion as `recorded`
+/// says. With `dropped`, the legacy tables were dropped since, as on the hub.
+/// Returns the kept and the deleted session's ids.
 async fn older_build_deleted_a_session(
     daemon: &std::path::Path,
     dropped: bool,
+    recorded: DeletionRecord,
 ) -> (String, String) {
     let (legacy, _) = populate(daemon).await;
     let ids = write_chat_sessions(&legacy, &["chat-kept", "chat-deleted"]).await;
@@ -1618,6 +1655,11 @@ async fn older_build_deleted_a_session(
     copy_conversations(&legacy, &target).await.expect("the older build's copy");
     std::fs::write(marker_beside(daemon), b"sds3 copy complete\n")
         .expect("the older build's marker");
+    let org: String = sqlx::query_scalar("SELECT org_id FROM chat_sessions WHERE session_id = ?")
+        .bind(&ids[1])
+        .fetch_one(target.pool())
+        .await
+        .expect("the copied record");
     sqlx::query("DELETE FROM chat_sessions WHERE session_id = ?")
         .bind(&ids[1])
         .execute(target.pool())
@@ -1625,22 +1667,64 @@ async fn older_build_deleted_a_session(
         .expect("the older build deletes the session");
     drop(target);
     drop(legacy);
-    if dropped {
-        let db = Database::open_sqlite_path(daemon, &PoolConfig::default())
+    let db = Database::open_sqlite_path(daemon, &PoolConfig::default())
+        .await
+        .expect("open daemon.sqlite");
+    let deleted_at = "2026-12-06T10:00:00Z";
+    match recorded {
+        DeletionRecord::None => {}
+        DeletionRecord::SessionDeletions => {
+            sqlx::query(
+                "INSERT INTO session_deletions (session_id, org_id, deleted_at) VALUES (?, ?, ?)",
+            )
+            .bind(&ids[1])
+            .bind(&org)
+            .bind(deleted_at)
+            .execute(db.pool())
             .await
-            .expect("open daemon.sqlite");
+            .expect("the deletion's record");
+        }
+        DeletionRecord::DirectSessionDeletions => {
+            sqlx::query(
+                "INSERT INTO direct_session_deletions \
+                 (org_id, session_id, origin_device_id, deleted_at) VALUES (?, ?, ?, ?)",
+            )
+            .bind(&org)
+            .bind(&ids[1])
+            .bind("device-fixture")
+            .bind(deleted_at)
+            .execute(db.pool())
+            .await
+            .expect("the deletion's record");
+        }
+    }
+    if dropped {
         ah_local_db::history::migration::drop_legacy_history_tables_only(db.pool())
             .await
             .expect("drop the legacy tables");
-        db.close().await;
     }
+    db.close().await;
     (ids[0].clone(), ids[1].clone())
 }
 
+/// Whether `daemon.sqlite`'s legacy `chat_sessions` holds the record `id`.
+async fn legacy_table_holds_session(daemon: &std::path::Path, id: &str) -> bool {
+    let db = Database::open_sqlite_path(daemon, &PoolConfig::default())
+        .await
+        .expect("open daemon.sqlite");
+    let row = sqlx::query("SELECT 1 AS one FROM chat_sessions WHERE session_id = ?")
+        .bind(id)
+        .fetch_optional(db.pool())
+        .await
+        .expect("read the legacy table");
+    db.close().await;
+    row.is_some()
+}
+
 /// What this build's first start must leave after
-/// [`older_build_deleted_a_session`]: the deleted session still deleted, the
-/// copy verified, no backup, and the removal recorded (a backfilled
-/// tombstone).
+/// [`older_build_deleted_a_session`] with a deletion record: the deleted
+/// session still deleted, the copy verified, no backup, and the removal
+/// recorded (a backfilled tombstone).
 async fn assert_the_deleted_session_stays_deleted(
     daemon: &std::path::Path,
     kept: &str,
@@ -1672,47 +1756,231 @@ async fn assert_the_deleted_session_stays_deleted(
 }
 
 /// #71, a host an older build migrated, with the legacy tables in place: a
-/// session the user deleted since stays deleted and does not keep the copy
-/// unverified. This build's first start copies nothing (a copy is recorded),
-/// although the legacy table still holds the record, records the removal,
-/// verifies the copy and removes the backup.
+/// session the user deleted since, whose deletion `daemon.sqlite` records
+/// (here a direct session's deletion its origin has not acknowledged yet),
+/// stays deleted and does not keep the copy unverified. This build's first
+/// start records the removal, so the copy does not bring the record back
+/// although the legacy table still holds it, verifies the copy and removes
+/// the backup.
 #[tokio::test]
 async fn a_session_deleted_on_a_host_an_older_build_migrated_stays_deleted() {
     let dir = tempfile::tempdir().expect("tempdir");
     let daemon = dir.path().join("daemon.sqlite");
-    let (kept, deleted) = older_build_deleted_a_session(&daemon, false).await;
+    let (kept, deleted) =
+        older_build_deleted_a_session(&daemon, false, DeletionRecord::DirectSessionDeletions).await;
 
     start_the_new_build(&daemon).await;
 
     assert_the_deleted_session_stays_deleted(&daemon, &kept, &deleted).await;
-    let db = Database::open_sqlite_path(&daemon, &PoolConfig::default())
-        .await
-        .expect("open daemon.sqlite");
-    let legacy_row = sqlx::query("SELECT 1 AS one FROM chat_sessions WHERE session_id = ?")
-        .bind(&deleted)
-        .fetch_optional(db.pool())
-        .await
-        .expect("read the legacy table");
-    db.close().await;
     assert!(
-        legacy_row.is_some(),
+        legacy_table_holds_session(&daemon, &deleted).await,
         "the legacy table still holds the record: the online path drops nothing"
     );
 }
 
 /// #71, the hub's case: an older build migrated it, `drop-legacy-history`
 /// dropped the legacy tables, and the backup is the only other copy of a
-/// session the user deleted since. That session does not keep the copy
-/// unverified, so the plaintext backup does not stay for ever.
+/// session the user deleted since, whose deletion `daemon.sqlite` records
+/// (`session_deletions`, as a single-user server writes it). That session
+/// does not keep the copy unverified, so the plaintext backup does not stay
+/// for ever, and it is not written back from the backup into `daemon.sqlite`
+/// either.
 #[tokio::test]
 async fn on_the_hub_a_session_deleted_since_does_not_keep_the_plaintext_backup() {
     let dir = tempfile::tempdir().expect("tempdir");
     let daemon = dir.path().join("daemon.sqlite");
-    let (kept, deleted) = older_build_deleted_a_session(&daemon, true).await;
+    let (kept, deleted) =
+        older_build_deleted_a_session(&daemon, true, DeletionRecord::SessionDeletions).await;
 
     start_the_new_build(&daemon).await;
 
     assert_the_deleted_session_stays_deleted(&daemon, &kept, &deleted).await;
+    assert!(
+        !legacy_table_holds_session(&daemon, &deleted).await,
+        "the deleted session is not written back from the backup into daemon.sqlite"
+    );
+}
+
+/// #71, landing-mgr's ruling of 2026-12-11: a record a host an older build
+/// migrated lacks, whose deletion `daemon.sqlite` does not record, is taken as
+/// one that build's copy missed, and is copied, from the legacy tables or,
+/// once they are dropped, from the backup. A session that build deleted
+/// without any record of it therefore comes back; nothing tells it apart from
+/// a missed one. The copy is then verified and the backup removed.
+#[tokio::test]
+async fn a_session_an_older_build_removed_without_a_deletion_record_is_copied_back() {
+    for dropped in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let daemon = dir.path().join("daemon.sqlite");
+        let (kept, removed) =
+            older_build_deleted_a_session(&daemon, dropped, DeletionRecord::None).await;
+
+        start_the_new_build(&daemon).await;
+
+        assert!(
+            history_holds_session(&daemon, &removed).await,
+            "dropped={dropped}: a record without a deletion record is copied"
+        );
+        assert!(
+            history_holds_session(&daemon, &kept).await,
+            "dropped={dropped}: the other one is there"
+        );
+        assert_eq!(
+            history_tombstone(&daemon, &removed).await,
+            None,
+            "dropped={dropped}: nothing records it as removed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(marker_beside(&daemon)).expect("a marker"),
+            "sds3 copy verified\n",
+            "dropped={dropped}: the copy holds every record, and is verified"
+        );
+        assert!(
+            leftover_backup_files(&daemon).is_empty(),
+            "dropped={dropped}: the backup holds nothing history.sqlite lacks, and is removed: \
+             {:?}",
+            leftover_backup_files(&daemon)
+        );
+    }
+}
+
+/// #71: a record that reached `daemon.sqlite`'s legacy tables after an older
+/// build's copy (here an adapter conversation an older binary synced) is
+/// taken over at this build's first start, and the copy is then verified. An
+/// unchecked copy is not left as it is: a check alone would find the record
+/// missing for ever.
+#[tokio::test]
+async fn a_record_written_after_an_older_builds_copy_is_taken_over() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = dir.path().join("daemon.sqlite");
+    let originals = left_by_an_older_build(&daemon, 0, false).await;
+    let db = Database::open_sqlite_path(&daemon, &PoolConfig::default())
+        .await
+        .expect("open daemon.sqlite");
+    let legacy = EncryptedHistoryStore::new(
+        EncryptedChatHistoryStore::open_with_master_key(
+            db.pool().clone(),
+            SymmetricKey::from_bytes(MASTER_KEY),
+        )
+        .await
+        .expect("open chat store"),
+    );
+    let account = account();
+    legacy
+        .write_sync_page(SyncPage {
+            source: MESSAGES_SOURCE.to_string(),
+            partition: Some(account.partition()),
+            account: Some(account),
+            conversations: vec![numbered(7)],
+            position: Some("p2".to_string()),
+            complete: true,
+        })
+        .await
+        .expect("an older binary syncs one more conversation");
+    drop(legacy);
+    db.close().await;
+
+    start_the_new_build(&daemon).await;
+
+    assert_eq!(
+        open_history_beside(&daemon).await.conversation_count().await.expect("count"),
+        originals.len() as u64 + 1,
+        "the conversation written after the older build's copy is taken over"
+    );
+    assert_eq!(
+        std::fs::read_to_string(marker_beside(&daemon)).expect("a marker"),
+        "sds3 copy verified\n",
+        "and the copy is verified"
+    );
+    assert!(
+        leftover_backup_files(&daemon).is_empty(),
+        "the backup is removed: {:?}",
+        leftover_backup_files(&daemon)
+    );
+}
+
+/// #71, landing-mgr's ruling of 2026-12-11: a record an older build's copy
+/// missed, which only its backup still holds (it left the legacy tables
+/// before that copy, and on the hub the tables were dropped since), is
+/// written back from the backup and copied at this build's first start. Only
+/// then is the backup, which was that record's only other copy, removed.
+#[tokio::test]
+async fn a_record_an_older_builds_copy_missed_is_copied_from_its_backup() {
+    for dropped in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let daemon = dir.path().join("daemon.sqlite");
+        let originals = left_by_an_older_build(&daemon, 1, dropped).await;
+        assert_eq!(
+            open_history_beside(&daemon).await.conversation_count().await.expect("count"),
+            originals.len() as u64 - 1,
+            "dropped={dropped}: the older build's copy missed one conversation"
+        );
+
+        start_the_new_build(&daemon).await;
+
+        assert_eq!(
+            open_history_beside(&daemon).await.conversation_count().await.expect("count"),
+            originals.len() as u64,
+            "dropped={dropped}: the conversation only the backup held is copied"
+        );
+        assert_eq!(
+            std::fs::read_to_string(marker_beside(&daemon)).expect("a marker"),
+            "sds3 copy verified\n",
+            "dropped={dropped}: the copy holds every record of the backup, and is verified"
+        );
+        assert!(
+            leftover_backup_files(&daemon).is_empty(),
+            "dropped={dropped}: the backup is removed once nothing exists only in it: {:?}",
+            leftover_backup_files(&daemon)
+        );
+        assert!(ah_local_db::history::migration_recorded_beside(&daemon));
+    }
+}
+
+/// #71, FIX A of the lander's assessment: when the check of an older build's
+/// copy cannot run (here its backup cannot be read), the older build's
+/// marker is kept as it is, not replaced by an unverified one, so the next
+/// start takes the copy over and checks it again; the backup is kept, and
+/// the later steps refuse meanwhile. Once the backup is gone (the operator
+/// removed the unreadable file), the next start takes the copy over and
+/// verifies it.
+#[tokio::test]
+async fn an_older_builds_copy_whose_backup_cannot_be_read_keeps_its_marker_and_the_backup() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = dir.path().join("daemon.sqlite");
+    let originals = left_by_an_older_build(&daemon, 0, false).await;
+    for file in leftover_backup_files(&daemon) {
+        std::fs::remove_file(&file).expect("remove a backup file");
+    }
+    std::fs::write(backup_path_for(&daemon), vec![0x5a; 4096])
+        .expect("a backup that is no database");
+
+    start_the_new_build(&daemon).await;
+
+    assert_eq!(
+        std::fs::read_to_string(marker_beside(&daemon)).expect("a marker"),
+        "sds3 copy complete\n",
+        "the older build's marker is kept, so the next start takes the copy over again"
+    );
+    assert!(backup_path_for(&daemon).exists(), "the backup is kept");
+    assert!(
+        !ah_local_db::history::migration_recorded_beside(&daemon),
+        "drop-legacy-history refuses meanwhile"
+    );
+
+    remove_pre_migration_backup(&daemon).expect("the operator removes the unreadable backup");
+    ah_local_db::history::forget_this_process_check_for_tests(&daemon);
+    start_the_new_build(&daemon).await;
+
+    assert_eq!(
+        std::fs::read_to_string(marker_beside(&daemon)).expect("a marker"),
+        "sds3 copy verified\n",
+        "the next start takes the copy over and verifies it"
+    );
+    assert_eq!(
+        open_history_beside(&daemon).await.conversation_count().await.expect("count"),
+        originals.len() as u64
+    );
 }
 
 /// #71, a session the chat-history sync merged into another while the first
