@@ -518,3 +518,136 @@ evidence = ["x#y"]
     assert_eq!(id("grok-4-fast").as_deref(), Some("second"));
     assert_eq!(id("grok-3-mini"), None);
 }
+
+/// The `index`th `[[surface.match]]` rule of the row with this id.
+fn rule_mut<'a>(value: &'a mut toml::Value, id: &str, index: usize) -> &'a mut toml::value::Table {
+    row_mut(value, id)
+        .get_mut("match")
+        .and_then(toml::Value::as_array_mut)
+        .and_then(|rules| rules.get_mut(index))
+        .and_then(toml::Value::as_table_mut)
+        .unwrap_or_else(|| panic!("no rule {index} in row {id}"))
+}
+
+/// A list dimension (auth mode, plan state, request caching, retention)
+/// overlaps when the two rules share a value, or when one leaves the list
+/// unset. Only plan state tells the Claude Code subscription row apart from the
+/// short row's usage-credits rule, and only auth mode tells it apart from the
+/// API-key rule. Three edits would each put a subscription session on both
+/// rows: the short row also taking an `unknown` plan state, the short row
+/// dropping its plan-state list, or the API-key rule also taking
+/// subscriptions. The loader refuses each one and names both rows
+/// (`specs/Inbox-Prioritization.md` § "Surface identification").
+///
+/// @tag inbox-prioritization
+/// @spec specs/Inbox-Prioritization.md#surface-identification
+#[test]
+fn list_dimensions_overlap_on_a_shared_value_or_an_unset_list() {
+    let overlap = |value: &toml::Value| match load(value) {
+        Err(SurfaceCatalogError::Overlap { first, second, .. }) => (first, second),
+        other => panic!("the two Claude Code rows must overlap: {other:?}"),
+    };
+    let claude_code_rows = (
+        "claude-code-subscription".to_string(),
+        "claude-code-short".to_string(),
+    );
+
+    let mut value = builtin_value();
+    let credits = rule_mut(&mut value, "claude-code-short", 1);
+    credits.insert(
+        "plan_states".into(),
+        toml::Value::Array(vec!["usage-credits".into(), "unknown".into()]),
+    );
+    assert_eq!(overlap(&value), claude_code_rows, "a shared plan state");
+
+    let mut value = builtin_value();
+    rule_mut(&mut value, "claude-code-short", 1).remove("plan_states");
+    assert_eq!(overlap(&value), claude_code_rows, "no plan-state list");
+
+    let mut value = builtin_value();
+    let api_key = rule_mut(&mut value, "claude-code-short", 0);
+    api_key.insert(
+        "auth".into(),
+        toml::Value::Array(vec!["api-key".into(), "subscription".into()]),
+    );
+    assert_eq!(overlap(&value), claude_code_rows, "a shared auth mode");
+}
+
+/// A rule with both version bounds matches the versions from its
+/// `min_agent_version` (inclusive) up to its `below_agent_version`
+/// (exclusive), as the catalog's header documents. It does not match a key
+/// with no version at all. A rule whose range is empty or inverted can match
+/// nothing, and the loader refuses it, naming its row.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Inbox-Prioritization.md#surface-identification
+#[test]
+fn a_rule_with_both_version_bounds_matches_the_versions_between_them() {
+    let bounded = |min: &str, below: &str| {
+        let mut value = builtin_value();
+        let rule = rule_mut(&mut value, "claude-code-subscription", 0);
+        rule.insert("min_agent_version".into(), min.into());
+        rule.insert("below_agent_version".into(), below.into());
+        load(&value)
+    };
+    let catalog = bounded("2.1.286", "2.2").expect("a range with versions in it loads");
+    let id = |version: Option<&str>| {
+        let key = SurfaceKey {
+            host: "api.anthropic.com".into(),
+            model: "claude-opus-5-5".into(),
+            agent: Some(AgentSoftware::Claude),
+            agent_version: version.map(str::to_string),
+            auth: Some(AuthMode::Subscription),
+            plan_state: PlanState::WithinPlan,
+            ..SurfaceKey::default()
+        };
+        catalog.identify(&key).map(|found| found.row.id.0.clone())
+    };
+    let subscription = Some("claude-code-subscription".to_string());
+    assert_eq!(id(Some("2.1.286")), subscription);
+    assert_eq!(id(Some("2.1.300")), subscription);
+    assert_eq!(id(Some("2.1.285")), None);
+    assert_eq!(id(Some("2.2.0")), None);
+    assert_eq!(id(None), None);
+
+    for (min, below) in [("2.1.286", "2.1.286"), ("2.1.286", "2.1.200")] {
+        let error = bounded(min, below).expect_err("an empty range is refused");
+        assert!(
+            matches!(
+                &error,
+                SurfaceCatalogError::InvalidRow { row, .. }
+                    if row.as_str() == "claude-code-subscription"
+            ),
+            "[{min}, {below}): {error}"
+        );
+    }
+}
+
+/// An idle compaction happens after some idle time and by the end of the
+/// lifetime, so the loader takes a `fraction` in (0, 1] and nothing else. It
+/// refuses 0, which would compact at the anchor itself, and anything above 1,
+/// naming the row; 1 loads.
+#[test]
+fn an_idle_compaction_fraction_must_be_above_zero_and_at_most_one() {
+    let with_fraction = |fraction: f64| {
+        let mut value = builtin_value();
+        row_mut(&mut value, "claude-code-subscription")
+            .get_mut("idle_compaction")
+            .and_then(toml::Value::as_table_mut)
+            .expect("the subscription row's idle compaction")
+            .insert("fraction".into(), toml::Value::Float(fraction));
+        load(&value)
+    };
+    with_fraction(1.0).expect("a compaction at the end of the lifetime loads");
+    for fraction in [0.0, 1.5] {
+        let error = with_fraction(fraction).expect_err("outside (0, 1]");
+        assert!(
+            matches!(
+                &error,
+                SurfaceCatalogError::InvalidRow { row, .. }
+                    if row.as_str() == "claude-code-subscription"
+            ),
+            "{fraction}: {error}"
+        );
+    }
+}

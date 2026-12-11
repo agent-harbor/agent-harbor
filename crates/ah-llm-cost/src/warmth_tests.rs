@@ -1607,3 +1607,82 @@ fn expiring_starts_only_once_less_than_the_reach_margin_is_left() {
         WarmthState::Expiring
     );
 }
+
+/// The activity fallback reads the row that the configured host and model
+/// identify, the way the captured path does. A surface that does not bill by
+/// token reads `neutral` at any time; it is not `unknown`, because both the row
+/// and the anchor are known. A `learned` row with 20 or more (idle gap, hit)
+/// samples uses the fitted lifetime, less the activity margin; with fewer
+/// samples the catalog default applies (`specs/Inbox-Prioritization.md`
+/// § "What is estimated"; § "Sources, in order of precedence", items 4 and 5).
+///
+/// @tag inbox-prioritization
+/// @spec specs/Inbox-Prioritization.md#what-is-estimated
+/// @spec specs/Inbox-Prioritization.md#sources-in-order-of-precedence
+#[test]
+fn the_activity_fallback_keeps_neutral_rows_neutral_and_fits_learned_lifetimes() {
+    let (catalog, prices) = (catalog(), prices());
+    let activity = |model: &str| {
+        Some(ActivityAnchor {
+            at: t(0),
+            model: model.into(),
+        })
+    };
+
+    // Gemini CLI on a Google login counts requests against a quota.
+    let gemini_cli = SessionObservations {
+        context: context(
+            "cloudcode-pa.googleapis.com",
+            Some(AgentSoftware::Gemini),
+            Some(AuthMode::Subscription),
+            PlanState::Unknown,
+        ),
+        activity: activity("gemini-2.5-pro"),
+        ..SessionObservations::default()
+    };
+    for now in [t(10), t(86_400)] {
+        let estimate = warmth(&gemini_cli, &catalog, &prices, now);
+        assert_eq!(
+            estimate.surface.as_ref().map(SurfaceId::as_str),
+            Some("gemini-cli-google-login")
+        );
+        assert_eq!(estimate.state, WarmthState::Neutral);
+        assert_eq!(estimate.source, Some(WarmthSource::Activity));
+        assert_eq!((estimate.deadline, estimate.stake), (None, None));
+    }
+
+    // Codex on a ChatGPT plan is `learned`, with a 180 s default. The
+    // samples hit every 30 s up to 240 s idle and miss from 270 s to 600 s,
+    // 20 in all, which fits 240 s. The deadline is the activity plus 240 s,
+    // less the 60 s activity margin.
+    let fitted = samples(
+        "gpt-6-luna",
+        (1..=8)
+            .map(|step| (step * 30, true))
+            .chain((9..=20).map(|step| (step * 30, false))),
+    );
+    let codex = |gap_samples: &[GapSample]| SessionObservations {
+        context: context(
+            "chatgpt.com",
+            Some(AgentSoftware::Codex),
+            Some(AuthMode::Subscription),
+            PlanState::Unknown,
+        ),
+        activity: activity("gpt-6-luna"),
+        gap_samples: gap_samples.to_vec(),
+        ..SessionObservations::default()
+    };
+    let estimate = warmth(&codex(fitted.as_slice()), &catalog, &prices, t(10));
+    assert_eq!(
+        estimate.surface.as_ref().map(SurfaceId::as_str),
+        Some("codex-chatgpt-plan")
+    );
+    assert_eq!(estimate.ttl_secs, Some(240));
+    assert_eq!(estimate.deadline, Some(t(180)));
+    assert_eq!(estimate.confidence, WarmthConfidence::Learned);
+    assert_eq!(estimate.source, Some(WarmthSource::Activity));
+    // 19 samples: the 180 s default, less the margin.
+    let estimate = warmth(&codex(&fitted[..19]), &catalog, &prices, t(10));
+    assert_eq!(estimate.ttl_secs, Some(180));
+    assert_eq!(estimate.deadline, Some(t(120)));
+}
