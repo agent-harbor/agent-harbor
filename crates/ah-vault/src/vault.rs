@@ -1736,6 +1736,13 @@ impl Vault {
     /// 1, or 1 for a new object), which the version is worked out for before
     /// sealing, under the ledger lock. The object file is written whole before
     /// the ledger.
+    ///
+    /// Content a relay served is recorded as such ([`Self::relay_content`])
+    /// before the object file is written, and content of the device's own
+    /// clears the record only once the file and the ledger are written: a
+    /// write that stops between the two leaves the object counted as relay
+    /// content, which fails closed (the migration step leaves it for the
+    /// relay's copy), and never relay content at rest that is not counted.
     fn seal_personal_object(
         &mut self,
         id: String,
@@ -1748,12 +1755,15 @@ impl Vault {
             let unlocked = self.unlocked()?;
             unlocked.umk.clone()
         };
-        let from_relay = self.holds_relay_content_after(&id, plaintext, origin)?;
         let _ledger = self.lock_ledger()?;
+        let from_relay = self.holds_relay_content_after(&id, plaintext, origin)?;
         let mut state = self.read_sync_state()?;
         let version = self.next_write_version(&state, &id)?;
         let object = self.seal_personal_in_format(&umk, id.clone(), plaintext, version)?;
 
+        if from_relay {
+            self.record_relay_content(&id, true)?;
+        }
         self.ensure_objects_dir()?;
         self.write_object(&object)?;
 
@@ -1764,7 +1774,9 @@ impl Vault {
             entry.version = bound;
         }
         self.write_sync_state(&state)?;
-        self.record_relay_content(&id, from_relay)?;
+        if !from_relay {
+            self.record_relay_content(&id, false)?;
+        }
 
         Ok(id)
     }
@@ -1869,16 +1881,17 @@ impl Vault {
     /// its `version` in the sync-state ledger. Used by `pull` to install a
     /// remote object (already opaque ciphertext) and stamp the authoritative
     /// version the server returned. Does **not** require an unlocked session
-    /// (the object is opaque); opening it later does.
+    /// (the object is opaque); opening it later does. The object is recorded
+    /// as relay content ([`Self::relay_content`]) before its file is written.
     pub fn write_sealed_object(&mut self, object: &SealedObject, version: u64) -> Result<()> {
         validate_object_id(&object.id)?;
         self.ensure_objects_dir()?;
-        self.write_object(object)?;
         let _ledger = self.lock_ledger()?;
+        self.record_relay_content(&object.id, true)?;
+        self.write_object(object)?;
         let mut state = self.read_sync_state()?;
         state.mark_synced(&object.id, version);
-        self.write_sync_state(&state)?;
-        self.record_relay_content(&object.id, true)
+        self.write_sync_state(&state)
     }
 
     /// Set the recorded version for an object id without rewriting ciphertext.

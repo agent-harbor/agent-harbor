@@ -486,15 +486,18 @@ impl Vault {
     /// Install a copy that opened under the relay's labels
     /// ([`Self::open_pulled_object`]): its file (in format 2 recording the
     /// version it opened under) is written whole first, then the ledger records
-    /// the version as acknowledged (`synced_version`).
+    /// the version as acknowledged (`synced_version`). The object is recorded
+    /// as relay content ([`Self::relay_content`]) before its file is written,
+    /// so an install that stops part way never leaves relay content at rest
+    /// that the record does not count.
     pub fn install_pulled_object(&mut self, pulled: &PulledObject) -> Result<()> {
         self.ensure_objects_dir()?;
         let _ledger = self.lock_ledger()?;
+        self.record_relay_content(&pulled.object_id, true)?;
         self.write_object(&pulled.object)?;
         let mut state = self.read_sync_state()?;
         state.mark_synced(&pulled.object_id, pulled.version);
-        self.write_sync_state(&state)?;
-        self.record_relay_content(&pulled.object_id, true)
+        self.write_sync_state(&state)
     }
 
     /// The copy of the personal object `object_id` a push presents at
@@ -1407,5 +1410,41 @@ mod tests {
             vault.relay_content().expect("record"),
             BTreeSet::from([synced])
         );
+    }
+
+    /// **Relay content is recorded before it is written.** On each path that
+    /// writes content a relay served (a seal of merged content, a snapshot's
+    /// install, a pull's install), a write whose record cannot be written
+    /// (here the record's path is a directory) leaves the device's own
+    /// content at rest: the content at rest never runs ahead of the record,
+    /// so a write that stops between the two leaves the object counted as
+    /// relay content, which fails closed.
+    #[test]
+    fn relay_content_that_cannot_be_recorded_is_not_written() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut vault = Vault::open(dir.path().join("credentials"));
+        vault.create("passphrase").expect("create the vault");
+        vault.unlock("passphrase").expect("unlock the vault");
+        let id = crate::object::object_id("work", "claude");
+        vault.seal_personal_with_id(&id, br#"{"token":"relay"}"#).expect("seal");
+        let relay_copy = vault.read_sealed_object(&id).expect("read").expect("held");
+        vault.seal_personal_with_id(&id, br#"{"token":"own"}"#).expect("own content");
+        let path = vault.paths.vault_dir().join(RELAY_CONTENT_FILE);
+        fs::remove_file(&path).expect("remove the record");
+        fs::create_dir(&path).expect("a record that cannot be written");
+        let at_rest = |vault: &mut Vault| vault.open_object(&id).expect("open");
+
+        let merged = vault.seal_relay_content_with_id(&id, br#"{"token":"merged"}"#);
+        assert!(merged.is_err(), "{merged:?}");
+        assert_eq!(at_rest(&mut vault), br#"{"token":"own"}"#, "a merge");
+
+        let installed = vault.write_sealed_object(&relay_copy, 3);
+        assert!(installed.is_err(), "{installed:?}");
+        assert_eq!(at_rest(&mut vault), br#"{"token":"own"}"#, "a snapshot");
+
+        let pulled = vault.open_pulled_object(&relay_copy, &id, 3).expect("opens");
+        let installed = vault.install_pulled_object(&pulled);
+        assert!(installed.is_err(), "{installed:?}");
+        assert_eq!(at_rest(&mut vault), br#"{"token":"own"}"#, "a pull");
     }
 }
