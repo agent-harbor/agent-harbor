@@ -2328,6 +2328,34 @@ with `ah <agent>` (`ah acp client` for `acp`, `ah agent start` for the
 internal types), which runs the selection, remote or local, before the agent
 process starts and binds the choice to the task's session.
 
+#### Create Task / Session: a one-off provider key
+
+A key no registered account owns (`llmProvider.apiKey`, or a provider key in
+the launching environment) is held in the vault for the session's recovery
+([Agent-Session-Supervision.md §3.1 rule 3](../Agent-Session-Supervision.md#31-what-a-launch-records-and-when-it-becomes-live)).
+
+_Manager decision 2026-12-10, pending the operator's review._ When the vault
+is locked, task creation is refused with `423 Locked`. The vault is checked
+before the task row is written, so a refused creation leaves no task,
+session, obligation, workspace or process:
+
+```json
+{
+  "type": "https://docs.agent-harbor.com/errors/vault-locked",
+  "title": "Vault locked",
+  "status": 423,
+  "code": "vault-locked",
+  "detail": "The vault is locked, so the launch's one-off key cannot be held for recovery. Unlock the vault and retry; nothing was started."
+}
+```
+
+_Operator decision 2026-12-10._ On a device with no vault, or with
+`supervision.retain-one-off-keys` off, the task is created without retaining
+the key, and the `201 Created` response carries a warning that the session
+cannot recover unattended. The warning's shape (proposed: a `warnings` array
+of `{ "code": "one-off-key-not-retained", "message" }`) is pending the
+operator's review.
+
 #### Create Task / Session: the Manager's baseline conversation
 
 ☐ Proposed (2026-11-15), for the operator; it implements the operator's decision of
@@ -3128,7 +3156,12 @@ Every item waiting for the operator, in the next-item selector's order
 ([Inbox-Prioritization.md](../Inbox-Prioritization.md#next-item-selector)), so
 the WebUI, the TUI and the CLI render one order instead of computing their own.
 The sessions are scoped as on `GET /api/v1/sessions`, including its `org_id`
-and `project_id` query filters.
+and `project_id` query filters. ☐ An `async_feedback` item whose request names
+no session (q6, operator 2026-12-04) has no `session`; it carries `taskId` and
+the task's title instead, its id is `feedback:<requestId>`, and its task is
+scoped as on `GET /api/v1/tasks`
+([Inbox-Prioritization.md → How the server serves it](../Inbox-Prioritization.md#how-the-server-serves-it)).
+_Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)._
 
 ```json
 {
@@ -3560,6 +3593,24 @@ loop's decision point and an agentic campaign manager all claim here.
       feedback, a sudo or egress gate, an AREQ's approval, an interactive
       command, a call's verdict, an unreviewed note) is a person's to decide, which no consent covers: a Manager's
       claim on it is refused with `403`. _Approved 2026-12-09 by ZK (Manager claim kinds)._
+      ☐ Not built. _Approved 2026-12-10 by ZK (q7: Manager auto-answer of async feedback; user default set)._ (ah-manager-questions q7, amending the 2026-12-09 Manager claim kinds ruling; the operator, 2026-12-10: "Yes, when opted in"): async feedback leaves that list. An
+      `async_feedback` item's claim needs its session's consent to `feedback`
+      (or `all`), since the Manager answering the agent's request is that
+      category's act ([Agent-Question-Automation.md → the categories](../Agent-Question-Automation.md));
+      otherwise it is refused with `403`, naming consent, as above. A request
+      that names no session (its item id is `feedback:<requestId>`) has no
+      session's consent; it is opted in by the **default auto-answer set** of
+      the user who created its task (`manager_default_auto_answer`, § User
+      Preferences; the operator chose this 2026-12-10). A Manager's claim on it
+      needs `feedback` (or `all`) in that set, and is otherwise refused with
+      `403`, naming consent. When the set covers it, it is claimed, released
+      and stopped as any item is, and the Manager answers it through
+      `POST /api/v1/tasks/{id}/feedback/{fid}/respond`, which applies the same
+      check. When it does not, a claim, its release and `stop-manager` by any
+      other caller answer `404`, as for an `unreviewed_note`. A request that
+      names a session is decided by that session's consent alone: the user's
+      default neither widens nor narrows it, so a session launched with no
+      set, or `none`, still gets no Manager act.
     - A direct session's item is claimed and released at its origin, as for
       any caller (below).
     - A Manager token never calls § Deliver a Manager decision: the Manager
@@ -5706,8 +5757,8 @@ A feedback request flows through four stages:
   - `timeout` _(optional, default 24h)_: ISO-8601 duration or shorthand
     (`24h`, `30m`). After expiry the server moves the request to
     `expired` and emits a `feedback_expired` SSE event.
-  - `sessionId` _(required; ☐ proposed, operator 2026-11-27, not built: a
-    request without it is refused with `400`)_: the session that created the
+  - `sessionId` _(required, operator 2026-11-27: a request without it is
+    refused with `400`)_: the session that created the
     request. Every feedback request names its session, so an async request is an
     inbox item of that session. Used
     by the loop driver to route the response back via the system-message
@@ -6884,6 +6935,25 @@ are updated.
     chip of a task card or list row show the real figure when it is `true` and
     the API-equivalent one when it is `false`
     ([WPAR-AREQ1](../WebUI-PRD.md#wpar-areq1)).
+  - ☐ Not built. _Approved 2026-12-10 by ZK (q7: Manager auto-answer of async feedback; user default set)._ (ah-manager-questions q7, amending the 2026-12-09 Manager claim kinds ruling; the operator, 2026-12-10: "Yes, when opted in", option (b)): `manager_default_auto_answer`
+    (array of auto-answer category strings, the values of
+    [Agent-Question-Automation.md § Category values](../Agent-Question-Automation.md#category-values))
+    is the user's **default auto-answer set**. When it is unset, the set is
+    `questions`, `permissions`, `feedback` and `continue`: `all` without
+    `product-decisions`, so a Manager starts with broad rights that the user
+    narrows or widens by setting it (the operator, 2026-12-10).
+    `safety-prompts` keeps its own on-by-default rule. The set decides
+    which of the user's requests that name no session a Manager may answer: a
+    feedback request with no session (a human-response wait's) is answered by
+    a Manager only when the set holds `feedback` or `all`
+    (§ A Manager session's own claim). It never applies to a request that
+    names a session; that session's own consent decides it. Only the user sets
+    it: the route keeps its rule that a `PUT` writes the caller's own document,
+    a Manager's credential is refused (`403`, the route is not on the Manager
+    token allowlist) and an SDK token is refused. A `PUT` with a value that is
+    not a category is `400`, naming it. A local server reads and writes
+    `[manager] default-auto-answer` in the user's configuration file instead
+    ([Configuration.md → `[manager]`](../Configuration.md#manager-section)).
   - ☐ `ui_activity` (operator, 2026-11-23) is, on a multi-user server,
     the user's copy of their personal `[ui.activity]` configuration table
     (the saved GUI style, the style rules, each style's overrides and the
@@ -7918,6 +7988,8 @@ Body (optional): `{ "reason"?: string }`. `200 AreqEntry` with
   "waiting": { "proposedAreqs": 2, "feedbackRequests": 0 },  // badge; feedbackRequests is 0 until forks link to the inbox
   "summary": null,                      // written on expiry (FM-AREQ48), Markdown
   "currentSessionId": "s_01JD...",      // the session that answered the latest Manager turn, which takes the next message within conversation-stickiness-secs; null before one
+  "sessionId": "s_conv_01JD...",        // ☐ Proposed 2026-12-10: the conversation's own session id, whose event stream is the fused stream
+  "main": false,                        // ☐ Proposed 2026-12-10: the Manager's main conversation (one per Manager; never settled or hidden; listed first)
 }
 ```
 
@@ -8000,25 +8072,50 @@ still reports 0). An unknown `status` is `400`.
 `200 { "items": [Turn, ...] }`, oldest first. `afterSeq` is for polling a
 live conversation.
 
+###### `GET /api/v1/manager/conversations/{id}/events` (SSE)
+
+_☐ Proposed 2026-12-10, approval pending._ The conversation's fused stream
+([Manager-Agent.md → A conversation is a session](../Manager-Agent.md#a-conversation-is-a-session)).
+It replays from the start, or from after `Last-Event-ID` or `from`, and then
+follows the conversation live. It has three frame types:
+
+- `turn`: a `Turn`. An operator turn is the session's user message. A Manager
+  turn marks that reply as final; its text is the last message the serving
+  session already streamed.
+- `lineage`: `{ "sessionId", "role": "reply" | "distill", "forTurn": <seq>,
+"reused": bool }`, one per routing decision, in the order the decisions were
+  made. A session's first lineage frame comes before its first event. `reused`
+  is true when the turn router kept the conversation's live session
+  (stickiness), and false for a fresh fork.
+- `session`: `{ "sessionId", "event": SessionEvent }`. An event of a serving
+  session, in the shape `GET /sessions/{id}/events` sends it. The prompts the
+  server gave that session (its seed and its kick-off) are left out.
+
+A frame's id resumes the stream after it: a reconnect gets every frame not yet
+delivered, and none twice. The same stream is served at
+`GET /api/v1/sessions/{sessionId}/events` for the conversation's `sessionId`.
+`404` for another tenant's conversation.
+
 ###### `POST /api/v1/manager/conversations/{id}/turns`
 
 Body: `{ "text": string, "author"?: "operator"|"manager", "forkSessionId"?: string }`.
 The WebUI sends only `text` (an operator turn). The Manager's
 `ah agent conversation` sends `author: "manager"` and its fork's session id. `201 Turn`. A turn in a settled or hidden conversation
-makes it `active` again (FM-AREQ46). Where an operator turn goes
-(FM-AREQ27, FM-AREQ47): while the conversation is live, within
-`conversation-stickiness-secs`, to the conversation's own session (stickiness,
-independent of the event-fork knobs); once it has gone quiet, to a fresh fork
-from the latest journal whose kick-off prompt names the conversation and its
-history. Implemented: the fresh-fork path, for every operator turn (the
-kick-off template is `ah-lib/agents/manager/Conversation-Kickoff.md`); ☐ TODO
-(ux-ledger): the sticky path. When the server runs no Manager, or the fork
-fails, a `system` turn says so. In every case the answer arrives as a later turn,
-so poll `turns?afterSeq=`.
+makes it `active` again (FM-AREQ46). The turn router decides where an
+operator turn goes
+([Manager-Agent.md → The turn router](../Manager-Agent.md#the-turn-router);
+FM-AREQ27, FM-AREQ47). Within `conversation-stickiness-secs` it goes to the
+conversation's own session. Once the conversation has gone quiet, it goes to a
+fresh fork from the latest journal, whose kick-off prompt names the conversation
+and its history (the template is
+`ah-lib/agents/manager/Conversation-Kickoff.md`). When the server runs no
+Manager, or the fork fails, a `system` turn says so. The answer arrives as a
+later turn and streams on the conversation's events (☐ Proposed 2026-12-10).
 
 ###### `POST /api/v1/manager/conversations/{id}/settle`
 
-Body: `{ "note"?: string }`. `200 ConversationSummary`. `409 Conflict` while a
+Body: `{ "note"?: string }`. `200 ConversationSummary`. `409 Conflict` for the
+main conversation (☐ Proposed 2026-12-10), and while a
 proposed AREQ belongs to it; its `detail` names their keys (FM-AREQ46). An open feedback request of the
 conversation refuses it too (FM-AREQ46). ☐ Later (ux-ledger): the conversation's
 forks are not linked to the inbox yet, so v1 checks proposed AREQs only.
