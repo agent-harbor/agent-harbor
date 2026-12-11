@@ -558,4 +558,43 @@ mod tests {
             }
         );
     }
+
+    /// "`Debug` is manual and never renders a share token": it renders every other field of
+    /// the target, which the daemon and the dashboard log, with the token redacted.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn debug_renders_the_target_with_the_share_token_redacted() {
+        let shared = format!(
+            "{:?}",
+            OpenTarget::Shared {
+                session_id: "s-1".into(),
+                share_token: "very-secret".into(),
+                host: Some("http://h".into()),
+            }
+        );
+        for shown in ["Shared", "\"s-1\"", "[REDACTED]", "\"http://h\""] {
+            assert!(shared.contains(shown), "{shared} does not show {shown}");
+        }
+        assert!(
+            !shared.contains("very-secret"),
+            "{shared} shows the share token"
+        );
+        let task = format!(
+            "{:?}",
+            OpenTarget::Task {
+                task_id: "t-1".into()
+            }
+        );
+        assert!(task.contains("Task") && task.contains("\"t-1\""), "{task}");
+        let portal = format!(
+            "{:?}",
+            OpenTarget::Portal {
+                page: "account-limits".into()
+            }
+        );
+        assert!(
+            portal.contains("Portal") && portal.contains("\"account-limits\""),
+            "{portal}"
+        );
+    }
 }
