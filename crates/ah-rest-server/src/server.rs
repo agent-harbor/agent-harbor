@@ -2500,6 +2500,12 @@ impl Server {
                 get(handlers::manager_conversations::list_turns)
                     .post(handlers::manager_conversations::post_turn),
             )
+            // The conversation's fused stream (Manager-Agent.md § Manager
+            // Conversations, "A conversation is a session").
+            .route(
+                "/manager/conversations/:id/events",
+                get(handlers::manager_conversations::stream_conversation_events),
+            )
             .route(
                 "/manager/conversations/:id/settle",
                 post(handlers::manager_conversations::settle_conversation),
