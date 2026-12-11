@@ -907,4 +907,63 @@ mod dispatch_tests {
         );
         assert_eq!(priced, DispatchAdmission::Admitted);
     }
+
+    /// Each limit is the cap of ONE scope over ONE window, so a turn is
+    /// weighed only against that scope's spend in that window: a sibling
+    /// scope of the same kind, another kind of scope with the same id, or
+    /// the same scope's spend in another window never trips it, however far
+    /// over the cap that spend is. The limit's own row still does.
+    #[test]
+    fn a_turn_limit_reads_only_its_own_scope_in_its_own_window() {
+        let prices = PriceTable::builtin().expect("built-in price table");
+        let enforcer = SpendEnforcer::new(
+            &prices,
+            SpendEnforcerPolicy::default(),
+            vec![role_limit(SpendWindowKind::Daily, Some(100_000), None)],
+        );
+        let request = TurnRequest {
+            model: "claude-sonnet-5-5",
+            prompt_tokens: 1_000,
+            on: None,
+            subscription: None,
+        };
+        let elsewhere = [
+            row(
+                SpendScopeKind::Role,
+                "review",
+                SpendWindowKind::Daily,
+                500_000,
+            ),
+            row(
+                SpendScopeKind::Department,
+                "implementation",
+                SpendWindowKind::Daily,
+                500_000,
+            ),
+            row(
+                SpendScopeKind::Role,
+                "implementation",
+                SpendWindowKind::Weekly,
+                500_000,
+            ),
+        ];
+        assert!(
+            matches!(
+                enforcer.check_turn_admission(&request, &elsewhere),
+                TurnAdmission::Admitted { .. }
+            ),
+            "spend of other scopes and windows tripped the limit"
+        );
+        let mut with_own = elsewhere.to_vec();
+        with_own.push(row(
+            SpendScopeKind::Role,
+            "implementation",
+            SpendWindowKind::Daily,
+            100_000,
+        ));
+        assert!(matches!(
+            enforcer.check_turn_admission(&request, &with_own),
+            TurnAdmission::Refused { .. }
+        ));
+    }
 }
