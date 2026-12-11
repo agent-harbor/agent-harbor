@@ -193,6 +193,16 @@ pub enum ServerError {
     #[error("Session inspection in progress; retry after {retry_after_secs}s")]
     InspectionInProgress { retry_after_secs: u64 },
 
+    /// A message a session sends as itself, past its own or its target's
+    /// bound (ANC-AREQ7, `specs/REST-Service/API.md` § Send Prompt, "A session
+    /// as the sender"): `429` with `Retry-After` and
+    /// `code: "session_message_bound"`. Nothing was recorded.
+    #[error(
+        "too many messages from this session, or to that one, in the last minute; nothing was \
+         sent; retry after {retry_after_secs}s"
+    )]
+    SessionMessageBound { retry_after_secs: u64 },
+
     /// A usage post's item that is malformed (`POST /api/v1/llm-proxy/usage`,
     /// `specs/REST-Service/API.md`): `400` with `code:
     /// "llm_usage_item_invalid"` and `itemIndex`, the item's position in the
@@ -795,6 +805,13 @@ impl ServerError {
                 detail: self.to_string(),
                 errors: Default::default(),
             },
+            ServerError::SessionMessageBound { .. } => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/too-many-requests".to_string(),
+                title: "Too Many Requests".to_string(),
+                status: Some(StatusCode::TOO_MANY_REQUESTS.as_u16()),
+                detail: self.to_string(),
+                errors: Default::default(),
+            },
             ServerError::InspectionInProgress { .. } => ProblemDetails {
                 problem_type: "https://docs.example.com/errors/inspection-in-progress".to_string(),
                 title: "Inspection In Progress".to_string(),
@@ -1099,6 +1116,23 @@ impl IntoResponse for ServerError {
             };
             return (
                 status,
+                [(
+                    axum::http::header::RETRY_AFTER,
+                    axum::http::HeaderValue::from(*retry_after_secs),
+                )],
+                Json(body),
+            )
+                .into_response();
+        }
+        if let ServerError::SessionMessageBound { retry_after_secs } = &self {
+            let mut body =
+                serde_json::to_value(self.to_problem()).unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(fields) = body.as_object_mut() {
+                fields.insert("code".to_string(), "session_message_bound".into());
+                fields.insert("retryAfterSeconds".to_string(), (*retry_after_secs).into());
+            }
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
                 [(
                     axum::http::header::RETRY_AFTER,
                     axum::http::HeaderValue::from(*retry_after_secs),

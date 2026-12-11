@@ -1,0 +1,63 @@
+#+TITLE: Review-bench requires every snapshot to carry supervisor check rates, but publishes unchecked record-mode snapshots at confidence ok
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: specs only
+  :spec: specs/Review-Bench/Requirements.md RVB-AREQ3 (Observed); specs/Review-Bench/Score-Contract.md § Provenance, § Confidence; specs/Review-Bench/Data-Sources.md (=record= mode)
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-rb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  RVB-AREQ3's Observed clause (Requirements.md:78-83): "each snapshot carries,
+  per supervisor configuration, the accepted-without-evidence and
+  contradicted-rejection rates, the presentation-position effect, the
+  later-outcome rates and the family-match effect". The other pages allow
+  snapshots without most of these:
+  - Data-Sources.md:76-77: "Scores can be computed from =record= data alone,
+    labelled =checks: none=".
+  - Score-Contract.md:151-152: =checks= is "=full=, =partial= or =none=
+    (decisions from =record= mode whose checks have not run yet)".
+  - Supervisor-Checks.md:138-139 publishes later-outcome rates only "for
+    windows old enough".
+
+* Expected
+
+  Score-Contract.md:190-194 derives =confidence= from evidence thresholds and
+  =erratic= / =biased= status only. =checks= does not enter it. A supervisor
+  that was never checked can never be =erratic=, so a =checks: none= snapshot
+  publishes at =confidence: ok=. Account selection treats =ok= as signal
+  ("Consumers treat anything other than =ok= as no signal"). The
+  withholding floor can never fire either. Either the Observed clause allows
+  =checks: none= and says what the snapshot carries instead, or =confidence= is
+  =degraded= (or the snapshot is withheld from the contract) until checks have
+  run.
+
+* Evidence
+
+  Found by reading the specifications at 3ea0520f05; nothing was run.
+  Review-bench is planned and not implemented.
+
+  At agents 3ea0520f05:
+  - specs/Review-Bench/Requirements.md:78-83.
+  - specs/Review-Bench/Data-Sources.md:74-77.
+  - specs/Review-Bench/Score-Contract.md:151-152, :190-194.
+  - specs/Review-Bench/Supervisor-Checks.md:54-62, :136-140.
+
+* Related
+
+  - issues/2026-12-10-review-bench-degrades-only-the-contestants-related-to-a-biased-supervisor-in-one-page-and-every-entry-it-decided-in-the-contract.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Once implemented: on a =record=-mode host, run =ah review bench score
+  --publish= and assert that the snapshot's entries are not =confidence: ok=
+  while =checks= is =none=. Spec check: AREQ3's Observed clause and the contract's
+  confidence rule agree.

@@ -1373,6 +1373,22 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
         None
     }
 
+    /// Tell the subscribers of [`Self::subscribe_prompt_status_changes`] that
+    /// a delivered message got further into its agent. The default tells
+    /// nobody.
+    fn notify_prompt_status(&self, _change: PromptStatusChange) {}
+
+    /// The prompt status changes of this server's deliveries as they happen:
+    /// how a session's origin learns that a prompt a hub relayed to it was
+    /// delivered or processed after it answered (`specs/REST-Service/API.md`
+    /// § Send Prompt to Existing Session, "A direct session"). `None` for a
+    /// store with no deliveries.
+    fn subscribe_prompt_status_changes(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<PromptStatusChange>> {
+        None
+    }
+
     async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>>;
     /// Create sessions with an authoritative owning-team sub-scope.
     ///
@@ -2064,6 +2080,20 @@ pub trait SessionEventObserver: Send + Sync {
 /// another database principal over the same runtime state notifies them too.
 #[derive(Clone, Default)]
 pub struct SessionEventObservers(Arc<std::sync::RwLock<Vec<Arc<dyn SessionEventObserver>>>>);
+
+/// A delivery operation's message got further into its agent
+/// ([`SessionStore::notify_prompt_status`]): it was delivered, or processed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptStatusChange {
+    pub org_id: String,
+    pub session_id: String,
+    pub operation_id: String,
+    pub prompt_status: ah_local_db::PromptStatus,
+}
+
+/// How many prompt status changes a slow subscriber may fall behind by before
+/// it skips some ([`SessionStore::subscribe_prompt_status_changes`]).
+const PROMPT_STATUS_CHANGES_KEPT: usize = 1024;
 
 impl SessionEventObservers {
     /// Tell `observer` of every later event.
@@ -3019,6 +3049,9 @@ pub struct DatabaseSessionStore {
     /// [`Self::with_badge_deployment_mode`]). Single-user by default, the
     /// configuration's default.
     badge_deployment_mode: crate::DeploymentMode,
+    /// The hub replica recorded as the owner of every session this store
+    /// inserts ([`Self::with_owner_node`]); `None` on a single-node server.
+    owner_node: Option<String>,
     /// The repository state fetcher's finalization nudge, bound when the
     /// fetcher starts ([`SessionStore::bind_repository_nudge`]): a session's
     /// end nudges its repositories' remotes. Shared by this store's clones.
@@ -3031,6 +3064,9 @@ pub struct DatabaseSessionStore {
     /// Told of every published event ([`SessionStore::add_event_observer`]);
     /// shared with the stores built over the same runtime state.
     event_observers: SessionEventObservers,
+    /// [`SessionStore::notify_prompt_status`]'s subscribers; shared with the
+    /// stores built over the same runtime state, as the observers are.
+    prompt_status_changes: tokio::sync::broadcast::Sender<PromptStatusChange>,
     /// Federated-Remote-Daemon M2: every lifecycle change this store makes,
     /// for `GET /api/v1/session-lifecycle/events` ([`SessionStore::session_lifecycle`]).
     lifecycle: crate::session_lifecycle::SessionLifecycleJournal,
@@ -3324,6 +3360,7 @@ impl DatabaseSessionStore {
             event_append_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             delivery_projection_publications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             event_observers: SessionEventObservers::default(),
+            prompt_status_changes: tokio::sync::broadcast::channel(PROMPT_STATUS_CHANGES_KEPT).0,
             lifecycle: Default::default(),
             broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             active_sessions: Arc::new(crate::active_session::ActiveSessions::default()),
@@ -3340,6 +3377,7 @@ impl DatabaseSessionStore {
             server_workspace_inspection: true,
             wait_state_hook: Some(crate::wait_state::WaitStateHook::shared()),
             badge_deployment_mode: crate::DeploymentMode::default(),
+            owner_node: None,
             repository_nudge: Default::default(),
             inbound_messages: None,
             session_credentials: None,
@@ -3392,6 +3430,7 @@ impl DatabaseSessionStore {
             event_append_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             delivery_projection_publications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             event_observers: SessionEventObservers::default(),
+            prompt_status_changes: tokio::sync::broadcast::channel(PROMPT_STATUS_CHANGES_KEPT).0,
             lifecycle: Default::default(),
             broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             active_sessions: Arc::new(crate::active_session::ActiveSessions::default()),
@@ -3408,6 +3447,7 @@ impl DatabaseSessionStore {
             server_workspace_inspection: true,
             wait_state_hook: Some(crate::wait_state::WaitStateHook::shared()),
             badge_deployment_mode: crate::DeploymentMode::default(),
+            owner_node: None,
             repository_nudge: Default::default(),
             inbound_messages: None,
             session_credentials: None,
@@ -3437,6 +3477,7 @@ impl DatabaseSessionStore {
             event_append_locks: Arc::clone(&self.event_append_locks),
             delivery_projection_publications: Arc::clone(&self.delivery_projection_publications),
             event_observers: self.event_observers.clone(),
+            prompt_status_changes: self.prompt_status_changes.clone(),
             lifecycle: self.lifecycle.clone(),
             broadcasters: Arc::clone(&self.broadcasters),
             active_sessions: Arc::clone(&self.active_sessions),
@@ -3453,6 +3494,7 @@ impl DatabaseSessionStore {
             server_workspace_inspection: self.server_workspace_inspection,
             wait_state_hook: self.wait_state_hook.clone(),
             badge_deployment_mode: self.badge_deployment_mode,
+            owner_node: self.owner_node.clone(),
             repository_nudge: self.repository_nudge.clone(),
             inbound_messages: self.inbound_messages.clone(),
             session_credentials: self.session_credentials.clone(),
@@ -3672,6 +3714,25 @@ impl DatabaseSessionStore {
         self
     }
 
+    /// Record `owner_node` as the owning hub replica of every session this
+    /// store inserts (FHA-M8 G1; `ah_local_db::SessionStore::with_owner_node`).
+    pub fn with_owner_node(mut self, owner_node: Option<String>) -> Self {
+        self.owner_node = owner_node;
+        self
+    }
+
+    /// Make this replica the owner of `session_id`, whoever owned it before
+    /// (FHA-M8 G1; `ah_local_db::SessionOwnerStore::take_on`): the replica
+    /// that relaunches a session runs it. Nothing on a single node.
+    pub async fn take_ownership(&self, session_id: &str) -> anyhow::Result<()> {
+        let Some(owner_node) = self.owner_node.as_deref() else {
+            return Ok(());
+        };
+        let mut conn = self.db.pool().acquire().await?;
+        ah_local_db::SessionOwnerStore::take_on(conn.as_mut(), session_id, owner_node).await?;
+        Ok(())
+    }
+
     /// Publish the agent notification channel's class-3 pointer events
     /// (`feedback.responded`, `manager.corrected`) through `publisher` when a
     /// delivery addressed to an agent is finalized
@@ -3730,6 +3791,7 @@ impl DatabaseSessionStore {
             SessionDatabaseAccess::Request => DbSessionStore::for_database(&self.db, tenant),
             SessionDatabaseAccess::BackgroundWorker => DbSessionStore::new(self.db.pool(), tenant),
         }
+        .with_owner_node(self.owner_node.clone())
     }
 
     fn db_task_store<'a>(&'a self, tenant: &'a TenantContext) -> DbTaskStore<'a> {
@@ -4357,10 +4419,8 @@ impl DatabaseSessionStore {
     pub async fn claim_queued_session(&self, session_id: &str) -> anyhow::Result<bool> {
         let cached = self.sessions.read().await.get(session_id).cloned();
         let tenant = self.tenant_context_for_session_record(session_id, cached.as_ref()).await?;
-        Ok(self
-            .db_session_store(&tenant)
-            .transition_status(session_id, "queued", "provisioning")
-            .await?)
+        // The claiming replica becomes the owner (FHA-M8 G1).
+        Ok(self.db_session_store(&tenant).claim_queued(session_id).await?)
     }
 
     /// `session_id`'s launch parameters as the DATABASE holds them — never the
@@ -6122,6 +6182,17 @@ impl SessionStore for DatabaseSessionStore {
                 false
             }
         }
+    }
+
+    fn notify_prompt_status(&self, change: PromptStatusChange) {
+        // No subscriber is the usual case on a server no hub relays to.
+        let _ = self.prompt_status_changes.send(change);
+    }
+
+    fn subscribe_prompt_status_changes(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<PromptStatusChange>> {
+        Some(self.prompt_status_changes.subscribe())
     }
 
     async fn session_message_reached_agent(

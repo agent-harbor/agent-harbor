@@ -104,11 +104,19 @@ ah-connectivity = { workspace = true }
 # chosen by it. `ah-credentials` depends on this crate; a dev-dependency cycle
 # is permitted and no type of this crate crosses into it.
 ah-credentials = { workspace = true }
+# Page-cache readings (`src/db_status_tests.rs`): a slow history acquisition is
+# counted under `pool="history"` in the hub's acquisition metrics.
+ah-hub-metrics = { workspace = true }
 # Spend Circuit-Breakers M2: the ledger test prices its turns with the real
 # usage normaliser and built-in price table. Dev-only: the library takes the
 # cost as an argument, so neither this crate's normal dependencies nor the
 # `platform` workspace's lockfile include the pricing crate.
 ah-llm-cost = { workspace = true }
+# Page-cache readings: the subscriber layer that records slow pool acquisitions.
+ah-logging = { workspace = true }
+# Page-cache readings: notification routing's pools are named through its pool
+# observer.
+ah-notification-routing = { workspace = true }
 # RAR4 verification: account lifecycle events are written to and replayed from
 # real `.ahr` frames (`ah-recorder` reaches this crate through `ah-core`; the
 # same permitted dev-dependency cycle).

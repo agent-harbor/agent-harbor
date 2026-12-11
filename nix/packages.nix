@@ -3249,7 +3249,11 @@
         sandbox-crates-musl = workspaceStaticRustPlatform.buildRustPackage {
           pname = "ah-sandbox-crates-musl-check";
           version = agentHarborVersion;
-          src = rustWorkspaceSource;
+          # Without the WebUI bundle: none of these crates embeds it, and
+          # with it every WebUI landing rebuilt the check behind a hermetic
+          # Yarn and Vite build (specs/Agents-Branch-Gates.md AGG-AREQ1;
+          # scripts/hooks/test_sandbox_musl_trigger.py SandboxMuslSourceTest).
+          src = rustWorkspaceSourceWithoutWebui;
           cargoLock = workspaceCargoLock;
           cargoBuildFlags = [
             "--package"

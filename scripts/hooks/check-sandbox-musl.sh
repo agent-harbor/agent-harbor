@@ -10,6 +10,14 @@
 # (`files` in .pre-commit-config.yaml). scripts/hooks/test_sandbox_musl_trigger.py
 # checks that pattern against the `cargo metadata` closure of the gated crates.
 #
+# The build is heavy (the workspace dependency graph for musl, and the WebUI
+# bundle it embeds), so the push must be one it concerns
+# (specs/Agents-Branch-Gates.md AGG-AREQ1, AGG-AREQ2): prek passes the
+# matching paths of the pushed range, and scripts/hooks/push_scope.py skips a
+# push of a branch registered with the landing queue (the queue's push of the
+# merged batch runs the check) and a push whose matching paths all came from
+# a merge of `agents`, not from the push's own change.
+#
 # Why: the release builds link against musl, and the libc crate does not
 # define every glibc function for musl (`statx`, for one, only under
 # `cfg(musl_v1_2_3)`). Code that passes every glibc gate could otherwise fail
@@ -31,4 +39,9 @@ x86_64 | aarch64) ;;
 esac
 
 root="$(git rev-parse --show-toplevel)"
+decision="$(python3 "$root/scripts/hooks/push_scope.py" sandbox-musl -- "$@")"
+if [[ "$decision" != run ]]; then
+  echo "check-sandbox-musl: $decision" >&2
+  exit 0
+fi
 exec nix build "$root#checks.$arch-linux.sandbox-crates-musl" --no-link --print-out-paths

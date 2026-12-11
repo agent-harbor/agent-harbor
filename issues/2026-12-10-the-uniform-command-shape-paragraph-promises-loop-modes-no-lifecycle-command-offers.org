@@ -1,0 +1,64 @@
+#+TITLE: =ai-workflow.md='s "Uniform command shape" promises =--loop {rigid|smart|agentic|program}= on =ah research=, =ah spec= and =ah plan=, which its own per-command blocks and the binary do not offer
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/spec.rs= (=SpecRefineLoopMode=), =crates/ah-cli/src/plan.rs= (=PlanRefineLoopMode=)
+  :spec: =specs/CLI/ai-workflow.md= §9a "Uniform command shape" vs the "ah research" / "ah spec" / "ah plan" OPTIONS (refine) blocks
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - =SpecRefineLoopMode= (crates/ah-cli/src/spec.rs:1174-1179@0abed1535a) has
+    =Rigid=, =Agentic=, =Smart= — no =Program=. =ah spec refine= and
+    =ah research refine= (=ResearchRefineArgs::loop_mode=, research_cmd.rs:116)
+    both use it.
+  - =PlanRefineLoopMode= (crates/ah-cli/src/plan.rs:852-858@0abed1535a) has
+    =Rigid= and =Agentic= only — no =Smart=, no =Program=.
+
+* Expected
+
+  The paragraph and the blocks disagree with each other (CONTRADICTS); the
+  binary matches the blocks.
+
+  specs/CLI/ai-workflow.md:11-17@0abed1535a ("Uniform command shape"): "The
+  phase commands =ah research=, =ah spec=, and =ah plan= share one shape and
+  one knob vocabulary ... All expose the same knobs —
+  =--loop {rigid|smart|agentic|program}=, =--until-converged= (default) /
+  =--rounds N=, =--auto-answer=, the =--deep-research|--deep-think|--instant=
+  modality, reviewers/facets, and the standard workspace-isolation flags. The
+  *only* legitimate difference between them is the artifact and its
+  convergence criterion".
+
+  Versus the per-command blocks:
+  - :298 (ah research, OPTIONS (refine / consolidate)): "=--loop <MODE>=
+    agentic (default) | rigid (weaker deterministic fallback)"
+  - :452-456 (ah spec, OPTIONS (refine / consolidate)): "agentic (default ...)
+    | smart (...) | rigid (...)"
+  - :584 (ah plan, OPTIONS (refine)): "=--loop <MODE>= agentic (default) |
+    rigid (weaker deterministic fallback)"; and =ah plan refine= has no
+    modality or reviewer knobs at all (plan.rs:881-960).
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading, not measured.
+
+* Related
+
+  - 2026-12-10-the-research-spec-and-plan-lifecycle-option-blocks-document-flags-the-binary-rejects-or-ignores.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah spec refine --loop program --dry-run= and =ah plan refine --loop smart
+  --dry-run=: the paragraph says both are accepted; clap rejects both
+  ("invalid value"). Fix the paragraph (list the modes each command takes) or
+  add the variants.

@@ -348,10 +348,15 @@ the `phone-width` story); themes dark and light.
 | `pages-auth-deviceverification--default`      | 900, 1280       |                         |
 | `pages-auth-deviceverification--approved`     | 1280            | needs play (below)      |
 | `pages-auth-deviceverification--expired`      | 1280            | needs play (below)      |
-| `pages-auth-inviteaccept--valid-invitation`   | 1280            |                         |
-| `pages-auth-inviteaccept--loading`            | 1280            |                         |
-| `pages-auth-inviteaccept--expired-invitation` | 1280            | needs play (below)      |
-| `pages-auth-inviteaccept--invalid-link`       | 1280            |                         |
+| `pages-auth-inviteaccept--valid-invitation`   | 1280            | AUTH-40                 |
+| `pages-auth-inviteaccept--details-loading`    | 1280            | AUTH-41                 |
+| `pages-auth-inviteaccept--loading`            | 1280            | needs play (below)      |
+| `pages-auth-inviteaccept--expired-invitation` | 1280            | AUTH-44                 |
+| `pages-auth-inviteaccept--refused-acceptance` | 1280            | needs play (below)      |
+| `pages-auth-inviteaccept--invalid-link`       | 1280            | AUTH-43                 |
+| `pages-auth-inviteaccept--revoked-invitation` | 1280            | AUTH-43                 |
+| `pages-auth-inviteaccept--already-accepted`   | 1280            | AUTH-47                 |
+| `pages-auth-inviteaccept--another-account`    | 1280            | AUTH-46                 |
 | `pages-auth-verifyemail--loading`             | 1280            |                         |
 | `pages-auth-verifyemail--success`             | 1280            |                         |
 | `pages-auth-verifyemail--error`               | 1280            |                         |
@@ -366,12 +371,11 @@ Story defects to fix before the baseline (the capture-tooling agent):
 - (Done 2026-11-24: the three pages are Views over page ViewModels whose
   stories run on the stand-in auth services, `stand-ins/auth.ts`, on a
   hosted deployment; `--approved`, `--expired`, `--loading` and
-  `--expired-invitation` press Approve or Accept in their play functions.)
+  `--refused-acceptance` press Approve or Accept in their play functions.)
 - `pages-auth-deviceverification--*`: add `--denied`
   (play clicks Deny), `--submitting` (a never-resolving response),
   `--error-retryable` (500) and `--no-device-details` (no `device_name`).
-- `pages-auth-inviteaccept--*`: `--valid-invitation`'s details are never
-  fetched by the page; add `--needs-account` and `--success`.
+- `pages-auth-inviteaccept--*`: add `--needs-account` and `--success`.
 - Missing: `pages-auth-hostedunavailable--default` (HostedRouteUnavailable)
   and `pages-auth-forbidden--default` (needs a page first, AUTH-64).
 

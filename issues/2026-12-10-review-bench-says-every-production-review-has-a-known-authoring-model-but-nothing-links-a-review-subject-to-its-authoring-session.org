@@ -1,0 +1,61 @@
+#+TITLE: Review-bench says every production review has a known authoring model, but nothing links a review subject to its authoring session
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-cli/src/review/; ah-lib/loops/ (no authoring-model field)
+  :spec: specs/Review-Bench/Data-Sources.md § What production gives (The authoring model); specs/Review-Bench/Scoring.md § Does adversarial review help?; specs/Review-Bench/Results-Store.md (=bench_runs=)
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-rb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Data-Sources.md:25-28 states as current: "AH's session records name the model
+  that wrote the change under review. Every production review is therefore an
+  authored task". Scoring.md:170-172 relies on it ("reviews whose change has a
+  known authoring model, which every production review has").
+
+* Expected
+
+  Results-Store.md:16 records the "authoring model where known". It is not always
+  known:
+  - =ah review changes= takes a commit range or working-tree changes. Those can
+    come from a person, or from an agent run outside AH.
+  - A range can mix several authoring sessions and models.
+  - Nothing in =ah review= or its ah-lib loop looks up or records an authoring
+    model: =rg -i 'author(ing)?_?model|authoringModel' crates/ah-cli/src/review
+    ah-lib/loops ah-lib/workflows= finds nothing.
+  Session records name each session's model, but no code maps a reviewed commit
+  back to the session that wrote it.
+
+  The self vs. cross report (RVB-AREQ6) must handle reviews with no or several
+  authoring models. Data-Sources and Scoring should say how. They should also
+  name the commit-to-session link this needs as new work, rather than presenting
+  it as existing.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run. The specifications were
+  read and the =ah review= code searched with =rg=.
+
+  At agents 3ea0520f05:
+  - specs/Review-Bench/Data-Sources.md:25-28.
+  - specs/Review-Bench/Scoring.md:168-174.
+  - specs/Review-Bench/Results-Store.md:16.
+  - No authoring-model lookup in crates/ah-cli/src/review/ or ah-lib/loops/.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Run =ah review changes= on a commit written by hand. Nothing in the run
+  directory or the session records names an authoring model. Spec check:
+  Data-Sources, Scoring and Results-Store agree on "where known".

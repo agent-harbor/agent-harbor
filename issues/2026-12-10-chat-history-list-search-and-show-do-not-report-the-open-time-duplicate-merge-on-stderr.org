@@ -1,0 +1,65 @@
+#+TITLE: =ah chat-history list=, =search= and =show= (and =status --json=) do not print the open-time duplicate merge counts on stderr
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/chat_history_cmd.rs= (=execute_list=, =execute_search=, =execute_show=, =execute_status=, =report_open_maintenance=)
+  :spec: =specs/CLI/chat-history.md= § "ah chat-history status" → JSON (paragraph after the JSON block)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =report_open_maintenance= prints one stderr line per provider whose
+  duplicates the open merged (chat_history_cmd.rs:502-512@0abed1535a). It is
+  called by =execute_backfill= (line 1367), the bundle commands' =open_store=
+  (chat_history_bundle_cmd.rs:180) and =execute_status= — but there only
+  without =--json=:
+
+  #+begin_src rust
+  // chat_history_cmd.rs:2065-2067@0abed1535a, execute_status
+  if !args.json {
+      report_open_maintenance(store.as_ref());
+  }
+  #+end_src
+
+  =execute_list= (line 1784), =execute_search= (line 1877) and =execute_show=
+  (line 1953) open the store with =open_session_store()= and never call it;
+  =open_session_store= itself does not report (lines 1841-1858). So when the
+  first command after an upgrade is a =list= or =search=, the merge happens
+  and is reported nowhere; the next =status= no longer sees it
+  (=mergedDuplicates= counts this open's merge only).
+
+* Expected
+
+  specs/CLI/chat-history.md:459-462@0abed1535a: "=mergedDuplicates= counts the
+  duplicate sessions of one conversation that this open of the store merged
+  (Chat-History-Sync-State.md §6.3); every command that opens the store also
+  prints those counts on stderr."
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading, not measured.
+  =grep -n 'report_open_maintenance' crates/ah-cli/src/chat_history_*.rs= →
+  definition, backfill, status (guarded) and the bundle module only.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  With a store holding two sessions of one conversation under one account key
+  (the fixtures of the open-maintenance tests in
+  crates/ah-local-db/src/chat_history/sync.rs), run =ah chat-history list=:
+  no =[chat-history] Merged duplicate sessions= line on stderr. Fix by
+  reporting in =open_session_store= (stderr does not disturb =--json= stdout),
+  or narrow the spec sentence.

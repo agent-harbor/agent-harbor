@@ -1,0 +1,70 @@
+#+TITLE: Review-bench puts its boards on the leaderboard Arena mode already serves, but no arena route is served and its rating scale differs
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: js-libs/rest-client/src/client.ts (arena leaderboard call); webui/app/src/pages/leaderboard/live-services.ts
+  :spec: specs/Review-Bench/Leaderboards.md § Two boards on the existing surface, § Integrity; specs/Review-Bench/Match-Ratings.md; specs/ArenaMode.md § Leaderboards, ELO; specs/Design-System/WebUI/arena-leaderboard.md
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-rb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Leaderboards.md:13-16: "Both boards are categories of the platform leaderboard
+  that Arena mode already serves (… =GET /api/v1/leaderboard/:category= …)".
+  Current-State.md:78-80 repeats it.
+
+  - No such route exists in crates/.
+  - The in-tree REST client calls =/arena/leaderboard?category== instead
+    (js-libs/rest-client/src/client.ts:6442-6449).
+  - The WebUI design page says "the REST server serves no arena routes yet, so
+    … the live leaderboard is empty" (arena-leaderboard.md:24-26), and so does
+    webui/app/src/pages/leaderboard/live-services.ts:5-9.
+
+  The surface also does not fit review-bench's rules:
+  - ArenaMode.md:146-153 gives every leaderboard the columns ELO, Battles, Win
+    Rate and 7-day Trend, sortable "ELO descending by default". Review-bench
+    shows "Ranks as bands" (Leaderboards.md:120-121), and orders models only
+    where a difference interval excludes zero (Score-Contract.md:196-200).
+  - Match-Ratings.md:81-83 anchors ratings at 1000 "so they read like Arena
+    mode's", but Arena's initial rating is 1500 (ArenaMode.md:76).
+
+* Expected
+
+  The page should say the Arena leaderboard surface is not yet served (or is
+  served only by the platform, under which path), name the route the client
+  actually uses, and state how review boards replace Arena's common columns and
+  default sort. The rating anchor should either match Arena's 1500 or not claim
+  to read like it.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run. The specifications and
+  the client code were read; the platform submodule could not be read.
+
+  At agents 3ea0520f05:
+  - specs/Review-Bench/Leaderboards.md:13-16, :116-121.
+  - specs/Review-Bench/Current-State.md:76-80.
+  - specs/Review-Bench/Match-Ratings.md:78-83.
+  - specs/ArenaMode.md:74-78, :144-154.
+  - specs/Design-System/WebUI/arena-leaderboard.md:22-27.
+  - js-libs/rest-client/src/client.ts:6442-6449.
+
+  Not checked: the =platform= submodule (gitlink only, objects absent), which
+  may serve the route.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =rg -n 'leaderboard' crates/ah-rest-server/src= finds no route.
+  =rg -n "arena/leaderboard" js-libs/rest-client/src/client.ts= shows the
+  client's path. Spec check: Leaderboards.md and ArenaMode.md name the same path.

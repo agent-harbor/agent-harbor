@@ -1,0 +1,86 @@
+#+TITLE: The WebUI's balance-history reader drops the operator supply and reads an unknown backlog as 0, so the You drill-down would claim no sessions went unused
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: webui/app/src/components/fleet-pulse/live-services.ts (=acceptHistory=), webui/app/src/components/fleet-pulse/FleetDialog.tsx (=SupplyPlot=, =LossPlot=, =Capacities=), webui/shared/src/lib/fleet-summary/model.ts (=lossSeries=)
+  :spec: specs/Fleet-Balance/Fleet-Summary.md § Data sources and gaps (G3), § Drill-downs (Operator), § Losses
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =acceptHistory= maps each G3 sample to =compute=, =inference=, =backlog=,
+  =throughput=, =state=, =running=, =ready=, =waiting_on_operator= and
+  =spare_compute=. It never reads the sample's =operator= (the operator
+  supply) or =operator_verdict=. It reads the backlog as
+  =Number(s['backlog'])=, which is =0= for a =null= backlog. The fields
+  this spec adds (=running=, =ready=, =waiting_on_operator=,
+  =spare_compute=) use =?? NaN=, which keeps an absent value from reading
+  as a number.
+
+  The stand-in services pass =operator= through, so the stories look right.
+  The specified fixture =specs/Fleet-Balance/fixtures/busy/fleet-balance-history.json=
+  carries =operator= in every sample. Against a server that serves G3:
+  - "You: capacity and throughput" (=SupplyPlot=, =s[props.factor] ?? null=)
+    draws no You line;
+  - the You row's trend in Capacity now draws nothing;
+  - =lossSeries(samples, 'operator')= returns =null= points (=own === undefined=),
+    so =LossPlot= sums 0 session-hours and prints "No sessions went unused
+    because of your answers over the last 24 h." This is false whenever the
+    operator bound;
+  - the other factors' losses compare against the remaining supplies only.
+    With an unknown backlog read as 0, =min(others)= is 0, so compute's and
+    inference's losses read 0.
+
+* Expected
+
+  G3 (lines 956-966): each sample carries =at=, =compute=, =inference=,
+  =backlog=, =throughput=, =state=, =running=, =ready=,
+  =waiting_on_operator=, "also =operator= (the operator supply) and
+  =operator_verdict=" and =spare_compute=.
+
+  Operator drill-down (lines 878, 881): "You: capacity and throughput ...
+  balance history (gap G3, field =operator=)" and "Unused while your
+  answers were the bottleneck".
+
+  Data sources (lines 1069-1072): a presentation "reads the specified path
+  in every build, so a server that adds a read is presented without a
+  client change". An unknown backlog is never read as 0 (Balance-Model.md
+  § Backlog supply =B=; the snapshot readers already honour this).
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =specs/Fleet-Balance/Fleet-Summary.md=: lines 956-966 (G3 sample fields), 876-883 (the Operator plots), 885-896 (Losses), 1069-1072 (a server that adds a read)
+  - =webui/app/src/components/fleet-pulse/live-services.ts=: lines 111-142 (=acceptHistory=: no =operator=; =backlog: Number(s['backlog'])= at 118)
+  - =webui/app/src/components/fleet-pulse/FleetDialog.tsx=: lines 368-406 (=SupplyPlot=), 428-460 (=LossPlot= and its "No sessions went unused …" line), 1993-1997 (the capacity trend reads =s[f]=)
+  - =webui/shared/src/lib/fleet-summary/model.ts=: lines 573-584 (=lossSeries=: =own === undefined= gives =null=; the others filter =undefined=)
+  - =specs/Fleet-Balance/fixtures/busy/fleet-balance-history.json=: samples with ="operator": 19.7=
+
+* Related
+
+  None found (searched issues/ for "balance history", "acceptHistory",
+  "operator supply"; audit-claim check on
+  =webui/app/src/components/fleet-pulse/live-services.ts=). Its sibling for
+  G1 is =2026-12-10-the-webui-activity-history-reader-drops-the-waiting-count.org=
+  (same audit).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A =live-services.test.ts= case feeding =acceptHistory= the =busy=
+  fixture's =fleet-balance-history.json=. It fails today and passes when
+  fixed: the result's samples carry =operator=, and a sample with
+  ="backlog": null= keeps the backlog unknown (=null= or =NaN=), not 0.
+  Then a FleetDialog test on that history at =state: operator=: the You
+  loss shows a positive figure instead of "No sessions went unused".
+  Negative control: a history whose samples never bind the operator still
+  prints that line.

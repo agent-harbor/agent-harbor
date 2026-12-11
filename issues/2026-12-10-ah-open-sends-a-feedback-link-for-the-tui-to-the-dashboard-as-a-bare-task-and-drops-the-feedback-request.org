@@ -1,0 +1,60 @@
+#+TITLE: ah open sends a feedback link for the TUI to the dashboard as a bare task and drops the feedback request
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 180492580f (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-cli/src/open.rs (=open_link=, the =surface: Some(LinkSurface::Tui)= arm)
+  :spec: specs/Handling-AH-URL-Scheme.md § Finding and focusing the hosting window (Delivery as implemented, M11), decision L4
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-4b, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Found by reading code; nothing was run.
+
+  =parse_task= keeps =feedback= (and =ide= with its parameters) together with
+  =surface=tui=. In =open_link=, the TUI arm maps every =OpenPage::Task { id, .. }=
+  to =OpenTarget::Task { task_id }=, which has no field for a feedback request
+  or an editor, and sends it to the primary dashboard. So
+  =agent-harbor://task/<id>?feedback=<fid>&surface=tui= opened from the OS selects
+  the task's card in the dashboard and the feedback request is lost, with no
+  notice. An =ide== link with =surface=tui= loses its editor request the same
+  way.
+
+  The desktop app handles the same link as the spec says: =tuiOpenArgs=
+  returns =null= for a task with =feedbackId=, =editor= or =launchTui=, so the
+  link opens in the app.
+
+* Expected
+
+  § Delivery as implemented (M11): "=task/<id>?feedback=<fid>=: *not in the
+  TUI yet* (the dashboard has no feedback view); the handler opens it in the
+  app with the notice (decision L4)."
+
+* Evidence
+
+  At agents 180492580f:
+  - crates/ah-cli/src/open.rs:269-290 (TUI arm; 277-279 maps to =OpenTarget::Task=).
+  - crates/ah-intents/src/parse.rs:280-331 (=parse_task= accepts =feedback= with =surface=).
+  - crates/ah-core/src/dashboard_wire.rs (=OpenTarget::Task { task_id }=).
+  - electron-app/src/main/tui-delivery.ts:56-60 (the app's =null= for feedback, editor, =tui=1=).
+  - specs/Handling-AH-URL-Scheme.md:589-591.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  With a primary dashboard running and no app (=AH_DESKTOP_APP=none=), run
+  =ah open 'agent-harbor://task/<id>?feedback=fb1&surface=tui'=. Check: the
+  JSON line is =delivered= and the dashboard shows the task with no feedback
+  request; the spec wants the app (or, with no app, the browser route
+  =/tasks/<id>?feedback=fb1=) and a notice. Negative control: the same link
+  without =feedback= is delivered to the dashboard as a task, as specified.

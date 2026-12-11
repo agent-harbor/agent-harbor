@@ -572,6 +572,119 @@ pub async fn respond_urgent_call(
 }
 
 /// `GET /api/v1/voice/rings`: what rings now.
+/// `GET /voice/call-records`'s query: the oldest ring time to list.
+#[derive(Debug, Default, Deserialize)]
+pub struct CallRecordsQuery {
+    #[serde(default)]
+    pub since: Option<DateTime<Utc>>,
+}
+
+/// The user's call records, newest first (API.md `GET /voice/call-records`).
+pub async fn list_call_records(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Query(query): Query<CallRecordsQuery>,
+) -> Response {
+    let since_ms = query.since.map_or(0, |since| since.timestamp_millis());
+    match ah_local_db::CallRecordStore::for_database(&state.db)
+        .list_since(
+            &tenant_key(&tenant),
+            since_ms,
+            ah_local_db::MAX_CALL_RECORDS_PER_READ,
+        )
+        .await
+    {
+        Ok(records) => Json(json!({
+            "records": records.iter().map(crate::call_records::record_json).collect::<Vec<_>>()
+        }))
+        .into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "the call records could not be read");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "the call records could not be read" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// `POST /manager/urgent-calls/{callId}/mark`'s body.
+#[derive(Debug, Deserialize)]
+pub struct UrgentMark {
+    pub mark: String,
+}
+
+/// The user's "was this urgent?" mark of an urgent call: `yes` or `no`
+/// (Voice-Channel.md § Records; WebUI-PRD.md WCALL-AREQ7).
+pub async fn mark_urgent_call(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(call_id): Path<String>,
+    Json(body): Json<UrgentMark>,
+) -> Response {
+    if body.mark != "yes" && body.mark != "no" {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "error": "mark must be yes or no" })),
+        )
+            .into_response();
+    }
+    match ah_local_db::CallRecordStore::for_database(&state.db)
+        .set_urgent_mark(&tenant_key(&tenant), &call_id, &body.mark)
+        .await
+    {
+        Ok(true) => Json(json!({ "recordId": call_id, "urgentMark": body.mark })).into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "no such urgent call" })),
+        )
+            .into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "the urgent call's mark was not written");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "the mark could not be written" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// The urgent-call records, newest first (API.md `GET /manager/urgent-calls`).
+pub async fn list_urgent_calls(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Query(query): Query<CallRecordsQuery>,
+) -> Response {
+    let since_ms = query.since.map_or(0, |since| since.timestamp_millis());
+    match ah_local_db::CallRecordStore::for_database(&state.db)
+        .list_since(
+            &tenant_key(&tenant),
+            since_ms,
+            ah_local_db::MAX_CALL_RECORDS_PER_READ,
+        )
+        .await
+    {
+        Ok(records) => Json(json!({
+            "records": records
+                .iter()
+                .filter(|record| record.kind == "urgent_call")
+                .map(crate::call_records::record_json)
+                .collect::<Vec<_>>()
+        }))
+        .into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "the urgent-call records could not be read");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "the urgent-call records could not be read" })),
+            )
+                .into_response()
+        }
+    }
+}
+
 pub async fn list_rings(
     Extension(tenant): Extension<TenantContext>,
     State(state): State<AppState>,

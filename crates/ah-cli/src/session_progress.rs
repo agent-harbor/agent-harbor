@@ -318,6 +318,11 @@ pub fn publisher_allowlist() -> AdmissionAllowlist {
     // way: without this line every silence incident fails closed at
     // admission and the halt stays invisible.
     register_proxy_silence_producer(&mut allowlist);
+    // HD-AREQ6 (H7 D6): the recorder's overload-resume rule gives up on a
+    // session after `max_attempts` wakes, and that halt is a class-1 line
+    // (`specs/Halt-Discovery.md` → Stop). Its own registrar, following its
+    // own detector; without it the line fails closed at admission.
+    ah_notification_routing::register_overload_resume_producer(&mut allowlist);
     // AAH-AREQ5 (ICH1 D5): the recorder in this binary owns the session's
     // background manager, whose hand-over observer is the detector of a
     // command coming back from a person — class 3, `command.returned`.

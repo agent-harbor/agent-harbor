@@ -467,6 +467,7 @@ mod tests {
         let config = RateLimitConfig {
             requests_per_minute: 5,
             burst_size: 2,
+            ..RateLimitConfig::default()
         };
         let state = RateLimitState::new(config);
 
@@ -541,6 +542,7 @@ mod tests {
         let config = RateLimitConfig {
             requests_per_minute: 3,
             burst_size: 1,
+            ..RateLimitConfig::default()
         };
         let state = RateLimitState::new(config);
 
@@ -564,6 +566,7 @@ mod tests {
         let config = RateLimitConfig {
             requests_per_minute: 2,
             burst_size: 1,
+            ..RateLimitConfig::default()
         };
         let state = RateLimitState::new(config);
 
@@ -616,6 +619,7 @@ mod tests {
         let config = RateLimitConfig {
             requests_per_minute: 3,
             burst_size: 1,
+            ..RateLimitConfig::default()
         };
         let state = RateLimitState::new(config);
 

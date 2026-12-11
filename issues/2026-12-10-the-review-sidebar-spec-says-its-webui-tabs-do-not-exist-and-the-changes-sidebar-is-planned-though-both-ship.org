@@ -1,0 +1,81 @@
+#+TITLE: The review sidebar spec says its WebUI tabs do not exist and the changes sidebar is planned, though both ship
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f0
+  :area: specs/Task-Details-Review-Sidebar.md (status), milestones/Task-Details-Review-Sidebar.milestones.org, milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org (FM16)
+  :spec: specs/Task-Details-Review-Sidebar.md
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Much of the changes sidebar is built:
+  - =webui/app/src/components/changes-sidebar/changes-vm.ts:44-53@3ea0520f0=
+    (=sidebarTabs=) gives the five tabs of RS-AREQ9 in the spec's order:
+    Requirements, Specs, Implementation Details, Tests, Code.
+    =ChangesSidebar.tsx= renders the "Needs your approval" block (=:968=), the
+    scope groups and the undelivered block, and picks the opening tab with
+    =chooseInitialTab= (RS-AREQ13, =:287-295=). =AreqCard.tsx= has the inline
+    edit, one-click Approve, Reject and Comment (RS-AREQ11).
+  - The scope routes of RS-AREQ10 and RS-AREQ14 are served:
+    =GET /api/v1/manager/changes[?conversation=<id>]= and
+    =GET /api/v1/sessions/{id}/changes= (=crates/ah-rest-server/src/server.rs:2316-2321=,
+    =handlers/changes.rs=). The AREQ ledger routes =GET /api/v1/areqs= and
+    =POST /api/v1/areqs/:key/approve|reject= are at =server.rs:2466-2472=.
+  - This landed in =25fc372ce7= ("changes sidebar with AREQs tab, scopes, reword
+    and approve"), =dbebdb8d62= and =da4dadccec=.
+
+  The documents still describe all of this as missing:
+  - The spec's status (=specs/Task-Details-Review-Sidebar.md:11-16@3ea0520f0=)
+    says "The changes-sidebar extension of 2026-11-18 (RS-AREQ9..RS-AREQ14) is
+    planned as `FM16` ... The REST endpoint, the WebUI tabs and the TUI view do
+    not exist yet."
+  - The plan the status links to, =milestones/Task-Details-Review-Sidebar.milestones.org=,
+    has =:last_updated: 2026-11-05=. RS3 is =planned= there, with "=ReviewSidebar=
+    with the four tabs of RS-AREQ1" as its deliverable.
+  - =FM16= in =milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org=
+    is =:status: planned=, and none of its three deliverables is checked. One of
+    them is "=GET /api/v1/manager/changes= lists all the active branches ... and
+    =?conversation=<id>=". That route exists.
+
+  Some parts really are missing. =GET /api/v1/tasks/{id}/review-record= (RS-AREQ7)
+  is not routed. The WebUI calls it and falls back to an empty record
+  (=changes-client.ts:29-34=, "the server does not have it yet"). The TUI changes
+  pane and =ah session show --review= do not exist.
+
+* Expected
+
+  The status should say what exists. A reader of
+  =specs/Task-Details-Review-Sidebar.md:11-16= should learn that the WebUI tabs
+  and the scope routes of RS-AREQ9..RS-AREQ14 ship. It should also learn that
+  the record route of RS-AREQ7, the TUI pane and the CLI printing are still
+  missing. FM16 and RS3 should show the same.
+
+* Evidence
+
+  Found by reading code at 3ea0520f0; nothing was run.
+
+  - =ls webui/app/src/components/changes-sidebar/= (=ChangesSidebar.tsx=,
+    =ChangesTabBar.tsx=, =AreqCard.tsx=, =SelectionComment.tsx= with tests and
+    stories). =rg -n 'review-record' crates/ah-rest-server/src/server.rs= finds
+    nothing. =rg -il 'changes.pane|ChangesPane' crates/ah-tui/src= finds nothing.
+  - Read from the code and the milestone files with =git show 3ea0520f0:milestones/...=.
+    Nothing was run.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: it is documentation text the code has
+  moved past. It is confirmed by an independent reader re-checking the quotes
+  in * Observed against the cited code at the current tip, and closed by the
+  edit to the document.

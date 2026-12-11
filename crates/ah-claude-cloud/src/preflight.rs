@@ -38,7 +38,7 @@ pub const LOGIN: &str = "login";
 pub const GITHUB: &str = "github";
 /// The repository-access check.
 pub const REPO_ACCESS: &str = "repo-access";
-/// The canary push-and-delete check.
+/// The canary check: the session pushes, the launch host deletes.
 pub const CANARY: &str = "canary";
 /// The usage-headroom check.
 pub const HEADROOM: &str = "headroom";
@@ -48,20 +48,24 @@ pub const CHECKS: [&str; 5] = [LOGIN, GITHUB, REPO_ACCESS, CANARY, HEADROOM];
 /// What one check found: `Ok(detail)` passes, `Err(detail)` fails.
 pub type CheckOutcome = Result<String, String>;
 
-/// The branch the canary of `account` pushes and deletes.
+/// The branch the canary of `account` pushes (and the launch host deletes).
 pub fn canary_branch(account: &str) -> String {
     format!("claude/canary-{account}")
 }
 
-/// The canary session's task (spec § `ah cloud preflight`, `canary`).
+/// The canary session's task (spec § `ah cloud preflight`, `canary`). The
+/// session only pushes: cloud sessions cannot delete branches or push tags
+/// (their GitHub proxy refuses both; measured in the November 2026 manual
+/// run), so the launch host deletes the branch afterwards.
 pub fn canary_prompt(account: &str) -> String {
     let branch = canary_branch(account);
     format!(
         "This is an Agent Harbor preflight canary; change no file. Run exactly these steps \
          and nothing else: (1) `git fetch origin` and find the remote's default branch; \
          (2) `git push origin refs/remotes/origin/<default branch>:refs/heads/{branch}` to \
-         push that branch's tip under the name {branch}; (3) `git push origin --delete {branch}`; \
-         (4) reply with one line: CANARY DONE, or CANARY FAILED and the reason."
+         push that branch's tip under the name {branch}; (3) reply with one line: CANARY \
+         DONE, or CANARY FAILED and the reason. Do not delete the branch: Agent Harbor \
+         deletes it."
     )
 }
 
@@ -142,7 +146,20 @@ pub fn evaluate_repo_access(
     }
 }
 
-/// What the canary session ended as.
+/// What the canary session ended as (the half the session reports).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CanarySession {
+    /// The session id, when one was created.
+    pub session_id: Option<String>,
+    /// The state it stopped in, `None` when it did not stop in time.
+    pub state: Option<CloudState>,
+    /// `current_branches` names the canary branch.
+    pub branch_recorded: bool,
+    /// Its events show a successful push of the canary branch.
+    pub push_seen: bool,
+}
+
+/// What the canary found: the session's half and the launch host's.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CanaryRun {
     /// The session id, when one was created.
@@ -153,15 +170,147 @@ pub struct CanaryRun {
     pub branch_recorded: bool,
     /// Its events show a successful push of the canary branch.
     pub push_seen: bool,
-    /// `git ls-remote` still lists the canary branch.
+    /// `git ls-remote` listed the canary branch after the session stopped.
+    pub branch_listed: bool,
+    /// The launch host's deletion of the branch: `None` when it was not
+    /// attempted (the branch was not listed), `Err` names why it failed.
+    pub host_delete: Option<Result<(), String>>,
+    /// `git ls-remote` still lists the branch after the host's deletion.
     pub branch_still_listed: bool,
 }
 
-/// `canary`: `launch` is the launch's outcome (`Err` names why it failed or
-/// was refused), `run` what followed.
+/// The canary repository as the launch host reaches it, with the host's own
+/// git credentials (never a session's).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanaryRemote {
+    url: String,
+}
+
+impl CanaryRemote {
+    /// The remote at `url` (`https://github.com/<owner>/<name>`, or a path
+    /// in tests). A URL that git would read as an option is refused.
+    pub fn new(url: impl Into<String>) -> Result<Self, String> {
+        let url = url.into();
+        if url.trim().is_empty() || url.starts_with('-') {
+            return Err(format!("{url:?} is not a canary repository URL"));
+        }
+        Ok(Self { url })
+    }
+
+    /// Whether `git ls-remote --heads <url> refs/heads/<branch>` lists the
+    /// branch.
+    pub fn listed(&self, branch: &str) -> Result<bool, String> {
+        let output = host_git(
+            None,
+            &[
+                "ls-remote",
+                "--heads",
+                "--",
+                &self.url,
+                &format!("refs/heads/{branch}"),
+            ],
+        )?;
+        Ok(!output.trim().is_empty())
+    }
+
+    /// Deletes `refs/heads/<branch>` from the remote (`git push <url>
+    /// :refs/heads/<branch>`). `git push` needs a repository to run in, so
+    /// it runs in an empty scratch repository that is removed afterwards.
+    pub fn delete(&self, branch: &str) -> Result<(), String> {
+        let scratch = tempfile::Builder::new()
+            .prefix("ah-canary-")
+            .tempdir()
+            .map_err(|e| format!("cannot create a scratch repository: {}", e.kind()))?;
+        host_git(Some(scratch.path()), &["init", "-q", "--bare"])?;
+        host_git(
+            Some(scratch.path()),
+            &[
+                "push",
+                "--quiet",
+                &self.url,
+                &format!(":refs/heads/{branch}"),
+            ],
+        )
+        .map(|_| ())
+    }
+}
+
+/// Runs `git <args>` (in `dir` when given) with no terminal prompt; answers
+/// stdout, or the last three lines of stderr with URLs redacted (a refused
+/// push ends with "failed to push some refs"; the server's reason, such as
+/// `! [remote rejected]` and its `remote:` lines, comes before it).
+fn host_git(dir: Option<&std::path::Path>, args: &[&str]) -> Result<String, String> {
+    use ah_process_output::ReliableOutput as _;
+    let mut command = std::process::Command::new("git");
+    if let Some(dir) = dir {
+        command.arg("-C").arg(dir);
+    }
+    let output = command
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .reliable_output()
+        .map_err(|e| format!("git could not be run: {e}"))?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let lines: Vec<&str> = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let tail = lines[lines.len().saturating_sub(3)..].join("; ");
+    Err(format!(
+        "git {} failed: {}",
+        args.first().copied().unwrap_or(""),
+        crate::repo_url::redact_urls_in(&tail)
+    ))
+}
+
+/// The canary of `branch` in `remote` (spec § `ah cloud preflight`,
+/// `canary`): the launch host deletes a leftover branch of that name first
+/// (so a listing afterwards can only be the session's push), `session`
+/// launches the session and follows it to its end, then the host lists the
+/// branch and, when it is there, deletes it and lists it again. `Err` when
+/// the canary could not run: the leftover could not be deleted, the session
+/// could not be launched, or a listing failed.
+pub async fn run_canary<F, Fut>(
+    remote: &CanaryRemote,
+    branch: &str,
+    session: F,
+) -> Result<CanaryRun, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<CanarySession, String>>,
+{
+    if remote.listed(branch)? {
+        remote
+            .delete(branch)
+            .map_err(|why| format!("the leftover {branch} could not be deleted: {why}"))?;
+    }
+    let session = session().await?;
+    let branch_listed = remote.listed(branch)?;
+    let (host_delete, branch_still_listed) = if branch_listed {
+        let deleted = remote.delete(branch);
+        let still = remote.listed(branch)?;
+        (Some(deleted), still)
+    } else {
+        (None, false)
+    };
+    Ok(CanaryRun {
+        session_id: session.session_id,
+        state: session.state,
+        branch_recorded: session.branch_recorded,
+        push_seen: session.push_seen,
+        branch_listed,
+        host_delete,
+        branch_still_listed,
+    })
+}
+
+/// `canary`: `run` is what [`run_canary`] found (`Err` names why the canary
+/// could not run). It passes when the session stopped `finished` or `idle`,
+/// recorded or showed the push, the remote listed the branch, and the
+/// launch host deleted it.
 pub fn evaluate_canary(account: &str, run: Result<&CanaryRun, &str>) -> CheckOutcome {
     let branch = canary_branch(account);
-    let run = run.map_err(|why| format!("the canary launch failed: {why}"))?;
+    let run = run.map_err(|why| format!("the canary could not run: {why}"))?;
     let id = run.session_id.as_deref().unwrap_or("(no session)");
     match run.state {
         None => return Err(format!("the canary session {id} did not stop in time")),
@@ -175,15 +324,34 @@ pub fn evaluate_canary(account: &str, run: Result<&CanaryRun, &str>) -> CheckOut
             return Err(format!("the canary session {id} ended {}", other.as_str()));
         }
     }
-    if !(run.branch_recorded || run.push_seen) {
-        return Err(format!("the canary session {id} did not push {branch}"));
-    }
-    if run.branch_still_listed {
+    if !run.branch_listed {
         return Err(format!(
-            "the canary session {id} pushed {branch} but did not delete it"
+            "the canary session {id} did not push {branch} (git ls-remote does not list it)"
         ));
     }
-    Ok(format!("session {id} pushed and deleted {branch}"))
+    if !(run.branch_recorded || run.push_seen) {
+        return Err(format!(
+            "{branch} is listed, but the canary session {id} records no push of it"
+        ));
+    }
+    match &run.host_delete {
+        Some(Ok(())) if !run.branch_still_listed => {}
+        Some(Err(why)) => {
+            return Err(format!(
+                "the canary session {id} pushed {branch}, but the launch host could not delete \
+                 it: {why}"
+            ));
+        }
+        _ => {
+            return Err(format!(
+                "the canary session {id} pushed {branch}, but it is still listed after the \
+                 launch host deleted it"
+            ));
+        }
+    }
+    Ok(format!(
+        "session {id} pushed {branch}; the launch host deleted it"
+    ))
 }
 
 /// Whether `events` show a successful push of `branch`: a tool call whose
@@ -249,10 +417,12 @@ pub fn evaluate_headroom(
         return Err(stale.describe());
     }
     let reading = reading.ok_or_else(|| "no usage reading".to_owned())?;
-    let (Some(five), Some(seven)) = (&reading.five_hour, &reading.seven_day) else {
-        return Err("the usage reading lacks a window".to_owned());
+    let Some(seven) = &reading.seven_day else {
+        return Err("the usage reading lacks the seven_day window".to_owned());
     };
-    if !window_has_headroom(five, floor) {
+    // No five_hour window: the account has no five-hour cap.
+    let five = reading.five_hour.as_ref();
+    if let Some(five) = five.filter(|five| !window_has_headroom(five, floor)) {
         return Err(format!(
             "five_hour at {:.1}% ({}) leaves no headroom above the floor {:.1}%",
             five.utilization * 100.0,
@@ -275,8 +445,11 @@ pub fn evaluate_headroom(
         ));
     }
     Ok(format!(
-        "five_hour {:.1}%, seven_day {:.1}% → {:.1}% after {batch_size} sessions × {:.2}% ({}); floor {:.1}%",
-        five.utilization * 100.0,
+        "five_hour {}, seven_day {:.1}% → {:.1}% after {batch_size} sessions × {:.2}% ({}); floor {:.1}%",
+        five.map_or_else(
+            || "none (no five-hour cap)".to_owned(),
+            |five| format!("{:.1}%", five.utilization * 100.0)
+        ),
         seven.utilization * 100.0,
         after * 100.0,
         share.value * 100.0,
@@ -337,6 +510,28 @@ fn github_owner_name(identity: &str) -> Option<(&str, &str)> {
     let rest = identity.strip_prefix("github.com/")?;
     let (owner, name) = rest.split_once('/')?;
     (!owner.is_empty() && !name.is_empty() && !name.contains('/')).then_some((owner, name))
+}
+
+/// The `repo-access` check over `repos` (identities, `github.com/owner/name`)
+/// with `client` in the organization `org`: each must pass
+/// [`evaluate_repo_access`]; the first failure ends it. `token_synced` is the
+/// `github` check's finding. Used by the preflight, and by a launch that
+/// adds a repository the account's preflight did not check.
+pub async fn check_repo_access(
+    client: &CloudClient,
+    org: &str,
+    repos: &[String],
+    token_synced: bool,
+) -> CheckOutcome {
+    let mut passed = Vec::new();
+    for repo in repos {
+        let answer = match github_owner_name(repo) {
+            Some((owner, name)) => client.repo_access(org, owner, name).await,
+            None => return Err(format!("{repo}: not a github.com repository")),
+        };
+        passed.push(evaluate_repo_access(repo, &answer, token_synced)?);
+    }
+    Ok(passed.join("; "))
 }
 
 /// Runs the checks of one account (module docs) and answers its record.
@@ -402,28 +597,12 @@ pub async fn run_preflight<E: PreflightEnv>(
     if failed.is_none() {
         if let (Ok(login), Some(client)) = (&login, &client) {
             let org = login.organization_uuid.as_deref().unwrap_or_default();
-            let mut passed = Vec::new();
-            let mut outcome: CheckOutcome = Ok(String::new());
-            if repos.is_empty() {
-                outcome = Err("no repository was given".to_owned());
-            }
-            for repo in &repos {
-                let answer = match github_owner_name(repo) {
-                    Some((owner, name)) => client.repo_access(org, owner, name).await,
-                    None => {
-                        outcome = Err(format!("{repo}: not a github.com repository"));
-                        break;
-                    }
-                };
-                match evaluate_repo_access(repo, &answer, token_synced) {
-                    Ok(detail) => passed.push(detail),
-                    Err(detail) => {
-                        outcome = Err(detail);
-                        break;
-                    }
-                }
-            }
-            record(REPO_ACCESS, outcome.map(|_| passed.join("; ")), &mut failed);
+            let outcome = if repos.is_empty() {
+                Err("no repository was given".to_owned())
+            } else {
+                check_repo_access(client, org, &repos, token_synced).await
+            };
+            record(REPO_ACCESS, outcome, &mut failed);
         }
     }
 
@@ -535,6 +714,74 @@ pub fn launch_gate<'a>(
     Ok(newest)
 }
 
+/// How long the structural checks of a preflight vouch for a claim
+/// ([`can_start_sessions`]): 24 hours.
+pub const CLAIM_LAUNCHABLE_MAX_AGE_MS: i64 = 24 * 3_600_000;
+
+/// Whether cloud sessions can be started on the account, as a banked-reset
+/// claim needs it (CLD-AREQ17: "don't reset accounts before you have the
+/// ability to start sessions"; spec § Design: banked resets, the gate's
+/// condition 2). Unlike [`launch_gate`], usage does not count: an account at
+/// its weekly limit fails every preflight at the canary (the session answers
+/// 429 `usage_limit_reached`) or at the headroom check, and that limit is
+/// what the claim clears. So it holds when
+///
+/// * the account's newest preflight with the structural checks
+///   ([`LOGIN`], [`GITHUB`], [`REPO_ACCESS`]) is at most `max_age_ms` old at
+///   `now_ms` and passed all three; and
+/// * some preflight of the account (of any age) passed the [`CANARY`]: a
+///   session of the account has pushed through the launcher before.
+pub fn can_start_sessions(
+    preflights: &[CloudPreflightRecord],
+    now_ms: i64,
+    max_age_ms: i64,
+) -> Result<(), GateRefusal> {
+    let passed = |record: &CloudPreflightRecord, name: &str| {
+        record
+            .checks
+            .iter()
+            .any(|check| check.name == name && check.status == CloudCheckStatus::Passed)
+    };
+    let ran = |record: &CloudPreflightRecord, name: &str| {
+        record
+            .checks
+            .iter()
+            .any(|check| check.name == name && check.status != CloudCheckStatus::Skipped)
+    };
+    let newest = preflights
+        .iter()
+        .filter(|record| ran(record, LOGIN))
+        .max_by_key(|record| record.checked_at_ms)
+        .ok_or_else(|| GateRefusal {
+            code: "no_preflight",
+            message: "the account has no preflight; run `ah cloud preflight` first".to_owned(),
+        })?;
+    if now_ms - newest.checked_at_ms > max_age_ms {
+        return Err(GateRefusal {
+            code: "preflight_stale",
+            message: format!(
+                "the account's newest preflight is {} minutes old (at most {})",
+                (now_ms - newest.checked_at_ms) / 60_000,
+                max_age_ms / 60_000
+            ),
+        });
+    }
+    if let Some(name) = [LOGIN, GITHUB, REPO_ACCESS].into_iter().find(|name| !passed(newest, name))
+    {
+        return Err(GateRefusal {
+            code: "preflight_failed",
+            message: format!("the account's newest preflight did not pass the {name} check"),
+        });
+    }
+    if !preflights.iter().any(|record| passed(record, CANARY)) {
+        return Err(GateRefusal {
+            code: "no_canary",
+            message: "no preflight of the account has passed the canary".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -592,35 +839,51 @@ mod tests {
     }
 
     #[test]
-    fn the_canary_must_stop_push_and_delete() {
-        let run = |state, recorded, listed| CanaryRun {
+    fn the_canary_must_stop_and_push_and_the_host_must_delete() {
+        let pushed = CanaryRun {
             session_id: Some("session_1".into()),
-            state,
-            branch_recorded: recorded,
+            state: Some(CloudState::Finished),
+            branch_recorded: true,
             push_seen: false,
-            branch_still_listed: listed,
+            branch_listed: true,
+            host_delete: Some(Ok(())),
+            branch_still_listed: false,
         };
-        assert!(evaluate_canary("a", Ok(&run(Some(CloudState::Finished), true, false))).is_ok());
+        let with = |f: &dyn Fn(&mut CanaryRun)| {
+            let mut run = pushed.clone();
+            f(&mut run);
+            evaluate_canary("a", Ok(&run))
+        };
+        assert!(with(&|_| {}).unwrap().contains("the launch host deleted it"));
+        assert!(with(&|r| r.state = Some(CloudState::Idle)).is_ok());
         assert!(
-            evaluate_canary("a", Ok(&run(Some(CloudState::WaitingGithub), false, false)))
+            with(&|r| {
+                r.branch_recorded = false;
+                r.push_seen = true;
+            })
+            .is_ok()
+        );
+        assert!(
+            with(&|r| r.state = Some(CloudState::WaitingGithub))
                 .unwrap_err()
                 .contains("repository-attach")
         );
+        assert!(with(&|r| r.state = None).unwrap_err().contains("in time"));
         assert!(
-            evaluate_canary("a", Ok(&run(None, true, false)))
-                .unwrap_err()
-                .contains("in time")
+            with(&|r| {
+                r.branch_listed = false;
+                r.host_delete = None;
+            })
+            .unwrap_err()
+            .contains("did not push")
         );
+        assert!(with(&|r| r.branch_recorded = false).unwrap_err().contains("records no push"));
+        let failed = with(&|r| r.host_delete = Some(Err("remote rejected".into()))).unwrap_err();
         assert!(
-            evaluate_canary("a", Ok(&run(Some(CloudState::Idle), false, false)))
-                .unwrap_err()
-                .contains("did not push")
+            failed.contains("could not delete") && failed.contains("claude/canary-a"),
+            "{failed}"
         );
-        assert!(
-            evaluate_canary("a", Ok(&run(Some(CloudState::Finished), true, true)))
-                .unwrap_err()
-                .contains("did not delete")
-        );
+        assert!(with(&|r| r.branch_still_listed = true).unwrap_err().contains("still listed"));
         assert!(
             evaluate_canary("a", Err("no canary repository is configured"))
                 .unwrap_err()
@@ -731,5 +994,105 @@ mod tests {
                 .contains("no usage reading")
         );
         assert!(evaluate_headroom(Some(&reading), 1, 0.05, &share, NOW + 16 * 60_000).is_err());
+
+        // CLD-M6 (live, 2026-12-10): an account without a five-hour cap has
+        // no five_hour window; headroom is decided on seven_day alone.
+        let uncapped = CloudAccountUsageRecord {
+            five_hour: None,
+            ..reading.clone()
+        };
+        let detail = evaluate_headroom(Some(&uncapped), 1, 0.05, &share, NOW).unwrap();
+        assert!(detail.contains("no five-hour cap"), "{detail}");
+        assert!(evaluate_headroom(Some(&uncapped), 60, 0.05, &share, NOW).is_err());
+        let no_week = CloudAccountUsageRecord {
+            seven_day: None,
+            ..reading.clone()
+        };
+        assert!(evaluate_headroom(Some(&no_week), 1, 0.05, &share, NOW).is_err());
+    }
+
+    /// Cloud-mgr's defect 3 (live, 2026-12-10): a claim's "sessions can be
+    /// started" must hold for an account at its weekly limit, whose
+    /// preflight fails at the canary (429 `usage_limit_reached`). The launch
+    /// gate, which the claim used, refuses it; its replacement, can_start_sessions,
+    /// accepts it, and still refuses a broken login, GitHub connection or
+    /// repository access, a stale preflight, and an account no canary ever
+    /// passed for.
+    #[test]
+    fn sessions_can_start_at_the_weekly_limit() {
+        let check = |name: &str, status: CloudCheckStatus| CloudPreflightCheck {
+            name: name.into(),
+            status,
+            detail: String::new(),
+        };
+        let record = |at: i64, canary: CloudCheckStatus, github: CloudCheckStatus| {
+            let after = |status| {
+                if github == CloudCheckStatus::Passed {
+                    status
+                } else {
+                    CloudCheckStatus::Skipped
+                }
+            };
+            CloudPreflightRecord {
+                account: "a".into(),
+                host: "h".into(),
+                checked_at_ms: at,
+                passed: canary == CloudCheckStatus::Passed && github == CloudCheckStatus::Passed,
+                failed_check: String::new(),
+                checks: vec![
+                    check(LOGIN, CloudCheckStatus::Passed),
+                    check(GITHUB, github),
+                    check(REPO_ACCESS, after(CloudCheckStatus::Passed)),
+                    check(CANARY, after(canary)),
+                    check(HEADROOM, CloudCheckStatus::Skipped),
+                ],
+                ..CloudPreflightRecord::default()
+            }
+        };
+        use CloudCheckStatus::{Failed, Passed};
+        let hour = 3_600_000;
+        let day = CLAIM_LAUNCHABLE_MAX_AGE_MS;
+        // At the limit: today's preflight failed at the canary; yesterday's passed.
+        let at_limit = [
+            record(NOW - 30 * hour, Passed, Passed),
+            record(NOW - hour, Failed, Passed),
+        ];
+        assert_eq!(
+            launch_gate(&at_limit, &[], NOW, 6 * hour).unwrap_err().code,
+            "preflight_failed",
+            "the launch gate refuses an account at its limit (the defect)"
+        );
+        assert_eq!(can_start_sessions(&at_limit, NOW, day), Ok(()));
+        // Still refused: a broken GitHub connection, a stale preflight, no
+        // canary ever, no preflight.
+        assert_eq!(
+            can_start_sessions(
+                &[
+                    record(NOW - 30 * hour, Passed, Passed),
+                    record(NOW - hour, Passed, Failed)
+                ],
+                NOW,
+                day
+            )
+            .unwrap_err()
+            .code,
+            "preflight_failed"
+        );
+        assert_eq!(
+            can_start_sessions(&[record(NOW - 25 * hour, Passed, Passed)], NOW, day)
+                .unwrap_err()
+                .code,
+            "preflight_stale"
+        );
+        assert_eq!(
+            can_start_sessions(&[record(NOW - hour, Failed, Passed)], NOW, day)
+                .unwrap_err()
+                .code,
+            "no_canary"
+        );
+        assert_eq!(
+            can_start_sessions(&[], NOW, day).unwrap_err().code,
+            "no_preflight"
+        );
     }
 }

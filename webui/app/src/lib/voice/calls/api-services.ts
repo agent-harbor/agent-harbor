@@ -19,6 +19,12 @@ import type { ApiClient } from '@agent-harbor/rest-client';
 import { CALL_AUDIO } from './media';
 import { createDeviceNameService, readDeviceName, type DeviceNameService } from './device-name';
 import {
+  browserLargeScreenOptions,
+  createLargeScreenService,
+  readLargeScreen,
+  type LargeScreenService,
+} from './large-screen-mode';
+import {
   browserSurfaceCapabilities,
   readBrowserEnvironment,
   type SurfaceEnvironment,
@@ -208,7 +214,8 @@ export function createBrowserCallsServices(api: CallsApi): CallsServices {
     ...(browser && typeof EventSource !== 'undefined' ? { EventSource } : {}),
     ...(storage ? { storage } : {}),
     deviceName: readDeviceName(browserStorage),
-    environment: readBrowserEnvironment(),
+    // Large-screen mode on this device declares `screen = "large"` (WCALL-AREQ9).
+    environment: readBrowserEnvironment(readLargeScreen(browserStorage)),
     userAgent: browser ? navigator.userAgent : '',
     ...(browser && navigator.mediaDevices ? { mediaDevices: navigator.mediaDevices } : {}),
     secureContext: browser ? window.isSecureContext : false,
@@ -237,5 +244,37 @@ export function createBrowserDeviceNameService(
     storage: local,
     defaultName: tab.label,
     declare: label => api.declareVoiceSurface(tab.id, { label }),
+  });
+}
+
+/**
+ * Large-screen mode for Settings → Calls: kept in the browser's `localStorage`,
+ * and declared to the hub as this tab's surface's screen when it changes
+ * (`lib/voice/calls/large-screen-mode.ts`).
+ */
+export function createBrowserLargeScreenService(
+  api: Pick<ApiClient, 'declareVoiceSurface'>,
+): LargeScreenService {
+  const browser = typeof window !== 'undefined';
+  let session: Storage | undefined;
+  try {
+    session = browser ? window.sessionStorage : undefined;
+  } catch {
+    session = undefined;
+  }
+  const tab = tabSurface(session, browser ? navigator.userAgent : '');
+  const options = browserLargeScreenOptions();
+  return createLargeScreenService({
+    ...options,
+    declare: async on => {
+      const environment = readBrowserEnvironment(on);
+      const screen = environment ? browserSurfaceCapabilities(environment).screen : undefined;
+      if (!screen) return;
+      // A declaration names the surface: the device's name, else the browser's.
+      await api.declareVoiceSurface(tab.id, {
+        label: readDeviceName(options.storage) ?? tab.label,
+        screen,
+      });
+    },
   });
 }

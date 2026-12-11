@@ -683,6 +683,7 @@ impl NoteInjector {
             expected: cursor,
             start: batch.start,
             to: last,
+            backstop: false,
         };
         let prepared = PreparedNote::new(batch.notices, batch.remaining, boundary, render)?;
         // Judged before the claim, so a note that may not be delivered
@@ -1439,6 +1440,7 @@ mod wiring_tests {
                             expected: peek.cursor,
                             start: peek.start,
                             to: last.id,
+                            backstop: false,
                         },
                         &[],
                         chrono::Utc::now(),

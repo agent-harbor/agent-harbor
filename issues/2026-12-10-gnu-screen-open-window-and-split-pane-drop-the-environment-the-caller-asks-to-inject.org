@@ -1,0 +1,66 @@
+#+TITLE: GNU screen =open_window= and =split_pane= drop the environment the caller asks to inject
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux/src/screen.rs (=open_window=, =split_pane=)
+  :spec: =specs/Terminal-Multiplexers/GNU-Screen.md= § Launching Commands in Each Pane (Environment Propagation); =WindowOptions.env= in =crates/ah-mux-core/src/lib.rs=
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  The screen backend reads =opts.title=, =opts.init_command= and =opts.cwd= and never =opts.env=
+  (=rg -n 'opts\.' crates/ah-mux/src/screen.rs=: :396, :438-440, :541-545, :899):
+  - =open_window= creates the window with =screen -S $STY -X screen -t <title> sh -c <script>=
+    (=crates/ah-mux/src/screen.rs:430-445@6f500b6726=), where the script is =cd -- <cwd> && <command>=
+    (:150-158);
+  - =split_pane= creates a window with =-X screen= and stuffs =bash -lc '<cd ... && command>'= into
+    it (:517-547).
+  A window made through =-X screen= is forked by the screen server, so it gets the server's
+  environment; screen(1): "you cannot transport environment variables from the invoking shell to
+  the application ... because it is forked from the parent screen process, not from the invoking
+  shell". Nothing puts the requested variables into the command (=env K=V ...=) or into the session
+  (=-X setenv=).
+
+  The dashboard launcher passes the pane environment it built for the agent
+  (=build_pane_env_vars=: =PATH= with the user's bin directories first, =HOME=, provider keys,
+  =SSH_AUTH_SOCK=, =DISPLAY=, ...; =crates/ah-core/src/local_task_manager.rs:1905-2031@6f500b6726=)
+  as =WindowOptions.env= or =CommandOptions.env= (=crates/ah-tui-multiplexer/src/lib.rs:548-564,605-612@6f500b6726=);
+  under screen all of it is dropped. =open_window='s =sh -c= is not a login shell either, so not
+  even the profile's =PATH= is loaded there. No screen test passes =env=: every =open_window= and
+  =split_pane= in =crates/ah-mux/src/screen.rs='s tests uses =env: None=.
+
+  Impact: An agent the dashboard launches under GNU screen runs with the environment the screen
+  server was started with, not the =PATH=, keys and sockets AH collected for it; a launch from a
+  =nix develop= shell or after exporting a key does not find them.
+
+* Expected
+  =crates/ah-mux-core/src/lib.rs:137-139@6f500b6726=: =env= holds "Environment variables to inject
+  into the new window. This is particularly important for PATH to ensure agent binaries are
+  found." =specs/Terminal-Multiplexers/GNU-Screen.md:157-162@6f500b6726= describes only the
+  inherited server environment and the =bash -lc= wrapper; it should say how the requested
+  variables reach the window (for example =env K=V ... sh -c <script>= as the window's program,
+  and the same prefix in the stuffed =bash -lc= line).
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  Inferred from code reading and screen(1), not executed.
+  - =sed -n 389,450p crates/ah-mux/src/screen.rs=; =sed -n 453,557p crates/ah-mux/src/screen.rs=
+  - =rg -n 'opts\.' crates/ah-mux/src/screen.rs=
+  - =man screen= (the paragraph after "screen emacs prog.c")
+
+* Related
+  - =issues/2026-12-10-wezterm-open-window-types-its-command-into-the-default-shell-and-drops-the-windows-environment.org=
+    (the same gap in WezTerm =open_window=)
+
+* Confirmation
+  Not yet confirmed.
+
+  In a private =SCREENDIR= session started without =AH_T=: =open_window= with =init_command =
+  "printf %s \"$AH_T\" > <file>"= and =env = [("AH_T", "1")]=, and the same through =split_pane=;
+  today both files are empty. Expected: both contain =1=.

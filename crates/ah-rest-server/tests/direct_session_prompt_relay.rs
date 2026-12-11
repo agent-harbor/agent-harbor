@@ -123,6 +123,7 @@ async fn prompt(state: AppState, payload: SessionPromptRequest) -> Response {
     sessions::prompt_session(
         Extension(TenantContext::default()),
         Extension(RequestPrincipal(None)),
+        None,
         State(state),
         Path(SESSION.to_string()),
         Json(payload),
@@ -630,4 +631,99 @@ async fn a_prompt_whose_origin_stream_drops_is_answered_at_once() {
     log.record(format!("answered: {body}"));
     assert_eq!(body["code"], "origin_no_answer");
     assert_eq!(body["operationId"], "op-dropped");
+}
+
+/// `POST /api/v1/daemon-channel/prompt-status` as the device `origin`.
+async fn push_status(
+    state: &AppState,
+    origin: &'static str,
+    operation_id: &str,
+    prompt_status: &str,
+) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        DIRECT_SESSION_ORIGIN_HEADER,
+        HeaderValue::from_static(origin),
+    );
+    direct_sessions::daemon_channel_prompt_status(
+        Extension(TenantContext::default()),
+        State(state.clone()),
+        headers,
+        Json(ah_rest_api_contract::PromptStatusPush {
+            session_id: SESSION.to_string(),
+            operation_id: operation_id.to_string(),
+            prompt_status: prompt_status.to_string(),
+        }),
+    )
+    .await
+    .unwrap_or_else(|refusal| refusal)
+}
+
+/// Part 2 of the async route (approved 2026-12-09): a relayed prompt's later
+/// progress at its origin (here, its agent started the turn) reaches the hub
+/// as the origin's push, is published on the session's event stream as a
+/// `prompt_delivery` carrying the status, and is written into the answer
+/// kept for a retry. Only the machine that registered the session may push,
+/// and only a status further than `accepted`. Real time: about 6 s.
+#[tokio::test]
+async fn an_origins_later_prompt_status_is_republished_and_kept() {
+    let mut log = TestLog::new("later-status");
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_with_direct_session(dir.path()).await;
+    let mut opened = state.daemon_channels.open(&org(), ORIGIN);
+    let mut deliveries = state.daemon_channels.subscribe_prompt_deliveries();
+
+    // Relayed, then answered late: kept as delivered.
+    let pending = tokio::spawn(prompt(state.clone(), request("go", Some("op-status"))));
+    let asked = tokio::time::timeout(std::time::Duration::from_secs(10), opened.requests.recv())
+        .await
+        .expect("the hub asks the origin")
+        .expect("the stream stays open");
+    let DaemonChannelRequest::Prompt { id, .. } = asked else {
+        panic!("expected a prompt request");
+    };
+    assert_eq!(pending.await.unwrap().status(), StatusCode::ACCEPTED);
+    assert!(state.daemon_channels.answer_json(
+        &org(),
+        ORIGIN,
+        &id,
+        DaemonDiffAnswer {
+            status: 200,
+            body: serde_json::json!({
+                "sessionId": SESSION, "accepted": true, "operationId": "op-status",
+                "promptStatus": "delivered",
+            }),
+        }
+    ));
+    let answered = deliveries.recv().await.expect("the late answer is published");
+    assert!(answered.delivery.answer.is_some());
+
+    // The origin reports the turn started.
+    let pushed = push_status(&state, ORIGIN, "op-status", "processed").await;
+    assert_eq!(pushed.status(), StatusCode::OK);
+    let published = tokio::time::timeout(std::time::Duration::from_secs(2), deliveries.recv())
+        .await
+        .expect("published")
+        .expect("a delivery");
+    log.record(format!("published: {published:?}"));
+    assert_eq!(published.delivery.operation_id, "op-status");
+    assert_eq!(
+        published.delivery.prompt_status.as_deref(),
+        Some("processed")
+    );
+    assert_eq!(published.delivery.answer, None);
+    assert_eq!(published.delivery.code, None);
+    let retried = body_json(prompt(state.clone(), request("go", Some("op-status"))).await).await;
+    assert_eq!(retried["promptStatus"], "processed", "{retried}");
+
+    // Another machine cannot report for this session, nor anyone report a
+    // status that is not progress.
+    let foreign = push_status(&state, "another-device", "op-status", "processed").await;
+    assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
+    let bogus = push_status(&state, ORIGIN, "op-status", "accepted").await;
+    assert_eq!(bogus.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        deliveries.try_recv().is_err(),
+        "a refused push publishes nothing"
+    );
 }

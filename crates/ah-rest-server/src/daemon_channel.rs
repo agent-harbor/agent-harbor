@@ -482,6 +482,17 @@ fn log_late_reply(
         .inc();
 }
 
+/// How far a `promptStatus` says a prompt got: a kept answer only moves
+/// forward.
+fn prompt_status_rank(status: Option<&str>) -> u8 {
+    match status {
+        Some("processed") => 3,
+        Some("delivered") => 2,
+        Some("accepted") => 1,
+        _ => 0,
+    }
+}
+
 /// `(organization, device id)`.
 type OriginKey = (String, String);
 
@@ -650,6 +661,7 @@ impl PublishedPromptDelivery {
                 status: 503,
                 answer: None,
                 code: Some("origin_no_answer".to_string()),
+                prompt_status: None,
             },
         }
     }
@@ -1036,6 +1048,52 @@ impl DaemonChannels {
                 operation_id.to_string(),
             ))
             .cloned()
+    }
+
+    /// A relayed prompt got further into its agent at the origin `org_id`'s
+    /// session: `prompt_status` (`delivered` or `processed`), as the origin
+    /// pushed it ([`ah_rest_api_contract::PromptStatusPush`]). Published as a
+    /// `prompt_delivery` carrying only the status, and written into the
+    /// answer kept for a retry when that answer says less, so a retry
+    /// reports how far it got. The caller checked that the pushing origin
+    /// registered the session.
+    pub fn publish_prompt_status(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        operation_id: &str,
+        prompt_status: &str,
+    ) {
+        {
+            let mut inner = self.lock();
+            let key = (
+                org_id.to_string(),
+                session_id.to_string(),
+                operation_id.to_string(),
+            );
+            if let Some(answer) = inner.relayed_answers.get_mut(&key) {
+                let kept = answer.body.get("promptStatus").and_then(serde_json::Value::as_str);
+                if prompt_status_rank(kept) < prompt_status_rank(Some(prompt_status)) {
+                    if let Some(body) = answer.body.as_object_mut() {
+                        body.insert(
+                            "promptStatus".to_string(),
+                            serde_json::Value::String(prompt_status.to_string()),
+                        );
+                    }
+                }
+            }
+        }
+        let _ = self.prompt_deliveries.send(PublishedPromptDelivery {
+            org_id: org_id.to_string(),
+            delivery: ah_rest_api_contract::PromptDeliveryEvent {
+                session_id: session_id.to_string(),
+                operation_id: operation_id.to_string(),
+                status: 200,
+                answer: None,
+                code: None,
+                prompt_status: Some(prompt_status.to_string()),
+            },
+        });
     }
 
     /// Relayed prompts' outcomes as they come, for the sessions' event
@@ -1564,6 +1622,7 @@ impl DaemonChannels {
                         status: answer.status,
                         answer: Some(answer.body),
                         code: None,
+                        prompt_status: None,
                     },
                 });
                 true

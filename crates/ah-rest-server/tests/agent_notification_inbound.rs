@@ -695,8 +695,17 @@ async fn test_a_peer_message_rides_an_attached_channel_and_reports_its_progress(
         "delivered",
         "another reader's read is no retrieval"
     );
-    // The session reads the message itself.
+    // The session reads the message itself, which is announced as its
+    // processing (an origin tells the hub that relayed it).
+    let mut changes = harness
+        .state
+        .session_store
+        .subscribe_prompt_status_changes()
+        .expect("the database store announces prompt status changes");
     assert_eq!(read(Some(&session_id)).await["promptStatus"], "processed");
+    let change = changes.try_recv().expect("the retrieval is announced");
+    assert_eq!(change.operation_id, operation_id);
+    assert_eq!(change.prompt_status, ah_local_db::PromptStatus::Processed);
     assert_eq!(read(None).await["promptStatus"], "processed");
 
     // No channel: the same peer message is typed, as before.

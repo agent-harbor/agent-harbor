@@ -1363,7 +1363,10 @@ fn main() {
         schemars::r#gen::SchemaSettings::draft2019_09().with(|s| s.inline_subschemas = true);
     let r#gen = settings.into_generator();
     let root_schema = r#gen.into_root_schema_for::<schema::SchemaRoot>();
-    let generated = serde_json::to_value(root_schema).unwrap();
+    let mut generated = serde_json::to_value(root_schema).unwrap();
+    // The 18 agent tables share their per-agent forms; written once
+    // (`schema_gate::factor_agent_forms`, SAC-M12).
+    schema_gate::factor_agent_forms(&mut generated);
 
     // Read expected schema if it exists
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap();

@@ -716,7 +716,10 @@ async fn run() -> Result<()> {
         ),
         // ACP client (bridges to external agent) logs to file
         Some(Commands::Acp(ref args))
-            if matches!(args.command, ah_cli::acp::AcpSubcommands::Client(_)) =>
+            if matches!(
+                args.command,
+                ah_cli::acp::AcpSubcommands::Client(_) | ah_cli::acp::AcpSubcommands::Agent(_)
+            ) =>
         {
             true
         }
@@ -933,6 +936,9 @@ async fn run() -> Result<()> {
                 server_args.apply_config_defaults(defaults).run().await
             }
             ah_cli::acp::AcpSubcommands::Client(client_args) => client_args.run().await,
+            ah_cli::acp::AcpSubcommands::Agent(agent_args) => {
+                agent_args.run(&config_result.config).await
+            }
         },
         Some(Commands::Config {
             subcommand: Some(ah_cli::config_commands::ConfigCommands::Reload { rest, subsystem }),
@@ -1119,20 +1125,36 @@ async fn run() -> Result<()> {
                     args.terminal_status = Some(settlement.recorder_status());
                     settlement.own_run_directory();
                 }
-                args.anti_halting = ah_cli::live_anti_halting::setup_for_recording(
-                    args.session_id.as_deref(),
-                    args.no_monitoring,
-                    args.repo.as_deref().map(std::path::Path::new),
-                    &ah_cli::live_anti_halting::with_process_timeouts_mode_flag(
+                let anti_halting_settings =
+                    ah_cli::live_anti_halting::with_process_timeouts_mode_flag(
                         ah_cli::live_anti_halting::settings_from_resolved(
                             &config_result.resolved_json,
                         ),
                         args.process_timeouts_mode.as_deref(),
-                    ),
+                    );
+                // HD-AREQ6: the recording's overload-resume rule runs under
+                // `[anti_halting.overload_resume]`.
+                args.overload_resume =
+                    Some(ah_cli::live_anti_halting::floored_overload_resume_config(
+                        &config_result,
+                        &anti_halting_settings,
+                    ));
+                args.anti_halting = ah_cli::live_anti_halting::setup_for_recording(
+                    args.session_id.as_deref(),
+                    args.no_monitoring,
+                    args.repo.as_deref().map(std::path::Path::new),
+                    &anti_halting_settings,
                     args.agent_software.as_deref(),
                 )
                 .await
                 .map(Box::new);
+                // HD-AREQ2/HD-AREQ6: the session's Class 1 publisher, for its
+                // silence incidents and its exhausted overload resumes.
+                if args.proxy_silence_notifier.is_none() {
+                    args.proxy_silence_notifier =
+                        ah_cli::live_anti_halting::recording_notifier(args.session_id.as_deref())
+                            .await;
+                }
                 // LRC-AREQ1: a recorded agent in remote-proxy mode has its
                 // usage records from the hub that vouches for the proxy. A
                 // direct launcher that runs the recorder in-process hands it

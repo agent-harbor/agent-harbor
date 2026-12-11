@@ -336,8 +336,9 @@ pub(crate) struct WorkspaceGovernance {
 /// The workspace's configured breaker policy, applied template and trip
 /// escalation, from its database configuration layers. A workspace this
 /// organization does not have, or a configuration that does not resolve
-/// (a `zero-human` workspace with no `spend.approve` or `default` chain
-/// included), is an error: the dispatch fails closed.
+/// (a `zero-human` workspace with no `spend.approve` or `default` chain, and
+/// a workspace with a ceiling and nobody reachable on that chain, included),
+/// is an error: the dispatch fails closed.
 pub(crate) async fn workspace_policy(
     state: &AppState,
     org_id: &str,

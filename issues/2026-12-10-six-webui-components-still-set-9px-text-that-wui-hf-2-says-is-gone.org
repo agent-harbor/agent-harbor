@@ -1,0 +1,54 @@
+#+TITLE: Six text sites outside the left sidebar still set 9 px text, which WUI-HF-2 says is gone
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/fleet-pulse/FleetDialog.tsx=, =webui/app/src/components/plugins/LivePluginInbox.tsx=, =webui/app/src/components/portal/AccountLimitsDashboard.tsx=, =webui/shared/src/components/task-feed/draft/SpecSuggestionsPanel.tsx= (=text-[9px]=)
+  :spec: =specs/Design-System/WebUI-Design-Brief.md= WUI-HF-2, § Minimum text sizes per role; =baseline-review.md= cross-cutting problem 10
+  :severity: medium -- visible deviation from a numbered requirement (text below the 10 px floor, including button labels)
+  :END:
+
+* Observed
+
+  =grep -rnE "text-\[(7|8|9)px\]" webui/app/src webui/shared/src= (stories and tests excluded) still finds 9 px text:
+
+  - =webui/app/src/components/fleet-pulse/FleetDialog.tsx:3022@0abed1535a= -- a histogram bucket label: =<span class="text-[9px] tabular-nums text-muted">=
+  - =webui/app/src/components/plugins/LivePluginInbox.tsx:172@0abed1535a= -- each inbox card's action button: =class="rounded bg-surface-hover px-2 py-1 text-[9px] text-secondary ..."=
+  - =webui/app/src/components/portal/AccountLimitsDashboard.tsx:266@0abed1535a= -- the account mark's initials (=role="img"=), =text-[9px] ... font-bold=
+  - =webui/shared/src/components/task-feed/draft/SpecSuggestionsPanel.tsx:82@0abed1535a= -- the "(reset)" button, =text-[9px]=
+  - =SpecSuggestionsPanel.tsx:145@0abed1535a= -- the spec path, =font-mono text-[9px]=
+  - =SpecSuggestionsPanel.tsx:150@0abed1535a= -- the score badge, =font-mono text-[9px]=
+
+  (=AccountLimitsDashboard.tsx:1236= is an =aria-hidden= ▶ glyph and is left out. The sidebar's 9 px provider tag,
+  =WorkspaceSidebar.tsx:801=, is recorded separately: issues/2026-12-10-left-sidebar-history-chat-rows-use-9px-and-10px-text-and-sub-24px-filter-buttons.org.)
+
+* Expected
+
+  "*WUI-HF-2 Minimum text sizes per role.* No role is set below its minimum;
+  one role has one size across the app. Nothing anywhere is below 10 px (the
+  9 px of the old footer, =text-[9px]= tags and compaction labels are gone)."
+  (=specs/Design-System/WebUI-Design-Brief.md:330-332@0abed1535a=). Metadata 11 px, chips/badges/tags 11 px
+  ("10 px uppercase tags only with 600 weight"), dense UI text 12 → 13 px (=:340-343=).
+  The baseline review's cross-cutting problem 10 ("Text below the role minimums (9–10 px chips, labels, badges,
+  status-bar hints)", =specs/Design-System/WebUI/baseline-review.md:113@0abed1535a=) was meant to be fixed at the
+  token / shared-component level (campaign-results.md "What changed").
+
+* Evidence
+
+  Inferred from code reading: the grep above, run at 0abed1535a. The spec side of the conflict
+  (Design-System.md's "Micro: =text-[9px]=", =Design-System.md:213=) is already recorded in
+  =specs/Design-System/WebUI/spec-audit.md:710-718=; the code sites are not recorded in issues/
+  (=grep -rliE "text-\[9px\]|below 10 ?px" issues/= finds nothing).
+
+* Reproduction / test idea
+
+  A source guard like =no-left-accent-bars.test.ts=: scan =webui/app/src= and =webui/shared/src= (stories
+  included) for =text-\[[1-9](\.\d+)?px\]= and =font-size: [1-9]px= and fail on any hit; it fails on the six sites above.
+
+* Related
+
+  - =specs/Design-System/WebUI/spec-audit.md= § Typography and size scale (the Design-System.md "Micro" line).
+  - issues/2026-12-10-left-sidebar-history-chat-rows-use-9px-and-10px-text-and-sub-24px-filter-buttons.org
+  - 10 px sites (66 more, e.g. =FleetDialog.tsx=, =ManagerPopupHeader.tsx:30=, =TaskListItem.tsx:124,138=) are at the floor but below their role minimum of 11 px; not enumerated here.

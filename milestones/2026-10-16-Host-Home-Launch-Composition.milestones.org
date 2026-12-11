@@ -3692,6 +3692,12 @@
    :complexity: medium
    :END:
 
+   Delivered by VUC-T7b (milestones/2026-11-21-Voice-Use-Cases.milestones.org):
+   the operator, 2026-12-09 (relayed by voice-mgr), gave HL24 to VUC-T7b,
+   whose one-shot calls to a configured provider reach it through this route
+   (specs/One-Shot-LLM-Calls.md § A configured provider as the proxy's
+   upstream). This campaign finished in October and no lane owns the plan.
+
    Serves specs/LLM-Request-Capture.md § "When capture runs: the default and
    the opt-outs" (the paragraph "A launch with its own endpoint is captured")
    and specs/LLM-Traffic-Sources.md § "The sources declaration" ("Which

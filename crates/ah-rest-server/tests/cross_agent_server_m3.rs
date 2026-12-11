@@ -14,7 +14,8 @@
 //!
 //! - `test_cross_agent_message_delivers_to_task_peer` — a `CrossAgentRequest`
 //!   to a peer session in the same task DAG resolves via the task-DAG source and
-//!   delivers into that session, attributed `[from: … (agent)]`.
+//!   delivers into that session, tagged `[agent message from … via Agent Harbor, not typed by
+//!   the operator]` (ANC-AREQ7).
 //! - `test_cross_agent_capability_resolves_executor` — a `by_capability` request
 //!   resolves an advertising executor to its **running session** (bug-fix 3).
 //! - `test_cross_agent_message_to_human_parks_and_resumes` — a message to a
@@ -352,6 +353,7 @@ async fn test_cross_agent_message_delivers_to_task_peer() {
         &requester,
         &display_headers("Implementation Agent"),
         request,
+        None,
     )
     .await
     .expect("cross-agent deliver to peer");
@@ -367,7 +369,10 @@ async fn test_cross_agent_message_delivers_to_task_peer() {
     );
     let injected = controller.injected_for(&peer);
     assert!(
-        injected.iter().any(|m| m.contains("(agent)") && m.contains("please rebase")),
+        injected.iter().any(|m| m.starts_with(
+            "[agent message from Implementation Agent (host not reported) via Agent Harbor, not \
+             typed by the operator]"
+        ) && m.contains("please rebase")),
         "the delivered message is attributed as a peer agent; got {injected:?}"
     );
     assert!(
@@ -409,6 +414,7 @@ async fn test_cross_agent_capability_resolves_executor() {
         &requester,
         &display_headers("Implementation Agent"),
         request,
+        None,
     )
     .await
     .expect("cross-agent capability resolve");
@@ -442,6 +448,7 @@ async fn test_cross_agent_capability_resolves_executor() {
         &requester,
         &display_headers("Implementation Agent"),
         miss,
+        None,
     )
     .await
     .expect("capability miss");
@@ -479,6 +486,7 @@ async fn test_capability_without_running_session_is_not_misdelivered() {
         &requester,
         &display_headers("Implementation Agent"),
         request,
+        None,
     )
     .await
     .expect("capability with no session");
@@ -556,6 +564,7 @@ async fn test_cross_agent_message_to_human_parks_and_resumes() {
         &requester,
         &display_headers("Implementation Agent"),
         request,
+        None,
     )
     .await
     .expect("cross-agent human await");
@@ -608,6 +617,7 @@ async fn test_cross_agent_under_granted_category_is_held() {
         &requester,
         &display_headers("Mallory"),
         request,
+        None,
     )
     .await
     .expect("under-granted send is held, not rejected");
@@ -643,6 +653,7 @@ async fn test_post_session_message_branches_on_shape() {
     let resp = post_session_message(
         Extension(TenantContext::default()),
         Extension(RequestPrincipal(None)),
+        None,
         State(state.clone()),
         Path(session_id.clone()),
         HeaderMap::new(),
@@ -668,6 +679,7 @@ async fn test_post_session_message_branches_on_shape() {
     let resp = post_session_message(
         Extension(TenantContext::default()),
         Extension(RequestPrincipal(None)),
+        None,
         State(state.clone()),
         Path(session_id.clone()),
         HeaderMap::new(),
@@ -730,6 +742,7 @@ ah_user_ids = ["acct-dana"]
         &requester,
         &forged_headers,
         req_a,
+        None,
     )
     .await
     .expect("forged header does not escalate");
@@ -762,6 +775,7 @@ ah_user_ids = ["acct-dana"]
         &requester,
         &HeaderMap::new(),
         req_b,
+        None,
     )
     .await
     .expect("resolver-granted send delivers");
@@ -799,6 +813,7 @@ async fn test_peer_agent_await_is_explicit_not_silently_dropped() {
         &requester,
         &display_headers("Implementation Agent"),
         request,
+        None,
     )
     .await
     .expect("peer await");

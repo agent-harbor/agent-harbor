@@ -412,6 +412,14 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 5] =
 ///   on the request login like the operation progress driver's writes. A
 ///   snapshot is never rewritten and goes only with its organization, so the
 ///   request role gets SELECT and INSERT only. Its text key has no sequence.
+/// * `voice_call_records`: the hub's call records (Voice-Channel.md
+///   "Records"; migration `20261209180000_voice_call_records`). `CallRecordStore`
+///   writes a call request's or urgent call's record whole on each change
+///   (`INSERT … ON CONFLICT DO UPDATE`, keeping the newer write) and the call
+///   history reads it, each in the owning org's signed tenant transaction.
+///   Only request traffic records or reads a call, and a record goes only
+///   with its organization, so the request role gets SELECT, INSERT and
+///   UPDATE and no worker holds any authority. Its text key has no sequence.
 /// * `manager_session_installers`: the installer of each Manager session
 ///   (Manager-Agent.md FM-AREQ52, FM23 step 5; migration
 ///   `20261206001000_manager_session_installers`).
@@ -522,7 +530,7 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 5] =
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
-const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 34] = [
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 35] = [
     ("approval_front_ends", "SELECT, INSERT, UPDATE"),
     ("binding_budgets", "SELECT, INSERT, UPDATE, DELETE"),
     ("chat_accounts", "SELECT, INSERT, UPDATE, DELETE"),
@@ -563,6 +571,7 @@ const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 34] = [
     ("person_passkeys", "SELECT, INSERT, UPDATE"),
     ("policy_decision_log", "SELECT, INSERT"),
     ("session_prompt_snapshots", "SELECT, INSERT"),
+    ("voice_call_records", "SELECT, INSERT, UPDATE"),
 ];
 
 /// `task_operations`: the durable operations of a task (Graph-Workflows.md,
@@ -784,7 +793,10 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `cloud_account_records`: preflight results and usage readings, shared
 ///   through `/api/v1/cloud-sessions` by the open server only;
 /// * `cloud_launches`: the host gate's launch log, kept in a device's own
-///   database and served by no route.
+///   database and served by no route;
+/// * `claude_reset_claims`: the claim log of Claude's banked resets
+///   (CLD-AREQ17, CLD-M11; migration `20261210160000_claude_reset_claims`),
+///   kept by the host that holds the account's login and served by no route.
 ///
 /// Learned prompt-cache lifetime samples (Inbox-Prioritization.md "Sources, in
 /// order of precedence"; migration `20261024000600_cache_gap_samples`), which
@@ -940,7 +952,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 58] = [
+const UNSERVED_TENANT_TABLES: [&str; 59] = [
     "agents",
     "runtimes",
     "operations",
@@ -971,6 +983,7 @@ const UNSERVED_TENANT_TABLES: [&str; 58] = [
     "cloud_event_sink_checkpoints",
     "cloud_account_records",
     "cloud_launches",
+    "claude_reset_claims",
     "cache_gap_samples",
     "direct_sessions",
     "direct_session_deletions",

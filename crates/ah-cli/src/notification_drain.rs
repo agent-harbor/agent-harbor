@@ -873,6 +873,7 @@ impl NotificationDrainScope {
                     expected: from,
                     start: shown.start,
                     to,
+                    backstop: false,
                 },
                 &competing,
                 chrono::Utc::now(),
@@ -1994,6 +1995,7 @@ mod postgres_hub_endpoint_tests {
                 reader: ah_domain_types::tui_inject::TUI_INJECT_READER,
                 floors: &ah_domain_types::notification_readers::TUI_INJECT_FLOORS,
                 batch: 10,
+                backstop: false,
             },
             InjectionRoute::Database {
                 database: daemon_db.clone(),

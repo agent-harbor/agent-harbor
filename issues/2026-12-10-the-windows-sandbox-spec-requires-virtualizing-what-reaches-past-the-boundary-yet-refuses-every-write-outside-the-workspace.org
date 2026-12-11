@@ -1,0 +1,74 @@
+#+TITLE: The Windows sandbox spec requires virtualizing what reaches past the boundary, yet refuses every write outside the workspace
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/agentharborfs-interpose-shim/src/windows/mod.rs (the M4 outside-workspace write-deny); crates/agentharborfs-winfsp-host (=deny_if_readonly_write=)
+  :spec: specs/Sandboxing/Local-Sandboxing-on-Windows.md § 1.2 "Isolation without refusal", § 2.1, § 5.1, § 5.2
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  § 1.2 says the session's boundary is "the carve-outs the session
+  declared", that an operation reaching past it is virtualized "rather than
+  refusing it", and that a refusal is allowed "only where virtualization is
+  not possible", must fail closed and must be "recorded in § 2.1 as a known
+  limitation, naming the mechanism that would lift it". It lists today's
+  refusals: un-injectable children, out-of-process brokers, and drive-letter
+  aliases on the interpose transport.
+
+  The same spec's § 5.2 gives every host path that is not the workspace, an
+  overlay cache or a carve-out the class "Read-only passthrough"; § 5.1
+  speaks of "the outside-workspace write-deny of § 5.2". The implementation
+  follows § 5.2: the AgentHarborFS shim's M4 predicate refuses
+  (=STATUS_ACCESS_DENIED=) every write to such a path, and the WinFsp adapter
+  refuses it too (=deny_if_readonly_write=). A tool that writes
+  =%USERPROFILE%\.gitconfig=, =%APPDATA%\npm= or a cache the session did not
+  declare is refused, though the branch could hold the write as it holds
+  overlay-cache writes. § 2.1 does not list this refusal.
+
+* Expected
+
+  One rule. Either § 1.2's boundary admits that host paths outside the
+  declared classes are read-only and § 2.1 (or § 1.2's list) records the
+  write refusal as a deliberate one, or writes outside the workspace are
+  virtualized into the branch (overlay-backed, discarded at teardown) as
+  § 1.2 requires.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - specs/Sandboxing/Local-Sandboxing-on-Windows.md:68-77 (§ 1.2 rule),
+    313-322 (refusals and their bar), 380-407 (§ 2.1 list), 556 (§ 5.1:
+    "the outside-workspace write-deny of § 5.2"), 572 (§ 5.2 read-only
+    passthrough).
+  - crates/agentharborfs-interpose-shim/src/windows/mod.rs:1040-1060 (the M4
+    write-deny predicate and its doc comment).
+  - crates/agentharborfs-winfsp-host/src/main.rs:2732 (=deny_if_readonly_write=).
+  - crates/ah-cli/src/sandbox.rs:3851-3857 (carve-outs exempted "from the M4
+    outside-workspace write-deny").
+
+* Related
+
+  - issues/2026-12-10-the-approved-never-block-discard-branches-are-not-built-while-the-sandboxing-specs-report-the-sandbox-as-implemented.org:
+    Strategies § 3.1's discard branch for user-writable paths, unbuilt on
+    Linux. That principle would resolve this contradiction toward
+    virtualizing; this issue is the Windows spec's own inconsistency.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On Windows x64 with an AgentHarborFS workspace: =ah sandbox -- cmd /c
+  "echo x> %USERPROFILE%\ah-probe-outside.txt && type %USERPROFILE%\ah-probe-outside.txt"=.
+  Check, under § 1.2: the write succeeds inside the session and the host has
+  no such file after it. Today, by the code, the write fails "Access is
+  denied". Negative control: the same with =--mount-rw %USERPROFILE%= writes
+  the host file (a declared carve-out).

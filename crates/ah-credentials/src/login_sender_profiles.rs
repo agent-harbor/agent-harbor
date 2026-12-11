@@ -53,8 +53,51 @@ pub struct LoginSenderProfile {
     pub sender_domains: Vec<String>,
     /// A substring the subject must contain, if any.
     pub subject_contains: Option<String>,
+    /// The shape of the one-time link this sender mails, when it is known
+    /// from a sampled mail ([`LoginLinkShape`]). `None`: the generic
+    /// extraction applies (the first link, else a code).
+    pub link_shape: Option<LoginLinkShape>,
     /// Whether the product ships it (rather than the deployment defining it).
     pub built_in: bool,
+}
+
+/// The one-time link a sender mails, as a sampled real mail shows it
+/// (`specs/Email-Login-Link-Forwarding.md` § "Per-Provider Login Email
+/// Survey"). A mail of such a sender yields **only** a link of this shape:
+/// exactly one distinct URL whose path is [`Self::path`], and no code
+/// beside it. Every other URL in the mail (the HTML namespace, fonts, images,
+/// click tracking) is ignored, and so are the digits of its footer and
+/// styles. The origin is not part of the shape: the consumer that opens the
+/// link checks it against the site it signs in to (the Claude driver's
+/// `link-off-origin`), which is `https://claude.ai` in production and a
+/// loopback mock in tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoginLinkShape {
+    /// The exact path of the link (`/magic-link`).
+    pub path: &'static str,
+}
+
+/// Claude's sign-in mail (sampled 2026-10-20, m1-mini): one `text/html`
+/// part holding exactly one
+/// `https://claude.ai/magic-link#<token>:<base64 address>` among the
+/// `www.w3.org` namespace, font, image and SendGrid click-tracking URLs, and
+/// no code.
+pub const CLAUDE_MAGIC_LINK: LoginLinkShape = LoginLinkShape {
+    path: "/magic-link",
+};
+
+/// The link shape of the built-in login profile that accepts mail
+/// authenticated for `domain`, if that profile has one. Every channel's
+/// extraction ([`crate::email_link::accept_for_request`], the login
+/// mailboxes) keys it by the DKIM-authenticated domain, so it holds for
+/// mail however it arrived.
+pub fn link_shape_for_sender_domain(domain: &str) -> Option<LoginLinkShape> {
+    let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    built_in_profiles()
+        .into_iter()
+        .filter(|profile| !is_forwarding_confirmation_profile(&profile.name))
+        .find(|profile| profile.sender_domains.contains(&domain))
+        .and_then(|profile| profile.link_shape)
 }
 
 /// The built-in profile names, in the order they are listed.
@@ -172,6 +215,7 @@ fn built_in(name: &str, domains: &[&str]) -> LoginSenderProfile {
         name: name.to_string(),
         sender_domains: domains.iter().map(|domain| domain.to_string()).collect(),
         subject_contains: None,
+        link_shape: None,
         built_in: true,
     }
 }
@@ -179,7 +223,10 @@ fn built_in(name: &str, domains: &[&str]) -> LoginSenderProfile {
 /// The built-in profiles (module documentation).
 pub fn built_in_profiles() -> Vec<LoginSenderProfile> {
     vec![
-        built_in("claude", &["mail.anthropic.com"]),
+        LoginSenderProfile {
+            link_shape: Some(CLAUDE_MAGIC_LINK),
+            ..built_in("claude", &["mail.anthropic.com"])
+        },
         built_in("openai", &["tm.openai.com", "openai.com"]),
         built_in("cursor", &["cursor.sh", "cursor.com"]),
         built_in(GOOGLE_FORWARDING_CONFIRMATION_PROFILE, &["google.com"]),
@@ -341,6 +388,7 @@ impl LoginSenderProfiles {
                 name,
                 sender_domains: domains,
                 subject_contains,
+                link_shape: None,
                 built_in: false,
             });
         }

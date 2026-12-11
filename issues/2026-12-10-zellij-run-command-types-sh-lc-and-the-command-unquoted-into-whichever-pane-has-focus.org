@@ -1,0 +1,60 @@
+#+TITLE: zellij =run_command= types =sh -lc= and the command unquoted into whichever pane has focus
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux/src/zellij.rs (=run_command=, =send_text=)
+  :spec: =specs/Terminal-Multiplexers/Zellij.md= § Scripting Interactive Answers (Send Keys); =Multiplexer::run_command= / =send_text= in =crates/ah-mux-core/src/lib.rs=
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =run_command= (=crates/ah-mux/src/zellij.rs:1184-1265@6f500b6726=):
+  - types =format!("sh -lc {}", cmd)= with =action write-chars= (:1210-1211), then Enter
+    (=action write 13=, :1232-1238). =cmd= is not quoted, so the shell in the pane runs =sh -lc=
+    with only the first word of =cmd= as the script and the rest as =$0=, =$1=, ...:
+    =run_command(pane, "ls -la")= runs =ls=, and =echo 'hello world'= prints an empty line.
+  - =write-chars= and =write= go to the session's focused pane; =pane= only names the session
+    (:1188-1190, =pane_to_session_name=). The pane is not focused first, although =focus_pane=
+    (=focus-pane-id=, :1347-1359) exists.
+  - =opts.env= is set on the =zellij action= client processes (:1202-1206, :1240-1244), which
+    cannot change the environment of the shell already running in the pane; =opts.cwd= is not used
+    at all (only recorded as =has_cwd=, :1181).
+  =send_text= has the same targeting: it writes to the focused pane of the session that =pane=
+  names (:1271-1286).
+
+  The tests assert only that the calls return =Ok=: =test_run_command_basic=, =..._with_cwd=,
+  =..._with_env= (:3218, :3253, :3289), =test_send_text_basic= (:3395) and the escaping tests
+  (:3667-3836) run =echo 'test'=, =echo $TEST_VAR= and the like without reading the pane.
+
+  Impact: No production path calls these two on zellij today (=AwMultiplexer::send_to_pane= has no
+  caller), but any caller gets a different command, in a pane it did not name, without the
+  environment it passed.
+
+* Expected
+  =crates/ah-mux-core/src/lib.rs:243-249@6f500b6726=: =run_command= runs a command "in an existing
+  pane", =send_text= sends literal text "to a pane"; =CommandOptions= carries the command's =cwd= and
+  =env=. =specs/Terminal-Multiplexers/Zellij.md:114@6f500b6726=: when scripting input, "ensure focus
+  is on the correct pane first". The pane named by =pane= receives the command line unchanged
+  (quoted as one =sh -lc= argument, or typed as is), started in =cwd= with =env= (for example
+  =cd <cwd> && env K=V ... sh -lc '<cmd>'=, quoted).
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  - =sed -n 1174,1306p crates/ah-mux/src/zellij.rs=
+
+* Related
+  - =issues/2026-12-10-tmux-send-text-is-not-literal-key-names-and-leading-dashes-in-the-text-are-parsed-by-send-keys.org=
+    (the same methods on tmux)
+
+* Confirmation
+  Not yet confirmed.
+
+  In a test session with two panes, focus the first, then =run_command= on the second with =printf
+  %s 'a b' > <file>=: today the text lands in the first pane and the file holds nothing (=sh -lc
+  printf= prints its usage). Assert the file holds =a b=.

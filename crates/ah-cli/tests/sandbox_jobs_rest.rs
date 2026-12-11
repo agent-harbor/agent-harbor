@@ -34,8 +34,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use ah_rest_api_contract::sandbox_jobs::{
-    CreateSandboxJobRequest, SandboxJob, SandboxJobList, SandboxJobState, SandboxSubstrate,
-    SignedCapabilityManifest,
+    CreateSandboxJobRequest, SandboxJob, SandboxJobList, SandboxJobOptions, SandboxJobState,
+    SandboxSubstrate, SignedCapabilityManifest,
 };
 use ah_rest_server::sandbox_jobs::{CapabilitySigner, verify_signed_manifest};
 
@@ -793,6 +793,59 @@ async fn t_ah_rest_direct_launch_fs_isolation() {
     }
     if !escaped.is_empty() {
         h.fail(format!("job writes escaped to the host: {escaped:?}"));
+    }
+    h.stop_daemon();
+    h.assert_no_leak();
+    h.note("PASS");
+}
+
+/// The `local-sandbox` substrate refuses a job whose sandbox options carry a
+/// value no Linux `local` launch path enforces (`allowContainers: false`:
+/// nested user namespaces are still created), before its command runs: its
+/// launcher, `ah sandbox`, fails with `sandbox_field_not_enforced` naming
+/// `nesting.containers` (Sandbox-Spec § Backend admission, SBP-M4), and the
+/// command never prints. Control: the same job without the option runs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_ah_rest_job_with_an_unenforced_setting_is_refused() {
+    let mut h = Harness::new("t_ah_rest_job_with_an_unenforced_setting_is_refused");
+    let (code, _) = h.run_ah(&["sandbox", "--via-daemon", "--", "true"], "");
+    assert_eq!(code, 0);
+    for (name, allow_containers) in [
+        ("unenforced-refused", Some(false)),
+        ("unenforced-control", None),
+    ] {
+        let mut req = job_request(name, &["sh", "-c", "echo command-ran"]);
+        req.working_directory = Some(h.root.join("work").to_string_lossy().into_owned());
+        req.sandbox = SandboxJobOptions {
+            allow_containers,
+            ..SandboxJobOptions::default()
+        };
+        let (status, body) = h.post_job(&req, None).await;
+        if status != 201 {
+            h.fail(format!("{name}: REST launch -> {status} {body}"));
+        }
+        let id = body["id"].as_str().unwrap().to_string();
+        let job = h.wait_terminal(&id, Duration::from_secs(120)).await;
+        let stdout = h.logs(&id, "stdout").await;
+        let stderr = h.logs(&id, "stderr").await;
+        h.note(format!("{name}: stdout {stdout:?}\nstderr {stderr}"));
+        if allow_containers.is_some() {
+            if stdout.contains("command-ran") || job.command_exit_code.is_some() {
+                h.fail(format!("{name}: the command ran: {job:?} {stdout:?}"));
+            }
+            if job.exit_code == Some(0)
+                || !stderr.contains("sandbox_field_not_enforced")
+                || !stderr.contains("`nesting.containers`")
+            {
+                h.fail(format!(
+                    "{name}: not refused naming nesting.containers: {job:?}\n{stderr}"
+                ));
+            }
+        } else if stdout != "command-ran\n" || job.exit_code != Some(0) {
+            h.fail(format!(
+                "{name}: the control did not run its command (vacuity): {job:?} {stdout:?}"
+            ));
+        }
     }
     h.stop_daemon();
     h.assert_no_leak();

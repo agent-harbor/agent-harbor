@@ -1,0 +1,121 @@
+#+TITLE: On the GuiAssert substrate, ah desktop element, text and wait see only the focused application, so a path find --app reported is not found
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: crates/ah-cli/src/use_cmd/desktop/substrate.rs (=fetch_tree=, =execute_mcp=), crates/ah-cli/src/use_cmd/desktop/elements.rs (=GetElementArgs=, =GetTextArgs=, =WaitArgs=, =FindElementsArgs=, =get_node_by_path=)
+  :spec: specs/Computer-Use/GuiAssert-Substrate.md § Verb mapping (the =tree=, =find=, =element=, =text= and =wait= rows), § Routed in GA3, § Roles and capability names ("Not imitated")
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  With the GuiAssert substrate selected (the Linux default since GA5a), the CLI verbs =find=,
+  =element=, =text= and =wait= all read a tree through =substrate::fetch_tree= and then search it
+  with Agent Harbor's own filters. =fetch_tree= maps a missing =--app= to =TreeScope::Focused=, i.e.
+  GuiAssert's =tree --focused=, which is the tree of the focused application only.
+
+  - =ah desktop element <path>= and =ah desktop text <path>= have no =--app= option. They read
+    =tree --focused --depth 50= and look the path up by exact string match (=get_node_by_path=).
+    A GuiAssert path names its application (=/app[<pid>]/…=). The path of any application that does
+    not hold focus is not in that tree, so the verbs fail with "Element not found at path", even
+    though =ah desktop find --app <name>= printed that path a moment earlier.
+  - =ah desktop wait <condition>= polls the same focused-application tree, so it cannot wait for an
+    element of any other application.
+  - =ah desktop find= without =--app= searches only the focused application.
+
+  On the same substrate, the other path-taking verbs resolve any application: =ah desktop action=
+  and =ah desktop focus= send =element-action <path>=, and the MCP tools =desktop_get_element= and
+  =desktop_get_text= send =element <path>=. =desktop_find_elements= sends GuiAssert's =find= with no
+  scope, which searches every application. A CLI caller and an MCP caller in the same session
+  therefore get different answers. The flow =find --app X= → =action <path> click= →
+  =text <path>= works up to the last step, which fails unless X has focus. On the native Linux
+  substrate the same verbs read the whole desktop when no =--app= is given
+  (=provider::fetch_tree=, "Resolve the accessibility tree for =app= (or the whole desktop)").
+
+* Expected
+
+  GuiAssert-Substrate.md § Verb mapping:
+  - =find= maps to "=find [--app] [--role r] [--name-contains s --ignore-case] [--state s]…=". The
+    binding's own =ElementQuery= documents a missing scope as "searches every application
+    (=find='s default)".
+  - =element <path>= maps to GuiAssert's "=element <path>=".
+  - =text <path>= maps to "=element <path>=", taking "the first non-empty of =Node.text= (C2),
+    =value=, =name=".
+  - =wait <condition>= maps to "=wait --element <filter> --wait-ms N=".
+
+  § Routed in GA3 says instead that =tree=, =find=, =element=, =text= and =wait= go "through
+  =provider::fetch_tree=, a =tree= read that Agent Harbor's own filters then search", and the =tree=
+  row maps "No =--app= → =--focused=". § Roles and capability names lists, under "Not imitated",
+  only "the native reader's =desktop frame= root of =tree= without =--app=". No text says that
+  =element=, =text=, =wait= or =find= lose every application but the focused one.
+
+  Proposed: =element= and =text= resolve a path in whichever application it names, as the MCP
+  tools do (GuiAssert =element <path>=, or =tree --pid <pid>= taken from the path). =find= without
+  =--app= and =wait= search every application, as GuiAssert's =find= and =wait --element= do. If
+  the focused-only scope is meant, the spec says so for each of these verbs and the MCP tools follow
+  the same rule.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  Inferred from reading the code and the specification at agents 3ea0520f; nothing was run.
+  - =specs/Computer-Use/GuiAssert-Substrate.md=: lines 164-168 (the =tree=, =find=, =element=,
+    =text= and =wait= rows), lines 306-313 (§ Routed in GA3), lines 484-490 ("Not imitated").
+  - =crates/ah-cli/src/use_cmd/desktop/substrate.rs=: lines 506-516 (=fetch_tree=; line 513 maps
+    no =app= to =TreeScope::Focused=), lines 1477-1513 (=execute_mcp=: =FindElements= through
+    GuiAssert =find=, =GetElement= / =GetText= through GuiAssert =element=).
+  - =crates/ah-cli/src/use_cmd/desktop/elements.rs=: lines 56-95 (=GetElementArgs=, =GetTextArgs=:
+    no =--app=), lines 387-397, 416-426 and 480-490 (their =fetch_tree= and =WaitArgs::fetch_tree=
+    pass =None= for the application), lines 228-252 (=get_node_by_path=: exact path match within
+    the fetched tree).
+  - =crates/ah-desktop-guiassert/src/requests.rs=: =ElementQuery::scope= ("=None= searches every
+    application").
+  - =crates/ah-cli/src/use_cmd/desktop/provider.rs=: line 58 (native =fetch_tree= reads the whole
+    desktop without an application).
+  - The GuiAssert source in the local Nix store (=/nix/store/2rgs8asqm2vg3x46ljbzwggxvglwb57k-source=,
+    a =guiassert-0.1.0= build; its revision against =flake.lock='s =09ce0ce= was not established):
+    =backends/tree/linux_atspi.nim= line 1126 (=targetTree= reads =ttkFocused= as
+    =r.appTree(r.focusedApp(), …)=), lines 1389-1407 (=find= with no target reads every
+    application on the bus) and lines 1015-1045 (=resolve=: =element <path>= finds the application
+    by the pid in the path).
+  - The fixture's built-in scenario has one application, which is why the routing tests in
+    =crates/ah-cli/tests/desktop_guiassert_routing.rs= and the Linux suite's single GTK fixture do
+    not exercise a second one.
+
+* Suggested direction
+
+  Route the CLI =element= and =text= through =GuiAssert::element= (as =execute_mcp= already does)
+  and keep the native path unchanged. For =find= without =--app=, use the routed =find=
+  (=find_by_ah_role=) as the MCP tool does. For =wait=, either poll =find= or map to
+  =wait --element= with =--wait-ms=. The cost is that the CLI output then comes from GuiAssert's
+  element record (no children), which is what =element --json= prints anyway
+  (=node_without_children=).
+
+* Related
+
+  - =issues/2026-12-10-desktop-wait-succeeds-at-once-for-any-condition-it-cannot-parse-including-every-condition-the-agent-cookbook-shows.org=:
+    the same =wait= verb, a different defect (its condition parser).
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: an e2e test in
+  =crates/ah-cli/tests/desktop_guiassert_routing.rs= against =guiassert-fixture= with a scenario
+  (=GUIASSERT_FIXTURE_SCENARIO=) of two applications, the second one focused. With the built =ah=
+  and =--substrate guiassert=:
+  1. =ah desktop find --app "<first app>" --role "push button" --json= returns the first
+     application's button path; =ah desktop text <that path>= prints its name. Today it exits
+     non-zero with "Element not found at path".
+  2. =ah desktop element <that path> --json= returns the element. Today: the same failure.
+  3. =ah desktop find --role "push button" --json= (no =--app=) returns the buttons of both
+     applications, as =desktop_find_elements= over the MCP server does for the same session. Today
+     it returns only the focused application's.
+  4. =ah desktop wait "role:push button,name:<first app's button>" --timeout 2= succeeds. Today it
+     times out.
+  Negative control: with the first application focused, steps 1, 2 and 4 pass today. The test runs
+  on Linux, where GuiAssert is the default substrate.

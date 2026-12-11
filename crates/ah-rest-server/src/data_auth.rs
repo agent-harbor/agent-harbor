@@ -1533,6 +1533,9 @@ pub async fn data_endpoint_auth_middleware(
             if is_session_manager_route(req.method(), &path) {
                 return authorize_session_manager_route(&state, req, next, &path).await;
             }
+            if is_session_sender_route(req.method(), &path) {
+                return authorize_session_sender(&state, req, next).await;
+            }
             return ServerError::Forbidden(
                 "a session capability token is accepted only on data endpoints".to_string(),
             )
@@ -2448,6 +2451,50 @@ fn principal_session(principal: &DataPrincipal) -> &str {
     }
 }
 
+/// Whether `method` `path` is a route a session sends a message on as itself
+/// (ANC-AREQ7, `specs/REST-Service/API.md` § Send Prompt to Existing Session,
+/// "A session as the sender"): `POST /api/v1/sessions/{id}/prompt` and
+/// `POST /api/v1/sessions/{id}/messages`, for one non-empty `{id}`.
+pub fn is_session_sender_route(method: &Method, path: &str) -> bool {
+    if method != Method::POST {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix("/api/v1/sessions/") else {
+        return false;
+    };
+    let mut segments = rest.split('/');
+    let (Some(id), Some(last), None) = (segments.next(), segments.next(), segments.next()) else {
+        return false;
+    };
+    !id.is_empty() && matches!(last, "prompt" | "messages")
+}
+
+/// Admit a session capability token on a [`is_session_sender_route`]: on a
+/// single-user server, as the token's session, live; a multi-tenant server
+/// refuses it (`401`), as no session of a hub's tenants holds a token it
+/// minted. The handler records the token's session as the sender.
+async fn authorize_session_sender(state: &AppState, mut req: Request, next: Next) -> Response {
+    if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
+        return ServerError::DataAuthRequired(
+            "a session capability token sends messages only on the daemon that launched the \
+             session"
+                .to_string(),
+        )
+        .into_response();
+    }
+    let Presented::SessionToken(token) = presented_credential(req.headers()) else {
+        return ServerError::DataAuthRequired("no session capability token".to_string())
+            .into_response();
+    };
+    let principal = match authorize_session_token(state, token, &[], true).await {
+        Ok(principal) => principal,
+        Err(error) => return error.into_response(),
+    };
+    insert_single_user_context(&mut req, &principal);
+    req.extensions_mut().insert(principal);
+    next.run(req).await
+}
+
 /// Whether a session capability token is admitted on `method` `path` at the
 /// session listener at all: a data endpoint, or one of the session's tool,
 /// browser, ledger, telemetry or Manager routes. Task and session creation
@@ -2455,6 +2502,7 @@ fn principal_session(principal: &DataPrincipal) -> &str {
 /// session token (Task-Completion-Criteria.md TCC-AREQ9).
 pub fn session_token_route(method: &Method, path: &str) -> bool {
     data_endpoint_sources(method, path).is_some()
+        || is_session_sender_route(method, path)
         || is_session_tool_route(method, path)
         || is_session_browser_route(path)
         || is_session_ledger_route(path)

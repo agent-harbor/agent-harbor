@@ -1,0 +1,36 @@
+#+TITLE: The LLM detail sets prose at 12 px and code/JSON at 11 px where VIEW-49 asks 13–14 px prose and 12–13 px code
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/llm-traffic/ChatBlocks.tsx=, =BodyViewer.tsx=, =DiffTab.tsx=, =TimingTab.tsx=
+  :spec: =specs/Design-System/WebUI/center-views.md= VIEW-49, § 4 Typography
+  :severity: medium -- the detail is the reading surface of the view
+  :END:
+
+* Observed
+
+  Chat blocks: =${props.mono ? 'font-mono text-[11px]' : 'max-w-[75ch] text-xs'}= (ChatBlocks.tsx:72@0abed1535a).
+  The JSON tree, raw and SSE views: =font-mono text-[11px]= (BodyViewer.tsx:125, 299, 330,
+  377@0abed1535a); diff bodies =font-mono text-[11px]= (DiffTab.tsx:63, 74, 79); timing facts
+  (TimingTab.tsx:157). Nothing is below 11 px, so the floor holds.
+
+* Expected
+
+  specs/Design-System/WebUI/center-views.md:272-276@0abed1535a (VIEW-49): "detail body 13–14 px prose and 12–13 px code; chips and
+  badges ≥ 11 px ... Nothing below 11 px in any view."
+
+* Evidence
+
+  =grep -n "text-\[11px\]\|text-xs" webui/app/src/components/llm-traffic/*.tsx=; code reading.
+
+* Reproduction / test idea
+
+  Story =components-llmtraffic-rawllmview--turn-with-content=: computed font-size of a
+  chat block's prose ≥ 13 px and of the Request tree ≥ 12 px.
+
+* Related
+
+  VIEW-27 (no fixture with Turn content yet: WBG-M10).

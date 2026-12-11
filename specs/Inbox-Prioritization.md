@@ -87,6 +87,7 @@ manager's **draft answer** is shown on the item once it exists
 | Ended turn awaiting the user | stopped                    | yes           |
 | Permission gate              | stopped                    | yes           |
 | Login request                | stopped or degraded        | yes           |
+| Expired login                | stopped, rotation runs     | yes           |
 | Approval request             | stopped                    | yes           |
 | Async feedback request       | still working              | no            |
 | Budget approval required     | paused by budget           | yes           |
@@ -739,7 +740,10 @@ in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inb
 - **Kinds.** A question whose options carry ACP permission kinds is a permission
   gate ([Agent-Question-Automation.md → Answering a permission gate](Agent-Question-Automation.md#answering-a-permission-gate));
   any other question or a pending-question refinement is a blocked question; a
-  login request is a login request; any other park is an ended turn. A pending
+  login request is a login request; a park refined as `login_expired` is an
+  expired login, handed to credential rotation
+  ([Session-Activity-States.md § An expired login](Session-Activity-States.md#an-expired-login));
+  any other park is an ended turn. A pending
   question no question event explains is listed as a blocked question, and the
   Manager treats it as a gate. A native agent's tool-approval dialog the recorder
   recognizes is listed as a blocked question until its options are marked.
@@ -779,7 +783,11 @@ on its `GET /api/v1/inbox`: its own items and every connected server's.
   credential it already uses for that server's sessions, and nothing else of
   the server's: the merge is computed from the served items.
 - **Tagging.** An item from a server carries `server` (the `[servers.<name>]`
-  name); a local item has none. The pair (`server`, `id`) identifies the item,
+  name) and `serverOrigin`
+  (that catalog entry's `url`, a base URL that keeps any path prefix, under which a client
+  opens an item without a session; _Approved 2026-12-10 by ZK (mobile-pwa: serverOrigin,
+  caller-own notes, notes as drafts)._);
+  a local item has neither. The pair (`server`, `id`) identifies the item,
   since ids are unique only on their own server.
 - **Order.** The stake that ranks items within a level never leaves a server
   (it is not part of the response), so the merged order cannot be recomputed
@@ -817,7 +825,8 @@ on its `GET /api/v1/inbox`: its own items and every connected server's.
   the daemon refuses an invalid body itself, and relays the server's refusal
   or answers 503 when the server is not reachable. An item with no `session`
   (_Approved 2026-12-07 by ZK (mobile-pwa, unreviewed_note inbox item)._) is opened on
-  its `server`'s origin (an `unreviewed_note` at `/notes?note=<note id>` there),
+  its `server`'s origin, the item's `serverOrigin` (an `unreviewed_note` at
+  `<serverOrigin>/notes?note=<note id>`),
   and its priority cannot be changed: a priority is a session's, and the item
   has none.
 

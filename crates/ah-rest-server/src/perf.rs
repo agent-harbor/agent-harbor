@@ -289,6 +289,7 @@ pub fn register_pool(name: &'static str, pool: sqlx::AnyPool) {
 /// (a SQLite file database's read-only connections) and `worker` (the
 /// background services' pool, when it is not `main`).
 pub fn register_database_pools(db: &ah_local_db::Database, background_db: &ah_local_db::Database) {
+    register_page_cache();
     register_pool("main", db.pool().clone());
     if !same_pool(db.read_pool(), db.pool()) {
         register_pool("read", db.read_pool().clone());
@@ -296,6 +297,48 @@ pub fn register_database_pools(db: &ah_local_db::Database, background_db: &ah_lo
     if !same_pool(background_db.pool(), db.pool()) {
         register_pool("worker", background_db.pool().clone());
     }
+}
+
+/// Export each SQLite pool's page cache at each scrape, from
+/// `ah_local_db::db_status`'s totals: `ah_hub_db_page_cache_hits_total{pool}`,
+/// `ah_hub_db_page_cache_misses_total{pool}`,
+/// `ah_hub_db_page_cache_used_bytes{pool}`,
+/// `ah_hub_db_connections_closed_total{pool,reason}` and
+/// `ah_hub_db_status_errors_total{pool}`. A pool none of whose connections
+/// was read is left out.
+pub fn register_page_cache() {
+    use ah_local_db::db_status::{CloseReason, Pool, totals};
+    hub().collectors.register("db_page_cache", || {
+        let metrics = hub();
+        // Counters: raised to the totals, which only grow.
+        let raise = |counter: Arc<Counter>, total: u64| {
+            counter.add(total.saturating_sub(counter.get()));
+        };
+        for pool in Pool::ALL {
+            let totals = totals(pool);
+            if totals == Default::default() {
+                continue;
+            }
+            let name = pool.as_str();
+            raise(metrics.db_page_cache_hits_total.with(&[name]), totals.hits);
+            raise(
+                metrics.db_page_cache_misses_total.with(&[name]),
+                totals.misses,
+            );
+            raise(
+                metrics.db_status_errors_total.with(&[name]),
+                totals.status_errors,
+            );
+            for reason in CloseReason::ALL {
+                raise(
+                    metrics.db_connections_closed_total.with(&[name, reason.as_str()]),
+                    totals.closed(reason),
+                );
+            }
+            #[allow(clippy::cast_precision_loss)]
+            metrics.db_page_cache_used_bytes.with(&[name]).set(totals.used_bytes as f64);
+        }
+    });
 }
 
 fn same_pool(a: &sqlx::AnyPool, b: &sqlx::AnyPool) -> bool {

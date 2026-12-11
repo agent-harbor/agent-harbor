@@ -1,0 +1,46 @@
+#+TITLE: ah branch delete fails to unmount a branch's clone, names no holder, and leaves the branch terminating
+
+* Issue
+  :PROPERTIES:
+  :status: open -- low priority
+  :recorded: 2026-12-10
+  :observed_in: nixos-ci-bare-003, agent-harbor-cli 0.6.22 (reported by agent-upgrades, 2026-12-10); =ah branch delete branch-78825a65-37ef-4c42-88e5-b7b3402c437c=
+  :area: =crates/ah-fs-snapshots/src/zfs.rs= (=ZfsCleanupExecutor for DaemonClient=, the =Unmount= action through the root snapshots daemon), the branch delete path of =ah branch delete=
+  :spec: =specs/Task-Resource-Management.md= § 4 (a =terminating= intent is the reaper's authority to retry), the busy-failure rule ("Every busy failure names the holders visible to the GC (pid, =comm=, uid), or says that none is visible")
+  :END:
+
+* Observed
+
+  =ah branch delete= of =branch-78825a65-37ef-4c42-88e5-b7b3402c437c=
+  (named =fix-public-runquota-and-reprobuild-commit-me=) fails with
+  =failed to unmount ZFS dataset ...= and the branch stays =terminating=:
+  later deletes and the reaper do not finish it. No process of the user
+  holds the mount.
+
+  Read-only checks on nixos-ci-bare-003 (2026-12-10, after the failure):
+  =ah branch list= still shows the branch (=no owned resources=) with its
+  workspace under =/tmp/ah-zfs-clones/...-da23c726.../zahary/m/=
+  (=[zfs, cow-overlay]=), but the user's mount namespace has no mount of it
+  (=findmnt=), =/tmp/ah-zfs-clones= (root-owned) has no entry for it, and
+  =zfs list -t all= shows no dataset naming it. The unmount runs in the root
+  snapshots daemon (=DaemonClient::unmount_zfs_exact= /
+  =unmount_zfs_owned=), so the mount it fails on, and whatever holds it,
+  is in a namespace the user cannot see.
+
+* Expected
+
+  - The failure names what holds the mount, as every busy failure must
+    (pid, =comm=, uid, or that none is visible), from the snapshots
+    daemon's view (it runs as root and can read every process's
+    =mountinfo=), including a mount namespace that keeps the dataset
+    mounted privately.
+  - The branch stays retryable: a later =ah branch delete=, and the
+    reaper, try the unmount again, and a dataset that is gone by then
+    counts as unmounted, so the branch finishes deleting.
+
+* Notes
+
+  Not reproduced here: the delete was not run again, since the branch is
+  not this lane's. The failing command's full error text and the root
+  daemon's log of the unmount would say which of the two (a holder, or an
+  absent dataset reported as a failure) it is.

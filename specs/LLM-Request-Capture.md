@@ -387,6 +387,42 @@ host.
   protocol, so inference exchanges become `LlmApiCall` records as they do on a
   production host.
 
+**An endpoint of another API type is converted, streaming.** The operator, 2026-12-09 (relayed by voice-mgr): a
+provider the user names "must also name the provider type (OpenAI or
+Anthropic). We pass this information to the proxy, so the proxy can reach this
+provider"; the conversion is to "stream properly".
+
+- **Where the type comes from.** A launch given an `[[llm-provider]]`
+  (`--llm-api <name>`) carries the entry's `api-style`
+  ([Configuration.md → LLM Provider Presets](Configuration.md#llm-provider-presets)):
+  `anthropic` is Anthropic Messages, `openai` is OpenAI Chat Completions. The
+  launch passes it to the proxy with the route, as the upstream's type. A
+  launch given a bare URL names no type, and its endpoint is taken to speak the
+  agent's own protocol.
+- **When the proxy converts.** Only when the upstream's type differs from the
+  agent's protocol (Claude Code speaks Anthropic Messages, Codex OpenAI
+  Responses, OpenCode OpenAI Chat Completions or Anthropic Messages as it is
+  configured). The proxy then rewrites each request into the upstream's type,
+  sends it to the upstream's path for that type with the entry's key in that
+  type's header, and rewrites each response back into the agent's protocol.
+  Where the types match, nothing is converted, as today.
+- **Streaming.** A request the agent sends with streaming on is sent upstream
+  with streaming on, and the response is converted event by event as it
+  arrives, never buffered into a whole answer first. The agent receives a
+  complete, valid stream of its own protocol: for Anthropic Messages,
+  `message_start`, a `content_block_start`, its deltas and its
+  `content_block_stop` for each text, thinking and tool-use block with its own
+  index, then `message_delta` with the stop reason and usage, and
+  `message_stop`; for OpenAI, the chunks (Chat Completions) or the typed events
+  (Responses) of that protocol, each tool call with its own index. An error
+  the upstream reports mid-stream reaches the agent as its protocol's error
+  event. A request without streaming is converted whole, request and response.
+- **What is recorded.** The capture records the exchange as the agent sent
+  and received it, classified by the agent's protocol, as on any route, with
+  the upstream's type and the usage the upstream reported.
+
+_Approved 2026-12-09 by ZK (LRC streaming conversion)._
+
 The launch records the captured profile. A launch given
 `--llm-api-proxy-url` is not wrapped: its endpoint is an Agent Harbor LLM API
 proxy, which captures the traffic itself on the
@@ -2538,7 +2574,17 @@ compaction delivers each record once, live.
   `compaction`, `auxiliary` and `side_reply` as `auxiliary`; Claude Code 2.1.312
   sends it when its gateway hint headers are on), Codex's `x-openai-subagent`
   (`compact` is `compaction`, `memory_consolidation` and `guardian` `auxiliary`,
-  any other value `subagent`); then a compaction body (the agents' summarization
+  any other value `subagent`), then the `thread_source` of Codex's
+  `x-codex-turn-metadata` (a JSON object Codex sends on every Responses
+  request and WebSocket handshake; `ThreadSource` in its
+  `codex-rs/protocol/src/protocol.rs`): `subagent` is `subagent`, `user` and
+  `automation` (a thread Codex's own analytics count as a user's) decide
+  nothing, and any other value is `auxiliary` (`guardian_review`,
+  `memory_consolidation`, the TUI's title call — `system` on 0.154.0,
+  `thread_title` on 0.167.1, which sends no `x-openai-subagent` — its recap
+  `system`, `tui_side_chat`, `ambient_suggestions`, `thread_sample`, or a
+  source a later Codex adds, which it marks as not the user's conversation);
+  then a compaction body (the agents' summarization
   prompts, a Codex remote compaction); then Claude Code's `x-claude-code-agent-id`,
   which it sends on every sub-agent request, as `subagent`; then the
   **side-call catalogue** (below); otherwise `main`. A tool-less request is
@@ -2963,6 +3009,84 @@ post, so a hub whose sessions all have recorders can leave it off.
 restarts the hub between the post and the read, and reads every record back
 on the session's event stream; the same test with the setting off reads a
 `seq` gap marker instead.
+
+<a id="lrc-areq8"></a>
+
+#### LRC-AREQ8: A session's local capture directory is on disk and bounded `[status:proposed]`
+
+Proposed 2026-12-09 (milestone M2h of the status-row plan) from
+`issues/2026-12-09-the-local-request-capture-keeps-two-full-copies-of-every-request-body-in-tmp-and-fills-a-hosts-ram.org`;
+the choices marked _decision needed_ are the operator's.
+
+The local capture wrapper (`llm-api-proxy raw-tls-mitm-launch`, which every
+`ah` launch with transparent capture runs) writes a directory per session,
+`$TMPDIR/agent-harbor/request-capture/<agent>/<session>/`. It keeps two full
+copies of every request body there: `plaintext/<seq>.request.body` (and the
+response), which the launcher asks for in every session without a third-party
+grant, and `requests.jsonl`, whose `body` is the whole request, which `--agent`
+turns on in every session. A request repeats the conversation so far, so each
+copy grows with the square of the conversation: on 2026-12-09 arch held 17 GB
+of them in its RAM-backed `/tmp` for 36 sessions, one directory 4.1 GB
+(2.1 GB in each copy, 15,728 requests of up to 2.1 MB). LRC-AREQ7 does not
+cover it: it governs the hub's database, not this directory.
+
+What reads the bodies:
+
+- `plaintext/` is read only by the recorder's fallback
+  (`ah_tui::record`, `llm_request_events_from_capture_artifacts`), which
+  rebuilds the `LlmRequest` events of requests whose live event never reached
+  the recording. A request whose live event is in the recording needs nothing
+  from it.
+- `requests.jsonl` is read only by `capture-agent-request-fixtures from-log`,
+  which a developer runs by hand to refresh the `agent-requests/` corpus
+  ([Agent-Request-Fixtures.md](Agent-Request-Fixtures.md)).
+- The context breakdown (LRC-AREQ4) keeps the last `main` body in memory and
+  reads neither.
+
+The requirement:
+
+- **On disk, per user.** The directory's root is the user's state directory,
+  `$XDG_STATE_HOME/agent-harbor/request-capture` (default
+  `~/.local/state/…`), `~/Library/Application Support/agent-harbor/request-capture`
+  on macOS and `%LOCALAPPDATA%\agent-harbor\request-capture` on Windows, never
+  `$TMPDIR`. `AH_REQUEST_CAPTURE_OUT_DIR` still overrides it, and the
+  directories keep their `0700` and the files their `0600`.
+- **The fixture tee only when asked.** `requests.jsonl` carries bodies only
+  when the launch asks for fixtures (`--request-fixtures`, or
+  `AH_REQUEST_FIXTURES=1`); otherwise each line keeps its metadata (time,
+  agent, version, wire, model, byte counts) and no `body`. _Decision needed_:
+  that an ordinary session writes no request bodies to it.
+- **Recovery bodies only until recorded.** A request's `plaintext/` files are
+  removed once its live `LlmRequest` event is in the recording, so the
+  directory holds only the bodies the fallback may still need: those of
+  requests not yet recorded, and every body of a session whose recorder ended
+  without recording them.
+- **A bound per session.** What a session's directory holds besides the
+  bounded logs is capped (default 512 MiB, `--capture-dir-max-bytes`); past
+  the cap the oldest recovery bodies are removed first, each removal counted
+  in `captures.ndjson` as `{"outcome": "body_evicted", "seq": N}`, so the
+  fallback reports a request it can no longer rebuild instead of failing.
+  _Decision needed_: the default cap.
+- **Bodies stored once when they are kept.** Where bodies are kept (fixtures
+  asked for, or not yet recorded), a body is stored as the messages it adds to
+  the previous request of the same conversation plus a reference to it, or
+  whole when it does not extend it, and read back whole; no reader sees the
+  difference. _Decision needed_: whether this is needed once the two rules
+  above apply, since they leave few bodies on disk.
+- **Retention.** A closed session's directory is removed seven days after its
+  last write (`--capture-dir-retention-days`), by the next launch that opens a
+  capture directory. _Decision needed_: the period.
+
+**Rationale.** Every launch paid for two copies of every body, in RAM on
+hosts whose `/tmp` is a `tmpfs`, for a fallback that rarely runs and a
+developer tool that runs by hand.
+
+**Observation.** A launch's capture directory is under the state directory;
+a session of 200 requests whose live events all reach the recording leaves no
+`plaintext/` body and no `body` in `requests.jsonl`; the same session with
+fixtures asked for keeps every body, each read back byte for byte; a session
+past its cap keeps its newest bodies within the cap and reports the evicted
+ones.
 
 <a id="lrc-areq2"></a>
 

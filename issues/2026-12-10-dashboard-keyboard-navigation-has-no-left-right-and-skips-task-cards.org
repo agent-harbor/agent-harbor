@@ -1,0 +1,35 @@
+#+TITLE: Dashboard keyboard navigation has no ←/→ and never reaches the task cards
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/contexts/FocusContext.tsx= (=handleKeyboardNavigation=), =webui/app/src/components/task-feed/TaskFeed.tsx=
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-61, § 6 Interaction states
+  :severity: medium -- a keyboard user cannot select or open a task card from the grid
+  :END:
+
+* Observed
+
+  =handleKeyboardNavigation= handles only =ArrowDown= and =ArrowUp= (=webui/app/src/contexts/FocusContext.tsx:210,240@0abed1535a=).
+  =TaskFeed= registers only =drafts= and =filteredSessions= as navigable collections (=TaskFeed.tsx:150-163=,
+  =registerCollections({ drafts, sessions: filteredSessions, ... })=), and its Enter handler opens only a
+  session; the =TaskCard=s from =TaskFeedTasksSection= are separate =tabIndex=0= articles outside the
+  one-tab-stop listbox.
+
+* Expected
+
+  specs/Design-System/WebUI/dashboard.md:375-380@0abed1535a (DASH-61): "the grid is one tab stop with ↑/↓ (and ←/→ across columns) moving the selection; Enter opens".
+
+* Evidence
+
+  =grep -n "Arrow" webui/app/src/contexts/FocusContext.tsx=. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  Story =pages-dashboard--keyboard-selected= with tasks: focus the list, press ↓ and expect the first task card selected; press → and expect the card in the next column.
+
+* Related
+
+  spec-audit.md DASH-61 (PRD names only ↑↓).

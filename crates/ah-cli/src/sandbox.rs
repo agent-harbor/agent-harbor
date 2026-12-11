@@ -1554,22 +1554,26 @@ impl SandboxRunArgs {
         names
     }
 
-    /// The `[sandbox]` settings this invocation's launchers consume: the
-    /// resolved spec lowered by `crate::sandbox_selection::lower_to_sandbox_config`.
-    /// `ah sandbox` runs only the `local` kind today (`specs/CLI/sandbox.md` §
-    /// Planned Changes: `ah sandbox` on Every Sandbox Kind), so another kind is
-    /// refused naming the field.
-    fn lowered_config(
+    /// The spec admitted by its backend, as this invocation's launchers
+    /// consume it (`crate::sandbox_selection::admit_sandbox`): the
+    /// `[sandbox]` settings and, on Linux, the `local` lowering. `ah sandbox`
+    /// runs only the `local` kind (`specs/CLI/sandbox.md`, SBP-M11 for the
+    /// others), so another kind is refused naming the field.
+    fn admitted_config(
         resolved: &crate::sandbox_selection::ResolvedSandbox,
-    ) -> std::result::Result<SandboxConfig, crate::sandbox_selection::SandboxSelectionRefused> {
+    ) -> std::result::Result<
+        crate::sandbox_selection::AdmittedSandbox,
+        crate::sandbox_selection::SandboxSelectionRefused,
+    > {
         crate::sandbox_selection::refuse_other_kinds(
             &resolved.spec,
             &[ah_domain_types::sandbox::SandboxKind::Local],
             "ah sandbox runs only the local kind until SBP-M11",
         )?;
-        crate::sandbox_selection::lower_to_sandbox_config(
+        crate::sandbox_selection::admit_sandbox(
             &resolved.spec,
             &crate::sandbox_selection::sensitive_data_paths(),
+            crate::sandbox_selection::LinuxLocalLaunchPath::Sandbox,
         )
     }
 
@@ -1601,9 +1605,15 @@ impl SandboxRunArgs {
             "Sandbox run starting"
         );
 
-        // The spec lowered onto the `[sandbox]` settings the launchers below
-        // consume; every resource key is already resolved against this host.
-        let effective_config = Self::lowered_config(&resolved)?;
+        // The spec admitted by the local backend and lowered onto what the
+        // launchers below consume; every resource key is already resolved
+        // against this host.
+        let admitted = Self::admitted_config(&resolved)?;
+        let effective_config = admitted.settings.clone();
+        #[cfg(target_os = "linux")]
+        let lowering = admitted.linux_local.clone().ok_or_else(|| {
+            anyhow::anyhow!("the local backend admitted the spec without its Linux lowering")
+        })?;
 
         // Validate the effective configuration
         effective_config.validate().map_err(|e| anyhow::anyhow!("{}", e))?;
@@ -1613,10 +1623,7 @@ impl SandboxRunArgs {
         // limit flags. Delegation happens before preparing a writable
         // workspace, ensuring failure is closed and side-effect free.
         #[cfg(target_os = "linux")]
-        let cgroup_config = cgroup_config_for_limits(
-            acquire_delegated_cgroup_root()?,
-            &effective_config.effective_limits(),
-        )?;
+        let cgroup_config = lowering.cgroup_config(acquire_delegated_cgroup_root()?);
 
         // Before starting another sandbox, end any of this user's sandboxes
         // whose launcher died without taking them along (a pre-fix `ah` or
@@ -2406,12 +2413,26 @@ impl SandboxRunArgs {
 
             // SDS7: `ah sandbox run` grants no data source, so every configured
             // directory source is hidden from what it runs.
-            let data_source_hidden = crate::agent::data_source_grant::directory_exposure(
+            let mut data_source_hidden = crate::agent::data_source_grant::directory_exposure(
                 &crate::data_access_cmd::configured_data_access_policy(),
                 &[],
                 &[],
             )?
             .hidden;
+            // The spec's host view: what is outside it is hidden in every
+            // posture, as Agent Harbor's own state is. The working directory,
+            // the writable and overlay paths and the endpoint directories the
+            // launch carries in stay.
+            let mut host_view_keep = vec![sandbox_working_dir.clone()];
+            host_view_keep.extend(mount_rw.iter().cloned());
+            host_view_keep.extend(ipc_endpoint_dirs.iter().cloned());
+            data_source_hidden.extend(
+                lowering.host_view_hidden_paths(&host_view_keep).map_err(anyhow::Error::msg)?,
+            );
+            // The spec's egress: an allowlist is an uplink behind the
+            // deny-by-default firewall; `ah sandbox` runs no egress broker, so
+            // a brokered sandbox has no route out.
+            let egress = lowering.egress(false).map_err(anyhow::Error::msg)?;
             // Use the new SandboxArgs struct instead of deprecated function
             let mut sandbox = create_sandbox(SandboxArgs {
                 allow_network,
@@ -2489,21 +2510,22 @@ impl SandboxRunArgs {
                     env: env_vars,
                     tmpfs_size: Some(tmpfs_size.clone()),
                     net_isolation: true,
-                    allow_internet: allow_network,
+                    allow_internet: egress.allow_internet,
                     agentharborfs_overlay: agentharborfs_overlay_config,
                     agentharborfs_interpose_runtime_dir,
                     allow_containers,
                     init_files,
-                    // `ah sandbox` does not derive an Extras egress
-                    // allowlist; egress posture is applied by the agent-launch
-                    // path (EX8). Empty ⇒ no per-host egress filter here.
+                    // The spec's allowlist (no Extension posture applies to
+                    // `ah sandbox`): its hosts through the filtering resolver,
+                    // its address ranges below.
                     egress_allowlist_ips: Vec::new(),
-                    egress_allowlist_hosts: Vec::new(),
+                    egress_allowlist_hosts: egress.hosts.clone(),
                     dns_upstream: None,
                     dns_min_ttl_secs: None,
                     resolver_control_fd: None,
                 }
             })
+            .with_egress_allowlist_networks(egress.networks.clone())
             // This process is the sandbox's stand-in: `SIGHUP`/`SIGINT`/
             // `SIGTERM` are passed on to the sandbox so this process survives
             // them and still tears the workspace down below, and the sandbox
@@ -9754,7 +9776,7 @@ mod tests {
             host,
         )
         .expect("resolves");
-        SandboxRunArgs::lowered_config(&resolved).expect("lowers")
+        SandboxRunArgs::admitted_config(&resolved).expect("lowers").settings
     }
 
     /// The delegated-scope relaunch passes ah's own argv through

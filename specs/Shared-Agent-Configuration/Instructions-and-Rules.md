@@ -1,7 +1,7 @@
 ---
 title: Shared Agent Configuration — Instructions and Rules
 status: proposed
-last_updated: 2026-12-08
+last_updated: 2026-12-06
 ---
 
 <!-- cspell:words crushrc xhigh websearch webfetch goosehints geminiignore cursorignore crushignore qwenignore gooseignore cursorindexingignore aiignore agentignore MOIM qwenlm opusplan keybinds geminicli elicitations customisation autoinvoke aaif -->
@@ -84,22 +84,6 @@ delivered is each layer's `text` and `files`, then the `always` rules folded
 into the instructions, each headed by an HTML comment naming its layer (or
 rule); a file reference that cannot be read is reported `unsupported` and
 left out.
-
-**The session preamble** (☐ pending approval, SAC-M8, 2026-12-08). Step 1's
-file also carries Agent Harbor's own session preamble for an agent with no
-system-prompt channel, when the launch has an initial prompt
-([Configuration.md § The session preamble of an `assembly` launch](../Configuration.md#the-session-preamble-of-an-assembly-launch)).
-The preamble heads the file, under the comment
-`<!-- Agent Harbor: this session's instructions (the session preamble) -->`,
-and the instructions above follow it, so the order is the one an appended
-system prompt has: Agent Harbor's text, then the user's. The file is written
-for the preamble alone when no instructions are configured. The launch then
-gives the agent its prompt alone as the first user turn. When step 1 is not
-available (no file form, a facet that does not deliver it, no
-session-private location, the location occupied), the preamble stays in
-front of the first user turn, and instructions that fall to step 3 go in
-front of it, as before. The preamble is not an `agent-config` value and has
-no line in the launch report.
 
 `agents-md = true` is translated as:
 
