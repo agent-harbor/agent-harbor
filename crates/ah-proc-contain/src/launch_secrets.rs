@@ -374,12 +374,7 @@ mod tests {
 
     /// A real child: it gets the pipe, can read it once, and its own child, spawned
     /// after, has the descriptor neither open nor named.
-    ///
-    /// `sh` (dash) takes `<&N` only for a single-digit `N`, so this runs apart
-    /// from the tests that hold many descriptors at once on other threads
-    /// (`serial(descriptors)`), which would push the pipe's number past 9.
     #[test]
-    #[serial_test::serial(descriptors)]
     fn a_child_reads_the_descriptor_once() {
         let read = open_descriptor(&both()).unwrap();
         let fd = read.as_raw_fd();
@@ -416,25 +411,18 @@ mod tests {
     /// end across its `exec`, and could read the secrets written into it next.
     #[cfg(target_os = "linux")]
     #[test]
-    #[serial_test::serial(descriptors)]
+    #[serial_test::serial(inheritance_race)]
     fn a_child_another_thread_spawns_never_holds_the_secrets_pipe() {
-        use crate::test_log::{ensure, logged};
-        logged(
-            "a_child_another_thread_spawns_never_holds_the_secrets_pipe",
-            |log| {
-                let values = both();
-                let held = crate::test_inheritance::children_holding_what_was_made(log, || {
-                    Ok(vec![open_descriptor(&values)?])
-                })?;
-                ensure!(
-                    log,
-                    held.is_empty(),
-                    "a child another thread spawned held these launch-secrets pipes (inodes): \
-                     {held:?}"
-                );
-                Ok(())
-            },
-        );
+        const NAME: &str = "a_child_another_thread_spawns_never_holds_the_secrets_pipe";
+        crate::test_log::logged(NAME, |log| {
+            let values = both();
+            crate::test_inheritance::no_child_holds_what_was_made(
+                log,
+                (module_path!(), NAME),
+                "launch-secrets pipes",
+                || Ok(vec![open_descriptor(&values)?]),
+            )
+        });
     }
 
     #[test]

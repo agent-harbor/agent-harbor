@@ -161,24 +161,21 @@ fn the_wake_pipe_is_non_blocking_and_close_on_exec() {
 /// holds either end ([`crate::test_inheritance`]).
 #[cfg(target_os = "linux")]
 #[test]
-#[serial_test::serial(descriptors)]
+#[serial_test::serial(inheritance_race)]
 fn a_child_another_thread_spawns_never_holds_the_wake_pipe() {
     use std::os::fd::{FromRawFd as _, OwnedFd};
-    logged(
-        "a_child_another_thread_spawns_never_holds_the_wake_pipe",
-        |log| {
-            let held = crate::test_inheritance::children_holding_what_was_made(log, || {
+    const NAME: &str = "a_child_another_thread_spawns_never_holds_the_wake_pipe";
+    logged(NAME, |log| {
+        crate::test_inheritance::no_child_holds_what_was_made(
+            log,
+            (module_path!(), NAME),
+            "wake-up pipes",
+            || {
                 let (read, write) =
                     wake_pipe().ok_or_else(|| io::Error::other("no wake-up pipe"))?;
                 // SAFETY: `wake_pipe` just made both, and nothing else owns them.
                 Ok(unsafe { vec![OwnedFd::from_raw_fd(read), OwnedFd::from_raw_fd(write)] })
-            })?;
-            ensure!(
-                log,
-                held.is_empty(),
-                "a child another thread spawned held these wake-up pipes (inodes): {held:?}"
-            );
-            Ok(())
-        },
-    );
+            },
+        )
+    });
 }

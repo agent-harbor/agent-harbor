@@ -17,21 +17,76 @@
 //! Linux only: `/proc/<pid>/fd` names a pipe `pipe:[<inode>]`
 //! (<https://man7.org/linux/man-pages/man5/proc_pid_fd.5.html>).
 //!
-//! A run holds several descriptors at a time on several threads, so a test
-//! that uses it takes the `descriptors` serial key
-//! (`#[serial_test::serial(descriptors)]`), which a test whose child needs a
-//! single-digit descriptor number takes too.
+//! A test runs the race through [`no_child_holds_what_was_made`], which runs
+//! it in a process of its own: every child forked in the race holds, until
+//! its own `exec`, a copy of every descriptor its process has open, so in the
+//! one process `cargo test` runs all of this crate's unit tests in, the race
+//! would also hold the descriptors of whatever other tests run meanwhile. A
+//! script another test has just written is then still open for writing when
+//! that test executes it, and its `execve` fails with `ETXTBSY`
+//! (<https://man7.org/linux/man-pages/man2/execve.2.html>). (nextest runs
+//! each test in a process of its own; `cargo test` does not.) Such a test
+//! also takes the `inheritance_race` serial key
+//! (`#[serial_test::serial(inheritance_race)]`), so that one race at a time
+//! keeps its threads busy.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use crate::test_log::UnitLog;
+use crate::test_log::{UnitLog, ensure};
 
 /// The threads that make descriptors while the calling thread spawns.
 const MAKERS: usize = 3;
 /// The children spawned per run.
 const SPAWNS: usize = 400;
+/// Set in the re-run of a test in which its race runs.
+const RACE: &str = "AH_CONTAIN_INHERITANCE_RACE";
+/// How long that re-run may take. A race takes a few seconds on its own.
+const RACE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Unit test `name` of module `module` (its `module_path!()`): `Ok` when no
+/// child another thread spawns holds, after its `exec`, a descriptor `make`
+/// made ([`children_holding_what_was_made`]). `what` names those descriptors
+/// in the failure.
+///
+/// In the test's own process this re-runs the test alone
+/// ([`crate::test_log::rerun`]) with [`RACE`] set, and judges that run by its
+/// exit status and by [`crate::test_log::ran_exactly_once`]; in that re-run,
+/// it runs the race. See the module documentation for why.
+pub(crate) fn no_child_holds_what_was_made(
+    log: &UnitLog,
+    (module, name): (&str, &str),
+    what: &str,
+    make: impl Fn() -> std::io::Result<Vec<OwnedFd>> + Sync,
+) -> Result<(), String> {
+    if std::env::var_os(RACE).is_none() {
+        let (status, output) =
+            crate::test_log::rerun(module, name, &[(RACE, OsStr::new("1"))], RACE_TIMEOUT)?;
+        log.line(&output);
+        ensure!(
+            log,
+            status.is_some_and(|status| status.success()),
+            "the race passed, run alone in a process of its own: {status:?}"
+        );
+        let judged = crate::test_log::ran_exactly_once(&output, module, name);
+        ensure!(
+            log,
+            judged.is_ok(),
+            "the re-run did not run exactly `{name}` once: {judged:?}"
+        );
+        return Ok(());
+    }
+    let held = children_holding_what_was_made(log, make)?;
+    ensure!(
+        log,
+        held.is_empty(),
+        "a child another thread spawned held these {what} (inodes): {held:?}"
+    );
+    Ok(())
+}
 
 /// The inode of the pipe `fd` is an end of (through a close-on-exec copy of
 /// it, which is closed again).
@@ -106,7 +161,7 @@ fn spawn_children() -> Result<BTreeSet<u64>, String> {
 /// `exec`: empty unless a made descriptor was inheritable at some moment.
 /// Fails, instead of passing vacuously, when `make` made fewer descriptors
 /// than there were children, or when [`spawn_children`]'s guard fails.
-pub(crate) fn children_holding_what_was_made(
+fn children_holding_what_was_made(
     log: &UnitLog,
     make: impl Fn() -> std::io::Result<Vec<OwnedFd>> + Sync,
 ) -> Result<BTreeSet<u64>, String> {

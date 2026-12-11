@@ -286,7 +286,7 @@ pub fn recv_fds<S: AsRawFd>(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use crate::test_log::{ensure, logged};
+    use crate::test_log::logged;
 
     /// #666: a received descriptor is close-on-exec from the moment the kernel
     /// installs it, so a child that another thread spawns while this one holds
@@ -294,15 +294,18 @@ mod tests {
     /// `MSG_CMSG_CLOEXEC`, it was inheritable for as long as it was held: a
     /// recorded launch's standard input, or a PTY slave, in any child.
     #[test]
-    #[serial_test::serial(descriptors)]
+    #[serial_test::serial(inheritance_race)]
     fn a_child_another_thread_spawns_never_holds_a_received_descriptor() {
-        logged(
-            "a_child_another_thread_spawns_never_holds_a_received_descriptor",
-            |log| {
-                // What is sent: a pipe the standard library makes close-on-exec
-                // atomically, so a child holding its inode holds a received copy.
-                let (sent, _writer) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
-                let held = crate::test_inheritance::children_holding_what_was_made(log, || {
+        const NAME: &str = "a_child_another_thread_spawns_never_holds_a_received_descriptor";
+        logged(NAME, |log| {
+            // What is sent: a pipe the standard library makes close-on-exec
+            // atomically, so a child holding its inode holds a received copy.
+            let (sent, _writer) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
+            crate::test_inheritance::no_child_holds_what_was_made(
+                log,
+                (module_path!(), NAME),
+                "received pipes",
+                || {
                     let (from, to) = std::os::unix::net::UnixStream::pair()?;
                     send_fds(&from, &[sent.as_raw_fd()], b"x")?;
                     let mut data = [0u8; 1];
@@ -311,14 +314,8 @@ mod tests {
                         return Err(io::Error::other("no descriptor received"));
                     }
                     Ok(received)
-                })?;
-                ensure!(
-                    log,
-                    held.is_empty(),
-                    "a child another thread spawned held these received pipes (inodes): {held:?}"
-                );
-                Ok(())
-            },
-        );
+                },
+            )
+        });
     }
 }
