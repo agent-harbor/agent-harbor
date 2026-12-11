@@ -1795,6 +1795,251 @@ fn placed_session_record(id: &str) -> ah_local_db::SessionRecord {
         history_exposed_repositories: Vec::new(),
         priority: Default::default(),
         origin_front_end: Default::default(),
+        workspace_facts: None,
         governing_data_sources: Vec::new(),
     }
+}
+
+/// FHA-M8 (G5), FHA-AREQ8: every effect of a reconcile pass carries the term
+/// of the reconciler's singleton lease. A replica whose term a peer has
+/// superseded (it was released, or it expired and the peer claimed the job)
+/// must take no effect: the orphan stays, the lease is untouched and the pass
+/// reports it stopped. The current holder then reaps it. Fails if the pass
+/// does not check its term before acting.
+#[tokio::test]
+async fn a_reconcile_pass_under_a_superseded_term_takes_no_effect() {
+    use ah_cli::agent::reconciler::RECONCILER_JOB;
+    use ah_local_db::SingletonLeaseStore;
+
+    let db = Database::open_in_memory().await.expect("db");
+    let pool = db.pool().clone();
+    let store = LeaseStore::new(&pool);
+    let cloud = MockCloud::new("aws-ec2");
+    let lease_id = "lease-orphan-fenced";
+    intend_lease(&store, lease_id, LeaseKind::SessionInstance, "aws-ec2").await;
+    cloud.seed_tagged("vm-orphan-fenced", lease_id, VmState::Running);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let before = store.get(lease_id).await.unwrap().unwrap();
+
+    // Replica `a` held the job; `b` holds it now.
+    let leases = SingletonLeaseStore::new(&pool, DEPLOYMENT);
+    let a_term = leases.claim(RECONCILER_JOB, "a", 30).await.unwrap().expect("a holds");
+    assert!(leases.release(RECONCILER_JOB, "a", a_term).await.unwrap());
+    let b_term = leases.claim(RECONCILER_JOB, "b", 30).await.unwrap().expect("b takes over");
+    assert_ne!(a_term, b_term);
+
+    let liveness = StubLiveness::new(&[]) as Arc<dyn SessionLiveness>;
+    let stale = reconciler(pool.clone(), cloud.clone(), liveness.clone(), config()).with_fence(
+        RECONCILER_JOB,
+        leases.clone(),
+        "a".to_string(),
+    );
+    let report = stale.reconcile_once_as(Some(a_term)).await;
+    assert!(
+        report.fenced_out,
+        "the stale holder's pass must stop; report={report:?}"
+    );
+    assert!(report.reaped.is_empty(), "report={report:?}");
+    assert!(
+        cloud.present("vm-orphan-fenced"),
+        "the stale holder deleted nothing"
+    );
+    assert!(
+        !cloud.calls().iter().any(|c| c.starts_with("delete_vm")),
+        "calls={:?}",
+        cloud.calls()
+    );
+    let after = store.get(lease_id).await.unwrap().unwrap();
+    assert_eq!(
+        after.state, before.state,
+        "the stale holder left the lease as it was"
+    );
+    assert_eq!(after.vm_id, before.vm_id);
+
+    let current = reconciler(pool.clone(), cloud.clone(), liveness, config()).with_fence(
+        RECONCILER_JOB,
+        leases,
+        "b".to_string(),
+    );
+    let report = current.reconcile_once_as(Some(b_term)).await;
+    assert!(!report.fenced_out, "report={report:?}");
+    assert!(
+        report.reaped.contains(&lease_id.to_string()),
+        "report={report:?}"
+    );
+    assert!(!cloud.present("vm-orphan-fenced"));
+}
+
+/// FHA-M9 (G2): `reconciler_on_a_does_not_reap_bs_executor`. Replica A runs the
+/// reconciler; two executors of one organization are connected to replica B,
+/// so A's own presence registry sees neither. Only `exec-on-b` still holds its
+/// own `executor_gateways` row live (B renews it); `exec-gone`'s row has
+/// expired. A must keep `exec-on-b`'s session and reap `exec-gone`'s: the
+/// liveness is the executor's own row, never another executor's of the same
+/// organization. The presence rows are the real `executor_gateways` store and
+/// database time; only the cloud is the M3 mock (see this file's header).
+#[tokio::test]
+async fn reconciler_on_a_does_not_reap_bs_executor() {
+    use ah_cli::agent::reconciler::PresenceLiveness;
+    use ah_local_db::{DEFAULT_CELL_ID, ExecutorGatewayStore};
+    use ah_rest_server::config::DeploymentMode;
+    use ah_rest_server::executor_presence::{ExecutorPresenceRegistry, PresenceConfig};
+
+    let db = Database::open_in_memory().await.expect("db");
+    let pool = db.pool().clone();
+    let store = LeaseStore::new(&pool);
+    let cloud = MockCloud::new("aws-ec2");
+    for (lease_id, vm, executor) in [
+        ("lease-on-b", "vm-on-b", "exec-on-b"),
+        ("lease-gone", "vm-gone", "exec-gone"),
+    ] {
+        intend_lease(&store, lease_id, LeaseKind::SessionInstance, "aws-ec2").await;
+        store.record_substrate_id(lease_id, Some(vm), None).await.unwrap();
+        store.mark_running(lease_id, Some(executor)).await.unwrap();
+        cloud.seed_tagged(vm, lease_id, VmState::Running);
+    }
+    let org = store.get("lease-on-b").await.unwrap().unwrap().org_id;
+    // Replica B is a registered node (`executor_gateways.owner_node` names one).
+    ah_local_db::ServerNodeStore::new(&pool)
+        .register("replica-b", "v", "internal")
+        .await
+        .unwrap();
+    let gateways = ExecutorGatewayStore::new(&pool);
+    // B holds exec-on-b's connection; exec-gone's row is B's but expired.
+    gateways
+        .claim(DEFAULT_CELL_ID, "exec-on-b", &org, "replica-b", 30)
+        .await
+        .unwrap();
+    gateways
+        .claim(DEFAULT_CELL_ID, "exec-gone", &org, "replica-b", -60)
+        .await
+        .unwrap();
+
+    // Replica A's registry: neither executor is connected here.
+    let registry = Arc::new(ExecutorPresenceRegistry::new(PresenceConfig::production()));
+    let liveness = PresenceLiveness::with_peers(registry, DeploymentMode::SingleUser, pool.clone())
+        as Arc<dyn SessionLiveness>;
+    let report = reconciler(pool.clone(), cloud.clone(), liveness, config())
+        .reconcile_once()
+        .await;
+
+    assert!(
+        !report.reaped.contains(&"lease-on-b".to_string()),
+        "A must not reap an executor connected to B; report={report:?}"
+    );
+    assert!(cloud.present("vm-on-b"), "exec-on-b's resource stays");
+    assert_eq!(
+        store.get("lease-on-b").await.unwrap().unwrap().state,
+        LeaseState::Running
+    );
+    assert!(
+        report.reaped.contains(&"lease-gone".to_string()),
+        "another executor's live row does not keep exec-gone live; report={report:?}"
+    );
+    assert!(!cloud.present("vm-gone"));
+}
+
+/// Seed the restore scenario on `pool`: a `running` lease the operator asked
+/// to terminate, with its resource still at the provider, and an unknown
+/// resource (tagged with a lease the restored database does not have).
+async fn seed_restore_scenario(pool: &AnyPool, cloud: &MockCloud) {
+    let store = LeaseStore::new(pool);
+    intend_lease(
+        &store,
+        "lease-terminated",
+        LeaseKind::SessionInstance,
+        "aws-ec2",
+    )
+    .await;
+    store
+        .record_substrate_id("lease-terminated", Some("vm-terminated"), None)
+        .await
+        .unwrap();
+    store.mark_running("lease-terminated", Some("exec-gone")).await.unwrap();
+    store.mark_desired_terminated("lease-terminated").await.unwrap();
+    cloud.seed_tagged("vm-terminated", "lease-terminated", VmState::Running);
+    cloud.seed_tagged("vm-unknown", "lease-the-restore-lost", VmState::Running);
+}
+
+/// M20: `restore_barrier_holds_a_replica_started_mid_restore`. With the
+/// durable restore barrier closed, a replica started with its normal
+/// reconciler configuration (no restore mode) finds a lease the operator
+/// asked to terminate and an unknown resource past its quarantine threshold,
+/// and deletes neither: its passes reconcile the restore instead (inventory
+/// progress recorded, the restore marked reconciled). After the operator's
+/// approval opens the barrier, the reaper deletes the terminated lease's
+/// resource. Control: with no restore row the same reconciler reaps at once.
+#[tokio::test]
+async fn restore_barrier_holds_a_replica_started_mid_restore() {
+    use ah_local_db::RestoreBarrierStore;
+
+    // Control: no restore row, the same scenario, the same configuration.
+    let control_db = Database::open_in_memory().await.expect("db");
+    let control_cloud = MockCloud::new("aws-ec2");
+    seed_restore_scenario(control_db.pool(), &control_cloud).await;
+    let liveness = StubLiveness::new(&[]) as Arc<dyn SessionLiveness>;
+    let control = reconciler(
+        control_db.pool().clone(),
+        control_cloud.clone(),
+        liveness.clone(),
+        config(),
+    )
+    .reconcile_once()
+    .await;
+    assert!(!control.restore_barrier_closed);
+    assert!(
+        !control_cloud.present("vm-terminated"),
+        "no barrier: the reaper deletes as today"
+    );
+
+    let db = Database::open_in_memory().await.expect("db");
+    let cloud = MockCloud::new("aws-ec2");
+    seed_restore_scenario(db.pool(), &cloud).await;
+    let barrier = RestoreBarrierStore::new(db.pool());
+    barrier.raise("restore-1", "2026-01-01T00:00:00Z").await.unwrap();
+
+    // The replica's normal configuration: no restore mode, tight quarantine
+    // thresholds (1 ms, two scans), so only the barrier stands in the way.
+    let replica = reconciler(db.pool().clone(), cloud.clone(), liveness, config());
+    for pass in 0..3 {
+        let report = replica.reconcile_once().await;
+        assert!(report.restore_barrier_closed, "pass {pass}: {report:?}");
+        assert!(report.reaped.is_empty(), "pass {pass}: {report:?}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        cloud.present("vm-terminated"),
+        "the terminated lease's resource is kept"
+    );
+    assert!(cloud.present("vm-unknown"), "the unknown resource is kept");
+    assert!(
+        !cloud
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("delete_vm") || c.starts_with("stop_vm")),
+        "no destructive provider call under a closed barrier: {:?}",
+        cloud.calls()
+    );
+    let row = barrier.list().await.unwrap().remove(0);
+    assert!(
+        row.inventory_progress.get("aws-ec2").is_some_and(|progress| matches!(
+            progress,
+            ah_local_db::restore_barriers::InventoryProgress::Inventoried { .. }
+        )),
+        "the pass recorded the account's inventory: {row:?}"
+    );
+    assert!(
+        row.reconciled_at.is_some(),
+        "every account inventoried: reconciled"
+    );
+
+    // The operator approves (runbook step 5): the reaper resumes.
+    barrier.approve("restore-1", "ops", Some("reviewed")).await.unwrap();
+    let report = replica.reconcile_once().await;
+    assert!(!report.restore_barrier_closed, "{report:?}");
+    assert!(
+        report.reaped.contains(&"lease-terminated".to_string()),
+        "the reaper deletes the terminated lease's resource once approved: {report:?}"
+    );
+    assert!(!cloud.present("vm-terminated"));
 }

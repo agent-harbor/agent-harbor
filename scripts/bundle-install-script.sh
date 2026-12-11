@@ -23,10 +23,21 @@
 # signed Windows release exists on downloads.agent-harbor.com (release.yml
 # generate-install-script), so the public /windows goes live only then.
 #
+# The bundle also carries the fingerprints of the repository keys it trusts,
+# ARCHIVE_KEYRING_FINGERPRINTS, generated here from the trusted keys
+# directory (packaging/keys/, one <FINGERPRINT>.asc per key) by
+# scripts/archive_keyring.py, which refuses a directory whose file names and
+# keys disagree. The installer refuses a served keyring holding any other key
+# (specs/Packaging.md § "The release key and its keyring package"). --keys-dir
+# bundles another directory's keys: the end-to-end tests pin the throwaway key
+# their test repositories are signed with. The bundle reads no environment
+# variable for them.
+#
 # Usage:
 #   ./scripts/bundle-install-script.sh [options] [output-dir]
 #
 # Options:
+#   --keys-dir DIR      The trusted keys to pin (default: packaging/keys)
 #   --without-windows   Do not write install.ps1 or its /windows rewrites
 #   -h, --help          Show this help message
 #
@@ -34,8 +45,8 @@
 #   ./scripts/bundle-install-script.sh
 #   GIT_COMMIT_SHA="$(git rev-parse HEAD)" ./scripts/bundle-install-script.sh dist
 #
-# The bundle carries nothing built at bundle time except its provenance, which
-# the banner prints (set by CI):
+# Besides the pinned keys, the bundle carries nothing built at bundle time
+# except its provenance, which the banner prints (set by CI):
 #   GIT_COMMIT_SHA      Git commit SHA (short or full)
 #   GIT_PR_URL          URL to the pull request (if applicable)
 
@@ -55,6 +66,7 @@ PARTS=(install/lib/common.sh install/install-native.sh install/install.sh)
 # Default configuration
 OUTPUT_DIR="apps/docs.agent-harbor.com/public"
 WITH_WINDOWS=true
+KEYS_DIR="${ROOT_DIR}/packaging/keys"
 
 # Parse arguments
 while [[ $# -gt 0 ]]; do
@@ -65,6 +77,7 @@ while [[ $# -gt 0 ]]; do
     echo "Usage: $0 [options] [output-dir]"
     echo ""
     echo "Options:"
+    echo "  --keys-dir DIR    The trusted repository keys to pin (default: packaging/keys)"
     echo "  --without-windows Do not write install.ps1 or its /windows rewrites"
     echo "  -h, --help        Show this help message"
     echo ""
@@ -80,6 +93,14 @@ while [[ $# -gt 0 ]]; do
   --without-windows)
     WITH_WINDOWS=false
     shift
+    ;;
+  --keys-dir)
+    [[ $# -ge 2 ]] || {
+      echo "--keys-dir needs a directory" >&2
+      exit 1
+    }
+    KEYS_DIR="$2"
+    shift 2
     ;;
   -*)
     echo "Unknown option: $1" >&2
@@ -101,6 +122,19 @@ bundle="${work}/install.sh"
 echo "Generating bundled install script..."
 echo "  Output: $OUTPUT_DIR/install.sh"
 
+# The pinned repository keys, one line of fingerprints. archive_keyring.py
+# exits non-zero on a keys directory that breaks its rules.
+if ! fingerprints="$(python3 -I "${ROOT_DIR}/scripts/archive_keyring.py" fingerprints "$KEYS_DIR")"; then
+  echo "error: cannot read the trusted keys in ${KEYS_DIR}" >&2
+  exit 1
+fi
+fingerprints="$(printf '%s\n' "$fingerprints" | tr '\n' ' ' | sed 's/ *$//')"
+if [[ ! "$fingerprints" =~ ^[0-9A-F]{40}( [0-9A-F]{40})*$ ]]; then
+  echo "error: unexpected fingerprints from ${KEYS_DIR}: ${fingerprints}" >&2
+  exit 1
+fi
+echo "  Pinned repository keys: ${fingerprints}"
+
 # embed FILE: append FILE to the body without its shebang, its SPDX line and
 # its install-dev-only blocks.
 embed() {
@@ -116,6 +150,8 @@ embed() {
   printf '# Build provenance (embedded at bundle time)\n'
   printf 'BUILD_COMMIT_SHA=%q\n' "${GIT_COMMIT_SHA:-}"
   printf 'BUILD_PR_URL=%q\n' "${GIT_PR_URL:-}"
+  printf '\n# The repository keys the installer trusts (generated from the trusted keys directory)\n'
+  printf 'ARCHIVE_KEYRING_FINGERPRINTS=%q\n' "$fingerprints"
   for part in "${PARTS[@]}"; do
     embed "${ROOT_DIR}/${part}"
   done

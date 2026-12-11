@@ -1,0 +1,50 @@
+#+TITLE: EP14 says ah_llm_cost::normalize_usage is the only code that reads provider usage objects, but the traffic visualizer parses usage itself
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-llm-traffic/src/parse.rs= (=anthropic_usage= and the Responses and Gemini usage readers)
+  :severity: low
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =ah-llm-traffic= reads provider usage with its own code and does not call
+  =ah_llm_cost=: =anthropic_usage= (crates/ah-llm-traffic/src/parse.rs:330-343@455b516656)
+  reads =input_tokens=, =output_tokens=, =cache_read_input_tokens= and
+  =cache_creation_input_tokens=; parse.rs:611 reads Responses
+  =input_tokens_details.cached_tokens=; parse.rs:984 reads Gemini
+  =cachedContentTokenCount=. It has no 5m/1h cache-write split, no cross-dialect
+  fill (Grok's =/v1/responses= with Chat-style =prompt_tokens=) and no deep merge
+  of streamed usage pieces. The visualizer's token figures for an exchange can
+  therefore differ from the cost figures for the same exchange.
+
+* Expected
+
+  specs/LLM-Request-Capture.md:2431-2436@0abed1535a (§ Implementation status
+  (EP14), "One usage normalizer"): "=ah_llm_cost::normalize_usage=
+  (=crates/ah-llm-cost/src/usage.rs=) is the only code that reads provider
+  usage objects." Either the visualizer uses =normalize_usage=, or the spec
+  names it as a second reader.
+
+* Evidence
+
+  Code reading at 0abed1535a, re-checked at 455b516656, unchanged (code read, not run). The parse.rs
+  unit tests check its own reader only.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a test in crates/ah-llm-traffic/tests that
+  feeds a streamed Anthropic response whose usage is split across =message_start= and
+  =message_delta=, and a Grok =/v1/responses= body with =prompt_tokens=, to both
+  =ah_llm_traffic= parsing and =normalize_usage=, and asserts that the token counts are equal
+  (including the 5m/1h cache-write split). It fails today where the visualizer's own reader
+  drops the merge and the cross-dialect fill. Control: a single non-streamed Anthropic body
+  with all four usage fields gives equal counts from both today.

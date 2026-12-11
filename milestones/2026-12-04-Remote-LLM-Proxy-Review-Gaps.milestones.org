@@ -173,7 +173,7 @@
     - [ ] Write the first test above; it fails on today's code.
     - [ ] Observe the methods agy 1.4.5 calls (its bundle and a captured session) and write the list.
 
-** RLPG-M7: A revoked device token is never renewed automatically
+** RLPG-M8: A revoked device token is never renewed automatically
    :PROPERTIES:
    :status: planned
    :depends_on:

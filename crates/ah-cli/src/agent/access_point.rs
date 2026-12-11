@@ -3130,6 +3130,7 @@ impl AccessPointArgs {
         let recording_upload_tokens = self.recording_upload_tokens(token_signing_key.as_deref());
         Ok(crate::daemon::runtime::UnifiedServerConfig {
             pid_file_path,
+            startup_service: self.at_startup,
             control_sock_path,
             // The access-point ACP UDS (`--acp-uds`) is bound separately
             // by `AccessPointArgs::run`; the daemon's ACP-bridge socket
@@ -3263,6 +3264,7 @@ impl AccessPointArgs {
         let recording_upload_tokens = self.recording_upload_tokens(token_signing_key.as_deref());
         Ok(crate::daemon::runtime::UnifiedServerConfig {
             pid_file_path,
+            startup_service: self.at_startup,
             control_sock_path,
             acp_sock_path,
             task_manager_sock_path,
@@ -3617,7 +3619,9 @@ impl AccessPointArgs {
                 .register_retrying_while_busy(
                     &node_id,
                     env!("CARGO_PKG_VERSION"),
-                    &local_addr.to_string(),
+                    // FHA-M9 (G2): on a hub replica, every registration of the
+                    // node records its internal URL, which peers forward to.
+                    &ah_domain_types::replica_ids::node_endpoint(&local_addr.to_string()),
                     ah_local_db::BusyBackoff::default(),
                 )
                 .await
@@ -4734,16 +4738,12 @@ const GATEWAY_LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(5);
 /// Durable-Execution-State-and-HA M5: this replica's gateway node id, used as the
 /// `owner_node` of the `executor_gateways` entries it claims. Matches the
 /// operations-worker / server_nodes convention (`AH_NODE_ID` env, else
-/// hostname-pid) so a replica's gateway ownership and its `server_nodes` row
-/// agree on identity.
+/// hostname-pid on a single node) so a replica's gateway ownership and its
+/// `server_nodes` row agree on identity. In `db-claimed` mode it is
+/// `AH_NODE_ID` only, never hostname-pid (`ah_domain_types::replica_ids`,
+/// FHA-M8 G7); the server refuses to start there without it.
 pub fn gateway_node_id() -> String {
-    std::env::var("AH_NODE_ID").unwrap_or_else(|_| {
-        format!(
-            "{}-{}",
-            gethostname::gethostname().to_string_lossy(),
-            std::process::id()
-        )
-    })
+    ah_domain_types::replica_ids::node_id_from_env(crate::daemon::replica::hostname_pid)
 }
 
 /// Authoritative executor identity proven by the peer's verified mTLS
@@ -5428,6 +5428,71 @@ pub async fn issue_session_import_token(
     }
 }
 
+/// Answer an executor's [`ControlMessage::IssueChatHistoryImportToken`]
+/// (`specs/Hub-Synced-Session-Search.md` § "How a device obtains the import
+/// token").
+///
+/// `executor_id` and `org_id` are this connection's SVID-proven identity. The
+/// token lets the device send its chats to the hub's chat-history ingestion
+/// route, and nothing else; a multi-tenant server, which does not serve that
+/// route, refuses it
+/// ([`ah_rest_server::recording_upload_auth::issue_chat_history_import_token`]).
+/// Every refusal is answered identically and audited here. No token value is
+/// ever logged.
+pub async fn issue_chat_history_import_token(
+    database: Option<&Database>,
+    tokens: Option<&ah_rest_server::recording_upload_auth::RecordingUploadTokens>,
+    executor_id: &str,
+    org_id: &str,
+) -> ControlMessage {
+    use ah_connectivity::control_messages::RecordingUploadTokenIssued;
+    match ah_rest_server::recording_upload_auth::issue_chat_history_import_token(
+        database,
+        tokens,
+        executor_id,
+        org_id,
+    )
+    .await
+    {
+        Ok((token, expires_in_secs)) => {
+            info!(
+                target: "ah_audit",
+                event = "chat_history_import_token_issued",
+                executor_id = %executor_id,
+                org_id = %org_id,
+                expires_in_secs,
+                "issued an executor its chat-history import token"
+            );
+            ControlMessage::RecordingUploadTokenIssued(RecordingUploadTokenIssued {
+                token,
+                expires_in_secs,
+            })
+        }
+        Err(reason) => refuse_chat_history_import_token(executor_id, org_id, &reason.to_string()),
+    }
+}
+
+/// The audited refusal of a chat-history import token.
+fn refuse_chat_history_import_token(
+    executor_id: &str,
+    org_id: &str,
+    reason: &str,
+) -> ControlMessage {
+    warn!(
+        target: "ah_audit",
+        event = "chat_history_import_token_refused",
+        executor_id = %executor_id,
+        org_id = %org_id,
+        reason = %reason,
+        "refused an executor's chat-history import token"
+    );
+    ControlMessage::RecordingUploadTokenRefused(
+        ah_connectivity::control_messages::RecordingUploadTokenRefused {
+            code: RECORDING_UPLOAD_REFUSED_CODE.to_string(),
+        },
+    )
+}
+
 /// Handle a single executor QUIC connection.
 ///
 /// This function implements the executor enrollment protocol:
@@ -6038,7 +6103,8 @@ pub async fn handle_executor_connection(
                         if let Ok(
                             ControlMessage::RedeemCredentials(_)
                             | ControlMessage::IssueRecordingUploadToken(_)
-                            | ControlMessage::IssueSessionImportToken(_),
+                            | ControlMessage::IssueSessionImportToken(_)
+                            | ControlMessage::IssueChatHistoryImportToken(_),
                         ) = &message
                         {
                             if let Err(err) = recheck_live_identity(
@@ -6314,6 +6380,38 @@ pub async fn handle_executor_connection(
                                     );
                                 }
                             }
+                            // HSS6: the executor asks for a token to send this
+                            // device's chats to the hub's chat-history import,
+                            // bound to this connection's SVID-proven executor
+                            // and organization.
+                            Ok(ControlMessage::IssueChatHistoryImportToken(_)) => {
+                                // A per-session VM serves one placed agent
+                                // session (§3.1.1), and an agent session must
+                                // not write the owner's chat history.
+                                let answer = if bound_session.is_some() {
+                                    refuse_chat_history_import_token(
+                                        &executor_id,
+                                        &authoritative_tenant_id,
+                                        "a session-scoped identity sends no chats",
+                                    )
+                                } else {
+                                    issue_chat_history_import_token(
+                                        database.as_deref(),
+                                        recording_upload_tokens.as_ref(),
+                                        &executor_id,
+                                        &authoritative_tenant_id,
+                                    )
+                                    .await
+                                };
+                                if let Err(err) = send_control_message(&mut bi_send, &answer).await
+                                {
+                                    warn!(
+                                        executor_id = %executor_id,
+                                        error = %err,
+                                        "Failed to answer a chat-history import token request"
+                                    );
+                                }
+                            }
                             // Account Limits AL17: the executor reports the
                             // limit observations of the sessions it runs,
                             // stored under this connection's SVID-proven
@@ -6463,9 +6561,26 @@ pub async fn handle_executor_connection(
 
     // Remove this connection's entry from the registry on disconnect; another
     // organization's executor under the same id is a different entry.
-    registry
+    let removed = registry
         .remove_if_connection_matches(&executor_id, &authoritative_tenant_id, &connection)
         .await;
+
+    // A newer connection of the same executor (a hand-over's successor, or a
+    // reconnect that beat this connection's timeout) already holds the
+    // executor: its registry entry, presence, feature inventory and session
+    // routes are the newer connection's, and this close must not undo them.
+    // The lease above is fenced by its epoch and the presence below by its
+    // connection; the registry entry decides for the rest
+    // (`specs/Auto-Daemonization.md` § Automatic fleet enrollment, step 4).
+    if removed.is_none() && registry.get_in(&executor_id, &authoritative_tenant_id).await.is_some()
+    {
+        info!(
+            executor_id = %executor_id,
+            remote = %remote_addr,
+            "Executor connection closed after a newer connection of the same executor took over; its registration stays"
+        );
+        return Ok(());
+    }
 
     // A disconnected executor is not a placement target. Leaving it registered
     // would let assignment pick a machine whose QUIC connection is gone, which

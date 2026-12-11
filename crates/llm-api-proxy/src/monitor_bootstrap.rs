@@ -1,11 +1,11 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The **first-response `ah agent monitor` bootstrap**
+//! The **first-response `ah agent notifications` bootstrap**
 //! (`specs/Agent-Notification-Channel.md` § "Proxy first-response monitor
 //! bootstrap", milestone M9).
 //!
-//! `ah agent monitor` only reaches the model when the agent harness runs it
+//! `ah agent notifications` only reaches the model when the agent harness runs it
 //! under its own background stream-watching tool (Claude Code's `Monitor`),
 //! and the harness only does that when the *model* calls the tool. So on the
 //! session's first main-loop request the proxy answers in the model's place:
@@ -15,7 +15,7 @@
 //!    forwarded. The proxy returns a synthesized assistant turn in the
 //!    provider's wire format (SSE when the request streams, JSON otherwise):
 //!    the text [`BOOTSTRAP_ASSISTANT_TEXT`] and one call of the tool on the
-//!    bound `ah agent monitor` command.
+//!    bound `ah agent notifications` command.
 //! 2. The harness runs the call — the monitor is now live under its watcher —
 //!    and sends **request #2** carrying the tool result. That request, and
 //!    every later one, is forwarded upstream.
@@ -608,7 +608,7 @@ impl MonitorBootstrap {
                 component = "llm-api-proxy",
                 operation = "monitor_bootstrap",
                 session_id = %self.spec.session_id,
-                "the session's own ah agent monitor is already attached; not bootstrapping one"
+                "the session's own ah agent notifications is already attached; not bootstrapping one"
             );
             return None;
         }
@@ -634,7 +634,7 @@ impl MonitorBootstrap {
             agent = %self.spec.agent,
             streaming = response.streaming,
             ledger = %self.ledger.path().display(),
-            "answered the session's first request with the ah agent monitor bootstrap turn"
+            "answered the session's first request with the ah agent notifications bootstrap turn"
         );
         Some(response)
     }
@@ -1252,7 +1252,7 @@ impl MonitorBootstrap {
             ended_watch = %ended,
             rearm = ordinal,
             since = ?since,
-            "answered a turn start with a re-arm of the session's ended ah agent monitor watch"
+            "answered a turn start with a re-arm of the session's ended ah agent notifications watch"
         );
         self.watch_rearm_presence(ordinal);
         Some(response)
@@ -1989,7 +1989,7 @@ mod tests {
             session_id: "ses-unit".into(),
             org_id: "org-unit".into(),
             database: None,
-            command: "AH_SESSION_ID=ses-unit ah agent monitor --session=ses-unit".into(),
+            command: "AH_SESSION_ID=ses-unit ah agent notifications --session=ses-unit".into(),
             ledger: Some(ledger),
             rearm: Default::default(),
         }
@@ -2269,7 +2269,7 @@ mod tests {
     #[test]
     fn the_fold_is_deterministic_and_leaves_alternating_roles() {
         let call = json!({"type": "tool_use", "id": "toolu_agentharbor_monitor_abc", "name": "Monitor",
-                          "input": {"command": "ah agent monitor", "description": "d", "persistent": true}});
+                          "input": {"command": "ah agent notifications", "description": "d", "persistent": true}});
         let build = || {
             json!({"messages": [
                 {"role": "user", "content": "fix the bug"},
@@ -2299,7 +2299,7 @@ mod tests {
         let note = blocks[1]["text"].as_str().expect("note");
         assert!(note.starts_with("[Agent Harbor]"), "{note}");
         assert!(
-            note.contains("ah agent monitor") && note.contains("Monitor started (task t1"),
+            note.contains("ah agent notifications") && note.contains("Monitor started (task t1"),
             "{note}"
         );
         assert_eq!(blocks[1]["cache_control"], json!({"type": "ephemeral"}));
@@ -2330,7 +2330,7 @@ mod tests {
         let mut payload = json!({"messages": [
             {"role": "user", "content": "go"},
             {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_agentharbor_monitor_x",
-                                                "name": "Monitor", "input": {"command": "ah agent monitor"}}]},
+                                                "name": "Monitor", "input": {"command": "ah agent notifications"}}]},
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_agentharbor_monitor_x",
                                            "is_error": true, "content": [{"type": "text", "text": "denied"}]}]}
         ]});
@@ -2423,7 +2423,7 @@ mod tests {
             json!({"role": "user", "content": "go"}),
             json!({"role": "assistant", "content": [
                 {"type": "text", "text": BOOTSTRAP_ASSISTANT_TEXT},
-                {"type": "tool_use", "id": id, "name": "Monitor", "input": {"command": "ah agent monitor"}}
+                {"type": "tool_use", "id": id, "name": "Monitor", "input": {"command": "ah agent notifications"}}
             ]}),
             json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": result}]}),
         ];

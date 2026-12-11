@@ -599,43 +599,105 @@ pub(crate) const TITLE_BM25_WEIGHT: f64 = 3.0;
 /// match (the word table) in a record's score.
 pub(crate) const SUBSTRING_SCORE_WEIGHT: f64 = 0.5;
 
-/// Each record (chat or coding session) whose segments hold `term`, with its
-/// best FTS5 `bm25()` over those segments, negated so that a higher score is
-/// a better match (FTS5's `bm25()` is lower for a better one,
-/// <https://www.sqlite.org/fts5.html#the_bm25_function>). The term is quoted,
-/// so it matches as a phrase of the table's tokens: in the word table its
-/// stemmed words, in the trigram table a contiguous substring.
-///
-/// `tables` are the tables to read with the SQL of each row's segment and the
-/// format of the segments it holds rows for ([`word_tables`], or the trigram
-/// table alone). A record's segments are in one format at a time, so a record
-/// is scored from one table.
+/// Which records a search scores: those of `sources` (the
+/// `history_segments.source` values), of the tenant `org_id` when given.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ScoreScope<'a> {
+    pub(crate) sources: &'a [&'a str],
+    pub(crate) org_id: Option<&'a str>,
+}
+
+/// The scope of a chat-history search: chat and coding records, any tenant
+/// (the store's own; `HistoryScope` applies above).
+pub(crate) const CHAT_SEARCH_SCOPE: ScoreScope<'static> = ScoreScope {
+    sources: &["session-history", "llm-chat-history"],
+    org_id: None,
+};
+
+/// A table [`best_scores`] reads: its name, the SQL of a row's segment over
+/// its `rowid`, the format of the segments it holds rows for (`None`: any),
+/// and the SQL of a row's class weight over `m.rid` (its `rowid`).
+struct ScoreTable {
+    table: &'static str,
+    segment: &'static str,
+    format: Option<u32>,
+    weight: String,
+}
+
+/// The word tables a search scores from ([`word_tables`]): the current one
+/// weighs each row by its class ([`TextClass::weight`], the class is
+/// `rowid % 4`); the previous format's rows carry no class and weigh as
+/// authored text.
+fn word_score_tables(previous: bool) -> Vec<ScoreTable> {
+    word_tables(previous)
+        .into_iter()
+        .map(|(table, segment, format)| ScoreTable {
+            table,
+            segment,
+            format: Some(format),
+            weight: if table == "history_words" {
+                TextClass::weight_sql(&format!(
+                    "m.rid % {}",
+                    super::segments::WORD_ROWS_PER_SEGMENT
+                ))
+            } else {
+                format!("{:.1}", TextClass::Authored.weight())
+            },
+        })
+        .collect()
+}
+
+/// Each record of `scope` whose segments hold `term`, with its best row's
+/// FTS5 `bm25()` times the row's class weight, negated so that a higher
+/// score is a better match (FTS5's `bm25()` is lower for a better one,
+/// <https://www.sqlite.org/fts5.html#the_bm25_function>). The term is
+/// quoted, so it matches as a phrase of the table's tokens: in the word
+/// table its stemmed words, in the trigram table a contiguous substring. A
+/// record's segments are in one format at a time, so a record is scored
+/// from one word table.
 async fn best_scores(
     conn: &mut AnyConnection,
-    tables: &[(&str, &str, Option<u32>)],
+    tables: &[ScoreTable],
+    scope: ScoreScope<'_>,
     term: &str,
 ) -> ChatHistoryResult<BTreeMap<String, f64>> {
     let mut out: BTreeMap<String, f64> = BTreeMap::new();
-    for (table, segment, format) in tables {
+    let sources = vec!["?"; scope.sources.len()].join(", ");
+    let org_rule = if scope.org_id.is_some() {
+        " AND s.org_id = ?"
+    } else {
+        ""
+    };
+    for ScoreTable {
+        table,
+        segment,
+        format,
+        weight,
+    } in tables
+    {
         let format_rule =
             format.map(|format| format!(" AND s.format = {format}")).unwrap_or_default();
         // `bm25()` runs only in a query over the FTS5 table itself, so the
         // matches are materialized before the join and the aggregate (a
         // flattened subquery fails with "unable to use function bm25 in the
         // requested context"; <https://www.sqlite.org/lang_with.html#materialization_hints>).
-        let rows = sqlx::query(&format!(
-            "WITH m AS MATERIALIZED (SELECT {segment} AS seg, \
+        let sql = format!(
+            "WITH m AS MATERIALIZED (SELECT {segment} AS seg, rowid AS rid, \
                     bm25({table}, {TITLE_BM25_WEIGHT:.1}, 1.0, 1.0) AS rank \
                 FROM {table} WHERE {table} MATCH ?) \
-             SELECT s.session_id AS session_id, MIN(m.rank) AS best \
+             SELECT s.session_id AS session_id, MIN(m.rank * {weight}) AS best \
              FROM m JOIN history_segments s ON s.seg = m.seg \
-             WHERE s.source IN ('session-history', 'llm-chat-history'){format_rule} \
+             WHERE s.source IN ({sources}){org_rule}{format_rule} \
              GROUP BY s.session_id"
-        ))
-        .bind(fts_string(term))
-        .fetch_all(&mut *conn)
-        .await?;
-        for row in &rows {
+        );
+        let mut query = sqlx::query(&sql).bind(fts_string(term));
+        for source in scope.sources {
+            query = query.bind(*source);
+        }
+        if let Some(org_id) = scope.org_id {
+            query = query.bind(org_id);
+        }
+        for row in &query.fetch_all(&mut *conn).await? {
             let id: String = row.try_get("session_id")?;
             let best: f64 = row.try_get("best")?;
             let score = -best;
@@ -645,21 +707,48 @@ async fn best_scores(
     Ok(out)
 }
 
-/// [`best_scores`] of `term` in the trigram table, at
+/// [`best_scores`] of `term` in the trigram table, which has no classes (a
+/// row per segment), at the authored weight times
 /// [`SUBSTRING_SCORE_WEIGHT`]: the records holding it as a substring. None
 /// without `full-trigrams` or for a term under three characters, which the
 /// trigram table cannot match.
 async fn substring_scores(
     conn: &mut AnyConnection,
     features: HistoryIndexFeatures,
+    scope: ScoreScope<'_>,
     term: &str,
 ) -> ChatHistoryResult<BTreeMap<String, f64>> {
     if !features.full_trigrams || term.chars().count() < 3 {
         return Ok(BTreeMap::new());
     }
-    let mut scores = best_scores(conn, &[("history_subs", "rowid", None)], term).await?;
-    for score in scores.values_mut() {
-        *score *= SUBSTRING_SCORE_WEIGHT;
+    let table = ScoreTable {
+        table: "history_subs",
+        segment: "rowid",
+        format: None,
+        weight: format!(
+            "{:.1}",
+            TextClass::Authored.weight() * SUBSTRING_SCORE_WEIGHT
+        ),
+    };
+    best_scores(conn, &[table], scope, term).await
+}
+
+/// One query word's score in each record of `scope` that holds it: the
+/// best class-weighted `bm25()` of the word tables, else (the record holds
+/// it only inside longer words) of the trigram table at
+/// [`SUBSTRING_SCORE_WEIGHT`] (`specs/Encrypted-Chat-History-Database.md`
+/// § "One ranking for chat-history and coding-session search"). `previous`:
+/// an upgrade from the previous segment format is in progress.
+pub(crate) async fn word_scores(
+    conn: &mut AnyConnection,
+    features: HistoryIndexFeatures,
+    previous: bool,
+    scope: ScoreScope<'_>,
+    word: &str,
+) -> ChatHistoryResult<BTreeMap<String, f64>> {
+    let mut scores = best_scores(conn, &word_score_tables(previous), scope, word).await?;
+    for (id, score) in substring_scores(conn, features, scope, word).await? {
+        scores.entry(id).or_insert(score);
     }
     Ok(scores)
 }
@@ -1395,9 +1484,8 @@ impl super::Fts5HistoryStore {
     /// missing one is not found. With no word (`words` empty: stop words or
     /// one-letter words only), `whole_query` must be such a substring.
     ///
-    /// A record's score is the sum over the words of its best `bm25()` over
-    /// its segments ([`best_scores`]): the word table's, else the trigram
-    /// table's at [`SUBSTRING_SCORE_WEIGHT`].
+    /// A record's score is the sum over the words of [`word_scores`]: its
+    /// best class-weighted `bm25()` over its segments.
     pub(crate) async fn index_scores(
         &self,
         words: &[String],
@@ -1408,20 +1496,19 @@ impl super::Fts5HistoryStore {
         // One snapshot for every read (see [`conversation_candidates`]).
         let mut conn = sqlx::Connection::begin(&mut *pooled).await?;
         let previous = super::fts_segment_upgrade::upgrade_open(&mut conn).await?;
-        let word_tables: Vec<(&str, &str, Option<u32>)> = word_tables(previous)
-            .into_iter()
-            .map(|(table, segment, format)| (table, segment, Some(format)))
-            .collect();
+        let scope = CHAT_SEARCH_SCOPE;
         if words.is_empty() {
-            return substring_scores(&mut conn, features, &whole_query.trim().to_lowercase()).await;
+            return substring_scores(
+                &mut conn,
+                features,
+                scope,
+                &whole_query.trim().to_lowercase(),
+            )
+            .await;
         }
         let mut total: Option<BTreeMap<String, f64>> = None;
         for word in words {
-            let mut scores = best_scores(&mut conn, &word_tables, word).await?;
-            // A record that holds the word only inside longer words.
-            for (id, score) in substring_scores(&mut conn, features, word).await? {
-                scores.entry(id).or_insert(score);
-            }
+            let scores = word_scores(&mut conn, features, previous, scope, word).await?;
             total = Some(crate::chat_history::add_word_scores(total.take(), scores));
             if total.as_ref().is_some_and(BTreeMap::is_empty) {
                 break;

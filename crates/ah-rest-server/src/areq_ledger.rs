@@ -179,6 +179,23 @@ pub struct AreqLedgerService {
     /// (`FM-AREQ43`: a branch a live session works on is active), when the
     /// server has set one.
     session_branches: std::sync::RwLock<Option<SessionBranchSource>>,
+    /// Woken when a recomputation changes which AREQs await approval: each
+    /// is an inbox item (`specs/Inbox-Prioritization.md` § Inbox Items,
+    /// `areq_approval`), so the inbox's readers refresh. Unset until the
+    /// server connects it.
+    wake: std::sync::RwLock<Option<Arc<tokio::sync::Notify>>>,
+}
+
+/// The keys of the AREQs awaiting approval in `ledger`, in order.
+fn proposed_keys(ledger: &AreqListResponse) -> Vec<&str> {
+    let mut keys: Vec<&str> = ledger
+        .items
+        .iter()
+        .filter(|entry| entry.stage == ah_rest_api_contract::areq_ledger::AreqStage::Proposed)
+        .map(|entry| entry.key.as_str())
+        .collect();
+    keys.sort_unstable();
+    keys
 }
 
 /// The branches the server's live sessions work on, read at each
@@ -227,12 +244,20 @@ impl AreqLedgerService {
             latest: RwLock::new(None),
             writes: tokio::sync::Mutex::new(()),
             session_branches: std::sync::RwLock::new(None),
+            wake: std::sync::RwLock::new(None),
         })
     }
 
     /// Read the branches of the server's live sessions from `source` at each
     /// recomputation, so a branch a live session works on is active
     /// (`FM-AREQ43`).
+    /// Wakes `signal` whenever a recomputation (a refresh, or the one after
+    /// a write) changes which AREQs await approval: the inbox tracker's
+    /// change signal, which the inbox's stream waits on.
+    pub fn wake_on_change(&self, signal: Arc<tokio::sync::Notify>) {
+        *self.wake.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(signal);
+    }
+
     pub fn set_session_branch_source(&self, source: SessionBranchSource) {
         *self.session_branches.write().unwrap_or_else(|poisoned| poisoned.into_inner()) =
             Some(source);
@@ -285,11 +310,28 @@ impl AreqLedgerService {
         // Computations run one at a time but may store out of order on a
         // loaded host: keep the newest.
         if latest.as_ref().is_none_or(|l| l.generation < generation) {
+            // Before the first computation no reader saw any AREQ awaiting
+            // approval, so the first one is a change only when it finds
+            // some. Waking on an empty first ledger woke every reader of the
+            // inbox signal at server start for nothing; the fleet balance's
+            // aggregator then sampled twice at start-up (FBAL-M4 finding,
+            // `fleet_balance_live::test_start_up_samples_once`).
+            let changed = match latest.as_ref() {
+                Some(l) => proposed_keys(&l.ledger) != proposed_keys(&ledger),
+                None => !proposed_keys(&ledger).is_empty(),
+            };
             *latest = Some(Latest {
                 generation,
                 ledger: ledger.clone(),
                 input: Arc::new(input.clone()),
             });
+            if changed {
+                let signal =
+                    self.wake.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+                if let Some(signal) = signal {
+                    signal.notify_waiters();
+                }
+            }
         }
         Ok((ledger, input))
     }
@@ -402,5 +444,35 @@ pub fn op_error(error: OpError) -> ServerError {
         OpError::Conflict(message) => ServerError::Conflict(message),
         OpError::Invalid(message) => ServerError::BadRequest(message),
         OpError::Io(message) => ServerError::Internal(message),
+    }
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+    use futures::FutureExt as _;
+
+    /// The first computation of a ledger with no AREQ awaiting approval
+    /// changes nothing the inbox shows, so it wakes no reader of the inbox
+    /// signal. The order is explicit: the waiter is registered first, then
+    /// the computation runs to its end, then the waiter is polled once.
+    #[tokio::test]
+    async fn test_an_empty_first_ledger_wakes_no_inbox_reader() {
+        let service = AreqLedgerService::new(AreqLedgerSettings::default());
+        let signal = Arc::new(tokio::sync::Notify::new());
+        service.wake_on_change(Arc::clone(&signal));
+        let woken = signal.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
+
+        let ledger = service.refresh().await.expect("an empty workspace computes");
+        assert!(proposed_keys(&ledger).is_empty(), "nothing awaits approval");
+        assert!(
+            woken.as_mut().now_or_never().is_none(),
+            "the first, empty ledger must not wake the inbox's readers"
+        );
+        // Nor does a recomputation that finds the same nothing.
+        service.refresh().await.expect("recompute");
+        assert!(woken.as_mut().now_or_never().is_none());
     }
 }

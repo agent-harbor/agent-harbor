@@ -21,12 +21,16 @@
 //!   bodies, and records every batch it receives as raw JSON. Justified: the
 //!   behaviour under test is the proxy's answer to the hub's refusals (`400`
 //!   with the code `llm_usage_item_invalid` and the item's index, a `400`
-//!   with another code, a `400` with no code from a hub that predates
+//!   with another code, a refusal with no code from a hub that predates
 //!   `seq`), which the real hub can produce only for the first case, and
 //!   only once ah-status-row's hub slice is on `agents`; the old-hub case
 //!   can never be produced by today's hub on demand. The hub's own handling
 //!   of `seq` is tested on its side (M2f) and by the real-hub repost test
-//!   (`tests/usage_feed_reposts.rs`).
+//!   (`tests/usage_feed_reposts.rs`). The old-hub refusal is scripted in
+//!   both forms it takes: the `422` with a plain-text body that the
+//!   production hub hff13 (agent-harbor `afb90324`) answers, as observed by
+//!   `scripts/pin_staging_check.py` on 2026-12-05 (axum's `Json` extractor
+//!   refusing the unknown field), and a `400` problem with no `code`.
 //! - **The feed's clock** is the real tokio clock; no test here waits on a
 //!   retry back-off longer than its `RetryPolicy` of tens of milliseconds.
 //!
@@ -63,6 +67,9 @@ enum Answer {
         code: Option<String>,
         detail: String,
     },
+    /// A `text/plain` body with this status: how axum's `Json` extractor
+    /// refuses a body that does not fit the target type.
+    Text { status: u16, text: String },
 }
 
 /// Decides the stub hub's answer from the raw batch it received.
@@ -108,6 +115,12 @@ async fn take_post(State(state): State<StubState>, body: String) -> impl IntoRes
             )
                 .into_response()
         }
+        Answer::Text { status, text } => (
+            StatusCode::from_u16(status).expect("status"),
+            [("content-type", "text/plain; charset=utf-8")],
+            text,
+        )
+            .into_response(),
     }
 }
 
@@ -419,23 +432,51 @@ async fn a_400_with_another_code_is_not_bisected() {
     assert_eq!(feed.drops().refused, 4);
 }
 
-/// Manager's safety rule (2026-12-02): a hub built before `seq` refuses any
-/// batch carrying it with a `400` and no `code`. The proxy re-posts that
+/// What the production hub hff13 (agent-harbor `afb90324`) answers to a
+/// usage item carrying `seq`, observed on staging on 2026-12-05.
+fn hff13_refusal() -> Answer {
+    Answer::Text {
+        status: 422,
+        text: "Failed to deserialize the JSON body into the target type: items[0].seq: \
+               unknown field `seq`, expected one of `capture_session_id`, `ah_session_id`, \
+               `device_id`, `token_sha256`, `record` at line 1 column 462"
+            .into(),
+    }
+}
+
+/// A `400` problem with no `code` to a batch carrying `seq`.
+fn codeless_400_refusal() -> Answer {
+    Answer::Problem {
+        status: 400,
+        code: None,
+        detail: "Failed to deserialize the JSON body: items[0]: unknown field `seq`".into(),
+    }
+}
+
+/// Manager's safety rule (2026-12-02, widened to `422` on 2026-12-05 after
+/// the staging pin check): a hub built before `seq` refuses any batch
+/// carrying it with a `400` or `422` and no `code`. The proxy re-posts that
 /// batch once without `seq`, the hub takes it, and from then on the proxy
 /// sends no `seq`: every record is delivered, none is counted lost.
-/// Control: a `400` with no code that also refuses the batch without `seq`
-/// drops it, counted `refused`.
 #[tokio::test]
 async fn an_old_hub_gets_every_record_without_seq() {
-    let mut log = TestLog::new("old-hub-no-seq");
+    for (name, refusal) in [
+        ("hff13-422", hff13_refusal as fn() -> Answer),
+        ("codeless-400", codeless_400_refusal),
+    ] {
+        an_old_hub_gets_every_record_without_seq_when_it_answers(name, refusal).await;
+    }
+}
+
+async fn an_old_hub_gets_every_record_without_seq_when_it_answers(
+    name: &str,
+    refusal: fn() -> Answer,
+) {
+    let mut log = TestLog::new(&format!("old-hub-no-seq-{name}"));
     let state = tempfile::tempdir().expect("state dir");
-    let hub = StubHub::start(Arc::new(|batch: &Value| {
+    let hub = StubHub::start(Arc::new(move |batch: &Value| {
         if carries_seq(batch) {
-            Answer::Problem {
-                status: 400,
-                code: None,
-                detail: "Failed to deserialize the JSON body: items[0]: unknown field `seq`".into(),
-            }
+            refusal()
         } else {
             Answer::Take
         }
@@ -447,7 +488,7 @@ async fn an_old_hub_gets_every_record_without_seq() {
     }
     assert!(
         settle(|| hub.received().iter().filter(|(_, seq)| seq.is_none()).count() == 3).await,
-        "1-3 delivered without seq"
+        "{name}: 1-3 delivered without seq"
     );
     let posts_before = hub.posts();
     for n in 4..=5 {
@@ -456,38 +497,74 @@ async fn an_old_hub_gets_every_record_without_seq() {
     assert!(
         settle(|| hub.received().iter().filter(|(id, _)| id == "h-4" || id == "h-5").count() >= 2)
             .await,
-        "4-5 delivered"
+        "{name}: 4-5 delivered"
     );
     let batches = hub.batches.lock().expect("batches").clone();
     log.line(format!("batches={batches:?}"));
     // Vacuity: the proxy did send seq, and the hub refused it, before the
     // strip-retry; a proxy that never sends seq passes the rest trivially.
-    assert!(carries_seq(&batches[0]), "the first post carried seq");
+    assert!(
+        carries_seq(&batches[0]),
+        "{name}: the first post carried seq"
+    );
+    assert_eq!(
+        batches.iter().filter(|batch| carries_seq(batch)).count(),
+        1,
+        "{name}: seq was offered once, then remembered as not taken"
+    );
     assert!(
         batches[posts_before..].iter().all(|batch| !carries_seq(batch)),
-        "after the first strip-retry no batch carries seq"
+        "{name}: after the first strip-retry no batch carries seq"
     );
-    assert_eq!(feed.drops().refused, 0, "nothing lost on a mixed rollout");
+    assert_eq!(
+        feed.drops().refused,
+        0,
+        "{name}: nothing lost on a mixed rollout"
+    );
 
-    // Control: a codeless 400 for every batch, with or without seq.
+    // Control: the same refusal for every batch, with or without seq.
     let state = tempfile::tempdir().expect("state dir");
-    let hub = StubHub::start(Arc::new(|_| Answer::Problem {
-        status: 400,
-        code: None,
-        detail: "refused".into(),
-    }))
-    .await;
+    let hub = StubHub::start(Arc::new(move |_| refusal())).await;
     let feed = forwarder(&hub, state.path());
     feed.emit(record("cs-old-hub-control", "c-1"));
     assert!(
         settle(|| feed.drops().refused == 1).await,
-        "dropped and counted refused"
+        "{name}: dropped and counted refused"
     );
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
         hub.posts(),
         2,
-        "posted with seq, then once without, then dropped"
+        "{name}: posted with seq, then once without, then dropped"
     );
+}
+
+/// A refusal that carries a `code` is not an old hub's: a `400` or `422`
+/// with a code to a batch carrying `seq` is never re-posted without it (the
+/// `llm_usage_item_invalid` split keeps its own test).
+#[tokio::test]
+async fn a_coded_refusal_of_a_batch_with_seq_is_not_stripped() {
+    for status in [400, 422] {
+        let mut log = TestLog::new(&format!("coded-refusal-{status}"));
+        let state = tempfile::tempdir().expect("state dir");
+        let hub = StubHub::start(Arc::new(move |_| Answer::Problem {
+            status,
+            code: Some("usage_batch_too_large".into()),
+            detail: "a usage batch holds at most 500 items".into(),
+        }))
+        .await;
+        let feed = forwarder(&hub, state.path());
+        feed.emit(record("cs-coded", "d-1"));
+        assert!(
+            settle(|| feed.drops().refused == 1).await,
+            "{status}: dropped and counted refused"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let batches = hub.batches.lock().expect("batches").clone();
+        log.line(format!("batches={batches:?}"));
+        assert_eq!(batches.len(), 1, "{status}: posted once, not stripped");
+        assert!(carries_seq(&batches[0]), "{status}: the post carried seq");
+    }
 }
 
 /// Manager's rule (2026-12-03): a `400` with no code to a batch that carries

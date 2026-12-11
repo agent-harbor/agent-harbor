@@ -30,6 +30,9 @@
 //!   property does not need. The import runs the backend's own validity
 //!   check, so the store holds exactly what a backend of this name accepts.
 
+// Unix only: the fake `repro` the fixture writes is a `#!/bin/sh` script
+// made executable with POSIX permission bits, which Windows has neither of.
+#![cfg(unix)]
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use ah_cache_algebra::CacheBackend;

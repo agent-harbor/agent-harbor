@@ -2965,11 +2965,12 @@ mod tests {
                 },
             ]),
             context: None,
-            session_id: None,
+            session_id: Some("session-1".to_string()),
             content_dir: Some(".ah/feedback/task-1/fb-1".to_string()),
             timeout: None,
             expires_at: None,
             origin: None,
+            reframes: None,
         };
         request.validate_contract().expect("captures attach without translation");
         let wire = serde_json::to_value(&request).unwrap();

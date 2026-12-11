@@ -1,0 +1,135 @@
+#+TITLE: The dashboard's draft card says "Saved" before the draft is sent, and never shows a failed save
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b7b7b366b
+  :area: webui/shared/src/components/task-feed/draft/useDraftPromptAutoSave.ts, webui/app/src/contexts/DraftContext.tsx (=updateDraft=, the draft card state), webui/app/src/state/live-store.ts (=updateDraftLocal=, =flushDraftSave=)
+  :spec: specs/WebUI-PRD.md § Optimistic UI for Draft Auto-Save (Status Algorithm)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  The draft card on the dashboard shows the status of
+  =useDraftPromptAutoSave= (=DraftContext.tsx:592-599@b7b7b366b= builds it;
+  =DraftContext.tsx:966-967= returns =autoSave.saveStatus=;
+  =webui/app/src/components/task-feed/draft/DraftTaskCard.tsx:102= passes it
+  to the card). The hook's =onSave= is:
+
+  #+begin_example
+  onSave: async value => {
+    await updateDraft(draft().id, { prompt: value });
+  },
+  #+end_example
+
+  =updateDraft= (=DraftContext.tsx:385-400@b7b7b366b=) calls
+  =storeInstance.updateDraftLocal(id, updates)= and returns =true= at once
+  (or =false=, when the store could not start, which =onSave= ignores).
+  =updateDraftLocal= (=webui/app/src/state/live-store.ts:399-436@b7b7b366b=)
+  only changes the local copy and starts a second 500 ms timer; the =PUT= is
+  sent when that timer fires (=flushDraftSave=, =live-store.ts:574-627=).
+
+  So, 500 ms after the last keystroke, the hook sets "Saving…", =onSave=
+  resolves at once, and the hook sets "Saved"
+  (=useDraftPromptAutoSave.ts:66-75@b7b7b366b=). At that moment nothing has
+  been sent; the =PUT= starts about 500 ms later.
+
+  When the =PUT= fails, =flushDraftSave= records it in the store
+  (=live-store.ts:616-625=: =current.status = 'error'=, =lastError=). Nothing
+  in the live WebUI reads that state: =getDraftSaveState= and
+  =draftSaveState= have no reader outside =live-store.ts= except a doc comment
+  in =draft-card-vm.ts= and the test scenario runner (searched with
+  =rg -n 'getDraftSaveState|draftSaveState|lastError' webui/app/src webui/shared/src=,
+  tests excluded). The card keeps showing "Saved".
+
+  Even when =onSave= itself throws, the hook shows "Saved"
+  (=useDraftPromptAutoSave.ts:76-81@b7b7b366b=):
+
+  #+begin_example
+  } catch {
+    if (currentRequestId() === requestId) {
+      // Optimistically mark as saved to avoid trapping the user in error state.
+      setLastSavedPrompt(prompt());
+      setSaveStatus('saved');
+    }
+  }
+  #+end_example
+
+  The card's =SaveStatus= component can show an error
+  (=SaveStatus.tsx:40-46=), and a Retry when it is given =onRetry=
+  (=SaveStatus.tsx:65-74=, CARD-38). This path never sets ='error'=, and the
+  draft card mounts =SaveStatus= without =onRetry=
+  (=webui/shared/src/components/task-feed/draft/DraftTaskCardView.tsx:124=),
+  so even an error state would offer no Retry.
+
+  The hook's own test asserts the divergent behaviour: "should mark as saved
+  even when save fails (optimistic)"
+  (=webui/app/src/components/task-feed/draft/__tests__/useDraftPromptAutoSave.test.ts:340-360=).
+
+* Expected
+
+  =specs/WebUI-PRD.md:4151-4155@b7b7b366b= (Status Algorithm):
+
+  #+begin_example
+  - **Saving...**: There is a valid (non-invalidated) save request currently in flight
+  - **Saved**: No pending changes AND most recent save request completed successfully
+  - **Error**: Most recent save request failed and no new typing has occurred
+  #+end_example
+
+  and =:4148=: the states are "Unsaved", "Saving...", "Saved" and "Error"
+  (red). "Saved" should mean the server accepted the draft, and a failed save
+  should show the error state (with CARD-38's Retry).
+
+* Evidence
+
+  Found by reading code at b7b7b366b; nothing was run. Inferred from code,
+  not measured.
+
+  - Code read: =useDraftPromptAutoSave.ts= (whole hook),
+    =DraftContext.tsx:385-400= and =:592-599=, =:963-972=,
+    =live-store.ts:399-436= and =:574-627=, =DraftTaskCard.tsx:95-110=,
+    =DraftTaskCardView.tsx:120-126=, =SaveStatus.tsx=.
+  - The card renders the hook's status (=DraftTaskCardView.tsx:124= ←
+    =DraftCardVM.saveStatus=, =draft-card-vm.ts:647= ← =state.saveStatus()=);
+    the store-driven =createDraftCardVMFromState= (=draft-card-vm.ts:971-989=)
+    has only test callers.
+  - An independent reader re-checked the quotes and the path at b7b7b366b and
+    upheld the finding; its corrections are applied here.
+  - The first =PUT= also goes out about 1000 ms after the last keystroke
+    (two chained 500 ms timers), where the spec's Save Timing says 500 ms.
+
+* Suggested direction
+
+  Drive the card's status from the store's save state (which already tracks
+  the request, its invalidation and its failure), or make =onSave= resolve
+  only when the =PUT= settles and reject when it fails; then map a failure to
+  ='error'= instead of ='saved'=, and give the card's =SaveStatus= an
+  =onRetry=. The hook test that asserts "saved" after a failure changes with
+  it.
+
+* Related
+
+  - issues/2026-11-30-a-draft-refresh-answered-before-a-save-and-delivered-after-it-overwrites-the-saved-prompt.org (the hook reconciles a refresh whenever its status is =saved=; with "Saved" set before the =PUT=, that window also covers the =PUT= in flight)
+  - issues/2026-12-10-the-draft-save-status-reads-unsaved-and-save-failed-where-card-38-asks-for-draft-and-not-saved-retry.org (the wording of the same indicator)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction: on =/dashboard=, type into a draft card while the server
+  answers =PUT /api/v1/drafts/{id}= with =500= (a stand-in or a route stub).
+  Expected from the code: the indicator goes "Saving…" then "Saved" within
+  about 500 ms of the last keystroke, before the =PUT= is sent, and stays
+  "Saved" after the =PUT= fails.
+
+  Test idea: a component test of the dashboard draft card over a fake API
+  whose =updateDraft= rejects, on a test clock: assert the status is
+  ="saving"= until the =PUT= settles and ="error"= after it fails, and that
+  "Saved" is never shown before the =PUT= has resolved.
+
+  Control: with an =updateDraft= that resolves, the status ends ="saved"=,
+  today and after the fix.

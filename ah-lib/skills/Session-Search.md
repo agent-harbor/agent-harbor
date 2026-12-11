@@ -34,6 +34,10 @@ daemon. The printed resume command already includes it.
 - `agent:codex` or `@codex` restricts to one agent. `--agent codex` means the
   same thing.
 - `?key:` is `key:`. Keys and enumerated values ignore case.
+- `-word` excludes: it drops every session holding the word anywhere
+  (`-"a phrase"`, `-prefix*` too). It needs a word, scope or filter beside
+  it; `-draft` alone is the error `exclusion_only`. `-key:value` is a
+  different thing: it excludes a filter's values (`-host:home-pc`).
 - There are no regular expressions. `.*`, `\d`, `[a-z]`, `a|b`, `^x`, `x$` and
   `re:` are errors. `OR`, `AND`, `NOT` and parentheses are plain words.
 - A URL (`https://github.com/o/r/pull/12`) is literal text: no quotes
@@ -43,7 +47,8 @@ daemon. The printed resume command already includes it.
 ### What the hub serves today
 
 The language has more operators than the hub runs yet: scopes (`title:`),
-`host:`, `repo:`, `since:7d`, `-key:`, `"phrases"`, `prefix*` and the rest.
+`host:`, `repo:`, `since:7d`, `-key:`, `-word`, `"phrases"`, `prefix*` and the
+rest.
 Until the hub reads them, the CLI **refuses** them with the code `not_served`
 and exit 2, and asks nothing. It never drops them, and it never filters the
 hits itself. Do not work around a refusal by guessing: drop the operator and

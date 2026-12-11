@@ -16,7 +16,11 @@
 //! deadlines, boot identity, recovery claims, stale epochs, maintenance
 //! records, accepted input, recorded remote identities, request ambiguity).
 //! Every decision is checked against invariants stated independently of the
-//! implementation; the canonical cell of each §5 row is checked exactly.
+//! implementation; the canonical cell of each §5 row is checked exactly. The
+//! evidence classes include the two that record the races of a continuation
+//! operation (§5 "Transition and fork evidence"): a fenced source generation
+//! is deferred to its operation, and a stale continuation proof (built as a
+//! proof the revision would accept, for the current epoch) is refused.
 //!
 //! Not real, and why: §13 allows unit and property tests to inject time, boot
 //! identity, process observations and provider responses, which is what this
@@ -41,14 +45,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ah_domain_types::AgentSoftware;
 use ah_domain_types::session_supervision::{
     AmbiguityKind, CompletionProof, CrashEvidence, DesiredProgress, Initiator, InitiatorKind,
-    InstructionAttribution, OomEvidenceSource, ProcessTermination, RecoveryCause, RecoveryEvidence,
-    RecoveryEvidenceClass, RecoveryEvidenceRecord, RecoveryInstructionTemplate,
-    RestartCaptureSummary, TerminalAction, TerminalActionKind, TerminationSignal, WakeBehavior,
+    InstructionAttribution, InstructionDropReason, OomEvidenceSource, ProcessTermination,
+    RecoveryCause, RecoveryEvidence, RecoveryEvidenceClass, RecoveryEvidenceRecord,
+    RecoveryInstructionTemplate, RestartCaptureSummary, StaleContinuationTarget, TerminalAction,
+    TerminalActionKind, TerminalObservation, TerminationSignal, WakeBehavior,
 };
 use ah_recovery_capability::{
     Backend, CompletionProofKind, PromptTransport, RecordedRemoteIdentity, RecoveryCapability,
     RemoteStateReport, TestDisposition, registry,
 };
+use ah_session_supervision::recovery_decision::InstructionDeliveryPoint;
 use ah_session_supervision::{
     BlockReason, BootObservation, ContinuationInput, ExecutionLiveness, NoInstructionReason,
     ObligationSnapshot, OpenRecoveryClaim, RecoveryAction, RecoveryDecision, RecoveryDecisionInput,
@@ -62,6 +68,7 @@ const EPOCH: u64 = 5;
 const GENERATION: u64 = 7;
 const REMOTE_ID: &str = "remote-1";
 const MAINTENANCE_ID: &str = "maintenance-checkpoint-1";
+const OPERATION_ID: &str = "continuation-operation-1";
 const NOW: u64 = 10_000;
 const CAPTURE_TEXT: &str = "[Agent Harbor] Running when it stopped, now gone:\n- background \
                             shell: just test-rust-package-focused ah-cli (started 10:01)\nRe-arm \
@@ -240,6 +247,32 @@ fn evidence(shape: EvidenceShape) -> RecoveryEvidence {
             ambiguity: shape.ambiguity,
             detail: "the recorder's connection was lost".to_string(),
         },
+        // The fenced source generation is the evidence epoch: a continuation
+        // operation fenced the generation whose execution then ended.
+        RecoveryEvidenceClass::ContinuationSourceFenced => {
+            RecoveryEvidenceRecord::ContinuationSourceFenced {
+                operation_id: OPERATION_ID.to_string(),
+                fenced_execution_epoch: shape.epoch,
+            }
+        }
+        // A proof the revision would accept, for the current epoch, so that
+        // only its staleness refuses it: the strongest proof that must still
+        // close nothing.
+        RecoveryEvidenceClass::StaleContinuationProof => {
+            RecoveryEvidenceRecord::StaleContinuationProof {
+                presented: TerminalObservation::CompletionProof {
+                    proof: CompletionProof::ProviderTerminalJob {
+                        proof_id: "stale-proof-1".to_string(),
+                        job_identity: REMOTE_ID.to_string(),
+                        execution_epoch: shape.epoch,
+                    },
+                },
+                presented_for: StaleContinuationTarget::SupersededGeneration {
+                    operation_id: OPERATION_ID.to_string(),
+                    superseded_execution_epoch: shape.epoch,
+                },
+            }
+        }
     };
     RecoveryEvidence::new(record).expect("fixture evidence is valid")
 }
@@ -508,14 +541,68 @@ fn violations(case: &Case<'_>, decision: &RecoveryDecision) -> Vec<String> {
         RecoveryAction::Blocked { .. }
             | RecoveryAction::Held { .. }
             | RecoveryAction::PreserveAndReconcile { .. }
+            | RecoveryAction::DeferToContinuationOperation { .. }
+            | RecoveryAction::RefuseStaleContinuationProof { .. }
     ) {
         require(
             decision.next_desired == desired && open,
-            "blocked, held and reconcile keep the desired state open and unchanged",
+            "blocked, held, reconcile, a deferral to a continuation operation and a refused \
+             stale proof keep the desired state open and unchanged",
         );
         require(
             instruction.is_none() && !decision.resumes(),
-            "blocked, held and reconcile resume nothing and send nothing",
+            "blocked, held, reconcile, a deferral to a continuation operation and a refused \
+             stale proof resume nothing and send nothing",
+        );
+    }
+
+    // The races of a continuation operation (§5 "Transition and fork
+    // evidence", §7.8). A fenced source generation is the operation's, whatever
+    // the desired state, claim, liveness or provider state: nothing is
+    // recovered for it and nothing is sent. A stale proof is refused and
+    // closes nothing, although the revision would accept its kind for the
+    // current epoch. Each outcome comes only from its own class.
+    if open && class == RecoveryEvidenceClass::ContinuationSourceFenced {
+        require(
+            decision.action
+                == RecoveryAction::DeferToContinuationOperation {
+                    operation_id: OPERATION_ID.to_string(),
+                    fenced_execution_epoch: case.shape.epoch,
+                }
+                && decision.continuation
+                    == ContinuationInput::None {
+                        reason: NoInstructionReason::ContinuationOperationOwnsSession,
+                    },
+            "a fenced source generation is deferred to its operation, with no input",
+        );
+    }
+    if open && class == RecoveryEvidenceClass::StaleContinuationProof {
+        require(
+            matches!(
+                &decision.action,
+                RecoveryAction::RefuseStaleContinuationProof {
+                    target: StaleContinuationTarget::SupersededGeneration { operation_id, .. }
+                } if operation_id == OPERATION_ID
+            ) && !decision.closes_obligation(),
+            "a stale continuation proof is refused and closes nothing",
+        );
+    }
+    if matches!(
+        decision.action,
+        RecoveryAction::DeferToContinuationOperation { .. }
+    ) {
+        require(
+            class == RecoveryEvidenceClass::ContinuationSourceFenced,
+            "only a fenced source generation defers to a continuation operation",
+        );
+    }
+    if matches!(
+        decision.action,
+        RecoveryAction::RefuseStaleContinuationProof { .. }
+    ) {
+        require(
+            class == RecoveryEvidenceClass::StaleContinuationProof,
+            "only a stale continuation proof is refused as one",
         );
     }
 
@@ -526,8 +613,13 @@ fn violations(case: &Case<'_>, decision: &RecoveryDecision) -> Vec<String> {
     ) {
         require(
             decision.closes_obligation()
-                || matches!(decision.action, RecoveryAction::KeepDormant { .. })
-                || matches!(decision.action, RecoveryAction::PreserveAndReconcile { .. }),
+                || matches!(
+                    decision.action,
+                    RecoveryAction::KeepDormant { .. }
+                        | RecoveryAction::PreserveAndReconcile { .. }
+                        | RecoveryAction::DeferToContinuationOperation { .. }
+                        | RecoveryAction::RefuseStaleContinuationProof { .. }
+                ),
             "a dormant obligation stays dormant unless it closes",
         );
     }
@@ -744,28 +836,70 @@ fn violations(case: &Case<'_>, decision: &RecoveryDecision) -> Vec<String> {
             "a surviving execution is never prompted",
         );
     }
-    // A required instruction is never silently dropped.
+    // A required instruction is sent when the capability has a prompt
+    // transport, and otherwise dropped and recorded while the session resumes
+    // without it (SS-10 "No prompt transport", operator decision
+    // 2026-12-05); it is never dropped silently.
+    let dropped = decision.dropped_instruction.as_ref();
+    let deliverable = case.capability.prompt_transport != PromptTransport::Undeclared;
     if decision.resumes() && cause.is_some() {
         let required =
             case.capability.wake == WakeBehavior::ResumeWithPrompt || case.capture.is_some();
         require(
-            instruction.is_some() == required,
-            "a resume carries the instruction exactly when the wake behavior or capture needs it",
+            instruction.is_some() == (required && deliverable),
+            "a resume carries the instruction exactly when it is required and has a transport",
+        );
+        require(
+            dropped.is_some() == (required && !deliverable),
+            "a required instruction without a transport is dropped and recorded",
+        );
+    }
+    if let Some(dropped) = dropped {
+        require(
+            decision.resumes() && instruction.is_none(),
+            "a drop accompanies a resume that sends nothing",
+        );
+        require(
+            dropped.reason == InstructionDropReason::NoPromptTransport && !deliverable,
+            "the drop's reason is the missing prompt transport",
+        );
+        require(
+            Some(dropped.instruction.cause()) == cause
+                && dropped.instruction.recovery_generation() == GENERATION
+                && dropped.instruction.identity().session_id == SESSION
+                && dropped.instruction.restart_capture() == case.capture.as_ref(),
+            "the drop records the instruction that would have been selected",
+        );
+        let expected = if case.capability.wake == WakeBehavior::ResumeAwaitingInput {
+            ContinuationInput::AwaitAuthorizedInput
+        } else {
+            ContinuationInput::None {
+                reason: NoInstructionReason::NoPromptTransport,
+            }
+        };
+        require(
+            decision.continuation == expected,
+            "a dropped instruction leaves the input the wake behavior sends without one",
         );
     }
     if decision.resumes() && case.capture.is_some() {
         require(
-            instruction.is_some(),
-            "a non-empty capture is never dropped on a resume",
+            instruction.is_some() || dropped.is_some(),
+            "a non-empty capture is never silently dropped on a resume",
         );
     }
-    if case.capability.prompt_transport == PromptTransport::Undeclared
-        && case.capture.is_some()
-        && decision.cause().is_some()
-    {
+    // Delivery point (SS-10 "Delivery while awaiting input", operator
+    // decision 2026-12-05): under ResumeAwaitingInput just before the next
+    // authorized input, never at once; with the resume otherwise.
+    if let ContinuationInput::SystemInstruction { delivery, .. } = &decision.continuation {
+        let expected = if case.capability.wake == WakeBehavior::ResumeAwaitingInput {
+            InstructionDeliveryPoint::BeforeNextAuthorizedInput
+        } else {
+            InstructionDeliveryPoint::WithResume
+        };
         require(
-            !decision.resumes(),
-            "an undeliverable instruction blocks the resume",
+            *delivery == expected,
+            "an instruction is delivered at its wake behavior's point",
         );
     }
     out
@@ -799,6 +933,8 @@ fn expected_row(
         (C::PlannedMaintenanceCheckpoint, r) => {
             (resume(r), Some(RecoveryCause::PlannedMaintenance))
         }
+        (C::ContinuationSourceFenced, _) => ("defer_to_continuation_operation", None),
+        (C::StaleContinuationProof, _) => ("refuse_stale_continuation_proof", None),
     }
 }
 
@@ -873,6 +1009,14 @@ fn test_session_supervision_decision_table_exhaustive() {
                                     .entry(instruction.template().to_string())
                                     .or_default() += 1;
                             }
+                            if decision.dropped_instruction.is_some() {
+                                *inputs.entry("dropped_instruction".to_string()).or_default() += 1;
+                            }
+                            if let ContinuationInput::SystemInstruction { delivery, .. } =
+                                &decision.continuation
+                            {
+                                *inputs.entry(format!("delivery:{delivery:?}")).or_default() += 1;
+                            }
                             let found = violations(&case, &decision);
                             if !found.is_empty() {
                                 violation_count += 1;
@@ -926,15 +1070,23 @@ fn test_session_supervision_decision_table_exhaustive() {
         "preserve_and_reconcile:remote_identity_mismatch",
         "blocked:remote_recovery_refused",
         "blocked:attach_only_cannot_restart",
-        "blocked:instruction_undeliverable",
         "held:capture_summary_without_recovery_cause",
+        "defer_to_continuation_operation",
+        "refuse_stale_continuation_proof",
     ] {
         log.check(
             actions.get(action).copied().unwrap_or(0) > 0,
             format!("the product reaches {action}"),
         );
     }
-    for input in ["none", "await_authorized_input", "system_instruction"] {
+    for input in [
+        "none",
+        "await_authorized_input",
+        "system_instruction",
+        "dropped_instruction",
+        "delivery:WithResume",
+        "delivery:BeforeNextAuthorizedInput",
+    ] {
         log.check(
             inputs.get(input).copied().unwrap_or(0) > 0,
             format!("the product selects input {input}"),
@@ -1043,6 +1195,7 @@ fn test_session_supervision_decision_table_exhaustive() {
                     reason: NoInstructionReason::ObligationTerminal,
                 },
                 next_desired: DesiredProgress::Terminal,
+                dropped_instruction: None,
             },
         ),
         (
@@ -1077,6 +1230,7 @@ fn test_session_supervision_decision_table_exhaustive() {
                     reason: NoInstructionReason::NothingResumed,
                 },
                 next_desired: DesiredProgress::Terminal,
+                dropped_instruction: None,
             },
         ),
     ];
@@ -1098,6 +1252,80 @@ fn test_session_supervision_decision_table_exhaustive() {
     log.check(
         !violations(&dormant_case, &right).is_empty(),
         "the oracle rejects a recovery prompt to a session awaiting input",
+    );
+    // The races of a continuation operation (§5 "Transition and fork
+    // evidence"): the oracle rejects recovering a fenced source generation
+    // (the crash decision, with its instruction), committing a stale proof,
+    // and deferring a crash to an operation that does not own the session.
+    let mut fenced_case = crash_case.clone();
+    fenced_case.shape.class = RecoveryEvidenceClass::ContinuationSourceFenced;
+    fenced_case.evidence = evidence(fenced_case.shape);
+    log.check(
+        !violations(&fenced_case, &right).is_empty(),
+        "the oracle rejects recovering a fenced source generation",
+    );
+    let mut stale_case = crash_case.clone();
+    stale_case.shape.class = RecoveryEvidenceClass::StaleContinuationProof;
+    stale_case.evidence = evidence(stale_case.shape);
+    log.check(
+        !violations(&stale_case, &tampered[0].1).is_empty(),
+        "the oracle rejects committing a stale continuation proof",
+    );
+    let deferred_crash = RecoveryDecision {
+        action: RecoveryAction::DeferToContinuationOperation {
+            operation_id: OPERATION_ID.to_string(),
+            fenced_execution_epoch: EPOCH,
+        },
+        continuation: ContinuationInput::None {
+            reason: NoInstructionReason::ContinuationOperationOwnsSession,
+        },
+        next_desired: DesiredProgress::Progressing,
+        dropped_instruction: None,
+    };
+    log.check(
+        !violations(&crash_case, &deferred_crash).is_empty(),
+        "the oracle rejects deferring a crash to a continuation operation",
+    );
+    // SS-10 (operator decisions 2026-12-05): the oracle rejects a resume that
+    // drops a required instruction without recording it, and a
+    // capture-forced instruction under ResumeAwaitingInput delivered with the
+    // resume instead of before the next authorized input.
+    let undeclared = capability(
+        false,
+        WakeBehavior::ResumeWithPrompt,
+        PromptTransport::Undeclared,
+    );
+    let mut undeclared_case = crash_case.clone();
+    undeclared_case.capability = &undeclared;
+    let silent_drop = RecoveryDecision {
+        continuation: ContinuationInput::None {
+            reason: NoInstructionReason::NoPromptTransport,
+        },
+        dropped_instruction: None,
+        ..right.clone()
+    };
+    log.check(
+        violations(&undeclared_case, &undeclared_case.decide()).is_empty()
+            && !violations(&undeclared_case, &silent_drop).is_empty(),
+        "the oracle rejects a silent drop of a required instruction",
+    );
+    let awaiting = capability(
+        false,
+        WakeBehavior::ResumeAwaitingInput,
+        PromptTransport::Argv,
+    );
+    let mut awaiting_case = crash_case.clone();
+    awaiting_case.capability = &awaiting;
+    let mut delivered_at_once = awaiting_case.decide();
+    if let ContinuationInput::SystemInstruction { delivery, .. } =
+        &mut delivered_at_once.continuation
+    {
+        *delivery = InstructionDeliveryPoint::WithResume;
+    }
+    log.check(
+        violations(&awaiting_case, &awaiting_case.decide()).is_empty()
+            && !violations(&awaiting_case, &delivered_at_once).is_empty(),
+        "the oracle rejects delivering a capture-forced instruction at once while awaiting input",
     );
 
     // --- 4. Property test over the injected observations -------------------

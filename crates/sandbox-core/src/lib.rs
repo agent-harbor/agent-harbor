@@ -24,15 +24,19 @@ mod scratch_user_env;
 
 pub use namespaces::{NamespaceConfig, NamespaceManager};
 pub use process::{
-    AgentHarborFsOverlayConfig, MountNamespaceScope, PinnedDirectory, ProcessConfig,
+    AgentHarborFsOverlayConfig, EgressNetwork, MountNamespaceScope, PinnedDirectory, ProcessConfig,
     ProcessEnvironmentPolicy, ProcessManager, SLIRP_HOST_ADDR, SandboxOutput, SandboxedChild,
     exit_code_for_exec_failure,
 };
 pub use session::{
     DEFAULT_SESSION_PATH, DEFAULT_SESSION_READABLE_PATHS, SessionCommand, SessionNetwork,
-    SessionSandbox, SessionSandboxConfig, default_readable_paths,
+    SessionSandbox, SessionSandboxConfig, default_readable_paths, hidden_outside_readable,
 };
 
+/// Nested sandboxes: the delegation marker and its in-place detection
+/// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §31).
+#[cfg(feature = "cgroups")]
+pub use sandbox_cgroups::nested as nested_cgroups;
 #[cfg(feature = "cgroups")]
 pub use sandbox_cgroups::{
     CgroupConfig, CgroupManager, CgroupMetrics, CpuLimits, MemoryLimits, PidLimits,
@@ -87,8 +91,12 @@ pub struct Sandbox {
     host_loopback_ports: Vec<u16>,
     /// See [`Sandbox::with_egress_port_restrictions`].
     egress_port_restrictions: Vec<std::net::SocketAddr>,
+    /// See [`Sandbox::with_egress_allowlist_networks`].
+    egress_allowlist_networks: Vec<process::EgressNetwork>,
     /// See [`Sandbox::with_agent_harbor_daemon_dir`].
     agent_harbor_daemon_dir: Option<std::path::PathBuf>,
+    /// See [`Sandbox::allowing_nested_sandboxes`].
+    nested_sandboxes: bool,
 }
 
 impl Default for Sandbox {
@@ -152,7 +160,9 @@ impl Sandbox {
             die_with_launcher: false,
             host_loopback_ports: Vec::new(),
             egress_port_restrictions: Vec::new(),
+            egress_allowlist_networks: Vec::new(),
             agent_harbor_daemon_dir: None,
+            nested_sandboxes: false,
         }
     }
 
@@ -190,7 +200,9 @@ impl Sandbox {
             die_with_launcher: false,
             host_loopback_ports: Vec::new(),
             egress_port_restrictions: Vec::new(),
+            egress_allowlist_networks: Vec::new(),
             agent_harbor_daemon_dir: None,
+            nested_sandboxes: false,
         }
     }
 
@@ -220,7 +232,38 @@ impl Sandbox {
     #[cfg(feature = "cgroups")]
     pub fn with_cgroups(mut self, config: sandbox_cgroups::CgroupConfig) -> Self {
         self.cgroup_config = Some(config.clone());
-        self.cgroup_manager = Some(sandbox_cgroups::CgroupManager::new(config));
+        self.cgroup_manager = Some(self.new_cgroup_manager(config));
+        self
+    }
+
+    /// A cgroup manager for `config` that delegates a nested subtree when
+    /// this sandbox allows nesting.
+    #[cfg(feature = "cgroups")]
+    fn new_cgroup_manager(
+        &self,
+        config: sandbox_cgroups::CgroupConfig,
+    ) -> sandbox_cgroups::CgroupManager {
+        let manager = sandbox_cgroups::CgroupManager::new(config);
+        if self.nested_sandboxes {
+            manager.with_nested_delegation()
+        } else {
+            manager
+        }
+    }
+
+    /// Let the workload start sandboxes of its own
+    /// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §31): the sandbox
+    /// delegates a cgroup subtree below its limits, in a cgroup namespace of
+    /// its own, with a writable `cgroup2` at `/sys/fs/cgroup`. Needs cgroup
+    /// limits ([`Self::with_cgroups`], in either order); a launch without them
+    /// is refused. The launcher is then not attached to the sandbox's cgroup:
+    /// the setup helper places itself.
+    pub fn allowing_nested_sandboxes(mut self) -> Self {
+        self.nested_sandboxes = true;
+        #[cfg(feature = "cgroups")]
+        if let Some(config) = self.cgroup_config.clone() {
+            self.cgroup_manager = Some(self.new_cgroup_manager(config));
+        }
         self
     }
 
@@ -229,7 +272,7 @@ impl Sandbox {
     pub fn with_default_cgroups(mut self) -> Self {
         let config = sandbox_cgroups::CgroupConfig::default();
         self.cgroup_config = Some(config.clone());
-        self.cgroup_manager = Some(sandbox_cgroups::CgroupManager::new(config));
+        self.cgroup_manager = Some(self.new_cgroup_manager(config));
         self
     }
 
@@ -345,6 +388,13 @@ impl Sandbox {
     /// [`process::ProcessManager::with_egress_port_restrictions`]).
     pub fn with_egress_port_restrictions(mut self, allowed: Vec<std::net::SocketAddr>) -> Self {
         self.egress_port_restrictions = allowed;
+        self
+    }
+
+    /// Admit these address ranges through the egress allowlist (see
+    /// [`process::ProcessManager::with_egress_allowlist_networks`]).
+    pub fn with_egress_allowlist_networks(mut self, networks: Vec<process::EgressNetwork>) -> Self {
+        self.egress_allowlist_networks = networks;
         self
     }
 
@@ -501,18 +551,13 @@ impl Sandbox {
         // (multi-threaded). Instead, we pass the namespace config to the process manager
         // which will create namespaces in the forked (single-threaded) child process.
 
-        // Set up cgroups if enabled (parent process can set up cgroup before fork)
-        #[cfg(feature = "cgroups")]
-        if let Some(ref mut cgroup_manager) = self.cgroup_manager {
-            cgroup_manager.setup_limits()?;
-            // Attach before forking. The namespace/PID-1 descendants inherit
-            // membership, so every workload process is constrained even when
-            // callers use `exec_process()` directly (as ah-cli does).
-            cgroup_manager.add_process(std::process::id())?;
-            debug!("Sandbox cgroups initialized and current process attached");
-        }
+        // Set up cgroups if enabled (parent process can set up cgroup before
+        // fork). Attach before forking: the namespace/PID-1 descendants
+        // inherit membership, so every workload process is constrained even
+        // when callers use `exec_process()` directly (as ah-cli does).
+        let nested = self.set_up_cgroup_for_exec()?;
 
-        let mut manager = self.build_process_manager();
+        let mut manager = self.build_process_manager(nested);
         if let Some((marker, observer)) = observation {
             manager = manager.with_workload_observer(marker, observer);
         }
@@ -541,20 +586,50 @@ impl Sandbox {
             self.process_config
         );
 
+        let nested = self.set_up_cgroup_for_exec()?;
+        self.build_process_manager(nested).exec_as_pid1_status_observed(started)
+    }
+
+    /// Set the cgroup limits up and attach this process, which the workload
+    /// forks from, to the sandbox's cgroup. For a sandbox that allows
+    /// nesting, return where the setup helper places the workload instead:
+    /// that cgroup distributes controllers and can hold no process, so this
+    /// process is not attached (§31.2).
+    fn set_up_cgroup_for_exec(&mut self) -> Result<Option<process::NestedCgroupPlacement>> {
         #[cfg(feature = "cgroups")]
         if let Some(ref mut cgroup_manager) = self.cgroup_manager {
             cgroup_manager.setup_limits()?;
+            if let Some(placement) = cgroup_manager.nested_placement() {
+                debug!(
+                    "Sandbox cgroups initialized; the workload goes to {:?}",
+                    placement.workload
+                );
+                return Ok(Some(process::NestedCgroupPlacement {
+                    job: placement.job,
+                    workload: placement.workload,
+                }));
+            }
             cgroup_manager.add_process(std::process::id())?;
             debug!("Sandbox cgroups initialized and current process attached");
+            return Ok(None);
         }
-
-        self.build_process_manager().exec_as_pid1_status_observed(started)
+        if self.nested_sandboxes {
+            return Err(error::Error::Config(
+                "a sandbox that allows nesting delegates a subtree below its cgroup limits, \
+                 and this one has none"
+                    .to_string(),
+            ));
+        }
+        Ok(None)
     }
 
     /// The process manager both exec paths run: namespace config, environment
     /// policy, the bind mounts every snapshot provider needs, and how much of
     /// the private mount tree to build.
-    fn build_process_manager(&self) -> process::ProcessManager {
+    fn build_process_manager(
+        &self,
+        nested: Option<process::NestedCgroupPlacement>,
+    ) -> process::ProcessManager {
         let mut process_manager = process::ProcessManager::with_config(self.process_config.clone())
             .with_namespace_config(self.namespace_config.clone())
             .with_environment_policy(self.process_environment_policy)
@@ -569,7 +644,12 @@ impl Sandbox {
         process_manager =
             process_manager.with_egress_port_restrictions(self.egress_port_restrictions.clone());
         process_manager =
+            process_manager.with_egress_allowlist_networks(self.egress_allowlist_networks.clone());
+        process_manager =
             process_manager.with_agent_harbor_daemon_dir(self.agent_harbor_daemon_dir.clone());
+        if let Some(placement) = nested {
+            process_manager = process_manager.with_nested_cgroup_delegation(placement);
+        }
 
         // Pass filesystem configuration to the process manager for bind mounts.
         // This is critical for ZFS/Btrfs/Git snapshot providers that create mounts

@@ -330,7 +330,8 @@ The answer reaches the held question by the route that parked it:
 A person's answer to a held question takes the same route as the Manager's, with the person as
 the deliverer: a feedback request through the feedback table, a native TUI question through the
 session's recorder as `DeliverQuestionAnswer`
-([AQA-AREQ1](#aqa-areq1) – [AQA-AREQ4](#aqa-areq4), ☐ proposed).
+([AQA-AREQ1](#aqa-areq1) – [AQA-AREQ3](#aqa-areq3), ☐ proposed; [AQA-AREQ4](#aqa-areq4),
+approved).
 
 <a id="answering-a-permission-gate"></a>
 
@@ -776,7 +777,9 @@ keeps the question).
 
 ### AQA-AREQ4: Every prompt a terminal agent shows reaches the browser whole, and any of its options can be submitted from there
 
-☐ Proposed (2026-12-03). Operator requirement (2026-12-03), verbatim: "The browser should be
+_Approved 2026-12-06 by ZK (AQA-AREQ4 and the held prompt)._
+
+Operator requirement (2026-12-03), verbatim: "The browser should be
 able to recreate any prompt or dialog displayed by the terminal agent and we should be able to
 reliably submit the choice made in the browser. THis needs to be true for all third-party agent
 harnesses"
@@ -830,11 +833,6 @@ and **⟨label⟩, run it**. Focus moves to **Keep it stopped**, and focus never
 button by itself, so Enter cannot approve. The refusing option answers in one action. The
 confirmation uses the danger colours without a side stripe (no left-border highlight), the
 `focus-ring` utility, and transitions at `duration-base`, which follow `ui.motion`.
-
-Built in the WebUI (2026-12-03, branch `ux-prompt-parity`): the shape in js-libs/rest-client,
-the card, the stand-in of captured prompts and its stories. ☐ Not built: the recorder filling the
-shape, a parked safety prompt taking a person's answer, and the confirmation; each is a line of
-the handover list (Agent-Prompt-Parity.md and ~/ah/ux-prompt-parity-handover.md).
 
 Observed by: per supported agent, a native-TUI E2E in
 `tests/e2e-tests/acp-client-runs-scenario` (milestone [M14](../milestones/Agent-Question-Automation.milestones.org))

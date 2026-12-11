@@ -464,7 +464,19 @@ impl WezTermMultiplexer {
     #[instrument(skip(self))]
     pub fn list_tabs(&self, title_substr: Option<&str>) -> Result<Vec<WindowId>, MuxError> {
         info!("Listing WezTerm tabs with title filter: {:?}", title_substr);
+        match title_substr {
+            Some(substr) => self.tabs_titled(Some(&|title: &str| title.contains(substr))),
+            None => self.tabs_titled(None),
+        }
+    }
 
+    /// The tabs whose tab title (set via `wezterm cli set-tab-title`), else
+    /// whose pane title (the running process name), `matches` accepts; every
+    /// tab without `matches`.
+    fn tabs_titled(
+        &self,
+        matches: Option<&dyn Fn(&str) -> bool>,
+    ) -> Result<Vec<WindowId>, MuxError> {
         let entities_json = self.list_all_entities()?;
         let entities = entities_json
             .as_array()
@@ -484,29 +496,16 @@ impl WezTermMultiplexer {
                     continue;
                 }
 
-                if let Some(substr) = title_substr {
-                    // Check tab_title first (set via `wezterm cli set-tab-title`),
-                    // then fall back to the pane title (the running process name).
-                    let tab_title_matches = entity
-                        .get("tab_title")
-                        .and_then(|t| t.as_str())
-                        .map(|title| title.contains(substr))
-                        .unwrap_or(false);
-
-                    let pane_title_matches = if !tab_title_matches {
-                        entity
-                            .get("title")
-                            .and_then(|t| t.as_str())
-                            .map(|title| title.contains(substr))
-                            .unwrap_or(false)
-                    } else {
-                        false
-                    };
-
-                    if tab_title_matches || pane_title_matches {
-                        result.push(tab_id_str);
-                    }
-                } else {
+                let Some(matches) = matches else {
+                    result.push(tab_id_str);
+                    continue;
+                };
+                // Check tab_title first, then fall back to the pane title.
+                let tab_title_matches =
+                    entity.get("tab_title").and_then(|t| t.as_str()).is_some_and(matches);
+                let pane_title_matches = !tab_title_matches
+                    && entity.get("title").and_then(|t| t.as_str()).is_some_and(matches);
+                if tab_title_matches || pane_title_matches {
                     result.push(tab_id_str);
                 }
             }
@@ -895,6 +894,11 @@ impl Multiplexer for WezTermMultiplexer {
     fn list_windows(&self, title_substr: Option<&str>) -> Result<Vec<WindowId>, MuxError> {
         // Multiplexer "windows" correspond to WezTerm "tabs"
         self.list_tabs(title_substr)
+    }
+
+    /// The tabs whose tab title (else pane title) is exactly `title`.
+    fn list_windows_titled(&self, title: &str) -> Result<Vec<WindowId>, MuxError> {
+        self.tabs_titled(Some(&|listed: &str| listed == title))
     }
 
     #[instrument(skip(self))]

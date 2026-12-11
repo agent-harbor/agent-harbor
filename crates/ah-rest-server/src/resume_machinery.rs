@@ -278,6 +278,12 @@ pub struct ResumeOutcome {
     pub handle: SharedRunningAgent,
     /// Empty when the agent was resumed from its own session.
     pub restore_events: Vec<RestSessionEvent>,
+    /// The workspace the resumed process runs in, when the resume branched a
+    /// new one from the dormant session's own: it is the session's workspace
+    /// from now on, which the next resume branches from and the session's
+    /// completion criteria are evaluated in (`specs/Task-Completion-Criteria.md`
+    /// TCC-AREQ3). `None` when the process runs in the workspace it had.
+    pub workspace_path: Option<PathBuf>,
 }
 
 /// The single mocked boundary (see module docs): materialize a live
@@ -934,8 +940,7 @@ impl ProductionResumeMachinery {
         if provider.kind() == SnapshotProviderKind::Zfs {
             let branch_id = zfs_resume_branch_id(session_id, resume_generation);
             let token = format!("zfs-workspace:{branch_id}");
-            let owner =
-                std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".to_string());
+            let owner = ah_domain_types::replica_ids::deployment_id_from_env();
             let owner_liveness = self.owner_liveness.clone().ok_or_else(|| {
                 RunningAgentError::Transport(
                     "ZFS resume requires authoritative persisted session liveness".to_string(),
@@ -1105,6 +1110,7 @@ impl ProductionResumeMachinery {
         Ok(ResumeOutcome {
             handle,
             restore_events: Vec::new(),
+            workspace_path: None,
         })
     }
 
@@ -1242,6 +1248,7 @@ impl ProductionResumeMachinery {
         Ok(ResumeOutcome {
             handle,
             restore_events,
+            workspace_path: Some(forked.launch_config.workspace_path.clone()),
         })
     }
 }

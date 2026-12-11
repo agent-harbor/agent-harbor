@@ -77,3 +77,52 @@
   E=/nix/store/vply6qrqmdi3n5vpsn1kpqysr4n1j5fv-envoy-bin-1.36.5/bin/envoy
   timeout 20 "$E" --version; echo "rc=$?"     # rc=124 inside an ah session
   #+end_src
+
+* Also observed: the =write= hook's =dlsym= overflows the stack (2026-12-05)
+
+  The same first-call =dlsym= from a hook, through the =write= hook this
+  time, and with a different outcome. Observed on nixos-ci-bare-003
+  (x86_64-linux, Linux 6.18.55, glibc 2.42) in a Claude Code session launched
+  by ah 0.6.20
+  (=LD_PRELOAD=/nix/store/pfvvzwa6r9762hws30i5cl8z5jigy0s8-agent-harbor-cli-0.6.20/lib/libah_command_trace_shim.so=).
+
+  The program is reprobuild's test fixture
+  =tests/fixtures/preload-host-allocator/clock_under_allocator_lock.c=
+  (reprobuild =agents= =59a372d3b=). It replaces =malloc= and reads the clock
+  under its allocator lock, and when its allocator is re-entered it reports
+  that with =write(2, …)= and exits 3. Preloaded with the fixture
+  =allocating_clock_hook.c=, whose =clock_gettime= calls =malloc=, it must
+  exit 3. Under the shim it dies of SIGSEGV (status 139) instead. The
+  backtrace has 68 724 frames, and this cycle repeats until the stack runs
+  out:
+
+  #+begin_example
+  write ()                          from libah_command_trace_shim.so
+  stackable_hooks::ld_preload::later_copy_original ()
+  stackable_hooks::ld_preload::count_copies ()
+  dlsym@GLIBC_2.2.5 () / _dl_lookup_symbol_x () / _dl_exception_create_format ()
+  allocate ()                       (the program's malloc)
+  clock_gettime ()                  from liballocating_clock_hook.so
+  allocate ()                       (re-entered: the program calls write_stderr)
+  write_stderr () → write ()        from libah_command_trace_shim.so
+  …
+  #+end_example
+
+  The first cycle starts in the shim's own constructor
+  (=__stackable_register_posix_spawn_file_actions_init…= → =find_original= →
+  =count_copies= → =dlsym=). There the lookup's =malloc= reaches the
+  program's allocator. From then on every =write= the program makes to
+  report the re-entry goes back through =dlsym= and allocates again.
+
+  Run outside the session with =systemd-run --user --pipe --wait -E
+  LD_PRELOAD=<allocating_clock_hook.so> clock-under-allocator-lock=, the same
+  binaries print "the allocator was re-entered while it held its lock" and
+  exit 3. Reprobuild's
+  =tests/integration/t_preloaded_monitor_shim_keeps_out_of_the_host_allocator.nim=
+  then passes all three cases. Inside the session its negative-control case
+  fails, so a reprobuild change can look as if it broke the test when the
+  cause is the session shim.
+
+  The remedy the Expected section names covers this case too: resolve the
+  next copy once, eagerly, without allocating through the host program, and
+  never from inside a hook.

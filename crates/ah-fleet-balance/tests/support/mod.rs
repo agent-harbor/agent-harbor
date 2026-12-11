@@ -159,6 +159,7 @@ pub fn capped_account(id: &str, max_concurrent: u32, now: DateTime<Utc>) -> Acco
 /// fully present 5-hour forecast.
 pub fn operator(a: f64, a_present: f64) -> OperatorInput {
     OperatorInput {
+        source_present: true,
         verdict: OperatorVerdict::Ok,
         observed_present_hours: 50.0,
         attention: AttentionSignals::Measured {
@@ -198,6 +199,7 @@ pub fn inputs(operator: OperatorInput) -> BalanceInputs {
         fleet_footprint: None,
         accounts: Vec::new(),
         work: Vec::new(),
+        ready_work_known: true,
         operator,
     }
 }

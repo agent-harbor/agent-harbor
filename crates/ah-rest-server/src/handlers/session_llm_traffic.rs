@@ -87,7 +87,7 @@ async fn owned_view(
     session_id: &str,
 ) -> ServerResult<(TrafficView, Vec<SessionEvent>, Option<std::path::PathBuf>)> {
     require_tenant_session_row(state, tenant_ctx, session_id).await?;
-    let loaded = load_session_events_with_ahr(state, session_id).await;
+    let loaded = load_session_events_with_ahr(state, session_id, "llm_traffic_view").await;
     let mut view = TrafficView::from_event_list(&loaded.events);
     view.set_session_ended(history_has_terminal_status(&loaded.events));
     Ok((view, loaded.events, loaded.ahr_events_path))
@@ -120,7 +120,8 @@ pub async fn get_llm_traffic_availability(
         return Ok(refusal);
     }
     require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
-    let loaded = load_session_events_with_ahr(&state, &session_id).await;
+    let loaded =
+        load_session_events_with_ahr(&state, &session_id, "llm_traffic_availability").await;
     let report = ah_llm_traffic::sources::SourceTally::of_events(&loaded.events).report(
         history_has_terminal_status(&loaded.events),
         &ah_credentials::traffic_redaction::TrafficRedactor::default(),
@@ -349,7 +350,7 @@ pub async fn stream_llm_traffic(
     // Subscribe before reading the history, as the session events stream
     // does, so nothing broadcast in between is lost.
     let live = state.session_store.subscribe_session_events(&session_id).await;
-    let loaded = load_session_events_with_ahr(&state, &session_id).await;
+    let loaded = load_session_events_with_ahr(&state, &session_id, "llm_traffic_stream").await;
     let mut view = TrafficView::from_event_list(&loaded.events);
     // As the list route does, so the snapshot's availability agrees with it.
     view.set_session_ended(history_has_terminal_status(&loaded.events));

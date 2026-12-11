@@ -623,6 +623,51 @@
     - =platform/specs/Platform-Deployment-Topology.md= (where the platform's services are deployed).
     - =nix/nixos-modules/ah-breakage-ingest.nix= and =ah-admin-api.nix= (the module pattern), =nix/nixos-modules/tests/ah-access-point-inbound-email-eval-test.nix= (the evaluation-test pattern).
 
+** BI8: Early first-event report and raised hour counts
+   :PROPERTIES:
+   :status: planned
+   :depends_on: BI5b BI7
+   :complexity: medium
+   :END:
+
+*** Goal
+    A breakage reaches the triage list minutes after an installation first
+    hits it, not after the hour ends (BI-AREQ1). The first event of a key
+    that is new in its hour is reported at once after a random delay of 0
+    to 5 minutes; the hour report follows only when the rounded count
+    exceeds 1, and the service counts it as a raise of the early report.
+    Spec: [[file:../specs/Breakage-Ingestion-API.md][Breakage-Ingestion-API.md]]
+    § Aggregation and § Rate limits and suppression. Accepted when the
+    tests below pass. Today the aggregator yields one report per key at the
+    hour's end, the service answers every second report for a natural key
+    =duplicate= (first one wins), and the per-installation limits are 40
+    per hour and 200 per day.
+
+*** Deliverables
+    - [ ] =ah-breakage-report=: =HourlyAggregator::record= yields the early report (=occurrences = 1=) from the call that creates a key; closing a window yields an hour report only for keys whose rounded count exceeds 1; the 32-key bound is unchanged.
+    - [ ] The client runtime (=src/client/outbox.rs=, =sender.rs=): the early report waits a random 0 to 5 minutes (injected clock and random source), then goes through the same send queue, spacing, backoff and local log as an hour report; the preview shows both.
+    - [ ] =platform/crates/ah-breakage-ingest=: a primary-key conflict with a larger =occurrences= raises the stored value, adds the difference to the group and daily rows, adds no report or reporter and runs no status rule, and answers =accepted=; any other conflict stays =duplicate=.
+    - [ ] =platform/crates/ah-breakage-ingest/src/limits.rs=: =INSTALLATION_REPORTS_PER_HOUR= 80 and the daily limit 400, with the module table.
+
+*** Verification
+    - test_name: test_bi8_first_event_of_a_new_key_is_reported_early
+      file: crates/ah-breakage-report/tests/client_sender.rs
+      description: On an injected clock and random source, the first event of a new key reaches the loopback fixture as a report with occurrences 1 within 5 minutes; nine more events in the hour send nothing more; ten or more send one hour report at the hour's end with occurrences 10; a second key in the same hour gets its own early report; the 33rd key is counted in overflow and sends nothing.
+      status: pending
+      allowed_mocks: As test_bi5_nothing_is_sent_without_consent.
+    - test_name: test_bi8_hour_report_raises_the_early_report_pg
+      file: platform/crates/ah-breakage-ingest/tests/
+      description: Against real Postgres, an early report (occurrences 1) then an hour report (occurrences 100) for the same natural key leave the group at occurrences 100, reports 1, one reporter, and the daily row at 100; the hour report answers accepted; resending either answers duplicate and changes nothing; a smaller occurrences after the raise answers duplicate.
+      status: pending
+    - test_name: test_bi8_limits_hold_a_full_hour_of_early_and_hour_reports_pg
+      file: platform/crates/ah-breakage-ingest/tests/
+      description: 32 keys each with an early and an hour report (64 requests) from one installation within an hour are all accepted; the 81st request of the hour answers 429 with Retry-After to the end of the hour.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =crates/ah-breakage-report/src/aggregate.rs= (=HourlyAggregator=, =MAX_KEYS_PER_HOUR=), =src/client/outbox.rs=, =src/client/sender.rs=.
+    - =platform/crates/ah-breakage-ingest/src/store.rs= (the accept transaction), =src/limits.rs=.
+
 * References
   - [[file:../specs/Breakage-Ingestion-API.md][specs/Breakage-Ingestion-API.md]]: the specification this plan implements.
   - [[file:2026-10-21-Account-Limits-Dashboard.milestones.org][2026-10-21-Account-Limits-Dashboard.milestones.org]]: the first subsystem, which owns wiring its collectors to the contract.

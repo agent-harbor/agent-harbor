@@ -273,6 +273,7 @@ fn task_request(repo: &Path, agent: AcpLaunchCommand) -> CreateTaskRequest {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -285,11 +286,21 @@ struct RunningServer {
 }
 
 impl RunningServer {
+    /// Start a server over `config`, with a session listener of its own as
+    /// the daemon binds one (`ah daemon`, `BoundServer::with_session_listener`).
+    /// A REST task that names no sandbox runs its agent under the launcher's
+    /// default profile, `local` (`specs/CLI/sandbox.md` § Sandbox Profile
+    /// Selection and Shared Flags), and a sandboxed session holding a
+    /// capability token reaches the daemon only through that listener, so a
+    /// server without one cannot run it.
     async fn start(config: &ServerConfig) -> anyhow::Result<Self> {
-        let deps = DefaultServerDependencies::new(config.clone()).await?;
+        let session_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mut config = config.clone();
+        config.session_listener_addr = Some(session_listener.local_addr()?);
+        let deps = DefaultServerDependencies::new(config).await?;
         let (state, executor) = deps.into_state_with_abort_handles();
         let server = Server::with_state(state.config.clone(), state).await?;
-        let bound = server.bind().await?;
+        let bound = server.bind().await?.with_session_listener(session_listener);
         let base_url = format!("http://{}", bound.local_addr());
         let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let handle = tokio::spawn(async move {

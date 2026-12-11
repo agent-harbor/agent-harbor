@@ -333,6 +333,13 @@ pub struct InternalSession {
     /// reach. Not part of the public `Session`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manager_request: Option<ah_rest_api_contract::ManagerRequest>,
+    /// What completes the session (`CreateTaskRequest::completion_criteria`,
+    /// `specs/Task-Completion-Criteria.md` TCC-AREQ1): stored with the session
+    /// so every turn, every relaunch and a restarted server evaluate the same
+    /// criteria. `None` when the creator declared none. Not part of the public
+    /// `Session`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_criteria: Option<ah_rest_api_contract::CompletionCriteria>,
     /// The cleanup handle of the workspace the executor provisioned for the
     /// session, while the session holds one ([`ProvisionedWorkspaceCleanup`]).
     /// Recorded together with the workspace's mount path before the agent
@@ -341,6 +348,33 @@ pub struct InternalSession {
     /// releases it. Not part of the public `Session`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provisioned_workspace_cleanup: Option<ProvisionedWorkspaceCleanup>,
+    /// Whether this server created the session itself, from a request (a
+    /// task, a session, a branch or sub-session it launches through its
+    /// executor), rather than recording one a launcher started and
+    /// registered. Only such a session takes the server's automatic
+    /// per-event snapshots, and only when its workspace record says
+    /// `continuousSnapshots: on`; every launch that records its own
+    /// workspace takes its continuous snapshots through its own agent's hook
+    /// (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Continuous snapshots
+    /// are opt-in"; [`crate::auto_snapshot::session_snapshot_provider`]).
+    ///
+    /// A fact about the session, not about its workspace record: the agent
+    /// the executor launches rewrites `workspace` when it records its own,
+    /// and this stays. Persisted in the session's runtime configuration
+    /// under [`PERSISTED_CREATED_FROM_REQUEST_KEY`]; a row without it (one a
+    /// launcher registered, or one written before the key existed) reads as
+    /// not created from a request. Not part of the public `Session`.
+    #[serde(default)]
+    pub created_from_request: bool,
+}
+
+impl InternalSession {
+    /// Who created the session, as the server's automatic per-event
+    /// snapshots ask it ([`Self::created_from_request`]).
+    #[must_use]
+    pub fn creator(&self) -> crate::auto_snapshot::SessionCreator {
+        crate::auto_snapshot::SessionCreator::of(self.created_from_request)
+    }
 }
 
 /// The cleanup handle of a workspace the executor provisioned for a session
@@ -550,6 +584,9 @@ struct PersistedSessionRuntimeParts {
     extensions_request: Option<StoredExtensionsRequest>,
     /// The task's Manager settings ([`InternalSession::manager_request`]).
     manager_request: Option<ah_rest_api_contract::ManagerRequest>,
+    /// The session's completion criteria
+    /// ([`InternalSession::completion_criteria`]).
+    completion_criteria: Option<ah_rest_api_contract::CompletionCriteria>,
     /// The provisioned workspace's cleanup handle
     /// ([`InternalSession::provisioned_workspace_cleanup`]).
     provisioned_workspace_cleanup: Option<ProvisionedWorkspaceCleanup>,
@@ -563,7 +600,16 @@ struct PersistedSessionRuntimeParts {
     /// another machine registered ([`PERSISTED_REPORTED_UPGRADE_KEY`]).
     reported_runner_behind: bool,
     reported_agent_upgrade_pending: bool,
+    /// Whether the server created the session from a request
+    /// ([`InternalSession::created_from_request`]).
+    created_from_request: bool,
 }
+
+/// The key the persisted record marks a session this server created from a
+/// request under ([`InternalSession::created_from_request`]): `true`, or
+/// absent. Read leniently: anything but `true` reads as not created from a
+/// request, which takes no automatic per-event snapshots.
+pub const PERSISTED_CREATED_FROM_REQUEST_KEY: &str = "created_from_request";
 
 /// The key the persisted record stores a session's `--description` under
 /// ([`Session::description`]): written by the launcher that registers the
@@ -608,6 +654,11 @@ const PERSISTED_WORKSPACE_CLEANUP_KEY: &str = "provisioned_workspace_cleanup";
 /// session's, and a direct launch's, which the CLI writes on the row it
 /// registers (`specs/Manager-Agent.md` FM-AREQ8).
 pub const PERSISTED_MANAGER_REQUEST_KEY: &str = "manager_request";
+
+/// The key the persisted record stores the session's completion criteria
+/// under ([`InternalSession::completion_criteria`],
+/// `specs/Task-Completion-Criteria.md` TCC-AREQ1).
+pub const PERSISTED_COMPLETION_CRITERIA_KEY: &str = "completion_criteria";
 
 /// A session's LLM provider as the persisted record stores it: its endpoint,
 /// API style, model and placeholder marker, never a configured credential.
@@ -755,10 +806,22 @@ fn persisted_runtime_config_json(internal: &InternalSession) -> String {
                 serde_json::to_value(manager).unwrap_or(serde_json::Value::Null),
             );
         }
+        if let Some(criteria) = internal.completion_criteria.as_ref() {
+            map.insert(
+                PERSISTED_COMPLETION_CRITERIA_KEY.to_string(),
+                serde_json::to_value(criteria).unwrap_or(serde_json::Value::Null),
+            );
+        }
         if let Some(cleanup) = internal.provisioned_workspace_cleanup.as_ref() {
             map.insert(
                 PERSISTED_WORKSPACE_CLEANUP_KEY.to_string(),
                 serde_json::to_value(cleanup).unwrap_or(serde_json::Value::Null),
+            );
+        }
+        if internal.created_from_request {
+            map.insert(
+                PERSISTED_CREATED_FROM_REQUEST_KEY.to_string(),
+                serde_json::Value::Bool(true),
             );
         }
     }
@@ -816,6 +879,20 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
                 })
                 .ok()
         });
+    // Criteria that do not read back (a record written by a newer server) are
+    // logged and read as none: the session then settles as SS-15 settles a
+    // session without criteria, which never publishes `completed` for a
+    // supervised one.
+    let completion_criteria = value
+        .get(PERSISTED_COMPLETION_CRITERIA_KEY)
+        .filter(|criteria| !criteria.is_null())
+        .and_then(|criteria| {
+            serde_json::from_value::<ah_rest_api_contract::CompletionCriteria>(criteria.clone())
+                .map_err(|error| {
+                    tracing::warn!(%error, "stored completion criteria do not read back; ignored");
+                })
+                .ok()
+        });
     // A handle that does not read back is logged, not dropped silently: the
     // workspace it names stays held until an operator removes it.
     let provisioned_workspace_cleanup = value
@@ -865,12 +942,17 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
         allowed_tools,
         extensions_request,
         manager_request,
+        completion_criteria,
         provisioned_workspace_cleanup,
         llm_provider,
         description,
         reported_runner_behind: reported_mark("runner_behind"),
         reported_agent_upgrade_pending: reported_mark("agent_upgrade_pending"),
         withheld,
+        created_from_request: value
+            .get(PERSISTED_CREATED_FROM_REQUEST_KEY)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
     }
 }
 
@@ -1270,6 +1352,43 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
     ) {
     }
 
+    /// Whether `session_id` has an active notification channel
+    /// (`specs/Agent-Notification-Channel.md` ANC-AREQ7,
+    /// `ah_notification_routing::session_has_active_channel`): a message
+    /// for it from another agent or Agent Harbor is then delivered on the
+    /// channel instead of typed. The default has no channel, for stores with
+    /// no notification queue; a store that cannot read its queue answers
+    /// `false` too, so the fallback still delivers.
+    async fn session_has_active_channel(&self, _org_id: &str, _session_id: &str) -> bool {
+        false
+    }
+
+    /// Whether the `session.messaged` pointer a channel delivery published
+    /// reached the agent (a reader that writes into it passed it). `None`
+    /// when this store has no queue or no such pointer.
+    async fn session_message_reached_agent(
+        &self,
+        _operation: &ah_local_db::SessionDeliveryOperation,
+    ) -> Option<bool> {
+        None
+    }
+
+    /// Tell the subscribers of [`Self::subscribe_prompt_status_changes`] that
+    /// a delivered message got further into its agent. The default tells
+    /// nobody.
+    fn notify_prompt_status(&self, _change: PromptStatusChange) {}
+
+    /// The prompt status changes of this server's deliveries as they happen:
+    /// how a session's origin learns that a prompt a hub relayed to it was
+    /// delivered or processed after it answered (`specs/REST-Service/API.md`
+    /// § Send Prompt to Existing Session, "A direct session"). `None` for a
+    /// store with no deliveries.
+    fn subscribe_prompt_status_changes(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<PromptStatusChange>> {
+        None
+    }
+
     async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>>;
     /// Create sessions with an authoritative owning-team sub-scope.
     ///
@@ -1470,6 +1589,13 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
         Ok(())
     }
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()>;
+    /// Whether this server deleted `session_id` and keeps a durable record
+    /// of it (`session_deletions`, a single-user server only): leftover
+    /// material of the session (events, a snapshot record, a re-registration)
+    /// never brings it back. `false` for a store that keeps no such record.
+    fn recorded_deleted(&self, _session_id: &str) -> bool {
+        false
+    }
 
     /// The configured LLM credential kept at rest for `session_id`
     /// ([`crate::session_credentials`]): `Ok(None)` when this store keeps
@@ -1481,6 +1607,39 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
     ) -> Result<Option<zeroize::Zeroizing<String>>, String> {
         Ok(None)
     }
+
+    /// The `vault://` reference to the one-off LLM credential this store
+    /// holds for `session_id` ([`crate::session_credentials::session_credential_reference`]),
+    /// which a supervised launch's capsule records in the value's place
+    /// (Agent Session Supervision §3.1 rule 3); `None` when it holds none, so
+    /// no capsule names an entry that does not exist.
+    async fn session_llm_credential_reference(&self, _session_id: &str) -> Option<String> {
+        None
+    }
+
+    /// Refuse a task creation whose one-off LLM credential this store would
+    /// have to hold and cannot, because the vault is locked (Agent Session
+    /// Supervision §3.1 rule 3). Task creation asks before it writes the task
+    /// row, so a refused creation leaves nothing
+    /// ([`crate::session_credentials::check_one_off_key_can_be_held`]). The
+    /// default, for stores that hold no credential, never refuses.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::session_credentials::VaultLocked`].
+    async fn check_one_off_key_can_be_held(
+        &self,
+        _request: &CreateTaskRequest,
+    ) -> Result<(), crate::session_credentials::VaultLocked> {
+        Ok(())
+    }
+
+    /// `session_id`'s obligation was just committed terminal (SS-2): forget
+    /// the one-off LLM credential this store holds for it (§3.1 rule 3,
+    /// "Deletion"). Called where the daemon commits it (the executor's
+    /// completion gate). The default, for stores that hold none, does
+    /// nothing.
+    async fn forget_session_llm_credential(&self, _session_id: &str) {}
     async fn list_sessions(&self, filters: &FilterQuery) -> anyhow::Result<Vec<Session>>;
     async fn list_sessions_for_tenant(
         &self,
@@ -1955,6 +2114,20 @@ pub trait SessionEventObserver: Send + Sync {
 #[derive(Clone, Default)]
 pub struct SessionEventObservers(Arc<std::sync::RwLock<Vec<Arc<dyn SessionEventObserver>>>>);
 
+/// A delivery operation's message got further into its agent
+/// ([`SessionStore::notify_prompt_status`]): it was delivered, or processed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptStatusChange {
+    pub org_id: String,
+    pub session_id: String,
+    pub operation_id: String,
+    pub prompt_status: ah_local_db::PromptStatus,
+}
+
+/// How many prompt status changes a slow subscriber may fall behind by before
+/// it skips some ([`SessionStore::subscribe_prompt_status_changes`]).
+const PROMPT_STATUS_CHANGES_KEPT: usize = 1024;
+
 impl SessionEventObservers {
     /// Tell `observer` of every later event.
     pub fn add(&self, observer: Arc<dyn SessionEventObserver>) {
@@ -2084,6 +2257,16 @@ impl SessionStore for InMemorySessionStore {
                     agent: agent_config.clone(),
                     runtime: request.runtime.clone(),
                     workspace: WorkspaceInfo {
+                        branch_id: None,
+                        // The request's opt-in to continuous snapshots: it names a provider
+                        // (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Continuous snapshots
+                        // are opt-in").
+                        continuous_snapshots: Some(
+                            crate::auto_snapshot::requested_continuous_snapshots(
+                                request.working_copy_mode.as_deref().unwrap_or("isolated"),
+                            ),
+                        ),
+                        transport: None,
                         // Use working_copy_mode from request, default to "isolated" if not specified
                         snapshot_provider: request
                             .working_copy_mode
@@ -2144,10 +2327,12 @@ impl SessionStore for InMemorySessionStore {
 
                 let status_event = SessionEvent::status(SessionStatus::Queued, now_ms);
                 let internal_session = InternalSession {
+                    created_from_request: true,
                     extensions_request: crate::models::StoredExtensionsRequest::from_task_request(
                         request.extensions.as_ref(),
                     ),
                     manager_request: request.manager.clone(),
+                    completion_criteria: request.completion_criteria.clone(),
                     provisioned_workspace_cleanup: None,
                     session,
                     logs: vec![],
@@ -2380,7 +2565,9 @@ impl SessionStore for InMemorySessionStore {
 
         if auto_snapshot::should_snapshot(&event) {
             if let Some(session) = self.get_session(session_id).await? {
-                match auto_snapshot::create_snapshot(&session.session, &event).await {
+                match auto_snapshot::create_snapshot(&session.session, session.creator(), &event)
+                    .await
+                {
                     Ok(Some(diff_event)) => self.push_event(session_id, diff_event).await?,
                     Ok(None) => {}
                     Err(err) => {
@@ -2838,6 +3025,13 @@ pub struct DatabaseSessionStore {
     /// [`Self::sessions`] write lock, so a delete and a late update cannot
     /// interleave. Cleared when a session with the same id is inserted again.
     deleted_sessions: Arc<tokio::sync::RwLock<HashSet<String>>>,
+    /// The sessions this server deleted and recorded durably
+    /// (`session_deletions`): loaded when a single-user server starts and
+    /// grown by each deletion, so a deleted session stays deleted across
+    /// restarts (no late event is stored for it, and no lookup finds it by
+    /// leftover material). `None` on a server that keeps no such record (a
+    /// multi-tenant one: no hosted login holds authority on the table).
+    recorded_deletions: Option<Arc<std::sync::RwLock<HashSet<String>>>>,
     /// Task identity retained before the corresponding SQL row becomes visible.
     ///
     /// `insert_session` deliberately populates the live cache first. Keeping
@@ -2888,21 +3082,32 @@ pub struct DatabaseSessionStore {
     /// [`Self::with_badge_deployment_mode`]). Single-user by default, the
     /// configuration's default.
     badge_deployment_mode: crate::DeploymentMode,
+    /// The hub replica recorded as the owner of every session this store
+    /// inserts ([`Self::with_owner_node`]); `None` on a single-node server.
+    owner_node: Option<String>,
     /// The repository state fetcher's finalization nudge, bound when the
     /// fetcher starts ([`SessionStore::bind_repository_nudge`]): a session's
     /// end nudges its repositories' remotes. Shared by this store's clones.
     repository_nudge: crate::repository_fetcher::SessionNudgeSlot,
     /// The agent notification channel's class-3 publisher, over the queue the
-    /// recipient's `ah agent monitor` reads, when this server has one
+    /// recipient's `ah agent notifications` reads, when this server has one
     /// ([`Self::with_inbound_message_publisher`]). `None` disables the pointer
     /// events a finalized delivery would publish; nothing else changes.
     inbound_messages: Option<ah_notification_routing::AgentSessionProgress>,
     /// Told of every published event ([`SessionStore::add_event_observer`]);
     /// shared with the stores built over the same runtime state.
     event_observers: SessionEventObservers,
+    /// [`SessionStore::notify_prompt_status`]'s subscribers; shared with the
+    /// stores built over the same runtime state, as the observers are.
+    prompt_status_changes: tokio::sync::broadcast::Sender<PromptStatusChange>,
     /// Federated-Remote-Daemon M2: every lifecycle change this store makes,
     /// for `GET /api/v1/session-lifecycle/events` ([`SessionStore::session_lifecycle`]).
     lifecycle: crate::session_lifecycle::SessionLifecycleJournal,
+    /// The account handoff this process last wrote into each session's
+    /// recording ([`Self::record_account_handoff`]), so an unchanged handoff
+    /// is not written again. Shared with the stores built over the same
+    /// runtime state; an entry goes when its session ends.
+    account_handoffs: ah_rest_api_contract::AccountHandoffWrites,
     /// Test-support seam into the session insert (see [`SessionInsertProbe`]).
     #[cfg(feature = "test-support")]
     insert_probe: Option<Arc<dyn SessionInsertProbe>>,
@@ -2963,7 +3168,113 @@ struct UncommittedSessionCache {
     /// keeps one: the row is created before the insert commits, so a failed
     /// insert removes it (review of milestone M16, finding 8).
     wait_state_pool: Option<sqlx::AnyPool>,
+    /// The vault that holds the session's one-off LLM credential, sealed
+    /// before this insert began ([`DatabaseSessionStore::seal_session_credential`]):
+    /// the entry goes with a row that never commits, so no key outlives a
+    /// session that never existed (Agent Session Supervision §3.1 rule 3).
+    held_credential: Option<crate::session_credentials::SharedSessionCredentials>,
     armed: bool,
+}
+
+/// The one-off credentials a task creation sealed ahead for sessions it has
+/// not created yet (`DatabaseSessionStore::create_sessions_bound` seals every
+/// session's before it creates any). A session's entry is handed over to its
+/// insert's [`UncommittedSessionCache`] once that exists, which then removes
+/// it if the session never commits. The entries still pending when the
+/// creation ends early (an error, or a dropped future) belong to sessions
+/// that will never exist, and are removed: awaited by [`Self::forget_now`],
+/// otherwise when the guard drops, in a blocking task. A removal that fails
+/// is logged without the secret; the start-up sweep removes the entry of a
+/// session that does not exist.
+#[derive(Default)]
+struct SealedAhead {
+    credentials: Option<crate::session_credentials::SharedSessionCredentials>,
+    pending: Vec<String>,
+}
+
+impl SealedAhead {
+    /// `session_id`'s entry was sealed in `credentials`.
+    fn sealed(
+        &mut self,
+        credentials: &crate::session_credentials::SharedSessionCredentials,
+        session_id: &str,
+    ) {
+        self.credentials.get_or_insert_with(|| Arc::clone(credentials));
+        self.pending.push(session_id.to_string());
+    }
+
+    /// `session_id`'s insert now owns its entry.
+    fn handed_over(&mut self, session_id: &str) {
+        self.pending.retain(|pending| pending != session_id);
+    }
+
+    /// Remove every pending entry, and wait for it.
+    async fn forget_now(&mut self) {
+        let Some(forget) = self.take_removal() else {
+            return;
+        };
+        if let Err(error) = tokio::task::spawn_blocking(forget).await {
+            warn!(%error, "removing the LLM credentials of sessions that were not created failed");
+        }
+    }
+
+    /// The removal of the pending entries, leaving none pending.
+    fn take_removal(&mut self) -> Option<impl FnOnce() + Send + 'static> {
+        let credentials = self.credentials.clone()?;
+        if self.pending.is_empty() {
+            return None;
+        }
+        let pending = std::mem::take(&mut self.pending);
+        Some(move || {
+            for session_id in &pending {
+                crate::session_credentials::forget_logged(credentials.as_ref(), session_id);
+            }
+        })
+    }
+}
+
+impl Drop for SealedAhead {
+    fn drop(&mut self) {
+        let Some(forget) = self.take_removal() else {
+            return;
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                drop(runtime.spawn_blocking(forget));
+            }
+            Err(_) => forget(),
+        }
+    }
+}
+
+/// The session supervision ledger of a store's database, read for a held
+/// one-off credential's deletion ([`crate::session_credentials::ObligationLedger`]).
+struct DatabaseObligationLedger {
+    db: Arc<Database>,
+}
+
+#[async_trait::async_trait]
+impl crate::session_credentials::ObligationLedger for DatabaseObligationLedger {
+    async fn standing(
+        &self,
+        session_id: &str,
+    ) -> Result<crate::session_credentials::ObligationStanding, String> {
+        // The obligation is in the session's organization; a session whose
+        // row is gone is looked up in the default one, where it then has no
+        // row either.
+        let org_id = DbSessionStore::tenant_id_for_session(self.db.pool(), session_id)
+            .await
+            .map_err(|error| format!("the session's organization could not be read: {error}"))?;
+        let tenant = DatabaseSessionStore::tenant_context_for_optional_tenant_id(org_id.as_deref())
+            .map_err(|error| format!("{error:#}"))?;
+        let obligation = ah_local_db::SessionObligationStore::for_database(&self.db, &tenant)
+            .get(session_id)
+            .await
+            .map_err(|error| format!("the session's obligation could not be read: {error}"))?;
+        Ok(crate::session_credentials::ObligationStanding::of(
+            obligation.as_ref(),
+        ))
+    }
 }
 
 impl UncommittedSessionCache {
@@ -2982,8 +3293,18 @@ impl UncommittedSessionCache {
             broadcasters: Arc::clone(&store.broadcasters),
             active_sessions: Arc::clone(&store.active_sessions),
             events: Arc::clone(&store.events),
+            held_credential: None,
             armed: true,
         }
+    }
+
+    /// The insert's session has a credential sealed in `credentials`.
+    fn holding_credential(
+        mut self,
+        credentials: Option<crate::session_credentials::SharedSessionCredentials>,
+    ) -> Self {
+        self.held_credential = credentials;
+        self
     }
 
     /// The row committed: the cache entries are the session's own.
@@ -2996,6 +3317,32 @@ impl UncommittedSessionCache {
         self.armed = false;
         self.remove(true).await;
         self.forget_wait_state().await;
+        self.forget_credential().await;
+    }
+
+    /// Remove the credential sealed for the session before its row was
+    /// written: the session does not exist. A failure is logged without the
+    /// secret; the start-up sweep removes the entry of a session that is
+    /// gone ([`DatabaseSessionStore::sweep_session_credentials`]).
+    async fn forget_credential(&self) {
+        let Some(credentials) = self.held_credential.clone() else {
+            return;
+        };
+        let session_id = self.session_id.clone();
+        let removed = tokio::task::spawn_blocking(move || credentials.remove(&session_id)).await;
+        match removed {
+            Ok(Ok(_)) => {}
+            Ok(Err(reason)) => warn!(
+                session_id = %self.session_id,
+                %reason,
+                "the LLM credential of a session whose insert failed could not be removed"
+            ),
+            Err(error) => warn!(
+                session_id = %self.session_id,
+                %error,
+                "removing the LLM credential of a session whose insert failed failed"
+            ),
+        }
     }
 
     /// Remove the wait-state row the insert created before its row
@@ -3053,6 +3400,7 @@ impl Drop for UncommittedSessionCache {
             active_sessions: Arc::clone(&self.active_sessions),
             events: Arc::clone(&self.events),
             wait_state_pool: self.wait_state_pool.take(),
+            held_credential: self.held_credential.take(),
             armed: false,
         };
         runtime.spawn(async move {
@@ -3064,6 +3412,7 @@ impl Drop for UncommittedSessionCache {
                 Ok(false) => {
                     pending.remove(false).await;
                     pending.forget_wait_state().await;
+                    pending.forget_credential().await;
                 }
                 Ok(true) => {}
                 Err(error) => warn!(
@@ -3188,12 +3537,14 @@ impl DatabaseSessionStore {
             event_append_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             delivery_projection_publications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             event_observers: SessionEventObservers::default(),
+            prompt_status_changes: tokio::sync::broadcast::channel(PROMPT_STATUS_CHANGES_KEPT).0,
             lifecycle: Default::default(),
             broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             active_sessions: Arc::new(crate::active_session::ActiveSessions::default()),
             observed_timelines: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             sessions: Arc::new(tokio::sync::RwLock::new(SessionCache::default())),
             deleted_sessions: Arc::new(tokio::sync::RwLock::new(HashSet::new())),
+            recorded_deletions: None,
             session_task_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             session_team_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             remotely_placed_session_ids: Arc::new(tokio::sync::RwLock::new(HashSet::new())),
@@ -3203,9 +3554,11 @@ impl DatabaseSessionStore {
             server_workspace_inspection: true,
             wait_state_hook: Some(crate::wait_state::WaitStateHook::shared()),
             badge_deployment_mode: crate::DeploymentMode::default(),
+            owner_node: None,
             repository_nudge: Default::default(),
             inbound_messages: None,
             session_credentials: None,
+            account_handoffs: ah_rest_api_contract::AccountHandoffWrites::default(),
             #[cfg(feature = "test-support")]
             insert_probe: None,
         };
@@ -3254,12 +3607,14 @@ impl DatabaseSessionStore {
             event_append_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             delivery_projection_publications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             event_observers: SessionEventObservers::default(),
+            prompt_status_changes: tokio::sync::broadcast::channel(PROMPT_STATUS_CHANGES_KEPT).0,
             lifecycle: Default::default(),
             broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             active_sessions: Arc::new(crate::active_session::ActiveSessions::default()),
             observed_timelines: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             sessions: Arc::new(tokio::sync::RwLock::new(SessionCache::default())),
             deleted_sessions: Arc::new(tokio::sync::RwLock::new(HashSet::new())),
+            recorded_deletions: None,
             session_task_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             session_team_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             remotely_placed_session_ids: Arc::new(tokio::sync::RwLock::new(HashSet::new())),
@@ -3269,9 +3624,11 @@ impl DatabaseSessionStore {
             server_workspace_inspection: true,
             wait_state_hook: Some(crate::wait_state::WaitStateHook::shared()),
             badge_deployment_mode: crate::DeploymentMode::default(),
+            owner_node: None,
             repository_nudge: Default::default(),
             inbound_messages: None,
             session_credentials: None,
+            account_handoffs: ah_rest_api_contract::AccountHandoffWrites::default(),
             #[cfg(feature = "test-support")]
             insert_probe: None,
         };
@@ -3297,12 +3654,14 @@ impl DatabaseSessionStore {
             event_append_locks: Arc::clone(&self.event_append_locks),
             delivery_projection_publications: Arc::clone(&self.delivery_projection_publications),
             event_observers: self.event_observers.clone(),
+            prompt_status_changes: self.prompt_status_changes.clone(),
             lifecycle: self.lifecycle.clone(),
             broadcasters: Arc::clone(&self.broadcasters),
             active_sessions: Arc::clone(&self.active_sessions),
             observed_timelines: Arc::clone(&self.observed_timelines),
             sessions: Arc::clone(&self.sessions),
             deleted_sessions: Arc::clone(&self.deleted_sessions),
+            recorded_deletions: self.recorded_deletions.clone(),
             session_task_ids: Arc::clone(&self.session_task_ids),
             session_team_ids: Arc::clone(&self.session_team_ids),
             remotely_placed_session_ids: Arc::clone(&self.remotely_placed_session_ids),
@@ -3312,9 +3671,11 @@ impl DatabaseSessionStore {
             server_workspace_inspection: self.server_workspace_inspection,
             wait_state_hook: self.wait_state_hook.clone(),
             badge_deployment_mode: self.badge_deployment_mode,
+            owner_node: self.owner_node.clone(),
             repository_nudge: self.repository_nudge.clone(),
             inbound_messages: self.inbound_messages.clone(),
             session_credentials: self.session_credentials.clone(),
+            account_handoffs: self.account_handoffs.clone(),
             #[cfg(feature = "test-support")]
             insert_probe: self.insert_probe.clone(),
         }
@@ -3328,19 +3689,34 @@ impl DatabaseSessionStore {
     /// Keep each session's configured LLM credential in `credentials` for the
     /// session's lifetime ([`crate::session_credentials`]).
     ///
-    /// The credential goes at one choke point: the session lifecycle journal
-    /// ([`crate::session_lifecycle::SessionLifecycleJournal::observe`]), which
-    /// records every status this store writes, by any of its paths (a full
-    /// update, a recorder's terminal publication, a refresh from the durable
-    /// row, a deletion). A change to completed, failed or cancelled, or a
-    /// removal, forgets it ([`crate::session_credentials::forget_on_lifecycle_event`]).
+    /// It goes when the session's obligation becomes terminal or the session
+    /// is removed (Agent Session Supervision §3.1 rule 3, "Deletion"), as
+    /// [`crate::session_credentials::credential_has_ended`] decides. Statuses
+    /// and removals are seen at one choke point: the session lifecycle
+    /// journal ([`crate::session_lifecycle::SessionLifecycleJournal::observe`]),
+    /// which records every status this store writes, by any of its paths (a
+    /// full update, a recorder's terminal publication, a refresh from the
+    /// durable row, a deletion), and whose observer reads the session's
+    /// obligation from this store's database before it forgets a `Failed` or
+    /// `Cancelled` session's credential
+    /// ([`crate::session_credentials::forget_on_lifecycle_event`]). A terminal
+    /// commit is reported by its committer
+    /// ([`SessionStore::forget_session_llm_credential`]).
     pub fn with_session_credentials(
         mut self,
         credentials: Option<crate::session_credentials::SharedSessionCredentials>,
     ) -> Self {
         if let Some(credentials) = credentials.clone() {
+            let ledger: crate::session_credentials::SharedObligationLedger =
+                Arc::new(DatabaseObligationLedger {
+                    db: Arc::clone(&self.db),
+                });
             self.lifecycle.observe(std::sync::Arc::new(move |event| {
-                crate::session_credentials::forget_on_lifecycle_event(credentials.as_ref(), event);
+                crate::session_credentials::forget_on_lifecycle_event(
+                    &credentials,
+                    Some(&ledger),
+                    event,
+                );
             }));
         }
         self.session_credentials = credentials;
@@ -3348,12 +3724,18 @@ impl DatabaseSessionStore {
     }
 
     /// Forget the kept credential of every session this store no longer
-    /// needs it for: one that is gone, completed, failed or cancelled. Run when
-    /// the server starts, for what ended while it was down or was written by
+    /// needs it for: one that is gone, or whose obligation and status say it
+    /// has ended ([`crate::session_credentials::credential_has_ended`]); the
+    /// entry of a session whose obligation is open is kept whatever its
+    /// status, and so is one whose obligation cannot be read. Run when the
+    /// server starts, for what ended while it was down or was written by
     /// another process. Returns how many were removed.
     pub async fn sweep_session_credentials(&self) -> usize {
         let Some(credentials) = self.session_credentials.clone() else {
             return 0;
+        };
+        let ledger = DatabaseObligationLedger {
+            db: Arc::clone(&self.db),
         };
         let held = {
             let credentials = credentials.clone();
@@ -3371,11 +3753,19 @@ impl DatabaseSessionStore {
         };
         let mut removed = 0;
         for session_id in held {
+            use crate::session_credentials::ObligationLedger as _;
             let ended = match self.get_session(&session_id).await {
                 Ok(None) => true,
-                Ok(Some(session)) => {
-                    crate::session_credentials::status_ends_the_credential(&session.session.status)
-                }
+                Ok(Some(session)) => match ledger.standing(&session_id).await {
+                    Ok(standing) => crate::session_credentials::credential_has_ended(
+                        &session.session.status,
+                        standing,
+                    ),
+                    Err(reason) => {
+                        warn!(session_id = %session_id, %reason, "could not read a session's obligation to sweep its credential");
+                        false
+                    }
+                },
                 Err(error) => {
                     warn!(session_id = %session_id, %error, "could not read a session to sweep its credential");
                     false
@@ -3388,33 +3778,68 @@ impl DatabaseSessionStore {
         removed
     }
 
-    /// Keep `request`'s configured LLM credential for `session_id`. A store
-    /// that fails is logged, without the secret: the session runs (the key is
-    /// in its in-memory record), and a relaunch after a restart is refused.
-    async fn keep_session_credential(&self, session_id: &str, request: &CreateTaskRequest) {
-        let (Some(credentials), Some(provider)) = (
+    /// Seal `request`'s one-off LLM credential (`llmProvider.apiKey`) in the
+    /// vault as `session_id`'s entry, before anything of the session exists
+    /// (Agent Session Supervision §3.1 rule 3). `Ok(Some(credentials))` when
+    /// it was sealed there: the caller removes the entry if the session never
+    /// commits ([`UncommittedSessionCache::holding_credential`]); `Ok(None)`
+    /// when nothing was sealed and the session may still be created.
+    ///
+    /// - A vault that exists and does not unlock refuses the creation with
+    ///   [`crate::session_credentials::VaultLocked`], whose message asks the
+    ///   owner to unlock it: rule 3 refuses a launch with a one-off key
+    ///   "before anything starts, when the vault is locked". Task creation
+    ///   checks the vault before it writes the task row
+    ///   ([`SessionStore::check_one_off_key_can_be_held`]); this refusal is
+    ///   the one for a vault that locked after that check.
+    /// - No vault on this device, or a vault that unlocked and could not
+    ///   write the entry, is logged without the secret and the session is
+    ///   created without retention (the key is in its in-memory record; a
+    ///   relaunch after a restart is refused, and a supervised launch's
+    ///   capsule records no reference). For no vault that is what the
+    ///   operator decided on 2026-12-10 ("No vault"), less the warning in the
+    ///   task-creation response, whose shape is pending review and which is
+    ///   not built yet. A failed write of an unlocked vault is not covered by
+    ///   rule 3 and is treated the same.
+    ///
+    /// A future dropped while the seal runs leaves the entry of a session that
+    /// never existed; the start-up sweep removes it.
+    async fn seal_session_credential(
+        &self,
+        session_id: &str,
+        request: &CreateTaskRequest,
+    ) -> anyhow::Result<Option<crate::session_credentials::SharedSessionCredentials>> {
+        use crate::session_credentials::StoreFailure;
+        let (Some(credentials), Some(key)) = (
             self.session_credentials.clone(),
-            request.llm_provider.as_ref(),
+            crate::session_credentials::one_off_key(request),
         ) else {
-            return;
+            return Ok(None);
         };
-        if provider.api_key_is_placeholder || provider.api_key.is_empty() {
-            return;
-        }
-        let secret = zeroize::Zeroizing::new(provider.api_key.clone());
+        let secret = zeroize::Zeroizing::new(key.to_string());
         let id = session_id.to_string();
-        let kept =
-            tokio::task::spawn_blocking(move || credentials.store(&id, secret.as_str())).await;
+        let sealing = credentials.clone();
+        let kept = tokio::task::spawn_blocking(move || sealing.store(&id, secret.as_str())).await;
         match kept {
-            Ok(Ok(())) => {}
-            Ok(Err(reason)) => warn!(
-                session_id = %session_id,
-                %reason,
-                "the session's LLM credential is not kept; a relaunch after a server restart \
-                 will be refused"
-            ),
+            Ok(Ok(())) => Ok(Some(credentials)),
+            // Typed, so task creation answers it as the refusal it is
+            // (`423 Locked` over REST) after the vault locked between its
+            // own check and this seal.
+            Ok(Err(StoreFailure::Locked(reason))) => Err(anyhow::Error::new(
+                crate::session_credentials::VaultLocked { reason },
+            )),
+            Ok(Err(failure @ (StoreFailure::NoVault(_) | StoreFailure::Failed(_)))) => {
+                warn!(
+                    session_id = %session_id,
+                    reason = %failure,
+                    "the session's LLM credential is not kept; a relaunch after a server restart \
+                     will be refused"
+                );
+                Ok(None)
+            }
             Err(error) => {
-                warn!(session_id = %session_id, %error, "keeping the session's LLM credential failed")
+                warn!(session_id = %session_id, %error, "keeping the session's LLM credential failed");
+                Ok(None)
             }
         }
     }
@@ -3492,6 +3917,26 @@ impl DatabaseSessionStore {
             .or_else(|| Some(crate::wait_state::UntrustedStreamHook::shared()))
     }
 
+    /// Keep a durable record of deleted sessions (`session_deletions`),
+    /// starting from `recorded` (what the table holds,
+    /// [`ah_local_db::recorded_session_deletions`]): a single-user server
+    /// only, as for the wait state ([`Self::with_wait_state`]). The record
+    /// is never pruned: about 100 bytes a deletion, read whole at start.
+    pub fn with_recorded_deletions(mut self, recorded: HashSet<String>) -> Self {
+        self.recorded_deletions = Some(Arc::new(std::sync::RwLock::new(recorded)));
+        self
+    }
+
+    /// Whether this server deleted `session_id` and recorded it durably.
+    pub fn recorded_deleted(&self, session_id: &str) -> bool {
+        self.recorded_deletions.as_ref().is_some_and(|recorded| {
+            recorded
+                .read()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .contains(session_id)
+        })
+    }
+
     /// Whether this store keeps each session's persisted wait state
     /// (`session_wait_state`, [`crate::wait_state`]). On by default; a
     /// multi-tenant server turns it off until the table's hosted grants are
@@ -3510,13 +3955,32 @@ impl DatabaseSessionStore {
         self
     }
 
+    /// Record `owner_node` as the owning hub replica of every session this
+    /// store inserts (FHA-M8 G1; `ah_local_db::SessionStore::with_owner_node`).
+    pub fn with_owner_node(mut self, owner_node: Option<String>) -> Self {
+        self.owner_node = owner_node;
+        self
+    }
+
+    /// Make this replica the owner of `session_id`, whoever owned it before
+    /// (FHA-M8 G1; `ah_local_db::SessionOwnerStore::take_on`): the replica
+    /// that relaunches a session runs it. Nothing on a single node.
+    pub async fn take_ownership(&self, session_id: &str) -> anyhow::Result<()> {
+        let Some(owner_node) = self.owner_node.as_deref() else {
+            return Ok(());
+        };
+        let mut conn = self.db.pool().acquire().await?;
+        ah_local_db::SessionOwnerStore::take_on(conn.as_mut(), session_id, owner_node).await?;
+        Ok(())
+    }
+
     /// Publish the agent notification channel's class-3 pointer events
     /// (`feedback.responded`, `manager.corrected`) through `publisher` when a
     /// delivery addressed to an agent is finalized
     /// ([`SessionStore::publish_delivered_inbound_message`]).
     ///
     /// The publisher's queue must live in the database the recipients'
-    /// `ah agent monitor` reads — the server's own — which is what
+    /// `ah agent notifications` reads — the server's own — which is what
     /// `ah_notification_routing::inbound_message_publisher` over the server's
     /// notification store gives.
     pub fn with_inbound_message_publisher(
@@ -3568,6 +4032,7 @@ impl DatabaseSessionStore {
             SessionDatabaseAccess::Request => DbSessionStore::for_database(&self.db, tenant),
             SessionDatabaseAccess::BackgroundWorker => DbSessionStore::new(self.db.pool(), tenant),
         }
+        .with_owner_node(self.owner_node.clone())
     }
 
     fn db_task_store<'a>(&'a self, tenant: &'a TenantContext) -> DbTaskStore<'a> {
@@ -3734,6 +4199,7 @@ impl DatabaseSessionStore {
             history_exposed_repositories: Vec::new(),
             priority: session.session.priority,
             origin_front_end: session.session.origin_front_end.clone(),
+            workspace_facts: None,
             governing_data_sources: Vec::new(),
         })
     }
@@ -3782,6 +4248,9 @@ impl DatabaseSessionStore {
         // explicitly, or the common explicit-in-place run would read as
         // `unrecorded`).
         let workspace = persisted.workspace.clone().unwrap_or_else(|| WorkspaceInfo {
+            branch_id: None,
+            continuous_snapshots: None,
+            transport: None,
             snapshot_provider: "in_place".to_string(),
             snapshot_preference: Vec::new(),
             mount_path: record.workspace_path.clone().unwrap_or("/tmp/workspace".to_string()),
@@ -3869,6 +4338,7 @@ impl DatabaseSessionStore {
             content_id: String::new(),
         });
         InternalSession {
+            created_from_request: persisted.created_from_request,
             session: Session {
                 cost: None,
                 id: record.id,
@@ -3934,6 +4404,7 @@ impl DatabaseSessionStore {
             fleet_assignment: None, // Populated by task handler when fleet config is provided
             extensions_request: persisted.extensions_request,
             manager_request: persisted.manager_request,
+            completion_criteria: persisted.completion_criteria,
             provisioned_workspace_cleanup: persisted.provisioned_workspace_cleanup,
         }
     }
@@ -3943,6 +4414,9 @@ impl DatabaseSessionStore {
         persisted: InternalSession,
     ) -> InternalSession {
         cached.output = persisted.output;
+        // A fact of the session the row keeps: a session the cache built
+        // from a request already says so.
+        cached.created_from_request |= persisted.created_from_request;
         cached.session.status = persisted.session.status;
         cached.session.started_at = persisted.session.started_at.or(cached.session.started_at);
         cached.session.ended_at = persisted.session.ended_at;
@@ -3987,6 +4461,9 @@ impl DatabaseSessionStore {
         // enforces (`specs/Manager-Agent.md` FM-AREQ8).
         if persisted.manager_request.is_some() {
             cached.manager_request = persisted.manager_request;
+        }
+        if persisted.completion_criteria.is_some() {
+            cached.completion_criteria = persisted.completion_criteria;
         }
         // The handle is the store's (its own table), never the cache's.
         if persisted.session.handle.is_some() {
@@ -4183,10 +4660,8 @@ impl DatabaseSessionStore {
     pub async fn claim_queued_session(&self, session_id: &str) -> anyhow::Result<bool> {
         let cached = self.sessions.read().await.get(session_id).cloned();
         let tenant = self.tenant_context_for_session_record(session_id, cached.as_ref()).await?;
-        Ok(self
-            .db_session_store(&tenant)
-            .transition_status(session_id, "queued", "provisioning")
-            .await?)
+        // The claiming replica becomes the owner (FHA-M8 G1).
+        Ok(self.db_session_store(&tenant).claim_queued(session_id).await?)
     }
 
     /// `session_id`'s launch parameters as the DATABASE holds them — never the
@@ -4416,6 +4891,66 @@ impl DatabaseSessionStore {
         event
     }
 
+    /// Write the session's account handoff into its recording when it differs
+    /// from the one this process last wrote there (FM2 Spec Changes record
+    /// 20; `specs/Persistent-Agents.md` § Seeding a session, "A seeded
+    /// parent's history exposure"): its account and provider, effective
+    /// allowed providers and accounts, and exposure record, read from the
+    /// session's row, where every writer of the affinity records it. Returns
+    /// whether a handoff was written.
+    ///
+    /// A session whose row holds no account (no associated account,
+    /// unrestricted, no exposure) gets the empty handoff: a recording without
+    /// one can be neither seeded from nor migrated (FM2 Spec Changes record
+    /// 22), so every session's recording carries one from its first refresh.
+    /// A session with no row has nothing to read and gets none. A failure to
+    /// read the row or to append is logged and writes nothing; the next
+    /// refresh tries again.
+    pub async fn record_account_handoff(&self, session_id: &str) -> bool {
+        let cached = self.sessions.read().await.get(session_id).cloned();
+        let Ok(tenant) = self.tenant_context_for_session_record(session_id, cached.as_ref()).await
+        else {
+            return false;
+        };
+        let affinity = match DbSessionStore::for_database(&self.db, &tenant)
+            .account_affinity(session_id)
+            .await
+        {
+            Ok(Some(affinity)) => affinity,
+            Ok(None) => return false,
+            Err(error) => {
+                warn!(
+                    session_id,
+                    "could not read the session's account affinity for its handoff: {error}"
+                );
+                return false;
+            }
+        };
+        // The one rule both writers apply (`ah_rest_api_contract::account_handoff`).
+        let Some((event, handoff)) = self.account_handoffs.changed(
+            session_id,
+            &affinity,
+            u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
+        ) else {
+            return false;
+        };
+        if let Err(error) = self.push_event(session_id, event).await {
+            warn!(
+                session_id,
+                "could not record the session's account handoff: {error:#}"
+            );
+            return false;
+        }
+        self.account_handoffs.written(session_id, handoff);
+        true
+    }
+
+    /// Drop the session's entry in [`Self::account_handoffs`] (its session
+    /// ended).
+    fn forget_account_handoff(&self, session_id: &str) {
+        self.account_handoffs.forget(session_id);
+    }
+
     /// Publish `event`, the `seq`-th event of `session_id` in this store's
     /// order (its per-session `session_events.seq`; the position a history
     /// read serves it at), to the session's topic (HHP-M4). The caller holds
@@ -4450,7 +4985,46 @@ impl DatabaseSessionStore {
             return;
         };
         let size_hint = size_hint.unwrap_or_else(|| encoded_len(event));
+        self.seed_topic_prevented_halts(&topic, session_id, seq).await;
         topic.publish_as(seq as u64, event.clone(), size_hint);
+    }
+
+    /// Seed `topic`'s prevented-halts level (`specs/Prevented-Halts-Metric.md`
+    /// PHM-AREQ1) from the session's events this store holds before `seq`,
+    /// when the topic does not know it: a topic entered mid-session (after an
+    /// eviction or a restart, or by the roster or a follower) learns the
+    /// level of the whole session here, before its next event, so no
+    /// follower reads history for it
+    /// ([`crate::active_session::ActiveSession::seed_prevented_halts`]).
+    ///
+    /// Called under the session's append lock, before the event at `seq` is
+    /// published, so the store's events cache holds exactly the session's
+    /// events before it (its length numbers the appended event). A
+    /// producer-numbered (direct) session's uploads are not in that cache,
+    /// so its topic is never seeded from it.
+    async fn seed_topic_prevented_halts(
+        &self,
+        topic: &crate::active_session::ActiveSession,
+        session_id: &str,
+        seq: usize,
+    ) {
+        if seq <= 1
+            || topic.numbering() == Some(crate::active_session::Numbering::Producer)
+            || topic.knows_prevented_halts()
+        {
+            return;
+        }
+        let halts = {
+            // Folded under the cache's read lock rather than copying the
+            // events out: once per topic entry, and readers are not blocked.
+            let events = self.events.read().await;
+            let Some(before) = events.get(session_id).and_then(|events| events.get(..seq - 1))
+            else {
+                return;
+            };
+            crate::active_session::TopicPreventedHalts::of_history(session_id, before)
+        };
+        topic.seed_prevented_halts(seq as u64, halts);
     }
 
     /// The topic of `session_id`, entered from its cached row if it has none
@@ -4591,6 +5165,19 @@ impl DatabaseSessionStore {
 
         let append_lock = self.event_append_lock(session_id).await;
         let _append_guard = append_lock.lock().await;
+        // A deleted session takes no more events: an agent still flushing
+        // after `DELETE` would otherwise store a new history under the id,
+        // and a server with no recordings directory would find the session
+        // again by it.
+        if self.deleted_sessions.read().await.contains(session_id)
+            || self.recorded_deleted(session_id)
+        {
+            tracing::debug!(
+                session_id = %session_id,
+                "DatabaseSessionStore: dropping an event for a deleted session"
+            );
+            return Ok(false);
+        }
         self.seed_event_cache_for_append(session_id).await?;
 
         // Under the append lock, so two writers of the same terminal status
@@ -4643,6 +5230,7 @@ impl DatabaseSessionStore {
 
         if let (Some(topic), None) = (&topic, anchor) {
             let size_hint = stored_size.unwrap_or_else(|| encoded_len(&event));
+            self.seed_topic_prevented_halts(topic, session_id, seq).await;
             topic.publish_as(seq as u64, event.clone(), size_hint);
         }
 
@@ -5328,6 +5916,8 @@ impl DatabaseSessionStore {
         let priority = creation_priority(self, request).await?;
         let origin_front_end = creation_origin_front_end(self, request).await?;
 
+        // Every session's id, before any of them exists.
+        let mut planned = Vec::new();
         for agent_config in &request.agents {
             for instance in 0..agent_config.count {
                 let session_id = if request.agents.len() == 1 && agent_config.count == 1 {
@@ -5340,6 +5930,40 @@ impl DatabaseSessionStore {
                     let agent_index =
                         request.agents.iter().position(|a| a == agent_config).unwrap();
                     format!("{}-{}-{}", uuid::Uuid::new_v4(), agent_index, instance)
+                };
+                planned.push(session_id);
+            }
+        }
+        // The task's one-off LLM credential, at rest only in the vault
+        // (`crate::session_credentials`), never in a session row: sealed for
+        // EVERY session before ANY of them is in the cache the executor
+        // claims from or in the database. A locked vault (Agent Session
+        // Supervision §3.1 rule 3) then refuses the creation before any
+        // session exists, even when it locked after the first seal; sealed
+        // one session at a time, the sessions before the refused one would
+        // be left created, and perhaps launched.
+        let mut sealed_ahead = SealedAhead::default();
+        let mut held_credentials = Vec::with_capacity(planned.len());
+        for session_id in &planned {
+            match self.seal_session_credential(session_id, request).await {
+                Ok(held) => {
+                    if let Some(credentials) = held.as_ref() {
+                        sealed_ahead.sealed(credentials, session_id);
+                    }
+                    held_credentials.push(held);
+                }
+                Err(error) => {
+                    sealed_ahead.forget_now().await;
+                    return Err(error);
+                }
+            }
+        }
+        let mut planned = planned.into_iter().zip(held_credentials);
+
+        for agent_config in &request.agents {
+            for _ in 0..agent_config.count {
+                let Some((session_id, held_credential)) = planned.next() else {
+                    anyhow::bail!("the sessions planned for the task ran out");
                 };
 
                 let serialized_agent_config = serde_json::to_string(agent_config).map_err(|err| {
@@ -5362,10 +5986,12 @@ impl DatabaseSessionStore {
                     .as_ref()
                     .and_then(|snapshot| starting_point_selection_from_snapshot(snapshot, None));
                 let internal_session = InternalSession {
+                    created_from_request: true,
                     extensions_request: crate::models::StoredExtensionsRequest::from_task_request(
                         request.extensions.as_ref(),
                     ),
                     manager_request: request.manager.clone(),
+                    completion_criteria: request.completion_criteria.clone(),
                     provisioned_workspace_cleanup: None,
                     session: Session {
                         cost: None,
@@ -5380,6 +6006,16 @@ impl DatabaseSessionStore {
                         agent: agent_config.clone(),
                         runtime: request.runtime.clone(),
                         workspace: WorkspaceInfo {
+                            branch_id: None,
+                            // The request's opt-in to continuous snapshots: it names a provider
+                            // (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Continuous snapshots
+                            // are opt-in").
+                            continuous_snapshots: Some(
+                                crate::auto_snapshot::requested_continuous_snapshots(
+                                    request.working_copy_mode.as_deref().unwrap_or("isolated"),
+                                ),
+                            ),
+                            transport: None,
                             // Use working_copy_mode from request, default to "isolated" if not specified
                             snapshot_provider: request
                                 .working_copy_mode
@@ -5450,10 +6086,13 @@ impl DatabaseSessionStore {
                 );
 
                 let runtime_config_json = persisted_runtime_config_json(&internal_session);
-                // Taken back out of the cache if the row below never commits,
-                // as in `insert_session_for_team`.
+                // Taken back out of the cache, and its credential out of the
+                // vault, if the row below never commits, as in
+                // `insert_session_for_team`.
                 let uncommitted =
-                    UncommittedSessionCache::new(self, &session_id, request.org_id.as_deref());
+                    UncommittedSessionCache::new(self, &session_id, request.org_id.as_deref())
+                        .holding_credential(held_credential);
+                sealed_ahead.handed_over(&session_id);
                 // Publish the authoritative nullable team scope before the
                 // cache row. A concurrent team-scoped list can therefore never
                 // observe a team-owned session as an unscoped cache-only row.
@@ -5563,6 +6202,7 @@ impl DatabaseSessionStore {
                         history_exposed_repositories: Vec::new(),
                         priority,
                         origin_front_end: origin_front_end.clone(),
+                        workspace_facts: None,
                         governing_data_sources: Vec::new(),
                     };
                     let task_launch_params = TaskLaunchParamsRecord {
@@ -5609,9 +6249,6 @@ impl DatabaseSessionStore {
                     Some(owning_team.as_ref().map(|team| team.as_str().to_string())),
                 );
                 self.record_session_git(&internal_session.session).await;
-                // The configured LLM credential, at rest only in the vault
-                // (`crate::session_credentials`); never in this row.
-                self.keep_session_credential(&session_id, request).await;
 
                 session_ids.push(session_id.clone());
             }
@@ -5623,6 +6260,10 @@ impl DatabaseSessionStore {
 
 #[async_trait::async_trait]
 impl SessionStore for DatabaseSessionStore {
+    fn recorded_deleted(&self, session_id: &str) -> bool {
+        DatabaseSessionStore::recorded_deleted(self, session_id)
+    }
+
     async fn cached_session_facts(&self, session_id: &str) -> Option<CachedSessionFacts> {
         Some(CachedSessionFacts {
             held: self.sessions.read().await.contains_key(session_id),
@@ -5796,6 +6437,63 @@ impl SessionStore for DatabaseSessionStore {
                 "could not publish the class-3 pointer for a finalized delivery: {error}"
             ),
         }
+    }
+
+    async fn session_has_active_channel(&self, org_id: &str, session_id: &str) -> bool {
+        let Some(publisher) = self.inbound_messages.as_ref() else {
+            return false;
+        };
+        match publisher
+            .session_has_active_channel(org_id, session_id, chrono::Utc::now())
+            .await
+        {
+            Ok(active) => active,
+            Err(error) => {
+                warn!(
+                    component = "ah-rest-server",
+                    operation = "inbound_messages",
+                    %session_id,
+                    "could not read whether the session's notification channel is attached; \
+                     delivering without it: {error}"
+                );
+                false
+            }
+        }
+    }
+
+    fn notify_prompt_status(&self, change: PromptStatusChange) {
+        // No subscriber is the usual case on a server no hub relays to.
+        let _ = self.prompt_status_changes.send(change);
+    }
+
+    fn subscribe_prompt_status_changes(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<PromptStatusChange>> {
+        Some(self.prompt_status_changes.subscribe())
+    }
+
+    async fn session_message_reached_agent(
+        &self,
+        operation: &ah_local_db::SessionDeliveryOperation,
+    ) -> Option<bool> {
+        let publisher = self.inbound_messages.as_ref()?;
+        publisher
+            .session_message_reached_agent(
+                &operation.org_id,
+                &operation.session_id,
+                &operation.operation_id,
+            )
+            .await
+            .inspect_err(|error| {
+                warn!(
+                    component = "ah-rest-server",
+                    operation = "inbound_messages",
+                    delivery_operation_id = %operation.operation_id,
+                    "could not read whether the session.messaged pointer reached the agent: {error}"
+                );
+            })
+            .ok()
+            .flatten()
     }
 
     async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>> {
@@ -6396,6 +7094,68 @@ impl SessionStore for DatabaseSessionStore {
             .map(Some)
     }
 
+    async fn check_one_off_key_can_be_held(
+        &self,
+        request: &CreateTaskRequest,
+    ) -> Result<(), crate::session_credentials::VaultLocked> {
+        match (
+            self.session_credentials.as_ref(),
+            crate::session_credentials::one_off_key(request),
+        ) {
+            (Some(credentials), Some(_)) => {
+                crate::session_credentials::check_one_off_key_can_be_held(credentials).await
+            }
+            _ => Ok(()),
+        }
+    }
+
+    async fn forget_session_llm_credential(&self, session_id: &str) {
+        let Some(credentials) = self.session_credentials.clone() else {
+            return;
+        };
+        let id = session_id.to_string();
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            crate::session_credentials::forget_logged(credentials.as_ref(), &id);
+        })
+        .await
+        {
+            warn!(session_id = %session_id, %error, "removing the session's LLM credential failed");
+        }
+    }
+
+    async fn session_llm_credential_reference(&self, session_id: &str) -> Option<String> {
+        let credentials = self.session_credentials.clone()?;
+        let id = session_id.to_string();
+        // Whether the entry exists, read without unlocking the vault. One
+        // that cannot be told is recorded as none: recovery then reports the
+        // missing credential (§3.1 rule 3) rather than following a reference
+        // that may name nothing.
+        match tokio::task::spawn_blocking(move || credentials.holds(&id)).await {
+            Ok(Ok(true)) => Some(crate::session_credentials::session_credential_reference(
+                session_id,
+            )),
+            Ok(Ok(false)) => None,
+            Ok(Err(reason)) => {
+                warn!(
+                    session_id = %session_id,
+                    %reason,
+                    "could not tell whether the vault holds the session's LLM credential; its \
+                     launch records no reference to it"
+                );
+                None
+            }
+            Err(error) => {
+                warn!(
+                    session_id = %session_id,
+                    %error,
+                    "looking up the session's LLM credential in the vault failed; its launch \
+                     records no reference to it"
+                );
+                None
+            }
+        }
+    }
+
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
         // The last state of a session this store has not cached (a direct
         // session, whose registrations write only its row; any session after
@@ -6414,6 +7174,11 @@ impl SessionStore for DatabaseSessionStore {
                 None
             })
         };
+        // An event appended after this point is dropped (see
+        // `append_and_broadcast_event`); one in flight finishes first, under
+        // the same lock, so it is deleted with the rest.
+        let append_lock = self.event_append_lock(session_id).await;
+        let _append_guard = append_lock.lock().await;
         let removed_session = {
             let mut sessions = self.sessions.write().await;
             self.deleted_sessions.write().await.insert(session_id.to_string());
@@ -6431,11 +7196,35 @@ impl SessionStore for DatabaseSessionStore {
             child_id != session_id && !parent_ids.is_empty()
         });
 
-        let tenant = self
-            .tenant_context_for_session_record(session_id, removed_session.as_ref())
-            .await?;
-        let session_store = self.db_session_store(&tenant);
-        session_store.delete(session_id).await?;
+        let deleted = async {
+            let tenant = self
+                .tenant_context_for_session_record(session_id, removed_session.as_ref())
+                .await?;
+            // Deletes its row and its stored events in one transaction, and
+            // on a server that keeps it, records the deletion durably.
+            if self.recorded_deletions.is_some() {
+                self.db_session_store(&tenant).delete_and_record(session_id).await?;
+            } else {
+                self.db_session_store(&tenant).delete(session_id).await?;
+            }
+            anyhow::Ok(tenant)
+        }
+        .await;
+        let tenant = match deleted {
+            Ok(tenant) => tenant,
+            Err(error) => {
+                // The session is still there: it takes events again, or its
+                // stream would silently stop while it lives on.
+                self.deleted_sessions.write().await.remove(session_id);
+                return Err(error);
+            }
+        };
+        if let Some(recorded) = &self.recorded_deletions {
+            recorded
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .insert(session_id.to_string());
+        }
         if self.wait_state_hook.is_some() {
             if let Err(error) = crate::wait_state::delete(self.db.pool(), session_id).await {
                 warn!(session_id = %session_id, "deleting the wait-state row failed: {error:#}");
@@ -6863,7 +7652,24 @@ impl SessionStore for DatabaseSessionStore {
 
     async fn add_session_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
         let event = self.with_session_account(session_id, event).await;
+        // FM2 Spec Changes record 20: the recording carries the session's
+        // account handoff, written at start and whenever it changes
+        // (`ah_rest_api_contract::AccountHandoffRefresh`).
+        let refresh = ah_rest_api_contract::AccountHandoffRefresh::of(&event);
+        if refresh == ah_rest_api_contract::AccountHandoffRefresh::Before {
+            self.record_account_handoff(session_id).await;
+        }
         self.push_event(session_id, event.clone()).await?;
+        match refresh {
+            ah_rest_api_contract::AccountHandoffRefresh::After => {
+                self.record_account_handoff(session_id).await;
+            }
+            ah_rest_api_contract::AccountHandoffRefresh::Forget => {
+                self.forget_account_handoff(session_id)
+            }
+            ah_rest_api_contract::AccountHandoffRefresh::Before
+            | ah_rest_api_contract::AccountHandoffRefresh::None => {}
+        }
 
         // Spawn auto_snapshot in the background so it doesn't block the socket handler
         // from reading more events. This is critical because snapshot creation can be slow
@@ -6879,7 +7685,13 @@ impl SessionStore for DatabaseSessionStore {
             let event_clone = event.clone();
             if let Some(session) = self.get_session(&session_id).await? {
                 tokio::spawn(async move {
-                    match auto_snapshot::create_snapshot(&session.session, &event_clone).await {
+                    match auto_snapshot::create_snapshot(
+                        &session.session,
+                        session.creator(),
+                        &event_clone,
+                    )
+                    .await
+                    {
                         Ok(_diff_event) => {
                             // Snapshot created successfully. diff_event is not broadcasted
                             // because we can't access the session store from the background task.
@@ -7610,6 +8422,61 @@ mod tests {
         Ok(())
     }
 
+    /// A session the server creates from a request records the request's
+    /// opt-in to continuous snapshots (`on` only when it names a provider in
+    /// `snapshot_provider`; `specs/FS-Snapshots/FS-Snapshots-Overview.md`
+    /// § "Continuous snapshots are opt-in"), and the record survives a reload
+    /// from the database by a store whose cache never held the session, as
+    /// after a restart, together with the fact that the server created it
+    /// (`InternalSession::created_from_request`). The per-event snapshots
+    /// follow the record read back.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_requested_provider_records_continuous_snapshots_that_survive_a_reload()
+    -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        for (mode, expected) in [
+            (Some("zfs"), ContinuousSnapshots::On),
+            (Some("git"), ContinuousSnapshots::On),
+            (Some("in_place"), ContinuousSnapshots::Off),
+            (Some("overlay"), ContinuousSnapshots::Off),
+            (None, ContinuousSnapshots::Off),
+        ] {
+            let mut task = test_request(None);
+            task.working_copy_mode = mode.map(str::to_string);
+            let id = store.create_session(&task).await?.pop().expect("session id");
+            let cached = store.get_session(&id).await?.expect("session");
+            assert_eq!(
+                cached.session.workspace.continuous_snapshots,
+                Some(expected),
+                "{mode:?}"
+            );
+            assert!(
+                cached.created_from_request,
+                "{mode:?}: created from a request"
+            );
+            let reread = DatabaseSessionStore::new(Arc::clone(&db));
+            let read = reread.get_session(&id).await?.expect("session");
+            assert_eq!(
+                read.session.workspace.continuous_snapshots,
+                Some(expected),
+                "{mode:?}: the opt-in is read back from the stored record"
+            );
+            assert!(
+                read.created_from_request,
+                "{mode:?}: that the server created it is read back from the stored record"
+            );
+            assert_eq!(
+                crate::auto_snapshot::session_snapshot_provider(&read.session, read.creator())
+                    .is_some(),
+                expected == ContinuousSnapshots::On,
+                "{mode:?}: per-event snapshots follow the record"
+            );
+        }
+        Ok(())
+    }
+
     /// A task's Extensions request is stored with its session and read back
     /// from the record, and an unreadable one stays unreadable through it.
     #[tokio::test]
@@ -8154,6 +9021,7 @@ mod tests {
             priority: None,
             origin_front_end: None,
             allowed_tools: None,
+            completion_criteria: None,
         }
     }
 
@@ -9991,6 +10859,7 @@ mod tests {
         labels.insert("review.focus".to_string(), "devcontainer".to_string());
 
         let internal = InternalSession {
+            created_from_request: false,
             extensions_request: None,
             manager_request: None,
             provisioned_workspace_cleanup: None,
@@ -10022,6 +10891,9 @@ mod tests {
                     resources: None,
                 },
                 workspace: WorkspaceInfo {
+                    branch_id: None,
+                    continuous_snapshots: None,
+                    transport: None,
                     snapshot_provider: "devcontainer".to_string(),
                     snapshot_preference: Vec::new(),
                     mount_path: "/home/agent/agent-harbor".to_string(),
@@ -10069,6 +10941,7 @@ mod tests {
             observed_timeline: None,
             output: None,
             fleet_assignment: None,
+            completion_criteria: None,
         };
         let launch_params = TaskLaunchParamsRecord {
             id: 0,

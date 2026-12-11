@@ -1,0 +1,46 @@
+#+TITLE: The task page keeps the LLM view's query in the URL parameter llmq, not q as LTV-AREQ7 specifies
+# cspell:ignore llmq
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =webui/app/src/pages/task-details/task-details-page-vm.ts= (the LLM view's URL state)
+  :severity: low
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  webui/app/src/pages/task-details/task-details-page-vm.ts:874 and :1099-1108@455b516656
+  read and write the LLM view's query as =llmq= (=urlParam('llmq')=), with
+  the comment "=q= is the history sidebar's". A URL built from the spec's form,
+  =?view=raw-llm&x=…&q=…=, restores the exchange but not the filter; its =q= goes
+  to the history sidebar.
+
+* Expected
+
+  specs/LLM-Traffic-Visualizer.md:541-542@0abed1535a (LTV-AREQ7): "The view,
+  the exchange and the query are kept in the URL (=?view=raw-llm&x=…&q=…=)."
+  The deviation avoids a real clash with the sidebar's =q=, so the spec should
+  say =llmq=.
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged at 455b516656; re-checked at 455b516656, code
+  read, not run.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a WebUI test under
+  webui/app/src/__tests__ that opens a task page with =?view=raw-llm&q=status:500= and
+  asserts the LLM view is filtered by =status:500=, as LTV-AREQ7 states; today the LLM
+  view is unfiltered and the =q= goes to the history sidebar. Since the record proposes
+  amending the spec to =llmq= instead, the test then encodes =?view=raw-llm&llmq=status:500=
+  and passes today; only the spec text changes. Control: the same page with
+  =llmq=status:500= is filtered today.

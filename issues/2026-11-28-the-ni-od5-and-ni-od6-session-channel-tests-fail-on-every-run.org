@@ -28,3 +28,15 @@
 
   The inbox projects an interrupted session's status as the list and detail
   do, and NI-OD6 passes; or the NI-OD spec says otherwise and the tests follow.
+
+* Additional evidence, 2026-12-09 (=agents= at =dd4bdf3a3be0=, Linux, nixos-ci-bare-002)
+
+  On =agents= =test_ni_od6_a_deleted_session_is_in_no_channel_whatever_its_status= fails
+  intermittently, not on every run. Run alone (=--exact=, one thread, through
+  =scripts/run-test-suite.sh= and the ephemeral Postgres wrapper), ten runs on each side
+  alternating, from fixed binaries: 4 of 10 failed on =dd4bdf3a3be0= and 3 of 10 with the
+  cache-warmth streamed hydration (HF-warmth-stream) applied over it, which changes none of
+  the session channel or delete code. Every failure is the same single entry: "a malformed
+  body must be refused (400) and delete nothing: 400 Bad Request, [\"list (status
+  stopped)\", \"detail (status stopped)\"]". The refusal is right and nothing is deleted,
+  but the session's inbox item is missing from what the test reads back after it.

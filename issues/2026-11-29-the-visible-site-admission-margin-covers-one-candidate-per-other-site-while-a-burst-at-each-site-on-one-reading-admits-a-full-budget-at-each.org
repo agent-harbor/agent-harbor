@@ -110,6 +110,20 @@
   prints line 1390 at this branch). The missing owner itself is
   =2026-11-29-placement-has-each-site-admit-from-its-own-snapshot-with-the-admission-owner-optional-while-od-13-and-od-18-make-the-hub-serialize-every-opening.org=.
 
+  2026-12-06 (spec-review campaign, batch r30d001, deep-think review of
+  the account-selection-policy-s2 cluster at agent-harbor =4afa6f7b5c=):
+  a third review re-found it with another example (two sites, 100 units,
+  candidates of 10: each site admits 7, 140 units against 100), and an
+  independent reader upheld it (design, medium) at =c396eaabe5=, where the
+  paragraph is unchanged:
+
+  #+begin_example
+  $ python3 -c "print(int(0.85*(100-10)//10), 2*int(0.85*(100-10)//10)*10)"
+  7 140
+  #+end_example
+
+  Q-215 handed the point to MRP9 ("over-admission within the margin").
+
 * Related
 
   - [[file:../specs/Account-Selection-Test-Strategy.md][Account-Selection-Test-Strategy.md]] § F12 (SC-SP-11), § W21, SEL-T-625.

@@ -19,8 +19,8 @@ this design and complete all milestones with their associated automated tests.
 
 | Feature            | Supported | Tier Required | Notes                       |
 | ------------------ | --------- | ------------- | --------------------------- |
-| `ExtendedThinking` | Partial   | Plus/Pro      | Model-dependent (o1, o3)    |
-| `DeepResearch`     | Yes       | Plus/Pro      | Via "Research" mode toggle  |
+| `ExtendedThinking` | Yes       | Per account   | Power slider, top step Pro  |
+| `DeepResearch`     | Yes       | Per account   | "+" › Deep research         |
 | `AgentMode`        | Yes       | Plus/Pro      | Autonomous task execution   |
 | `WebSearch`        | Yes       | Free          | "Search" toggle             |
 | `CodeExecution`    | Yes       | Plus/Pro      | Code interpreter            |
@@ -28,10 +28,25 @@ this design and complete all milestones with their associated automated tests.
 | `FileUpload`       | Yes       | Free          | Images, documents           |
 | `VoiceInput`       | Yes       | Free          | Voice mode button           |
 | `Canvas`           | Yes       | Plus/Pro      | Collaborative editing       |
-| `ModelSelection`   | Yes       | Free          | GPT-4o, GPT-4o mini, o1, o3 |
+| `ModelSelection`   | Yes       | Free          | "Select ChatGPT model" menu |
 | `ChatHistory`      | Yes       | Free          | Sidebar with conversations  |
 | `ChatExport`       | Yes       | Free          | Conversation read from page |
 | `ChatSharing`      | Yes       | Free          | Share chat link             |
+
+## Reasoning and Deep Research
+
+Reasoning depth is the "Power" slider in the "Select ChatGPT model" menu, five
+steps whose top step is "Pro" (offered on the Pro, Business and Enterprise
+plans). `set_extended_thinking` maps `Instant` to "Instant", `Think` to "High",
+`XThink` to "Extra High" and `DeepThink` to "Pro"; when the account has no Pro
+step it selects the highest step offered and reports why (`not_offered` by
+plan, else `quota_exhausted`). Deep research is the "+" ("Add files and more")
+menu's "Deep research" item, which a temporary chat does not offer. Which steps
+an account offers is recorded per profile
+(`specs/Agent-Browsers/Agent-Browser-Profiles.md`, "Account capabilities"). The
+observed controls are in
+`electron-app/src/main/browser-automation/adapters/docs/ChatGPT.status.md`,
+"Live UI state".
 
 ## Selectors
 
@@ -134,13 +149,14 @@ fn new_chat_selector(&self) -> Selector {
 ### Feature Selectors
 
 ```rust
-// Model selection
-const MODEL_SELECTOR_BUTTON: &str = "[data-testid=\"model-switcher-dropdown-button\"]";
-const MODEL_OPTION_PREFIX: &str = "[data-testid=\"model-option-\"]";
+// Model and reasoning: the button's text is the current level, e.g. "Extra High"
+const MODEL_SELECTOR_BUTTON: &str = "button[aria-label=\"Select ChatGPT model\"]";
+const POWER_SLIDER: &str = "[data-model-picker-power-slider] [role=\"slider\"]"; // aria-valuenow 0..4
 
 // Mode toggles
 const SEARCH_TOGGLE: &str = "button:has-text(\"Search\")";
-const RESEARCH_TOGGLE: &str = "button:has-text(\"Research\")";
+const ADD_MENU_BUTTON: &str = "button[aria-label=\"Add files and more\"]";
+const DEEP_RESEARCH_ITEM: &str = "[data-mention-section-items] button:has-text(\"Deep research\")";
 const AGENT_TOGGLE: &str = "button:has-text(\"Agent\")";
 const CANVAS_BUTTON: &str = "button:has-text(\"Canvas\")";
 
@@ -175,7 +191,7 @@ const FILE_INPUT: &str = "input[type=\"file\"]";
 3. Check for logged-in indicators (profile button, settings content)
 4. If logged-out indicators found, return `NotAuthenticated` error
 
-**Test**: `test_chatgpt_login_verification`
+**Tests**: `test_chatgpt_login_verification`, `test_chatgpt_login_verification_signed_out`
 
 ```rust
 #[tokio::test]
@@ -184,23 +200,28 @@ async fn test_chatgpt_login_verification() {
     let adapter = ChatGptAdapter::new();
 
     let page = launch_with_profile(&profile_path).await?;
+
+    // `chatgpt-main` is a profile signed in to the service; without it the test
+    // cannot run and fails, it does not pass.
+    let status = adapter.verify_login(&page).await?;
+    assert!(
+        matches!(status, LoginStatus::Authenticated { .. }),
+        "a signed-in profile must verify as authenticated, got {status:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_chatgpt_login_verification_signed_out() {
+    let empty_profile = tempfile::tempdir()?;
+    let adapter = ChatGptAdapter::new();
+
+    let page = launch_with_profile(empty_profile.path()).await?;
     let result = adapter.verify_login(&page).await;
 
-    // Test passes if:
-    // - Returns Ok(LoginStatus::Authenticated { username }) when logged in
-    // - Returns Err(ChatError::NotAuthenticated) when logged out
-    // This test may be skipped in CI if no profile is available
-
-    match result {
-        Ok(status) => {
-            assert!(matches!(status, LoginStatus::Authenticated { .. }));
-            println!("Logged in as: {:?}", status);
-        }
-        Err(ChatError::NotAuthenticated) => {
-            println!("Not authenticated - manual login required");
-        }
-        Err(e) => panic!("Unexpected error: {}", e),
-    }
+    assert!(
+        matches!(result, Err(ChatError::NotAuthenticated)),
+        "a profile with no session must verify as not authenticated, got {result:?}"
+    );
 }
 ```
 
@@ -400,23 +421,20 @@ async fn test_chatgpt_submit_prompt() {
     let adapter = ChatGptAdapter::new();
     let page = launch_authenticated("chatgpt-main").await?;
 
-    // Create new chat
-    let session = adapter.new_chat(&page).await?;
+    // Create new chat; the session holds the page, so the prompt goes through it
+    let mut session = adapter.new_chat(&page).await?;
 
     // Submit a simple prompt
-    let response = adapter.submit_and_wait(
-        &page,
-        "What is 2 + 2? Reply with just the number.",
-        &SubmitOptions::default(),
-    ).await?;
+    let stream = session
+        .submit("What is 2 + 2? Reply with just the number.", &SubmitOptions::default())
+        .await?;
+    let events: Vec<_> = stream.collect().await;
 
-    // Test assertions:
-    // - Returns ChatResponse
-    // - Response contains "4"
-    // - Response is not empty
-
-    assert!(!response.content.is_empty(), "Response should not be empty");
-    assert!(response.content.contains("4"), "Response should contain '4'");
+    assert!(events.iter().any(|e| matches!(e, Ok(ChatStreamEvent::Completed { .. }))));
+    // collect_text: the last TextReplace followed by the TextDeltas after it
+    let answer = collect_text(&events);
+    assert!(!answer.is_empty(), "Response should not be empty");
+    assert!(answer.contains("4"), "Response should contain '4'");
 }
 ```
 
@@ -485,6 +503,7 @@ async fn test_chatgpt_streaming() {
 - [ ] Yields TextDelta events during generation
 - [ ] Yields Completed only for a finished new turn; Stopped or Failed otherwise
 - [ ] Stream can be collected into full response
+- [ ] Passes the [streaming contract suite](ChatInterface-Design.md#testing-strategy)
 
 ---
 
@@ -728,7 +747,15 @@ async fn test_chatgpt_export_chat() {
         .submit("Reply with the word EXPORT-MARKER-1 and nothing else.", &SubmitOptions::default())
         .await?;
     stream.collect::<Vec<_>>().await;
-    let chat_id = session.id.clone().expect("the first submission assigns the chat its id");
+    let chat_id = session
+        .id()
+        .expect("the first submission assigns the chat its id")
+        .to_owned();
+
+    // The session holds the page; export from outside it is refused
+    let held = adapter.export_chat(&page, &chat_id, ExportFormat::Json).await;
+    assert!(matches!(held, Err(ChatError::PageInUse)), "got {held:?}");
+    drop(session);
 
     let exported = adapter.export_chat(&page, &chat_id, ExportFormat::Json).await?;
 

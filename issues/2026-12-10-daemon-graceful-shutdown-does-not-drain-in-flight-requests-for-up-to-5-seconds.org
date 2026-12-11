@@ -1,0 +1,64 @@
+#+TITLE: On SIGTERM/SIGINT or idle expiry the daemon does not drain in-flight RPCs and SSE for up to 5 s: nothing waits for control RPCs, and the REST server is aborted at the rest-stop phase
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-cli/src/daemon/runtime.rs, crates/ah-cli/src/daemon/exec_in_place.rs, crates/ah-rest-server/src/server.rs, specs/Auto-Daemonization.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Auto-Daemonization.md vs ah-cli daemon runtime
+  :END:
+
+* Observed
+  Spec, specs/Auto-Daemonization.md § Graceful shutdown, lines 1253–1258@0abed1535a: "On `SIGTERM` / `SIGINT` (or
+  idle-timeout expiry): 1. Stop accepting new connections. 2. Drain in-flight RPCs / SSE flushes for up to 5
+  seconds". Line 1272 sizes the watchdog deadline on it: "default 15 s (the 5 s drain, the recording uploader's
+  5 s flush, and slack)".
+
+  Code, crates/ah-cli/src/daemon/runtime.rs `run_unified_server_inner`:
+  - signal arm, lines 4807–4813@0abed1535a: `watchdog = Some(ShutdownWatchdog::arm(signal, ...)); daemon_handle.abort();`
+    `daemon_handle` is `ah_server::lifecycle::run_bound_with_handlers_without_idle` (runtime.rs:4458@f358c1fb7f).
+    Its per-connection handlers are detached `tokio::spawn` tasks (crates/ah-server/src/lifecycle.rs:466@f358c1fb7f),
+    so the abort neither cuts an in-flight control RPC nor waits for it. The RPC runs only while the later
+    shutdown phases happen to run, and ends when the process exits.
+  - idle arm, lines 4843–4848: `idled_out = true; daemon_handle.abort();` likewise.
+  - REST: the server runs `BoundServer::serve()` (runtime.rs:3660 → ah-rest-server/src/server.rs:6050–6051,
+    `serve_with_shutdown(shutdown_signal())`), i.e. axum `with_graceful_shutdown` (server.rs:6178), which waits for
+    open connections without a bound. The daemon then aborts it in phase `rest-stop` (runtime.rs:4985–4988,
+    `rest_handle.abort()`), after `fleet-goodbye`, `upstream-shutdown`, `background-workers-stop`,
+    `recording-upload-flush`, `otel-flush`. How long REST requests get is therefore whatever those phases happen to
+    take (near zero when there is nothing to upload), not "up to 5 seconds"; on idle expiry the REST server is
+    never told to shut down gracefully at all.
+  - The only bounded drain of in-flight work, `exec_in_place::drain_in_flight` (exec_in_place.rs:369), is called
+    only from the in-place hand-over arm (runtime.rs:4814–4834).
+  Searched: `rg -n 'drain_in_flight|DRAIN' crates/ah-cli/src/daemon crates/ah-rest-server/src` — no other drain on
+  the signal or idle path.
+
+* Expected
+  Spec § Graceful shutdown step 2: in-flight RPCs and SSE flushes get up to 5 s to finish after the daemon stops
+  accepting, on a signal and on idle expiry.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read: crates/ah-cli/src/daemon/runtime.rs 4690–5012,
+  crates/ah-cli/src/daemon/shutdown.rs 40–300, crates/ah-cli/src/daemon/exec_in_place.rs 360–400,
+  crates/ah-rest-server/src/server.rs 6050–6200.
+
+  Re-checked at f358c1fb7f: still present. The signal arm is at runtime.rs:4855–4861, the idle arm at
+  :4891–4896, the hand-over arm with =drain_in_flight= at :4862–4882 (exec_in_place.rs:419), REST =serve()= at
+  :3694, and the =rest-stop= abort at :5031–5036.
+
+* Suggested direction
+  Either reuse `drain_in_flight` (with a 5 s budget) after `stop_accepting()` on the signal and idle arms before
+  aborting `daemon_handle`, or amend the spec to describe the actual policy (control RPCs neither cut nor awaited; REST given
+  until `rest-stop`) and recompute the 15 s deadline rationale.
+
+* Related
+  milestones/Auto-Daemonization.status.md:120 (B5 "SIGTERM/SIGINT triggers graceful shutdown (≤5s drain)", ticked).
+
+* Confirmation
+  Not yet confirmed. Integration test in crates/ah-cli/tests (beside the B5 `sigterm_triggers_graceful_shutdown`
+  test): start a daemon, open a REST request whose handler takes ~2 s (or a control RPC that blocks ~2 s), send
+  SIGTERM 100 ms later, assert the request completes with a full response (actual expected today: connection reset
+  / truncated body). Second assertion: an SSE subscription receives its final flush before the socket closes.
+  Unix; Windows via console control event.

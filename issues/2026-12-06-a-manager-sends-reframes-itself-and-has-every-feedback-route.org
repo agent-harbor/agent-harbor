@@ -1,0 +1,63 @@
+#+TITLE: A Manager sends reframes itself and has every feedback route
+
+* Issue
+  :PROPERTIES:
+  :status: in-progress
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor manager-act, FM-AREQ55 (specs/Manager-Agent.md § A sub-agent's question, specs/REST-Service/API.md § Feedback)
+  :area: crates/ah-rest-server: handlers/feedback.rs (create_task_feedback), handlers/inbox.rs (item_in_organization), manager_consent.rs (Manager token routes)
+  :END:
+
+* What changed
+
+  The 2026-11-27 approval (ah-manager-questions q2) had the server stamp
+  =reframes= from the inbox item a Manager's event fork was evaluating. That
+  needed a per-turn record of the evaluated item (kept by the scheduler and
+  the Manager's session loop), refusals tied to the end of the evaluation's
+  turn, and a Manager-only allowlist of two feedback routes (create and
+  content upload).
+
+  The operator simplified it on 2026-12-01, approved as spec text on
+  2026-12-02 (FM-AREQ55 simplified: Manager sends reframes, full feedback
+  routes):
+
+  - the Manager sends =reframes= itself; the server checks only that the
+    named item is waiting in the caller's organization's inbox (=400=
+    otherwise);
+  - a Manager's request is raised as its own session; a =sessionId= naming
+    another session is =403= (approved 2026-12-01, whose request a reframed
+    question is);
+  - a Manager token has every feedback route, as any session token has; the
+    rest of the Manager token's route set is unchanged (no terminal, no stop
+    or delete, no secret-bearing read).
+
+  Why: the per-turn binding and the route narrowing caught no real problem,
+  and the state they needed was spread across the scheduler, the session loop
+  and the server, where it could drift and fail a legitimate request.
+
+* Remaining work
+
+  - *An item of another server.* Its session's task lives on its owning
+    server, so a Manager on this server has no task there to create the
+    reframed request on. Reframing it needs the decision to cross the
+    substrate as other decisions do (Manager-Agent.md § The evaluation
+    scheduler, "Sessions on other servers").
+  - *Built (MQ2):* the =reframe= and =pass_on= =ManagerActionKind=s,
+    which every consent boundary allows and which send nothing into the
+    session. The evaluation scheduler records =answered=, =reframed= and
+    =passed_on= on the item (=InboxManagerDisposition=, kept in
+    =manager_item_evaluations.disposition=), and =GET /api/v1/inbox= serves
+    it as =managerDisposition=. A pass-on or a reframe ends the scheduler's
+    work on the wait. A reframe names the request whose =reframes= names the
+    item, and that request's session as the deciding Manager.
+  - *Ownership.* The original item stays listed while its reframed question
+    is open; the scheduler does not skip an owned item, and **Ask the
+    agent's question instead** is not offered.
+  - *The draft step* (=time-to-prepare-draft=, =proposed=) is not built.
+  - *The deciding fork of an answer or a pass-on.* =ManagerLlm::respond=
+    does not report the Manager session that replied, so
+    =forkSessionId= names the scheduler's claimant for those.
+  - *A =400= on =reframes=.* No Manager tool creates feedback requests yet
+    (=ah feedback= has no create, =ah-rest-client= no create call), so
+    nothing reports a =400= on =reframes= as "the item is no longer
+    waiting; nothing to do".

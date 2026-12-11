@@ -110,6 +110,7 @@ impl Launch {
             .args([
                 "agent",
                 "start",
+                "--no-sandbox",
                 "--agent",
                 "claude",
                 "--no-record",

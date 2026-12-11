@@ -515,6 +515,16 @@ impl AgentStatusArgs {
                     String::from_utf8_lossy(&e.approved_by)
                 );
             }
+            SessionEvent::BudgetConstraintExpired(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] BUDGET_CONSTRAINT_EXPIRED ({} {} {})",
+                    timestamp,
+                    String::from_utf8_lossy(&e.scope),
+                    String::from_utf8_lossy(&e.window),
+                    String::from_utf8_lossy(&e.unit)
+                );
+            }
             SessionEvent::ProxyRateLimitAbsorbed(e) => {
                 let timestamp = format_timestamp(e.timestamp);
                 println!(
@@ -668,6 +678,17 @@ impl AgentStatusArgs {
                 let timestamp = format_timestamp(e.timestamp);
                 println!("[{}] AWAITING INPUT KIND: {:?}", timestamp, e.kind);
             }
+            SessionEvent::ProxyRateLimitAbsorbedReason(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] PROXY RATE-LIMIT ABSORBED REASON: {:?}",
+                    timestamp, e.reason
+                );
+            }
+            SessionEvent::SessionResumedKind(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!("[{}] SESSION RESUMED KIND: {:?}", timestamp, e.kind);
+            }
             SessionEvent::SessionActivityObservation(e) => {
                 let timestamp = format_timestamp(e.timestamp);
                 println!(
@@ -758,6 +779,58 @@ impl AgentStatusArgs {
             // A runner's report to its daemon, never stored (Agent Session
             // Supervision §3.3).
             SessionEvent::RunnerReport(_) => {}
+            SessionEvent::ProxyOverloadHold(e) => {
+                println!(
+                    "[{}] PROVIDER_OVERLOAD {}: {} hand-offs, held {} ms",
+                    format_timestamp(e.timestamp / 1000),
+                    String::from_utf8_lossy(&e.phase),
+                    e.handoffs,
+                    e.held_ms
+                );
+            }
+            SessionEvent::OverloadResume(e) => {
+                println!(
+                    "[{}] OVERLOAD_RESUME {}",
+                    format_timestamp(e.timestamp / 1000),
+                    e.summary()
+                );
+            }
+            // The account handoff a migration or a seed reads from the
+            // recording, not a timeline entry this listing prints.
+            SessionEvent::SessionAccountHandoff(_) => {}
+            // A command handed to a person and its return (ICH1 D0); `ts` is
+            // in milliseconds, as `format_timestamp` reads it.
+            SessionEvent::CommandHandedToPerson(e) => {
+                println!(
+                    "[{}] COMMAND_HANDED_TO_PERSON {}: {}",
+                    format_timestamp(e.ts),
+                    String::from_utf8_lossy(&e.command.id),
+                    String::from_utf8_lossy(&e.command.reason)
+                );
+            }
+            // A supervision record (Agent Session Supervision §10.1); its
+            // timestamp is in milliseconds, as `format_timestamp` reads it.
+            SessionEvent::SessionSupervision(e) => {
+                println!(
+                    "[{}] SUPERVISION {} {}",
+                    format_timestamp(e.timestamp),
+                    String::from_utf8_lossy(&e.phase),
+                    String::from_utf8_lossy(&e.subject)
+                );
+            }
+            SessionEvent::CommandReturned(e) => {
+                let outcome = match e.outcome {
+                    ah_rest_api_contract::CommandReturnOutcome::Exited => "exited",
+                    ah_rest_api_contract::CommandReturnOutcome::HandedBack => "handed_back",
+                    ah_rest_api_contract::CommandReturnOutcome::Killed => "killed",
+                };
+                println!(
+                    "[{}] COMMAND_RETURNED {} ({})",
+                    format_timestamp(e.ts),
+                    String::from_utf8_lossy(&e.command_id),
+                    outcome
+                );
+            }
             SessionEvent::AgentSessionReport(e) => {
                 let timestamp = format_timestamp(e.timestamp / 1000);
                 println!(

@@ -22,11 +22,17 @@
  * batching, 502 halving and error tests of that reader moved to the server's
  * provider, `crates/ah-rest-server/tests/plugin_core_forge.rs`.)
  *
+ * PMON-M6: the Git-visible half of the facts comes from the Repository State
+ * Fetcher through `repositories.read` (`repo-state-reader.mjs`), served here
+ * by a recording derived from the same capture
+ * (`fixtures/promotion-monitor/repositories-read-2026-11-04.json`), and only
+ * pull requests from the recorded `core:github`.
+ *
  * Each test writes its observations to its own log file under the system temp
  * directory and prints the path only when it fails.
  */
 
-import { appendFileSync, readFileSync, statSync } from 'node:fs';
+import { appendFileSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -45,8 +51,22 @@ import {
   factsFrom,
 } from '../plugins/promotion-monitor/forge-reader.mjs';
 import { collectRows } from '../plugins/promotion-monitor/index.mjs';
+import {
+  canonicalOf,
+  createRepoStateReader,
+  gitFactsFrom,
+  repoUrl,
+} from '../plugins/promotion-monitor/repo-state-reader.mjs';
 import { type CoreServiceSource, loadCapture, recordedCoreGithub } from '../src/core-services.js';
-import { brokeredForge, referencePluginsDir } from './helpers.js';
+import {
+  DEV_TIP_PLACEHOLDER,
+  RECORDED_REPOSITORY_CALLS,
+  type RepositoriesRecording,
+  brokeredForge,
+  recordedRepositories,
+  referencePluginsDir,
+  repositoriesReadFromCapture,
+} from './helpers.js';
 
 // ---- per-test log file ------------------------------------------------------
 
@@ -521,9 +541,253 @@ describe('promotion-monitor forge reader (forge.provider@1.1)', () => {
     // dedicated `sessions.read` capability, declared explicitly. PMON-M4 (the
     // same message's decision (2)): GitHub is read through forge.provider@1.1,
     // whose provider holds the credential, so no network or secret is declared.
-    expect(manifest.capabilities).toEqual({ sessions: ['read'] });
+    // PMON-M6 (the operator's decisions of 2026-11-26): the Git-visible facts
+    // come from the repository state fetcher through its own explicit grant.
+    expect(manifest.capabilities).toEqual({ sessions: ['read'], repositories: ['read'] });
     expect(manifest.consumes).toEqual([
       { interface: 'forge.provider', version: '1.1', cardinality: 'one' },
     ]);
   });
 });
+
+// ---- the repository state reader (repositories.read, PMON-M6) ----------------
+
+const RECORDING_FILE = join(FIXTURES, 'repositories-read-2026-11-04.json');
+
+/** Each captured repository's capture time, keyed as the capture is (`owner/name`). */
+const CAPTURED_AT = new Map(
+  INDEX.batches.flatMap(b =>
+    b.repos.map(r => [r.includes('/') ? r : `metacraft-labs/${r}`, b.capturedAt] as const),
+  ),
+);
+
+/** A row with its branches in name order. */
+function byName<R extends { branches?: { name: string }[] }>(row: R): R {
+  if (!row.branches) return row;
+  const branches = [...row.branches].sort((a, b) =>
+    a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+  );
+  return { ...row, branches };
+}
+
+/** The forge calls that read Git-visible facts, which the fetcher now answers. */
+const GIT_METHODS = ['getBranches', 'compareRefs', 'listBranches'];
+
+describe('promotion monitor phases from repository state', () => {
+  it('the recorded repositories.read is the capture, field for field', () => {
+    const derived = repositoriesReadFromCapture(CAPTURE, CAPTURED_AT);
+    const recording: RepositoriesRecording = {
+      about:
+        "What repositories.read (protocol 1.8) answers for the promotion monitor's two calls on each repository of the 2026-11-04 capture (captured-2026-11-04/), derived from it by tests/helpers.ts repositoriesReadFromCapture. Written by tests/promotion-monitor-phases.test.ts with BLESS_GOLDENS=1.",
+      capture: 'captured-2026-11-04/index.json',
+      calls: RECORDED_REPOSITORY_CALLS,
+      devTipPlaceholder: DEV_TIP_PLACEHOLDER,
+      repos: derived,
+    };
+    if (process.env['BLESS_GOLDENS'] === '1') {
+      writeFileSync(RECORDING_FILE, `${JSON.stringify(recording, null, 2)}\n`);
+    }
+    expect(readJson(RECORDING_FILE)).toEqual(recording);
+    expect(Object.keys(derived)).toHaveLength(99);
+  });
+
+  it('gives every repository of the recorded campaign the phase PMON-M1 recorded, its Git facts from the fetcher', async () => {
+    const recording: RepositoriesRecording = readJson(RECORDING_FILE);
+    const repositories = recordedRepositories(recording.repos);
+    const broker = brokeredForge(recordedCoreGithub(CAPTURE));
+    const reader = createRepoStateReader({ ...broker, repositories });
+    const seen = new Set<string>();
+    for (const b of INDEX.batches) {
+      const nowMs = Date.parse(b.capturedAt);
+      const before = broker.calls.length;
+      const out = await reader.fetchRepos(b.repos);
+      expect([...out.keys()]).toEqual(b.repos);
+      const forge = broker.calls.slice(before);
+      for (const repo of b.repos) {
+        const row = classify(repo, out.get(repo)!.facts, nowMs);
+        const direct = classify(repo, captured(repo).facts, nowMs);
+        log(`${repo}: ${phaseOrReason(row)} (recorded ${captured(repo).expected.phase})`);
+        expect(phaseOrReason(row), repo).toBe(captured(repo).expected.phase);
+        expect(row.stabilisation ?? null, repo).toBe(captured(repo).expected.stabilisation);
+        expect(row.pr?.number ?? null, repo).toBe(captured(repo).expected.pr);
+        // The same row, field for field, as the GraphQL capture gives (the
+        // fetcher lists branches by name, GitHub in its own order).
+        expect(byName(row), repo).toEqual(byName(direct));
+        seen.add(phaseOrReason(row));
+
+        // Where each half came from: the fetcher answered the Git half of every
+        // repository it has fetched, and the forge only its pull requests.
+        const mine = forge.filter(c => (c.args as any)?.repo?.name === repo).map(c => c.method);
+        const inModel = recording.repos[canonicalOf(repo)]!.query.fetched;
+        if (inModel) {
+          expect(reader.lastRead.fromFetcher, repo).toContain(repo);
+          expect(mine, repo).toEqual(['listPullRequestHeads']);
+        } else {
+          // Not in the tenant's model (not fetched yet): the forge's whole read.
+          expect(reader.lastRead.fromForge, repo).toContain(repo);
+          expect(mine.sort(), repo).toEqual([...GIT_METHODS, 'listPullRequestHeads'].sort());
+        }
+      }
+    }
+    // Anti-vacuity: every phase the capture holds and both unclassified
+    // reasons went through the fetcher's facts, and the fetcher answered
+    // almost all of the campaign.
+    for (const phase of new Set(Object.values(INDEX.expected).map(e => e.phase))) {
+      expect(seen, `no repository in ${phase}`).toContain(phase);
+    }
+    expect(seen).toContain('no-agents-branch');
+    const queried = new Set(repositories.calls.filter(c => c.method === 'query').map(c => c.url));
+    expect(queried.size).toBe(99);
+    expect(repositories.calls.filter(c => c.method === 'compare')).toHaveLength(99);
+    expect([...queried]).toContain(repoUrl('nim-pty'));
+    const forgeGit = broker.calls.filter(c => GIT_METHODS.includes(c.method));
+    expect(forgeGit.map(c => (c.args as any).repo.name).sort()).toEqual([
+      'agent-harbor',
+      'agent-harbor',
+      'agent-harbor',
+    ]);
+  });
+
+  it('falls back to the forge for every repository when repositories.read cannot answer', async () => {
+    const repos = ['codetracer-flame-server', 'io-mon', 'nim-faststreams', 'nim-pty'];
+    for (const code of ['unavailable', 'not-granted', 'shared-tier']) {
+      const broker = brokeredForge(recordedCoreGithub(CAPTURE));
+      let asked = 0;
+      const refuse = async () => {
+        asked++;
+        throw Object.assign(new Error(`refused ${code}`), { code });
+      };
+      const reader = createRepoStateReader({
+        ...broker,
+        repositories: { query: refuse, compare: refuse },
+      });
+      const rows = await collectRows(reader, repos, CAPTURED_AT_MS);
+      for (const r of rows)
+        expect(phaseOrReason(r), `${code} ${r.repo}`).toBe(captured(r.repo).expected.phase);
+      // The first repository told the capability cannot answer: asked once
+      // (its query and comparison), not once per repository.
+      expect(asked, code).toBe(2);
+      expect(reader.lastRead.fallback, code).toMatch(new RegExp(`^${code}:`));
+      expect(
+        broker.calls.filter(c => c.method === 'getBranches'),
+        code,
+      ).toHaveLength(repos.length);
+    }
+    // A host with no ctx.repositories (before protocol 1.8): the forge, as before.
+    const broker = brokeredForge(recordedCoreGithub(CAPTURE));
+    const reader = createRepoStateReader(broker);
+    const rows = await collectRows(reader, repos, CAPTURED_AT_MS);
+    for (const r of rows) expect(phaseOrReason(r), r.repo).toBe(captured(r.repo).expected.phase);
+    expect(broker.calls.filter(c => c.method === 'compareRefs')).toHaveLength(repos.length);
+  });
+
+  it('reads one repository from the forge when the fetcher has not fetched it, failed, or cannot compare agents', async () => {
+    const recording: RepositoriesRecording = readJson(RECORDING_FILE);
+    const repos = ['io-mon', 'nim-faststreams', 'nim-pty', 'nixos-modules'];
+    const edited = structuredClone(recording.repos);
+    // Not fetched yet: no round confirmed it.
+    edited[canonicalOf('io-mon')]!.query.fetched = false;
+    edited[canonicalOf('io-mon')]!.compare.fetched = false;
+    // The mirror does not hold agents.
+    edited[canonicalOf('nixos-modules')]!.compare.remotes[0]!.heads[0] = {
+      head: 'agents',
+      known: false,
+    };
+    const repositories = recordedRepositories(edited);
+    const failing = {
+      ...repositories,
+      query: async (url: string, q: any) => {
+        if (url === repoUrl('nim-pty'))
+          throw Object.assign(new Error('mirror read failed'), { code: 'failed' });
+        return repositories.query(url, q);
+      },
+    };
+    const broker = brokeredForge(recordedCoreGithub(CAPTURE));
+    const reader = createRepoStateReader({ ...broker, repositories: failing });
+    const rows = await collectRows(reader, repos, CAPTURED_AT_MS);
+    for (const r of rows) expect(phaseOrReason(r), r.repo).toBe(captured(r.repo).expected.phase);
+    expect(reader.lastRead.fromFetcher).toEqual(['nim-faststreams']);
+    expect(reader.lastRead.fromForge).toEqual(['io-mon', 'nim-pty', 'nixos-modules']);
+    expect(
+      broker.calls.filter(c => c.method === 'compareRefs').map(c => (c.args as any).repo.name),
+    ).toEqual(['io-mon', 'nim-pty', 'nixos-modules']);
+  });
+
+  it('turns a query and a comparison into the facts the phase model reads', () => {
+    const query = {
+      canonical: 'github.com/o/r',
+      fetched: true,
+      remotes: [
+        { state: 'ok', confirmedAt: '2026-11-01T00:00:00Z', branches: { agents: 'a'.repeat(40) } },
+        {
+          state: 'ok',
+          confirmedAt: '2026-11-04T00:00:00Z',
+          branches: { agents: 'b'.repeat(40), 'agents-to-dev-2026-11-04': 'c'.repeat(40) },
+        },
+      ],
+    };
+    const comparison = {
+      canonical: 'github.com/o/r',
+      fetched: true,
+      remotes: [
+        { baseTip: 'd'.repeat(40), heads: [{ head: 'agents', known: true, ahead: 9, behind: 9 }] },
+        {
+          baseTip: 'e'.repeat(40),
+          heads: [
+            { head: 'agents', known: true, ahead: 3, behind: 1 },
+            { head: 'agents-foo', known: true, ahead: 1, behind: 0 },
+            {
+              head: 'agents-to-dev-2026-11-04',
+              known: true,
+              ahead: 2,
+              behind: 0,
+              committedAt: '2026-11-04T10:00:00Z',
+            },
+          ],
+        },
+      ],
+    };
+    // The remote confirmed last is read; a branch outside the promotion's is ignored.
+    expect(gitFactsFrom(query, comparison)).toEqual({
+      dev: { compare: { aheadBy: 3, behindBy: 1 } },
+      agents: { target: { oid: 'b'.repeat(40) } },
+      a2d: {
+        nodes: [
+          {
+            name: 'agents-to-dev-2026-11-04',
+            target: { oid: 'c'.repeat(40), committedDate: '2026-11-04T10:00:00Z' },
+            toDev: { behindBy: 2 },
+          },
+        ],
+      },
+    });
+    // No dev: no comparison; no agents: none either.
+    const noDev = structuredClone(comparison);
+    delete (noDev.remotes[1] as any).baseTip;
+    expect(gitFactsFrom(query, noDev)!.dev).toBeNull();
+    const noAgents = structuredClone(comparison);
+    noAgents.remotes[1]!.heads = [];
+    expect(gitFactsFrom(query, noAgents)).toMatchObject({ dev: { compare: null }, agents: null });
+    expect(
+      classify('r', { ...gitFactsFrom(query, noAgents), prs: { nodes: [] } }, 0),
+    ).toMatchObject({
+      unclassified: 'no-agents-branch',
+    });
+    // Not established: not fetched, no confirmed remote, a truncated
+    // comparison, remotes that do not line up.
+    expect(gitFactsFrom({ ...query, fetched: false }, comparison)).toBeNull();
+    expect(
+      gitFactsFrom(
+        { ...query, remotes: query.remotes.map(r => ({ ...r, confirmedAt: undefined })) },
+        comparison,
+      ),
+    ).toBeNull();
+    const truncated = structuredClone(comparison);
+    (truncated.remotes[1] as any).truncated = true;
+    expect(gitFactsFrom(query, truncated)).toBeNull();
+    expect(gitFactsFrom(query, { ...comparison, remotes: comparison.remotes.slice(1) })).toBeNull();
+  });
+});
+
+/** The last batch's capture time (the live tests' clock), the clock of the reads above. */
+const CAPTURED_AT_MS = Date.parse(INDEX.batches.at(-1)!.capturedAt);

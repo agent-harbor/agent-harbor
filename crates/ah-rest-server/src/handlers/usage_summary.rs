@@ -265,7 +265,7 @@ pub(crate) async fn attach_list_costs(
             continue;
         };
         let history = if access.has_row {
-            load_session_events_with_ahr(state, &id).await.events
+            load_session_events_with_ahr(state, &id, "usage_list_costs").await.events
         } else {
             Vec::new()
         };
@@ -298,7 +298,7 @@ pub async fn get_usage_summary(
 ) -> ServerResult<Json<SessionUsageSummary>> {
     let access = authorize(&state, &tenant_ctx, &session_id, &query, &extensions).await?;
     let history = if access.has_row {
-        load_session_events_with_ahr(&state, &session_id).await.events
+        load_session_events_with_ahr(&state, &session_id, "usage_summary").await.events
     } else {
         Vec::new()
     };

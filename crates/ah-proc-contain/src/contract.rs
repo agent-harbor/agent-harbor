@@ -14,7 +14,9 @@
 //! [`ContractHost`]: how to start a tree whose members report themselves, how
 //! to read a process's birth identity, and how to force a PID to be reused.
 //! The Linux host is [`linux::LinuxHost`]; the macOS and Windows hosts are
-//! those milestones' work.
+//! those milestones' work. An execution in a VM or container is fenced
+//! through the substrate's control plane instead; [`substrate`] holds its
+//! cases, reported in the same [`ContractReport`].
 //!
 //! The suite starts only its own processes, and every process it signals
 //! itself is a [`Child`] it spawned; everything else is signalled by the
@@ -515,3 +517,4 @@ impl Drop for TestLog {
 
 #[cfg(target_os = "linux")]
 pub mod linux;
+pub mod substrate;

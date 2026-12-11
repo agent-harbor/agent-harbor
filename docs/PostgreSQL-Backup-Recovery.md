@@ -33,9 +33,9 @@ Agent Harbor uses PostgreSQL for persistent storage with a multi-tenant architec
 ### Key Features
 
 - **Full Database Backups**: SQL exports of all data (`pg_dump`)
-- **Base Backups**: Physical copies of the cluster (`pg_basebackup`) that archived WAL is replayed onto
+- **Base Backups**: Physical copies of the cluster (`pg_basebackup`) that archived WAL is replayed onto (☐ not built, see [BACKUP-SETUP.md → Base Backups and WAL](../deploy/postgres/BACKUP-SETUP.md#base-backups-and-wal))
 - **Tenant-Scoped Backups**: Isolated backups of individual tenant data
-- **Point-in-Time Recovery (PITR)**: Restore to any point in time using WAL archives
+- **Point-in-Time Recovery (PITR)**: Restore to any point in time using WAL archives (☐ not built, as base backups)
 - **Compression**: zstd or gzip compression to reduce storage costs
 - **Encryption**: GPG encryption for sensitive data
 - **Cloud Storage**: S3 or rclone integration for offsite storage
@@ -167,26 +167,6 @@ aws s3 mb s3://agent-harbor-backups
 aws s3api put-bucket-versioning \
     --bucket agent-harbor-backups \
     --versioning-configuration Status=Enabled
-
-# Set lifecycle policy for automatic cleanup
-cat > /tmp/lifecycle.json <<EOF
-{
-  "Rules": [
-    {
-      "Id": "DeleteOldBackups",
-      "Status": "Enabled",
-      "Prefix": "",
-      "Expiration": {
-        "Days": 30
-      }
-    }
-  ]
-}
-EOF
-
-aws s3api put-bucket-lifecycle-configuration \
-    --bucket agent-harbor-backups \
-    --lifecycle-configuration file:///tmp/lifecycle.json
 ```
 
 **Alternative: MinIO (S3-compatible):**
@@ -198,9 +178,14 @@ mc alias set myminio https://minio.example.com ACCESS_KEY SECRET_KEY
 # Create bucket
 mc mb myminio/agent-harbor-backups
 
-# Set lifecycle
-mc ilm add --expiry-days 30 myminio/agent-harbor-backups
+# Expire SQL dumps only (see below)
+mc ilm rule add --prefix dumps/ --expire-days 30 myminio/agent-harbor-backups
 ```
+
+The lifecycle rule, the bucket's prefixes and what may expire by age are
+defined in [`deploy/postgres/BACKUP-SETUP.md`](../deploy/postgres/BACKUP-SETUP.md)
+§ "Base Backups and WAL": only `dumps/` expires by age; base backups and WAL are
+retained by chain.
 
 ### Encryption Setup (Optional)
 
@@ -260,7 +245,7 @@ export PGUSER="backup_user"
 export PGPASSWORD="secure_password"
 
 # For S3 upload
-export AWS_S3_BUCKET="s3://agent-harbor-backups"
+export AWS_S3_BUCKET="s3://agent-harbor-backups/dumps"
 export AWS_PROFILE="production"  # Optional
 
 # For encryption
@@ -508,6 +493,8 @@ This requires careful manual intervention and is not recommended.
 
 ### Point-in-Time Recovery (PITR)
 
+☐ Not built: the base backup it starts from is not built ([BACKUP-SETUP.md → Base Backups and WAL](../deploy/postgres/BACKUP-SETUP.md#base-backups-and-wal)).
+
 Restore database to a specific point in time using WAL archives.
 
 **Important**: PITR requires WAL archiving and a physical base backup taken before the target time ([BACKUP-SETUP.md → Base Backups and WAL](../deploy/postgres/BACKUP-SETUP.md#base-backups-and-wal)). A SQL dump cannot be the base for WAL replay.
@@ -698,7 +685,7 @@ kubectl create secret generic postgres-backup-credentials \
 kubectl create secret generic aws-credentials \
     --from-literal=AWS_ACCESS_KEY_ID=your_access_key \
     --from-literal=AWS_SECRET_ACCESS_KEY=your_secret_key \
-    --from-literal=AWS_S3_BUCKET=s3://agent-harbor-backups \
+    --from-literal=AWS_S3_BUCKET=s3://agent-harbor-backups/dumps \
     -n agent-harbor
 
 # Optional: GPG encryption
@@ -757,12 +744,15 @@ kubectl get jobs -n agent-harbor --field-selector status.successful=0
 
 ```
 s3://agent-harbor-backups/
-├── 2026-02-08/
-│   ├── agent_harbor_full_20260208_020000.sql.zst
-│   └── agent_harbor_full_20260208_020000.sql.zst.metadata.json
-├── 2026-02-09/
-│   ├── agent_harbor_full_20260209_020000.sql.zst
-│   └── agent_harbor_full_20260209_020000.sql.zst.metadata.json
+├── dumps/
+│   ├── 2026-02-08/
+│   │   ├── agent_harbor_full_20260208_020000.sql.zst
+│   │   └── agent_harbor_full_20260208_020000.sql.zst.metadata.json
+│   └── 2026-02-09/
+│       ├── agent_harbor_full_20260209_020000.sql.zst
+│       └── agent_harbor_full_20260209_020000.sql.zst.metadata.json
+├── base/
+│   └── ...
 └── wal_archive/
     ├── 000000010000000000000001
     ├── 000000010000000000000002
@@ -786,8 +776,8 @@ The backup script automatically cleans up old backups based on `--retention-days
 # Delete local backups older than 30 days
 find /var/backups/postgres -name "*.sql*" -mtime +30 -delete
 
-# Delete S3 backups older than 30 days
-aws s3 ls s3://agent-harbor-backups/ --recursive | \
+# Delete S3 SQL dumps older than 30 days (never base/ or wal_archive/)
+aws s3 ls s3://agent-harbor-backups/dumps/ --recursive | \
     while read -r line; do
         date=$(echo "$line" | awk '{print $1}')
         file=$(echo "$line" | awk '{print $4}')

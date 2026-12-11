@@ -1164,7 +1164,7 @@ Audit retention, encryption, export, and redaction follow
 
 A turn the proxy answers itself has no provider-original item, and its audit
 record says so rather than leaving the field absent. The one such turn today is
-the first-response `ah agent monitor` bootstrap
+the first-response `ah agent notifications` bootstrap
 ([Agent-Notification-Channel.md](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)).
 It is recorded **before** delivery, in an append-only JSONL ledger, as an
 `agent-harbor.synthesized-turn.v1` record carrying:
@@ -1253,7 +1253,7 @@ warm call carries what a forwarded request would.
   or names another conversation, is forwarded as usual.
 - **How entries arrive.** The Manager host delivers each entry to the
   baseline as a user turn: as a prompt to the resumed baseline, or as an
-  `ah agent monitor` notification where the baseline runs Claude Code's
+  `ah agent notifications` notification where the baseline runs Claude Code's
   `Monitor` stream tool (2.1.140–2.1.332), started by the first-response
   monitor bootstrap
   ([Agent-Notification-Channel.md](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)).
@@ -1284,9 +1284,17 @@ warm call carries what a forwarded request would.
   never from a counter, so a retried request gets the answer it got before
   (`llm_api_proxy::manager_seed`):
   - a turn whose last message answers step _k_'s calls gets step _k+1_, and
-    after the last step the **hand-off** turn; the first main-loop turn (one
-    that offers tools) gets step 1, and a request offering no tools (a quota
-    probe, a title request) gets the fixed reply. A step is one assistant
+    after the last step the **hand-off** turn; the first main-loop turn gets
+    step 1, and any other request offering no tools (a quota probe, a title
+    request) gets the fixed reply. The first main-loop turn is one that
+    offers tools, or one whose user turn holds the launcher's start prompt
+    (`SEED_START_PROMPT`) as a text block of its own; a title request quotes
+    the prompt inside its own text, so it stays a side request. A first
+    main-loop turn that offers no tools fails at step 1 as `tool_not_offered`
+    ("The request offered no tools."), never answered with the fixed reply,
+    so a misread of the request's tools ends in a recorded failure, not a
+    baseline that exits without a hand-off. _Approved 2026-12-05 by ZK (FM20
+    follow-up 4: a tool-less first seed turn fails visibly)._ A step is one assistant
     turn: its text, then its calls as `tool_use` blocks with positional ids
     (`toolu_ahseed_<step>_<call>`), `stop_reason: tool_use`, zero usage and
     a `msg_agentharbor_seed_` id, marked
@@ -1309,7 +1317,13 @@ warm call carries what a forwarded request would.
     `400` (which Claude Code does not retry), so a session that believes something false is never fed or forked.
     Whether the seed was handed off or failed is kept per baseline in the
     spec's `state_dir`, so a restarted proxy answers as before; a kept state
-    it cannot read counts as failed;
+    it cannot read counts as failed. A fork's stage (role `fork`, naming the
+    same baseline and `state_dir`) reads that kept state too, and while it
+    says the seed failed it refuses every Messages request of the fork with
+    `400`, whatever launched the fork, so no fork of a failed baseline
+    reaches the model; the server refuses to adopt such a baseline
+    ([REST-Service/API.md → Adopt a Seeded Baseline](REST-Service/API.md#adopt-a-seeded-baseline)).
+    _Approved 2026-12-06 by ZK (FM20 Follow-ups 3)._
   - each answered step, the hand-off and a failure are one ledger record:
     `manager_seed_turn` (the step, its tools and ids), `manager_seed_handoff`,
     `manager_seed_failed` (the step, call, tool, reason and at most 512 bytes
@@ -1323,6 +1337,15 @@ warm call carries what a forwarded request would.
     `e2e_claude_code_seed_reads_current_bytes_and_hands_off`): a scripted Read
     holds bytes written just before the launch, the fork's first upstream Edit
     of that file applies, and a seed whose Read fails is refused afterwards.
+    Shown in fleet mode too (`crates/ah-cli/tests/remote_llm_proxy_e2e.rs`,
+    `e2e_fleet_proxy_plays_the_seed_for_the_real_claude_code`): through the
+    real fleet proxy, server and device relay, the capture session's ledger
+    holds the seed's records, no request of S reaches the provider, a fork's
+    turns carry the seeded history, and a failed seed's next launch is refused
+    even when its spec carries no script. The tools a request offers include
+    those Claude Code adds or withdraws mid-conversation (system-role
+    `tool_addition` and `tool_removal` blocks, under its
+    `mid-conversation-tool-changes` and `inline-tools` betas).
 - **Wires.** Production reads Anthropic Messages only, the wire of Claude Code,
   the one agent this mechanism is decided for. The OpenAI Responses rule the
   measurement build used for Codex (the last `input` item that is a user

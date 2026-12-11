@@ -1,0 +1,68 @@
+#+TITLE: status-bar.md still describes fixed defects as current and uses STAT-29 twice
+# cspell:ignore keycap
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =specs/Design-System/WebUI/status-bar.md= (spec text); checked against =webui/app/src/components/layout/Footer.tsx=, =status-bar-shortcuts.tsx=, =webui/shared/src/components/common/InputRequiredIndicator.tsx=, =webui/app/src/components/common/InboxNavigation.tsx=, =webui/app/src/app.css=
+  :spec: =specs/Design-System/WebUI/status-bar.md= STAT-7, STAT-9, STAT-10, STAT-17, STAT-19, STAT-28, STAT-29
+  :kind: stale
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  Each item can be corrected and ticked off on its own. All lines @70a2eb2cae.
+
+  - [ ] *STAT-7* (=status-bar.md:88-89=): "the current label colour =--text-muted= #475c85 is
+    *2.59:1* on the bar". Dark =--text-muted= is now =#8190b5= (=webui/app/src/app.css:270=), and
+    the hint label is =text-secondary= (=webui/app/src/components/layout/status-bar-shortcuts.tsx:142=).
+  - [ ] *STAT-9* (=:113-114=): "today 10 px in the compact bar and 8 px in the large bell". The
+    count is =text-[11px]= in both (=webui/shared/src/components/common/InputRequiredIndicator.tsx:101=).
+  - [ ] *STAT-10* (=:118-120=): "today =text-amber-400=/=text-cyan-400= are hard-coded". The bell uses
+    =text-status-waiting= and =text-brand= with their fills (=InputRequiredIndicator.tsx:49-53=,
+    =:78-79=). The missing second cue is still true (filed separately).
+  - [ ] *STAT-17* (=:155=): "today =text-amber-400=". The degraded line is =text-status-waiting-text=
+    (=webui/app/src/components/common/InboxNavigation.tsx:339=).
+  - [ ] *STAT-19* (=:168-170=): "Today it is fixed at =left-2 bottom-9= rather than anchored to its
+    trigger". The panel is placed by =anchoredPopupStyle(helpPosition())=
+    (=webui/app/src/components/layout/Footer.tsx:528=).
+  - [ ] *STAT-29, § 4* (=:236-238=): "(the whole footer is =font-mono= today — labels should be the UI
+    sans …)". Each group sets =font-sans= (=Footer.tsx:461-497=) and the hint label =font-manrope=
+    (=status-bar-shortcuts.tsx:142=), so the labels read in the sans. The footer root still carries
+    =font-mono= (=Footer.tsx:439=); it is overridden everywhere a label is, and could go too.
+  - [ ] *Duplicate ID.* =STAT-29= names two requirements: "On a phone" in § 3 (=:225=) and the
+    typography rule in § 4 (=:236=). STAT-28 (=:224=) cites "STAT-29" for the coarse-pointer
+    height, which only the first one is. One of them needs a new ID (for example STAT-42).
+
+  Severity: low. Spec text; reviewers fail the bar for defects it no longer
+  has, and one ID names two requirements.
+
+* Expected
+
+  The brief states only what must hold; past failures are dropped or dated. Every requirement has
+  one ID, so a review finding or a test can cite it without ambiguity.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =grep -rn -E 'text-amber-400|text-cyan-400|left-2 bottom-9' webui/app/src webui/shared/src=
+    (outside tests and stories) finds nothing.
+  - =grep -n '\*\*STAT-29' specs/Design-System/WebUI/status-bar.md= prints two lines (225, 236).
+  - Inferred from source, not measured.
+
+* Related
+
+  - =issues/2026-12-10-the-bell-shows-blocked-and-feedback-only-items-by-colour-alone.org=
+  - =issues/2026-12-10-status-bar-md-keycap-rules-contradict-top-bar-md-and-the-webui-brief.org=
+
+* Confirmation
+
+  Not yet confirmed. No program run can demonstrate this: it is documentation
+  text the code has moved past. It is confirmed by an independent reader
+  re-checking the quotes in * Observed against the cited code at the current
+  tip, and closed by the edit to the document.

@@ -1,0 +1,52 @@
+#+TITLE: =ah repo scan= stops at depth 3 by default and uses a different default exclusion list than the spec
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/repo.rs= (=scan_repositories=), =crates/ah-config-types/src/repositories.rs= (=default_max_depth=, =default_exclude_patterns=)
+  :spec: =specs/CLI/repo.md= § "ah repo scan", lines 51-53 and 63 @0abed1535a
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =scan_repositories= (=crates/ah-cli/src/repo.rs:880-979@0abed1535a=)
+  uses =args.max_depth.unwrap_or(local_config.max_depth)=; the config
+  default is =3= (=crates/ah-config-types/src/repositories.rs:435-437=), so
+  a scan without =--max-depth= does not find a repository deeper than three
+  levels below =--path=. The default exclusions are =node_modules=,
+  =target=, =build=, =dist=, =.git=, =.hg=, =.bzr=
+  (=repositories.rs:439-449=): =vendor= and =.cache= are not excluded.
+  =--path= is optional and falls back to the configured scan paths or
+  =~/code= and =~/projects= (=repo.rs:888-897=).
+
+* Expected
+
+  =specs/CLI/repo.md:51-53@0abed1535a=: "=--path <PATH>= Directory path to
+  scan (required)", "=--max-depth <N>= Maximum directory depth to scan
+  (default: no limit)"; line 63: "Default exclusions: =node_modules=,
+  =.git=, =target=, =build=, =dist=, =vendor=, =.cache=".
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading of =scan_repositories=, =LocalProviderConfig::default=
+  and =LocalProvider::scan_directory= (=crates/ah-repo-providers/src/local.rs:258-264=).
+
+* Related
+
+  Either the spec's defaults or the config defaults should change; the
+  config doc comment says "Default: 3".
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Create =root/a/b/c/repo= (a git repository four levels down); run
+  =ah repo scan --path root=; the repository is not found. With
+  =--max-depth 0= it is.

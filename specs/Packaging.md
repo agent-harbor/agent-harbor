@@ -1,6 +1,6 @@
 # Agent Harbor Packaging
 
-<!-- cspell:words LASTEXITCODE lsregister msiexec NAVIMATICS WDAC accesspointd dearmored espeak followerd GGML ggml gpasswd gpgcheck HKLM Intune Kokoro lessac libclang libonnxruntime onnxruntime phonemize postupgrade preremove preun preupgrade SLES soname Zorin pullable NSPR ALSA Pango Xcomposite Xdamage Xext Xfixes Xrandr alsa MSIRESTARTMANAGERCONTROL UPGRADINGPRODUCTCODE osslsigncode csops tzdata Rekor libcudart libcublas libcublasLt libnvblas cccl libnvjpeg ctranslate cuSPARSELt cuobjdump nvdisasm ptxas NVTX NCCL torchvision -->
+<!-- cspell:words abuild LASTEXITCODE lsregister msiexec NAVIMATICS WDAC accesspointd dearmored espeak followerd GGML ggml gpasswd gpgcheck gpgkey HKLM Intune Kokoro lessac libclang libonnxruntime onnxruntime phonemize postupgrade preremove preun preupgrade SLES soname Zorin pullable NSPR ALSA Pango Xcomposite Xdamage Xext Xfixes Xrandr alsa MSIRESTARTMANAGERCONTROL UPGRADINGPRODUCTCODE osslsigncode csops tzdata Rekor libcudart libcublas libcublasLt libnvblas cccl libnvjpeg ctranslate cuSPARSELt cuobjdump nvdisasm ptxas NVTX NCCL torchvision rpmsign addsign rpmkeys EPEL optdepend optdepends noarch preinst autoremoved -->
 
 ## Overview
 
@@ -37,6 +37,10 @@ Electron 44 version, and the decision of 2026-11-24 that a `fleet-sign/<sha>`
 tag also starts the signing workflow; it amends PKG-AREQ5 and PKG-AREQ7. PKG-AREQ10 records the
 operator's decisions of 2026-11-20 and 2026-11-21 that Agent Harbor is one
 package, carrying the CLI core and the Electron app, on every platform.
+PKG-AREQ11 records that the app runs its Node.js programs on `ah-node`, the gated
+entry point of Agent Harbor's own Electron (operator, 2026-12-06 for macOS, 2026-12-07
+for Linux and Windows), and never runs Electron as Node.js; it amends PKG-AREQ5 and
+PKG-AREQ7.
 
 ### Source
 
@@ -97,6 +101,14 @@ present.
 [`nix/macos-app.nix`](../nix/macos-app.nix) take (Evidence below; `ah review` on
 a Mac with only this app is not yet observed, and the full Nix app build is not
 verified). It reaches users with the next release.
+
+**Amended by [PKG-AREQ11](#pkg-areq11-the-app-runs-its-nodejs-programs-on-ah-node-and-never-runs-electron-as-nodejs-statusapproved) (approved 2026-12-07 by ZK):**
+the shipped app's Electron cannot run as Node.js. Its `RunAsNode` fuse is off
+([Sensitive-Store-Key-Custody.md § Tier 1, "Client hardening"](Sensitive-Store-Key-Custody.md#tier-1-no-kernel-code)), so Electron ignores `ELECTRON_RUN_AS_NODE`. The evidence below came from
+a bundle assembled without the fuses (`scripts/assemble-macos-app.py` does not
+flip them); the DMG's app never passed the probe. The workflows run on `ah-node`
+instead ([Agent-Harbor-Electron.md § The ah-node gate](Agent-Harbor-Electron.md#the-ah-node-gate)), whose Node.js is the framework's own, so the Electron pin still
+sets the Node.js version and its `require(esm)` support.
 Operator decision of 2026-11-17, settling the choice in issue
 `2026-11-13-the-installed-apps-electron-33-cannot-load-the-esm-only-sdk-so-workflows-need-a-system-node`
 (resolved by this pin, and removed).
@@ -282,8 +294,9 @@ the user could use it. _Observed by:_ on a fleet Mac after a pin `home-switch`,
 `codesign -dvvv "/Applications/Agent Harbor.app"` naming the team's
 Developer ID and the source revision of the pin
 (`AgentHarborSourceRevision`), `spctl --assess --type execute` and
-`xcrun stapler validate` accepting it, `ELECTRON_RUN_AS_NODE=1` with the app's
-executable printing the Node.js of the Electron 44 release the app pins
+`xcrun stapler validate` accepting it, the app's Electron framework
+(`Electron Framework.framework/Resources/Info.plist`, `CFBundleVersion`) naming
+the Electron 44 release the app pins
 (44.10.2 in the decision of 2026-11-21; the fork's current 44.x, 44.11.3 on
 2026-11-22, after the amendment), and a notification the app posts showing
 in Notification Center.
@@ -409,9 +422,10 @@ he changed them. They settle what the four points above left open.
 9. **The bundled AI agents are components (A5).** "Every component the DMG
    ships" includes the agents the DMG bundles in `Contents/Resources/cli/`:
    `codex`, `codex-code-mode-host`, `codex-acp` and `claude-code-acp` with
-   the `claude-code-acp-runtime/` it runs (K1 (a), "Bundled AI agents"). The
-   fleet bundle stages them as `just build-ai-agents-darwin` does for the
-   DMG, signs the bundled Claude Code with its own entitlements and runs
+   the `claude-code-acp-runtime/` it runs on `ah-node` ("Bundled AI agents").
+   The fleet bundle stages them as `just build-ai-agents-darwin` does for the
+   DMG, signs the bundled Claude Code and `ah-node` with their own
+   entitlements and runs
    `scripts/check-macos-claude-code-acp.sh` on the signed app. This is A5's option (a), not its option (b), an exception that the
    fleet gets them from `ah-agents`; confirmed by Zahary Karadjov on
    2026-11-23 (relayed by voice-mgr, `bpp-answers-2026-11-23.md` Part 3):
@@ -928,6 +942,37 @@ CLI-only artifacts that are not packages, and the sentence "Server-role images
 are not end-user channels and are not counted by PKG-AREQ1." was added, on the
 operator's ruling, bpp-answers-2026-11-29-si.md SI14. -->
 
+### PKG-AREQ11: The app runs its Node.js programs on `ah-node` and never runs Electron as Node.js `[status:approved]`
+
+_Approved 2026-12-07 by ZK (BPP AHE)_ (proposed 2026-12-06 for macOS, widened to
+Linux and Windows 2026-12-07). ☐ Not implemented (BPP-M5 with AHE-M3 for macOS, AHE-M4
+for Linux and Windows).
+
+The Electron app runs its Node.js programs on `ah-node`, the gated entry point of
+Agent Harbor's own Electron ([Agent-Harbor-Electron.md § The ah-node gate](Agent-Harbor-Electron.md#the-ah-node-gate)): the
+bundled `claude-code-acp` adapter, the ah-lib workflows that the automatic
+Node.js choice runs for `ah review`, `ah exec` and `ah ask`, and Appium
+([Computer-Use.md § Electron Node.js Runtime](Computer-Use/Computer-Use.md#electron-nodejs-runtime)).
+It never runs its Electron executable or a Helper as Node.js, and its `RunAsNode`
+and `EnableNodeOptionsEnvironmentVariable` fuses stay off on every platform.
+
+- **macOS** (the DMG and the fleet bundle), from AHE-M3. The app ships no other
+  Node.js runtime: until `ah-node` ships, macOS releases wait for it (operator,
+  2026-12-06, no interim runtime).
+- **Linux and Windows** (the Linux packages, the AppImage and the MSI), from AHE-M4
+  (operator, 2026-12-07). Until then these programs run on `node` on `PATH`: the
+  Linux packages depend on `nodejs`, and on Windows Node.js is a system dependency.
+  _Why:_ the Client hardening of Sensitive-Store-Key-Custody.md requires `RunAsNode`
+  off, and the Sensitive-Data-Sources owner kept it off on 2026-11-25: with it on, any
+  same-user process could run arbitrary code as the Developer-ID-signed app and read
+  the store's keys. `ah-node` runs the framework's own Node.js under its own identity,
+  which the key-custody service does not accept, so nothing is bundled twice
+  (Agent-Harbor-Electron.md, AHE-AREQ2).
+  _Observed by:_ `scripts/check-macos-claude-code-acp.sh` on the signed app (the fuses
+  off, `ah-node`'s identifier and entitlements, and the adapter running on it); the
+  automatic Node.js choice selecting `ah-node` on a Mac with no `node` on `PATH`; from
+  AHE-M4, the same on the installed Linux package and Windows MSI.
+
 ## Public Release Channels
 
 Every public channel, how a release reaches it, and how its version is read without
@@ -939,17 +984,17 @@ no longer a row of this table (see
 [Not a public channel](#not-a-public-channel-the-github-release-repository)) and is
 not reused.
 
-| #   | Channel                                                                    | URL                                                                                                                                | Published by                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Version read from                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| --- | -------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| 1   | Website (marketing site, Next.js static export in `apps/agent-harbor.com`) | `https://get.agent-harbor.com`                                                                                                     | `.github/workflows/deploy-sites.yml`: a push to branch `live-marketing-website` runs `wrangler pages deploy` (manual promotion of `dev`; not part of `release.yml`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | The page renders no version number. Its download entries are the install one-liner (`installCommand`) and the macOS and Linux download links (`macosDmgUrl`, `linuxPortableUrl`, `apps/agent-harbor.com/app/lib/constants.ts`), which are `latest` aliases on channel 3, so the site never names a version. Read the link targets: each alias must be the released file (compared with the versioned file as channel 3 is). A link to a GitHub `releases/latest` page, if the site ever has one, is read as a redirect to the tag.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| 3   | Direct downloads (Cloudflare R2)                                           | `https://downloads.agent-harbor.com`                                                                                               | `release.yml` publish job: `scripts/upload-macos-cloudflare.sh` and `scripts/upload-linux-portable-cloudflare.sh` (the tarballs with their signed `SHA256SUMS`, [§ Linux portable tarball authentication](#linux-portable-tarball-authentication)), and `scripts/upload-windows-cloudflare.sh` (the signed MSIs and their `SHA256SUMS`; `windows/latest/SHA256SUMS` last and never moved to an older version, because the install script and the [Windows updater](#windows-updates) both read it). With `republish_tag`, the same script re-uploads the tag's Windows files from its GitHub release under the same rule. A dry run uploads to `_staging/<run id>/` and never to the published paths | Versioned paths exist (HTTP 200 on HEAD): `macos/v<ver>/ah-macos-arm64.tar.gz`, `macos/v<ver>/AgentHarbor-<ver>-arm64.dmg`, `linux/v<ver>/agent-harbor-portable-<ver>-x86_64-linux.tar.gz`. Aliases `macos/latest/ah-macos-arm64.tar.gz`, `macos/latest/AgentHarbor-latest-arm64.dmg` and `linux/latest/agent-harbor-portable-latest-x86_64-linux.tar.gz` carry no version, so compare their `content-length` and checksum with the versioned file. `linux/v<ver>/SHA256SUMS` and `linux/v<ver>/SHA256SUMS.asc` exist, the signature verifies against the release key (`gpg-key.asc`), and every tarball's digest matches its line; `linux/latest/SHA256SUMS` and `linux/latest/SHA256SUMS.asc` are byte-identical to them. `windows/v<ver>/AgentHarbor-<ver>-x64.msi` and `windows/v<ver>/SHA256SUMS` (HTTP 200 on HEAD); `windows/v<ver>/AgentHarbor-<ver>-arm64.msi` once arm64 is released. `windows/latest/SHA256SUMS` names the versioned files, so its file names give the version, and its hashes must equal those of `windows/v<ver>/SHA256SUMS`. It is served with `Cache-Control: no-cache`, and every file it names answers 200 on HEAD at `windows/v<ver>/`: it is what the install script and the [Windows updater](#windows-updates) read. There is no `latest.json` and directory URLs answer 404. |
-| 4   | APT                                                                        | `https://apt.agent-harbor.com`                                                                                                     | `release.yml` job `build-and-upload-repos` (`scripts/check-repo-package-versions.sh`, `scripts/generate-repo-index.sh`, `scripts/upload-repo-cloudflare.sh`); the same job republishes an existing release from the release's package files when the workflow is dispatched with `republish_tag`                                                                                                                                                                                                                                                                                                                                                                                                     | `dists/stable/Release` and `dists/stable/main/binary-amd64/Packages`: the `Version:` of each package (`0:<ver>-1` for `agent-harbor-ai-tools`). `binary-arm64/Packages` exists and is empty.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| 5   | YUM                                                                        | `https://yum.agent-harbor.com`                                                                                                     | same job                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | `repodata/repomd.xml`, which names `repodata/<hash>-primary.xml.zst`; read each package's `<version ver= rel=>`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| 6   | Arch (pacman)                                                              | `https://arch.agent-harbor.com` (root answers 404)                                                                                 | same job (`scripts/build-arch-repo.sh`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | `x86_64/agent-harbor.db`, the file pacman fetches (the same content as `agent-harbor.db.tar.gz`), a tar of `<pkg>-<epoch>:<ver>-<rel>/desc` entries. `aarch64/agent-harbor.db.tar.gz` answers 404.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| 7   | Alpine (apk)                                                               | `https://apk.agent-harbor.com` (root answers 404)                                                                                  | same job (`scripts/build-alpine-repo.sh`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | `v3.19/main/x86_64/APKINDEX.tar.gz`, whose `P:` and `V:` lines give `<pkg>` and `<ver>-r<rel>`. `v3.19/main/aarch64/APKINDEX.tar.gz` answers 404.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| 8   | Homebrew tap: cask `agent-harbor`                                          | `https://github.com/agent-harbor/homebrew-tap` (`brew install --cask agent-harbor/tap/agent-harbor`)                               | `release.yml` job `stage-homebrew-tap-release-assets` (`scripts/stage-homebrew-tap-release-assets.sh`) stages the tarballs and cask on a `release-assets/*` branch; the tap's `publish-release-assets.yml` publishes the release and updates the cask; the CLI-only formula is retired (PKG-AREQ10)                                                                                                                                                                                                                                                                                                                                                                                                  | The tap's latest release tag, and `version` in `Casks/agent-harbor.rb`. `Formula/agent-harbor.rb` is absent.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| 9   | Install script                                                             | `https://install.agent-harbor.com` (also `/install.sh`); Windows: `https://install.agent-harbor.com/windows` (also `/install.ps1`) | `.github/workflows/release.yml` job `generate-install-script` bundles `install/` (`scripts/bundle-install-script.sh`) and deploys it to the Cloudflare Pages project `agent-harbor-install` (`--branch=main`): a release is what changes the live script. `nix-ci.yml` job `build-install-script` deploys a per-branch build (`--branch=<ref>`) to the same project; it is not what serves the domain                                                                                                                                                                                                                                                                                                | The script embeds no version. On macOS it requests `macos/latest/AgentHarbor-latest-arm64.dmg` (or `macos/v<ver>/...` with `--version`), and on an Intel Mac it stops with a message before any download; the native path installs from channels 4 to 7; on NixOS it prints the configuration of channel 10's module and installs nothing. The probe checks that the defaults resolve to the latest version. On Windows it reads `windows/latest/SHA256SUMS` (or `windows/v<ver>/SHA256SUMS` with `-Version`) on channel 3 and installs the MSI it names. The probe also checks that `/windows` serves the PowerShell script (not the POSIX bundle), as `text/plain; charset=utf-8`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| 10  | nixpkgs fork package `agent-harbor`                                        | `https://github.com/agent-harbor/nixpkgs`, branch `agent-harbor`, `pkgs/by-name/ag/agent-harbor/package.nix`                       | `release.yml` job `nixpkgs-package-bump` (reusable `nixpkgs-package-bump.yml`, `scripts/publish-nixpkgs-package-bump.sh`): after `publish`, a pull request into branch `agent-harbor`, merged by the job                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | `version` in `package.nix`. Its URLs point at channel 3 (`linux/v<ver>/...x86_64-linux.tar.gz` and `macos/v<ver>/ah-macos-arm64.tar.gz`). Supports `x86_64-linux` and `aarch64-darwin` only.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| #   | Channel                                                                    | URL                                                                                                                                | Published by                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Version read from                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| --- | -------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | Website (marketing site, Next.js static export in `apps/agent-harbor.com`) | `https://get.agent-harbor.com`                                                                                                     | `.github/workflows/deploy-sites.yml`: a push to branch `live-marketing-website` runs `wrangler pages deploy` (manual promotion of `dev`; not part of `release.yml`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | The page renders no version number. Its download entries are the install one-liner (`installCommand`) and the macOS and Linux download links (`macosDmgUrl`, `linuxPortableUrl`, `apps/agent-harbor.com/app/lib/constants.ts`), which are `latest` aliases on channel 3, so the site never names a version. Read the link targets: each alias must be the released file (compared with the versioned file as channel 3 is). A link to a GitHub `releases/latest` page, if the site ever has one, is read as a redirect to the tag.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| 3   | Direct downloads (Cloudflare R2)                                           | `https://downloads.agent-harbor.com`                                                                                               | `release.yml` publish job: `scripts/upload-macos-cloudflare.sh` and `scripts/upload-linux-portable-cloudflare.sh` (the tarballs with their signed `SHA256SUMS`, [§ Linux portable tarball authentication](#linux-portable-tarball-authentication)), and `scripts/upload-windows-cloudflare.sh` (the signed MSIs and their `SHA256SUMS`; `windows/latest/SHA256SUMS` last and never moved to an older version, because the install script and the [Windows updater](#windows-updates) both read it). With `republish_tag`, the same script re-uploads the tag's Windows files from its GitHub release under the same rule. A dry run uploads to `_staging/<run id>/` and never to the published paths | Versioned paths exist (HTTP 200 on HEAD): `macos/v<ver>/ah-macos-arm64.tar.gz`, `macos/v<ver>/AgentHarbor-<ver>-arm64.dmg`, `linux/v<ver>/agent-harbor-portable-<ver>-x86_64-linux.tar.gz`. Aliases `macos/latest/ah-macos-arm64.tar.gz`, `macos/latest/AgentHarbor-latest-arm64.dmg` and `linux/latest/agent-harbor-portable-latest-x86_64-linux.tar.gz` carry no version, so compare their `content-length` and checksum with the versioned file. `linux/v<ver>/SHA256SUMS` and `linux/v<ver>/SHA256SUMS.asc` exist, the signature verifies against the release key (`agent-harbor-archive-keyring.asc` at the APT and YUM roots), and every tarball's digest matches its line; `linux/latest/SHA256SUMS` and `linux/latest/SHA256SUMS.asc` are byte-identical to them. `windows/v<ver>/AgentHarbor-<ver>-x64.msi` and `windows/v<ver>/SHA256SUMS` (HTTP 200 on HEAD); `windows/v<ver>/AgentHarbor-<ver>-arm64.msi` once arm64 is released. `windows/latest/SHA256SUMS` names the versioned files, so its file names give the version, and its hashes must equal those of `windows/v<ver>/SHA256SUMS`. It is served with `Cache-Control: no-cache`, and every file it names answers 200 on HEAD at `windows/v<ver>/`: it is what the install script and the [Windows updater](#windows-updates) read. There is no `latest.json` and directory URLs answer 404. |
+| 4   | APT                                                                        | `https://apt.agent-harbor.com`                                                                                                     | `release.yml` job `build-and-upload-repos` (`scripts/check-repo-package-versions.sh`, `scripts/generate-repo-index.sh`, `scripts/upload-repo-cloudflare.sh`); the same job republishes an existing release from the release's package files when the workflow is dispatched with `republish_tag`                                                                                                                                                                                                                                                                                                                                                                                                     | `dists/stable/Release` and `dists/stable/main/binary-amd64/Packages`: the `Version:` of each package (`0:<ver>-1` for `agent-harbor-ai-tools`). `binary-arm64/Packages` exists and is empty.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| 5   | YUM                                                                        | `https://yum.agent-harbor.com`                                                                                                     | same job                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | `repodata/repomd.xml`, which names `repodata/<hash>-primary.xml.zst`; read each package's `<version ver= rel=>`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| 6   | Arch (pacman)                                                              | `https://arch.agent-harbor.com` (root answers 404)                                                                                 | same job (`scripts/build-arch-repo.sh`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | `x86_64/agent-harbor.db`, the file pacman fetches (the same content as `agent-harbor.db.tar.gz`), a tar of `<pkg>-<epoch>:<ver>-<rel>/desc` entries. `aarch64/agent-harbor.db.tar.gz` answers 404.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| 7   | Alpine (apk)                                                               | `https://apk.agent-harbor.com` (root answers 404)                                                                                  | same job (`scripts/build-alpine-repo.sh`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | `v3.19/main/x86_64/APKINDEX.tar.gz`, whose `P:` and `V:` lines give `<pkg>` and `<ver>-r<rel>`. `v3.19/main/aarch64/APKINDEX.tar.gz` answers 404.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| 8   | Homebrew tap: cask `agent-harbor`                                          | `https://github.com/agent-harbor/homebrew-tap` (`brew install --cask agent-harbor/tap/agent-harbor`)                               | `release.yml` job `stage-homebrew-tap-release-assets` (`scripts/stage-homebrew-tap-release-assets.sh`) stages the tarballs and cask on a `release-assets/*` branch; the tap's `publish-release-assets.yml` publishes the release and updates the cask; the CLI-only formula is retired (PKG-AREQ10)                                                                                                                                                                                                                                                                                                                                                                                                  | The tap's latest release tag, and `version` in `Casks/agent-harbor.rb`. `Formula/agent-harbor.rb` is absent.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| 9   | Install script                                                             | `https://install.agent-harbor.com` (also `/install.sh`); Windows: `https://install.agent-harbor.com/windows` (also `/install.ps1`) | `.github/workflows/release.yml` job `generate-install-script` bundles `install/` (`scripts/bundle-install-script.sh`) and deploys it to the Cloudflare Pages project `agent-harbor-install` (`--branch=main`): a release is what changes the live script. `nix-ci.yml` job `build-install-script` deploys a per-branch build (`--branch=<ref>`) to the same project; it is not what serves the domain                                                                                                                                                                                                                                                                                                | The script embeds no version. On macOS it requests `macos/latest/AgentHarbor-latest-arm64.dmg` (or `macos/v<ver>/...` with `--version`), and on an Intel Mac it stops with a message before any download; the native path installs from channels 4 to 7; on NixOS it prints the configuration of channel 10's module and installs nothing. The probe checks that the defaults resolve to the latest version. On Windows it reads `windows/latest/SHA256SUMS` (or `windows/v<ver>/SHA256SUMS` with `-Version`) on channel 3 and installs the MSI it names. The probe also checks that `/windows` serves the PowerShell script (not the POSIX bundle), as `text/plain; charset=utf-8`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| 10  | nixpkgs fork package `agent-harbor`                                        | `https://github.com/agent-harbor/nixpkgs`, branch `agent-harbor`, `pkgs/by-name/ag/agent-harbor/package.nix`                       | `release.yml` job `nixpkgs-package-bump` (reusable `nixpkgs-package-bump.yml`, `scripts/publish-nixpkgs-package-bump.sh`): after `publish`, a pull request into branch `agent-harbor`, merged by the job                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | `version` in `package.nix`. Its URLs point at channel 3 (`linux/v<ver>/...x86_64-linux.tar.gz` and `macos/v<ver>/ah-macos-arm64.tar.gz`). Supports `x86_64-linux` and `aarch64-darwin` only.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 
 Not in the table, and outside [PKG-AREQ1](#pkg-areq1-every-public-channel-serves-the-latest-release-statusproposed)
 until this spec adds it: the Nix flake of the product repository. The Docker image
@@ -963,8 +1008,8 @@ PKG-AREQ1 ([§ Server role images](#server-role-images)).
 ☐ Not implemented: [the portable tarballs are published without a signed digest](../issues/2026-12-04-linux-portable-tarballs-are-published-without-a-signed-sha256sums.org).
 
 Each release publishes `SHA256SUMS` for its portable tarballs and `SHA256SUMS.asc`, a
-detached signature with the release GPG key (`gpg-key.asc`, the key the APT, YUM and Arch
-channels use). A client verifies the signature, then the tarball's digest, before
+detached signature with the release GPG key (one of `packaging/keys/`, served as
+`agent-harbor-archive-keyring.asc` at the APT and YUM roots). A client verifies the signature, then the tarball's digest, before
 unpacking. `latest/` carries the same two files as the version it points to, so its
 `SHA256SUMS` names the versioned tarballs (`agent-harbor-portable-<ver>-<arch>-linux.tar.gz`):
 the file names give the version, and a `latest` alias is checked against the line of its
@@ -1104,8 +1149,8 @@ built, in a container of that distribution: `agent-harbor` from each of them. Th
 check does not start the GUI ([System Dependencies](#system-dependencies)). It then runs `ah --version` and `oq --version`, and
 checks that `/usr/bin/ah` and `/usr/bin/oq` belong to the installed package
 (`scripts/lib/verify-installed-cli.sh`). A failure stops the release before anything is
-published. While the Arch and Alpine repositories are unsigned, these installs skip signature
-checks.
+published. Approved 2026-12-11, ☐ not implemented: these installs check signatures in every format, the Arch and
+Alpine ones included ([Signed Arch and Alpine repositories](#signed-arch-and-alpine-repositories)).
 
 - **The release gate.** The last job of `release.yml`, `public-channels-gate`, calls
   the reusable workflow `public-channels-gate.yml` with the release tag (or, for a
@@ -1460,10 +1505,22 @@ Build contract:
   packages job refuses the artifact unless the archive matches the manifest,
   the commit and the version are its own, and its own evaluation of those
   derivations names the same ones. It then unpacks the app where the unified
-  `agent-harbor` packages read it. After building them, it refuses a unified
-  package whose Electron tree does not have the manifest's digest. The unified
-  packages and the AppImage that `verify-electron-linux` checks therefore carry
-  one app, built once. Built in
+  `agent-harbor` packages read it. The manifest also records the SHA-256 of
+  each file in the app's `resources/cli/`, and the job copies those files,
+  each checked against its digest, into a directory from which the nFPM
+  packages take their `ah`, `ah-fs-snapshots-daemon`, `llm-api-proxy`, `oq`
+  and `ah-mcp-connector` payloads (`AH_CLI_PAYLOAD_DIR`,
+  `scripts/build-lightweight-packages.sh`) instead of building them again.
+  The `*-portable-release` builds are not byte-reproducible: v0.6.18's run
+  built `ah-portable-release` in both jobs, got different bytes, and failed
+  the check below (release run 47553558733; the operator chose this fix on
+  2026-12-07).
+  After building them, it refuses a unified package whose Electron tree does
+  not have the manifest's digest. The unified packages and the AppImage that
+  `verify-electron-linux` checks therefore carry one app and one CLI, built
+  once. The portable and static tarballs still build their own CLI in this
+  job until the builds are reproducible
+  (`issues/2026-12-07-ah-portable-release-is-not-byte-reproducible.org`). Built in
   both jobs, the app took up to 10 of the Linux packages job's 18 hours
   (release dry run 44049785248, 2026-11-17) while the Electron x64 job built
   the same derivations; with only the pull credential of the binary cache
@@ -1535,8 +1592,10 @@ Zahary Karadjov; PKG-AREQ10).
 A component is a **soft dependency** when its absence disables a specific feature but does
 not prevent Agent Harbor from functioning. Soft dependencies are:
 
-- Listed as `Recommends:` (deb/rpm) in package metadata. nFPM writes no Arch
-  `optdepends:`, so on Arch a soft dependency is either hard or not declared
+- Listed as `Recommends:` (deb/rpm) in package metadata, and as an `optdepend` on Arch
+  (nFPM writes one for each `recommends:`), except the rows marked "hard on Arch" in
+  [System Dependencies](#system-dependencies). The `.apk` has no weak dependency, so
+  there a soft dependency is not declared
 - Installed automatically in Nix (where all dependencies are managed declaratively)
 - Detected at runtime; missing components trigger a clear warning with install instructions
 
@@ -1548,6 +1607,7 @@ not prevent Agent Harbor from functioning. Soft dependencies are:
 | Desktop session tools (`wtype`, `at-spi2-core`, `dbus-send`, `grim`, `wf-recorder`, `ffmpeg`, `tesseract`) | Desktop automation, recording, OCR                                                                                                | `which <tool>`; `ah health`       |
 | `chromium`                                                                                                 | A real system Chromium for `--browser chromium` and interactive login surfaces; otherwise the bundled Electron app is the browser | `which chromium chromium-browser` |
 | `nodejs`                                                                                                   | claude-code-acp, MCP servers                                                                                                      | `which node`                      |
+| `ripgrep` (Arch: `optdepends`; Alpine: not declared)                                                       | Fast text and file search for the bundled Codex ([System Dependencies](#system-dependencies), "`agent-harbor-ai-tools`")          | `which rg`; `ah health`           |
 | `zellij`                                                                                                   | Alternative terminal multiplexer                                                                                                  | `which zellij`                    |
 | `screen`                                                                                                   | Alternative terminal multiplexer                                                                                                  | `which screen`                    |
 | GUI test tools                                                                                             | Xvfb, mesa, wl-screenrec                                                                                                          | `which Xvfb`                      |
@@ -1561,13 +1621,13 @@ reproducible, complete environments.
 
 ### Soft Dependency Support Across Package Formats
 
-| Format                  | Mechanism         | Behavior                                                                                                              |
-| ----------------------- | ----------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `.deb` (APT)            | `Recommends`      | Installed by default; skippable with `--no-install-recommends`                                                        |
-| `.rpm` (DNF)            | `Recommends`      | Installed by default (since RPM 4.12 / Fedora 24+)                                                                    |
-| `.pkg.tar.zst` (pacman) | none from nFPM    | nFPM writes no `optdepends`, so a soft dependency is hard or undeclared ([System Dependencies](#system-dependencies)) |
-| `.apk` (Alpine)         | _(not supported)_ | No recommends concept — only hard `depends`                                                                           |
-| Nix flake               | Nix closure       | All dependencies installed automatically                                                                              |
+| Format                  | Mechanism         | Behavior                                                                                                                  |
+| ----------------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `.deb` (APT)            | `Recommends`      | Installed by default; skippable with `--no-install-recommends`                                                            |
+| `.rpm` (DNF)            | `Recommends`      | Installed by default (since RPM 4.12 / Fedora 24+)                                                                        |
+| `.pkg.tar.zst` (pacman) | `optdepends`      | Listed after the install, never installed; the rows "hard on Arch" are hard ([System Dependencies](#system-dependencies)) |
+| `.apk` (Alpine)         | _(not supported)_ | No recommends concept — only hard `depends`                                                                               |
+| Nix flake               | Nix closure       | All dependencies installed automatically                                                                                  |
 
 ---
 
@@ -2054,6 +2114,10 @@ agent-harbor              (CLI + Electron app + snapshot daemon + ah-lib)
 └── agent-harbor-ai-tools (codex, codex-acp, claude-code-acp)
 ```
 
+Approved 2026-12-11, implemented 2026-12-11, ☐ not yet in a release ([The release key and its keyring package](#the-release-key-and-its-keyring-package)): a third component,
+`agent-harbor-archive-keyring`, in the `.deb` and `.rpm` only, owns the release keys on a
+host.
+
 | Package                 | Contents                                                                                                                                                                                                                                                  | Use Case                                                                                                                                                               |
 | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `agent-harbor`          | `ah`, `oq`, `ah-mcp-connector`, `ah-background`, `ah-fs-snapshots-daemon`, `llm-api-proxy`, Appium, ah-lib, the Electron app, the snapshot daemon's systemd units (OpenRC service in the `.apk`), the approval polkit action, the desktop entry and icons | Agent Harbor. The package every route installs                                                                                                                         |
@@ -2116,11 +2180,52 @@ recommendations (APT, DNF), and `--no-install-recommends` (or
 | `zellij`, `screen`                                                                                    | Soft                             | Alternative multiplexers, used when available                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | GUI test tools                                                                                        | Soft                             | Xvfb, mesa, wl-screenrec, for test recording                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
-On Arch, nFPM writes no `optdepends`, so the rows marked "hard on Arch" are hard
-there, and the other soft dependencies are not declared. The `.apk` declares neither
+On Arch, the rows marked "hard on Arch" are hard, and the other soft dependencies are
+optional dependencies (`optdepend`) under their Arch names: nFPM writes one for each
+`recommends:`, as one rule for every format (operator decision, Zahary Karadjov,
+2026-12-10). The `.apk` declares neither
 the Electron libraries nor the desktop stack. The bundled Electron is a glibc build and
 does not run on musl, so on Alpine `ah` reports browser automation and the GUI as
 unsupported.
+
+**`agent-harbor-ai-tools`** declares two system dependencies, both for the bundled Codex.
+`bubblewrap` is hard: Codex runs its own command sandbox with it. `ripgrep` is soft in
+every format, as one rule for all of them (operator decision, Zahary Karadjov,
+2026-12-10): a hard dependency made the package uninstallable on RHEL 9 and its rebuilds
+(Rocky Linux, AlmaLinux, CentOS Stream), which ship `ripgrep` only in EPEL, and the install
+script does not enable EPEL.
+
+| Format         | Declared as           | Installed by default                                                       |
+| -------------- | --------------------- | -------------------------------------------------------------------------- |
+| `.deb`         | `Recommends: ripgrep` | Yes: APT installs recommendations unless told not to                       |
+| `.rpm`         | `Recommends: ripgrep` | Where a repository provides it (Fedora); not on RHEL 9 without EPEL        |
+| `.pkg.tar.zst` | `optdepend = ripgrep` | No: pacman lists optional dependencies after the install and installs none |
+| `.apk`         | nothing               | No: apk has no weak dependencies                                           |
+
+nFPM writes an Arch `optdepend` for each `recommends:` and `suggests:` from v2.48.0
+([nfpm#1131](https://github.com/goreleaser/nfpm/pull/1131)). nixpkgs provides 2.46.3, so
+`nix/devshell.nix` applies that upstream fix to it, beside the APK fix it already
+carries, until nixpkgs provides a release with both.
+
+Without `rg` nothing fails:
+
+- Codex itself calls `rg` only to search its own session history, and searches the files
+  itself when `rg` is missing. The commands Codex's model runs prefer `rg`, and Codex's
+  instructions to the model say to use other tools (`grep`, `find`) when `rg` is not
+  found; those searches are slower on a large tree.
+- The user is told twice, each time with the fix for the host's distribution: the install
+  script prints a note after it installs the packages when `rg` is not on `PATH`, and
+  `ah health` adds the same note to its Codex entry while Codex is installed and `rg` is
+  not on `PATH`. The fix it names is `apt-get install ripgrep` on Debian and Ubuntu,
+  `dnf install ripgrep` on Fedora, enabling EPEL and then `dnf install ripgrep` on RHEL 9
+  and its rebuilds, `pacman -S ripgrep` on Arch and `apk add ripgrep` on Alpine, and
+  "install ripgrep" elsewhere.
+
+_Approved 2026-12-10 by ZK (ripgrep soft everywhere; recommends as Arch optdepends)._
+Implemented 2026-12-10: the package relations and the nFPM fix
+(`tests/nfpm_package_relations_test.py`), the install script's note
+(`tests/install-script-verify-test`) and `ah health`'s note (`ripgrep_note` in
+`crates/ah-cli/src/health/agents/codex.rs`). ☐ Not yet in a release.
 
 A headless host that will not run browser or desktop automation installs the CLI
 without the desktop stack with `apt-get install --no-install-recommends agent-harbor`
@@ -2349,9 +2454,12 @@ The three portable approaches solve this differently:
 All repositories are static files hosted on Cloudflare R2 (zero egress fees, global CDN).
 The root URL of the Arch and Alpine repositories is not a page and answers 404; the index
 files that clients and probes read are listed in
-[Public Release Channels](#public-release-channels). Packages are GPG-signed. Alpine uses
+[Public Release Channels](#public-release-channels). Packages are GPG-signed: APT through
+its signed `Release` file, YUM through its signed metadata and a signature on each `.rpm`
+([RPM package signatures](#rpm-package-signatures)). Alpine uses
 RSA keys (not GPG) per apk conventions. The release workflow currently builds the Arch and
-Alpine repositories unsigned (see [Observed state](#observed-state-2026-11-13)).
+Alpine repositories unsigned (see [Observed state](#observed-state-2026-11-13)); approved 2026-12-11, ☐ not implemented:
+both are signed ([Signed Arch and Alpine repositories](#signed-arch-and-alpine-repositories)).
 
 The repositories are built from the nFPM packages only (`packaging/nfpm/*.yaml`),
 with at most one file per format, package name and architecture, so a name and a
@@ -2370,25 +2478,226 @@ package's own header, not its file name: `dpkg-deb -f`, `rpm -qp`, and the
   is refused);
 - a file whose name does not begin with its header name.
 
-An installed host moves to the current packages by the package manager's ordinary
-upgrade through these relations. No removal is involved, so no final-removal script
-runs. The packages' `preremove` treats removal as final: it stops and disables the
-snapshot daemon and deletes the uninstalling user's login units
-([Package Script Rules](#package-script-rules)).
+_Approved 2026-12-11 by ZK (remove old package relations)._ It replaces the table of
+relations to earlier packages. ✓ Implemented (`packaging/nfpm/`, `tests/nfpm_package_relations_test.py`). No
+package declares a relation to a package Agent Harbor no longer builds: no `Replaces:`,
+`Breaks:`, `Conflicts:` or `Obsoletes:` naming `agent-harbor-cli` or `agent-harbor-gui`,
+and no `agent-harbor-fs` `Replaces:`/`Breaks: agent-harbor (<< …)` for the files
+`agent-harbor` carried before BPP-M2p. Those relations existed only to upgrade hosts that
+had installed the earlier packages, and Agent Harbor had not shipped to end users
+(operator decision, 2026-12-11: remove them, including the `agent-harbor-cli` conflict
+kept on 2026-11-21).
 
-| Installed                                                                | deb                                                                                                     | rpm                                                                      | Arch                                                                                                                                             | apk                                                   |
-| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------- |
-| `agent-harbor` before BPP-M2p (carried the five `agent-harbor-fs` files) | `agent-harbor-fs` has `Replaces:` and `Breaks: agent-harbor (<< <version>)`, so it takes its files back | none: the files change owner within the one transaction                  | none: `agent-harbor` drops its conflict with `agent-harbor-fs`, and pacman checks file ownership against the packages left after the transaction | `agent-harbor-fs` has `replaces=agent-harbor`         |
-| electron-builder's `agent-harbor` (up to v0.6.17)                        | ordinary upgrade (same name, lower version)                                                             | ordinary upgrade                                                         | —                                                                                                                                                | —                                                     |
-| `agent-harbor-gui` (electron-builder, before 2026-04-24)                 | `Conflicts:` and `Replaces: agent-harbor-gui`                                                           | `Obsoletes: agent-harbor-gui`                                            | `conflicts=`, `replaces=agent-harbor-gui`                                                                                                        | `!agent-harbor-gui`                                   |
-| `agent-harbor-cli` (retired; a development machine only)                 | `Conflicts:` and `Replaces: agent-harbor-cli`: `apt install agent-harbor` removes it                    | `Conflicts: agent-harbor-cli`: `dnf install --allowerasing agent-harbor` | `conflicts=agent-harbor-cli`: pacman asks to remove it                                                                                           | `!agent-harbor-cli`: `apk del agent-harbor-cli` first |
+`tests/nfpm_package_relations_test.py` checks, in every format, that the only relations
+are the dependencies between the current packages. A development machine that still has
+`agent-harbor-cli` or `agent-harbor-gui` removes it by hand before installing
+`agent-harbor`, as the developer documentation says.
 
-The last row is the plain conflict IS-M9 declared, kept so that a development
-machine with the retired `agent-harbor-cli` can switch. That switch is a removal,
-so the old package's final-removal script runs: the snapshot daemon's socket must
-be enabled again, and the login units registered again. No user has the package,
-so no migration is provided. The install script does not name or remove it
-([Native Installation Flow](#native-installation-flow), step 5).
+#### RPM package signatures
+
+_Approved 2026-12-10 by ZK (RPM package signatures)._ Corrected after approval, and
+accepted by the operator the same day: the repository job does not run in a dry run, so CI
+exercises the signing step through `just test-yum-repo-rpm-signing` (the approved text
+said a dry run signs). Implemented 2026-12-10;
+☐ not yet in a release, so [the published RPMs still carry no signature](../issues/2026-11-19-the-installers-dnf-and-yum-path-requires-package-signatures-that-the-published-rpms-do-not-carry.org).
+
+Every `.rpm` the YUM repository serves carries an OpenPGP signature of its own, made with
+the release key: the key that signs `repodata/repomd.xml`, one of the keys in
+`packaging/keys/` that the repository serves as `agent-harbor-archive-keyring.asc`
+([The release key and its keyring package](#the-release-key-and-its-keyring-package)). A
+DNF or YUM client therefore checks the metadata (`repo_gpgcheck=1`) and each package
+(`gpgcheck=1`) against the keys of the keyring package's file. DNF refuses an unsigned
+package under `gpgcheck=1`
+([dnf.conf(5)](https://dnf.readthedocs.io/en/latest/conf_ref.html)).
+
+- `build-and-upload-repos` signs each `.rpm` with `rpmsign --addsign`, with `%_gpg_name`
+  set to `GPG_KEY_ID` and SHA-256 as the digest (`%_gpg_digest_algo sha256`), because
+  RHEL 9 rejects SHA-1 signatures. It signs after `scripts/check-repo-package-names.py`
+  and before the repository metadata is built, so the checksums in `primary.xml` are
+  those of the signed files. A republish signs the release's packages the same way. The
+  repository job does not run in a dry run, so CI exercises the step instead:
+  `just test-yum-repo-rpm-signing` signs a real nFPM package with a throwaway key through
+  the same scripts.
+- Before anything is uploaded, the job checks every `.rpm` against an RPM database that
+  holds only the keyring built from `packaging/keys/` (`scripts/check-rpm-signatures.sh`
+  with the served `agent-harbor-archive-keyring.asc`), and stops the release on a package
+  whose signature is missing or does not verify. `rpmkeys -K` alone passes an
+  unsigned package ("digests OK", exit 0), so the check requires "signatures OK".
+- The install script ([Native Installation Flow](#native-installation-flow), step 4), the
+  published `agent-harbor.repo` and the release's YUM check (`scripts/verify-yum-repo.sh`)
+  all set `gpgcheck=1` and `repo_gpgcheck=1` with
+  `gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor`, the keyring package's file,
+  so the check installs with the configuration users get.
+- Signing the RPMs adds no key. The job signs with the key it already imports
+  (`GPG_SIGNING_KEY`, `GPG_PASSPHRASE`, `GPG_KEY_ID`), and refuses to sign unless that
+  key is in `packaging/keys/`. Until 2026-12-11 that was the previous release key,
+  `49A05F0A96A838FA15CA27831E1251FF0C8CD19D`, held only in this repository's secrets.
+  infra's `release-gpg-key-mint` has minted its successor and sealed it with agenix
+  (infra, `release-gpg-signing` in the governance root's secret inventory). The next
+  release signs with it alone
+  ([The release key and its keyring package](#the-release-key-and-its-keyring-package);
+  approved 2026-12-11, implemented 2026-12-11).
+
+#### The release key and its keyring package
+
+_Approved 2026-12-11 by ZK (keyring clean switch; guideline amendment)._ It replaces the
+text approved earlier the same day (_Approved 2026-12-11 by ZK (release key rotation via
+archive-keyring package)._). That text had a
+release K, a 60-day overlap and migration paths for installed hosts. The operator
+clarified that there are no end users to carry over, so the move is a clean switch that
+follows [Package Repository Signing Keys][mdg-keys] with nothing kept for earlier
+installs. Implemented 2026-12-11 in this repository; ☐ not yet in a release, and ☐ the
+release refuses to sign until infra points the `GPG_*` placements at the sealed key
+([issue](../issues/2026-12-10-the-release-signing-key-must-move-to-the-agenix-sealed-key-with-a-transition-because-installed-hosts-trust-only-the-previous-key.org)).
+
+[mdg-keys]: https://github.com/metacraft-labs/metacraft-dev-guidelines/blob/latest/policies/package-repository-keys.md
+
+From the next release, infra's agenix-sealed key signs everything the APT and YUM
+repositories serve: `InRelease`, `Release.gpg`, `repodata/repomd.xml.asc` and each
+`.rpm`. The previous key (`49A05F0A…`, held only in this repository's `GPG_*` secrets)
+stops being used, and no host is moved off it. The infra change that points the
+`GPG_*` placements at the sealed key also corrects the `release-gpg-signing` note that
+said the previous key had no apt users.
+
+##### `agent-harbor-archive-keyring`
+
+The keyring package owns the release key on a host. No maintainer script of any package
+writes a keyring, a `signed-by=` line or a `gpgkey=` line.
+
+| Format | Files                                                                                                                       |
+| ------ | --------------------------------------------------------------------------------------------------------------------------- |
+| `.deb` | `/usr/share/keyrings/agent-harbor-archive-keyring.pgp`, a binary OpenPGP keyring                                            |
+| `.rpm` | `/etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor`, the key armoured, as a plain file (not `%config`), so each upgrade replaces it |
+
+- **Trusted keys.** The public keys are committed under `packaging/keys/`, one file per
+  key. The package carries exactly those keys, and the release job refuses to sign with
+  a key that isn't among them.
+  - Each file is the key armoured, named by its fingerprint:
+    `packaging/keys/<40 upper-case hex digits>.asc`. Its only key today is infra's sealed
+    release key, `A5369D358049F91F16004FC3C50BA8F784E3AC24`, copied verbatim from infra
+    `keys/agent-harbor-release-signing-key.asc`. Nothing else may be in the directory.
+  - `scripts/archive_keyring.py` reads the directory and refuses a file whose name is not
+    the fingerprint of the one key it holds. From the directory it builds the binary
+    keyring (the `.deb`'s file and the served `.pgp`) and the armoured keyring (the
+    `.rpm`'s file and the served `.asc`), deterministically, without GnuPG, and the
+    fingerprint list the install script pins.
+  - `build-apt-repo.sh` and `build-yum-repo.sh` take the directory as `--keys-dir`
+    (default `packaging/keys`). They resolve the primary fingerprint of the key
+    `GPG_KEY_ID` names and refuse to sign unless it is in the directory.
+- **In the hierarchy.** `agent-harbor` depends on
+  `agent-harbor-archive-keyring (= <version>)` in the `.deb` and `.rpm`, like its other
+  components. `packaging/nfpm/agent-harbor-archive-keyring.yaml` builds it at the release
+  version, as `Architecture: all` and `noarch`, in those two formats only.
+  `scripts/check-repo-package-names.py` accepts it because an nFPM configuration declares
+  it. It is a component, so PKG-AREQ10 is unaffected.
+- **Served keyring.** The repository roots serve the same keys as
+  `agent-harbor-archive-keyring.pgp` (binary) and `agent-harbor-archive-keyring.asc`
+  (armoured), the names the guideline gives. They replace `gpg-key.asc`. Both roots
+  serve both files.
+- **Arch and Alpine** have their own keyring packages
+  ([Signed Arch and Alpine repositories](#signed-arch-and-alpine-repositories), approved 2026-12-11, ☐ not implemented).
+
+##### The install script
+
+[Native Installation Flow](#native-installation-flow), steps 4 and 5, become:
+
+- **The pinned list and its check.** `scripts/bundle-install-script.sh` writes the
+  fingerprints of `packaging/keys/` into the bundle as a constant
+  (`ARCHIVE_KEYRING_FINGERPRINTS`); `--keys-dir` bundles another directory's, which is how
+  a test pins its throwaway key. The bundle reads no environment variable for it. Run
+  from the source tree, the script takes the key files' names. The script lists the
+  primary-key fingerprints of the downloaded keyring with `gpg --show-keys` in a
+  throwaway GnuPG home, so nothing is imported anywhere. It refuses the keyring when gpg
+  cannot read it, when it holds no key, and when it holds any key not in the list, and
+  nothing has been written by then. The check needs gpg on the client: step 3 installs it
+  where it is missing. A SHA-256 pin of the served file (the guideline's other choice)
+  would need no gpg, but it ties the bundle to one file's bytes, so every change of
+  the served file, even its armour, would need a new bundle.
+- **APT.**
+  - It downloads `${APT_REPO_URL}/agent-harbor-archive-keyring.pgp`, and refuses it
+    unless every key in it is in the script's pinned fingerprint list, which is
+    generated from `packaging/keys/`.
+  - It writes the keyring to `/usr/share/keyrings/agent-harbor-archive-keyring.pgp`,
+    but only while no package owns that path. A re-run never writes through the
+    package's file.
+  - `/etc/apt/sources.list.d/agent-harbor.list` holds
+    `deb [signed-by=/usr/share/keyrings/agent-harbor-archive-keyring.pgp] ${APT_REPO_URL} stable main`.
+  - It runs `apt-get install -y agent-harbor-archive-keyring agent-harbor tmux`. A package
+    installed by name is never autoremoved.
+- **DNF/YUM.**
+  - It downloads `${YUM_REPO_URL}/agent-harbor-archive-keyring.asc` with the same
+    fingerprint check.
+  - While no package owns `/etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor`, it writes the key
+    there.
+  - `/etc/yum.repos.d/agent-harbor.repo` has
+    `gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor`, `gpgcheck=1` and
+    `repo_gpgcheck=1`.
+  - It runs `dnf install -y agent-harbor-archive-keyring agent-harbor tmux`. No
+    `rpm --import`: DNF imports the key from the `gpgkey=` file when it first needs it,
+    which `-y` confirms.
+- **Verify** (step 6). `dpkg-query -S /usr/share/keyrings/agent-harbor-archive-keyring.pgp`
+  or `rpm -qf /etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor` names
+  `agent-harbor-archive-keyring`.
+- There is no unsigned path for APT and DNF/YUM. `SKIP_GPG_CHECK` applies to the Arch and
+  Alpine repositories only, which are not signed yet.
+
+##### Checks
+
+- `tests/nfpm_package_relations_test.py` reads back the keyring package's files and
+  `agent-harbor`'s versioned dependency on it, in the `.deb` and `.rpm`, and checks that
+  neither appears in the Arch or `.apk` packages.
+- The release job's signature checks (`scripts/check-rpm-signatures.sh`, and the
+  `InRelease` and `repomd.xml.asc` verification) run against the keyring built from
+  `packaging/keys/`, not against the signing key's own export.
+- The install script's container tests (debian:12, ubuntu:22.04, ubuntu:24.04,
+  rockylinux:9, fedora) install from a repository signed with a throwaway key whose
+  fingerprint the test pins. Afterwards, `apt update` and `dnf makecache` verify through
+  the keyring package's file, and the package owns that file.
+  - `scripts/build-test-repos.sh` generates the key at test time, signs the APT and YUM
+    test repositories with it, writes its public half to `<output>/keys/`, and replaces
+    the keyring packages with ones built from that directory. CI's `verify-install-script`
+    bundles with `--keys-dir <output>/keys`. `apt-get update` is also run with the
+    package's file moved away, and must then fail.
+  - `just test-install-script-signed-repos` runs the same harness on packages with
+    stand-in payloads, on a host without the release build.
+- The install script refuses a served keyring that holds a key outside its pinned list:
+  the same test, and the faked-host unit tests (`tests/install-script-native-routes-test`).
+- `tests/archive_keyring_test.py` checks the committed key, the builder against
+  `gpg --show-keys` and `gpgv`, and each refusal. `tests/yum-repo-rpm-signing-test` checks
+  that both repository builds refuse a key outside the keys directory and serve its keyring.
+
+##### A later rotation
+
+Once there are installed hosts, a key change follows the guideline's three releases.
+In K, `packaging/keys/` gains the new key, and the keyring package installs both while
+signing is unchanged. In N, both keys sign the metadata for at least 60 days; each
+`.rpm` keeps one signature. In N+1, the new key alone signs, and the old key leaves
+`packaging/keys/`. infra renders the second key's secrets for the overlap.
+
+#### Signed Arch and Alpine repositories
+
+_Approved 2026-12-11 by ZK (signed Arch and Alpine repositories)._ The operator decided on 2026-12-11 to sign both
+repositories, with no `TrustAll` and no `--allow-untrusted` anywhere. It follows the
+guideline's pacman and apk section, [Package Repository Signing Keys][mdg-keys] §4
+(approved the same day). ☐ Not implemented.
+
+| Repository | Signed with                                                                                                                                                                                         | Keyring package                                                                                                                                                                                                         |
+| ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Arch       | the release key: each package has a detached `.sig`; the database is signed with `repo-add --sign`, and `agent-harbor.db.sig` and `agent-harbor.files.sig` are real files in each `$arch` directory | `agent-harbor-keyring`: `/usr/share/pacman/keyrings/agent-harbor.gpg`, `agent-harbor-trusted` and `agent-harbor-revoked`, built from `packaging/keys/`; its install scriptlet runs `pacman-key --populate agent-harbor` |
+| Alpine     | an RSA 4096 key sealed in infra (`release-apk-signing`): `abuild-sign -t RSA256` on `APKINDEX.tar.gz` and on each package                                                                           | `agent-harbor-keys`: `/etc/apk/keys/<keyname>.rsa.pub`, from `packaging/keys/apk/`                                                                                                                                      |
+
+- Both keyring packages are built at the release version, like the `.deb` and `.rpm`
+  one, and `agent-harbor` depends on them at that version in its Arch and `.apk`
+  packages.
+- The Arch repository root serves the release keyring as `agent-harbor-archive-keyring.asc`,
+  like the APT and YUM roots. The Alpine root serves `keys/<keyname>.rsa.pub`, the file
+  the package installs.
+- infra mints the RSA key and seals its private half and its name. The release job
+  refuses to sign with an RSA key whose public half is not in `packaging/keys/apk/`.
+- Before upload, `build-and-upload-repos` installs from both repositories with signature
+  checking on, as it does for APT and YUM.
+- `scripts/verify-arch-repo.sh` and `scripts/verify-alpine-repo.sh` fail on a missing
+  or invalid signature: of the database, of a package, or of `APKINDEX.tar.gz`.
 
 ### Linux Hot-Upgrade Requirements
 
@@ -2482,26 +2791,31 @@ host bundle that contains the FSKit system extension and the `ah` CLI binary as 
 resources. A separate native SwiftUI application (`AgentHarbor.app`) exists in the
 repository as a development playground but is **not** shipped to end users.
 
-Code that runs the installed Electron app (for example `ah ask`, which uses its
-binary as a Node.js runtime) looks for it by electron-builder's `productName`,
-`Agent Harbor.app/Contents/MacOS/Agent Harbor`, and never under the SwiftUI
-app's name, whose executable is not Electron.
+Code that needs a Node.js runtime from the installed app (for example `ah ask`,
+and the ah-lib loop driver behind `ah review` and `ah exec`) uses the app's
+`ah-node` ([PKG-AREQ11](#pkg-areq11-the-app-runs-its-nodejs-programs-on-ah-node-and-never-runs-electron-as-nodejs-statusapproved)).
+It finds the app by electron-builder's `productName`, never under the SwiftUI
+app's name. It never runs the app's Electron executable as Node.js: the shipped
+app's `RunAsNode` fuse is off, so Electron ignores `ELECTRON_RUN_AS_NODE` and would
+open the GUI instead.
 
-Finding the app is not enough to run the ah-lib loop driver with it. The
-driver compiles to CommonJS and `require()`s the ESM-only
+The ah-lib loop driver compiles to CommonJS and `require()`s the ESM-only
 `@agent-harbor/sdk`, `@agent-harbor/workflow-sdk` and
 `@agent-harbor/milestones-file`, which needs a runtime with `require(esm)`
 (Node.js 20.19, 22.12, 23 or newer). The automatic interpreter choice
 (`NodejsInterpreter::Auto`, `crates/ah-core/src/nodejs_interpreter.rs`)
-therefore runs each runtime it finds, Electron first and then `node` on
-`PATH`, with a probe that reads Node.js's `process.features.require_module`,
-and takes the first that reports it. The app pins Electron 41.10.7, which
-embeds Node.js 24.18 and reports it, so the app's own runtime runs the
-workflows and no system Node.js is needed
+therefore runs each runtime it finds, the app's `ah-node` first and then `node`
+on `PATH`, with a probe that reads Node.js's `process.features.require_module`,
+and takes the first that reports it. `ah-node` runs the Node.js of the Electron
+release the app pins (Node.js 24 for Electron 44), so a Mac with only the app
+installed runs the workflows on it
 ([PKG-AREQ5](#pkg-areq5-the-shipped-macos-app-runs-on-electron-35-or-newer-so-it-can-run-the-workflows-itself-statusapproved)).
-An app built before that pin (Electron 33.4.11, Node.js 20.18, as in release
-0.6.17) fails the probe and is skipped; `node` on `PATH` is then used. The lookup takes the first install location that holds the app, so an old
-app in `/Applications` is skipped even when a newer one is in `~/Applications`.
+An app without `ah-node` is skipped, and `node` on `PATH` is used. The lookup
+takes the first install location that holds the app, so an old app in
+`/Applications` is skipped even when a newer one is in `~/Applications`. On
+Linux and Windows the app has no `ah-node` until AHE-M4 and its Electron's `RunAsNode`
+fuse is off too, so the choice there is `node` on `PATH` (the Linux packages' `nodejs`
+dependency); once `ah-node` ships there, it is found first as on macOS.
 Before the probe existed, finding the app (since the lookup used its real
 name) made every `ah review` and `ah exec` workflow on a Mac with the app
 installed fail with `ERR_REQUIRE_ESM` before any agent started.
@@ -2529,9 +2843,8 @@ Agent Harbor.app/                    # Electron app bundle (one per architecture
         codex                        # AI coding agent (upstream's executable, not the Nix wrapper; see below)
         codex-code-mode-host         # Code Mode host codex spawns from beside itself
         codex-acp                    # AI coding agent (ACP variant)
-        claude-code-acp              # /bin/sh launcher: the app's executable runs the adapter as Node.js (see below)
+        claude-code-acp              # /bin/sh launcher: ah-node runs the adapter (see below)
         claude-code-acp-runtime/
-          launch.mjs                 # Bootstrap: removes ELECTRON_RUN_AS_NODE, imports the adapter
           package/                   # The claude-agent-acp npm tree (dist/, node_modules/)
           claude                     # The pinned Claude Code (claude-code-default) the adapter runs
         activate-system-extension    # FSKit extension activator utility
@@ -2562,27 +2875,21 @@ rewrites or refuses.
 
 `claude-code-acp` (the `claude-agent-acp` adapter) is a Node.js program, and
 in the Nix output it is two shell wrappers around the store's Node.js, the
-store's JS tree and the store's `claude`. The app ships no Node.js of its own
-but Electron's, so the bundle runs the adapter with the app's own executable
-as Node.js (operator decision K1 (a), Zahary Karadjov, 2026-11-23; the
-alternatives were a single-file executable or not bundling it). The staging
-script writes:
+store's JS tree and the store's `claude`. The bundle runs it on the app's
+`ah-node` ([PKG-AREQ11](#pkg-areq11-the-app-runs-its-nodejs-programs-on-ah-node-and-never-runs-electron-as-nodejs-statusapproved)). This is K1 (b) as the operator decided it on
+2026-12-06: it replaces K1 (a) of 2026-11-23, which ran the adapter on the app's own
+executable as Node.js and cannot work while the app's `RunAsNode` fuse is off. The
+staging script writes:
 
 - `cli/claude-code-acp`, a `/bin/sh` launcher. It derives every path from its
-  own location (following symlinks), finds the app's executable as
-  `Contents/MacOS/<CFBundleExecutable>` and execs it on
-  `claude-code-acp-runtime/launch.mjs` with
-  [`ELECTRON_RUN_AS_NODE=1`](https://www.electronjs.org/docs/latest/api/environment-variables#electron_run_as_node).
+  own location (following symlinks) and execs `ah-node` on the adapter's entry
+  point in `claude-code-acp-runtime/package/`.
   It sets `CLAUDE_CODE_EXECUTABLE` to the bundled `claude`, overriding the
   caller's as the Nix wrapper's `--set` does, and `DISABLE_AUTOUPDATER=1` and
   `DISABLE_INSTALLATION_CHECKS=1`, as the Nix package of the pinned Claude
-  Code does. Outside an app bundle it exits 127 and says so.
-- `cli/claude-code-acp-runtime/launch.mjs`, which deletes
-  `ELECTRON_RUN_AS_NODE` from the environment and imports the adapter.
-  Electron reads the variable only at start-up; without the deletion,
-  everything the adapter starts (Claude Code, and the commands Claude Code
-  runs) would inherit it, and an Electron application started from such a
-  command would run as Node.js instead of opening.
+  Code does. Outside an app bundle it exits 127 and says so. There is no
+  bootstrap script: nothing the adapter starts inherits an
+  `ELECTRON_RUN_AS_NODE`.
 - `cli/claude-code-acp-runtime/package/`, the adapter's npm package copied
   from the Nix output, without `node_modules/.bin` and without the Claude
   Agent SDK's per-platform native Claude Code (an optional dependency, about
@@ -2597,22 +2904,22 @@ script writes:
   check). It is signed with its own entitlements
   ([Entitlements](#entitlements)).
 
-The main executable runs as Node.js under the hardened runtime with the host
-app's entitlements: V8 needs only `allow-jit` and
-`allow-unsigned-executable-memory`, which the host app already has, and the
-adapter loads no native module. The adapter's `_meta.terminal-auth` login
-methods name `process.execPath`, which is the app's executable; started
-without `ELECTRON_RUN_AS_NODE` it opens the app instead. Agent Harbor does not
-run those methods (it selects a credential headlessly), so this matters only
-to another ACP client pointed at the bundled launcher.
+`ah-node` runs under the hardened runtime with its own entitlements
+([Entitlements](#entitlements)), and the adapter loads no native module. The
+adapter's `_meta.terminal-auth` login methods name `process.execPath`, which is
+`ah-node`. Agent Harbor does not run those methods (it selects a credential
+headlessly), so this matters only to another ACP client pointed at the bundled
+launcher.
 
 <!-- K1-A1 (this "Bundled AI agents" text for claude-code-acp and the
 claude-code-acp-runtime/ entries of the layout tree above: the pinned
 claude-code-default instead of the SDK's own Claude Code, the launcher's
 variables, the ELECTRON_RUN_AS_NODE bootstrap and the terminal-auth limit):
-Approved 2026-11-25 by Zahary Karadjov (bpp-answers-2026-11-25.md Part 2). -->
+Approved 2026-11-25 by Zahary Karadjov (bpp-answers-2026-11-25.md Part 2).
+K1 (b), approved 2026-12-07 by ZK, replaces its ELECTRON_RUN_AS_NODE launcher and
+bootstrap with ah-node. -->
 
-**Open conflict, awaiting an operator decision (2026-11-24):** the DMG's app
+**Why K1 (a) was replaced (2026-11-24 to 2026-12-06):** the DMG's app
 cannot run the launcher. electron-builder's `afterPack` flips the hardened
 Electron fuses on every platform (`electron-app/build-resources/fuses.config.cjs`),
 and they disable `RunAsNode`, as
@@ -2620,12 +2927,17 @@ and they disable `RunAsNode`, as
 requires. With that fuse disabled Electron ignores `ELECTRON_RUN_AS_NODE`, so the
 launcher starts the GUI app instead of Node.js. Release dry runs 45320467851 and
 45414257822 show this: the process was killed (SIGKILL) after 5 s with no output.
-K1 (a) and the Client hardening requirement cannot both hold. See
+K1 (a) and the Client hardening requirement cannot both hold. The
+Sensitive-Data-Sources owner kept the fuse off (2026-11-25), and the operator chose
+Agent Harbor's own Electron with `ah-node` and no interim runtime (2026-12-06), so
+macOS releases wait for AHE-M3. See
 `issues/2026-11-24-the-signed-macos-apps-bundled-claude-code-acp-is-killed-with-sigkill-when-the-release-check-starts-it.org`.
 
 `scripts/check-macos-claude-code-acp.sh` checks a signed app under `env -i`.
-First it reads the app's Electron fuse wire, and it fails at once, naming the
-fuse, when `RunAsNode` is disabled. Then
+First it checks what PKG-AREQ11 requires of the app: its Electron fuse wire has
+`RunAsNode` off, and `ah-node` is signed with the identifier
+`com.agentharbor.AgentHarbor.ah-node` and exactly the entitlements of its file.
+Then
 `claude-code-acp --version` prints the bundled adapter's version,
 `claude-code-acp --cli --help` reaches Claude Code through the adapter, and the
 bundled `claude --version` reports `claude-code-default`. Each command is
@@ -3721,7 +4033,10 @@ former `--nix` route installed a store path with a hand-written unit and never t
    branch (an anonymous HEAD request), else `unstable`. `<user>` is the invoking user
    (`SUDO_USER`, else `USER`). The snapshot daemon operates only on the datasets and paths listed
    in `snapshotDaemon.allowedZfsDatasets` and `allowedBtrfsPaths`, which are empty (deny-all) by
-   default.
+   default. `[status:approved]` An `allowedZfsDatasets` element may also be an attribute set
+   `{ dataset; users; groups; }` that only the named users and groups may use, while a string keeps
+   meaning every member of the access group
+   ([Privileged-Daemon.md § Per-principal ZFS dataset scoping](Sandboxing/Privileged-Daemon.md#per-principal-zfs-dataset-scoping)).
 
 2. **Any other Linux host, whether or not it has Nix**: the
    [Native Installation Flow](#native-installation-flow). The native packages bring the system
@@ -3776,38 +4091,58 @@ Every host that is not NixOS takes this flow ([Installation Method Selection](#i
    - Yes continues with the steps below, which upgrade the installed packages.
 
 3. **Install the prerequisites** that are missing: `ca-certificates`; `curl` when neither `curl`
-   nor `wget` is present; and `gnupg` for APT. They go through the same confirmation as step 4.
+   nor `wget` is present; and gpg, which checks the repository keyring's fingerprints, when
+   it is missing: `gnupg` for APT, `gnupg2` for DNF/YUM. They go through the same
+   confirmation as step 4.
 
-4. **Add the repository and its key.** `SKIP_GPG_CHECK=true`, a test hook, skips the key and marks
-   the repository trusted.
-   - APT: `${APT_REPO_URL}/gpg-key.asc`, dearmored into `/etc/apt/keyrings/agent-harbor.gpg`;
-     `/etc/apt/sources.list.d/agent-harbor.list` holds
-     `deb [signed-by=/etc/apt/keyrings/agent-harbor.gpg] ${APT_REPO_URL} stable main`.
-   - DNF/YUM: `rpm --import ${YUM_REPO_URL}/gpg-key.asc`, then
-     `/etc/yum.repos.d/agent-harbor.repo` with `repo_gpgcheck=1` and `gpgcheck=0`: the repository
-     metadata is signed (`repodata/repomd.xml.asc`) and the packages are not.
-   - Pacman: an `[agent-harbor]` section with `Server = ${ARCH_REPO_URL}/$arch` in
-     `/etc/pacman.conf`, and the key `${ARCH_REPO_URL}/gpg-key.asc` added with `pacman-key`.
-   - APK: `${APK_REPO_URL}/v3.19/main` in `/etc/apk/repositories`, and the key
-     `${APK_REPO_URL}/keys/agent-harbor.rsa.pub` in `/etc/apk/keys/`.
-   - While a repository's key answers 404 (the Arch and Alpine repositories in the
-     [Observed state](#observed-state-2026-11-13)), the script installs no unverified package. It
-     stops with exit status 1 before any change and prints the manual configuration for an unsigned
-     repository (`SigLevel = Never`; `apk add --allow-untrusted`) and why.
+4. **Add the repository and its key.** _Approved 2026-12-11 by ZK (delete SKIP_GPG_CHECK)._ The
+   script has no way to skip a key, in production or in a test. A test bundle is built by
+   `scripts/bundle-install-script.sh` from a throwaway keys directory, so it pins the throwaway
+   keys that sign the test repositories and nothing else. Implemented for APT and DNF/YUM; ☐ not
+   yet for Pacman and APK, where `SKIP_GPG_CHECK=true` still marks the unsigned test repository
+   trusted until they are signed.
+   - APT: `${APT_REPO_URL}/agent-harbor-archive-keyring.pgp`, checked against the pinned
+     fingerprints and written to `/usr/share/keyrings/agent-harbor-archive-keyring.pgp` while no
+     package owns that path; `/etc/apt/sources.list.d/agent-harbor.list` holds
+     `deb [signed-by=/usr/share/keyrings/agent-harbor-archive-keyring.pgp] ${APT_REPO_URL} stable main`
+     ([The release key and its keyring package](#the-release-key-and-its-keyring-package)).
+   - DNF/YUM: `${YUM_REPO_URL}/agent-harbor-archive-keyring.asc`, checked the same way and written
+     to `/etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor` while no package owns it, then
+     `/etc/yum.repos.d/agent-harbor.repo` with
+     `gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor`, `repo_gpgcheck=1` and
+     `gpgcheck=1`: the repository metadata is signed (`repodata/repomd.xml.asc`), and so is each
+     package ([RPM package signatures](#rpm-package-signatures)). No `rpm --import`.
+   - Pacman (approved 2026-12-11, ☐ not implemented, [Signed Arch and Alpine repositories](#signed-arch-and-alpine-repositories)):
+     the script downloads `${ARCH_REPO_URL}/agent-harbor-archive-keyring.asc` and refuses it
+     unless every key in it is pinned. It runs `pacman-key --init` if the keyring has no
+     local key, then `pacman-key --add` the file and `pacman-key --lsign-key` each pinned
+     fingerprint. `/etc/pacman.conf` gains an `[agent-harbor]` section with
+     `SigLevel = Required DatabaseRequired` and `Server = ${ARCH_REPO_URL}/$arch`.
+   - APK (approved 2026-12-11, ☐ not implemented): the script downloads `${APK_REPO_URL}/keys/<keyname>.rsa.pub` and
+     refuses it unless its SHA-256 is pinned. It writes the file to `/etc/apk/keys/`
+     under the same name, only while no package owns it (`apk info --who-owns`), and adds
+     `${APK_REPO_URL}/v3.19/main` to `/etc/apk/repositories`.
+   - The script never writes `SigLevel = Optional`, `TrustAll` or `Never`, never passes
+     `--allow-untrusted`, and has no option to skip a key (☐ Pacman and APK not yet).
    - `${APT_REPO_URL}`, `${YUM_REPO_URL}`, `${ARCH_REPO_URL}` and `${APK_REPO_URL}` default to the
      production URLs and are overridden only by the tests.
 
 5. **Install or upgrade** `agent-harbor` and `tmux`:
-   - APT: `apt-get update`, then `apt-get install -y agent-harbor tmux`.
-   - DNF/YUM: `dnf install -y agent-harbor tmux`, then `dnf upgrade -y agent-harbor`.
-   - Pacman: `pacman -Syu --needed --noconfirm agent-harbor tmux`. This is a full upgrade, because
-     Arch does not support partial upgrades.
-   - APK: `apk update`, then `apk add --upgrade agent-harbor tmux`.
+   - APT: `apt-get update`, then `apt-get install -y agent-harbor-archive-keyring agent-harbor tmux`.
+   - DNF/YUM: `dnf install -y agent-harbor-archive-keyring agent-harbor tmux`, then
+     `dnf upgrade -y agent-harbor`.
+   - Pacman: `pacman -Syu --needed --noconfirm agent-harbor-keyring agent-harbor tmux`. This
+     is a full upgrade, because Arch does not support partial upgrades.
+   - APK: `apk update`, then `apk add --upgrade agent-harbor-keys agent-harbor tmux`.
+   - (Approved 2026-12-11, ☐ not implemented: the keyring package names on the Pacman and APK
+     lines.)
 
-   The script names no other package and removes none. A host with an `agent-harbor-fs` alone
+   The script names no other package and removes none. It names the keyring package so that the
+   package is never autoremoved while the source names its file. A host with an `agent-harbor-fs` alone
    gets `agent-harbor` beside it, which depends on it. The retired `agent-harbor-cli` is not
-   handled: on the development machines that have it, the package manager's conflict applies
-   ([Linux Package Repositories](#linux-package-repositories)).
+   handled: a development machine that has it removes it by hand first
+   ([Linux Package Repositories](#linux-package-repositories); approved 2026-12-11, replacing
+   "the package manager's conflict applies").
 
    `agent-harbor` installs `ah`, `oq`, `ah-fs-snapshots-daemon`, the daemon's service (the
    socket-activated systemd units in the `.deb`, `.rpm` and Arch packages; the OpenRC service
@@ -3816,7 +4151,9 @@ Every host that is not NixOS takes this flow ([Installation Method Selection](#i
 
 6. **Verify.** The script runs `ah --version`, `oq --version` and `agentharborfs-fuse --help`,
    and checks that `/var/lib/agent-harbor/current/opt/agent-harbor/electron/agent-harbor-gui`
-   exists (not on Alpine). It does not start the GUI. A failure exits 1.
+   exists (not on Alpine). On APT and DNF/YUM hosts it checks that `dpkg-query -S` or `rpm -qf`
+   names `agent-harbor-archive-keyring` as the owner of the keyring file. It does not start the
+   GUI. A failure exits 1.
 
 7. **Print the completion message.** Step 1 follows the init system the family's package ships
    the snapshot daemon's service for: systemd for the `.deb`, `.rpm` and Arch packages, OpenRC
@@ -4303,9 +4640,13 @@ This prevents redundant daemon installation and FSKit activation prompts for ins
 **Automated tests:**
 
 - `ci.yml` `verify-install-script` (`scripts/verify-install-script-e2e.sh`): the bundled script, piped
-  into `sh` as users run it, installs from unsigned test repositories built from the run's packages, in
+  into `sh` as users run it, installs from test repositories built from the run's packages, in
   the production layout, on Ubuntu, Debian, Fedora, Rocky Linux, Arch and Alpine. `ah --version`,
-  `oq --version` and `ah --help` then work.
+  `oq --version` and `ah --help` then work. The APT and YUM test repositories are signed with a
+  throwaway key the bundle pins, and the run checks the keyring package
+  ([The release key and its keyring package](#the-release-key-and-its-keyring-package), Checks);
+  the Arch and Alpine ones are unsigned. `just test-install-script-signed-repos` runs the APT and
+  DNF/YUM part on packages with stand-in payloads.
 - `install-script-distro-test.yml` (`tests/install-script-distro-test/`): a branch's bundle against the
   production repositories, on each listed distribution, with the expected outcome per distribution.
   It installs the full `agent-harbor` with its desktop dependencies, so it runs nightly (on `dev`)
@@ -4929,6 +5270,46 @@ change is pending.
 Verified by `tests/windows-msi-update-e2e/`, `windows_update_verdict_parity`,
 `tests/windows_update_publish_test` and `tests/windows_update_contract_test.py`.
 
+<!-- Approved by Zahary Karadjov, 2026-11-29 (bpp-answers-2026-11-29-uac-5.md),
+as written. He asked for the automation (bpp-answers-2026-11-29-uac.md) and
+approved its design and limits (bpp-answers-2026-11-29-uac-3.md) and the
+interim key input (bpp-answers-2026-11-29-uac-4.md) the same day. -->
+
+**The UAC prompt of a per-machine update** (✓ approved by Zahary Karadjov,
+2026-11-29). `windows_uac_update` (`tests/windows-uac-update/`) checks it once
+per release candidate, on a disposable Windows 11 VM restored from a warm
+snapshot through gosti's libvirt backend, with UAC as Windows ships it
+(`EnableLUA` 1, `ConsentPromptBehaviorAdmin` 5, `ConsentPromptBehaviorUser`
+3, `PromptOnSecureDesktop` 1). It runs once per account: an administrator in
+Admin Approval Mode (`uac-admin`, asked Yes or No) and a standard user
+(`uac-user`, asked for an administrator's credentials, which the host types
+for the administrator the prompt preselects). The logged-on account installs
+N per machine, starts the app and runs the update through the helper as the
+app does; the host reads the prompt from the VM's screen by OCR and answers
+it with the VM's keyboard. It requires, for both accounts:
+
+- the prompt is on the secure desktop and shows "Verified publisher:" with
+  the simple name `Get-AuthenticodeSignature` gives for the MSI's signer;
+  the program it names is a Windows Installer package (Windows names the
+  package by its installer-cache copy, `<hex>.msi`, not by the product);
+- declining leaves N installed per machine in the same directory and running
+  again, and `last-result.json` records msiexec's exit code **1602**
+  (the user cancelled), measured for both accounts on Windows 11 23H2
+  on 2026-11-29; 1625 never occurred, and the helper still treats it the
+  same;
+- accepting installs N+1 into the same directory, which then runs.
+
+It does not prove: what a person sees and does (the prompt is read by OCR
+and answered by virtual hardware input); other UAC policies; or the
+production publisher name, unless the run uses a signed release candidate
+(the test certificate shows `Agent Harbor E2E Test`). Two things Windows does
+that the test meets: a prompt requested by a process that is not in the
+foreground is held back as a flashing UAC button on the taskbar until it is
+activated (the test activates it from the keyboard), and an unanswered
+prompt is cancelled after about two minutes, with msiexec exiting 1602. The
+manual steps of BPP-M2u row (k) remain the fallback when the VM pool is
+unavailable.
+
 ### Key Source Files
 
 | File                                                                                 | Purpose                                                                                                                                                                                                                                                                                                                                      |
@@ -5060,6 +5441,20 @@ the set Anthropic signs it with (read from the darwin-arm64 Claude Code
 
 <!-- K1-A2 (the "Bundled Claude Code" entitlements file and table):
 Approved 2026-11-25 by Zahary Karadjov (bpp-answers-2026-11-25.md Part 2). -->
+
+**ah-node** (`electron-app/build-resources/entitlements.mac.ah-node.plist`, signing
+identifier `com.agentharbor.AgentHarbor.ah-node`; [Agent-Harbor-Electron.md § The ah-node gate](Agent-Harbor-Electron.md#the-ah-node-gate)). It gets only what V8
+needs:
+
+| Entitlement                                              | Purpose                |
+| -------------------------------------------------------- | ---------------------- |
+| `com.apple.security.cs.allow-jit`                        | V8's JIT               |
+| `com.apple.security.cs.allow-unsigned-executable-memory` | V8's executable memory |
+
+It carries none of the host app's other entitlements: no
+`keychain-access-groups`, no `application-groups`, no FSKit or
+system-extension entitlement and no provisioning profile. Library validation
+stays on, so it loads only the team-signed framework.
 
 The `system-extension.install` entitlement is **restricted** — it requires explicit
 approval from Apple before it can be included in a Developer ID provisioning profile.

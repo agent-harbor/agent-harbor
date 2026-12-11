@@ -1,0 +1,100 @@
+#+TITLE: Voice-Backend-System's examples name backend ids, a =[voice.tts]= table and =ah voice bench= flags that the code refuses or ignores
+# cspell:ignore nemotron
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b7b7b366b
+  :area: specs/Voice-Backend-System.md § Configuration Shape, § Benchmark Harness, § Integration Points; crates/ah-voice/src/config.rs (=VoiceConfig::from_toml_str=, =RawVoiceConfig=); crates/ah-voice/src/registry.rs (=VoiceBackendRegistry::from_config=); crates/ah-cli/src/voice.rs (=VoiceCommands=)
+  :spec: specs/Voice-Backend-System.md
+  :kind: stale
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  The spec's own examples do not run against the code:
+
+  1. *Backend ids.* § Configuration Shape sets =default_asr = "whisper-cpp"=
+     and declares ASR backends =whisper-cpp= and =nemotron-streaming=
+     (=specs/Voice-Backend-System.md:701-714@b7b7b366b=). The code knows the
+     local Whisper backend as =whisper-local= (=WHISPER_LOCAL_BACKEND_ID=,
+     =crates/ah-voice/src/whisper_local.rs:30=) and Nemotron as
+     =nvidia-nemotron-speech-streaming= (=sherpa_onnx_streaming.rs:34=).
+     =from_toml_str= validates the default ASR id against
+     =is_supported_asr_backend_id= and refuses =whisper-cpp= with "unsupported
+     asr backend id" (=config.rs:234-242@b7b7b366b=); =from_config= refuses any
+     other unknown ASR id the same way (=registry.rs:84-89=). So the example,
+     loaded as the hub's =AH_VOICE_REST_CONFIG=, leaves the hub with no voice
+     pipeline. The shipped example, =configs/voice/local-models.toml=, uses
+     =whisper-local= and =nvidia-nemotron-speech-streaming=.
+  2. *=[voice.tts]=.* The example ends with a =[voice.tts]= table (=provider=
+     ="system" | "openai" | "elevenlabs"=, =voice=, =speed=;
+     =:759-762=). =RawVoiceConfig= has no =tts= field
+     (=config.rs:376-382=) and does not deny unknown fields, so the table is
+     dropped without a word; no OpenAI or ElevenLabs TTS backend exists.
+  3. *The bench command.* § Benchmark Harness gives =ah voice bench --suite
+     specs/fixtures/voice/manager-kickoff.yaml --backends
+     whisper-cpp,nemotron-streaming,piper,kokoro,chatgpt-web,gemini-web --out
+     artifacts/voice-bench/2026-05-18= (=:632-637=). =ah voice bench= takes
+     =--config=, =--output-dir=, =--json-report=, =--markdown= and
+     =--measurement-mode= (=crates/ah-cli/src/voice.rs:222-242=); its suites are
+     the built-in =asr=, =tts=, =vad= and =pipeline= (=benchmark.rs:42-50=), not
+     a YAML file, so the example fails on its first flag.
+  4. *Integration Points* lists the =ah voice= subcommands as =start=, =memo=,
+     =transcribe=, =correct= (=:409=). The CLI has =record=, =synthesize=,
+     =say=, =transcribe=, =vad=, =correct=, =rebuild-dictionary=, =voices=,
+     =samples=, =bench= and =budget=; no =start= or =memo=.
+
+* Expected
+
+  The specification's examples are configuration and commands a reader can
+  copy. The code's names are the settled ones: the Voice Local Backends plan
+  introduced =whisper-local= and the NVIDIA ids
+  (=milestones/Voice-Local-Backends.status.md=), and the shipped example uses
+  them. Proposed: § Configuration Shape uses the registry's ids, drops or
+  marks as planned the =[voice.tts]= table and the official TTS providers, §
+  Benchmark Harness shows the built command (or marks =--suite=, =--backends=
+  and =--out= as planned), and § Integration Points lists the built
+  subcommands. If =whisper-cpp= is meant to stay a name, the registry accepts
+  it as an alias instead.
+
+* Evidence
+
+  Found by reading code at b7b7b366b; nothing was built or run.
+
+  - =rg -n 'whisper-cpp|nemotron-streaming|local-manager' crates --type rust=
+    finds nothing.
+  - =rg -n 'pub const [A-Z_]+_ID: &str' crates/ah-voice/src= lists the
+    registry's ids.
+  - =git show b7b7b366b:milestones/Voice-Local-Backends.status.md= has no
+    known gap about the names or the bench flags.
+  - Searched =issues/= and the audit claim ledger for =whisper-cpp=, =voice
+    bench= and =[voice.tts]=: nothing.
+  - Inferred from code, not measured.
+
+* Related
+
+  - Another =ah voice= gap, =ah voice transcribe= and =ah voice voices=
+    ignoring the user's voice configuration, is claimed by another audit
+    (cli-c); its record has not landed.
+  - issues/2026-12-11-voice-server-backends-read-api-key-file-without-expanding-tilde-unlike-the-llm-provider-key-file-they-cite.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction: write the § Configuration Shape block to a file and run
+  =ah voice voices --config <file>= (or start the hub with
+  =AH_VOICE_REST_CONFIG= pointing at it): the load fails with "unsupported asr
+  backend id 'whisper-cpp'". Run the § Benchmark Harness command: clap refuses
+  =--suite=.
+
+  Test idea: a test in =crates/ah-voice= that parses the spec's Configuration
+  Shape block from the spec file and builds the registry from it (with the
+  browser dialogue entries skipped), so the example cannot drift again.
+
+  Control: the same test over =configs/voice/local-models.toml= builds the
+  registry today.

@@ -119,7 +119,7 @@
 
 * Progress (2026-11-29)
 
-  Two of the launch paths now record their workspace; the issue stays open for the rest.
+  Three of the launch paths now record their workspace; the issue stays open for the rest.
 
   - ACP launches with a task-manager socket record it at workspace-prep time
     (=RunSessions::record_workspace=, called from
@@ -145,13 +145,32 @@
     source checkout, not a dataset the session owns. Tests:
     =crates/ah-cli/tests/session_run_snapshot.rs=
     (=e2e_a_direct_snapshot_launch_records_its_workspace=).
+  - **Direct AgentHarborFS launches** (=--fs-snapshots agentharborfs=, the
+    kernel transport; =agentharborfs-interpose=; and =agentharborfs-fuse= or an
+    =auto= that picks AgentHarborFS, which take the same path) now record
+    theirs before the agent starts
+    (=AgentStartArgs::record_agentharborfs_launch_workspace=, called from
+    =settle_launch_workspace=; manager decision, ah-fleet-mgmt, 2026-11-29,
+    option C). =mountPath= is the host-visible branch directory the agent works
+    in (the prepared =exec_path=), the provider is =agentharborfs=, with
+    =workingCopy=, the branch's =branchId= and its =transport= (=fuse=,
+    =interpose=; decided 2026-11-30, spec text pending approval), and the
+    launch's opt-in as =continuousSnapshots=, which the REST per-event
+    snapshots read instead of the provider. =ah session show= prints the branch directory and
+    provider, and =ah session run= runs a workspace tool there. The session's
+    Git inspection reads the branch directory, which still exists at the
+    session's end while the launch leaves its branch behind
+    (=issues/2026-11-29-an-unsandboxed-direct-agentharborfs-launch-never-removes-its-branch-and-ah-branch-delete-cannot-reach-an-interpose-one.org=).
+    Tests: =crates/ah-cli/tests/session_run_snapshot.rs=
+    (=e2e_session_run_in_an_agentharborfs_session_runs_in_its_branch_directory=,
+    =e2e_session_run_in_an_agentharborfs_interpose_session_runs_in_its_branch_directory=).
 
   Still open:
-  - A direct launch whose workspace is a Git worktree or an AgentHarborFS branch
-    still records no workspace, so its row keeps the source checkout and reads
-    as =in_place=. Recording the prepared path there needs a decision first:
-    the session's Git inspection (=session_git::record_session=) runs at
-    =mountPath= when the session ends, after the launch has removed a worktree.
+  - A direct launch whose workspace is a Git worktree still records no
+    workspace, so its row keeps the source checkout and reads as =in_place=.
+    Recording the prepared path there needs a decision first: the session's
+    Git inspection (=session_git::record_session=) runs at =mountPath= when the
+    session ends, after the launch has removed a worktree.
   - A row with no recorded workspace still defaults to =in_place= in the REST
     projection (=DatabaseSessionStore= rehydration in =models.rs=), not to
     =unrecorded=, which =specs/CLI/session.md= asks for.

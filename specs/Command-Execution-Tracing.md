@@ -354,6 +354,9 @@ drop-privs-exec` decides again as the account it drops to; a socket not yet
 > by a shim-path setting is a client under any file name; a value that is
 > not valid Unicode is withheld and marked; the PTY spawn decides for every
 > recorder path. Reported to the operator.
+>
+> Decided 2026-12-06: the re-injection of a dropped blessing (Propagation)
+> was confirmed by the operator, Zahary Karadjov (relayed by rq-reform-mgr).
 
 **Why Agent Harbor sets a reprobuild variable.** Agent Harbor requires no
 particular build system or development tool. It does know the quirks of
@@ -480,11 +483,9 @@ removes the marker.
   when the shim loaded; the child's socket is still that one; the child is
   given the libraries (the shim's strip path restores no blessing); and the
   child is not marked withheld.
-  The operator's approval did not answer this point explicitly. This
-  re-injection is rq-reform-mgr's reading of the stance that the sandbox does
-  not interfere with the build tool, and it awaits the operator's
-  confirmation: without it, a child whose caller dropped the variable would
-  lose the blessing its action's root has.
+  This re-injection is decided: confirmed by the operator, Zahary Karadjov,
+  2026-12-06 (relayed by rq-reform-mgr). Without it, a child whose caller
+  dropped the variable would lose the blessing its action's root has.
 - A caller's own non-empty value stands, and Agent Harbor does not rewrite it.
 
 **Who decides whether the blessing holds.** Agent Harbor only sets the

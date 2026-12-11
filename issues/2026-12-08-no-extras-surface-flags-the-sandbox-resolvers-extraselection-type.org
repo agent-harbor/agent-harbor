@@ -1,0 +1,44 @@
+#+TITLE: =no_extras_surface_is_left= flags the sandbox resolver's =ExtraSelection= type
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-08
+  :observed_in: agent-harbor agents @ d04576368916
+  :area: crates/ah-extensions/tests/no_extras_surface.rs, crates/ah-cli/src/sandbox_selection.rs
+  :found_by: hub-perf-fanout (the built-in manifest parse cache's gate on nixos-ci-bare-002)
+  :END:
+
+* Observed
+
+  =ah-extensions::no_extras_surface no_extras_surface_is_left= fails on
+  =agents=:
+
+  #+begin_example
+  panicked at crates/ah-extensions/tests/no_extras_surface.rs:368:5:
+  the old "extras" name is still a surface (rename it, or record history with a date):
+    crates/ah-cli/src/sandbox_selection.rs:386 PublicType: pub struct ExtraSelection {
+  #+end_example
+
+  It fails on =d04576368916= with nothing else changed (the test alone, two
+  runs, 2026-12-08: 2 failed). The test reports every public =Extra*= type,
+  because "Extras" is the old name of the Extensions system (M9g of
+  =milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org=).
+  =ExtraSelection= is not that: it is the sandbox profile resolver's "a
+  selection a command contributes besides the shared flags" (a deprecated
+  alias such as =ah sandbox --type=, or a flag that implies one), added by
+  =2c6958de6= "feat(sandbox): reduce every command through the profile
+  resolver (SBP-M3)" on 2026-11-30, after the test.
+
+* Expected
+
+  The test passes on =agents=: either the type is named for what it is
+  without the =Extra= prefix (for example =CommandSelection= or
+  =AdditionalSelection=, with its uses in =sandbox_selection.rs= and its
+  callers), or the scan tells the Extensions name apart from the English
+  word (a named exception for this type, with the reason, in the test).
+
+* Notes
+
+  Renaming the type is the smaller change and keeps the scan's rule
+  simple; the sandbox profile resolver's owner decides the name.

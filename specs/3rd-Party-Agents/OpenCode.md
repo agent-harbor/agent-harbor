@@ -1,3 +1,5 @@
+<!-- cspell:words keybinds -->
+
 # OpenCode — Integration Notes
 
 > Usually this information can be obtained by checking out command-line help screens or man pages for the agent software.
@@ -78,46 +80,75 @@ OpenCode materials reference sessions and exports, which concern conversation st
 
 ### How is the use of MCP servers configured?
 
-OpenCode does not appear to have built-in MCP (Model Context Protocol) server support based on available help documentation:
+OpenCode configures MCP servers in its config file. Source: the documentation
+sources at
+<https://github.com/anomalyco/opencode/tree/dev/services/site/src/docs/content>
+(`config.mdx`, `migrate-v1.mdx`; published at <https://opencode.ai/docs/config/>),
+checked 2026-12-04.
 
-**Command-line options:**
-
-- No MCP-related command-line options documented
-
-**MCP management commands:**
-
-- No MCP management commands available
-
-**Configuration files:**
-
-- No MCP configuration files documented
-
-**Environment variables:**
-
-- No MCP-related environment variables documented
-
-Note: OpenCode may support MCP indirectly through provider integrations, but no direct MCP server configuration is documented.
+- **OpenCode 2:** `mcp.servers.<name>` with `type: "local" | "remote"`;
+  a local server takes `command` as an argv array (`command[]`), a remote one
+  takes `url`.
+- **OpenCode 1 (the local install, 1.19.5):** the flat form `mcp.<name>`
+  with the same `type` field.
+- Agent Harbor's Extensions translator has no verified OpenCode surface yet:
+  its skill and MCP facets are `unverified`, so an Extension's MCP server is
+  reported rather than written (the `skills` and `mcp-servers` entries of
+  the [configuration facet](../Agent-Capability-Model.md#configuration-facet)).
 
 ### Support for custom hooks
 
-For Agent Time Travel feature (commands executed after every agent step), OpenCode does not appear to have built-in support for custom step-level hooks. However, it does provide customization through:
+OpenCode has no shell-hook configuration. Lifecycle hooks are **JS/TS
+plugins**: the `plugins` config key, `.opencode/plugins/` in the project and
+`~/.config/opencode/plugins/` for the user. A plugin subscribes to plugin
+events (tool before/after, session events); OpenCode 2 changed the plugin
+API. Source: `plugins.mdx` at
+<https://github.com/anomalyco/opencode/tree/dev/services/site/src/docs/content>,
+checked 2026-12-04 (the exact event names were not confirmed).
 
-1. **Custom Agents**:
-   - **Agent creation**: `opencode agent create` to create new custom agents
-   - **Agent selection**: `--agent` flag to specify which agent to use
-   - **Agent configuration**: Agents can be customized with different behaviors and capabilities
+Agent Harbor's Time Travel integration does not install an OpenCode plugin;
+custom agents (`opencode agent create`, `--agent`) and server mode
+(`opencode serve`) remain the other extension points.
 
-2. **Provider Integration**:
-   - **Multi-provider support**: Supports various AI providers through the model system
-   - **GitHub integration**: `opencode github` command for GitHub-specific agent management
-   - **Model selection**: `-m, --model` to specify provider/model combinations
+### Configuration schema: OpenCode 2
 
-3. **Server Mode**:
-   - **Headless server**: `opencode serve` starts a headless server
-   - **Network configuration**: `--port` and `--hostname` for server configuration
-   - **API access**: Server mode enables programmatic access to OpenCode functionality
+OpenCode 2 has shipped and renamed most top-level keys; OpenCode 1 still
+reads its own names (the local install is 1.19.5). Source: `config.mdx`,
+`commands.mdx`, `agents.mdx`, `permissions.mdx`, `skills.mdx`,
+`migrate-v1.mdx` at
+<https://github.com/anomalyco/opencode/tree/dev/services/site/src/docs/content>,
+checked 2026-12-04.
 
-Note: While custom agents and server mode provide extensibility, there is no documented support for automatic execution of custom commands after every agent step as required for the Agent Time Travel feature.
+| OpenCode 1                                       | OpenCode 2                                                                                |
+| ------------------------------------------------ | ----------------------------------------------------------------------------------------- |
+| `permission: {bash:{pattern:effect}, edit:…}`    | `permissions: [{action, resource, effect: allow\|ask\|deny}]`, ordered, last match wins   |
+| `bash`, `task`, `write`/`patch` permission names | `shell`, `subagent`, `edit`                                                               |
+| `agent`, `mode`                                  | `agents.<id>` (`mode`: primary/subagent/all; `system`, `permissions[]`, `steps`, `model`) |
+| `command`                                        | `commands.<name>`                                                                         |
+| `provider`                                       | `providers.<id>`                                                                          |
+| `small_model`                                    | `agents.title.model`                                                                      |
+| `enabled_providers` / `disabled_providers`       | managed `policies[]` (`provider.use`, `tool.use`)                                         |
+| `tui.json` (theme, keybinds)                     | one global `~/.config/opencode/cli.json`                                                  |
+| `snapshot`                                       | `snapshots`                                                                               |
+| `lsp` runs language servers                      | `lsp` is accepted but **not run**                                                         |
+
+Other concepts, both versions:
+
+- **Commands:** `.opencode/commands/**/*.md`, `~/.config/opencode/commands/`;
+  frontmatter `description`, `agent`, `model` (`provider/model#variant`),
+  `subagent` (V1 `subtask`); `$ARGUMENTS`, `$1..$n`; `` !`cmd` `` inserts
+  shell output.
+- **Instructions:** `AGENTS.md` from the working directory up to the project
+  root or home (a directory without one uses its `CLAUDE.md`),
+  `~/.config/opencode/AGENTS.md`, and the `instructions` key (paths, globs,
+  URLs).
+- **Skills:** `.opencode/skills/`, `~/.config/opencode/skills`, and for
+  compatibility `.claude/skills`, `.agents/skills`, `~/.claude/skills`,
+  `~/.agents/skills`.
+- **Precedence:** system dir (`/etc/opencode`, `/Library/Application
+Support/opencode`) and the MDM plist are highest; then
+  `~/.config/opencode/opencode.json(c)`, `opencode.json(c)` from the root to
+  the cwd, then `.opencode/opencode.json(c)`.
 
 ### Credentials
 
@@ -531,7 +562,7 @@ file in the project directory:
 OpenCode loads configuration in this order (later overrides earlier):
 
 1. Remote well-known configs (lowest priority)
-2. Global user config (`~/.opencode/opencode.jsonc`)
+2. Global user config (`~/.config/opencode/opencode.json(c)`; checked 2026-12-04 against `config.mdx`, see [Configuration schema: OpenCode 2](#configuration-schema-opencode-2))
 3. Custom config via `--config` flag
 4. Project config (`./opencode.jsonc` in working directory)
 5. Inline config via `OPENCODE_CONFIG_CONTENT` env var (highest priority)

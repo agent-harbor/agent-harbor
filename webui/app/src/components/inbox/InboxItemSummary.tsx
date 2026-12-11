@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * One waiting item as the inbox lists it: its place in the order, the
- * session's label (and the server it is on, in a merged inbox), why it waits
+ * session's label, or what an item no session raised stands for (and the
+ * server it is on, in a merged inbox), why it waits
  * with its countdown brought to the server's now, and the question, clamped.
  * The bell's list (InboxNavigation) and the inbox page's cards
  * (WINBOX-AREQ1) both draw it, so the two read alike.
@@ -12,9 +13,9 @@
 import { Show, type JSX } from 'solid-js';
 import type { InboxItem } from '@agent-harbor/rest-client';
 import {
-  inboxSessionTitle,
-  inboxSessionTooltip,
-  liveExplanation,
+  inboxItemExplanation,
+  inboxItemTitle,
+  inboxItemTooltip,
 } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
 
 export interface InboxItemSummaryProps {
@@ -37,10 +38,10 @@ export function InboxItemSummary(props: InboxItemSummaryProps): JSX.Element {
         </span>
         <span
           class="min-w-0 truncate"
-          title={inboxSessionTooltip(props.item.session)}
+          title={inboxItemTooltip(props.item)}
           data-testid="inbox-list-item-label"
         >
-          {props.label ?? inboxSessionTitle(props.item.session)}
+          {props.label ?? inboxItemTitle(props.item)}
         </span>
         <Show when={props.item.server}>
           {server => (
@@ -54,7 +55,7 @@ export function InboxItemSummary(props: InboxItemSummaryProps): JSX.Element {
         </Show>
       </span>
       <span class="self-stretch pl-7 pr-1 text-xs text-secondary">
-        {liveExplanation(props.item, props.serverNowMs)}
+        {inboxItemExplanation(props.item, props.serverNowMs)}
       </span>
       <Show when={props.item.question}>
         {question => (

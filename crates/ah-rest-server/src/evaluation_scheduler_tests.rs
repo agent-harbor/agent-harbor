@@ -155,6 +155,65 @@ fn test_the_first_evaluation_is_the_acting_point() {
     );
 }
 
+/// The host's `manager.acting-lifetime` and `manager.acting-bias`
+/// (`specs/Configuration.md` → `[manager]` Section) replace the installed
+/// setup's defaults when the scheduler starts, and a key left unset keeps
+/// the setup's own value. The schedule the scheduler then plans with acts
+/// at the configured lifetime's acting point; a lifetime shorter than the
+/// one-minute fire margin acts as the item enters.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[test]
+fn test_the_configured_schedule_replaces_the_setups_defaults() {
+    let setup = ManagerEvaluationSetup::new(Arc::new(
+        ah_manager_agent::decision::ScriptedManagerLlm::new(),
+    ));
+    assert!(ManagerScheduleSettings::default().is_empty());
+    let unset = ManagerScheduleSettings::default().apply(setup.clone());
+    assert_eq!(unset.acting_lifetime, DEFAULT_ACTING_LIFETIME);
+    assert_eq!(unset.acting_bias, DEFAULT_ACTING_BIAS);
+
+    let lifetime_only = ManagerScheduleSettings {
+        acting_lifetime: Some(Duration::from_secs(10 * 60)),
+        acting_bias: None,
+    };
+    assert!(!lifetime_only.is_empty());
+    let configured = lifetime_only.apply(setup.clone());
+    assert_eq!(configured.acting_lifetime, Duration::from_secs(10 * 60));
+    assert_eq!(configured.acting_bias, DEFAULT_ACTING_BIAS, "unset: kept");
+    // What the scheduler plans with ([`run`]'s `Schedule`): the configured
+    // lifetime's acting point, 10 min minus the 1-minute margin.
+    let planned = |setup: &ManagerEvaluationSetup| {
+        let schedule = Schedule {
+            curve: setup.curve,
+            acting_bias: setup.acting_bias,
+            acting_lifetime: setup.acting_lifetime,
+            decision_p90: Duration::ZERO,
+        };
+        let mut timer = ItemTimer::new(ENTERED, AutoAnswerTiming::Earliest);
+        timer.plan(&schedule, None);
+        at(&timer)
+    };
+    assert_eq!(
+        planned(&configured),
+        Some((9 * MIN, EvaluationReason::Elapsed))
+    );
+
+    let both = ManagerScheduleSettings {
+        acting_lifetime: Some(Duration::from_secs(30)),
+        acting_bias: Some(0.8),
+    }
+    .apply(setup);
+    assert_eq!(both.acting_lifetime, Duration::from_secs(30));
+    assert_eq!(both.acting_bias, 0.8);
+    assert_eq!(
+        planned(&both),
+        Some((0, EvaluationReason::Elapsed)),
+        "a lifetime below the margin acts as the item enters"
+    );
+}
+
 /// The acting point's lifetime is capped at `manager.acting-lifetime`
 /// (operator decision, 2026-11-11): an estimate longer than it acts as the
 /// cap would, a shorter one keeps its own lifetime. A cache deadline
@@ -574,4 +633,151 @@ fn the_scheduler_claimant_names_its_server_and_a_session_hold_still_works() {
         claims.claim(&item, &daemon.wire(), NOW + 3).is_err(),
         "and the other server may not"
     );
+}
+
+/// FM-AREQ55: what each decision the scheduler carries out records on the
+/// item. A delivered answer or product decision is `answered`; a reframe is
+/// `reframed`, naming the reframed request the server found over the one
+/// the Manager named, and the Manager's only when the server found none; a
+/// pass-on is `passed_on`. A `continue`, with or without an async question,
+/// records nothing.
+///
+/// @tag unit
+/// @spec specs/Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55
+#[test]
+fn each_decision_records_its_disposition_on_the_item() {
+    use ah_manager_agent::decision::ManagerAction;
+    use ah_rest_api_contract::{InboxManagerDisposition, ManagerDispositionKind};
+    let at = chrono::DateTime::from_timestamp_millis(ENTERED as i64).expect("time");
+    let parse = |json: &str| ManagerAction::parse(json).expect("parse");
+    let expected = |kind, reason: &str, reframed: Option<&str>| InboxManagerDisposition {
+        kind,
+        at,
+        fork_session_id: "mgr-fork-1".to_string(),
+        reason: reason.to_string(),
+        spec_refs: vec!["specs/Build.md#cache".to_string()],
+        sources: vec!["https://example.com/caching".to_string()],
+        reframed_request_id: reframed.map(str::to_string),
+    };
+    let audit = r#""spec_refs":["specs/Build.md#cache"],"sources":["https://example.com/caching"]"#;
+
+    for steer in [
+        r#"{"action":"continue","message":"go on"}"#,
+        r#"{"action":"continue_while_asking_async","message":"go on","feedback_question":"DB?"}"#,
+    ] {
+        assert_eq!(
+            disposition_for(&parse(steer), at, "mgr-fork-1", Some("88")),
+            None,
+            "{steer}"
+        );
+    }
+    assert_eq!(
+        disposition_for(
+            &parse(&format!(
+                r#"{{"action":"answer_blocking_question","answer":"Yes.","rationale":"Settled by the spec.",{audit}}}"#
+            )),
+            at,
+            "mgr-fork-1",
+            None,
+        ),
+        Some(expected(
+            ManagerDispositionKind::Answered,
+            "Settled by the spec.",
+            None
+        ))
+    );
+    assert_eq!(
+        disposition_for(
+            &parse(&format!(
+                r#"{{"action":"make_product_decision","decision":"Adopt B.","reason":"B is in the AREQs.",{audit}}}"#
+            )),
+            at,
+            "mgr-fork-1",
+            None,
+        ),
+        Some(expected(
+            ManagerDispositionKind::Answered,
+            "B is in the AREQs.",
+            None
+        ))
+    );
+    let reframe = parse(&format!(
+        r#"{{"action":"reframe","reason":"The specs leave the policy open.","reframed_request_id":"7",{audit}}}"#
+    ));
+    assert_eq!(
+        disposition_for(&reframe, at, "mgr-fork-1", Some("88")),
+        Some(expected(
+            ManagerDispositionKind::Reframed,
+            "The specs leave the policy open.",
+            Some("88")
+        )),
+        "the request the server found wins over the Manager's"
+    );
+    assert_eq!(
+        disposition_for(&reframe, at, "mgr-fork-1", None),
+        Some(expected(
+            ManagerDispositionKind::Reframed,
+            "The specs leave the policy open.",
+            Some("7")
+        )),
+        "the Manager's request when the server found none"
+    );
+    assert_eq!(
+        disposition_for(
+            &parse(&format!(
+                r#"{{"action":"pass_on","reason":"The developer's call.",{audit}}}"#
+            )),
+            at,
+            "mgr-fork-1",
+            Some("88"),
+        ),
+        Some(expected(
+            ManagerDispositionKind::PassedOn,
+            "The developer's call.",
+            None
+        )),
+        "only a reframe names a reframed request"
+    );
+}
+
+/// A reframe or a pass-on ends the scheduler's work on the wait as a
+/// delivery does: nothing is planned again, and the disposition is kept in
+/// the item's record, so a restarted scheduler neither decides the item
+/// again nor loses what the Manager did with it.
+///
+/// @tag unit
+/// @spec specs/Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55
+#[test]
+fn a_disposed_item_plans_nothing_and_keeps_its_disposition_across_a_restart() {
+    use ah_rest_api_contract::{InboxManagerDisposition, ManagerDispositionKind};
+    let disposition = InboxManagerDisposition {
+        kind: ManagerDispositionKind::PassedOn,
+        at: chrono::DateTime::from_timestamp_millis((ENTERED + ACTING) as i64).expect("time"),
+        fork_session_id: "mgr-fork-1".to_string(),
+        reason: "The developer's call.".to_string(),
+        spec_refs: Vec::new(),
+        sources: Vec::new(),
+        reframed_request_id: None,
+    };
+    let mut timer = ItemTimer::new(ENTERED, AutoAnswerTiming::Elapsed);
+    let planned = timer.plan(&schedule(), None).expect("planned");
+    timer.start();
+    timer.disposed(
+        timer.elapsed_at(planned.evaluation.at_ms),
+        planned,
+        disposition.clone(),
+    );
+    assert_eq!(
+        timer.plan(&schedule(), None),
+        None,
+        "nothing more is planned"
+    );
+    assert_eq!(timer.disposition(), Some(&disposition));
+
+    let record = timer.record();
+    assert_eq!(record.disposition.as_ref(), Some(&disposition));
+    let mut restarted = ItemTimer::new(ENTERED, AutoAnswerTiming::Elapsed);
+    restarted.resume(record);
+    assert_eq!(restarted.plan(&schedule(), None), None);
+    assert_eq!(restarted.disposition(), Some(&disposition));
 }

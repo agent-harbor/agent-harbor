@@ -1,0 +1,24 @@
+launch arguments:
+environment:
+  SAC_M7_PROBE=on
+default model: (none)
+files:
+  -- <root>/workspace/.cursorignore (Workspace)
+     # Agent Harbor agent-config context.ignore for this session
+     /secrets/
+     *.pem
+managed-home settings merged key by key:
+  -- <root>/home/.cursor/cli-config.json (Json, written by delivery)
+     {"attribution":{"attributeCommitsToAgent":false,"attributePRsToAgent":false},"notifications":false,"statusLine":{"command":"ah agent status-line --format 'short line'","type":"command"}}
+report:
+  effort | unsupported | unverified: Cursor's `effort=` model parameter takes values the server supplies per model; listing them needs a logged-in `--list-models`
+  env.SAC_M7_PROBE | delivered | SAC_M7_PROBE set in the agent's environment
+  context.ignore /secrets/ | delivered | in the workspace's `.cursorignore`, excluded from git for the session
+  context.ignore *.pem | delivered | in the workspace's `.cursorignore`, excluded from git for the session
+  context.respect-gitignore | unsupported | Cursor CLI always reads `.gitignore`; `false` has no form
+  telemetry | unsupported | Cursor's privacy mode is an account setting
+  auto-memory | unsupported | Cursor CLI has no memory switch
+  commit-attribution | delivered | `attribution.attributeCommitsToAgent` = false in the managed home's ~/.cursor/cli-config.json (merged before launch; removed at teardown, the agent's own state kept), `attribution.attributePRsToAgent` = false in the managed home's ~/.cursor/cli-config.json (merged before launch; removed at teardown, the agent's own state kept)
+  ui.theme | unsupported | Cursor CLI has no theme setting (`display.mode` is zen or standard)
+  ui.notifications | delivered | `notifications` = false in the managed home's ~/.cursor/cli-config.json (merged before launch; removed at teardown, the agent's own state kept)
+  ui.status-line | delivered | `statusLine` = {"command":"ah agent status-line --format 'short line'","type":"command"} in the managed home's ~/.cursor/cli-config.json (merged before launch; removed at teardown, the agent's own state kept)

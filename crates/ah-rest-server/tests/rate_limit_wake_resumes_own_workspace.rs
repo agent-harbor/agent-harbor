@@ -169,6 +169,7 @@ fn request(working_copy: &str, workspace: &Path) -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 

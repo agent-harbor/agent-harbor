@@ -1,0 +1,79 @@
+#+TITLE: =specs/CLI/ssh.md= documents =-i/--identity=, =--workspace=, =-- AGENT_COMMAND= and WinRM =--auth=, which =ah ssh= and =ah winrm= do not take
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/ssh.rs= (=SshArgs=, =WinrmArgs=), =specs/CLI/ssh.md=
+  :spec: =specs/CLI/ssh.md= § ah ssh (lines 15-29) and § ah winrm (lines 39-50) @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =SshArgs= (=crates/ah-cli/src/ssh.rs:36-123@0abed1535a=):
+  - the key file flag is =--key <PATH>= (ssh.rs:45), with no short =-i= and no
+    =--identity=;
+  - the remote directory flag is =--workdir <PATH>= (ssh.rs:63); there is no
+    =--workspace=;
+  - the words after =--= are =prompt_words= (ssh.rs:119-122), "joined into the
+    task prompt" by =SshArgs::to_task_create_args= (ssh.rs:151-158); the agent
+    is chosen with =--agent TYPE[@VERSION]= (ssh.rs:83). Nothing runs the words
+    as an agent command.
+  - Also accepted and not documented in ssh.md: =--password=, =--agent-auth=,
+    =--os=, =--daemon-url=, =--daemon-sha256=, =--prompt=, =--prompt-file=,
+    =--branch=, =--starting-point=, =--from-snapshot=.
+
+  =WinrmArgs= (ssh.rs:214-218) only flattens =SshArgs=; it has no =--auth
+  <METHOD>=, so =ah winrm host --auth negotiate= is refused. (Opening a WinRM
+  session returns =RemoteTransportError::WinrmNotYetImplemented=; full Windows
+  support is milestone M6, planned.)
+
+* Expected
+
+  =specs/CLI/ssh.md:16-28@0abed1535a=:
+
+  #+begin_example
+  ah ssh [USER@]HOST[:PORT] [OPTIONS] [-- AGENT_COMMAND...]
+    -i, --identity <FILE>        SSH private key file
+    --workspace <DIR>            Remote workspace directory to target
+  #+end_example
+
+  =specs/CLI/ssh.md:40-49=: =ah winrm … --auth <METHOD>  Authentication method
+  (negotiate, basic, certificate)=.
+
+  The domain spec agrees with the code, not with ssh.md:
+  =specs/SSH-Remote-Sessions.md= § 3 User-Facing UX (around line 406) gives
+  =[--key <path> | --password | --agent] [--workdir <path>] … --agent claude --
+  "implement the feature"= (the prompt after =--=). That synopsis is itself
+  ambiguous: it names =--agent= both for agent authentication and for the coding
+  agent; the binary spells the former =--agent-auth=. ssh.md does not say that
+  =ah winrm= cannot open a session yet.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading: =git show origin/agents:crates/ah-cli/src/ssh.rs= lines 36-123 and 214-218;
+  =git show origin/agents:specs/SSH-Remote-Sessions.md | sed -n '404,430p'=;
+  milestone =milestones/SSH-Remote-Sessions.milestones.org= M10 (completed: the
+  =ah ssh= / =ah winrm= surface) and M6 (planned: Windows parity, no =--auth=
+  deliverable).
+
+* Related
+
+  - =2026-12-10-ah-ssh-ignores-the-global-non-interactive-and-json-flags.org= (this audit).
+  - =specs/CLI/task.md:142,210= (the =ah task --remote= alias, which uses =--remote-key= / =--remote-workdir=).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah ssh -i ~/.ssh/id_ed25519 user@host --help= and =ah ssh user@host --workspace /srv --help=
+  exit 2 ("unexpected argument"); =ah ssh user@host -- claude= starts the default
+  agent with the prompt "claude". Adding an =ah ssh= row to the =COMMANDS= table of
+  =crates/ah-cli/tests/cli_doc_flag_parity.rs= would fail on =--identity= and
+  =--workspace=.

@@ -1,0 +1,106 @@
+#+TITLE: A Manager's session on a server relaunches its agent as a new session on that server
+
+* Issue
+  :PROPERTIES:
+  :status: fixed
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor mgr-substrate f00eb784d9 (agents 12dd918e72), FM25 S5's process e2e
+  :area: crates/ah-rest-server/src/executor.rs (push_manager_credential_env), crates/ah-cli/src/common_agent_flags.rs (server_target), crates/ah-cli/src/rest_cli.rs (direct_api_base_url_for)
+  :spec: specs/Manager-Agent.md § "How the credential reaches the session" (FM23, B38); specs/Remote-Mode.md and specs/Self-Hosted-Fleet.md (=AH_API_BASE_URL= selects the server a launch is created on)
+  :owner: fm-mgr
+  :END:
+
+* Observed
+
+  =a_manager_on_the_hub_answers_a_native_question_on_a_daemon=
+  (=crates/ah-cli/tests/fm25_fleet_manager_e2e.rs=) runs a real
+  =ah server start= hub with =[manager] agent = "claude"= and
+  =AH_MANAGER_MECHANISM=fresh-spawn=. Its evaluation scheduler claims the
+  item at the session's origin (correct), then launches the Manager's
+  session. The executor mints the Manager credentials for that session
+  ("minted Manager session credentials (AH_JWT, AH_API_BASE_URL)"). The
+  session's recorded command is the launcher =ah claude --no-record
+  --no-sandbox --working-copy in-place <prompt>=. That launcher reads the
+  ambient =AH_API_BASE_URL= as its server target
+  (=CommonAgentFlags::server_target= → =direct_api_base_url_for=), so it
+  does not run the agent: it posts =/api/v1/tasks= to the hub with the
+  Manager's JWT (=auth_mode="bearer-jwt"=) and exits in under a second. The
+  hub then runs the Manager's prompt as a second, ordinary session, whose
+  reply the scheduler never reads. The scheduler logs "no JSON action object
+  found in Manager response" and retries a minute later, again creating a
+  stray session each time. The stray sessions end their turn and show in the
+  hub's inbox.
+
+  A daemon's Manager (FM25 S4, the same test file) is not affected: its
+  daemon mints no Manager credentials, so its launcher runs the agent
+  locally.
+
+  With =push_manager_credential_env= returning early (an experiment, not
+  kept) the same test passes in 44 s: the hub's Manager is asked once, the
+  claim is held at B, and B's agent receives the answer once.
+
+* Expected
+
+  FM23 gives the Manager's agent =AH_JWT= and =AH_API_BASE_URL= so that its
+  =ah agent …= commands reach the server. It does not say that the launcher
+  that starts the agent inside the session must ignore them, and the
+  Remote-Mode spec says =AH_API_BASE_URL= makes a launch a server launch.
+  The two specs meet at the Manager's own launch, and neither decides it.
+
+* Fix
+
+  Fixed in the launcher (decision: operator, relayed by fm-mgr: pin only the
+  executor's own recorded launch to this machine). The launcher the executor
+  records is =ah agent record --task-manager-socket … --session-id … -- ah
+  claude --no-record …=; there is no outer launcher, so the =--no-record=
+  process is the one that took the server path. A launch with
+  =--no-record= under a recorder that reports its session to a task manager
+  (=AH_TASK_MANAGER_SOCKET= and =AH_SESSION_ID= set, as the recorder exports
+  them to the command it records) no longer takes the ambient
+  =AH_API_BASE_URL= as its target: =common_agent_flags::launch_server_target=,
+  used by =CommonAgentFlags::server_target= and
+  =AgentStartArgs::direct_remote_base_url= alike. =--server= on its command
+  line still is a target. =--no-record= alone is not the pin, because a
+  caller types it too (=executor_discovery= launches =ah session new
+  --no-record --executor …= against an ambient =AH_API_BASE_URL=). The
+  variables alone are not the pin either: both are in =INTERNAL_ENV_VARS=,
+  but the Linux and Windows sandbox arms of =ah agent start= hand them to a
+  sandboxed agent again. The agent's own launches carry no =--no-record=,
+  so the Manager's =ah claude --label ah.conversation=<id>= (FM-AREQ52)
+  stays a server launch. Spec sentences in =specs/Self-Hosted-Fleet.md=
+  (M14 launchers) and =specs/Manager-Agent.md= (the credential paragraph);
+  pinning only the executor's recorded launch is approved (operator,
+  2026-12-05, relayed by fm-mgr), the rule identifying that launch is
+  approval pending. Regression tests:
+  =common_agent_flags::tests::the_recorded_launch_of_a_session_ignores_the_ambient_server=
+  and its three companions; FM25 S5's e2e is green.
+
+  Not covered: a placed Manager session (FM23 step 4b) launched by a remote
+  executor; it is pinned too if that executor records its launcher with a
+  task-manager socket, which was not checked. Nor is a sandboxed agent
+  that types =--no-record= on a launch of its own while the session gives
+  it =AH_API_BASE_URL= (the sandbox hands it both recorder variables): that
+  launch runs on its machine, not on the server. No agent is known to do
+  so.
+
+  The candidates considered before the decision:
+  1. The executor hands the credentials to the agent but not to the
+     launcher (for example under names the launcher translates into the
+     agent's environment after it decided where to run).
+  2. A launch inside a session the server itself started (the recorder's
+     =--no-record= launcher, or =AH_SESSION_ID= naming the session) ignores
+     an ambient =AH_API_BASE_URL= as a target, and only =--server= /
+     =--api-base-url= on the command line make it a server launch.
+  Either one needs a regression test at the launcher, and FM25 S5's e2e
+  then turns green.
+
+  Candidate 2 in its blanket form conflicts with FM-AREQ52: the Manager
+  starts a worker for a conversation with =ah claude --label
+  ah.conversation=<id>=, which must be a server launch through the
+  ambient =AH_API_BASE_URL= (=--label= is refused on a launch on this
+  machine). So the agent and its children must keep reading the ambient
+  target. Only the one launcher the executor itself records for the
+  session must run here. That favours candidate 1, or a narrow form of 2
+  keyed on the executor's own launch (a hidden executor-surface flag, like
+  =--prompt-snapshot=, that pins the launch to this machine), not on any
+  launch inside a session.

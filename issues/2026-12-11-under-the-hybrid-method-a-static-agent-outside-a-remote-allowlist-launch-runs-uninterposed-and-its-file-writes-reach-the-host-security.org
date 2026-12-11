@@ -1,0 +1,86 @@
+#+TITLE: Under the hybrid method a static agent outside a remote allowlist launch runs uninterposed, and its file writes reach the host (SECURITY)
+# cspell:ignore uninterposed
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor agents 56b0a9b1b7 (code reading, spec-implementation audit audit/ah-top-9-1210; not run)
+  :area: =crates/ah-cli/src/agent/start.rs= (AgentHarborFS static-binary leak guard), =crates/ah-agents/src/pty_running_agent.rs= (=agentharborfs_static_preload_guard=, =static_supervise_wrap=, =PtyRunningAgent::spawn_in=)
+  :spec: =specs/Static-Binary-Command-Interception.macOS.md= "Decision — a tiered strategy" (Tier 1), "Mach-O DYLD-immunity sniffer"; =specs/Static-Binary-Command-Interception.md= SBI-H5
+  :severity: medium
+  :class: security
+  :END:
+
+* Observed
+  Only one launch path injects the hybrid shim: wrapping the agent in
+  =ah agent static-hybrid=. That wrapper is applied in two places, both only
+  when remote command routing AND allowlist mode are on:
+  - =crates/ah-agents/src/pty_running_agent.rs:982-1030@56b0a9b1b7=
+    (=static_supervise_wrap=): returns =None= unless =redirect= is
+    =CommandRedirect::Remote=, =AH_CMDTRACE_ALLOWLIST_SOCKET= is set, and the
+    program is immune.
+  - =crates/llm-api-proxy/src/main.rs:5318-5350@56b0a9b1b7=: the same
+    "remote+allowlist routing" condition.
+
+  The AgentHarborFS static guards translate to H5 without checking that the
+  wrapper will be applied:
+  - =crates/ah-cli/src/agent/start.rs:10353-10406@56b0a9b1b7=, for
+    =--fs-snapshots agentharborfs-interpose=: for an immune agent with
+    =AH_STATIC_SYSCALL_INTERCEPTION_METHOD=hybrid= it sets
+    =AH_H5_FS_INTERPOSE_SOCKET= / =AH_H5_FS_INTERPOSE_PREFIX=, skips the
+    preload, and logs "routing file mutations to the in-tracee H5 policy
+    (hybrid)". With hybrid and no socket it only warns and skips the preload.
+    Only the non-hybrid branch fails (=anyhow::bail!=).
+  - =pty_running_agent.rs:1155-1170= (=agentharborfs_static_preload_guard=):
+    under hybrid it returns =error: None=, strips the preload and the
+    =AGENTHARBORFS_INTERPOSE_*= markers, and adds the H5 variables.
+    =spawn_in= (lines 266-318) applies that and, when =supervise= is =None=,
+    spawns the agent directly.
+
+  Nothing reads =AH_H5_FS_INTERPOSE_*= except the injected hybrid shim. So
+  in a local interpose session, in a remote session without allowlist
+  routing, and on macOS (where =ah agent static-hybrid= is Linux-only,
+  =crates/ah-cli/src/agent/static_hybrid.rs:85=, and the guard has no platform
+  check), the immune agent runs with no interposition at all. Its file writes
+  go to the real host paths: the checkout the AgentHarborFS branch was meant
+  to isolate, or the local disk instead of the remote. The default
+  (supervisor) method refuses these launches, and its refusal message tells
+  the user to re-run with =--static-syscall-interception-method hybrid=
+  (start.rs:10397-10405, pty_running_agent.rs:1176-1185), including on macOS.
+
+* Expected
+  =specs/Static-Binary-Command-Interception.macOS.md:294-296@56b0a9b1b7=: the
+  tiered strategy is adopted "most importantly — **never silently leaking** a
+  DYLD-immune agent's file/command I/O to the host". Lines 436-439: the
+  sniffer is wired into the guard call sites "so an immune macOS agent **fails
+  loud** instead of silently leaking".
+
+  =specs/Static-Binary-Command-Interception.md:239-240@56b0a9b1b7= (SBI-H5):
+  "H5 exists to give the =--agentharborfs= overlay / =connect=-redirect /
+  sudo-broker **parity** to static agents that DO need them."
+  =milestones/Static-Binary-Command-Interception.milestones.org:68@56b0a9b1b7=
+  (M4, completed): "immune agents route to hybrid or fail loud instead of
+  silently leaking file I/O to the host".
+
+  So a guard that hands the socket to H5 should also make sure the launch is
+  wrapped in =static-hybrid= (or refuse), and on macOS it should refuse
+  whatever the method.
+
+* Evidence
+  Inferred from code reading. Outside a remote allowlist launch, the guards
+  (start.rs:10353-10406, pty_running_agent.rs:1155-1170) hand an immune agent
+  to H5 with no =ah agent static-hybrid= wrapper (pty_running_agent.rs:982-1030),
+  so its writes reach the host checkout instead of the AgentHarborFS branch.
+  =crates/ah-static-inject/tests/hybrid_launch_h5_fs.rs= calls
+  =run_hybrid_launch= directly, so it does not cover this wiring.
+
+* Related
+  - =issues/2026-12-10-grok-recording-notes-say-static-grok-fs-interposition-is-not-wired.org=
+    (ah-3p-b) reads the =start.rs= hybrid branch as wired; it is wired only
+    for remote + allowlist launches.
+  - =issues/2026-12-11-a-static-agents-rename-under-the-h5-interpose-prefix-runs-on-the-local-file-system-though-the-spec-says-it-is-forwarded.org=
+    (a gap inside the H5 policy itself).
+  - Searched =issues/= and the audit ledger for "static" with "leak",
+    "hybrid", "H5", "agentharborfs_static_preload_guard". Only the ah-3p-b
+    record above.

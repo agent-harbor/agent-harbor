@@ -583,7 +583,10 @@ mod tests {
                         None,
                         &ah_tui::view_model::context_breakdown::SessionUsage::default(),
                         &mut ah_tui::status_widgets::StatusWidgetHost::default(),
-                        Some(&versions),
+                        ah_tui::view::status_popup::PopupModels {
+                            versions: Some(&versions),
+                            ..Default::default()
+                        },
                         &ah_tui::theme::Theme::default(),
                     );
                 })

@@ -150,7 +150,11 @@ into a trampoline / hook page. This was required because real grok's musl
 - `stackable_linux_aarch64_decode_one` — **fixed 4-byte** decoder (no
   variable-length walk); refuses the non-relocatable forms so a window never
   spans them: `svc`/`brk`/`hlt` (the `0f 05` analogue), `ret`/`br`/`blr`/`eret`,
-  and PC-relative `adr`/`adrp`/`ldr (literal)`.
+  and PC-relative `adr`/`adrp`/`ldr (literal)`. It also refuses an instruction
+  that writes `x16` (as its destination, the second register of a load pair,
+  or a written-back base): the trampoline's jump-back loads its target into
+  `x16` after the window runs, so a value the window left there for the code
+  that follows would be lost.
 - `stackable_linux_aarch64_relocate_window` — rebases the relocatable A64
   branches copied into a trampoline: `b`/`bl` (imm26), `b.cond`/`cbz`/`cbnz`
   (imm19), `tbz`/`tbnz` (imm14); fails loudly (UNSUPPORTED_INSTRUCTION) if a

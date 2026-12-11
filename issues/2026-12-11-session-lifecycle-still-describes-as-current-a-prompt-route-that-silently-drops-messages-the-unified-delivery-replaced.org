@@ -1,0 +1,68 @@
+#+TITLE: Session-Lifecycle still describes as current a prompt route that silently drops messages, which unified delivery replaced
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Session-Lifecycle.md ("Current Architecture (what exists today)", "Session State")
+  :spec: =specs/Session-Lifecycle.md= "Current Architecture (what exists today)", "Unified Delivery"
+  :severity: low
+  :kind: contradiction
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  The section titled as today's state describes the state before the
+  =Session= abstraction:
+  =specs/Session-Lifecycle.md:51@56b0a9b1b7=: "## Current Architecture (what
+  exists today)", then =:60-66=: "Two unmerged delivery paths exist: Live
+  push — =POST /api/v1/sessions/{id}/prompt= → =TaskController::inject_message=
+  → recorder socket (=InjectInput=). Best-effort: silently dropped if no live
+  recorder is attached. Dormant queue — the =.ah/instructions.md= inbox ...".
+  =specs/Session-Lifecycle.md:103-105@56b0a9b1b7= ("Session State"): "(This
+  replaces today's behavior where =prompt_session= simply errors on a
+  =Paused= session.)"
+
+  The same file's normative section says the opposite, and the code follows
+  it: =specs/Session-Lifecycle.md:241-244@56b0a9b1b7= ("Unified Delivery"):
+  "A delivery is refused only when /no/ transport can carry it ... That
+  refusal names every cause; it is never a silent drop." The prompt route
+  commits the message to the durable inbox and routes it through
+  =Session::deliver= (=deliver_to_session_as_inner=,
+  =crates/ah-rest-server/src/session_delivery.rs:2770-2945@56b0a9b1b7=), and a
+  =Paused= session is resumed, not refused (=SessionStatus::liveness= maps it
+  to =Dormant=, =crates/ah-rest-api-contract/src/types.rs:329-346@56b0a9b1b7=).
+  The summary at line 21 says the abstraction "is fully implemented and
+  operational".
+
+* Expected
+  The section that says what exists today describes the unified delivery
+  boundary, or is retitled as history ("before the Session abstraction"),
+  so a reader does not take the silent-drop path or the =Paused= refusal as
+  current behaviour.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Comparison of the quoted lines and the code at =56b0a9b1b7=; nothing run.
+  =grep -n 'what exists today\|silently dropped\|today.s behavior' specs/Session-Lifecycle.md=
+  shows the three stale passages.
+
+* Related
+  - =specs/REST-Service/API.md= § "Send Prompt to Existing Session" already
+    describes the durable inbox and "A paused session is therefore resumed,
+    not rejected."
+  - Searched =issues/= for "what exists today", "unmerged delivery",
+    "silently dropped" and the cross-session ledger; no record.
+
+* Confirmation
+  Not yet confirmed. A doc check: assert that
+  =grep -n 'what exists today\|silently dropped\|today.s behavior' specs/Session-Lifecycle.md=
+  finds nothing outside a section marked as history; it fails today on
+  lines 51, 60-66 and 103-105. Pair it with a test in the
+  =crates/ah-rest-server= suite that =POST /api/v1/sessions/{id}/prompt= to a
+  session with no live recorder commits the message to the durable inbox
+  and a =Paused= session is resumed, not refused, showing the code follows
+  "Unified Delivery". Control: the grep for the normative "it is never a
+  silent drop" (:241-244) matches today.

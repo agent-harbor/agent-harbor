@@ -124,7 +124,7 @@ export const Populated: Story = {
 
 /** A focused item: its question, Open session and its session's changes in the right sidebar. */
 export const FocusedItem: Story = {
-  render: () => page({ items: ITEMS, item: ITEMS[4]!.session.id }),
+  render: () => page({ items: ITEMS, item: ITEMS[4]!.session!.id }),
   play: async (context: { canvasElement: HTMLElement }) => {
     await focusedCardInView(context);
     await within(context.canvasElement).findByTestId('inbox-page-item');
@@ -154,7 +154,7 @@ export const Failed: Story = {
 
 /** Two hundred items, the 150th focused from a link: the list scrolls to it. */
 export const LongList: Story = {
-  render: () => page({ items: LONG, item: LONG[149]!.session.id }),
+  render: () => page({ items: LONG, item: LONG[149]!.session!.id }),
   play: focusedCardInView,
 };
 
@@ -166,7 +166,7 @@ export const RefreshHeld: Story = {
   render: () =>
     page({
       reads: [ITEMS.slice(1, 12), [ITEMS[0]!, ...ITEMS.slice(1, 12).reverse()]],
-      item: ITEMS[3]!.session.id,
+      item: ITEMS[3]!.session!.id,
       refreshMs: 300,
     }),
   play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
@@ -198,7 +198,7 @@ const ofKind = (kind: string, nth = 0) => MANAGER.filter(item => item.kind === k
  * (reframed) question or an approval, answered in its card, top to bottom.
  */
 export const ManagerActive: Story = {
-  render: () => page({ item: MANAGER[0]!.session.id }),
+  render: () => page({ item: MANAGER[0]!.session!.id }),
   play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
     const canvas = within(canvasElement);
     await waitFor(() =>

@@ -777,10 +777,22 @@ let results = run_matrix_test(&agents, &scenario_path, |agent, path| async move 
     run_agent_scenario_test(agent, path).await
 }).await;
 
-// A failed cell fails the test; an all-skipped matrix (no agent binary installed) passes.
-anyhow::ensure!(!results.has_failures(), "matrix failed: {}", results.summary());
-assert!(results.has_passes() || results.skipped.len() == agents.len());
+// Every listed agent must pass: a failed cell, a missing binary or an
+// incompatible scenario fails the test.
+ensure_matrix_results_all_passed(&results, &agents)?;
 ```
+
+A matrix lists its agents explicitly, and every listed agent is required.
+`ensure_matrix_results_all_passed` fails the test on a failed cell, on any
+skip, and on fewer passes than listed agents. The one tolerated skip is a host
+that cannot run the agent's binary: the runner's pre-flight probe sets the
+agent's variable from `matrix_tracked_skip_env_vars` (for example
+`AH_TEST_OPENCODE_INCOMPATIBLE`), and the skip is recorded through
+`ci_skip_tracker`, so CI reports it rather than counting it as coverage. A
+matrix that may run where some agents are not installed (an extension proof
+that needs one real cell) instead requires at least one passing cell and
+accepts only `AgentNotAvailable` skips. No matrix passes with every cell
+skipped.
 
 ### Harness Matrix (`harness_matrix.rs`)
 

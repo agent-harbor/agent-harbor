@@ -35,6 +35,24 @@ describe('ExecutorSummary', () => {
     });
   });
 
+  // specs/Design-System/WebUI/dashboard.md DASH-38: a summary that cannot be
+  // read shows "Executors unavailable", never the empty state. Expected to fail
+  // while the fetcher turns a failed request into the empty summary; the fix
+  // turns this into a plain `it` and retires the empty-fallback test above.
+  it.fails(
+    'says the summary is unavailable, not that there are no executors, when the endpoint fails',
+    async () => {
+      read.mockRejectedValue(new Error('backend unavailable'));
+
+      render(() => <ExecutorSummary read={read} />);
+
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: /executors unavailable/i })).toBeInTheDocument();
+      });
+      expect(screen.queryByRole('button', { name: /no executors/i })).toBeNull();
+    },
+  );
+
   it('renders the loaded executor count when the endpoint responds', async () => {
     read.mockResolvedValue({
       total: 3,

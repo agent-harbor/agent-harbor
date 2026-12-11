@@ -1,0 +1,56 @@
+#+TITLE: The model mark shows every Gemini model in the small tier, because "gemini" contains "mini"
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/activity-feed/marks.tsx= (=modelTier=)
+  :spec: =specs/Design-System/WebUI/activity-feed-gui.md= FST-7, § 1.2 The model mark
+  :severity: medium -- every Gemini model (Pro included) gets the dashed small-tier ring, so the tier cue FEED-11/FEED-15 rely on is wrong for a whole provider
+  :END:
+
+* Observed
+
+  =modelTier= (webui/shared/src/components/activity-feed/marks.tsx:102-107@0abed1535a)
+  tests the small-tier words as unanchored substrings, before the large-tier test:
+
+  #+begin_src ts
+  export function modelTier(id: string): ModelTier {
+    const name = id.toLowerCase();
+    if (/haiku|mini|nano|flash|lite|small/.test(name)) return 'small';
+    if (/opus|fable|max|ultra|(^|[-_.\s/])pro($|[-_.\s])/.test(name)) return 'large';
+    return 'standard';
+  }
+  #+end_src
+
+  "gemini" contains "mini", so =modelTier('gemini-2.5-pro')= is ='small'=
+  (dashed ring), never ='large'=; any Gemini id without a tier word is also
+  'small' instead of 'standard'. =ModelMark= (marks.tsx:192) uses it for
+  =data-tier= and the ring style. =providerOf= (feed-items.ts:351-358)
+  classifies these ids as =google=, so the feed does draw Gemini marks.
+
+* Expected
+
+  activity-feed-gui.md:105-107@0abed1535a, FST-7: "large (Opus, Fable,
+  =max=, =pro=, =ultra=) — a double ring; standard (Sonnet, unnamed or
+  unknown tiers) — a solid ring; small (Haiku, =mini=, =nano=, =flash=,
+  =lite=, =small=) — a dashed ring. Derived from the model id". =mini= is a
+  tier word (o4-mini, gpt-5-mini), not a substring of a family name.
+
+* Evidence
+
+  Inferred from code reading of =modelTier=. =grep -rn modelTier webui/app/src webui/shared/src=
+  finds only marks.tsx (the definition and one use); no test covers it
+  (=grep -rn "tier\|gemini" webui/app/src/components/activity-feed/__tests__/= finds nothing).
+
+* Reproduction / test idea
+
+  A vitest for =modelTier=: ='gemini-2.5-pro'= → ='large'=,
+  ='gemini-2.5-flash'= → ='small'=, ='gemini-3'= → ='standard'=,
+  ='gpt-5-mini'= / ='o4-mini'= → ='small'=, ='claude-opus-4'= → ='large'=.
+  Fix idea: match tier words as tokens (=(^|[-_.\s/])mini($|[-_.\s])=), as the =pro= test already does.
+
+* Related
+
+  FEED-11, FEED-15 (activity-feed.md); FST-7.

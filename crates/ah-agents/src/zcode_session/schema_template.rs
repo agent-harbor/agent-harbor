@@ -16,6 +16,12 @@
 //! The binary runs in a scratch home with a cleared environment: no
 //! credential, configuration or session of the caller reaches it, and nothing
 //! it writes outlives the call.
+//!
+//! A `zcode` that is the ZCode desktop app is never run: its launcher starts
+//! the desktop window for any argument (`crate::zcode_probe`,
+//! `specs/3rd-Party-Agents/Zai-ZCode.md` § "Identifying the first-party
+//! agent"), so [`schema_template_from_binary`] inspects the executable first,
+//! without running it, and refuses one the desktop app's evidence marks.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -49,10 +55,14 @@ pub(crate) const STORE_RELATIVE: &str = ".zcode/cli/db/db.sqlite";
 ///
 /// # Errors
 ///
-/// The binary cannot be run, does not exit within `timeout` (it is then
-/// killed), fails for another reason than the absent session, or leaves no
-/// store holding the tables the writer fills.
+/// The binary is the ZCode desktop app (it is then not run), cannot be run,
+/// does not exit within `timeout` (it is then killed), fails for another
+/// reason than the absent session, or leaves no store holding the tables the
+/// writer fills.
 pub fn schema_template_from_binary(binary: &Path, timeout: Duration) -> Result<Vec<u8>> {
+    if let Err(reason) = crate::zcode_probe::check_probe_target(binary) {
+        bail!("not building a ZCode schema template: {reason}");
+    }
     let scratch = tempfile::tempdir().context("create a scratch home for the ZCode template")?;
     let home = scratch.path().join("home");
     let work = scratch.path().join("work");
@@ -146,6 +156,25 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
             .expect("make the stand-in executable");
         path
+    }
+
+    /// The ZCode desktop app (an Electron launcher beside `resources/app.asar`)
+    /// is refused without being run: the stand-in leaves a tripwire if it runs.
+    #[cfg(unix)]
+    #[test]
+    fn the_desktop_app_is_refused_unrun() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tripwire = dir.path().join("ran");
+        let binary = script(dir.path(), &format!("touch '{}'", tripwire.display()));
+        std::fs::create_dir_all(dir.path().join("resources")).expect("resources dir");
+        std::fs::write(dir.path().join("resources/app.asar"), b"").expect("app.asar");
+        let error = schema_template_from_binary(&binary, SCHEMA_TEMPLATE_TIMEOUT)
+            .expect_err("the desktop app builds no template");
+        assert!(
+            format!("{error:#}").contains("desktop application"),
+            "{error:#}"
+        );
+        assert!(!tripwire.exists(), "the desktop app must not be run");
     }
 
     #[cfg(unix)]

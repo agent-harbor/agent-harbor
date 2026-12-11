@@ -527,12 +527,26 @@ longer active. A unit of that name that already exists is never adopted or
 stopped: the launch fails (approved by the operator on 2026-12-03: until a daemon adopts
 a runner that outlived it, deliverable 7 of the M4 plan, a relaunch of a
 session whose runner still runs is refused rather than replacing it). Without a user manager, or for a session id that
-cannot be part of a unit's name, the runner stays the daemon's child in the
+cannot be part of a unit's name, or where the user manager does not see the
+daemon's files, the runner stays the daemon's child in the
 daemon's unit (the shape
 [Agent-Session-Supervision.md §5](Agent-Session-Supervision.md#5-recovery-classification-and-continuation-input)
 "Implementation" describes for a daemon-forked runner, not yet the double fork
 of rule 3), and the daemon logs why. _Amendment (Agent Session Supervision M4,
-2026-12-03)._ An `ah <agent>` started by an agent (a sub-session) and a daemon
+2026-12-03)._ The user manager starts a unit in its own mount namespace. A
+daemon hosted in a sandboxed system service (`PrivateTmp=`,
+`ProtectHome=tmpfs`, as a CI runner's service is) sees another filesystem, so
+a unit started from it would not find the runners directory its output goes
+to, or the `ah` it executes, and would fail before it runs
+(`status=209/STDOUT`). Before it chooses a unit the daemon therefore asks the
+user manager to start a probe service whose working directory is the socket
+directory the runners directory is in and which tests that the daemon's own
+executable exists; when the probe fails, the runner is the daemon's child.
+The probe is bounded: its unit carries `RuntimeMaxSec=`, the daemon kills
+`systemd-run` and stops the probe unit when its own wait runs out, and the
+launch waits no longer than a fixed bound above that. A probe that does not
+answer in time counts as a failed one.
+_Amendment (proposed, pending review)._ An `ah <agent>` started by an agent (a sub-session) and a daemon
 spawned from inside an agent's tree (issue
 `2026-11-03-a-daemon-auto-spawned-inside-an-agent-session-dies-when-that-session-ends`)
 go through the same path, so no session's command-tree supervisor adopts
@@ -1020,12 +1034,17 @@ carried across the restart ([OD-4](#od-4-a-half-typed-prompt-at-the-checkpoint))
   may be the agent's wrapping of a long line and not a newline the person
   typed, so joining the rows could restore a changed draft) is read from
   that store or counts as not readable; the declaration says which, per
-  version. A draft of any height never blocks the checkpoint: the idle
-  prompt is recognized by the composer's own edges (the rules around Claude
+  version. A draft of any height never blocks the checkpoint of an agent
+  whose composer has edges: the idle prompt is recognized by the composer's own edges (the rules around Claude
   Code's and agy's, grok's box, opencode's `╹▀` edge), so the rows of a
-  multi-line draft are not mistaken for a dialog. codex draws its composer
-  with no edge and keeps its draft only in memory (measured on 0.165.0: no
-  file, database row or app-server method holds it; `specs/evidence/live-upgrades-lu-m5/codex-draft-store.md`),
+  multi-line draft are not mistaken for a dialog. Cursor CLI draws its
+  composer as a block of background colour with no edge glyph, so its input
+  row is told from a menu's pointer row only by the block's blank padding
+  rows directly above and below it: a Cursor CLI draft of more than one row
+  is not readable and leaves the screen unread, which blocks the checkpoint
+  (the safe side; ☐ pending approval, SAC-M8, 2026-12-10). codex draws its
+  composer with no edge and keeps its draft only in memory (measured on
+  0.165.0: no file, database row or app-server method holds it; `specs/evidence/live-upgrades-lu-m5/codex-draft-store.md`),
   so the screen cannot show where the draft ends: the declaration's `draft`
   is `EmptyOnly`, an empty composer (or its placeholder) is an empty draft,
   and every other codex draft is not readable and is reported, never restored
@@ -1399,6 +1418,7 @@ authoritative:
 | Grok        | `Stop` / `StopFailure` / `StopCancelled` hooks                                  | `grok --resume <id>`               | assumption: none beyond the process tree                                                                                                                                                                                                                                        | ✓ `session_forker.rs`                                                                 |
 | OpenCode    | root `session.status` idle (AH plugin)                                          | `opencode --session <id>`          | assumption: none beyond the process tree                                                                                                                                                                                                                                        | ✓ `session_forker.rs`                                                                 |
 | AntiGravity | `Stop` hook                                                                     | `agy --conversation=<id>`          | assumption: none beyond the process tree                                                                                                                                                                                                                                        | ☐ restored by prompt replay today; LU-M6 adds the argv                                |
+| Cursor CLI  | `stop` hook in `~/.cursor/hooks.json`; only the composer's screen is measured   | `cursor-agent --resume <chatId>`   | unknown                                                                                                                                                                                                                                                                         | ☐ no fork or archived resume (`session_forker.rs` refuses Cursor); no `quit` measured |
 | Amp         | none (no hooks; `agent.end` not seen in the TUI)                                | `amp threads continue <thread-id>` | unknown                                                                                                                                                                                                                                                                         | ☐ no integration; Amp sessions use `new-sessions` until it has a turn-finished signal |
 
 Two current behaviors this relies on and must change (LU-M5):
@@ -2414,7 +2434,10 @@ capsule but did not say which binary a restart runs.
 
 - **Recorded agent executable**: the canonical agent executable and version
   in the current epoch's launch capsule (Agent-Session-Supervision.md §3),
-  the one the session's agent last ran.
+  the one the session's agent last ran. Capsules are kept one per profile
+  generation and epoch, immutable, and the obligation names the current one
+  (§3 "Launch capsules", manager decision 2026-12-10, pending the operator's
+  review); a target launch consumes it as its `ContinuationLaunchSpec`.
 - **Current agent executable**: what a new launch of the same agent with
   the same launch environment resolves now (§ Detecting a pending upgrade).
 - **Recorded runner payload** and **current runner payload**: the same pair

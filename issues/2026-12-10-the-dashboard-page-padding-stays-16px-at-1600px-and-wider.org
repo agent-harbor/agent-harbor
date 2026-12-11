@@ -1,0 +1,31 @@
+#+TITLE: The dashboard's page padding stays 16 px at 1600 px and wider where DASH-3 requires 24 px
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/task-feed/TaskFeed.tsx= (=TaskFeed=)
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-3
+  :severity: low -- one spacing value
+  :END:
+
+* Observed
+
+  The scroll area's content wrapper is =<div class="p-4">= at every width (=webui/app/src/components/task-feed/TaskFeed.tsx:207@0abed1535a=); no breakpoint variant.
+
+* Expected
+
+  specs/Design-System/WebUI/dashboard.md:82@0abed1535a (DASH-3): "Page padding 16 px at 900/1280, 24 px at ≥ 1600".
+
+* Evidence
+
+  Read of TaskFeed.tsx:200-230@0abed1535a. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  =pages-dashboard--default= at 1600: the first draft card's left edge is 24 px from the column edge.
+
+* Related
+
+  —

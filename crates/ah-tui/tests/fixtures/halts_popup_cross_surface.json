@@ -1,0 +1,438 @@
+{
+  "_comment": "Cross-surface fixture of the halts popup (specs/Session-Viewer-Status-Bar.md SVSB-AREQ19, § Halts popup). WRITTEN BY crates/ah-tui/tests/prevented_halts_published.rs (test_halts_popup_tui_rows_for_the_webui_on_the_parity_session) from the TUI popup's lines and the server's leaf table; READ BY that test and by the WebUI (webui/app/src/stand-ins/halts-popup.ts). Regenerate with AH_UPDATE_PREVENTED_HALTS_FIXTURE=1 on the Rust test; do not hand-edit.",
+  "cases": [
+    {
+      "leaves": [
+        {
+          "count": 2,
+          "leaf": "stall.deadlock"
+        },
+        {
+          "count": 1,
+          "leaf": "stall.network"
+        },
+        {
+          "count": 1,
+          "leaf": "safety.prompt"
+        }
+      ],
+      "name": "stalled commands headed, with a lone ungrouped leaf",
+      "rows": [
+        {
+          "kind": "heading",
+          "text": "Stuck commands"
+        },
+        {
+          "kind": "note",
+          "text": "Agent Harbor told the agent what the command was stuck on, and the agent got going again."
+        },
+        {
+          "headed": true,
+          "kind": "leaf",
+          "text": "2 × Command deadlocked"
+        },
+        {
+          "headed": true,
+          "kind": "leaf",
+          "text": "1 × Command stuck on the network"
+        },
+        {
+          "headed": false,
+          "kind": "leaf",
+          "text": "1 × Safety prompt answered"
+        },
+        {
+          "kind": "openAnalytics",
+          "text": "Open analytics"
+        }
+      ]
+    },
+    {
+      "leaves": [],
+      "name": "no prevented halt",
+      "rows": [
+        {
+          "kind": "nothing",
+          "text": "Nothing has been needed yet"
+        },
+        {
+          "kind": "openAnalytics",
+          "text": "Open analytics"
+        }
+      ]
+    },
+    {
+      "leaves": [
+        {
+          "count": 3,
+          "leaf": "proxy.not_in_this_build"
+        },
+        {
+          "count": 1,
+          "leaf": "manager.answer"
+        }
+      ],
+      "name": "a key the table does not hold, after the table's leaves",
+      "rows": [
+        {
+          "headed": false,
+          "kind": "leaf",
+          "text": "1 × Question answered by the Manager"
+        },
+        {
+          "headed": false,
+          "kind": "leaf",
+          "text": "3 × proxy.not_in_this_build"
+        },
+        {
+          "kind": "openAnalytics",
+          "text": "Open analytics"
+        }
+      ]
+    },
+    {
+      "leaves": [
+        {
+          "count": 1,
+          "leaf": "proxy.rate_limit"
+        },
+        {
+          "count": 1,
+          "leaf": "proxy.overload"
+        },
+        {
+          "count": 1,
+          "leaf": "proxy.rotation"
+        },
+        {
+          "count": 1,
+          "leaf": "proxy.overload_resume"
+        },
+        {
+          "count": 1,
+          "leaf": "loop.dispatcher_restart"
+        },
+        {
+          "count": 1,
+          "leaf": "manager.answer"
+        },
+        {
+          "count": 1,
+          "leaf": "manager.continue"
+        },
+        {
+          "count": 1,
+          "leaf": "stall.interactive"
+        },
+        {
+          "count": 1,
+          "leaf": "stall.deadlock"
+        },
+        {
+          "count": 1,
+          "leaf": "stall.network"
+        },
+        {
+          "count": 1,
+          "leaf": "stall.waiting_for_event"
+        },
+        {
+          "count": 1,
+          "leaf": "stall.file_io"
+        },
+        {
+          "count": 1,
+          "leaf": "stall.resource_wait"
+        },
+        {
+          "count": 1,
+          "leaf": "stall.busy_loop"
+        },
+        {
+          "count": 1,
+          "leaf": "stall.unknown"
+        },
+        {
+          "count": 1,
+          "leaf": "safety.prompt"
+        }
+      ],
+      "name": "every leaf",
+      "rows": [
+        {
+          "kind": "heading",
+          "text": "LLM provider"
+        },
+        {
+          "headed": true,
+          "kind": "leaf",
+          "text": "1 × Rate limit waited out"
+        },
+        {
+          "headed": true,
+          "kind": "leaf",
+          "text": "1 × Provider overload waited out"
+        },
+        {
+          "headed": true,
+          "kind": "leaf",
+          "text": "1 × Switched to another account"
+        },
+        {
+          "headed": true,
+          "kind": "leaf",
+          "text": "1 × Resumed after a provider outage"
+        },
+        {
+          "headed": false,
+          "kind": "leaf",
+          "text": "1 × Work loop restarted"
+        },
+        {
+          "kind": "heading",
+          "text": "Manager"
+        },
+        {
+          "headed": true,
+          "kind": "leaf",
+          "text": "1 × Question answered by the Manager"
+        },
+        {
+          "headed": true,
+          "kind": "leaf",
+          "text": "1 × Continued by the Manager"
+        },
+        {
+          "kind": "heading",
+          "text": "Stuck commands"
+        },
+        {
+          "kind": "note",
+          "text": "Agent Harbor told the agent what the command was stuck on, and the agent got going again."
+        },
+        {
+          "headed": true,
+          "kind": "leaf",
+          "text": "1 × Command stuck on a prompt"
+        },
+        {
+          "headed": true,
+          "kind": "leaf",
+          "text": "1 × Command deadlocked"
+        },
+        {
+          "headed": true,
+          "kind": "leaf",
+          "text": "1 × Command stuck on the network"
+        },
+        {
+          "headed": true,
+          "kind": "leaf",
+          "text": "1 × Command waiting for an event that never came"
+        },
+        {
+          "headed": true,
+          "kind": "leaf",
+          "text": "1 × Command stuck on disk I/O"
+        },
+        {
+          "headed": true,
+          "kind": "leaf",
+          "text": "1 × Command waiting on a resource"
+        },
+        {
+          "headed": true,
+          "kind": "leaf",
+          "text": "1 × Command spinning in a loop"
+        },
+        {
+          "headed": true,
+          "kind": "leaf",
+          "text": "1 × Command stalled (cause unknown)"
+        },
+        {
+          "headed": false,
+          "kind": "leaf",
+          "text": "1 × Safety prompt answered"
+        },
+        {
+          "kind": "openAnalytics",
+          "text": "Open analytics"
+        }
+      ]
+    }
+  ],
+  "leafTable": {
+    "groups": [
+      {
+        "key": "proxy",
+        "name": "LLM provider"
+      },
+      {
+        "key": "loop",
+        "name": "Work loop"
+      },
+      {
+        "key": "manager",
+        "name": "Manager"
+      },
+      {
+        "key": "stall",
+        "name": "Stuck commands",
+        "note": "Agent Harbor told the agent what the command was stuck on, and the agent got going again."
+      }
+    ],
+    "leaves": [
+      {
+        "group": "proxy",
+        "key": "proxy.rate_limit",
+        "name": "Rate limit waited out"
+      },
+      {
+        "group": "proxy",
+        "key": "proxy.overload",
+        "name": "Provider overload waited out"
+      },
+      {
+        "group": "proxy",
+        "key": "proxy.rotation",
+        "name": "Switched to another account"
+      },
+      {
+        "group": "proxy",
+        "key": "proxy.overload_resume",
+        "name": "Resumed after a provider outage"
+      },
+      {
+        "group": "loop",
+        "key": "loop.dispatcher_restart",
+        "name": "Work loop restarted"
+      },
+      {
+        "group": "manager",
+        "key": "manager.answer",
+        "name": "Question answered by the Manager"
+      },
+      {
+        "group": "manager",
+        "key": "manager.continue",
+        "name": "Continued by the Manager"
+      },
+      {
+        "group": "stall",
+        "key": "stall.interactive",
+        "name": "Command stuck on a prompt"
+      },
+      {
+        "group": "stall",
+        "key": "stall.deadlock",
+        "name": "Command deadlocked"
+      },
+      {
+        "group": "stall",
+        "key": "stall.network",
+        "name": "Command stuck on the network"
+      },
+      {
+        "group": "stall",
+        "key": "stall.waiting_for_event",
+        "name": "Command waiting for an event that never came"
+      },
+      {
+        "group": "stall",
+        "key": "stall.file_io",
+        "name": "Command stuck on disk I/O"
+      },
+      {
+        "group": "stall",
+        "key": "stall.resource_wait",
+        "name": "Command waiting on a resource"
+      },
+      {
+        "group": "stall",
+        "key": "stall.busy_loop",
+        "name": "Command spinning in a loop"
+      },
+      {
+        "group": "stall",
+        "key": "stall.unknown",
+        "name": "Command stalled (cause unknown)"
+      },
+      {
+        "group": "safety",
+        "key": "safety.prompt",
+        "name": "Safety prompt answered"
+      }
+    ]
+  },
+  "publication": {
+    "count": 5,
+    "leaves": [
+      {
+        "count": 1,
+        "leaf": "proxy.rate_limit"
+      },
+      {
+        "count": 1,
+        "leaf": "proxy.rotation"
+      },
+      {
+        "count": 1,
+        "leaf": "loop.dispatcher_restart"
+      },
+      {
+        "count": 1,
+        "leaf": "manager.continue"
+      },
+      {
+        "count": 1,
+        "leaf": "stall.interactive"
+      }
+    ],
+    "timestamp": 20,
+    "type": "prevented_halts"
+  },
+  "sessionId": "sess-parity-1",
+  "tuiPopup": {
+    "rows": [
+      {
+        "kind": "heading",
+        "text": "LLM provider"
+      },
+      {
+        "headed": true,
+        "kind": "leaf",
+        "text": "1 × Rate limit waited out"
+      },
+      {
+        "headed": true,
+        "kind": "leaf",
+        "text": "1 × Switched to another account"
+      },
+      {
+        "headed": false,
+        "kind": "leaf",
+        "text": "1 × Work loop restarted"
+      },
+      {
+        "headed": false,
+        "kind": "leaf",
+        "text": "1 × Continued by the Manager"
+      },
+      {
+        "headed": false,
+        "kind": "leaf",
+        "text": "1 × Command stuck on a prompt"
+      },
+      {
+        "kind": "note",
+        "text": "Agent Harbor told the agent what the command was stuck on, and the agent got going again."
+      },
+      {
+        "kind": "openAnalytics",
+        "text": "Open analytics"
+      }
+    ],
+    "title": "Halts prevented"
+  }
+}

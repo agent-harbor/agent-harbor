@@ -733,7 +733,7 @@ Each point, decided:
 | Live area above the composer     | The dock (§25), directly on top of the composer with no gap, the two reading as one unit: one line per running thing, a single line of the session's state when nothing runs; calls, background commands and monitors, not the per-session monitors. |
 | Pinned user message              | The latest user message above the top of the feed is pinned under the questions (FST-B-30).                                                                                                                                                          |
 | Questions at the top             | Open questions are rows at the very top of the session column (TDP-AREQ22); opened, a row grows over the feed into its form.                                                                                                                         |
-| TUI and LLM buttons              | The status bar's new centre section (SVSB-AREQ19); TUI opens an expiring menu: Agent Harbor or the agent's own TUI.                                                                                                                                  |
+| TUI and LLM buttons              | The status bar's new centre section (SVSB-AREQ21); TUI opens an expiring menu: Agent Harbor or the agent's own TUI.                                                                                                                                  |
 | Fallbacks                        | Every indicator has a form at five rungs: true colour, 256 colours, the terminal's 16, no colour, ASCII (§26, TCT-AREQ4).                                                                                                                            |
 
 **Casts:** Storybook `TUI/Design Directions 4` (stories `Nested`,
@@ -863,7 +863,7 @@ your turn`; the turn's totals are the feed's `Done` row, not repeated). At
   send button right on its last line. The cursor does not blink.
 
 **Status bar** ([SVSB-AREQ14](../Session-Viewer-Status-Bar.md#svsb-areq14),
-[SVSB-AREQ19](../Session-Viewer-Status-Bar.md#svsb-areq19)):
+[SVSB-AREQ21](../Session-Viewer-Status-Bar.md#svsb-areq21)):
 
 - left: the leader caption, `n New conversation` (only under Agent Harbor's
   own multiplexer, SVSB-AREQ18), `? All shortcuts`, the inbox `◉ N` while a
@@ -988,7 +988,7 @@ are in the owning specs:
   [Agent-Activity-TUI-PRD.md → The Session Column](../Agent-Activity-TUI-PRD.md#the-session-column)
   (AAT-AREQ2, AAT-AREQ6..AAT-AREQ16);
 - the status bar's centre and the TUI menu:
-  [Session-Viewer-Status-Bar.md → SVSB-AREQ19](../Session-Viewer-Status-Bar.md#svsb-areq19);
+  [Session-Viewer-Status-Bar.md → SVSB-AREQ21](../Session-Viewer-Status-Bar.md#svsb-areq21);
 - the theme and the ladder's rungs:
   [TUI-Color-Theme.md](../TUI-Color-Theme.md) TCT-AREQ3, TCT-AREQ4;
 - the keys: [TUI-Keyboard-Shortcuts.md](../TUI-Keyboard-Shortcuts.md).

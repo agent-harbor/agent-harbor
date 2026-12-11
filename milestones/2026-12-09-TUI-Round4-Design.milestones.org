@@ -11,7 +11,7 @@
 * Introduction
 :PROPERTIES:
 :initiative_goals: The TUI draws the adopted round-4 design: two kinds of window (pinned to one session; manager of all sessions, mirroring the WebUI's task details page), one session column (questions, pin, Dock-style feed, wells, dock, composer), the account's theme in true colour with a form for every indicator down to no colour and ASCII, motion only in the dock, WebUI-grade pipelines, WebUI-style sidebar buttons, and Storybook stories that show the real Ratatui output beside the mockups
-:related_specs: [[file:../specs/TUI-PRD.md][TUI-PRD.md]] (Window Kinds, TWK-AREQ1..9), [[file:../specs/Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]] (The Session Column, AAT-AREQ2, AAT-AREQ6..16), [[file:../specs/Session-Viewer-Status-Bar.md][Session-Viewer-Status-Bar.md]] (SVSB-AREQ19), [[file:../specs/TUI-Color-Theme.md][TUI-Color-Theme.md]] (TCT-AREQ3, TCT-AREQ4), [[file:../specs/TUI-Keyboard-Shortcuts.md][TUI-Keyboard-Shortcuts.md]], [[file:../specs/CLI/tui.md][CLI/tui.md]], [[file:../specs/CLI/direct-launchers.md][CLI/direct-launchers.md]], [[file:../specs/Design-System/Design-System.md][Design-System.md]] (Composers wrap and grow upwards), [[file:../specs/WebUI-Testing-Architecture.md][WebUI-Testing-Architecture.md]] (WTA-AREQ15), [[file:../specs/Scenario-Format.md][Scenario-Format.md]], [[file:../specs/Design-System/TUI-Activity-Design-Directions.md][TUI-Activity-Design-Directions.md]] (design rationale, §23–§30)
+:related_specs: [[file:../specs/TUI-PRD.md][TUI-PRD.md]] (Window Kinds, TWK-AREQ1..9), [[file:../specs/Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]] (The Session Column, AAT-AREQ2, AAT-AREQ6..16), [[file:../specs/Session-Viewer-Status-Bar.md][Session-Viewer-Status-Bar.md]] (SVSB-AREQ21), [[file:../specs/TUI-Color-Theme.md][TUI-Color-Theme.md]] (TCT-AREQ3, TCT-AREQ4), [[file:../specs/TUI-Keyboard-Shortcuts.md][TUI-Keyboard-Shortcuts.md]], [[file:../specs/CLI/tui.md][CLI/tui.md]], [[file:../specs/CLI/direct-launchers.md][CLI/direct-launchers.md]], [[file:../specs/Design-System/Design-System.md][Design-System.md]] (Composers wrap and grow upwards), [[file:../specs/WebUI-Testing-Architecture.md][WebUI-Testing-Architecture.md]] (WTA-AREQ15), [[file:../specs/Scenario-Format.md][Scenario-Format.md]], [[file:../specs/Design-System/TUI-Activity-Design-Directions.md][TUI-Activity-Design-Directions.md]] (design rationale, §23–§30)
 :END:
 
 The operator adopted round 4 on 2026-12-09 ("OK, the current TUI design is a
@@ -363,7 +363,7 @@ conservative answer):
 :END:
 
 *** Deliverables
-- [ ] The =views= widget (SVSB-AREQ19) anchored at the row's middle, the
+- [ ] The =views= widget (SVSB-AREQ21) anchored at the row's middle, the
   side groups dropping widgets before they come within three columns of it;
   the =switch= widget removed from the default templates.
 - [ ] The TUI menu: on the button's surface, Agent Harbor and the agent's

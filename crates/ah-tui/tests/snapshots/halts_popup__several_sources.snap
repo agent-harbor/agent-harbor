@@ -1,0 +1,18 @@
+---
+source: crates/ah-tui/tests/halts_popup.rs
+expression: boxed
+---
+┌ Halts prevented ─────────────────────────────────────────┐
+│ 1 × Provider overload waited out                         │
+│ 1 × Work loop restarted                                  │
+│ Manager                                                  │
+│   2 × Question answered by the Manager                   │
+│   1 × Continued by the Manager                           │
+│ Stuck commands                                           │
+│   Agent Harbor told the agent what the command was stuck │
+│   on, and the agent got going again.                     │
+│   3 × Command deadlocked                                 │
+│   1 × Command stuck on the network                       │
+│ 1 × Safety prompt answered                               │
+│ Open analytics                                           │
+└──────────────────────────────────────────────────────────┘

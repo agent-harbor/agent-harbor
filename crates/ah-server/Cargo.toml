@@ -50,6 +50,8 @@ ah-recovery-capability = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-rest-client = { workspace = true }
 ah-rest-server = { workspace = true }
+# Validating the runner a restarted daemon adopts (`recorder::admit_runner`).
+ah-session-supervision = { workspace = true }
 # Background vault credential sync (M14): the daemon drives `run_interval` /
 # `sync_once` on a config-driven timer for an enrolled, logged-in host.
 ah-vault-sync-client = { workspace = true }
@@ -112,8 +114,6 @@ ah-repository-fetcher = { workspace = true }
 # module is cfg'd out of the test build and its regression coverage silently
 # never executes. Same pattern as `ah-delegated-agent-session`.
 ah-server = { path = ".", features = ["test-support"] }
-# The completion-spool test spools through the runner's own spool.
-ah-session-supervision = { workspace = true }
 # Used to stand up an in-process mock `POST /recording/append` server for the
 # synchronous flush-and-block-until-acked tests (mock only the network boundary).
 axum = { version = "0.7", features = ["tokio", "json"] }

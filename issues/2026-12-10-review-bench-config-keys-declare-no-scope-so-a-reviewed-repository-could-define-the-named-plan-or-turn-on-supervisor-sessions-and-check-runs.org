@@ -1,0 +1,70 @@
+#+TITLE: Review-bench config keys declare no scope, so a reviewed repository could define the named plan or turn on supervisor sessions and check runs
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: specs only (planned =[review.plans.<NAME>]=, =[review.bench]=, =[review] supervisor=)
+  :spec: specs/CLI/review-bench.md (=--plan=, configuration keys); specs/Code-Review-Agents/Review-Plans.md § Where plans come from; specs/Review-Bench/Data-Sources.md (=production= modes); specs/Configuration.md CKS-AREQ2, CKS-AREQ3 and § trust ordering for security controls
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-rb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  review-bench.md:20-22 says =--plan <NAME>= runs "a named
+  =[review.plans.<NAME>]= from any configuration scope". Review-Plans.md:101-103
+  repeats it ("A named plan lives in any configuration scope"). The page ends
+  with a list of new keys and their consumers: =[review.bench]= =production=,
+  =pending-timeout=, =rotate=, =rotate-supervisor=, =rotate-coordination=,
+  =lambda=, =[review.bench.projects]=, and =[review] supervisor=. Data-Sources.md
+  describes =production= as a host's mode. None of these pages says which scopes
+  may set each key.
+
+* Expected
+
+  Configuration.md CKS-AREQ2 (:883-887): "Every configuration key declares its
+  scope". CKS-AREQ3 (:889-894): a daemon-wide key is not loadable from
+  workspace settings. Configuration.md:596-604: "A workspace is untrusted input",
+  and the ordinary precedence must not let a repository scope relax or override
+  the operator's settings. CLI/review.md likewise refuses to run
+  repository-supplied loop code without the operator's say-so.
+
+  With "any configuration scope", the repository under review can define a
+  plan with the same name as the operator's user-scope plan. Through ordinary
+  precedence, its definition wins: it chooses the contestants (the models and
+  accounts that spend the operator's quota) and the conditions. A repository
+  file could also set =[review] supervisor = "manager"= (an extra agent session
+  per run), =production = "check"= (test re-runs in scratch checkouts) or
+  =lambda=, which changes the published scores. Each key needs a declared scope
+  before implementation. Plans and the quota-spending or score-changing keys
+  probably belong to user, system or trusted-overlay scopes only.
+
+* Evidence
+
+  Found by reading the specifications at 3ea0520f05; nothing was run. The keys
+  are planned and not implemented.
+
+  At agents 3ea0520f05:
+  - specs/CLI/review-bench.md:20-24, :90-94.
+  - specs/Code-Review-Agents/Review-Plans.md:101-106.
+  - specs/Review-Bench/Data-Sources.md:60-70.
+  - specs/Configuration.md:596-604, :883-894.
+
+* Related
+
+  - issues/2026-12-10-review-plans-say-ah-review-flags-resolve-through-the-configuration-chain-but-they-have-no-keys-and-their-clap-defaults-would-override-every-plan-entry.org (ah-cra; about the flags' resolution, not the trust scope).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Once implemented: define =[review.plans.default]= in user scope and a
+  different =[review.plans.default]= in the reviewed repository's
+  =.agents/config.toml=, then run =ah review changes --plan default=. Only the
+  user-scope plan may run, and the repository definition must be reported as
+  ignored. Likewise, =[review] supervisor= set in the repository file has no
+  effect. Today, check that the spec states a scope for every key on the
+  review-bench.md list.

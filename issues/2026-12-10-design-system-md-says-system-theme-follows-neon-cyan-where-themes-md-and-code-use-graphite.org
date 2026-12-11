@@ -1,0 +1,45 @@
+#+TITLE: Design-System.md says "System (dark/light)" follows the OS between Neon Cyan and Figma Clean, where its own line 9, Themes.md THM-5a and the code use Graphite
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =specs/Design-System/Design-System.md= (§ Purpose)
+  :spec: =specs/Design-System/Design-System.md= (no id), § Purpose; =specs/Design-System/Themes.md= THM-5a
+  :severity: low -- spec self-contradiction; the code follows THM-5a, but a reviewer reading § Purpose will expect Neon Cyan on a dark OS
+  :END:
+
+* Observed
+
+  Design-System.md contradicts itself and Themes.md about the default dark theme:
+
+  - specs/Design-System/Design-System.md:9@0abed1535a: "dark theme (Neon Cyan; the default on a dark OS until 2026-11-25, now Graphite: [Themes.md THM-5a](...))"
+  - specs/Design-System/Design-System.md:21-23@0abed1535a: "\"System (dark/light)\", the default, follows the OS between Neon Cyan and Figma Clean ([Themes.md](Themes.md) THM-4, THM-5)."
+
+  The code follows THM-5a: webui/shared/src/lib/themes.ts:62@0abed1535a
+  =export const SYSTEM_DARK_THEME: ThemeId = 'graphite';= (and =SYSTEM_LIGHT_THEME = 'light'= at :65).
+
+* Expected
+
+  specs/Design-System/Themes.md:156-162@0abed1535a (THM-5a, § THM-5 Choosing a theme):
+  "`system`, and so the theme of a user who has not chosen ... shows **Graphite** when the OS
+  prefers dark and **Figma Clean** when it prefers light. Neon Cyan stays a theme to choose
+  (`dark`), no longer the default."
+
+  Proposed: Design-System.md:21-23 reads "follows the OS between Graphite and Figma Clean
+  ([Themes.md](Themes.md) THM-5a)".
+
+* Evidence
+
+  Read of Design-System.md lines 9 and 19-24, Themes.md THM-5a, and
+  =grep -n SYSTEM_DARK_THEME webui/shared/src/lib/themes.ts=. Inferred from code and spec reading.
+
+* Reproduction / test idea
+
+  Spec lint: grep Design-System.md for "between Neon Cyan and Figma Clean"; it must not
+  appear while =SYSTEM_DARK_THEME= is not ='dark'=.
+
+* Related
+
+  Themes.md THM-4, THM-5, THM-5a; specs/Design-System/Theme-Dark-NeonCyan.md.

@@ -1,0 +1,83 @@
+#+TITLE: kitty availability greps =~/.config/kitty/kitty.conf= for three literal lines instead of asking kitty, so working setups are refused and broken ones accepted
+# cspell:ignore hsplit
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux/src/kitty.rs (=KittyMultiplexer::new=, =is_available=, =check_configuration= and the three =check_*_from_config= helpers)
+  :spec: =specs/Terminal-Multiplexers/Kitty.md= § Configuration Required, § Programmatic Control Interfaces (Starting kitty with remote control, Configuration details), § Detection and Version Compatibility
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =KittyMultiplexer::new= and, in builds without the =testing= feature, =is_available= require
+  =check_configuration= (=crates/ah-mux/src/kitty.rs:118-127,658-696@6f500b6726=). It reads only
+  =$HOME/.config/kitty/kitty.conf= (:555-574) and wants an uncommented line that
+  - contains both =allow_remote_control= and =yes= (:580-599),
+  - contains =listen_on= and the literal =unix:/tmp/kitty-ah.sock= (:605-625),
+  - contains =enabled_layouts= and =splits= (:631-649).
+  It never runs =kitty @ ls=. So it refuses:
+  - kitty started with =--listen-on ... -o allow_remote_control=yes= (Kitty.md:248-253);
+  - =allow_remote_control socket-only=, =socket=, =password=, =y= or =true= (Kitty.md:266-267,
+    :280-281; kitty accepts all of these);
+  - any other socket (an abstract =unix:@name=, a path under =$XDG_RUNTIME_DIR=, Kitty.md:342), and
+    no =listen_on= at all, although Agent Harbor running inside kitty needs no socket (Kitty.md:37,
+    :102, :426; the backend itself adds =--to= only when =KITTY_LISTEN_ON= is set, :110-116,
+    :248-265);
+  - a configuration under =$XDG_CONFIG_HOME/kitty= or =$KITTY_CONFIG_DIRECTORY=, or one that sets
+    these lines through =include=.
+  It accepts a kitty that is not running at all, and =enabled_layouts tall,splits=, where a new tab
+  starts in =tall= (the first listed layout) and =--location hsplit|vsplit= has no effect (Kitty.md:47:
+  the split locations need the splits layout).
+
+  When the check fails, =build_multiplexer(Kitty)= fails (=crates/ah-tui-multiplexer/src/task_manager_init.rs:185-188@6f500b6726=):
+  =ah task= falls back to tmux (=crates/ah-cli/src/task.rs:2133-2150@6f500b6726=), workspace tools
+  open inside the viewer (=crates/ah-tui/src/workspace_tools.rs:486-505@6f500b6726=), and
+  =ah session attach --split= reports the error (=crates/ah-cli/src/session_attach_placement.rs:141-146@6f500b6726=).
+
+  Impact: A kitty whose remote control works but is set up another way is refused (=ah task= falls
+  back to tmux, workspace tools open in the viewer, =ah session attach --split= fails), while a
+  kitty that is not running passes.
+
+* Expected
+  - =specs/Terminal-Multiplexers/Kitty.md:296-310@6f500b6726=: detection by =command -v kitty=,
+    =kitty --version=, =$KITTY_LISTEN_ON=, and "Test remote control connectivity: =kitty @ ls=";
+    :322-323 "Use =kitty @ ls= to test basic remote control"; the follow flow checks =kitty @ ls=
+    before anything else (:372-382), "Error handling checks remote control availability before
+    operations" (:434).
+  - Kitty.md:248-249 offers remote control enabled on the command line, and :266-267 the
+    =socket-only= and =password= modes.
+  - The page contradicts itself and should say one thing: :14 "Remote control must be enabled in
+    =~/.config/kitty/kitty.conf=", and :105, :429 require =listen_on unix:/tmp/kitty-ah.sock= "for
+    external control", while :248-249 enable it on the command line and :37, :426 say commands from
+    within kitty need no =--to=.
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  Inferred from code reading, not executed. kitty 0.47.0's =kitty/options/definition.py= (installed
+  on the audit host) gives the =allow_remote_control= choices =password, socket-only, socket, no, n,
+  false, yes, y, true=, and for =enabled_layouts= "The first listed layout will be used as the
+  startup layout".
+  - =sed -n 455,650p crates/ah-mux/src/kitty.rs=
+  - =sed -n 655,696p crates/ah-mux/src/kitty.rs=
+
+* Related
+  - =crates/ah-mux/src/lib.rs:340-357@6f500b6726=: test builds use =new_for_testing=, which skips the
+    check, so no test exercises it against a running kitty.
+  - =issues/2026-12-10-kitty-split-pane-matches-the-target-panes-window-id-against-kitty-tab-ids-so-splits-land-in-another-tab-or-fail.org=
+
+* Confirmation
+  Not yet confirmed.
+
+  With =HOME= set to a temporary directory whose =kitty.conf= has =allow_remote_control
+  socket-only=, =listen_on unix:@ah= and =enabled_layouts splits=, =check_configuration()= returns
+  =ConfigurationError= today, although a kitty started with that file answers =kitty @ --to unix:@ah
+  ls=. With the three expected lines and no kitty running, it returns =Ok=. Expected: availability
+  is =kitty @ [--to <KITTY_LISTEN_ON>] ls= succeeding within the existing timeout, and the splits
+  layout is checked on the tab =kitty @ ls= reports (each tab lists its =layout=), or selected with
+  =kitty @ goto-layout splits= before splitting.

@@ -1,0 +1,142 @@
+#+TITLE: The UI-automation guide documents an adapter SDK surface, with pacing and budget enforcement, that the completed ah-ampa-ui-adapter-sdk does not have
+# cspell:ignore trybuild
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 56b0a9b1b
+  :area: specs/UI-Automation-Adapter-Authoring.md, crates/ah-ampa-ui-adapter-sdk/src/lib.rs
+  :spec: specs/UI-Automation-Adapter-Authoring.md § Adapter SDK (=ah-ampa-ui-adapter-sdk=) → Surface, § Lifecycle → 4. Inbound synthesis, § Rate-limit and pacing patterns, § Conformance checklist, § Goals
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  The guide presents the SDK's API as Rust signatures
+  (=specs/UI-Automation-Adapter-Authoring.md:156-201@56b0a9b1b=):
+  =UiAdapter::connect(config)=, =run(self)= and =shutdown(self)=, a
+  =UiAdapter= holding an =inbound_tx: mpsc::Sender<InboundMessage>=, an
+  =enum Primitive { Browser(BrowserSession), Desktop(DesktopSession) }=, a
+  =BrowserSession= with =navigate=, =evaluate=, =observe_dom=,
+  =type_with_cadence=, =click_with_motion=, =screenshot=,
+  =request_human_attention= and =cdp_screencast_url=, and a =DesktopSession=
+  with =get_tree=, =find_elements=, =do_action=, =type_with_cadence=,
+  =click_with_motion=, =wait_for=, =request_human_attention= and
+  =rustdesk_url=. It then states behaviour the SDK provides:
+
+  - "the SDK populates the =visual_handoff_url= automatically when
+    constructing the =inbound/human_attention= notification" (lines 204-207);
+  - "The SDK's =Polling::interval= helper handles the diff bookkeeping"
+    (line 329);
+  - "the SDK enforces three caps independently": every outbound goes through
+    =wait_for_natural_send_window=, "the adapter rejects further outbound
+    with =rate_limited= error when at cap" from =health/budget_update=, and
+    "The SDK's =BrowserSession::sequence= and =DesktopSession::sequence=
+    helpers do this automatically" (lines 452-469).
+
+  The crate the guide names was built by milestone E.4 of
+  =milestones/AMPA-v1.1.milestones.org= (=:status: completed=, 2026-06-09,
+  =:related_spec:= this guide) with a different and smaller surface
+  (=crates/ah-ampa-ui-adapter-sdk/src/lib.rs@56b0a9b1b=):
+
+  - =pub trait Primitive= has five methods: =navigate=, =type_with_cadence=,
+    =click_with_motion=, =evaluate_json=, =screenshot= (lines 158-189). Its
+    two implementations, =BrowserPrimitive= and =DesktopPrimitive=, return
+    =PrimitiveError::NotAvailable= from every method.
+  - =UiAdapter<P: Primitive>= holds =install_id=, =adapter=, =manifest= and
+    =primitive= (lines 363-372) and is built with =UiAdapterBuilder=. It has
+    no =connect=, =run=, =shutdown= or inbound channel; the module comment
+    says "the transport layer is the adapter's responsibility" (line 10).
+  - Its methods are =request_human_attention(router, recipient, org_id, opts)=,
+    which forwards the caller's =AmpaAttentionOpts= after overwriting only
+    =install_id= and =adapter= (lines 549-583), and two opt-in
+    =wait_for_natural_send_window= wrappers (lines 585-610).
+    =visual_handoff_url= is a caller-supplied =Option<String>= of those opts
+    (=crates/ah-notification-routing/src/request_attention.rs:689@56b0a9b1b=);
+    nothing in the SDK fills it.
+  - There is no =observe_dom=, screencast or RustDesk URL, accessibility
+    tree verb (=get_tree=, =find_elements=, =do_action=, =wait_for=),
+    =sequence= helper, =Polling= helper, or handling of
+    =health/budget_update= / =rate_limited=.
+
+  The crate and the milestone declare the smaller surface final: "The SDK's
+  public surface is stable" (lib.rs line 35), "The SDK's public surface and
+  the [=Primitive=] trait do not change" when the runtime arrives (line 229),
+  and the stubs become real clients "with no change to the SDK's public
+  surface or to adapter code built against it" (milestone E.4). The
+  follow-on E.4b defers only the manifest discovery loader and the reference
+  Mastodon adapter, so no plan adds the guide's surface.
+
+* Expected
+
+  The guide and the crate describe one SDK. The guide's own goals make the
+  enforcement part load-bearing, not illustrative: "Concentrate
+  platform-specific code in the adapter; concentrate detection-resistance and
+  reliability primitives in the AH host", and "Make compliance (ToS prompt
+  on install, identity scoping, rate defaults) impossible for an adapter
+  author to omit by accident"
+  (=specs/UI-Automation-Adapter-Authoring.md:45-51@56b0a9b1b=). With the
+  built crate, pacing is an optional call, and nothing in the SDK applies a
+  budget, inter-action think time or the handoff URL. An author who follows
+  the guide and leaves those to the SDK ships an adapter that sends without
+  them.
+
+* Evidence
+
+  Found by reading the guide, the crate and the milestone at 56b0a9b1b;
+  nothing was built or run.
+
+  - Read: =specs/UI-Automation-Adapter-Authoring.md:42-207=, =:272-330=,
+    =:450-470=, =:838-865=; =crates/ah-ampa-ui-adapter-sdk/src/lib.rs= (the
+    public items and module docs); =AmpaAttentionOpts= in
+    =crates/ah-notification-routing/src/request_attention.rs=; E.4 and its
+    E.4b deferrals in =milestones/AMPA-v1.1.milestones.org= (via =git show=).
+  - Searches over the whole tree, excluding Markdown and Org:
+    =rg 'observe_dom|observeDom|cdp_screencast_url|rustdesk_url|BrowserSession::sequence|DesktopSession::sequence'=
+    finds nothing in an adapter SDK (the only hits are unrelated session-event
+    subscriptions in =crates/ah-running-agent= and the Python SDK);
+    =rg 'budget|rate_limited|Polling|fn sequence|fn run\(|shutdown' crates/ah-ampa-ui-adapter-sdk/src/lib.rs=
+    finds none of these.
+  - Nothing uses the SDK yet: no adapter crate exists, and the first one
+    (=milestones/Mastodon-Channel.milestones.org= M1, planned) lists
+    =ah-ampa-ui-adapter-sdk (E.4)= as a dependency and this guide as its
+    related spec.
+
+* Suggested direction
+
+  Either rewrite the guide's § Adapter SDK, § Rate-limit and pacing patterns
+  and the =visual_handoff_url= sentence to the built surface, and say which
+  of the three caps the adapter itself must implement; or plan the missing
+  surface (session verbs, handoff URL, budget and think-time enforcement) as
+  an E.4 follow-on before Mastodon M1 starts, and retract the "public surface
+  is stable" claims.
+
+* Related
+
+  - =issues/2026-12-10-an-ampa-attention-request-publishes-the-adapters-handoff-url-to-every-sink-without-the-person-answer-protection.org= (what happens to the handoff URL once an adapter supplies one)
+  - =issues/2026-12-10-every-ampa-manifest-example-is-written-in-a-form-the-in-tree-manifest-parser-rejects.org= (the same guide's manifest examples)
+  - =issues/2026-12-10-desktop-scripts-get-no-ah-global-so-request-human-attention-and-the-pacing-helper-are-missing-while-m8b-and-m9-are-marked-completed.org= (the script-side =ah.*= helpers the guide's observers use)
+  - The AMPA reference SDKs and the AMPA stream layer the guide's diagram calls =ah-ampa-sdk= are a separate finding about =specs/Agent-Messaging-and-Presence-Adapters.md= § 16 (claimed by another audit session, 2026-12-11).
+  - =docs/audits/2026-12-10-spec-deep-review-review-ah-p5.md= Deferred item 10 (the SDK has no stream layer; not filed there).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  What would demonstrate it: a compile test in
+  =crates/ah-ampa-ui-adapter-sdk/tests/= (a =trybuild= pass case, or a plain
+  integration test) that writes the guide's Mastodon outbound handler and
+  login-expired handler (=specs/UI-Automation-Adapter-Authoring.md:601-640=)
+  against the crate: it does not compile today, failing on =connect=,
+  =observe_dom=, =BrowserSession= and =cdp_screencast_url=. A second test that
+  builds a =UiAdapter<BrowserPrimitive>= from the Mastodon fixture, calls
+  =request_human_attention= with =visual_handoff_url: None=, and asserts that
+  the published notification's =payload.extras.visual_handoff_url= is set,
+  fails today (it is absent). The guide expects both to pass. Control: the
+  same compile test written against the built surface (=UiAdapterBuilder=,
+  =Primitive::navigate=) compiles, and a =visual_handoff_url= the caller
+  supplies is published, so the failures are the missing surface. Both are
+  platform-independent.

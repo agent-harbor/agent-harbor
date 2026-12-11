@@ -313,6 +313,7 @@ mod tests {
             priority: None,
             origin_front_end: None,
             allowed_tools: None,
+            completion_criteria: None,
         };
 
         assert!(validate_create_task_request(&request).is_ok());
@@ -378,6 +379,7 @@ mod tests {
             priority: None,
             origin_front_end: None,
             allowed_tools: None,
+            completion_criteria: None,
         };
 
         assert!(validate_create_task_request(&request).is_err());
@@ -492,6 +494,7 @@ mod tests {
             priority: None,
             origin_front_end: None,
             allowed_tools: None,
+            completion_criteria: None,
         };
 
         let json = serde_json::to_string(&original).unwrap();
@@ -795,6 +798,7 @@ mod tests {
             priority: None,
             origin_front_end: None,
             allowed_tools: None,
+            completion_criteria: None,
         };
 
         assert!(validate_create_task_request(&request).is_ok());
@@ -936,6 +940,7 @@ mod tests {
             replace: false,
             manager: None,
             origin_front_end: None,
+            completion_criteria: None,
         };
 
         // Verify serialization includes taskExecutor

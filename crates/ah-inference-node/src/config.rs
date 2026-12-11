@@ -569,6 +569,50 @@ mod tests {
         file.node.validate(&Catalog::builtin()?)
     }
 
+    /// IN-AREQ9: on a node reachable from the network every engine is
+    /// fronted, including those that check a key themselves, because their
+    /// own checks leave endpoints open (llama-server's /health and
+    /// /v1/models). A loopback node, or one with no key, fronts nothing.
+    #[test]
+    fn a_networked_keyed_node_fronts_every_engine_and_a_loopback_one_none() {
+        let engines = [
+            ("llm", "llama-cpp", "qwen3guard-gen-0.6b-q8", 8774),
+            ("stt", "speaches", "faster-whisper-large-v3", 8771),
+        ];
+        let mut body = String::new();
+        for (cap, engine, model, port) in engines {
+            body.push_str(&format!(
+                "[[inference-node.engine]]\ncapability = \"{cap}\"\nengine = \"{engine}\"\nmodel = \"{model}\"\nport = {port}\n"
+            ));
+        }
+        let networked: ConfigFile = toml::from_str(&format!(
+            "[inference-node]\nlisten = \"0.0.0.0\"\napi-key-file = \"/run/key\"\n{body}"
+        ))
+        .unwrap();
+        networked.node.validate(&Catalog::builtin().unwrap()).unwrap();
+        for e in &networked.node.engines {
+            assert!(
+                crate::front::needs_front(&networked.node, e),
+                "{} is not fronted",
+                e.engine
+            );
+            let (inner, listen) = crate::front::effective(&networked.node, e);
+            assert_eq!(listen, "127.0.0.1", "{} binds beyond loopback", e.engine);
+            assert_eq!(inner.port, e.port + crate::front::INTERNAL_PORT_OFFSET);
+        }
+        let loopback: ConfigFile = toml::from_str(&format!(
+            "[inference-node]\nlisten = \"127.0.0.1\"\napi-key-file = \"/run/key\"\n{body}"
+        ))
+        .unwrap();
+        for e in &loopback.node.engines {
+            assert!(
+                !crate::front::needs_front(&loopback.node, e),
+                "{} is fronted on loopback",
+                e.engine
+            );
+        }
+    }
+
     #[test]
     fn a_loopback_node_needs_no_key() {
         parse("[inference-node]\nlisten = \"127.0.0.1\"\n").unwrap();

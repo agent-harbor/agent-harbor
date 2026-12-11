@@ -428,6 +428,20 @@ impl FeedStage {
         Some((session, snapshot))
     }
 
+    /// Why a fork's Messages request is refused (`400`), or `None`: a fork
+    /// of a baseline whose seed failed (its kept state says so) never reaches
+    /// the model, so a session that believes something false is not forked
+    /// (FM20 follow-up 3A, approved 2026-12-06).
+    pub fn fork_refusal(&self) -> Option<&'static str> {
+        (self.spec.role == ManagerFeedRole::Fork
+            && crate::manager_seed::read_state(
+                &self.spec.state_dir,
+                &self.spec.baseline_conversation,
+            )
+            .failed)
+            .then_some("the Manager seed failed; its baseline is never forked")
+    }
+
     /// A seeded baseline's answer to its feed turn `payload` of
     /// `conversation` ([`crate::manager_seed`]), or `None` when the spec
     /// carries no seed script (the fixed reply, as before). A scripted turn
@@ -436,7 +450,6 @@ impl FeedStage {
     /// of the session can reach the model.
     pub fn seed_answer(&self, conversation: &str, payload: &Value) -> Option<SeedAnswer> {
         use crate::manager_seed::{SeedDecision, SeedState};
-        let script = self.spec.seed.as_ref()?;
         let kept = crate::manager_seed::read_state(&self.spec.state_dir, conversation);
         let state = {
             let memory = self.seed_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -444,6 +457,15 @@ impl FeedStage {
                 handed_off: kept.handed_off || memory.handed_off,
                 failed: kept.failed || memory.failed,
             }
+        };
+        let Some(script) = self.spec.seed.as_ref() else {
+            // A launch of S whose spec carries no script (a feed turn or a
+            // resume the launcher started without it) still never feeds a
+            // baseline whose seed failed: the kept state says so.
+            return state.failed.then_some(SeedAnswer::Refuse(
+                400,
+                "the Manager seed failed; this session was not handed off",
+            ));
         };
         let decision = crate::manager_seed::decide(script, state, payload);
         let content_and_stop = match &decision {
@@ -970,6 +992,70 @@ mod tests {
         let ledger = SynthesizedTurnLedger::open(&dir.join("synthesized-turns.jsonl"))
             .expect("open the ledger");
         FeedStage::new(spec(role, &dir.join("feed")), Some(Arc::new(ledger))).expect("stage")
+    }
+
+    /// A baseline whose seed failed is refused on every later turn, even by
+    /// a launch whose spec carries no script (`specs/Active-Proxy.md`
+    /// § Journal-feed turns, "The seed script"); an unseeded baseline with no
+    /// kept state is untouched.
+    #[test]
+    fn a_failed_seed_is_refused_without_its_script() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let baseline = stage(ManagerFeedRole::Baseline, dir.path());
+        let payload = json!({"messages": [{"role": "user", "content": "entry"}]});
+        assert!(
+            baseline.seed_answer(BASELINE, &payload).is_none(),
+            "no script and no kept state: the ordinary feed reply"
+        );
+        crate::manager_seed::write_state(
+            &dir.path().join("feed"),
+            BASELINE,
+            crate::manager_seed::SeedState {
+                handed_off: false,
+                failed: true,
+            },
+        )
+        .expect("keep the failure");
+        assert!(matches!(
+            baseline.seed_answer(BASELINE, &payload),
+            Some(SeedAnswer::Refuse(400, _))
+        ));
+    }
+
+    /// A fork of a baseline whose seed failed is refused, from the kept
+    /// state the baseline's stage wrote, whatever launched it (FM20 follow-up
+    /// 3A); a fork of a baseline with no kept failure, and the baseline's own
+    /// stage, are not refused this way.
+    #[test]
+    fn a_fork_of_a_failed_seed_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fork = stage(ManagerFeedRole::Fork, dir.path());
+        let baseline = stage(ManagerFeedRole::Baseline, dir.path());
+        assert_eq!(fork.fork_refusal(), None, "no kept state: forwarded");
+        crate::manager_seed::write_state(
+            &dir.path().join("feed"),
+            BASELINE,
+            crate::manager_seed::SeedState {
+                handed_off: true,
+                failed: false,
+            },
+        )
+        .expect("keep the hand-off");
+        assert_eq!(fork.fork_refusal(), None, "handed off: forwarded");
+        crate::manager_seed::write_state(
+            &dir.path().join("feed"),
+            BASELINE,
+            crate::manager_seed::SeedState {
+                handed_off: false,
+                failed: true,
+            },
+        )
+        .expect("keep the failure");
+        assert!(
+            fork.fork_refusal().is_some(),
+            "a failed seed's fork is refused"
+        );
+        assert_eq!(baseline.fork_refusal(), None, "the baseline answers itself");
     }
 
     fn headers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {

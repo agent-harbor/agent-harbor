@@ -1,0 +1,67 @@
+#+TITLE: Plugin-Framework says v1 is frozen at protocol 1.6 while the code and the spec itself are at 1.8
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 421bab188b
+  :area: =specs/Plugin-Framework.md= § V1 Contract Freeze, =crates/ah-plugin-protocol/src/messages.rs= (=PROTOCOL_MINOR=), =js-libs/plugin-host/src/protocol.ts=, =crates/ah-plugin-protocol/fixtures/v1-baseline/=
+  :spec: =specs/Plugin-Framework.md= § V1 Contract Freeze, § Repositories read, § Plugin Protocol
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-7, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =PROTOCOL_MINOR= is 8 (crates/ah-plugin-protocol/src/messages.rs:899@455b516656;
+  the doc comment above it lists minors 1 to 8), the JS host's
+  =protocol.ts= says the same, and the baseline directory holds
+  =contract-v1.0.json= to =contract-v1.7.json= beside the current
+  =contract-v1.json=.
+
+* Expected
+
+  The spec contradicts itself. specs/Plugin-Framework.md:204@455b516656
+  (§ V1 Contract Freeze): "The **Plugin Protocol** at =1.6=
+  (=PROTOCOL_MAJOR=/=PROTOCOL_MINOR=)", listing minors 1 to 6 only, while
+  § Repositories read and § Plugin Protocol specify minors 1.7
+  (=repositories.read=) and 1.8 (=branchPrefix=, =repositories/compare=,
+  =repositories/changed=), each "re-frozen" into the baseline. The
+  § Plugin Protocol listing also shows =hello { protocol: "1", ... }= while
+  =serve.ts= sends ="1.8"= (serve.ts:1122).
+
+* Evidence
+
+  Inferred from reading the specifications and the code at =agents=
+  455b516656 (line numbers without a commit suffix refer to it); nothing
+  was built or run. None of the cited files changed between 421bab188b and
+  455b516656.
+
+  =git grep -n 'PROTOCOL_MINOR: u32' origin/agents -- crates/ah-plugin-protocol=
+  and =ls crates/ah-plugin-protocol/fixtures/v1-baseline=.
+
+* Suggested direction
+
+  Update § V1 Contract Freeze to 1.8 with minors 7 and 8 in its list and
+  the recorded baselines up to 1.7; show the =hello= =protocol= as
+  ="<major>.<minor>"=.
+
+* Related
+
+  - 2026-11-13-the-plugin-protocol-compatibility-checker-misses-a-constraint-a-minor-adds-under-a-free-form-property.org
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a consistency test in
+  =crates/ah-plugin-protocol/tests/= (all platforms) that reads
+  =specs/Plugin-Framework.md= § V1 Contract Freeze and asserts that the
+  frozen version it states equals =PROTOCOL_MAJOR=.=PROTOCOL_MINOR= (=1.8=)
+  and that its list of minors names every minor the doc comment on
+  =PROTOCOL_MINOR= lists (1 to 8). Today it states =1.6= and lists 1 to 6.
+  A second assertion: the § Plugin Protocol =hello= listing shows the
+  =protocol= value in the form =serve.ts= sends (="1.8"=, serve.ts:1122),
+  not ="1"=. Control: the =contract-v1.0.json= to =contract-v1.7.json=
+  baselines exist in =crates/ah-plugin-protocol/fixtures/v1-baseline/=,
+  and the JS host's =protocol.ts= agrees with =PROTOCOL_MINOR=, before
+  and after the fix.

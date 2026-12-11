@@ -522,7 +522,7 @@ def column(c: Canvas, t: float, th: Theme, m: Motion, x: int, w: int, top: int, 
 # ----------------------------------------------------------------------------- the status bar
 
 def status_bar(c: Canvas, row: int, cols: int, t: float, th: Theme, m: Motion, targets: dict, mux: bool) -> None:
-    """The session viewer's row (Session-Viewer-Status-Bar.md, SVSB-AREQ14, SVSB-AREQ19): the leader caption,
+    """The session viewer's row (Session-Viewer-Status-Bar.md, SVSB-AREQ14, SVSB-AREQ21): the leader caption,
     shortcuts and the focus's hints on the left; the TUI and LLM buttons centred; the indicators on the right."""
     bg = th.chrome
     tx = ink_on(th, th.text, bg)

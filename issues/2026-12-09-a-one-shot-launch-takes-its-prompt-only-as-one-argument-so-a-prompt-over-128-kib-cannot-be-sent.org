@@ -1,0 +1,99 @@
+#+TITLE: A one-shot launch takes its prompt only as one argument, so a prompt over 128 KiB cannot be sent
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-09
+  :observed_in: high-mem-server (NixOS, Linux 6.18.55, x86-64), =ah= 0.6.22, Claude Code 2.1.322, on =sonnet= and =haiku=
+  :area: the one-shot launch path of =ah <agent> --non-interactive= (crates/ah-cli): how the prompt reaches the agent
+  :END:
+
+  [[file:../specs/One-Shot-LLM-Calls.md][One-Shot-LLM-Calls.md]] § The launch closes standard input
+  (=/dev/null=), and the prompt goes in the agent's own argument.
+  =ah <agent> --non-interactive= takes the prompt as one positional argument
+  and does not pass its own standard input on to the agent. On Linux a single
+  argument may hold at most 131,072 bytes including its terminating NUL
+  (=MAX_ARG_STRLEN=, 32 pages; =ARG_MAX= is 2 MiB for all of them together),
+  so the call's =system= and =input= together are capped at 128 KiB.
+
+  Measured on 2026-12-09, through
+  =ah claude --non-interactive --model <m> --account <a> <prompt> -- --output-format json --tools ""=,
+  from an empty working directory:
+
+  | Prompt delivery                          | Bytes sent | What the model received (usage)                            | Result                                                              |
+  |------------------------------------------+------------+------------------------------------------------------------+---------------------------------------------------------------------|
+  | the argument                             | 131,071    | the prompt                                                 | exit 0, answered                                                    |
+  | the argument                             | 131,072    | nothing: no launch                                         | =execve= fails, =E2BIG= ("Argument list too long: 'ah'")            |
+  | the argument                             | 200,000    | nothing: no launch                                         | =E2BIG=                                                             |
+  | a short argument plus standard input     | 253,017    | 3,941 input tokens in all (2 + 658 cache read + 3,281 cache write) | exit 0; the model saw only the argument and answered "no documents" |
+  | a short argument plus standard input     | 274,588    | the same 3,941 tokens                                      | the same                                                            |
+  | the argument, the documents inside it    | 110,832    | 45,731 tokens (2 + 3,613 cache read + 42,116 cache write)  | exit 0, answered for every document                                 |
+
+  The standard-input rows prove the input was dropped: 253 KB of Markdown is
+  about 97,000 tokens at the measured 2.6 bytes a token, and the request held
+  under 4,000: the instruction argument alone.
+
+* Expected
+
+  A caller of the one-shot path can hand over a prompt of any length the
+  model's context holds. The spec's callers today:
+
+  - the conversation-kind router ([[file:../specs/External-Conversation-Routing.md][External-Conversation-Routing.md]] → CKR-AREQ1),
+    whose =input= is a whole message, and a forwarded message or a pasted
+    log can pass 128 KiB;
+  - voice strategy 4 ([[file:../specs/Voice-Transcription.md][Voice-Transcription.md]]), whose context can grow
+    with the conversation;
+  - batch callers such as the spec-discovery experiment's GOVERNS
+    generation (2026-12-09), which needs one line per spec from a spec's
+    full text: 4,469 specs, 167 MB, 296 of them over 100 KB and 5 over 1 MB.
+
+  The launch takes the prompt from a file, or from its standard input when
+  the caller asks for that, and gives it to the agent the way the agent
+  accepts a long prompt (Claude Code's =-p= takes a piped standard input
+  with its prompt). The spec's closed standard input
+  stays the rule for the agent when nothing is handed over that way, since
+  an open, empty pipe makes Claude Code wait 3 s (§ The launch).
+
+* Why it matters
+
+  Without it, every caller with a long input must split it under 128 KiB
+  and make several launches. That multiplies the launch's own set-up
+  (about 1.9 s each; [[file:2026-12-08-a-one-shot-ah-launch-spends-1-9-s-before-the-agent-starts-and-2-4-to-3-8-s-after-its-last-connection.org][the issue]]). It also stops a
+  single answer from seeing the whole text: a spec split into parts got its
+  line from part-by-part revision, not from one reading. The GOVERNS run
+  needed 1,415 launches of at most 120 KB where the balanced model's context
+  would have taken whole specs. A caller that does not split fails at
+  =execve= with =E2BIG= before any account is chosen. The library's
+  =harness_failed= / =error= failures do not say that the prompt was too
+  long.
+
+* What is not known yet
+
+  - Whether =--input-file= / =--prompt-file=, or standard input behind an
+    explicit flag, fits the direct launchers' CLI better
+    ([[file:../specs/CLI/direct-launchers.md][direct-launchers.md]]).
+  - How the agents the one-shot table holds out (Codex, Gemini CLI, agy)
+    take a long prompt: each reads standard input in its non-interactive
+    mode, but the forms differ.
+  - Whether a sandboxed launch should copy the file into the scratch
+    directory or stream it, given that the sandbox sees only that directory.
+
+* Reproduce
+
+  #+begin_src sh
+  cd "$(mktemp -d)"
+  # the argument: fails at exec past 131,071 bytes
+  python3 -c "import subprocess; subprocess.run(['ah','claude','--non-interactive','--model','haiku','x'*131072])"
+  # standard input: accepted, but the model never sees it
+  head -c 250000 some-long.md | ah claude --non-interactive --model haiku \
+    'Summarise the document on standard input in one line.' -- --output-format json --tools ''
+  # compare usage.input_tokens + cache_read_input_tokens + cache_creation_input_tokens with the bytes sent
+  #+end_src
+
+* Evidence
+
+  - =~/ah/spec-discovery/build/governs-runs.jsonl= on high-mem-server: the
+    first four records are the standard-input launches (=in_bytes=, =usage=,
+    =lines: 0=), and the records after them are the argument launches.
+  - The generator: dotfiles =docs/case-studies/2026-12-08-spec-discovery/harness/gen_governs.py=
+    (8806018), whose docstring records the deviation.

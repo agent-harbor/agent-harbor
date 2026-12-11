@@ -344,6 +344,14 @@ fn without_credential_values(request: &PullRpcRequest) -> PullRpcRequest {
                 execution.credential_reference = Some(REDACTED_CREDENTIAL.to_string());
             }
         }
+        PullRpcRequest::ResumeAgent(resume) => {
+            for entry in resume.credential_env.iter_mut() {
+                entry.value = REDACTED_CREDENTIAL.to_string();
+            }
+            if resume.credential_reference.is_some() {
+                resume.credential_reference = Some(REDACTED_CREDENTIAL.to_string());
+            }
+        }
         _ => {}
     }
     redacted
@@ -364,7 +372,9 @@ fn without_credential_values(request: &PullRpcRequest) -> PullRpcRequest {
 ///
 /// An `ExecuteOperation` is sealed the same way: a registered command's
 /// execution carries the SDK token bound to its operation (Graph-Workflows
-/// GW4), which a durable command must not hold either.
+/// GW4), which a durable command must not hold either. So is a `ResumeAgent`:
+/// the continuation of a Manager session carries the Manager's credential
+/// (FM23 step 5).
 pub fn seal_execute_agent_credentials(
     mut request: PullRpcRequest,
     key: Option<&ah_local_db::ExecutorCredentialKey>,
@@ -382,6 +392,11 @@ pub fn seal_execute_agent_credentials(
             &mut execution.credential_env,
             &mut no_files,
             &mut execution.credential_reference,
+        ),
+        PullRpcRequest::ResumeAgent(resume) => (
+            &mut resume.credential_env,
+            &mut no_files,
+            &mut resume.credential_reference,
         ),
         _ => return Ok((request, None)),
     };
@@ -496,7 +511,9 @@ impl ExecutorPullClient for DurableExecutorPullClient {
         // finished, a payload without it.
         let execute_agent = matches!(
             &request,
-            PullRpcRequest::ExecuteAgent { .. } | PullRpcRequest::ExecuteOperation(_)
+            PullRpcRequest::ExecuteAgent { .. }
+                | PullRpcRequest::ExecuteOperation(_)
+                | PullRpcRequest::ResumeAgent(_)
         );
         // An agent or an operation's program: the placement's own launch.
         let launch = request.is_launch();
@@ -961,7 +978,24 @@ pub struct StaticExecutorRouter {
     /// ([`ExecutorSessionRouter::observe_executor_routes`]), under the
     /// routes' lock, so a session's changes reach it in order.
     observer: std::sync::OnceLock<ExecutorRouteObserver>,
+    /// Told of every route with its full binding, in the same order
+    /// ([`Self::observe_route_rows`]): a hub replica records them so its peers
+    /// can reach the session's executor (FHA-M9 G2).
+    row_observer: std::sync::OnceLock<RouteRowObserver>,
 }
+
+/// A session's route as a peer replica needs it (FHA-M9 G2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteRow {
+    pub executor_id: String,
+    pub executor_session_id: String,
+    /// The route's tenant binding, when it has one.
+    pub org_id: Option<String>,
+}
+
+/// Told that the router now routes a session (the first argument) as the
+/// second says (`None`: to no executor).
+pub type RouteRowObserver = Arc<dyn Fn(&str, Option<&RouteRow>) + Send + Sync>;
 
 /// Told that the router now routes a session (the first argument) to an
 /// enrolled executor (the second; `None`: to none).
@@ -984,14 +1018,25 @@ impl StaticExecutorRouter {
         Self {
             routes: RwLock::new(std::collections::HashMap::new()),
             observer: std::sync::OnceLock::new(),
+            row_observer: std::sync::OnceLock::new(),
         }
     }
 
-    /// Tell the observer that `session_id` is now routed to `executor_id`.
-    fn report(&self, session_id: &str, executor_id: Option<&str>) {
+    /// Tell the observers that `session_id` is now routed as `row` says.
+    fn report(&self, session_id: &str, row: Option<&RouteRow>) {
         if let Some(observer) = self.observer.get() {
-            observer(session_id, executor_id);
+            observer(session_id, row.map(|row| row.executor_id.as_str()));
         }
+        if let Some(observer) = self.row_observer.get() {
+            observer(session_id, row);
+        }
+    }
+
+    /// Be told of every route with its full binding, under the routes' lock
+    /// so a session's changes arrive in order. One observer; `false` when one
+    /// is already set.
+    pub fn observe_route_rows(&self, observer: RouteRowObserver) -> bool {
+        self.row_observer.set(observer).is_ok()
     }
 
     /// Mark `session_id` as executor-resident on `executor_id`, with
@@ -1021,7 +1066,14 @@ impl StaticExecutorRouter {
         let executor_id = executor_id.into();
         let mut routes = self.routes.write().await;
         let previous_tenant = routes.get(&route_session_id).and_then(|entry| entry.org_id.clone());
-        self.report(&route_session_id, Some(&executor_id));
+        self.report(
+            &route_session_id,
+            Some(&RouteRow {
+                executor_id: executor_id.clone(),
+                executor_session_id: executor_session_id.clone(),
+                org_id: previous_tenant.clone(),
+            }),
+        );
         routes.insert(
             route_session_id,
             RouteEntry {
@@ -1045,15 +1097,24 @@ impl StaticExecutorRouter {
     ) {
         let route_session_id = route_session_id.into();
         let executor_id = executor_id.into();
+        let executor_session_id = executor_session_id.into();
+        let org_id = org_id.into();
         let mut routes = self.routes.write().await;
-        self.report(&route_session_id, Some(&executor_id));
+        self.report(
+            &route_session_id,
+            Some(&RouteRow {
+                executor_id: executor_id.clone(),
+                executor_session_id: executor_session_id.clone(),
+                org_id: Some(org_id.clone()),
+            }),
+        );
         routes.insert(
             route_session_id,
             RouteEntry {
                 executor_id: Some(executor_id),
-                executor_session_id: Some(executor_session_id.into()),
+                executor_session_id: Some(executor_session_id),
                 client: Some(client),
-                org_id: Some(org_id.into()),
+                org_id: Some(org_id),
             },
         );
     }
@@ -1276,6 +1337,17 @@ impl ExecutorSessionRouter for StaticExecutorRouter {
         let mut routes = self.routes.write().await;
         if let Some(entry) = routes.get_mut(id) {
             entry.org_id = Some(org_id.to_string());
+            // The route's binding changed: its row follows (FHA-M9 G2).
+            if let (Some(executor_id), Some(executor_session_id)) =
+                (entry.executor_id.clone(), entry.executor_session_id.clone())
+            {
+                let row = RouteRow {
+                    executor_id,
+                    executor_session_id,
+                    org_id: entry.org_id.clone(),
+                };
+                self.report(id, Some(&row));
+            }
         } else {
             routes.insert(
                 id.to_string(),
@@ -1576,6 +1648,7 @@ mod tests {
                 history_exposed_repositories: Vec::new(),
                 priority: Default::default(),
                 origin_front_end: Default::default(),
+                workspace_facts: None,
                 governing_data_sources: Vec::new(),
             })
             .await

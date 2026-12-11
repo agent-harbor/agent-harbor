@@ -236,6 +236,39 @@ Feature flags in `config.yaml` (e.g. the `ask_user` switch,
 Permission modes gate calls, they do not remove tools. A general allow/deny
 list is not documented _(measure in M1)_.
 
+## Skills, instructions, subagents and permissions
+
+Sources: <https://agent.minimax.io/docs/cli/configuration.md> and
+<https://agent.minimax.io/docs/cli/security.md> (index
+<https://code.minimax.io/docs/llms.txt>), plus strings in the installed
+`mcode` 0.7.6 bundle, checked 2026-12-04.
+
+- **Skills:** `.minimax/skills`, `.agents/skills`, `.claude/skills`, plus the
+  skill hub (bundle strings; frontmatter beyond the standard is not
+  documented).
+- **Commands:** skills and plugin commands; `.mcode/commands` and
+  `.claude/commands` appear in the bundle's protected-path list, so a command
+  directory is likely but its format is unmeasured.
+- **Instructions:** `AGENTS.md` (`mcode init`); `CLAUDE.md` is also
+  recognised. `--system-prompt[-file]` and `--append-system-prompt[-file]`
+  replace or extend the system prompt.
+- **Subagents:** Agent Team, Advisor and custom agents in the desktop app;
+  the bundle names `agents/.builtin/`, `.mcode/agents` and `.claude/agents`.
+  `--mode standard|lightweight` sets the context mode; `/plan` plans.
+- **Permissions:** `permissionMode: default|auto|bypassPermissions|off` in
+  `config.yaml`; `--permission smart|full|off`; in the TUI `/permission
+ask|auto|full`. No general allow/deny list is documented.
+- **Ignore files:** none documented.
+
+**Agent Harbor's Extensions facets** for MiniMax Code: skills, MCP servers
+and plugins are all **unverified**. MCP stays unverified even though the
+launcher writes `<data-dir>/mcp.json`
+([How to run the agent with a set of MCP servers](#how-to-run-the-agent-with-a-set-of-mcp-servers);
+`crates/ah-agents/src/minimax_code.rs`): it can do so only in an
+isolated home, and a host-home launch with MCP servers fails. The facet enum
+has no "partial" value to express that until Shared Agent Configuration
+SAC-M2 adds one.
+
 ## How to skip the initial onboarding screens on first launch of the agent?
 
 - Point the data dir at the synthetic home: `MINIMAX_DATA_DIR=<home>/.minimax`

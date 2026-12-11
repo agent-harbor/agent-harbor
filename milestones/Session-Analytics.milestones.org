@@ -5,6 +5,8 @@
   :next_steps: Implement M0 — the analytics foundation: the metric store + generic event-stream metric processor + session schema (role, project_id) + lifecycle-event consumption. The prevented-halts metric is then built on it in M1, like any other derived metric.
   :last_updated: 2026-07-01
   :current_milestone: M5
+  :manager: @anti-halting-mgr
+  :landing_branch: halt-leaves
   :executive_summary: Planned: prevented-halts metric + open-source session/project/global analytics, replacing the raw snapshot count with a prevented-halts indicator and adding snapshot/disk reclamation and an Analytics screen.
   :END:
 
@@ -460,4 +462,42 @@
 *** Verification
     - test_name: test_analytics_global_counts_only_readable_sessions
       description: Two organizations, and two teams in one of them, each with sessions; a member of team A requests the global and project tiers and gets totals, empty results and drill-downs computed only from the sessions the session listing shows that member. Control: an organization administrator who may read both teams gets both.
+      status: pending
+
+** M7: Prevented halts counted per leaf, named, and shown in a popup
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1, M3, M4
+   :executor: gpu-server-001 =halt-leaves@anti-halting-mgr= =~/ah/halt-leaves/agent-harbor=
+   :END:
+
+   Operator decision 2026-12-04: =specs/Prevented-Halts-Metric.md= PHM-AREQ2 (count per leaf, each with one readable name; a popup; no event-log UI; a developer tool) and =specs/Session-Viewer-Status-Bar.md= SVSB-AREQ19 (the halts indicator opens the halts popup in the TUI and the WebUI). The leaves and their names are the table in § "Leaf counters and their names". Today the published level carries only a total and the derivation keys its counter by five =kind=s, one of which (=anti_halting=) holds eight stall diagnoses and the accepted safety prompts.
+
+*** Deliverables
+    - [ ] D1 Leaf classification: =PreventedHaltsDerivation= assigns every counted episode exactly one leaf key; one table in code holds each leaf's key, name and group (with the group names and the "Stuck commands" note); the store's =PreventedHalt= counter and =ah.prevented_halts.count= are keyed by leaf. Dedup is unchanged.
+    - [ ] D2 Recording gaps closed: the proxy's absorbed-hold event records whether the hold was a rate limit or an overload; a Manager continuation records whether it answered a blocked question or followed a turn end; whether =CredentialSwitchEvent= records a rotation reason is checked, and if it does, =proxy.rotation= splits per reason with names added to the spec table first. Any gap that cannot be closed is written in the spec's Implementation Status, with its episodes under the leaf the event proves.
+    - [ ] D3 Publication: =SessionEvent::PreventedHalts= carries =leaves= (non-zero leaf key → count) with =count= their sum, through both hosts (daemon and the session's own host), the REST/SSE contract and its golden tests, history fold before live tail. Older readers that ignore the field keep working.
+    - [ ] D4 TUI halts popup (SVSB-AREQ19, § Halts popup) on the shared status-row popup, in the live recorder's views, the post-record viewer and the =.ahr= replay viewer; =Open analytics= keeps the old destination one step away.
+    - [ ] D5 WebUI halts popup: the halts chip opens the same rows in the shared popup, anchored to the chip; the page's =instruction-card.md= CARD-15 is satisfied; no counting or names in TypeScript beyond what the API delivers.
+    - [ ] D6 Developer tool: =ah session-file inspect-ahr <AHR> --prevented-halts [--json]= lists counted episodes (time, leaf key and name, source event, dedup key) and per-leaf totals by running the derivation; =specs/CLI/session.md= documents it.
+
+*** Verification
+    Test-first: each test shown failing before its deliverable and passing after.
+    - test_name: every_counted_source_event_maps_to_exactly_one_leaf
+      description: For each row of Counted Events and each =stall_type= (including an unrecognised one, which goes to =stall.unknown=), the derivation yields exactly one leaf, and the leaf totals sum to the existing total on the same input. Control: retries of one episode still count once.
+      status: pending
+    - test_name: leaf_names_come_from_one_table
+      description: The names in the code table equal the spec table's names (a test that parses the spec table, or a golden of both); the TUI and WebUI render names only from the published level or that table.
+      status: pending
+    - test_name: published_level_carries_leaves_through_both_hosts
+      description: A recorded session with a rate-limit hold, an overload hold, a deadlock recovery and a safety prompt publishes =leaves= with those four keys, from the daemon and from the session's own host, live and when re-opened from history.
+      status: pending
+    - test_name: tui_halts_popup_lists_named_leaves
+      description: Snapshot tests of the halts popup with zero, one and several sources (group headers only when a source has two or more non-zero leaves; the "Stuck commands" note); clicking the indicator opens it and =Open analytics= reaches the analytics view.
+      status: pending
+    - test_name: webui_halts_chip_opens_popup
+      description: Storybook / Playwright: the chip opens the popup anchored to it with the same rows as the TUI on the same session fixture.
+      status: pending
+    - test_name: inspect_ahr_prevented_halts_matches_publication
+      description: On a recorded AHR from a real session with prevented halts, the tool's per-leaf totals equal the session's last published =leaves=, and =--json= is stable.
       status: pending

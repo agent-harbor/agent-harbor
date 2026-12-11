@@ -72,6 +72,11 @@ const COMMANDS: &[DocumentedCommand] = &[
         heading: "ah implement (milestone execution)",
         argv: &["implement"],
     },
+    // SAC-M5: the hook shim agents run (`specs/CLI/agent-config.md`).
+    DocumentedCommand {
+        heading: "ah agent-hook run",
+        argv: &["agent-hook", "run"],
+    },
     DocumentedCommand {
         heading: "ah review milestone",
         argv: &["review", "milestone"],
@@ -172,8 +177,8 @@ const COMMANDS: &[DocumentedCommand] = &[
     // started it, which nothing does. A command this guard cannot see is a
     // command whose docs can rot silently, and this one's had.
     DocumentedCommand {
-        heading: "ah agent monitor",
-        argv: &["agent", "monitor"],
+        heading: "ah agent notifications",
+        argv: &["agent", "notifications"],
     },
     // Agent Notification Channel M11 phase 3: the commands the
     // `[AH-ANTI-HALT]` block tells an agent to run when its command has been
@@ -196,11 +201,23 @@ const COMMANDS: &[DocumentedCommand] = &[
         heading: "ah agent kill",
         argv: &["agent", "kill"],
     },
+    // ICH1 D1: handing a taken-over command to a person.
+    DocumentedCommand {
+        heading: "ah agent ask-user",
+        argv: &["agent", "ask-user"],
+    },
     // Workspace Templates M5: the terminal org-chart. Pinned so `--json` (the
     // REST projection) is the flag the document promises and the binary accepts.
     DocumentedCommand {
         heading: "ah workspace org-chart",
         argv: &["workspace", "org-chart"],
+    },
+    // Spend Circuit-Breakers M7 part 2: the approval of a tripped workspace
+    // breaker's window. Pinned so its window, delta, top-up and note flags
+    // are the ones the document declares.
+    DocumentedCommand {
+        heading: "ah workspace approve-breaker",
+        argv: &["workspace", "approve-breaker"],
     },
     // Department SaaS Connectors M3: the proposals queue and the Connector Tool
     // Gateway. Pinned so the documented filters, `--note` and the gateway's
@@ -530,11 +547,6 @@ fn accepted_flags(bin: &str, argv: &[&str]) -> BTreeSet<String> {
 const DOCUMENTED_BUT_UNIMPLEMENTED: &[&str] = &[
     // Follower admission control, documented with `ah agent followers`.
     "ah agent followers accept-connections",
-    // Shared Agent Configuration preview, specified in specs/CLI/agent-config.md
-    // by SAC-M1 and implemented by SAC-M2 of
-    // milestones/2026-12-04-Shared-Agent-Configuration.milestones.org; SAC-M2
-    // removes this entry when it adds the command.
-    "ah agent-config preview",
     // Workspace preparation, documented with the agent workspace surface.
     "ah agent workspace prepare",
     // The conversational front end.

@@ -1,0 +1,57 @@
+#+TITLE: =ah agent command message= has no =--message-file= and does not read the body from stdin
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =crates/ah-cli/src/agent/command.rs= (=MessageArgs=)
+  :spec: =specs/CLI/server.md= § ah agent command message, lines 1677 and 1698 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =MessageArgs= (crates/ah-cli/src/agent/command.rs:304@0abed1535a) declares
+  the body as a required =String=, =#[arg(long = "message", value_name = "TEXT")]=
+  (line 312). There is no =--message-file= argument, and =MessageArgs::run=
+  (line 913) never reads stdin: the body is =self.message= only. So
+  =ah agent command message <R> --message-file f= is a clap "unexpected
+  argument" error, and =echo body | ah agent command message <R>= is a clap
+  "required argument --message" error.
+
+* Expected
+
+  specs/CLI/server.md:1676-1677@0abed1535a (§ ah agent command message) gives two forms:
+
+  : ah agent command message <RECIPIENT> --message <TEXT> [OPTIONS]
+  : ah agent command message <RECIPIENT> --message-file <FILE> [OPTIONS]
+
+  and line 1698: "=--message <TEXT>= Message body (or --message-file <FILE>;
+  reads stdin if neither given)."
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run. Line references given
+  @0abed1535a are unchanged at 70a2eb2cae.
+
+  Inferred from code reading: =git grep -n "message-file" -- crates/ah-cli= finds
+  nothing; =MessageArgs= has fields =recipient=, =message=, =await_reply=,
+  =category=, =advisory= only. specs/Cross-Agent-Messaging.md (line 247) shows
+  only the =--message <TEXT>= form, so the two specs also disagree.
+
+* Related
+
+  specs/Cross-Agent-Messaging.md § the agent runs a CLI command (synopsis without
+  =--message-file=). Either the flag and stdin are implemented, or server.md drops them.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah agent command message os=windows --message-file /tmp/body.txt= (expect: sends
+  the file's contents; actual: clap error, exit 2). Test idea: a
+  =Cli::try_parse_from= case for =--message-file=, and one with neither flag
+  expecting the body from stdin.

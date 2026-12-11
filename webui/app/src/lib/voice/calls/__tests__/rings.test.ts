@@ -152,6 +152,17 @@ describe('createRingsVM', () => {
     expect(f.calls).toContain('unsubscribe');
   });
 
+  it('hands the call the microphone the answer opened, so it is opened once', async () => {
+    const f = fake();
+    const stream = { getTracks: () => [] } as unknown as MediaStream;
+    f.microphoneWith({ granted: true, release: () => {}, stream });
+    await withVM(f, async (vm, onAnswered) => {
+      f.emit({ event: 'ring_started', ring: urgent });
+      await vm.answer('ring-u');
+      expect(onAnswered.mock.calls[0]?.[0]?.microphone).toBe(stream);
+    });
+  });
+
   it('answers only after the microphone is granted, and hands over the call', async () => {
     const f = fake();
     await withVM(f, async (vm, onAnswered) => {
@@ -288,5 +299,24 @@ describe('laterUntil', () => {
     expect(morning.getHours()).toBe(9);
     expect(morning.getMinutes()).toBe(0);
     expect(morning.getTime()).toBeGreaterThan(now.getTime());
+  });
+});
+
+describe('Show on… (WCALL-AREQ9)', () => {
+  it('opens a call shown on this surface, and ignores one shown on another', async () => {
+    const f = fake();
+    await createRoot(async dispose => {
+      const shown: string[] = [];
+      const vm = createRingsVM(f.services, {
+        onDisplay: call => shown.push(`${call.callId} ${call.title}`),
+      });
+      f.emit({ event: 'display', callId: 'call-9', title: 'A force-push to dev', surface: 'tv-1' });
+      f.emit({ event: 'display', callId: 'call-7', title: 'The release', surface: 'tab-a' });
+      await flush();
+      expect(shown).toEqual(['call-7 The release']);
+      expect(vm.shown()).toEqual([]);
+      vm.dispose();
+      dispose();
+    });
   });
 });

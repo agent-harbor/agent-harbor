@@ -1,0 +1,97 @@
+#+TITLE: ah-postgresql lets PgBouncer listen beyond loopback with no client TLS and no assertion, while its option text invites 0.0.0.0
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor @ 0190b401c8
+  :area: nix/nixos-modules/ah-postgresql.nix, nix/nixos-modules/README.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-12 (deep-think review of cluster cov-agent-harbor-docs-part-2, batch u002), checked 2026-12-05
+  :END:
+
+* Observed
+
+  =pgbouncer.listenAddress= (=nix/nixos-modules/ah-postgresql.nix=, option
+  description) says: "Use "0.0.0.0" to accept connections from all
+  interfaces." The generated =pgbouncer.ini= sets =listen_addr= from it and
+  has no =client_tls_*= setting, so PgBouncer's own listener never offers
+  TLS. The module's =assertions= list checks the PostgreSQL certificate
+  pair, the pool size and the backup passphrase; none of them looks at
+  =pgbouncer.listenAddress=. The pool's HBA file admits only the Unix socket,
+  =127.0.0.1/32= and =::1/128=, so today a non-loopback listener refuses
+  every remote client. An operator who follows the option text gets a pool
+  that remote clients cannot use, and the only TLS setting the module has,
+  =database.enableSSL=, protects PostgreSQL's listener, not the pool's.
+
+  The dated review =docs/M9-SEC-Security-Review-Report.md= (§ Network
+  Security, PgBouncer Binding) proposed an assertion that accepts a
+  non-loopback pool when =cfg.database.enableSSL= is true. That assertion
+  checks the wrong hop. It was never implemented.
+
+* Expected
+
+  =nix/nixos-modules/README.md= § "PgBouncer Options" (commit =ca52b9d011=,
+  batch u002): "A non-loopback =pgbouncer.listenAddress= requires client TLS
+  on the pool's own listener: a certificate and key for PgBouncer,
+  =client_tls_sslmode = require= or stricter, and =hostssl= rules with
+  =scram-sha-256= for the admitted networks in the pool's HBA file. The
+  module refuses a non-loopback listener without them; PostgreSQL's
+  =database.enableSSL= does not satisfy this ..."
+
+* Evidence
+
+  Demonstrated by a search of the module at =0190b401c8= (=agents=); nothing
+  was built or run.
+
+  #+begin_example
+  $ git grep -n -e 'client_tls' -e 'listen_addr' -e 'Use "0.0.0.0"' -e '127.0.0.1/32' -e '::1/128' 0190b401c8 -- nix/nixos-modules/ah-postgresql.nix
+  0190b401c8:nix/nixos-modules/ah-postgresql.nix:85:    listen_addr = ${cfg.pgbouncer.listenAddress}
+  0190b401c8:nix/nixos-modules/ah-postgresql.nix:122:    host    all        all         127.0.0.1/32   scram-sha-256
+  0190b401c8:nix/nixos-modules/ah-postgresql.nix:125:    host    all        all         ::1/128        scram-sha-256
+  0190b401c8:nix/nixos-modules/ah-postgresql.nix:434:          Use "0.0.0.0" to accept connections from all interfaces.
+  0190b401c8:nix/nixos-modules/ah-postgresql.nix:909:          host    all             all             127.0.0.1/32            scram-sha-256
+  0190b401c8:nix/nixos-modules/ah-postgresql.nix:912:          host    all             all             ::1/128                 scram-sha-256
+  #+end_example
+
+  No =client_tls= line exists. The =assertions= list (=config.assertions= in
+  the same file) has three entries: the SSL certificate pair, the pool size
+  against =maxConnections=, and the backup passphrase.
+
+  Reach: the shipped fleet-hub appliance uses this module over the local
+  socket with =database.enableSSL = mkDefault false= and does not set
+  =pgbouncer.listenAddress=. The non-loopback path is opt-in. An
+  independent checker, given only the finding, upheld it (as a design weakness, medium); against the README rule above it is a divergence.
+
+  Searched =issues/= (=grep -il pgbouncer=, =client_tls=): one unrelated
+  record (=2026-10-24-the-documented-unix-socket-database-url-...=). The
+  campaign ledger
+  (=milestones/2026-11-25-Spec-Review-Campaign.data/ledgers/finding-states/r3-01.org=)
+  held this as an amendment owed with no record.
+
+* Suggested direction
+
+  Add =pgbouncer.tls.{cert,key,ca}= options and an assertion: a listen
+  address other than =127.0.0.1=, =::1= or =localhost= requires them. Emit
+  =client_tls_sslmode=, =client_tls_cert_file= and =client_tls_key_file=, and
+  =hostssl= HBA lines for configured client networks. Reword the option
+  text.
+
+* Related
+
+  - =issues/2026-11-30-ah-postgresql-admits-replication-without-tls-because-its-replica-hba-rule-is-host-not-hostssl.org=
+    (same module, replication hop).
+
+* Confirmation
+
+  The search above demonstrates the missing setting and assertion. The fix
+  owes an evaluation test beside
+  =nix/nixos-modules/tests/ah-postgresql-replication-test.nix=: evaluating
+  the module with =pgbouncer.listenAddress = "0.0.0.0"= and no pool TLS
+  fails an assertion; with pool TLS configured, the generated =pgbouncer.ini=
+  carries =client_tls_sslmode = require= and the HBA file a =hostssl= line
+  (the control). In the VM, =psql "host=<pool> sslmode=disable"= from another
+  node is refused and =sslmode=verify-full= with the right CA succeeds; a
+  wrong CA is refused. No test was committed: it is a NixOS evaluation/VM
+  test, and the framework has no expected-failure marker.

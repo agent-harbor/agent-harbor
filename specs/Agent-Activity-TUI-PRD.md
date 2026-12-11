@@ -329,7 +329,7 @@ as THOUGHT cards, and harness-internal inputs shown as the user's cards.
   ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md)) is the row
   under it; the column ends at the composer.
 - The WebUI Instructions Card's bottom row has no TUI counterpart: its view
-  switch is the status bar's centre (SVSB-AREQ19), its indicator chips are the
+  switch is the status bar's centre (SVSB-AREQ21), its indicator chips are the
   status bar's right group, the focus's hints its left group (SVSB-AREQ14),
   and its Go and Stop are the composer's button (AAT-AREQ12).
 - No timeline is drawn above the feed: neither window has an activity strip
@@ -406,7 +406,7 @@ as THOUGHT cards, and harness-internal inputs shown as the user's cards.
 - Borders stay only where an overlay must separate from what is under it:
   modals and popups (the Output Inspection Modal, the help modal, the share
   popup, the status row's popups) keep a thin `color:border` line. The TUI
-  menu has none (SVSB-AREQ19).
+  menu has none (SVSB-AREQ21).
 - Where a rung of the fallback ladder has no surfaces (AAT-AREQ15), the blank
   rows and `›` separate what the surfaces did.
 - _Observed by:_ a cell check over the goldens and the casts: every band's
@@ -595,7 +595,7 @@ table).
 | **Dock**        | what runs now, and for how long  | AAT-AREQ11                                                                                                | the swell; the seconds tick              | seconds tick   |
 | **Questions**   | the agent asked the user         | rows at the top of the column (AAT-AREQ9)                                                                 | none                                     | same           |
 | **Pin**         | the message the feed answers     | one row in the user's tint under the questions (AAT-AREQ10)                                               | none                                     | same           |
-| **TUI menu**    | where the TUI button switches to | SVSB-AREQ19                                                                                               | fades out in its last 400 ms             | closes at once |
+| **TUI menu**    | where the TUI button switches to | SVSB-AREQ21                                                                                               | fades out in its last 400 ms             | closes at once |
 | **Bullets**     | what a call does                 | `◆` in the kind's colour (`✕` failed); the verb names the kind                                            | none                                     | same           |
 | **Chevrons**    | a row opens / is open            | `▸` / `▾` at the right edge, in the meta ink                                                              | none                                     | same           |
 | **Waterline**   | bounded progress (deliverables)  | a bar of background cells with a half-cell step (`▐` in the track's colour over the fill)                 | grows with the value                     | same           |
@@ -820,7 +820,7 @@ The footer is the session viewer's status bar, the same row in this view and
 in the native view:
 [Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md) specifies its
 segments, labels, colors, drop order, the centre section with the `TUI` and
-`LLM` buttons and the TUI menu (SVSB-AREQ19), the overlays that replace it
+`LLM` buttons and the TUI menu (SVSB-AREQ21), the overlays that replace it
 (the incremental-search footer, the fork hint) and the popups its segments
 open.
 
@@ -1135,7 +1135,7 @@ Press `?` to open the keyboard-shortcut help modal, which lists the
 session-viewer controls — `F1 Dashboard`, `F2 Context`, `Alt+↑↓ Select`,
 `Ctrl+↑↓ Fork`, the sidebar buttons' keys `F8` and `F9` (TWK-AREQ7) — plus
 the runtime view-switch controls `F4` (switch native ⇄ Agent Activity UI), the
-leader then `l` (the LLM view, SVSB-AREQ19), `F6` (view switcher), and
+leader then `l` (the LLM view, SVSB-AREQ21), `F6` (view switcher), and
 `Ctrl+Shift+T` (sandbox execution follower). Key labels are
 sourced from the live keymap so user overrides are reflected. `?` opens the
 modal from the feed's focus (while the composer is focused,
@@ -1202,7 +1202,7 @@ Active when the feed is focused (default state).
 - **System**:
   - `keys:copy`: Copy the content of the selected item.
   - `keys:stop`: Pause/Stop the agent execution.
-  - `keys:show-llm-view`: Show the LLM traffic view in place of the column (SVSB-AREQ19); `T` or the `TUI` button returns.
+  - `keys:show-llm-view`: Show the LLM traffic view in place of the column (SVSB-AREQ21); `T` or the `TUI` button returns.
   - `keys:share-session`: Open the [Share Popup](#share-popup) for this session.
 
 ### 4.2 `DRAFT_TEXT_EDITING_MODE`
@@ -1331,7 +1331,7 @@ native-terminal SessionViewer are two views of the **same running session**, and
 the user flips between them at run time — via a keyboard shortcut
 (`keys:toggle-agent-activity-ui`, `F4`) or through the status bar's `TUI`
 button and the menu it opens
-([Session-Viewer-Status-Bar.md → SVSB-AREQ19](Session-Viewer-Status-Bar.md#svsb-areq19)) —
+([Session-Viewer-Status-Bar.md → SVSB-AREQ21](Session-Viewer-Status-Bar.md#svsb-areq21)) —
 without restarting the session. Both views stay consistent while the
 other is hidden: the SessionViewer keeps ingesting PTY bytes into its vt100
 `TerminalState`, and the Agent Activity TUI keeps ingesting the structured

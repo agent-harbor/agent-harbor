@@ -1680,6 +1680,9 @@ Implement context overflow prevention.
       remove it when its writer exits normally, sweep dead writers' logs (spec § "Output Guard" →
       "Redirect log retention"; `retention.rs`, tests in `retention.rs`, `redirect.rs` and
       `guard.rs` `retention_tests`)
+- [x] Write generated redirect logs under the user's cache directory instead of `/tmp`, and sweep
+      dead writers' logs left in `/tmp` (spec § "Redirect log retention";
+      `guard.rs` `default_redirect_dir`, tests in `guard.rs` `retention_tests`)
 
 ### Implementation Notes
 

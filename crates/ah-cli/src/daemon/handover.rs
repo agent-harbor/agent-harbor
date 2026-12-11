@@ -213,6 +213,49 @@ pub(crate) fn read_handover_record(pid_file: &Path) -> Option<HandoverRecord> {
     }
 }
 
+/// The successor of a hand-over in progress for `pid_file`: the record names a
+/// successor that is alive, in a phase before `serving` (`preparing` to
+/// `starting`). `None` when there is no record, the hand-over ended (served,
+/// aborted or failed) or its successor is gone.
+///
+/// The per-user startup service asks this before it takes the instance lock:
+/// it never becomes a second candidate daemon beside a hand-over
+/// (`specs/Auto-Daemonization.md` § Toggling afterwards, "A hand-over in
+/// progress"). Liveness, not age, decides: a record left by a successor that
+/// died names a dead pid.
+pub(crate) fn handover_in_progress(pid_file: &Path) -> Option<u32> {
+    let record = read_handover_record(pid_file)?;
+    let under_way = matches!(
+        record.phase,
+        HandoverPhase::Preparing
+            | HandoverPhase::Signalling
+            | HandoverPhase::Committed
+            | HandoverPhase::Draining
+            | HandoverPhase::Starting
+    );
+    (under_way && super::is_pid_alive(record.successor_pid)).then_some(record.successor_pid)
+}
+
+/// Whether this daemon, `own_pid`, is being drained for a hand-over: the
+/// hand-over record beside `pid_file` names it as the predecessor, and the
+/// successor has asked it to drain or is about to (`signalling`, which the
+/// successor records before it sends the drain signal) or has committed.
+///
+/// The shutdown sequence asks this to decide what it tells the fleet: a
+/// daemon drained for a hand-over says nothing to its servers
+/// (`specs/Auto-Daemonization.md` § Automatic fleet enrollment, step 4).
+/// A record of an earlier hand-over cannot name this process as the
+/// predecessor unless its pid was recycled, and then only for a shutdown
+/// that the record's successor caused or a later one with the same pid; the
+/// worst a stale match does is let the server time the executor out instead
+/// of hearing a `Goodbye`.
+pub(crate) fn drained_for_handover(pid_file: &Path, own_pid: u32) -> bool {
+    read_handover_record(pid_file).is_some_and(|record| {
+        record.predecessor_pid == own_pid
+            && (record.phase == HandoverPhase::Signalling || record.phase.is_committed())
+    })
+}
+
 fn write_handover_record(pid_file: &Path, record: &HandoverRecord) -> Result<()> {
     let path = handover_record_path(pid_file);
     let tmp = path.with_extension(format!("handover.tmp.{}", std::process::id()));
@@ -494,6 +537,60 @@ mod tests {
         assert_eq!(record.phase, HandoverPhase::Committed);
         assert_eq!(record.successor_pid, std::process::id());
         assert_eq!(record.predecessor_pid, 4242);
+    }
+
+    /// The shutdown sequence tells a hand-over drain from any other shutdown
+    /// by the record: it names this daemon as the predecessor while the
+    /// successor is signalling or has committed. No record, another
+    /// predecessor, or a hand-over that ended before commit is an ordinary
+    /// shutdown, which announces `Goodbye`
+    /// (`specs/Auto-Daemonization.md` § Automatic fleet enrollment, step 4).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_drain_for_a_hand_over_is_known_by_the_record_naming_this_predecessor() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = pid_file(&dir);
+        let record = |predecessor_pid, phase| HandoverRecord {
+            successor_pid: 7,
+            predecessor_pid,
+            phase,
+            updated_at_ms: 0,
+            detail: None,
+        };
+        let mut seen = Vec::new();
+        seen.push(("no record", drained_for_handover(&pid_file, 4242)));
+        for phase in [
+            HandoverPhase::Preparing,
+            HandoverPhase::Aborted,
+            HandoverPhase::FailedBeforeCommit,
+            HandoverPhase::Signalling,
+            HandoverPhase::Committed,
+            HandoverPhase::Draining,
+            HandoverPhase::Starting,
+            HandoverPhase::Serving,
+            HandoverPhase::FailedAfterCommit,
+        ] {
+            write_handover_record(&pid_file, &record(4242, phase)).unwrap();
+            seen.push((phase.as_str(), drained_for_handover(&pid_file, 4242)));
+        }
+        write_handover_record(&pid_file, &record(9999, HandoverPhase::Committed)).unwrap();
+        seen.push(("another predecessor", drained_for_handover(&pid_file, 4242)));
+        assert_eq!(
+            seen,
+            vec![
+                ("no record", false),
+                ("preparing", false),
+                ("aborted", false),
+                ("failed-before-commit", false),
+                ("signalling", true),
+                ("committed", true),
+                ("draining", true),
+                ("starting", true),
+                ("serving", true),
+                ("failed-after-commit", true),
+                ("another predecessor", false),
+            ]
+        );
     }
 
     #[cfg(not(target_os = "macos"))]

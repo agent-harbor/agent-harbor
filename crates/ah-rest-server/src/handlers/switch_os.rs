@@ -456,6 +456,7 @@ async fn continue_on_target(
     let ResumeOutcome {
         handle: resumed,
         restore_events,
+        ..
     } = machinery.resume_with_restore(ctx).await.map_err(|error| {
         ServerError::Internal(format!(
             "switch-os failed to continue session {session_id} on the target executor: {error}"

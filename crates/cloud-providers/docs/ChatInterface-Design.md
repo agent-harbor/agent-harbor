@@ -45,6 +45,15 @@ The chat interface system provides:
 ### 1. ChatCapabilities - Feature Discovery
 
 ```rust
+/// Reasoning depth, as `ask.thinking-level` names it
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThinkingLevel {
+    Instant,
+    Think,
+    XThink,
+    DeepThink,
+}
+
 /// Features that may be supported by chat services
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChatFeature {
@@ -242,12 +251,16 @@ pub trait ChatInterface: ChatCapabilities {
         Err(ChatError::NotImplemented("set_web_search"))
     }
 
-    /// Enable or disable extended thinking for the next prompt
+    /// Set the reasoning depth for the next prompt.
+    ///
+    /// The levels are those of `ask.thinking-level` (specs/Configuration.md).
+    /// Each adapter maps them to the controls its service shows (its design's
+    /// "Supported Features"); when the account does not offer the mapped
+    /// control, it selects the deepest one offered and reports the substitution.
     async fn set_extended_thinking(
         &self,
         page: &Page,
-        enabled: bool,
-        budget: Option<u32>,
+        level: ThinkingLevel,
     ) -> Result<(), ChatError> {
         if !self.supports(ChatFeature::ExtendedThinking) {
             return Err(ChatError::FeatureNotSupported(ChatFeature::ExtendedThinking));
@@ -373,15 +386,15 @@ pub trait ChatHistoryProvider: ChatCapabilities {
 
     /// Load a specific chat by ID
     ///
-    /// Returns a ChatSession that provides access to the chat's messages
-    /// and the ChatInterface for sending new messages.
+    /// Returns a ChatSession bound to `page`, which holds the page while it
+    /// lives (see `ChatSession`).
     async fn load_chat(
         &self,
         page: &Page,
         chat_id: &str,
     ) -> Result<ChatSession, ChatError>;
 
-    /// Create a new chat session
+    /// Create a new chat session bound to `page`
     async fn new_chat(&self, page: &Page) -> Result<ChatSession, ChatError>;
 
     /// Delete a chat
@@ -482,33 +495,76 @@ pub struct ChatSummary {
 /// A loaded chat session with message access.
 ///
 /// A session is bound to the page it was opened on: it keeps that page's
-/// handle, and its operations take no other page. Navigation and submission on
-/// that page are serialized through the session while it lives. Before every
-/// operation the session checks that the page still shows its conversation
-/// (the page URL resolves to `id` on `service_id`, and the signed-in account is
-/// `account`), and fails with `ChatError::ConversationMismatch` otherwise; it
+/// handle, and its operations take no other page. Proposed: a page has at most one live
+/// session, and the session holds the page until it is dropped: `load_chat` or
+/// `new_chat` on a held page, and every `ChatInterface`, `ChatHistoryProvider`
+/// or service-specific ([§ 5](#5-service-specific-interfaces)) operation on it
+/// that does not come through its session, fails with `ChatError::PageInUse`
+/// and leaves the page as it was. The session does not expose the
+/// service-specific operations, so its holder calls them on the page before
+/// opening the session or after dropping it.
+/// The hold belongs to the page, not to the adapter instance or the caller, so
+/// two adapters or two callers sharing one page are refused the same way. A
+/// caller that needs two conversations at once opens a page for each.
+/// Before every operation the session checks that the page still shows its
+/// conversation (the page URL resolves to `id` on `service_id`, and the
+/// signed-in account is `account`, the account identifier `verifyLogin`
+/// reports; see [Agent-Browser-Profiles.md § Login Acquisition Workflow, "The expected account"](../../../specs/Agent-Browsers/Agent-Browser-Profiles.md#login-acquisition-workflow)),
+/// and fails with `ChatError::ConversationMismatch` otherwise; it
 /// never submits into, or reads messages from, a page that has moved. A new chat has no `id` until its first
 /// submission is acknowledged; the session then adopts the conversation ID the
 /// service assigns and checks it from then on.
+///
+/// The session does not hand out its `ChatInterface`, and a caller that has
+/// opened a session on a page performs that page's chat operations through the
+/// session until it drops it. `submit` borrows the session mutably for as long
+/// as its stream lives, so no other operation of the session runs while a response is being
+/// observed. Before each event it yields, the stream checks that the page still
+/// shows the session's conversation; if it does not, the stream ends with
+/// `ChatError::ConversationMismatch` and emits no further text. Dropping the
+/// stream stops the observer on the page; it does not stop the service's
+/// generation. `messages` is the snapshot taken when the chat was loaded or by
+/// the last `refresh_messages`; a submission does not change it.
+///
+/// The fields the check compares against are private and fixed when the
+/// session is opened; `id` is set by the session alone, when it adopts the
+/// assigned conversation ID. A caller reads them through the accessors and
+/// cannot point an open session at another conversation or account.
 pub struct ChatSession {
-    pub id: Option<String>,
-    pub title: Option<String>,
-    pub service_id: String,
+    id: Option<String>,
+    title: Option<String>,
+    service_id: String,
     /// The provider account the session was opened under
-    pub account: String,
-    pub url: String,
+    account: String,
+    url: String,
     /// The page this session is bound to
     page: Page,
     /// Messages loaded from the chat
     messages: Vec<ChatMessage>,
-    /// Reference to the chat interface for sending new messages
+    /// The service's chat interface; private, so every page operation goes
+    /// through the session
     interface: Arc<dyn ChatInterface>,
 }
 
 impl ChatSession {
-    /// Get the chat interface for sending messages
-    pub fn interface(&self) -> &dyn ChatInterface {
-        self.interface.as_ref()
+    pub fn id(&self) -> Option<&str> {
+        self.id.as_deref()
+    }
+
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    pub fn service_id(&self) -> &str {
+        &self.service_id
+    }
+
+    pub fn account(&self) -> &str {
+        &self.account
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
     }
 
     /// Get loaded messages
@@ -528,14 +584,23 @@ impl ChatSession {
         &mut self,
         prompt: &str,
         options: &SubmitOptions,
-    ) -> Result<Pin<Box<dyn Stream<Item = ChatStreamEvent> + Send>>, ChatError> {
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<ChatStreamEvent, ChatError>> + Send + '_>>, ChatError> {
         self.verify_page().await?;
-        self.interface.submit_prompt(&self.page, prompt, options).await
+        // The returned stream borrows `self` and re-checks the page before each event
+        self.observed_submission(prompt, options).await
     }
 
     /// Fails with `ConversationMismatch` unless the page shows this session's
     /// conversation under this session's account
     async fn verify_page(&self) -> Result<(), ChatError>;
+
+    /// Submits on the session's page and observes the response element of this
+    /// submission (see [DOM Observation Strategy](#dom-observation-strategy))
+    async fn observed_submission(
+        &mut self,
+        prompt: &str,
+        options: &SubmitOptions,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<ChatStreamEvent, ChatError>> + Send + '_>>, ChatError>;
 }
 ```
 
@@ -578,7 +643,7 @@ pub enum ChatStreamEvent {
 
     // === Thinking/Reasoning Events ===
 
-    /// Thinking content delta (Claude extended thinking, Grok think mode)
+    /// Thinking content delta (Claude extended thinking, Grok reasoning models)
     ThinkingDelta {
         content: String,
         /// Whether this is summarized (Claude 4) or full thinking
@@ -743,6 +808,26 @@ pub struct TokenUsage {
 }
 ```
 
+**How a stream ends.** Every stream ends with exactly one terminal item, and
+nothing follows it: `Completed`, `Stopped` or `Failed`, or on a session stream
+an `Err`. `Started` and the content events never end a stream. The two
+channels report different things:
+
+- **`Failed`** reports what the page or the service shows about this
+  response: no response before the timeout, a signed-out page, an error
+  message from the service, a page automation failure. It is the same event on
+  `ChatInterface::submit_prompt` and on `ChatSession::submit`, which forwards
+  the interface's events unchanged.
+- **`Err(ChatError)`** is yielded only by a session stream, and only as
+  `ConversationMismatch`: the page shows another conversation, or another
+  signed-in account, a condition only the session can check. A signed-out page
+  is a `Failed`, as above. Errors before the
+  first event (`PageInUse`, a failed submission) are the `Err` of the call
+  itself, not stream items.
+
+Dropping a stream before its terminal item stops the observer, as § 3 states,
+and yields nothing further.
+
 ### 5. Service-Specific Interfaces
 
 Each service has a strongly-typed interface for its unique features:
@@ -774,12 +859,8 @@ pub trait ChatGptService: ChatInterface + ChatHistoryProvider {
 /// Claude.ai-specific operations
 #[async_trait]
 pub trait ClaudeService: ChatInterface + ChatHistoryProvider {
-    /// Set extended thinking budget
-    async fn set_thinking_budget(
-        &self,
-        page: &Page,
-        tokens: u32,
-    ) -> Result<(), ChatError>;
+    /// Read the Effort level the model menu shows ("Low" .. "Max")
+    async fn current_effort(&self, page: &Page) -> Result<String, ChatError>;
 
     /// Get thinking content from last response
     async fn get_thinking_content(&self, page: &Page) -> Result<Option<String>, ChatError>;
@@ -829,15 +910,16 @@ pub trait GeminiService: ChatInterface + ChatHistoryProvider {
         services: &[GoogleService],
     ) -> Result<(), ChatError>;
 
-    /// Set quality mode (Fast, Quality, etc.)
+    /// Choose a row of the mode picker
     async fn set_quality_mode(&self, page: &Page, mode: GeminiMode) -> Result<(), ChatError>;
 }
 
 #[derive(Debug, Clone, Copy)]
 pub enum GeminiMode {
-    Fast,
-    Quality,
-    Creative,
+    Auto,
+    EverydayHelp,
+    DeeperAnalysis,
+    CodeAndComplexWork,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -853,12 +935,6 @@ pub enum GoogleService {
 /// Grok/xAI-specific operations
 #[async_trait]
 pub trait GrokService: ChatInterface + ChatHistoryProvider {
-    /// Enable Think Mode for extended reasoning
-    async fn set_think_mode(&self, page: &Page, enabled: bool) -> Result<(), ChatError>;
-
-    /// Enable DeepSearch for comprehensive web search
-    async fn set_deepsearch(&self, page: &Page, enabled: bool) -> Result<(), ChatError>;
-
     /// Get thinking content from last response
     async fn get_thinking_content(&self, page: &Page) -> Result<Option<String>, ChatError>;
 
@@ -910,7 +986,7 @@ async fn use_service_specific_features(
     // Check if this is a Claude service
     if let Some(claude) = service.as_any().downcast_ref::<ClaudeAdapter>() {
         // Use Claude-specific features
-        claude.set_thinking_budget(page, 10000).await?;
+        claude.current_effort(page).await?;
         claude.list_artifacts(page).await?;
     }
 
@@ -957,10 +1033,25 @@ For streaming observation, implementations use a MutationObserver on the one
 response element that belongs to this submission, and emit text by comparing
 that element's whole text with what has already been emitted:
 
-- **Which element.** Before submitting, the adapter records the response
-  containers already on the page. The response element is the first
-  `response_selector` match that was not among them. Observation starts on it,
-  not on the first match of the selector in the document.
+- **Which element.** Before submitting, the adapter marks the user turns
+  (`message_selector(MessageRole::User)`) and the response containers already
+  on the page (a per-submission attribute set on each). The submission's turn
+  is the last user turn in document order; it carries no mark, and its text,
+  with whitespace collapsed, is the submitted prompt. Re-mounting strips the
+  mark, so the text tells the submission's turn from an earlier turn
+  re-mounted at the end before the new turn appears. The response element is the first `response_selector` match without a mark that
+  follows that turn in document order. An unmarked element before the turn (an
+  earlier turn re-mounted by virtualization) is never chosen. While the
+  last user turn is not the submission's, the observer has no element and
+  emits nothing, so the stream ends with `Failed` at the timeout, never with
+  another turn's text. Observation never starts on a match found by its
+  position: earlier turns may be removed, inserted or virtualized while the
+  response streams.
+- **Re-resolution.** After every batch of mutations the observer resolves the
+  response element again by the same rule, not only when the observed element
+  leaves the document. When it resolves another element (the page re-rendered
+  the turn), it reads that element's whole text, which the next rule then
+  emits as a `TextDelta` or a `TextReplace`.
 - **What is emitted.** After each batch of mutations the observer reads the
   element's whole text (`innerText`, so added element subtrees count). When it
   extends the emitted text, the new suffix is a `TextDelta`. When it does not
@@ -971,41 +1062,76 @@ that element's whole text with what has already been emitted:
   emitted text, the adapter emits a `TextReplace` with the extracted text before
   `Completed`. Concatenating the `TextDelta`s since the last `TextReplace`
   (or since `Started`) therefore always yields the final response.
+- **No generated source.** The selectors, the mark and the prompt are passed to the page
+  script as serialized arguments, never formatted into its source.
 
 ```rust
-/// Observe one response element and emit text deltas
+/// Observe the response element of one submission and emit text events.
+/// `mark` names the attribute set on the user turns and response containers
+/// that existed before it; `prompt` is the submitted text.
 async fn observe_streaming(
     page: &Page,
+    user_turn_selector: &str,
     response_selector: &str,
-    existing_responses: usize,
+    mark: &str,
+    prompt: &str,
     callback: impl Fn(ChatStreamEvent) + Send + 'static,
 ) -> Result<ObserverHandle, ChatError> {
-    let js = format!(r#"
-        const target = document.querySelectorAll('{}')[{}];
-        let emitted = '';
-        const flush = () => {{
-            const text = target.innerText;
-            if (text === emitted) return;
-            if (text.startsWith(emitted)) {{
-                window.__streamCallback({{ type: 'text_delta', content: text.slice(emitted.length) }});
-            }} else {{
-                window.__streamCallback({{ type: 'text_replace', content: text }});
-            }}
-            emitted = text;
-        }};
-        const observer = new MutationObserver(flush);
-        observer.observe(target, {{ childList: true, subtree: true, characterData: true }});
-        flush();
-        return observer;
-    "#, response_selector, existing_responses);
-
-    // Wait for the element at index `existing_responses`, execute, and
-    // forward callbacks as TextDelta / TextReplace
+    const OBSERVE_JS: &str = r#"
+        ({ userSelector, selector, mark, prompt }) => {
+            const squash = (text) => text.replace(/\s+/g, ' ').trim();
+            const wanted = squash(prompt);
+            const resolve = () => {
+                const turn = [...document.querySelectorAll(userSelector)].at(-1);
+                if (!turn || turn.hasAttribute(mark)) return null;
+                if (squash(turn.innerText) !== wanted) return null;
+                return [...document.querySelectorAll(selector)].find((el) =>
+                    !el.hasAttribute(mark) &&
+                    (turn.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING));
+            };
+            let target = null;
+            let emitted = '';
+            const flush = () => {
+                target = resolve();
+                if (!target) return;
+                const text = target.innerText;
+                if (text === emitted) return;
+                if (text.startsWith(emitted)) {
+                    window.__streamCallback({ type: 'text_delta', content: text.slice(emitted.length) });
+                } else {
+                    window.__streamCallback({ type: 'text_replace', content: text });
+                }
+                emitted = text;
+            };
+            const observer = new MutationObserver(flush);
+            observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+            flush();
+            return observer;
+        }
+    "#;
+    page.evaluate(
+        OBSERVE_JS,
+        json!({
+            "userSelector": user_turn_selector,
+            "selector": response_selector,
+            "mark": mark,
+            "prompt": prompt,
+        }),
+    )
+        .await?;
+    // Forward callbacks as TextDelta / TextReplace
     // ...
 }
 ```
 
 ## Error Handling
+
+An operation reports only what it observed or did. `Ok(())` means the action
+took effect, as the page shows afterwards. An empty list or `None` means the
+page was read and shows none. An element the operation needs that the page
+does not show is `ElementNotFound`, a feature the account or service lacks is
+`FeatureNotSupported`, and an operation the adapter does not perform is
+`NotImplemented`. No operation returns a success it did not observe.
 
 ```rust
 #[derive(Debug, Error)]
@@ -1038,6 +1164,10 @@ pub enum ChatError {
     #[error("Navigation failed: {url}")]
     NavigationFailed { url: String },
 
+    /// The page is held by another live `ChatSession`
+    #[error("Page is held by another chat session")]
+    PageInUse,
+
     #[error("Page shows {found:?}, not this session's conversation {expected:?}")]
     ConversationMismatch { expected: Option<String>, found: Option<String> },
 
@@ -1060,8 +1190,42 @@ Each implementation must provide:
 2. **Capability tests** - Verify feature support flags are accurate
 3. **Mock integration tests** - Test against mock chat service
 4. **Live integration tests** (optional) - Test against real service with auth
+5. **Streaming contract suite** - One shared suite, run against every adapter
+   on a mock page built from that adapter's selectors, that holds the adapter
+   to the guarantees of [§ 3](#3-chathistoryprovider---history-management),
+   [§ 4](#4-streaming-event-model) and the
+   [DOM Observation Strategy](#dom-observation-strategy). Each scenario asserts
+   the exact event sequence and the final text:
+   - a conversation that already has several assistant turns: only the new
+     turn's text is emitted;
+   - a response element that appears only after a delay;
+   - a stop during generation: `Stopped`, never `Completed`;
+   - no response before the timeout: `Failed`, never `Completed` and no text;
+   - a re-render that replaces the response element or rewrites earlier text:
+     the `TextDelta`s since the last `TextReplace` concatenate to the final
+     text, with nothing lost or repeated;
+   - earlier turns removed or inserted while the response streams, including
+     an earlier turn re-mounted without its mark before the new response
+     element appears: only the new turn's text is emitted;
+   - the most recent earlier turn and its response re-mounted without their
+     marks after the submit and before the new user turn appears: nothing is
+     emitted until the new turn is on the page, then only its text;
+   - navigation to another conversation, or a different signed-in account,
+     during streaming: the stream ends with `ConversationMismatch`;
+   - a signed-out page during streaming: `Failed`;
+   - two consecutive submissions: each stream carries only its own turn;
+   - a second session opened on a page a live session holds, a
+     `ChatInterface` call and a service-specific call (one that changes the
+     page, such as `select_gpt` or `run_artifact`) on that page from outside
+     the session, each while the first session's response streams: each
+     fails with `PageInUse`, the
+     page is unchanged, and the first stream carries only its own turn to
+     `Completed`; after the first session is dropped, a new session opens on
+     the page.
 
-See individual service design documents for specific test requirements.
+See individual service design documents for specific test requirements. A
+service's streaming milestone is complete only when its adapter passes the
+streaming contract suite.
 
 ## File Organization
 

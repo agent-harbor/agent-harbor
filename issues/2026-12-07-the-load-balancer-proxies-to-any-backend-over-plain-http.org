@@ -1,0 +1,102 @@
+#+TITLE: The load balancer proxies to any backend over plain HTTP
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-07
+  :observed_in: agent-harbor @ 764eabea993d
+  :area: nix/nixos-modules/ah-load-balancer.nix, crates/ah-rest-server/src/tls_serve.rs
+  :kind: divergence
+  :severity: medium
+  :source: operator decision 2026-12-07 on the load balancer's multi-host backend transport; spec-review finding d023 F21 (cluster cov-agent-harbor-docs-s1)
+  :owner: nixos-modules (ah-load-balancer), rest-server
+  :END:
+
+* Observed
+
+  In =ah-load-balancer.nix= at =764eabea993d=:
+
+  - =backends= is a list of ={ address; port; }= with =address= any string.
+    The only assertion on it is that the list is not empty.
+  - The upstream block lists each backend as =server <address>:<port>=,
+    and every location proxies with =proxy_pass http://agent_harbor_backend=.
+    No =proxy_ssl_*= directive is emitted, so a backend on another host is
+    reached over plain, unauthenticated HTTP. The hop carries clients'
+    bearer tokens, session cookies and request bodies.
+
+  The =ah-fleet-hub= path is not affected: it asserts a loopback
+  =rest.host= when =tls.enable= is set and points the load balancer at it.
+
+  In =crates/ah-rest-server/src/tls_serve.rs=, the HTTPS listener's
+  =ServerConfig= is built =with_no_client_auth()=: a replica cannot require
+  a client certificate, so it cannot admit only the load balancer.
+
+  =docs/M10-SEC-Security-Review-Report.md= § 5 passed "Backend connections
+  use private network" on the option's example and the tests' loopback
+  backends; the module enforces nothing.
+
+* Expected
+
+  =specs/Durable-Execution-State-and-HA.md= § 4,
+  "Load-balancer-to-replica transport": a backend is on loopback, on mutual
+  TLS (backend CA, verified name, client certificate) or on a named
+  WireGuard interface whose peer =allowedIPs= contain its address; any
+  other backend is refused at evaluation.
+
+  =nix/nixos-modules/README.md= § "Backend Transport Options": the options
+  =backends.*.serverName=, =backends.*.wireguardInterface=,
+  =backendTls.{caFile,clientCertFile,clientKeyFile}=, the per-backend
+  assertion, the refusal of a partial =backendTls= and of a list mixing
+  mutual-TLS and plain backends, and the =proxy_ssl_*= directives.
+
+  =specs/CLI/server.md=: =--rest-tls-client-ca <FILE>=
+  (=AH_REST_TLS_CLIENT_CA=), requiring a client certificate that chains to
+  that CA on the HTTPS listener, re-read on change.
+
+* Evidence
+
+  Inferred by reading the module and =tls_serve.rs= at =764eabea993d= (the
+  lines quoted above). No evaluation or VM run has been made.
+
+* Suggested direction
+
+  1. Module options as the README lists them. A helper decides loopback
+     (=localhost=, =127.= prefix of a dotted IPv4 address, =::1=).
+  2. Assertions: per non-loopback backend, =wireguardInterface= set or
+     =backendTls= complete; =wireguardInterface= names an interface in
+     =networking.wireguard.interfaces= (or =networking.wg-quick.interfaces=)
+     and the address lies within one peer's =allowedIPs=; =backendTls= all
+     three or none; no mix of mutual-TLS and plain backends.
+  3. With =backendTls=, render =proxy_pass https://agent_harbor_backend=
+     and the =proxy_ssl_*= directives in every location that proxies; pass
+     the key to nginx as a systemd credential.
+  4. Rest server: =--rest-tls-client-ca= builds the =ServerConfig= with
+     rustls's =WebPkiClientVerifier= over the CA, and the CA file joins the
+     modification-time reload of =TlsDirSource=.
+  5. The M10 report's "private network" row is re-checked against the
+     assertion once it exists.
+
+* Regression test
+
+  1. Evaluation test (beside =ah-load-balancer-tls-modes-eval-test.nix=):
+     - a backend =10.0.0.5= with neither transport is refused, naming the
+       backend;
+     - the same backend with complete =backendTls= evaluates, and the
+       rendered configuration carries =https://= and
+       =proxy_ssl_verify on=;
+     - the same backend with =wireguardInterface= naming an interface whose
+       peer has =allowedIPs = [ "10.0.0.0/24" ]= evaluates; with
+       =allowedIPs = [ "10.0.1.0/24" ]= it is refused;
+     - a partial =backendTls= and a mixed list are refused.
+     Control: two loopback backends evaluate unchanged, as they do today.
+  2. Rest server: a test of =serve_tls= with a client CA, where a client
+     without a certificate and one with a certificate of another CA fail the
+     handshake and one with a certificate of the CA gets =200= from
+     =/api/v1/readyz=. Control: without the flag a client without a
+     certificate gets =200=, as today.
+
+* Confirmation
+
+  No test kept yet. The evaluation test's harness (=EVAL_PROBLEMS=) and
+  Rust's test framework have no strict expected-failure marker, and the
+  repository does not use a skip for this. The tests are described above.

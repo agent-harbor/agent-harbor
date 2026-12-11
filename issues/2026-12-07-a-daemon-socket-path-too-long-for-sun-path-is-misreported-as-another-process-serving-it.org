@@ -1,0 +1,69 @@
+#+TITLE: A daemon socket path too long for =sun_path= is misreported as another process serving it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-07
+  :observed_in: agent-harbor =m2-mac= @ =688b4c5dee= (TUI Workspace Tools M2), m3 (macOS 26.5, Apple silicon), a debug =ah= built from that tree; the code is the same on =agents= @ =d045763689=
+  :area: =crates/ah-cli/src/daemon/runtime.rs= (=remove_stale_socket_file=, =socket_occupant=)
+  :owner: =specs/Auto-Daemonization.md= § "Discovery sequence (CLI side)"
+  :severity: medium (a daemon whose =AH_HOME= is a little deep cannot start, and the error sends the operator looking for a process that does not exist)
+  :END:
+
+* Observed
+
+  A daemon with its own =AH_HOME= under a deep directory, whose control
+  socket path is 115 bytes
+  (=/Users/zahary/ah/fixes/tui-macos-verify-wt/m2rev-target.huA2pv/tmp/session-run-snapshot-JHF7qC/ah-home/control.sock=),
+  refuses to start on macOS, where =sun_path= holds at most 104 bytes
+  including the terminator (=unix(4)=). Nothing serves the path; the
+  error says something does:
+
+  #+begin_example
+  Error: another process is serving the socket /Users/zahary/ah/fixes/tui-macos-verify-wt/m2rev-target.huA2pv/tmp/session-run-snapshot-JHF7qC/ah-home/control.sock: refusing to unlink it and take it over. Stop that process, or give this daemon sockets of its own (AH_SOCKET_DIR, or the socket flags of `ah daemon serve`)
+  #+end_example
+
+  The client that started it then fails with "daemon exited during
+  initialisation before signalling readiness after 5 attempt(s)".
+
+  Cause: =socket_occupant= classifies every =connect= error other than
+  =NotFound=, =ConnectionRefused= and =ENOTSOCK= as =SocketOccupant::Live
+  { pid: None }=. A path too long for =sun_path= fails in the address
+  conversion, before any connection is attempted (Rust's
+  =SocketAddr::from_pathname=: =InvalidInput=, "path must be shorter than
+  SUN_LEN"), and so reads as a live listener, which
+  =remove_stale_socket_file= reports as "another process".
+
+* Expected
+
+  =specs/Auto-Daemonization.md= § "Discovery sequence (CLI side)": the
+  daemon refuses to take over a path that "another process accepts a
+  connection on, or keeps one pending on for 2 s", "naming the path and the
+  serving process's pid". A path that cannot be connected to at all because
+  it is too long is not that case. The daemon should report the real
+  failure: the path, its length and the platform's limit, and how to place
+  the sockets elsewhere (=AH_SOCKET_DIR=). Whether such a daemon should
+  instead fall back to a short directory, as the default control socket path
+  already does (=ah_server::paths::default_control_socket_path=, the
+  =/tmp/io.agentharbor= fallback described in
+  =specs/Sandboxing/Local-Sandboxing-on-Linux.md= § 5.4.1), is not
+  specified. Proposed: report it; do not fall back silently.
+
+* Evidence
+
+  Reproduced 2026-12-07 on m3 in the TUI Workspace Tools M2 macOS review:
+  =crates/ah-cli/tests/session_run_snapshot.rs= with its macOS fixture root
+  put back under =CARGO_TARGET_TMPDIR= (instead of the system temporary
+  directory) fails
+  =e2e_session_run_in_an_agentharborfs_fskit_session_runs_in_its_branch_directory=
+  with the error above in the daemon log
+  (=cargo nextest run -p ah-cli --test session_run_snapshot= through
+  =scripts/run-test-suite.sh=; the test file restored byte-identical
+  afterwards). The test now roots its fixture in the system temporary
+  directory, which keeps the path within the limit; that does not fix this
+  defect.
+
+* Related
+
+  - =issues/2026-11-26-a-sandbox-core-test-binds-a-socket-whose-path-depends-on-the-checkout-path-length.org=
+    (the same limit in a test fixture, resolved).

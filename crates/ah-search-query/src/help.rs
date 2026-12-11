@@ -62,6 +62,11 @@ pub const EXAMPLES: &[Example] = &[
         error: None,
     },
     Example {
+        query: "flaky -draft -\"wip commit\"",
+        meaning: "flaky, in sessions holding neither draft nor the phrase anywhere",
+        error: None,
+    },
+    Example {
         query: "https://github.com/o/r/pull/1",
         meaning: "a URL is literal text, unquoted",
         error: None,
@@ -85,6 +90,11 @@ pub const EXAMPLES: &[Example] = &[
         query: "ab*",
         meaning: "refused: a prefix needs 3 letters or digits",
         error: Some(ErrorCode::PrefixTooShort),
+    },
+    Example {
+        query: "-draft",
+        meaning: "refused: an exclusion needs a word, scope or filter to narrow",
+        error: Some(ErrorCode::ExclusionOnly),
     },
 ];
 
@@ -149,6 +159,14 @@ pub fn language_help() -> String {
     );
     let _ = writeln!(
         out,
+        "  -term          excludes: drops every session holding the word, \"phrase\" or prefix*"
+    );
+    let _ = writeln!(
+        out,
+        "                 anywhere; it needs a word, scope or filter beside it"
+    );
+    let _ = writeln!(
+        out,
         "  key:value      a filter; key:a,b is a or b; quote a value with spaces: key:\"a b\""
     );
     let _ = writeln!(
@@ -190,7 +208,7 @@ pub fn language_help() -> String {
     );
     let _ = writeln!(
         out,
-        "  OR, AND, NOT, NEAR, parentheses and a leading - on a word are plain words."
+        "  OR, AND, NOT, NEAR and parentheses are plain words; a scope's term cannot be excluded."
     );
     let _ = writeln!(
         out,

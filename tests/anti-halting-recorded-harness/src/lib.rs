@@ -164,7 +164,7 @@ pub fn make_executable(path: &Path) {
         .unwrap_or_else(|error| panic!("chmod {}: {error}", path.display()));
 }
 
-/// The session the recording is of, in a daemon database `ah agent monitor`
+/// The session the recording is of, in a daemon database `ah agent notifications`
 /// can read (migrated, with the session's row).
 pub async fn prepare_session_database(ah_home: &Path, session_id: &str) -> NotificationStore {
     let path = ah_home.join("daemon.sqlite");

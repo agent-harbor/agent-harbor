@@ -746,7 +746,7 @@ pub fn compute(
     for tool in &sections.tools {
         sets.entry(tool_set_label(&tool.name)).or_default().0.push(tool);
     }
-    for (_, (defs, tokens)) in sets.iter_mut() {
+    for (defs, tokens) in sets.values_mut() {
         let text = defs.iter().map(|tool| tool.text.as_str()).collect::<Vec<_>>().join("\n");
         *tokens = counter.count(&text, tools_container).tokens;
     }

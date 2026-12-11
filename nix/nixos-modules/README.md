@@ -325,7 +325,7 @@ services.agent-harbor.access-point = {
   settings = {
     port = 3000;
     # Connect via PgBouncer for connection pooling
-    databaseUrl = "postgresql://agent-harbor@/agent_harbor?host=/run/pgbouncer";
+    databaseUrl = "postgresql://agent_harbor@/agent_harbor?host=/run/pgbouncer";
     deploymentMode = "multi-tenant";
 
     execution = {
@@ -429,14 +429,71 @@ above does.
 
 #### PgBouncer Options
 
-| Option                      | Type | Default       | Description                               |
-| --------------------------- | ---- | ------------- | ----------------------------------------- |
-| `pgbouncer.enable`          | bool | false         | Enable PgBouncer connection pooling       |
-| `pgbouncer.port`            | port | 6432          | PgBouncer port                            |
-| `pgbouncer.poolMode`        | enum | "transaction" | Pool mode (session/transaction/statement) |
-| `pgbouncer.maxClientConn`   | int  | 1000          | Maximum client connections                |
-| `pgbouncer.defaultPoolSize` | int  | 20            | Connections per database                  |
-| `pgbouncer.reservePoolSize` | int  | 5             | Reserved connections                      |
+| Option                      | Type | Default          | Description                                                             |
+| --------------------------- | ---- | ---------------- | ----------------------------------------------------------------------- |
+| `pgbouncer.enable`          | bool | false            | Enable PgBouncer connection pooling                                     |
+| `pgbouncer.port`            | port | 6432             | PgBouncer port                                                          |
+| `pgbouncer.poolMode`        | enum | "transaction"    | Pool mode (session/transaction/statement)                               |
+| `pgbouncer.maxClientConn`   | int  | 1000             | Maximum client connections                                              |
+| `pgbouncer.defaultPoolSize` | int  | 20               | Connections per database                                                |
+| `pgbouncer.reservePoolSize` | int  | 5                | Reserved connections                                                    |
+| `pgbouncer.peerClients`     | list | ["agent-harbor"] | OS accounts admitted by `peer` on the pool's socket, as `database.user` |
+
+Each hop to the database is protected on its own. PgBouncer reaches
+PostgreSQL over the local Unix socket. A client reaches PgBouncer over its
+Unix socket or loopback, which `pgbouncer.listenAddress` (default
+`127.0.0.1`) gives. A non-loopback `pgbouncer.listenAddress` requires client
+TLS on the pool's own listener: a certificate and key for PgBouncer,
+`client_tls_sslmode = require` or stricter, and `hostssl` rules with
+`scram-sha-256` for the admitted networks in the pool's HBA file. The module
+refuses a non-loopback listener without them; PostgreSQL's
+`database.enableSSL` does not satisfy this, because it protects only
+PostgreSQL's own listener. Remote clients connect with `sslmode=verify-full`.
+
+#### PgBouncer authentication
+
+🚧 ([gap](../../issues/2026-12-07-the-postgresql-modules-pgbouncer-admits-no-login-for-the-application-role.org))
+
+PgBouncer authenticates a client by how it connects:
+
+- **Unix socket: `peer`.** The pool's HBA file admits
+  `local <database.name> <database.user> peer map=ah-pool`. Its ident file
+  (`auth_ident_file`) maps each operating-system account in
+  `pgbouncer.peerClients` to `database.user`. The default is the access point's
+  service account, `agent-harbor`. `postgres` keeps `peer` for the admin
+  console. No other role logs in over the socket.
+- **TCP (loopback, or a non-loopback listener with TLS as above):
+  `scram-sha-256`.** PgBouncer reads the role's SCRAM verifier from PostgreSQL
+  with `auth_query`. It calls `pgbouncer.get_auth($1)`, a `SECURITY DEFINER`
+  function, as `auth_user = pgbouncer_auth`. The function returns a verifier
+  only for a role that has `LOGIN` and is neither a superuser nor
+  `pgbouncer_auth`. A role with no password has no verifier, so it cannot log in
+  over TCP.
+
+The module provisions `pgbouncer_auth` and the function. `pgbouncer_auth` has
+`LOGIN`, no password, and no privilege except `EXECUTE` on that function. The
+same unit that ensures the application role creates both, idempotently, at
+every start, so a configuration applied to an existing cluster gets them as a
+fresh install does.
+
+PgBouncer runs as its own operating-system account, `pgbouncer`, and reaches
+PostgreSQL over the local socket. PostgreSQL's HBA admits that account by
+`peer` through the ident map `ah-pgbouncer`, as `pgbouncer_auth` and as
+`database.user`. A connection for a SCRAM client authenticates with the keys
+of the client's own SCRAM exchange.
+
+Passwords:
+
+- `database.user` needs no password for local use. The module never sets one,
+  and the README's production example (a socket URL with no password) logs in
+  as installed.
+- A role that logs in over TCP gets its password in PostgreSQL. Run `psql` as
+  `postgres` and use `\password <role>`, so the plaintext never reaches the
+  server log. `auth_query` reads the verifier at each login, so a new or
+  rotated password works at the next login, with no PgBouncer reload. Server
+  connections that are already open stay until `server_lifetime`.
+- On an existing cluster, a role keeps the password it has. Socket clients do
+  not use it; TCP clients may.
 
 #### Backup Options
 
@@ -467,6 +524,9 @@ the same passphrase; keep a copy outside the host.
 | `monitoring.port`          | port   | 9187        | Metrics endpoint port    |
 | `monitoring.listenAddress` | string | "127.0.0.1" | Metrics listen address   |
 
+postgres_exporter reads the database over the local Unix socket, never
+over TCP to another host.
+
 #### Streaming Replication
 
 With `replication.enable`, this instance is a streaming-replication primary
@@ -474,12 +534,26 @@ for the hosts in `replication.replicas`.
 
 Replication carries the WAL of every tenant, so it runs only over TLS.
 `replication.enable` requires `database.enableSSL`. The `pg_hba.conf` rule
-for each replica is `hostssl replication <replicationUser> <host>/32
+for each replica is `hostssl replication <replicationUser> <address>
 scram-sha-256`, and no `host` rule admits the `replication` pseudo-database.
+`<address>` is the replica's `host` in `pg_hba.conf` form: an IPv4 address
+with `/32`, an IPv6 address with `/128`, a CIDR as written, and a host name as
+written, with no mask.
 A replica connects with `sslmode=verify-full` against the CA that signed
 `database.sslCert`, so it refuses a primary it cannot authenticate.
 
-Each listed replica has one physical replication slot, named after it. The
+The replication role's password comes from `replication.passwordFile`, which
+`replication.enable` requires. The setup unit fails when the file is missing,
+unreadable or empty. It runs every statement with `psql -X -v ON_ERROR_STOP=1`
+and passes the password as a psql variable (`ALTER ROLE ... PASSWORD :'pw'`),
+never spliced into the SQL text. It reports success only after an
+authenticated replication connection as the replication user
+(`IDENTIFY_SYSTEM` over `replication=database`) succeeds.
+
+Each listed replica has one physical replication slot, named after it, so a
+replica's `name` is a valid slot name: lowercase letters, digits and
+underscores, at most 63 characters (`replica_01`). Evaluation fails, naming
+the replica, when it is not. The
 list is the set of slots the module owns: the setup unit creates the slot of
 every listed replica, records the names it created, and drops each recorded
 slot whose replica has left the list. It never drops a slot it did not create.
@@ -629,6 +703,36 @@ services.agent-harbor.access-point = {
 | `backends`          | list   | []      | Backend servers (required) |
 | `clientMaxBodySize` | string | "10m"   | Maximum request body size  |
 
+#### Backend Transport Options
+
+🚧 ([gap](../../issues/2026-12-07-the-load-balancer-proxies-to-any-backend-over-plain-http.org))
+The transports a backend may use are owned by
+[Durable-Execution-State-and-HA.md §4](../../specs/Durable-Execution-State-and-HA.md)
+("Load-balancer-to-replica transport"): loopback, mutual TLS, or a named
+WireGuard network. The module enforces them with an assertion per backend.
+A backend whose `address` is not loopback (`localhost`, `127.0.0.0/8`, `::1`)
+is refused unless it sets `wireguardInterface` or `backendTls` is configured.
+With `backendTls` the upstream is `https://`, and nginx sets
+`proxy_ssl_verify on`, `proxy_ssl_trusted_certificate`,
+`proxy_ssl_certificate`, `proxy_ssl_certificate_key`, `proxy_ssl_name`,
+`proxy_ssl_server_name on` and `proxy_ssl_protocols TLSv1.3`
+(<https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_ssl_verify>).
+The key reaches nginx as a systemd credential, as the custom certificate's
+key does.
+
+| Option                          | Type        | Default | Description                                                                                                                         |
+| ------------------------------- | ----------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `backends.*.serverName`         | string      | address | Name the backend's certificate must carry (mutual TLS)                                                                              |
+| `backends.*.wireguardInterface` | null/string | null    | A `networking.wireguard.interfaces` name on this host; the address must lie within a peer's `allowedIPs`, and the hop is plain HTTP |
+| `backendTls.caFile`             | null/path   | null    | The deployment's backend CA (PEM); the replica certificates are verified against it only                                            |
+| `backendTls.clientCertFile`     | null/path   | null    | The load balancer's client certificate, issued by that CA                                                                           |
+| `backendTls.clientKeyFile`      | null/path   | null    | Its key                                                                                                                             |
+
+`backendTls` is configured when all three files are set; setting only some
+of them is refused. nginx proxies the one upstream with one scheme, so the
+backends are either all on mutual TLS or all plain (loopback or WireGuard):
+a list that mixes the two is refused.
+
 #### Health Check Options
 
 | Option                           | Type   | Default   | Description                       |
@@ -676,6 +780,13 @@ services.agent-harbor.access-point = {
 | `securityHeaders.xContentTypeOptions` | bool   | true     | Enable X-Content-Type-Options |
 | `securityHeaders.xXssProtection`      | bool   | true     | Enable X-XSS-Protection       |
 
+The load balancer sets no `Content-Security-Policy` on a proxied response, and
+no `X-Content-Security-Policy`, which current browsers do not enforce. The hub sets each
+route's policy itself (`crates/ah-rest-server/src/webui_assets.rs`, the badge,
+feedback and handoff-view handlers), and a browser enforces every policy a
+response carries, so a second one at the proxy would block what the route's
+own policy allows, such as the WebUI's inline hydration script.
+
 #### Monitoring Options
 
 | Option                     | Type   | Default     | Description                      |
@@ -694,8 +805,21 @@ component's listen address: Prometheus, Alertmanager, Grafana, Loki's HTTP and
 gRPC ports, Promtail, and Tempo's HTTP port and each trace receiver it enables.
 The firewall is not the boundary. A component bound to another address is
 exposed on purpose, and its operator puts authentication and TLS in front of
-it. The module's VM test asserts that no listener of the stack is bound to a
+it. The stack is the operator's: no tenant is given access to Grafana or to
+a store behind it, because a tenant filter in a dashboard query is
+presentation, not access control, and whoever can query a datasource reads
+every tenant's data. The module's VM test asserts that no listener of the stack is bound to a
 non-loopback address in the default configuration.
+
+The module's dashboards and alert rules read the hub's request families,
+`ah_hub_http_requests_total{method,route,status_class}` and
+`ah_hub_http_request_duration_seconds` (`crates/ah-rest-server/src/perf.rs`).
+Every query aggregates explicitly; a legend never stands in for it. A ratio
+sums its numerator and its denominator over the same labels
+(`sum(rate(ah_hub_http_requests_total{status_class="5xx"}[5m])) / sum(rate(ah_hub_http_requests_total[5m]))`),
+so over no traffic it returns no series and its alert does not fire. A quantile
+sums its buckets by `le` before `histogram_quantile`. The VM test evaluates the
+error-rate rule over one `5xx` response in 1000 and asserts 0.001.
 
 ## Security Considerations
 

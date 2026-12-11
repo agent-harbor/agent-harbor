@@ -1,0 +1,18 @@
+launch arguments:
+environment:
+  SAC_M7_PROBE=on
+default model: (none)
+files:
+managed-home settings merged key by key:
+report:
+  effort | unsupported | unverified: Session-Settings.md does not list ZCode's reasoning effort
+  env.SAC_M7_PROBE | delivered | SAC_M7_PROBE set in the agent's environment
+  context.ignore /secrets/ | unsupported | ZCode has no ignore file and no path-scoped deny rule
+  context.ignore *.pem | unsupported | ZCode has no ignore file and no path-scoped deny rule
+  context.respect-gitignore | unsupported | unverified: Session-Settings.md records no native form of respect-gitignore for this agent
+  telemetry | unsupported | unverified: Session-Settings.md does not list ZCode's telemetry
+  auto-memory | unsupported | no session-private location of ZCode's settings file was measured (ZCode is never run on the measuring host)
+  commit-attribution | unsupported | unverified: Session-Settings.md marks ZCode's attribution unverified
+  ui.theme | unsupported | unverified: Session-Settings.md does not list this agent
+  ui.notifications | unsupported | unverified: Session-Settings.md does not list this agent
+  ui.status-line | unsupported | unverified: Session-Settings.md does not list this agent

@@ -1027,6 +1027,7 @@ async fn launch_claude_agent(home: &ClientHome, account: &str, provider_base: &s
     let mut cmd = home.command(&[
         "agent",
         "start",
+        "--no-sandbox",
         "--agent",
         "claude",
         "--no-record",

@@ -12,6 +12,16 @@
 //! - `cloud_launcher_records_lease_then_creates`
 //! - `cloud_launcher_terminal_after_delete_confirmed`
 //! - `routing_launcher_dispatches_cloud_ids`
+//!
+//! And AWP2's `aws_daemon_teardown_tears_the_run_down_from_its_ledger`
+//! (`milestones/2026-11-25-AWS-Provisioning-Contract.milestones.org`), whose
+//! AWS endpoints are recording mock servers.
+//!
+//! And Agent Session Supervision M4 deliverable 9's
+//! `test_session_supervision_cloud_vm_outbox_launch_claims_no_ledger_row`,
+//! which uses the same mock cloud (and the file's `RecordingLauncher` as the
+//! router's unused local-VM leg) to show that a cloud launch claims no
+//! session obligation in its ledger.
 
 use std::sync::{Arc, Mutex};
 
@@ -394,7 +404,11 @@ async fn cloud_launcher_terminal_after_delete_confirmed() {
     assert_ne!(lease.state, LeaseState::Terminated);
 
     // Teardown: delete + confirm-gone → terminal.
-    launcher.teardown(&handle).await.expect("teardown");
+    let report = launcher.teardown(&handle).await.expect("teardown");
+    assert!(
+        report.is_none(),
+        "a substrate other than a contract AWS run verifies no run teardown"
+    );
 
     // Both delete AND a confirming list ran, in that order.
     let calls = mock.calls();
@@ -1128,5 +1142,365 @@ async fn the_session_instance_lease_records_its_sessions_deadline() {
         lease.expires_at.as_deref(),
         Some(ah_local_db::unix_to_lease_timestamp(deadline).as_str()),
         "the lease records the session's hard deadline"
+    );
+}
+
+/// AWP2 (`specs/Cloud-VM-AWS-Account-Contract.md`, AWC-AREQ5 L1, "The
+/// ledger" and "Teardown verification"): the daemon launcher's inline
+/// teardown ([`CloudVmSessionLauncher::teardown`]) on an AWS adapter that
+/// mints contract sessions goes through the run's ledger, as the operations
+/// worker's delete does, not through `delete_vm` on the shared adapter.
+///
+/// Run `lease-daemon-a`'s ledger holds its instance and an image of it; the
+/// lease names the instance alone. After the teardown `TerminateInstances`
+/// named the instance, `DeregisterImage` named the image (which only the
+/// ledger knows), both are closed in the ledger with layer `teardown`, and
+/// the lease is terminal. The run's teardown verification follows and is
+/// returned: the endpoint keeps one volume of the run, so the report is
+/// unverified and names it, while the instance's teardown still succeeded
+/// (a verification that finds leftovers never masks the instance's result).
+///
+/// Vacuity guard: the ledger held both resources open before the teardown,
+/// and every describe of the verification is filtered by this run's tag.
+/// Negative control: run `lease-daemon-b`'s ledger file is byte for byte
+/// unchanged, and its instance and image reach no EC2 call.
+///
+/// Mocks: STS and EC2 are recording `MockServer`s (AWS has no local mode,
+/// EC2 costs money); the database is the in-memory one, and the launcher,
+/// the minted-session adapter, the ledger and the verification are the
+/// production code. Falsifying mutation (milestone file): restoring the old
+/// `delete_vm` call on the shared adapter turns it red.
+#[tokio::test(flavor = "multi_thread")]
+async fn aws_daemon_teardown_tears_the_run_down_from_its_ledger() {
+    use ah_cloud_vm::aws::{AwsEc2Config, AwsEc2Orchestrator, AwsEnvironment};
+    use ah_cloud_vm::aws_ledger::{LedgerEvent, LedgerRecord, RunLedger, ledger_file_name};
+    use ah_cloud_vm::aws_session::{
+        AwsCredentialConfig, AwsCredentialSource, CredentialSelection, WebIdentityConfig,
+    };
+    use ah_cloud_vm::aws_teardown::{RemainingResource, TeardownPolicy};
+    use ah_cloud_vm::mock_http::{CannedResponse, Method, MockServer};
+    use std::collections::BTreeMap;
+
+    const RUN: &str = "lease-daemon-a";
+    const OTHER_RUN: &str = "lease-daemon-b";
+    const KEPT_VOLUME: &str = "vol-0daemonkept";
+    let temp = tempfile::TempDir::new().unwrap();
+    let token_file = temp.path().join("oidc-token");
+    std::fs::write(&token_file, "daemon-oidc-token").unwrap();
+    let sts = MockServer::start();
+    sts.route(Method::Post, "/", |req| {
+        let n = req.body.len();
+        CannedResponse::ok_xml(format!(
+            "<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult>\
+             <Credentials><AccessKeyId>ASIADAEMON{n:010}</AccessKeyId>\
+             <SecretAccessKey>daemon-session-secret</SecretAccessKey>\
+             <SessionToken>daemon-session-token</SessionToken>\
+             <Expiration>{}</Expiration></Credentials>\
+             </AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>",
+            (chrono::Utc::now() + chrono::Duration::hours(1))
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        ))
+    });
+    let ec2 = MockServer::start();
+    ec2.route(Method::Post, "/", |req| {
+        let form: BTreeMap<String, String> =
+            url::form_urlencoded::parse(&req.body).into_owned().collect();
+        match form.get("Action").map(String::as_str) {
+            Some("TerminateInstances") => CannedResponse::ok_xml("<TerminateInstancesResponse/>"),
+            Some("DeregisterImage") => CannedResponse::ok_xml("<DeregisterImageResponse/>"),
+            // The endpoint keeps one volume of the run after termination.
+            Some("DescribeVolumes")
+                if form.get("Filter.1.Value.1").map(String::as_str) == Some(RUN) =>
+            {
+                CannedResponse::ok_xml(format!(
+                    "<DescribeVolumesResponse><volumeSet><item><volumeId>{KEPT_VOLUME}\
+                     </volumeId></item></volumeSet></DescribeVolumesResponse>"
+                ))
+            }
+            // Every instance is gone once terminated; nothing else remains.
+            Some("DescribeInstances") => CannedResponse::ok_xml(
+                "<DescribeInstancesResponse><reservationSet/></DescribeInstancesResponse>",
+            ),
+            Some(action) => CannedResponse::ok_xml(format!("<{action}Response/>")),
+            None => CannedResponse::err(400, "no Action"),
+        }
+    });
+
+    // Each run's ledger, as its launch left it: the instance and an image of
+    // it.
+    let ledger_dir = temp.path().join("ledger");
+    for (run, instance, image) in [
+        (RUN, "i-0daemona", "ami-0daemona"),
+        (OTHER_RUN, "i-0daemonb", "ami-0daemonb"),
+    ] {
+        RunLedger::new(&ledger_dir, run)
+            .append(&[
+                LedgerRecord::created(
+                    run,
+                    "sess",
+                    "instance",
+                    instance,
+                    "us-east-1",
+                    "RunInstances",
+                    None,
+                ),
+                LedgerRecord::created(
+                    run,
+                    "sess",
+                    "image",
+                    image,
+                    "us-east-1",
+                    "CreateImage",
+                    Some(instance),
+                ),
+            ])
+            .unwrap();
+    }
+    let ledger_of = |run: &str| RunLedger::new(&ledger_dir, run).read().unwrap();
+    let other_file = ledger_dir.join(ledger_file_name(OTHER_RUN));
+    let other_before = std::fs::read(&other_file).unwrap();
+    // Vacuity guard: the run's ledger holds both open before the teardown.
+    let before = ledger_of(RUN);
+    let mut open: Vec<&str> = before.open().iter().map(|r| r.id.as_str()).collect();
+    open.sort_unstable();
+    assert_eq!(open, ["ami-0daemona", "i-0daemona"], "{before:#?}");
+
+    let (sts_url, ec2_url) = (sts.base_url.clone(), ec2.base_url.clone());
+    let adapter_ledger_dir = ledger_dir.clone();
+    let shared: Arc<dyn CloudOrchestrator> = tokio::task::spawn_blocking(move || {
+        ah_cli::agent::cloud_vm_session_launcher::async_safe_cloud_orchestrator(
+            AwsEc2Orchestrator::from_session_credentials(
+                AwsEnvironment {
+                    endpoint_sts: Some(sts_url),
+                    region: Some("us-east-1".to_string()),
+                    ..AwsEnvironment::default()
+                },
+                AwsEc2Config {
+                    endpoint_override: Some(ec2_url),
+                    credential: AwsCredentialConfig {
+                        selection: CredentialSelection::Session(AwsCredentialSource::WebIdentity),
+                        role_arn: Some("arn:aws:iam::123456789012:role/ah-provisioner".to_string()),
+                        web_identity: WebIdentityConfig {
+                            token_file: Some(token_file),
+                            role_arn: None,
+                        },
+                        ..AwsCredentialConfig::default()
+                    },
+                    ledger_dir: Some(adapter_ledger_dir),
+                    ..AwsEc2Config::default()
+                },
+                None,
+            )
+            .expect("the shared adapter"),
+        )
+    })
+    .await
+    .expect("build the adapter");
+
+    let db = Database::open_in_memory().await.expect("in-memory db");
+    let pool = db.pool().clone();
+    let store = LeaseStore::new(&pool);
+    store
+        .intend(&IntendParams {
+            lease_id: RUN.to_string(),
+            org_id: "tenant-1".to_string(),
+            team_id: None,
+            orchestrator: "aws-ec2".to_string(),
+            lease_kind: LeaseKind::SessionInstance,
+            session_id: Some("session-daemon-a".to_string()),
+            session_group_id: None,
+            shard_id: None,
+            region: None,
+            attributes: None,
+            expires_at: None,
+        })
+        .await
+        .unwrap();
+    store.record_substrate_id(RUN, Some("i-0daemona"), None).await.unwrap();
+    let launcher = CloudVmSessionLauncher::new(shared, pool.clone(), identity());
+    let handle = launcher
+        .handle_for_spec(&spec("aws-ec2", "daemon-a"))
+        .await
+        .unwrap()
+        .expect("the lease's handle");
+    assert_eq!(
+        (handle.lease_id.as_str(), handle.vm_id.as_str()),
+        (RUN, "i-0daemona")
+    );
+
+    let policy = TeardownPolicy {
+        attempts: 2,
+        first_backoff: std::time::Duration::from_millis(10),
+        max_backoff: std::time::Duration::from_millis(10),
+    };
+    let report = launcher
+        .teardown_with_policy(&handle, policy)
+        .await
+        .expect("the instance's teardown succeeds whatever the verification finds")
+        .expect("a contract run's teardown is verified");
+
+    let requests: Vec<BTreeMap<String, String>> = ec2
+        .captured()
+        .iter()
+        .map(|r| url::form_urlencoded::parse(&r.body).into_owned().collect())
+        .collect();
+    let sent = |action: &str, field: &str| -> Vec<String> {
+        requests
+            .iter()
+            .filter(|f| f.get("Action").map(String::as_str) == Some(action))
+            .filter_map(|f| f.get(field).cloned())
+            .collect()
+    };
+    assert_eq!(sent("TerminateInstances", "InstanceId.1"), ["i-0daemona"]);
+    assert_eq!(
+        sent("DeregisterImage", "ImageId"),
+        ["ami-0daemona"],
+        "the image reaches DeregisterImage from the run's ledger alone"
+    );
+
+    // The run's ledger: both closed by the teardown, nothing open.
+    let after = ledger_of(RUN);
+    assert!(after.open().is_empty(), "{after:#?}");
+    let mut closed: Vec<(&str, Option<&str>)> =
+        after.closed().map(|r| (r.id.as_str(), r.layer.as_deref())).collect();
+    closed.sort_unstable();
+    assert_eq!(
+        closed,
+        [
+            ("ami-0daemona", Some("teardown")),
+            ("i-0daemona", Some("teardown"))
+        ],
+        "{after:#?}"
+    );
+    assert!(
+        !after.records.iter().any(|r| r.event == LedgerEvent::TeardownFailed),
+        "{after:#?}"
+    );
+    let lease = store.get(RUN).await.unwrap().unwrap();
+    assert_eq!(lease.state, LeaseState::Terminated);
+
+    // The verification's result, apart from the instance's: the kept volume
+    // is named, after both attempts, and every describe was by this run.
+    assert_eq!(report.run, RUN);
+    assert!(!report.verified, "{report:?}");
+    assert_eq!(report.attempts, 2, "{report:?}");
+    assert_eq!(
+        report.remaining,
+        [RemainingResource {
+            kind: "volume".to_string(),
+            id: KEPT_VOLUME.to_string(),
+        }]
+    );
+    // The verification's describes are those by a tag's value (the
+    // instance inventory `list_vms` reads is filtered by a tag key).
+    let describes: Vec<&BTreeMap<String, String>> = requests
+        .iter()
+        .filter(|f| f.get("Action").is_some_and(|a| a.starts_with("Describe")))
+        .filter(|f| f.get("Filter.1.Name").is_some_and(|n| n.starts_with("tag:")))
+        .collect();
+    assert_eq!(
+        describes.len(),
+        16,
+        "eight kinds described twice: {describes:?}"
+    );
+    for describe in describes {
+        assert_eq!(
+            (
+                describe.get("Filter.1.Name").map(String::as_str),
+                describe.get("Filter.1.Value.1").map(String::as_str)
+            ),
+            (Some("tag:ah:run"), Some(RUN)),
+            "{describe:?}"
+        );
+    }
+
+    // Negative control: the other run is untouched.
+    assert_eq!(
+        std::fs::read(&other_file).unwrap(),
+        other_before,
+        "another run's ledger is unchanged"
+    );
+    for id in ["i-0daemonb", "ami-0daemonb"] {
+        assert!(
+            !requests.iter().any(|f| f.values().any(|v| v == id)),
+            "{id} reached no EC2 call"
+        );
+    }
+}
+
+/// Agent Session Supervision M4, deliverable 9 (the `CloudVmOutbox` part of
+/// `test_session_supervision_launch_inventory_surfaces_admitted_or_unmanaged`):
+/// a cloud session launch, which `PRODUCTION_LAUNCH_INVENTORY` records as
+/// `UnmanagedUntilRouted`, commits its lease and create operation and the
+/// operations worker creates the VM, and no session obligation is claimed in
+/// the same ledger ("A surface not yet routed stays unmanaged ... and claims
+/// no ledger row"). The cloud is this file's `MockCloudOrchestrator` (header:
+/// no network, no cloud bill); the launcher, the router the daemon installs,
+/// the operations worker and the ledger schema are the production ones. The
+/// agent itself would run inside the VM (`InVmExecuteAgent`), which this test
+/// does not boot.
+#[tokio::test]
+async fn test_session_supervision_cloud_vm_outbox_launch_claims_no_ledger_row() {
+    use ah_session_supervision::{
+        ProductionLaunchClassification, ProductionLaunchSurface, production_launch_entry,
+    };
+    let entry = production_launch_entry(ProductionLaunchSurface::CloudVmOutbox)
+        .expect("the surface is inventoried");
+    assert!(
+        matches!(
+            entry.classification,
+            ProductionLaunchClassification::UnmanagedUntilRouted { .. }
+        ),
+        "CloudVmOutbox is no longer recorded as unmanaged ({:?}); a routed surface claims a \
+         ledger row, so this test must change with it",
+        entry.classification
+    );
+
+    let db = Database::open_in_memory().await.expect("in-memory db");
+    let pool = db.pool().clone();
+    let jti = "unrouted-cloud-jti";
+    let lease_id = format!("lease-{jti}");
+    let session_id = format!("vm-session-session-vm-{jti}");
+    let obligations = || async {
+        sqlx::query_scalar::<_, String>("SELECT session_id FROM session_obligations")
+            .fetch_all(&pool)
+            .await
+            .expect("read session_obligations (the ledger table exists)")
+    };
+    assert!(
+        obligations().await.is_empty(),
+        "a fresh ledger holds no obligation"
+    );
+
+    let mock = MockCloudOrchestrator::new("aws-ec2", pool.clone(), lease_id.clone());
+    let cloud = CloudVmSessionLauncher::new(mock.clone(), pool.clone(), identity())
+        as Arc<dyn VmSessionLauncher>;
+    let router: Arc<dyn VmSessionLauncher> = RoutingVmSessionLauncher::with_cloud(
+        RecordingLauncher::new("vm") as Arc<dyn VmSessionLauncher>,
+        None,
+        Some(cloud),
+    );
+    let mut launch = spec("aws-ec2", jti);
+    launch.session_id = Some(session_id.clone());
+    router.launch(&launch).await.expect("cloud launch");
+    let mut orchs: std::collections::BTreeMap<String, Arc<dyn CloudOrchestrator>> =
+        std::collections::BTreeMap::new();
+    orchs.insert("aws-ec2".to_string(), mock.clone());
+    ah_cli::agent::operations_worker::drain_once(&pool, &orchs, "node-a", "deploy-test").await;
+
+    // The launch ran: its lease names the session, and the worker created
+    // the VM it records.
+    let lease = LeaseStore::new(&pool).get(&lease_id).await.unwrap().expect("the lease");
+    assert_eq!(lease.session_id.as_deref(), Some(session_id.as_str()));
+    let vm_id = lease.vm_id.clone().expect("the worker created the VM");
+    assert!(
+        mock.list_vms().unwrap().iter().any(|vm| vm.id == vm_id),
+        "the VM exists after the worker's create"
+    );
+
+    let rows = obligations().await;
+    assert!(
+        rows.is_empty(),
+        "an unrouted cloud launch claimed a ledger row: {rows:?}"
     );
 }

@@ -657,6 +657,11 @@ test-user-daemon-module-nix:
 test-nixos-system-switch:
     {{root-dir}}/tests/nix-nixos-system-switch/run-switch-test.sh
 
+# NixOS VM test: a switch whose hand-over fails is recovered through the
+# startup unit, or reported when no daemon serves, and never runs two daemons.
+test-nixos-failed-handover:
+    {{root-dir}}/tests/nix-nixos-system-switch/run-failed-handover-test.sh
+
 # Self-Hosted-Fleet M3: NixOS VM test of the fleet-hub module and declarative
 # executor enrollment, against the locally built `ah` (build it first).
 test-nixos-fleet-hub:
@@ -679,9 +684,10 @@ test-nixos-hub-pg-failover:
 
 # The hub database's backups (FHA-M6): LUKS volumes, an encrypted SFTP
 # repository, the restore drill, and a point-in-time restore behind the
-# restore-barrier hook (t_hub_pg_backup_restore).
+# restore barrier, raised and obeyed by the locally built `ah` (build it
+# first; t_hub_pg_backup_restore, Durable-HA M20).
 test-nixos-hub-pg-backup-restore:
-    {{nix}} build -L ".#checks.$({{nix}} eval --impure --expr builtins.currentSystem --raw).ah-hub-pg-backup-restore-test"
+    {{root-dir}}/tests/nix-nixos-hub-pg-backup-restore/run-hub-pg-backup-restore-test.sh
 
 # The hub database modules without a VM: their evaluation and refusals, and
 # the alert rules' promtool unit tests (FHA-M6).
@@ -1299,6 +1305,24 @@ test-nsp10-plain-ami-fallback *args:
       bash -c '. "$0"; unset LD_PRELOAD; export AH_NSP7_VM_GATE=1; exec just test-rust-package-focused ah-cli -j 1 --test nsp10_plain_ami_fallback "${@:1}"' \
       "$env_file" "$@"
 
+# AWP2 (AWC-AREQ5 L2): the guest's own dead-man
+# (crates/ah-cloud-vm/tests/aws_awp2_dead_man.rs). A contract launch of the
+# plain base image against the recording EC2 endpoint; its user data, booted
+# unchanged on two local QEMU/KVM VMs of the pinned plain base image, powers
+# each off at its own deadline with no client present. About eight minutes.
+# Needs /dev/kvm, QEMU, cloud-localds and the cloud image, as
+# test-nsp10-plain-ami-fallback.
+[positional-arguments]
+test-awp2-dead-man *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    env_file="$(mktemp)"
+    trap 'rm -f "$env_file"' EXIT
+    export -p | grep -v -e ' LD_PRELOAD=' >"$env_file"
+    systemd-run --user --pipe --wait --quiet --collect --working-directory="{{root-dir}}" \
+      bash -c '. "$0"; unset LD_PRELOAD; export AH_NSP7_VM_GATE=1; exec just test-rust-package-focused ah-cloud-vm --test aws_awp2_dead_man "${@:1}"' \
+      "$env_file" "$@"
+
 # Fleet-Connect M13: the two-machine acceptance gate.
 #
 # Runs the whole story on real components — a real server, two real per-user
@@ -1365,6 +1389,11 @@ test-incremental-migration-embedding *args:
 test-rust-package-focused pkg *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single'"$(python3 "{{root-dir}}/scripts/focused_test_targets.py" "$@")$(shift; {{quote-args}})"
 
+[doc("Extract the t!/tn! literals of every Rust crate with an l10n/en tree into its l10n/en/<namespace>.literals.ftl (specs/Localization.md § Message API, Extraction); --check fails on a stale file instead of writing")]
+[positional-arguments]
+l10n-extract *args:
+    cargo run -q -p ah-l10n --features build --bin ah-l10n-extract -- "$@" $(for d in crates/*/l10n/en; do dirname "$(dirname "$d")"; done)
+
 [doc("Run the Semantic Index retrieval evaluation (SI-AREQ5) and print recall@5/@10 per query class; add --misses to list the queries not found, --ranks for every rank")]
 [positional-arguments]
 eval-semantic-index *args:
@@ -1375,6 +1404,34 @@ eval-semantic-index *args:
 test-url-handler-e2e *args: clean-ci-skipped-tests
     cargo build -p ah-url-handler
     "{{root-dir}}/scripts/xvfb-run-test.sh" "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single -E "binary(=url_handler_xdg_m9i)" '"$({{quote-args}})"
+
+# SAC-M8 (milestones/2026-12-04-Shared-Agent-Configuration.milestones.org):
+# every agent of the plan's list that is installed on this host is launched
+# through `ah <agent>` with one command, rule, subagent, hook and deny rule,
+# given `/review src/lib.rs`, and checked against the model requests Agent
+# Harbor's transparent capture recorded and the hook's file. The matrix checks
+# what the agent sends, not what a model answers: every launch has dummy
+# credentials only, and the capture routes it to a local stand-in provider
+# (`llm-api-proxy test-server` playing a scenario the harness writes) and
+# refuses every other outside connection of a process its connect shim loads
+# into (a static binary such as Grok Build's is reached through its base-URL
+# variables only; Muse's is never run). The operator's own agent logins,
+# keyring and GitHub CLI are never read. Each launch runs with private
+# HOME/TMPDIR, no XDG variables and its own session bus (dbus-run-session,
+# activating nothing, so no keyring is reachable). The three matrix tests are
+# `#[ignore]`d in the ordinary suite (they run every installed agent for
+# minutes); `--run-ignored all` runs them and the harness's own unit tests.
+#
+# Agents not installed, never run (zcode) or blocked (an agent that will not
+# run against the stand-in, with the observed reason) are reported by name
+# (the skip report below lists them); with AH_TEST_REQUIRE_REAL_AGENTS=1 a
+# missing agent fails. The capture wrapper and the stand-in are `llm-api-proxy`
+# beside `ah`, built first.
+[doc("Run the SAC-M8 real-agent matrix: each installed agent launched through ah with the shared configuration and dummy credentials, routed through the capture to a local stand-in provider, and checked against the requests it sent")]
+[positional-arguments]
+test-agent-config-e2e *args: clean-ci-skipped-tests
+    {{CARGO_DEBUG_ENV}} cargo build -p llm-api-proxy --bin llm-api-proxy
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --test agent_config_sac_m8 --run-ignored all --no-capture'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
 
 [doc("Run the LU-M3 and LU-M6 attached-viewer tests (they need the attach-tui-seam feature)")]
 [positional-arguments]
@@ -2837,6 +2894,25 @@ test-webui-term-e2e *args: webui-build-libs webui-build-csr
         "{{root-dir}}/scripts/xvfb-run-test.sh" \
         node ../../node_modules/playwright/cli.js test --config=webui-term/playwright.config.ts "$@"
 
+# The WebUI's calls against a real hub and a real call engine
+# (webui/e2e-tests/voice-calls; VCP-M1d's vcp_1d_call_survives_navigation): the
+# voice prototypes' conductor as the engine on its local stubs, an `ah server
+# start` hub pointed at it, and a browser that answers a call and keeps it
+# across pages. Needs the conductor's Python environment
+# (PoC/voice-mode/conductor/run.sh once, or AH_VOICE_CONDUCTOR_PYTHON). The
+# browser's microphone is Chromium's fake device and its audio is muted.
+[positional-arguments]
+test-voice-calls-e2e *args: webui-build-libs webui-build-csr
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build -p ah-cli --bin ah
+    target_dir="${CARGO_TARGET_DIR:-{{root-dir}}/target}"
+    cd "{{root-dir}}/webui/e2e-tests"
+    AH_BIN="$target_dir/debug/ah" \
+        AH_WEBUI_DIR="{{root-dir}}/webui/app/dist/client" \
+        "{{root-dir}}/scripts/xvfb-run-test.sh" \
+        node ../../node_modules/playwright/cli.js test --config=voice-calls/playwright.config.ts "$@"
+
 # The phone PWA's fast loop on a real phone (scripts/phone-dev-loop.sh): a dev
 # hub on this host serving the CSR build from disk, reached by a USB phone on
 # another host through one ssh session and `adb reverse`; Playwright drives
@@ -3512,6 +3588,44 @@ test-zfs-test-delegation:
 test-zfs-privilege-fallback:
     @scripts/tests/test-zfs-privilege-fallback.sh
 
+# Verify that start-ah-fs-snapshots-daemon.sh gives the root test daemon the
+# fixed root PATH (root-owned system directories only), never the caller's
+# dev-shell PATH with the checkout's dev-bin, using stand-ins for sudo,
+# systemd-run and the daemon (Linux only; nothing is launched).
+test-root-daemon-path:
+    scripts/tests/test-root-daemon-path.sh
+
+# Verify that start-ah-fs-snapshots-daemon.sh sets an earlier run's leftovers
+# at the FUSE mount point aside without following symlinks planted under the
+# set-aside names or at the mount point, and, run as root, as the developer
+# (scripts/lib/stale-mount-point.sh; Linux only, in a temporary directory).
+test-stale-mount-point:
+    scripts/tests/test-stale-mount-point.sh
+
+# Verify that cleanup-test-filesystems.sh's root removal of the shared
+# $HOME/.cache/agent-harbor refuses a $HOME/.cache or cache directory that is,
+# or becomes while sudo waits, a symlink (scripts/lib/remove-cache-dir.sh; in
+# a temporary directory, with stand-ins for rm and sudo).
+test-remove-cache-dir:
+    scripts/tests/test-remove-cache-dir.sh
+
+# Verify that the sudoers installers' root steps (scripts/lib/root-owned-install.sh)
+# run no tool from the caller's PATH, and install, verify and remove the
+# root-owned copies as documented (in a temporary directory, with planted tools
+# and a sudo stand-in; the install cases need root and are skipped otherwise).
+test-root-owned-install:
+    scripts/tests/test-root-owned-install.sh
+
+# Verify that the daemon start/stop scripts, run as root the way the
+# agent-iteration sudoers drop-in runs their root-owned copies, never read,
+# write or signal anything named by a path in the developer's directories:
+# records live in root's state directory, developer-side steps run as the
+# developer, and only the installed daemon binary's root process is signalled
+# (in a temporary directory, with stand-ins for systemd-run, systemctl, sudo
+# and the daemon; needs root and is skipped otherwise; Linux only).
+test-root-daemon-records:
+    scripts/tests/test-root-daemon-records.sh
+
 # Verify that the test-suite wrapper hands Windows tests a PATH cmd.exe can
 # still search: duplicates and missing entries dropped, order and lookups
 # kept (scripts/lib/windows-search-path.sh). The identity elsewhere.
@@ -3773,14 +3887,15 @@ mutants-sandbox-isolation *args:
 
 # Linux sandbox isolation suites (AH4 gate `t_ah_sandbox_isolation_confirmed`):
 # process enumeration, signal/kill, same-port TCP+UDP, filesystem default-deny
-# and no residue, via sandbox-core directly and via `ah sandbox`. These
+# and no residue, via sandbox-core directly and via `ah sandbox`; and nested
+# sandboxes (`--allow-nested-sandbox`, Local-Sandboxing-on-Linux §31). These
 # suites fail -- they never skip -- when a prerequisite (user namespaces,
 # cgroup delegation, a helper binary) is missing. See
 # docs/Sandbox-Isolation-Testing.md.
 [positional-arguments]
-test-sandbox-isolation *args: build-sandbox-isolation-tests
+test-sandbox-isolation *args: build-sandbox-isolation-tests check-sandbox-musl
     CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p sandbox-fs -p sandbox-core -p sandbox-integration "$@"
-    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p ah-cli --test sandbox_isolation_linux --test sandbox_jobs_rest "$@"
+    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p ah-cli --test sandbox_isolation_linux --test sandbox_nested_linux --test sandbox_jobs_rest "$@"
 
 # Build debugging enforcement test binaries (debugging_test_orchestrator, ptrace_tester, process_visibility_tester, mount_test)
 build-debugging-test-binaries:
@@ -3823,37 +3938,55 @@ user-fuse-setup:
     {{ if os_family() == "windows" { "echo 'FUSE passthrough is Linux-only; no setup needed on Windows.'" } else { "cargo build --quiet --release -p ah-cli && " + target_dir + "/release/ah system check-fuse-passthrough" } }}
 
 # Install a worktree-scoped sudoers drop-in that lets the current user
-# (or, equivalently, an AI coding agent acting on their behalf) restart
-# the ah-fs-snapshots-daemon without re-entering their password.  The
-# drop-in name embeds this worktree's workspace identifier (the same
-# one the daemon uses for its socket path), so multiple worktrees can
-# co-exist with independent rules.
+# (or, equivalently, an AI coding agent acting on their behalf) start,
+# stop and restart this worktree's ah-fs-snapshots-daemon without
+# re-entering their password.  The drop-in names only root-owned copies
+# installed in /usr/local/libexec/agent-harbor/iteration-<workspace-id>/
+# (the lifecycle scripts, everything they source, and the release
+# binaries built here), never a file in the checkout or its build
+# directory, which any process running as you could rewrite.  The
+# drop-in and directory names embed this worktree's workspace identifier
+# (the one in the daemon's socket path), so worktrees keep independent
+# rules.  Asks for your password.
 #
-# After running this once, the following commands work without a
-# password prompt:
-#   sudo scripts/start-ah-fs-snapshots-daemon.sh
-#   sudo scripts/stop-ah-fs-snapshots-daemon.sh
-#   sudo scripts/restart-ah-fs-snapshots-daemon.sh
+# After running this, the following commands work without a password:
+#   sudo /usr/local/libexec/agent-harbor/iteration-<workspace-id>/ah-iteration-daemon start
+#   sudo /usr/local/libexec/agent-harbor/iteration-<workspace-id>/ah-iteration-daemon stop
+#   sudo /usr/local/libexec/agent-harbor/iteration-<workspace-id>/ah-iteration-daemon restart
+# They run the build installed here: rerun this recipe after rebuilding
+# the daemon (that password prompt approves the new build).
 #
-# Use `just disable-agent-iteration-on-daemon` to remove the drop-in.
+# Use `just disable-agent-iteration-on-daemon` to remove the drop-in and
+# the copies.
+#
+# NOT YET A SECURITY BOUNDARY: the root daemon this starts still lets any
+# process running as you get root through its own socket API (a FUSE mount
+# request that chowns any directory to you; a symlinked FUSE runtime
+# directory). Until the daemon confines mount points and runtime
+# directories in dev mode too, this drop-in amounts to passwordless root for
+# every process running as you.
+# See issues/2026-12-11-the-root-test-snapshots-daemon-writes-and-mounts-at-paths-in-the-developers-directories.org.
 enable-agent-iteration-on-daemon:
-    @cargo build --quiet --release -p ah-fs-snapshots-daemon
+    @cargo build --quiet --release --package ah-fs-snapshots-daemon --bins
+    @cargo build --quiet --release --package agentharborfs-fuse-host --features fuse
     @scripts/manage-agent-iteration-sudoers.sh enable
 
 # Remove the worktree-scoped sudoers drop-in installed by
-# `enable-agent-iteration-on-daemon`.  Idempotent.
+# `enable-agent-iteration-on-daemon`, then its root-owned copies.
+# Idempotent.
 disable-agent-iteration-on-daemon:
     @scripts/manage-agent-iteration-sudoers.sh disable
 
 # Install a sibling worktree-scoped sudoers drop-in granting
-# passwordless sudo for a narrow set of BPF / kernel-tracing tools —
-# `bpftrace`, `perf`, `bpftool`, `trace-cmd`, plus read-only `cat`,
-# `ls`, `dmesg` for `/proc/*` introspection.  Enables an AI coding
-# agent to attach kernel probes to the running `agentharborfs-fuse-host`
-# without re-authenticating for every probe attach, while keeping the
-# grant scoped to read-only kernel tracing.  See
-# `docs/contributors/how-to-debug-fuse-passthrough.md` for the
-# concrete probes used to debug the HostFs+passthrough EIO race.
+# passwordless use of a root-owned copy of scripts/ah-tracefs-kprobe.sh
+# (installed in /usr/local/libexec/agent-harbor/bpf-debug-<workspace-id>/;
+# kprobes on allowlisted FUSE functions only, reading no memory) and of
+# `dmesg` without arguments.  Lets an AI coding agent attach the kprobes
+# `docs/contributors/how-to-debug-fuse-passthrough.md` uses on the
+# running `agentharborfs-fuse-host` without re-authenticating for every
+# probe.  bpftrace, perf, bpftool, trace-cmd, cat and ls are not
+# granted: with open arguments each runs commands or reads any file as
+# root.  Run them with an interactive sudo.  Asks for your password.
 #
 # Complementary to `enable-agent-iteration-on-daemon`: that one lets
 # the agent restart the daemon; this one lets it inspect what the
@@ -3864,9 +3997,16 @@ enable-bpf-debug-on-daemon:
     @scripts/manage-bpf-debug-sudoers.sh enable
 
 # Remove the BPF-debug sudoers drop-in installed by
-# `enable-bpf-debug-on-daemon`.  Idempotent.
+# `enable-bpf-debug-on-daemon`, then its root-owned helper.  Idempotent.
 disable-bpf-debug-on-daemon:
     @scripts/manage-bpf-debug-sudoers.sh disable
+
+# Verify that the generated agent-iteration and BPF-debug sudoers drop-ins
+# name only root-owned installed copies with fixed arguments and keep no
+# environment (scripts/check_sudoers_dropins.py), and that the kprobe helper
+# refuses probes outside its allowlist. Needs no root; nothing is installed.
+test-sudoers-dropins:
+    python3 -m unittest scripts/test_check_sudoers_dropins.py
 
 # Run basic filesystem smoke tests against a mounted FUSE filesystem
 # Usage: just test-fuse-basic /mnt/agentharborfs
@@ -4434,8 +4574,10 @@ webui-admin-build:
 # configuration, a repository's .mcp.json, the session home); a repository's
 # tracked .mcp.json is left byte-identical; a task naming a missing Extension is
 # refused. Runs a real `ah server` and `ah agent start` with the real Claude
-# Code and a scripted model (see the script's header). AH_BIN names the `ah`
-# binary; ROOT, when set, is the scratch root (never under /tmp).
+# Code and a scripted model, `llm-api-proxy test-server` playing a scenario
+# (see the script's header). AH_BIN names the `ah` binary; `llm-api-proxy` is
+# LLM_API_PROXY, else the one beside AH_BIN, else on PATH; ROOT, when set, is
+# the scratch root (never under /tmp).
 t_only_the_sessions_mcp_servers_reach_an_allow_listed_agent:
     python3 tests/extension-mcp-session-config/t_only_the_sessions_mcp_servers_reach_an_allow_listed_agent.py --ah "${AH_BIN:-}" ${ROOT:+--root "$ROOT"}
 
@@ -5094,6 +5236,30 @@ test-release-repo-package-names:
 test-release-linux-repo-packages:
     @"{{root-dir}}/tests/release-linux-repo-packages-test"
 
+# Validate that the YUM repository signs every .rpm with the release key and
+# refuses one that is unsigned or signed with another key (specs/Packaging.md,
+# "RPM package signatures"), and that the APT and YUM repositories sign only
+# with a key in the trusted keys directory, serve its keyring and verify
+# against it ("The release key and its keyring package"). Throwaway keys; real
+# nFPM, rpmsign, createrepo_c, reprepro and gpgv.
+test-yum-repo-rpm-signing:
+    @"{{root-dir}}/tests/yum-repo-rpm-signing-test"
+
+# Validate scripts/archive_keyring.py: packaging/keys holds the sealed release
+# key alone, named by its fingerprint, and the keyrings and the pinned list
+# built from it agree with gpg and gpgv (specs/Packaging.md § "The release key
+# and its keyring package"). Throwaway keys.
+test-archive-keyring:
+    @python3 -I "{{root-dir}}/tests/archive_keyring_test.py"
+
+# The install script on debian:12, ubuntu:22.04, ubuntu:24.04, rockylinux:9
+# and fedora:41 installs from APT and YUM test repositories signed with a
+# throwaway key it pins, and verifies them through the keyring package's file;
+# it refuses a served keyring with a key outside its pinned list. Opt-in:
+# needs docker and network (stand-in payloads, real packages and scripts).
+test-install-script-signed-repos:
+    @"{{root-dir}}/tests/install-script-signed-repos-test"
+
 # Validate that the release bundles only agent-harbor-fs with the Nix bundler
 # and that its 2 GiB asset guard fails instead of moving a file (BPP-M2n).
 test-nix-bundler-release-outputs:
@@ -5407,6 +5573,13 @@ test-electron-playwright-package *cases:
 test-key-custody-musl:
     nix build .#checks.{{arch()}}-linux.key-custody-musl --no-link --print-out-paths
 
+# Compile the sandbox crates (sandbox-fs, sandbox-cgroups, sandbox-core,
+# sbx-helper) for the static musl target the release builds, and run the
+# sandbox-fs and sandbox-cgroups unit tests against musl. A libc call that
+# exists for glibc only fails here instead of in the release build. Linux only.
+check-sandbox-musl:
+    nix build .#checks.{{arch()}}-linux.sandbox-crates-musl --no-link --print-out-paths
+
 # Run production daemon socket cleanup regressions with the pinned musl libc.
 test-server-socket-cleanup-musl:
     nix build .#checks.{{arch()}}-linux.server-socket-cleanup-musl --no-link --print-out-paths
@@ -5558,6 +5731,14 @@ test-arm64-release-parallelism-contract:
 test-windows-rust-target-std-contract:
     @python3 "{{root-dir}}/tests/windows_rust_target_std_contract.py"
 
+# repro.nim names `oq` and the reprobuild-packages revision repro.lock pins
+# realizes it, at a version in range, for every platform oq ships for
+# (Windows x64 and arm64 included). Reads the sibling reprobuild-packages
+# checkout (REPROBUILD_PACKAGES_ROOT or ../reprobuild-packages) and exits
+# 2 without one; not in CI's lint job, which has no reprobuild-packages checkout.
+test-repro-dev-env-oq-contract:
+    @python3 "{{root-dir}}/tests/repro_dev_env_oq_contract.py"
+
 # The macOS app's claude-code-acp runs from the bundle with Electron as
 # Node.js (K1 (a)): the staging, the launcher, the release and fleet signing
 # wiring and the release check script, against fixtures; runs anywhere.
@@ -5675,9 +5856,12 @@ test-git-hook-install:
 # attribution, timeouts and restarts with a recording gate; then the real
 # clippy gate in the gate tests' seven-crate fixture (docs-only skip, crate
 # change linted, a crate broken through a dependency it never touched, a lost
-# race that reuses the passed tree).
+# race that reuses the passed tree); then its trust boundary, item by item
+# (scripts/test_land_queue_security.py: reviewed shas, the pushed batch, the
+# managed hook, the record store, the lease, notices, protected branches,
+# the mode, submodule URLs).
 test-land-queue:
-    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_land_queue
+    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_land_queue scripts.test_land_queue_security
 
 # RunQuota is the only CPU and memory authority of a test run
 # (tests/runquota_bridge_test.py): the real scripts/run-test-suite.sh,
@@ -8492,6 +8676,15 @@ bundle-rpm:
 bundle-rpm-fs:
     ./scripts/build-lightweight-packages.sh rpm agent-harbor-fs
 
+# Build agent-harbor-archive-keyring, the .deb and .rpm of the keys in
+# packaging/keys/ that sign the APT and YUM repositories (specs/Packaging.md
+# § "The release key and its keyring package"). No Nix build.
+bundle-archive-keyring-deb:
+    ./scripts/build-lightweight-packages.sh deb agent-harbor-archive-keyring
+
+bundle-archive-keyring-rpm:
+    ./scripts/build-lightweight-packages.sh rpm agent-harbor-archive-keyring
+
 # Build all lightweight .rpm packages
 bundle-rpm-all:
     ./scripts/build-lightweight-packages.sh rpm all
@@ -9260,9 +9453,11 @@ pack-electron-linux-x64-app derivations output-dir:
 # Check the electron-linux-x64-app artifact in <artifact-dir> against this
 # checkout (archive digest, commit, version, a fresh evaluation of the
 # derivations: clean tree, before any WebUI embed), then unpack the app at
-# electron-app/release/<version>/linux-unpacked.
-unpack-electron-linux-x64-app artifact-dir:
-    python3 "{{root-dir}}/scripts/electron-linux-app-artifact.py" unpack --artifact-dir "{{artifact-dir}}"
+# electron-app/release/<version>/linux-unpacked, and copy its resources/cli/
+# binaries, checked against the manifest, to <cli-dir> (which must not exist)
+# for the nFPM packages' AH_CLI_PAYLOAD_DIR.
+unpack-electron-linux-x64-app artifact-dir cli-dir:
+    python3 "{{root-dir}}/scripts/electron-linux-app-artifact.py" unpack --artifact-dir "{{artifact-dir}}" --cli-dir "{{cli-dir}}"
 
 # Refuse a unified agent-harbor .deb, .rpm, .apk or Arch package in <dist> whose
 # Electron tree is not the app the manifest describes.

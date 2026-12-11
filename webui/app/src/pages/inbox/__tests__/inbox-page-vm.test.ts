@@ -86,7 +86,7 @@ function mount(
 const settle = () => vi.advanceTimersByTimeAsync(0);
 
 const ids = (vm: InboxPageVM) => vm.keys();
-const sessionIds = (list: readonly InboxItem[]) => list.map(item => item.session.id);
+const sessionIds = (list: readonly InboxItem[]) => list.map(item => item.session!.id);
 
 describe('inbox page view model', () => {
   it('winbox_areq1_the_cards_follow_the_servers_order', async () => {
@@ -156,7 +156,7 @@ describe('inbox page view model', () => {
           [d, c, a, b],
         ],
       },
-      b.session.id,
+      b.session!.id,
     );
     await settle();
     expect(ids(vm)).toEqual(sessionIds([a, b, c]));
@@ -167,14 +167,14 @@ describe('inbox page view model', () => {
     expect(ids(vm)).toEqual(sessionIds([a, b, c]));
     expect(vm.pending()).toEqual({ added: 1, reordered: true, left: 0 });
     expect(vm.pendingLabel()).toBe('1 new · order changed');
-    expect(item()).toBe(b.session.id);
+    expect(item()).toBe(b.session!.id);
 
     vm.applyPending();
     expect(ids(vm)).toEqual(sessionIds([d, c, a, b]));
     expect(vm.pendingLabel()).toBeNull();
     // The focused card is still the focused card.
-    expect(item()).toBe(b.session.id);
-    expect(vm.focused()?.item.session.id).toBe(b.session.id);
+    expect(item()).toBe(b.session!.id);
+    expect(vm.focused()?.item.session!.id).toBe(b.session!.id);
   });
 
   it('winbox_areq1_an_item_that_left_stays_in_place_marked_until_applied', async () => {
@@ -189,8 +189,8 @@ describe('inbox page view model', () => {
     await vi.advanceTimersByTimeAsync(INBOX_PAGE_REFRESH_MS);
     expect(ids(vm)).toEqual(sessionIds([a, b, c]));
     // Updated in place, and the item that left is marked, not removed.
-    expect(vm.cardFor(b.session.id)?.item.explanation).toBe(fresher.explanation);
-    expect(vm.cardFor(a.session.id)?.waiting).toBe(false);
+    expect(vm.cardFor(b.session!.id)?.item.explanation).toBe(fresher.explanation);
+    expect(vm.cardFor(a.session!.id)?.waiting).toBe(false);
     expect(vm.pending()).toEqual({ added: 0, reordered: false, left: 1 });
     vm.applyPending();
     expect(ids(vm)).toEqual(sessionIds([b, c]));
@@ -234,12 +234,12 @@ describe('inbox page view model', () => {
           [a, fresher, c],
         ],
       },
-      b.session.id,
+      b.session!.id,
     );
     await settle();
     const before = vm.keys();
     await vi.advanceTimersByTimeAsync(INBOX_PAGE_REFRESH_MS);
-    expect(vm.cardFor(b.session.id)?.item.explanation).toBe(fresher.explanation);
+    expect(vm.cardFor(b.session!.id)?.item.explanation).toBe(fresher.explanation);
     expect(vm.keys()).toBe(before);
   });
 
@@ -283,25 +283,25 @@ describe('inbox page view model', () => {
     const { vm, item } = mount({ items: [a, b, c] });
     await settle();
     expect(vm.onKey('j', false)).toBe('handled');
-    expect(item()).toBe(a.session.id);
+    expect(item()).toBe(a.session!.id);
     vm.onKey('ArrowDown', false, 1);
-    expect(item()).toBe(b.session.id);
+    expect(item()).toBe(b.session!.id);
     vm.onKey('k', false);
-    expect(item()).toBe(a.session.id);
+    expect(item()).toBe(a.session!.id);
     // A key typed into a field is not the list's.
     expect(vm.onKey('j', true)).toBeNull();
-    expect(item()).toBe(a.session.id);
+    expect(item()).toBe(a.session!.id);
     // Enter moves the keyboard into the card's form, expanding it first.
     vm.setExpandAll(false);
-    expect(vm.isExpanded(a.session.id)).toBe(false);
+    expect(vm.isExpanded(a.session!.id)).toBe(false);
     expect(vm.onKey('Enter', false)).toBe('focus-card');
-    expect(vm.isExpanded(a.session.id)).toBe(true);
+    expect(vm.isExpanded(a.session!.id)).toBe(true);
     // `p` peeks; Escape closes the peek, then clears the focus.
     expect(vm.onKey('p', false)).toBe('handled');
-    expect(vm.peek()).toBe(a.session.id);
+    expect(vm.peek()).toBe(a.session!.id);
     expect(vm.onKey('Escape', false)).toBe('handled');
     expect(vm.peek()).toBeNull();
-    expect(item()).toBe(a.session.id);
+    expect(item()).toBe(a.session!.id);
     expect(vm.onKey('Escape', false)).toBe('handled');
     expect(item()).toBeUndefined();
     // The page has no filter box: `/` is not the list's.
@@ -313,7 +313,7 @@ describe('inbox page view model', () => {
     await settle();
     vm.openSession(b);
     expect((services as unknown as { opened: InboxItem[] }).opened).toEqual([b]);
-    expect(vm.itemHref(b)).toBe(`/tasks/${b.session.id}`);
+    expect(vm.itemHref(b)).toBe(`/tasks/${b.session!.id}`);
   });
 });
 
@@ -327,14 +327,14 @@ describe('inbox page cards (WINBOX-AREQ2)', () => {
     const { vm } = mount({ items: [a, b], storage });
     await settle();
     expect(vm.expandAll()).toBe(true);
-    expect(vm.isExpanded(a.session.id)).toBe(true);
+    expect(vm.isExpanded(a.session!.id)).toBe(true);
     vm.setExpandAll(false);
-    expect(vm.isExpanded(a.session.id)).toBe(false);
+    expect(vm.isExpanded(a.session!.id)).toBe(false);
     expect(stored.get(INBOX_CARDS_STORAGE_KEY)).toBe('collapsed');
     // One card expands on its own.
-    vm.open(b.session.id);
-    expect(vm.isExpanded(b.session.id)).toBe(true);
-    expect(vm.isExpanded(a.session.id)).toBe(false);
+    vm.open(b.session!.id);
+    expect(vm.isExpanded(b.session!.id)).toBe(true);
+    expect(vm.isExpanded(a.session!.id)).toBe(false);
     dispose?.();
     // The next page load starts collapsed.
     const again = mount({ items: [a, b], storage });
@@ -366,19 +366,19 @@ describe('inbox page cards (WINBOX-AREQ2)', () => {
           [b, c],
         ],
       },
-      a.session.id,
+      a.session!.id,
     );
     await settle();
-    vm.markAnswered(a.session.id);
-    expect(vm.isAnswered(a.session.id)).toBe(true);
-    expect(item()).toBe(b.session.id);
-    expect(vm.focusFormOf()).toBe(b.session.id);
+    vm.markAnswered(a.session!.id);
+    expect(vm.isAnswered(a.session!.id)).toBe(true);
+    expect(item()).toBe(b.session!.id);
+    expect(vm.focusFormOf()).toBe(b.session!.id);
     // The answered card keeps its slot through a read, until it is applied.
     await vi.advanceTimersByTimeAsync(INBOX_PAGE_REFRESH_MS);
     expect(ids(vm)).toEqual(sessionIds([a, b, c]));
     vm.applyPending();
     expect(ids(vm)).toEqual(sessionIds([b, c]));
-    expect(vm.isAnswered(a.session.id)).toBe(false);
+    expect(vm.isAnswered(a.session!.id)).toBe(false);
   });
 
   it('winbox_areq2_a_read_never_replaces_a_card_whose_form_is_in_use', async () => {
@@ -390,17 +390,17 @@ describe('inbox page cards (WINBOX-AREQ2)', () => {
       ],
     });
     await settle();
-    vm.setHeld(b.session.id, true);
+    vm.setHeld(b.session!.id, true);
     await vi.advanceTimersByTimeAsync(INBOX_PAGE_REFRESH_MS);
     // The held card shows what the person is answering.
-    expect(vm.cardFor(b.session.id)?.item.question).toBe(b.question);
+    expect(vm.cardFor(b.session!.id)?.item.question).toBe(b.question);
     vm.applyPending();
     // c left and goes; the held card stays.
     expect(ids(vm)).toEqual(sessionIds([a, b]));
-    expect(vm.cardFor(b.session.id)?.item.question).toBe(b.question);
+    expect(vm.cardFor(b.session!.id)?.item.question).toBe(b.question);
     // Once the form is sent or emptied, the next read shows the fresh copy.
-    vm.setHeld(b.session.id, false);
-    expect(vm.cardFor(b.session.id)?.item.question).toBe(fresher.question);
+    vm.setHeld(b.session!.id, false);
+    expect(vm.cardFor(b.session!.id)?.item.question).toBe(fresher.question);
   });
 
   it('winbox_areq2_a_held_card_that_left_stays_when_the_read_is_applied', async () => {
@@ -411,21 +411,21 @@ describe('inbox page cards (WINBOX-AREQ2)', () => {
       ],
     });
     await settle();
-    vm.setHeld(b.session.id, true);
+    vm.setHeld(b.session!.id, true);
     await vi.advanceTimersByTimeAsync(INBOX_PAGE_REFRESH_MS);
     vm.applyPending();
     expect(ids(vm)).toEqual(sessionIds([a, b, c]));
-    expect(vm.cardFor(b.session.id)?.waiting).toBe(false);
+    expect(vm.cardFor(b.session!.id)?.waiting).toBe(false);
   });
 
   it('winbox_areq3_one_peek_at_a_time', async () => {
     const { vm } = mount({ items: [a, b] });
     await settle();
-    vm.togglePeek(a.session.id);
-    expect(vm.peek()).toBe(a.session.id);
-    vm.togglePeek(b.session.id);
-    expect(vm.peek()).toBe(b.session.id);
-    vm.togglePeek(b.session.id);
+    vm.togglePeek(a.session!.id);
+    expect(vm.peek()).toBe(a.session!.id);
+    vm.togglePeek(b.session!.id);
+    expect(vm.peek()).toBe(b.session!.id);
+    vm.togglePeek(b.session!.id);
     expect(vm.peek()).toBeNull();
   });
 });

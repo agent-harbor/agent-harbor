@@ -5,13 +5,16 @@
  * The notes pages' stand-in services (WTA-AREQ10), with no network and a
  * fixed clock: for `/notes/new`, no microphone (a story that records says the
  * microphone could not be opened) and a note queue in memory; for `/notes`, a
- * list of note drafts in memory that delete removes from.
+ * list of note drafts in memory that delete removes from, and the browse
+ * page's shell over the stand-in sidebar (the fixture home API's tree).
  */
 
 import type { NoteStore, PendingNote } from '../lib/notes/note-queue';
 import type { NoteDraft, NoteStatus } from '../lib/notes/notes-api';
 import type { NewNotePageServices } from '../pages/notes/new-note-page-vm';
-import type { NotesPageWorld } from '../pages/notes/notes-services-context';
+import type { NotesPageServices } from '../pages/notes/notes-page-vm';
+import { createFixtureHomeApi } from './home';
+import { createStandInWorkspaceSidebarServices } from './sidebar';
 
 export function createStandInNotesServices(
   options: { waiting?: number; persisted?: boolean } = {},
@@ -91,13 +94,24 @@ export const STAND_IN_NOTE_DRAFTS: NoteDraft[] = [
   },
 ];
 
-/**
- * The `/notes` page's stand-in services. `notes` replaces the drafts above;
- * `failList` makes every read fail, `failDelete` every delete.
- */
+export interface StandInNotesListOptions {
+  /** Replaces the drafts above. */
+  notes?: NoteDraft[];
+  /** Every read fails. */
+  failList?: boolean;
+  /** Every delete fails. */
+  failDelete?: boolean;
+  /** Navigation (a story's or a test's router); default: nowhere. */
+  navigate?: NotesPageServices['navigate'];
+  /** The left sidebar; default: the stand-in sidebar over the fixture home API, read once. */
+  sidebar?: NotesPageServices['sidebar'];
+}
+
+/** The `/notes` page's stand-in services. */
 export function createStandInNotesListServices(
-  options: { notes?: NoteDraft[]; failList?: boolean; failDelete?: boolean } = {},
-): NotesPageWorld {
+  options: StandInNotesListOptions = {},
+): NotesPageServices {
+  const navigate: NotesPageServices['navigate'] = options.navigate ?? (() => undefined);
   const drafts = [...(options.notes ?? STAND_IN_NOTE_DRAFTS)];
   const of = (status: NoteStatus) =>
     status === 'all' ? drafts : drafts.filter(n => n.status === status);
@@ -116,5 +130,13 @@ export function createStandInNotesListServices(
       audioUrl: () => 'data:audio/wav;base64,',
     },
     now: () => LIST_NOW,
+    navigate,
+    sidebar:
+      options.sidebar ??
+      createStandInWorkspaceSidebarServices({
+        tree: createFixtureHomeApi(),
+        navigate: path => navigate(path),
+        pollMs: 0,
+      }),
   };
 }

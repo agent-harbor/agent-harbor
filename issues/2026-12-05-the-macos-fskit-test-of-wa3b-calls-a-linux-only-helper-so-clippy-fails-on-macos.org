@@ -1,0 +1,22 @@
+#+TITLE: The macOS FSKit test of WA3b calls a Linux-only helper, so clippy fails on macOS
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor status-bar-m16 at 33586333cc, on m3 (macOS 26.5.1 arm64), reported by the M9i macOS driver
+  :area: crates/ah-cli/tests/wa3b_session_subsets_per_provider_e2e.rs
+  :END:
+
+* Observed
+
+  =e2e_wa3b_two_subsets_on_agentharborfs_fskit_macos= (=#[cfg(target_os =
+  "macos")]=) calls =two_subsets_through_ah= at line 837, which is
+  =#[cfg(target_os = "linux")]= (line 186), so the test target does not
+  compile on macOS and clippy over the workspace fails there.
+
+* Expected
+
+  The helper (and what it calls) compiles on every target that has a test
+  calling it: widen its =cfg= to =any(target_os = "linux", target_os =
+  "macos")=, or give the macOS test its own path.

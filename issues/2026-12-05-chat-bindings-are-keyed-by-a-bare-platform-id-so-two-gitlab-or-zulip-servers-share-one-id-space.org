@@ -1,0 +1,101 @@
+#+TITLE: Chat bindings are keyed by a bare platform id, so two GitLab or Zulip servers share one id space
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor @ b82c7d4145
+  :area: crates/ah-local-db/migrations, crates/ah-bot-manager, crates/ah-rest-server/src/handlers/chat_webhook.rs, crates/ah-rest-server/src/zulip_inbound.rs, crates/ah-rest-server/src/slack_inbound.rs
+  :kind: divergence
+  :severity: high
+  :source: spec-review campaign batch k001 (2026-12-05), cluster communication-channels
+  :END:
+
+* Observed
+
+  The three binding tables have no column for the id space a platform id
+  belongs to, and their unique indexes and lookups use the bare id:
+
+  #+begin_example
+  $ grep -n -A2 "UNIQUE INDEX idx_chat_.*bindings" crates/ah-local-db/migrations/20260921000001_genesis.up.sql
+  1778:CREATE UNIQUE INDEX idx_chat_project_bindings_active_unique
+  1779-    ON chat_project_bindings(channel_type, platform_project_id)
+  1787:CREATE UNIQUE INDEX idx_chat_room_bindings_active_unique
+  1788-    ON chat_room_bindings(channel_type, platform_chat_id)
+  1800:CREATE UNIQUE INDEX idx_chat_user_bindings_unique_active
+  1801-    ON chat_user_bindings(channel_type, platform_user_id, org_id)
+  $ git grep -n 'get_active(ZULIP_CHANNEL_TYPE\|get_active("slack"\|get_active("gitlab"' -- crates/ah-rest-server/src
+  crates/ah-rest-server/src/handlers/chat_webhook.rs:2004:        .get_active("gitlab", &parsed.project_id.to_string())
+  crates/ah-rest-server/src/handlers/chat_webhook.rs:2323:        match state.background_chat_bindings.get_active("gitlab", &commenter_id_str).await {
+  crates/ah-rest-server/src/slack_inbound.rs:509:            .get_active("slack", &user_id)
+  crates/ah-rest-server/src/slack_inbound.rs:627:            .get_active("slack", &event.channel)
+  crates/ah-rest-server/src/slack_inbound.rs:874:            .get_active("slack", &user_id)
+  crates/ah-rest-server/src/zulip_inbound.rs:350:            if let Ok(Some(b)) = chat_room_bindings.get_active(ZULIP_CHANNEL_TYPE, &topic_key).await
+  crates/ah-rest-server/src/zulip_inbound.rs:358:        match chat_room_bindings.get_active(ZULIP_CHANNEL_TYPE, &stream_key).await {
+  crates/ah-rest-server/src/zulip_inbound.rs:537:            .get_active(ZULIP_CHANNEL_TYPE, &key)
+  crates/ah-rest-server/src/zulip_inbound.rs:728:                    .get_active(ZULIP_CHANNEL_TYPE, &key)
+  $ git grep -n "platform_namespace" -- crates | wc -l
+  0
+  #+end_example
+
+  The PostgreSQL genesis migration has the same room and user indexes, and
+  =20261204000100_github_channel_postgres_stores= the same project index.
+  =zulip_inbound.rs= =resolve_room_binding= has the =install= in scope and
+  keys the lookup on =stream_id= (or =stream_id:topic=) alone; the GitLab
+  comment handler maps =commenter_id= to an AH user with
+  =get_active("gitlab", commenter_id)=.
+
+  Self-hosted GitLab and Zulip servers each number users, projects and
+  streams from 1, and one deployment may hold installs on several servers
+  (=chat_org_installs.platform_base_url=). So GitLab user 42 of server B
+  resolves to the AH user who bound GitLab user 42 of server A, and is
+  authenticated as that user; a Zulip stream 5 of realm B routes into the
+  workspace bound to stream 5 of realm A; and the second server's binding
+  of a colliding id is refused by the unique index.
+
+* Expected
+
+  [[file:../specs/External-Conversation-Routing.md][External-Conversation-Routing.md]] § "Schema (network-agnostic)",
+  "External ID namespace": every binding row carries =platform_namespace=,
+  every binding key and lookup includes it, and the dispatcher takes the
+  namespace from the authenticated delivery (the install that verified it,
+  or a field of a payload whose signature verified). The adapter declares
+  its rule (§ "=IdNamespace=": =Global=, =Org=, =Instance=).
+
+* Evidence
+
+  The searches above, run at =b82c7d4145= on 2026-12-05. They show the
+  schema and the lookups; the collision follows from the unique indexes
+  and was not run against two live servers.
+
+  The finding came from a reading of the spec (cluster
+  communication-channels, 2026-11-29 snapshot =8b3c12e154=). An
+  independent checker upheld it with one correction: the Slack scenario it
+  first gave is doubtful (Slack member ids are treated as unique across
+  Slack), so this record is about servers whose ids are certainly local
+  (self-hosted GitLab, Zulip, GitHub Enterprise Server, Jira, Mattermost).
+
+* Suggested direction
+
+  A migration that adds =platform_namespace= (backfilled from each row's
+  install: the =Global= host, the install's =platform_org_id= or its
+  normalized =platform_base_url=), widens the three unique indexes, and
+  threads the resolved install's namespace through every =get_active= /
+  =list_active= call of the inbound paths and the onboarding writers.
+
+* Related
+
+  - [[file:../specs/External-Conversation-Routing.md][External-Conversation-Routing.md]] (the design this record holds the code to).
+  - [[file:2026-09-30-chat-org-installs-have-no-hosted-postgresql-store.org][2026-09-30-chat-org-installs-have-no-hosted-postgresql-store.org]] (the install store whose rows give the namespace).
+
+* Confirmation
+
+  Demonstrated by the searches under * Observed (the schema and the
+  lookups carry no namespace). The regression test the fix owes is an
+  =ah-rest-server= integration test: two GitLab installs with different
+  =platform_base_url= in one organization, a user binding for commenter 42
+  on install A, then a signed comment webhook from install B with
+  commenter 42; today the comment runs as A's AH user, after the fix it is
+  treated as an unbound commenter. The control is the same comment from
+  install A, which resolves to the bound user. A second case binds Zulip
+  stream 5 on realm A and delivers a message from stream 5 on realm B.

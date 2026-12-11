@@ -32,6 +32,7 @@ import { isServer } from 'solid-js/web';
 import type { InboxItem } from '@agent-harbor/rest-client';
 import {
   InboxNavigator,
+  inboxItemKey,
   type InboxDegradedServer,
   type InboxIndexing,
 } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
@@ -47,7 +48,7 @@ import {
   type BackedOffPoll,
   type PollOutcome,
 } from '../../lib/backed-off-poll';
-import { inboxPageHref } from '../../lib/inbox-page-path';
+import { inboxItemHref, inboxPageHref } from '../../lib/inbox-page-path';
 import type { InboxPageServices } from './services';
 
 /** How often the page reads the inbox while the tab is visible (WINBOX-AREQ1, "Refresh"). */
@@ -78,7 +79,8 @@ export interface InboxPending {
 
 /**
  * The cards for the order `shown` with the latest read `latest` applied in
- * place: each card's item replaced by its fresh copy (keyed by session), a
+ * place: each card's item replaced by its fresh copy (keyed by
+ * {@link inboxItemKey}: its session, or its own id when no session raised it), a
  * card no longer listed kept and marked; and what is held back.
  */
 export function reconcileInbox(
@@ -88,25 +90,29 @@ export function reconcileInbox(
   held: ReadonlySet<string> = new Set(),
 ): { cards: InboxCard[]; pending: InboxPending } {
   const fresh = new Map(
-    latest.filter(item => !held.has(item.session.id)).map(item => [item.session.id, item] as const),
+    latest
+      .filter(item => !held.has(inboxItemKey(item)))
+      .map(item => [inboxItemKey(item), item] as const),
   );
   for (const item of latest) {
-    if (held.has(item.session.id)) {
-      const kept = shown.find(s => s.session.id === item.session.id);
-      fresh.set(item.session.id, kept ?? item);
+    if (held.has(inboxItemKey(item))) {
+      const kept = shown.find(s => inboxItemKey(s) === inboxItemKey(item));
+      fresh.set(inboxItemKey(item), kept ?? item);
     }
   }
-  const shownIds = new Set(shown.map(item => item.session.id));
+  const shownIds = new Set(shown.map(item => inboxItemKey(item)));
   const cards = shown.map(item => {
-    const now = fresh.get(item.session.id);
+    const now = fresh.get(inboxItemKey(item));
     return now ? { item: now, waiting: true } : { item, waiting: false };
   });
-  const stillShown = shown.filter(item => fresh.has(item.session.id)).map(i => i.session.id);
-  const latestShown = latest.filter(item => shownIds.has(item.session.id)).map(i => i.session.id);
+  const stillShown = shown.filter(item => fresh.has(inboxItemKey(item))).map(i => inboxItemKey(i));
+  const latestShown = latest
+    .filter(item => shownIds.has(inboxItemKey(item)))
+    .map(i => inboxItemKey(i));
   return {
     cards,
     pending: {
-      added: latest.filter(item => !shownIds.has(item.session.id)).length,
+      added: latest.filter(item => !shownIds.has(inboxItemKey(item))).length,
       reordered: stillShown.some((id, index) => latestShown[index] !== id),
       left: cards.filter(card => !card.waiting).length,
     },
@@ -134,7 +140,7 @@ const documentHidden = () =>
   typeof document !== 'undefined' && document.visibilityState === 'hidden';
 
 export interface InboxPageOptions {
-  /** The focused item's session id, from `?item=`. */
+  /** The focused item's key ({@link inboxItemKey}), from `?item=`. */
   item: Accessor<string | undefined>;
   /** The sidebars shown at first (a story's starting point); default both, none on a phone. */
   sidebars?: { left?: boolean; right?: boolean };
@@ -150,14 +156,14 @@ export function applyOrder(
   latest: readonly InboxItem[],
   held: ReadonlySet<string>,
 ): InboxItem[] {
-  const before = new Map(shown.map(item => [item.session.id, item] as const));
+  const before = new Map(shown.map(item => [inboxItemKey(item), item] as const));
   // A held card keeps the copy it shows, wherever the new order puts it.
   const next = latest.map(item =>
-    held.has(item.session.id) ? (before.get(item.session.id) ?? item) : item,
+    held.has(inboxItemKey(item)) ? (before.get(inboxItemKey(item)) ?? item) : item,
   );
-  const listed = new Set(latest.map(item => item.session.id));
+  const listed = new Set(latest.map(item => inboxItemKey(item)));
   shown.forEach((item, index) => {
-    if (held.has(item.session.id) && !listed.has(item.session.id)) {
+    if (held.has(inboxItemKey(item)) && !listed.has(inboxItemKey(item))) {
       next.splice(Math.min(index, next.length), 0, item);
     }
   });
@@ -299,11 +305,11 @@ export function createInboxPageVM(services: InboxPageServices, opts: InboxPageOp
   const cards = () => reconciled().cards;
   // The same array while a read only updates the cards in place, so the list
   // does not re-run its reveal (which would scroll back to the focused card).
-  const keys = createMemo(() => cards().map(card => card.item.session.id), [], {
+  const keys = createMemo(() => cards().map(card => inboxItemKey(card.item)), [], {
     equals: sameKeys,
   });
   const cardFor = (key: string): InboxCard | undefined =>
-    cards().find(card => card.item.session.id === key);
+    cards().find(card => inboxItemKey(card.item) === key);
 
   const select = (key: string | undefined) =>
     services.navigate(inboxPageHref(key, services.scopeQuery?.() ?? {}), { replace: true });
@@ -352,7 +358,7 @@ export function createInboxPageVM(services: InboxPageServices, opts: InboxPageOp
     const keep = held();
     setShown(applyOrder(shown(), latest(), keep));
     // An answered card leaves with the read that no longer lists it.
-    const listed = new Set(latest().map(item => item.session.id));
+    const listed = new Set(latest().map(item => inboxItemKey(item)));
     setAnswered(set => new Set([...set].filter(key => listed.has(key) || keep.has(key))));
   };
 
@@ -416,13 +422,10 @@ export function createInboxPageVM(services: InboxPageServices, opts: InboxPageOp
     move,
     open,
     focused,
-    /** Opens the item's session page (the task page). */
+    /** Opens the item's page: its session's task page, or a note's Notes page. */
     openSession: (item: InboxItem) => services.openItem(item),
-    /** The item's session page (the card's link, for a middle click or a new tab). */
-    itemHref: (item: InboxItem) => {
-      const query = new URLSearchParams(services.scopeQuery?.() ?? {}).toString();
-      return `/tasks/${encodeURIComponent(item.session.id)}${query ? `?${query}` : ''}`;
-    },
+    /** The item's page (the card's link, for a middle click or a new tab; {@link inboxItemHref}). */
+    itemHref: (item: InboxItem) => inboxItemHref(item, services.scopeQuery?.() ?? {}),
     /** Opens another session's page (one the changes sidebar names). */
     openSessionId: (sessionId: string) =>
       services.navigate(`/tasks/${encodeURIComponent(sessionId)}`),

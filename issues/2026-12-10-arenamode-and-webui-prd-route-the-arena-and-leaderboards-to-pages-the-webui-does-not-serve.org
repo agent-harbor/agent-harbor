@@ -1,0 +1,55 @@
+#+TITLE: ArenaMode and WebUI-PRD put the arena at /arena/chat and each leaderboard at /leaderboard/<category>; the WebUI and its design brief use /arena and one /leaderboard
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/ArenaMode.md, specs/WebUI-PRD.md, specs/Design-System/WebUI/arena-leaderboard.md, webui/app/src/routes/(app)/arena.tsx, webui/app/src/routes/(app)/leaderboard.tsx
+  :kind: contradiction
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/ArenaMode.md vs WebUI routes
+  :END:
+
+* Observed
+  Two specs give per-page URLs:
+  - specs/ArenaMode.md@0abed1535a § Voting Flow, line 108: "### Chat/Research Arena (`/arena/chat`)". § Categories,
+    lines 55-60, gives a "Leaderboard URL" column: `/leaderboard/coding`, `/leaderboard/chat`,
+    `/leaderboard/deep-thinking`, `/leaderboard/research`.
+  - specs/WebUI-PRD.md@0abed1535a line 4520: "#### Chat/Research Arena Page (`/arena/chat`)". Lines 4581-4598 give one
+    leaderboard page per category with the same four URLs.
+
+  The design brief for the same pages, and the code, use two pages:
+  - specs/Design-System/WebUI/arena-leaderboard.md, surfaces table (lines 11-18, "code checked 2026-11-21"):
+    Chat/Research Arena at "`/arena`, `routes/(app)/arena.tsx`", Leaderboard at "`/leaderboard`,
+    `routes/(app)/leaderboard.tsx`". That brief cites ArenaMode.md and the WebUI-PRD sections above as its specs.
+  - webui/app/src/routes/(app)/ has `arena.tsx` and `leaderboard.tsx`, and no `arena/chat` or `leaderboard/[category]`
+    route. The leaderboard page picks the category with tabs inside one route (createLeaderboardPageVM), and its
+    empty state links to `href="/arena"` (webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:127).
+
+  So a link built from ArenaMode.md (for example a leaderboard link to `/leaderboard/coding`, or the platform site's
+  `/arena/chat`) points at a page the WebUI does not serve.
+
+* Expected
+  The specs agree on the URLs. Either ArenaMode.md and WebUI-PRD.md say `/arena` and `/leaderboard` (with the
+  category as page state), or the WebUI serves the per-category URLs and arena-leaderboard.md lists them.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read: the sections cited above and the route files. Listed
+  `ls 'webui/app/src/routes/(app)/'`, and searched `rg -n "/arena|/leaderboard" webui/app/src` for links. The spec texts
+  are the same at the GitHub tip f358c1fb7f.
+
+* Suggested direction
+  Make the URLs in ArenaMode.md and WebUI-PRD.md match the routes, which is the cheap fix. If shareable per-category
+  links matter, add `?category=` handling to the leaderboard route and say so in all three specs.
+
+* Related
+  - 2026-12-10-the-rest-client-reads-the-leaderboard-from-arena-leaderboard-where-arenamode-names-leaderboard-category.org
+    (the API path, a separate disagreement).
+  - Other audits' arena-leaderboard.md issues of 2026-12-10 (ARENA-1…ARENA-24 design defects). None covers the
+    routes.
+
+* Confirmation
+  Not yet confirmed. Test idea: in webui/app (vitest, like pages/__tests__/arena-leaderboard-parity.test.tsx), resolve
+  the routes `/arena/chat` and `/leaderboard/coding` with the app router and assert that each renders its page (today
+  neither route exists). Or, after the specs are fixed, a doc check that every URL in ArenaMode.md § Categories names a
+  route file. Exact; any platform.

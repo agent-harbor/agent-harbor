@@ -831,7 +831,7 @@ number, not the unit. Both the object and the daemon's own `agentHarbor.*`
 label namespace refuse a key they do not recognise, and so does a
 top-level field name that was aiming at `budget` and missed. That
 strictness is the point rather than pedantry: a label map has no schema,
-so a caller who misspelled the key used to receive a `201` and an
+so a misspelled key that was ignored would give the caller a `201` and an
 **uncapped** task, and nothing downstream could tell — from admission's
 point of view an uncapped task is simply a task with no ceiling. A
 ceiling that cannot be read refuses the task; it never silently removes
@@ -891,23 +891,31 @@ at an invented rate:
 
 Admission is serialized per task, so two concurrent `spawnSession` calls
 against a ceiling with room for one admit exactly one and the other takes
-the `429`, whichever server process receives them. The serialization is
-the database's: admission reads the spend and reservations and records the
-admitted sub-session, which holds the reservation, in one transaction that
-first takes the task's admission lock (on PostgreSQL a transaction-scoped
-advisory lock keyed by the task; on SQLite a write as the transaction's
-first statement, which takes the writer lock). Every process serving the
-task therefore admits against the same committed state. Nothing in flight
-is ever killed to make room.
+the `429`, whichever server process receives them. On PostgreSQL the
+serialization is the database's: before admission reads the spend and
+reservations, it opens a transaction that takes the task's admission lock
+(a transaction-scoped advisory lock keyed by the task), and it keeps that
+transaction open until the admitted sub-session, which holds the
+reservation, is committed. The reads and the sub-session's record run in
+their own transactions while the lock is held, so the next admission, in
+any process, reads after that record exists. Every process serving the
+task therefore admits against the same committed state. SQLite serves one
+server process ([Durable-Execution-State-and-HA.md § 9](Durable-Execution-State-and-HA.md#9-how-the-gates-run-local-multi-node-cell-harness)),
+and that process's in-process admission lock serializes it; its writer lock
+cannot be held across an admission, which writes on other connections
+before the sub-session is recorded. Two server processes over one SQLite
+file are not a supported deployment. Nothing in flight is ever killed to
+make room.
 
 **Admitted work stays under the ceiling.** A reservation is an estimate, so
 admission alone does not bound what an admitted session spends. Every model
 request of the task's sessions passes the proxies' turn gate
 ([Spend-Circuit-Breakers.md §"Boundary 1"](Spend-Circuit-Breakers.md#boundary-1-llm-api-proxy-and-ah-active-proxy-turn-gate)),
-which counts the task's ceiling as one of the request's scopes: once the
-task's committed spend reaches `total`, a session's next request is not sent,
-its current turn having completed, and the session parks in `PausedByBudget`
-until the user raises the ceiling.
+which counts the task's ceiling as one of the request's scopes and bounds
+what concurrent turns can overshoot it: once the task's spend reaches
+`total`, a session's next request is not sent, its current turn having
+completed, and the session parks in `PausedByBudget` until the user raises
+the ceiling.
 
 ### Context budget hints
 
@@ -1061,11 +1069,9 @@ drops it before it reaches the API, and the API re-checks so a direct
 call cannot bypass the supervisor). The check is role-based, and the role
 is the caller's own: a sub-session's calls carry its own token's role, never
 the Manager's. Conformance: a prompt-injected
-`implementation` session that inherited `AH_SDK_SOCK` and calls
-`spawnSession` / `channels.notify` / `writeLoopState` — or
-`appendMilestoneEntry` with a privileged type
-(`supervisor_decision` / `milestone_completed` / `milestone_started` /
-`manager_note`) — MUST be rejected with `role_forbidden` at the supervisor
+`implementation` session that inherited `AH_SDK_SOCK` and calls any
+capability of the role-gated list above (for `appendMilestoneEntry`, with a
+privileged type) MUST be rejected with `role_forbidden` at the supervisor
 and again at the API; the same implementer appending
 `deliverable_marked_done` succeeds; a `manager` caller succeeds for all.
 
@@ -1709,18 +1715,14 @@ version and the list of capabilities the holder is permitted to call.
 This lets the language wrappers fail fast on calls that aren't
 supported by the deployment (e.g. a self-hosted server without
 managed channels disables `channels.notify`). **The returned list is
-also role-filtered** (per the role-gated capabilities above): for a
-caller whose role ∉ `{manager, supervisor}`, `spawnSession`,
-`channels.notify`, and `writeLoopState` are **omitted** from
-`capabilities`, so a well-behaved wrapper never offers them — but the
-server still enforces the gate on the wire (the discovery list is a
-convenience, not the boundary).
-
-The role filter is implemented in `handlers::sdk::capabilities_for_role`: a
-non-`{manager, supervisor}` token is not offered `spawnSession`,
-`channels.notify`, `writeLoopState`, `putGraph`, `startOperation`,
-`cancelOperation`, `resumeOperation`, `reconcileOperation`, or
-`deliverWaitEvent`.
+also role-filtered**: for a caller whose role ∉ `{manager, supervisor}`,
+every capability gated in [Authentication and scope](#authentication-and-scope)
+is **omitted** from `capabilities`, and so are `startOperation`,
+`cancelOperation`, `resumeOperation`, `reconcileOperation`,
+`deliverWaitEvent`, `startWorkflowRun` and `cancelWorkflowRun`. A
+well-behaved wrapper therefore never offers them, but the server still
+enforces the gate on the wire (the discovery list is a convenience, not the
+boundary). The filter is `handlers::sdk::capabilities_for_role`.
 
 `placement.requirements` is the one entry that is not a route. `requires`
 and `tier` are FIELDS on `spawnSession` and on graph nodes, and a server

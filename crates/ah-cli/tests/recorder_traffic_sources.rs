@@ -153,6 +153,7 @@ fn relay_notifications() -> Vec<ExpectedEventRequest> {
         response_bytes: 20,
         latency_ms: 300,
         account: "work".to_string(),
+        login_rejected: false,
     };
     [
         TrafficSourceEvent::Sources(SourcesDeclaration {

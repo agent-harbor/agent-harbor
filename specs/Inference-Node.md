@@ -1,6 +1,6 @@
 # Agent Harbor Inference Node
 
-<!-- cspell:words Speaches Kokoro MiniCPM llama GGUF CUDA cuBLAS cudnn nvtrust Piper faster-whisper ctranslate2 onnxruntime ubatch unquantized Qwen SGLang vLLM CustomVoice GPTQ HeartMuLa TangoFlux MMAudio -->
+<!-- cspell:words Speaches Kokoro MiniCPM llama GGUF CUDA cuBLAS cudnn nvtrust Piper faster-whisper ctranslate2 onnxruntime ubatch unquantized Qwen SGLang vLLM CustomVoice GPTQ HeartMuLa TangoFlux MMAudio integ -->
 
 **Status:** _Approved 2026-11-27 by ZK (inference-node q2, §5.1; amended the same day for the image design agreed with BPP, in that question's addendum; generalised 2026-11-30, approved by ZK (inference-node q18, q19))._
 **Plan:** [2026-11-27-Inference-Node.milestones.org](../milestones/2026-11-27-Inference-Node.milestones.org).
@@ -45,7 +45,7 @@ These are the documented consumers. The node adds no purpose of its own.
 | Privacy-preserving inference           | AgentHarborOS                                            | platform `specs/AgentHarborOS-Privacy-Preserving-Inference.md` (proposed)                |
 | A local safety classifier              | the voice apps' child-safety output gate                 | [Voice-Apps.md](Voice-Apps.md) § Child Audiences, item d                                 |
 
-_The safety-classifier row: approved 2026-12-01 by ZK (inference-node q25)._
+_The safety-classifier row: approved 2026-12-01 by ZK (inference-node q25)._ Its catalog model is `qwen3guard-gen-0.6b-q8` (Qwen3Guard-Gen 0.6B, Q8_0 GGUF, about 0.8 GB).
 
 ## Why not an off-the-shelf server
 
@@ -154,6 +154,10 @@ The schema is versioned: `agent-harbor.inference-node.manifest.v1`.
 
 Agent Harbor reads `/v1/node` when the endpoint exists and fills in only what configuration leaves unset. Where both are present, configuration wins, and a disagreement is reported once as a warning that names both values. A stack without a discovery endpoint is configured fully by hand and works the same way.
 
+A backend entry names either the node's control URL or an engine's own URL. Agent Harbor reads `/v1/node` at the configured URL. When that is a node's control URL, the manifest is there, and Agent Harbor reaches the capability on the port and path the manifest gives for it. When the entry names an engine directly, no manifest answers there, and the entry is used as configured, with no discovery.
+
+_Approved 2026-12-07 by ZK (inference-node IN-AREQ5): this paragraph, and the design moved here from the plan the same day (the key check per connection, one key per node, the talker's `/health` fields, the cache budgets, the vLLM and SGLang build, the proxy's discovery and usage pass-through, the classifier's model, the talker's move)._
+
 **Why.** The operator: "(b), but what discovery would discover can also be pre-configured in configuration" (2026-11-27, Q1).
 
 **Observed by.** Tests that cover three cases:
@@ -171,7 +175,7 @@ Agent Harbor reads `/v1/node` when the endpoint exists and fills in only what co
 - model digests;
 - the digest of its settings.
 
-For the talker it also reports its source digest. `GET /v1/node/load` reports:
+For the talker it also reports its source digest; the talker's own `/health` carries these as `sources` and `settings`. `GET /v1/node/load` reports:
 
 - busy slots and clients per capability;
 - host load1;
@@ -243,11 +247,11 @@ _Approved 2026-11-29 by ZK (inference-node q10, Q25)._
 
 - **Automatic reuse:** a request whose prompt starts with a prefix the node has processed recently, for the same tenant, reuses that prefix instead of recomputing it. The time to first token for the cached part is at most a tenth of recomputing it.
 - **Cheap forks:** many sessions may branch from one prefix at once.
-- **Tiers:** a prefix evicted from the GPU moves to host RAM, then to disk, within configured budgets. A later match reloads it whenever reloading is faster than recomputing.
+- **Tiers:** a prefix evicted from the GPU moves to host RAM, then to disk, within configured budgets (proposed defaults per node: 32 GiB of RAM and 200 GiB of disk). A later match reloads it whenever reloading is faster than recomputing.
 - **API:**
   - automatic caching, like OpenAI's;
   - explicit caching with a TTL, like Anthropic's `cache_control` breakpoints and Gemini's `cachedContents`: a handle a client can fork from;
-  - usage reports cached-read and cache-write tokens in each API's own fields (`prompt_tokens_details.cached_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`).
+  - usage reports cached-read and cache-write tokens in each API's own fields (`prompt_tokens_details.cached_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`), and `llm-api-proxy` passes those fields through unchanged.
 - **Isolation:**
   - every cache entry belongs to one namespace, which the node or proxy derives from the authenticated tenant, never from the request;
   - no hit, cached-token count or timing difference crosses namespaces;
@@ -261,7 +265,7 @@ _Approved 2026-11-29 by ZK (inference-node q10, Q25)._
 - an evict-and-reload cycle through RAM and disk;
 - an isolation test: a second tenant sees zero cached tokens and no time-to-first-token gap on the first tenant's prefix.
 
-**Engines (operator, 2026-11-29, Q29; _approved 2026-11-29 by ZK (inference-node q14)_).** The node serves `llm` with llama.cpp, vLLM and SGLang behind one engine interface. **Each GPU class's default engine is chosen by measurement**, and recorded with its numbers.
+**Engines (operator, 2026-11-29, Q29; _approved 2026-11-29 by ZK (inference-node q14)_).** The node serves `llm` with llama.cpp, vLLM and SGLang behind one engine interface. vLLM and SGLang are built with uv2nix like the other Python engines (§ Packaging and build), and serve a 4-bit safetensors build of a model, tensor-parallel across the engine's GPUs. **Each GPU class's default engine is chosen by measurement**, and recorded with its numbers.
 
 - On 24 GB Ampere cards (for example the RTX 3090), llama.cpp is the default. It serves 8 concurrent 256K-context sessions where vLLM serves 3–4 (metacraft-labs/infra `docs/llm-self-hosting.md`, 2026-07).
 - Every engine meets this requirement:
@@ -302,7 +306,7 @@ Agent Harbor pairs with an inference stack it does not ship by URL, per capabili
 | Speech-to-text, text-to-speech | `[[voice.backends.asr]]` / `[[voice.backends.tts]]` with `kind = "openai-audio-http"`, `url`   | **new** `ah-voice` backends |
 | Talker                         | `[[voice.backends.dialogue]]` with `kind = "realtime-ws"`, `url`                               | **new** `ah-voice` backend  |
 
-Each of these entries accepts the manifest fields of IN-AREQ4 as configuration (IN-AREQ5). An inference node is configured with its URL alone. Ollama, vLLM or LocalAI is configured with its URL plus whatever it cannot report. A stack without a talker simply has no `dialogue` entry.
+Each of these entries accepts the manifest fields of IN-AREQ4 as configuration (IN-AREQ5). `llm-api-proxy` may read a node backend's `/v1/node` the same way; it is optional there, because the proxy's backends are already configured with what it needs. An inference node is configured with its URL alone. Ollama, vLLM or LocalAI is configured with its URL plus whatever it cannot report. A stack without a talker simply has no `dialogue` entry.
 
 A stack-wide trait was considered and rejected (operator, 2026-11-27, Q1). It would have duplicated the LLM proxy's registry and the voice registry, while abstracting over nothing but URLs.
 
@@ -350,7 +354,9 @@ cpu-weight = 8192
 nice = -20
 ```
 
-**vLLM and SGLang share models.** Both load a Hugging Face safetensors directory, so a catalog model listed for one is served by the other too, with one download for both. SGLang takes an API key only on its command line, where any local user could read it, so the node fronts it with its key check, as it does for the talker and Kokoro (IN-AREQ9); vLLM checks the key itself (`VLLM_API_KEY`).
+**vLLM and SGLang share models.** Both load a Hugging Face safetensors directory, so a catalog model listed for one is served by the other too, with one download for both. SGLang takes an API key only on its command line, where any local user could read it, so it gets none; vLLM gets the key in its environment (`VLLM_API_KEY`).
+
+**Every engine sits behind the node's key check.** An engine's own key check does not cover all of its endpoints: llama-server answers `/health`, `/v1/health`, `/models` and `/v1/models` without its `--api-key`, and vLLM checks `VLLM_API_KEY` only on its `/v1` routes. The talker, Kokoro and SGLang check no key at all. So on a node reachable from the network, every engine binds to loopback on an internal port (its port + 10000), and the node's key-checking front listens on the engine's public port (IN-AREQ9). The front checks the key on the first request of each connection: without it, the front answers HTTP 401 with `WWW-Authenticate: Bearer` and closes the connection before anything reaches the engine. With it, the front passes that connection through byte for byte, keep-alive requests and WebSocket upgrades included; the connection has authenticated. An engine that can check the key itself is also given it, as a second check (llama-server `--api-key-file`, Speaches `API_KEY`, vLLM `VLLM_API_KEY`). Each node has its own key (operator, 2026-12-01, inference-node question 34 (a)).
 
 **One engine, several models.** Each engine loads one catalog model (`model`). An engine that loads a model per request may also serve `extra-models` on the same port, and today only Speaches does: clients name the Whisper model in each request, and a deployment may list several. Each extra model is pulled, verified and leased like `model`, and only `model` is warmed up.
 
@@ -452,9 +458,11 @@ The node itself makes no confidentiality claim. Pinning (IN-AREQ2) and revision 
 | What                                                                                           | Where                          |
 | ---------------------------------------------------------------------------------------------- | ------------------------------ |
 | `crates/ah-inference-node`: control API, supervisor, model manager, GPU plan, auth, enrollment | agent-harbor                   |
-| `services/voice-talker/`, moved from `PoC/voice-mode/talker` with its history                  | agent-harbor                   |
+| `services/voice-talker/`, moved from `PoC/voice-mode/talker` with its history (see below)      | agent-harbor                   |
 | The model catalog                                                                              | agent-harbor                   |
 | `openai-audio-http` and `realtime-ws` backends                                                 | agent-harbor `crates/ah-voice` |
 | NixOS module and image derivations                                                             | agent-harbor `nix/`            |
 | Host choices: profile, GPUs, models, keys                                                      | infra `machines/server/`       |
 | Experiments and benchmarks                                                                     | agent-harbor `PoC/voice-mode`  |
+
+**The talker's move.** Only the service moves: `server.py`, `minicpm.py`, `onset.py`, `gpu/`, its tests and its README. `talker/spike/` and `talker/integ/` stay in `PoC/voice-mode`. `latency/` reaches the talker through one `TALKER_DIR` constant. Until the move, the node runs the talker from `PoC/` (the `voice-talker` program).

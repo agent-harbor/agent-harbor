@@ -90,6 +90,15 @@
   open item of =milestones/Cargo-Target-Lifetime.milestones.org= plans
   it.
 
+  2026-12-06 (spec review r30d002, read at =agents= c396eaabe5a8, nothing
+  run): unchanged. The review met the defect again as "Cargo unit pruning
+  can delete artifacts belonging to a running test suite"; § 7 "What is not
+  covered" still names the exception (line 586). An independent reader
+  narrowed the trigger: the deleting prune is another session's, the dev
+  shell's or the scheduled one (the suite's own prune runs before its
+  build), only over the per-profile cap, and only between the build and the
+  binary's start, while the =.cargo-lock= is free.
+
 * Suggested direction
 
   Before the suite's first test runs, write the complete set of units

@@ -373,8 +373,8 @@ refer to the canonical term and include the legacy name in parentheses.
 
 **Workspace Index**
 
-- **Definition**: The file (`workspace-index-path`, default `.ah/workspace-index.md` in the workspace root repository) in the Manager Agent's cached prefix that combines a concise overview of each repository in the workspace with the dense 1-line-per-spec discovery index, kept current in-context via `ah agent monitor` diff hunks (`FM-AREQ22`, `FM-AREQ23`).
-- **Code**: Planned; maintained by `ah spec index-summary` and delivered into `@fleet-manager` / `@campaign-manager:<name>` via `ah agent monitor`.
+- **Definition**: The file (`workspace-index-path`, default `.ah/workspace-index.md` in the workspace root repository) in the Manager Agent's cached prefix that combines a concise overview of each repository in the workspace with the dense 1-line-per-spec discovery index, kept current in-context via `ah agent notifications` diff hunks (`FM-AREQ22`, `FM-AREQ23`).
+- **Code**: Planned; maintained by `ah spec index-summary` and delivered into `@fleet-manager` / `@campaign-manager:<name>` via `ah agent notifications`.
 - **Notes**: See [Manager-Agent.md](Manager-Agent.md#the-managers-three-part-context-live-monitor-deltas-and-zero-compaction-rollover) and [Spec-Index-Agent.md](Spec-Index-Agent.md). Forms Group 1 of the Manager's three-part context alongside **Manager Behavior Files** (Group 2) and the **Manager Journal** (Group 3).
 
 **Manager Journal**
@@ -837,9 +837,11 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
   [Organizations-and-Teams.md](Organizations-and-Teams.md)). Distinct from
   `vault_team_members` (a credential-vault key directory) and from the
   org-member manager currently mislabeled "team".
-- **Notes**: `team_id` is a **nullable sub-scope** on team-owned resources (NULL ⇒
-  org-level), never an isolation boundary — the organization (`org_id`) stays
-  the RLS key. Do not conflate a Team with an Organization.
+- **Notes**: `team_id` is an ownership **sub-scope** on team-owned resources,
+  never an isolation boundary — the organization (`org_id`) stays the RLS key. A
+  resource that is not a team's belongs to a member's personal profile
+  ([Organizations-and-Teams.md → Resource Ownership](Organizations-and-Teams.md#resource-ownership)).
+  Do not conflate a Team with an Organization.
 
 **Active Team**
 

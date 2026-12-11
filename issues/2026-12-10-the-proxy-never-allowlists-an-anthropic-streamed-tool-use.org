@@ -1,0 +1,74 @@
+#+TITLE: The proxy never allowlists an Anthropic streamed tool_use
+# cspell:ignore launchs populator
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 421bab188b
+  :area: =crates/llm-api-proxy/src/mitm.rs= (=tool_commands_from_response=, =collect_tool_commands_from_json=, =collect_tool_commands_from_sse_stream=)
+  :spec: =specs/Proxy-Driven-Command-Routing.md= § The single signal, § Sources compose; the capture decides the mode
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-7, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =collect_tool_commands_from_json= reads an Anthropic tool call only from a
+  whole message, =content[].type == "tool_use"= with =input.command=
+  (crates/llm-api-proxy/src/mitm.rs:7522-7531@455b516656).
+  =collect_tool_commands_from_sse_stream= (mitm.rs:7553) reassembles only
+  OpenAI chat =delta.tool_calls= and Responses
+  =response.function_call_arguments.delta= fragments. A streamed Messages
+  response carries the tool call as =content_block_start= (=content_block=
+  with an empty =input=) followed by =content_block_delta= frames of type
+  =input_json_delta= (=partial_json=); no code path reads them, so no
+  command is extracted and nothing is inserted. Claude Code streams every
+  request, so a Claude Code native launch put in allowlist mode would route
+  none of its tool commands. Today it is kept on route-everything only by
+  the hard-coded agent list recorded in
+  2026-11-30-native-command-routing-picks-allowlist-mode-from-a-list-of-six-agents-not-from-the-launchs-capture.org;
+  fixing that record as specified exposes this gap.
+
+* Expected
+
+  specs/Proxy-Driven-Command-Routing.md:198-203@455b516656: "The proxy
+  =tool_use= is the source for every launch whose provider traffic the
+  proxy MITMs ... a launch the proxy observes gets the proxy-populated
+  allowlist"; the table at :189 ("Native TUI (any agent)").
+
+* Evidence
+
+  Inferred from reading the specifications and the code at =agents=
+  455b516656 (line numbers without a commit suffix refer to it); nothing
+  was built or run. =crates/llm-api-proxy/src/mitm.rs= changed between
+  421bab188b and 455b516656; the finding also holds at 421bab188b:
+  =collect_tool_commands_from_json= (mitm.rs:7094@421bab188b) reads only
+  whole =tool_use= content blocks, and =collect_tool_commands_from_sse_stream=
+  (mitm.rs:7181@421bab188b) reassembles only OpenAI chat and Responses
+  fragments. The =content_block_start= handling elsewhere in that file
+  (mitm.rs:9933@421bab188b) builds expected events, not allowlist entries.
+
+* Related
+
+  - 2026-11-30-native-command-routing-picks-allowlist-mode-from-a-list-of-six-agents-not-from-the-launchs-capture.org
+  - 2026-12-10-the-proxy-stops-scanning-a-response-for-tool-calls-after-256-kib-so-a-later-tool-command-runs-on-the-wrong-host.org
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: the test idea recorded with
+  the finding, as a unit test in the =mitm.rs= test module (beside
+  =allowlist_populator_inserts_before_release_and_is_idempotent=): pass
+  =tool_commands_from_response= the SSE body of a streamed Anthropic
+  response whose =tool_use= block (=name: "Bash"=) streams
+  =input_json_delta= fragments of ={"command":"touch /tmp/m"}=; it returns
+  an empty list today. The test asserts the specified result,
+  =["touch /tmp/m"]=, and that =AllowlistPopulator= inserts that command
+  into the shared allowlist before forwarding the =content_block_stop=
+  frame that completes the block.
+
+  Control: the same command delivered as a non-streamed Messages body
+  (=content[].type == "tool_use"= with =input.command=) and as an OpenAI
+  chat stream of =delta.tool_calls= fragments is extracted today and must
+  stay extracted. Platform-independent; exact list comparison.

@@ -1,0 +1,45 @@
+#+TITLE: ah cloud watch refreshes a held login only when given --account and no --claude-config-dir
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor cld-live-login (landed on agents as 0abed1535a29)
+  :area: crates/ah-cli/src/cloud/watch.rs (held_watch_login), crates/ah-cli/src/cloud/commands.rs (Ctx::client)
+  :END:
+
+* Observed
+
+  CLD-M6 made =ah cloud watch= materialize an account's held full login
+  before each pass (=held_watch_login=, =held_pass_client=), so a long watch
+  never outlives its access token. It does so only when the watch is given
+  =--account <label>= and no =--claude-config-dir=, and the credential
+  registry holds a Claude account of that name. Any other watch reads the
+  login it is given once and never refreshes it, and it ends at
+  =login_expired= when that access token expires (about 8 hours after it
+  was minted or materialized). That includes a watch with
+  =CLAUDE_CONFIG_DIR= pointing at the account's dir, the way cloud-drain runs
+  it on m1-mini.
+
+  The read commands (=list=, =status=, =log=, =send=, =approve=) never
+  materialize a held login. They use whatever the config dir holds, which a
+  preflight, launch or watch pass last refreshed.
+
+* Expected
+
+  Claude-Code-Web.md § "Held logins behind =AccountLogins=": every =ah cloud=
+  command that reads or acts on an account's sessions should work from the
+  account's held login, refreshed as needed, whenever the account's dir is
+  one Agent Harbor manages. CLD-M12's all-accounts watcher should
+  materialize per account per pass. Until then, the watch needs
+  =--account= and no explicit config dir to refresh.
+
+* Notes
+
+  - Spec: Claude-Code-Web.md § "Design: live full login, canary and held
+    logins (CLD-M6)", paragraph "=ah cloud watch=".
+  - Related milestone: CLD-M12 (=watch_all_accounts_rematerializes_each_pass=
+    in the scoping report).
+  - A fix could resolve a =--claude-config-dir= (or =CLAUDE_CONFIG_DIR=) back
+    to a configured account label (=cloud.accounts.<label>.claude-config-dir=
+    or =<state dir>/cloud-accounts/<label>=) and treat it as =--account=.

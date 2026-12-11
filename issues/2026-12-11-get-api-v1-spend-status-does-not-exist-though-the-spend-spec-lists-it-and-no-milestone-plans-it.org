@@ -1,0 +1,74 @@
+#+TITLE: =GET /api/v1/spend/status= does not exist, though the spend spec lists it and no milestone plans it
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/server.rs (the /spend/* routes); crates/ah-rest-server/src/spend_dispatch.rs (status_rows, task_budget_report)
+  :spec: =specs/Spend-Circuit-Breakers.md= "REST Endpoints (=crates/ah-rest-server=)"
+  :severity: medium
+  :kind: gap
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  The server routes one spend path, =/spend/policies= (=GET= and =PUT=),
+  at =crates/ah-rest-server/src/server.rs:1808-1811@56b0a9b1b7=. No route,
+  handler or client names =/spend/status=: a search of =crates/= and
+  =apps/= at 56b0a9b1b7 finds none.
+
+  The rows the spec describes exist only inside the per-task SDK budget
+  report. =spend_dispatch::status_rows= and =task_budget_report=
+  (=crates/ah-rest-server/src/spend_dispatch.rs:1428= and =:1490@56b0a9b1b7=)
+  build =scope=, =window=, =unit=, =limit=, =spent=, =reserved=,
+  =usedPercent= and =status= rows, but only for one campaign, and only
+  through =GET /api/v1/tasks/{id}/budget= (=handlers::sdk::read_budget=,
+  =crates/ah-rest-server/src/handlers/sdk.rs:822@56b0a9b1b7=), which needs an
+  SDK token of that task (=ensure_sdk_task=, line 828). An operator cannot
+  read the live utilization of the organization, a department or a role, and
+  cannot filter by session.
+
+* Expected
+  =specs/Spend-Circuit-Breakers.md:2434@56b0a9b1b7= (§ "REST Endpoints"):
+  "=GET /api/v1/spend/status= | Returns live utilization (=spent=,
+  =reserved=, =limit=, =usedPercent=, =status: "ok" | "warning" |
+  "tripped"=) filterable by =department=, =role=, =campaignId=, or
+  =sessionId=."
+
+  The row carries no "planned" marker. The status block (lines 12-22) marks
+  M1-M4 done, and the M1 status note (lines 2415-2428) covers only the
+  policy routes. No deliverable in
+  =milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org= (M1-M12)
+  builds the route.
+
+  Another spec depends on it:
+  =specs/OpenTelemetry-Observability-Export.md:507-509@56b0a9b1b7= says the
+  =ah.spend.budget.utilization= gauge has "one point per row of
+  =GET /api/v1/spend/status=".
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading at 56b0a9b1b7; nothing was run.
+  - =git grep -n "spend/status" 56b0a9b1b7 -- crates apps= finds nothing.
+
+* Related
+  - =issues/2026-11-30-the-otel-budget-utilization-gauge-is-listed-but-nothing-produces-it.org=
+    (open): the gauge that would read this route. Its "Suggested direction"
+    assumes the route exists ("the rows =spend_dispatch.rs= already builds
+    for =/spend/status="); it does not record that the route is missing.
+  - Searched =issues/= (live and deleted since 2026-09-01) for
+    =spend/status=, =spend-status= and =spend status=; the milestones file;
+    the audit claim ledger. No other record.
+
+* Confirmation
+  Not yet confirmed. Test idea, in the =crates/ah-rest-server= test suite:
+  start the test REST server with an org =[spend] daily_usd = 10=, record a
+  $4 turn in the ledger, and call =GET /api/v1/spend/status?department=<slug>=.
+  Expected =200= with an =org= =daily= =usd= row (=limit 10=, =spent 4=,
+  =usedPercent 40=, =status "ok"=). Actual: =404=. Control: in the same
+  server state, =GET /api/v1/spend/policies= returns =200=, and
+  =GET /api/v1/tasks/{id}/budget= with the task's SDK token returns budget
+  rows built by =task_budget_report=, so the 404 is the missing route and not
+  a broken fixture or ledger.

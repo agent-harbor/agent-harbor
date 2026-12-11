@@ -1,0 +1,66 @@
+#+TITLE: =ah task create= leaves the new branch checked out when it exits 10 or rejects =--devshell=, and exits 10 for the push only after launching the agent
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/task.rs= (=TaskCreateArgs::run=, =handle_new_branch_creation=, =handle_push_with_delivery=, =cleanup_branch=)
+  :spec: =specs/CLI/task.md= § "4.1 ah task", Error Handling and Cleanup line 905, Push line 897, Non-Interactive Mode lines 932-935 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The branch is created by =handle_new_branch_creation= (=repo.start_branch=,
+  i.e. =git checkout -b=) at =crates/ah-cli/src/task.rs:1829@0abed1535a=.
+  =cleanup_branch= runs only when the =task_result= future returns =Err=
+  (=:2338-2342=). Three exits bypass it:
+
+  - =--non-interactive= without a prompt: =tracing::error!= then
+    =std::process::exit(10)= inside =task_result= (=:1852-1857=).
+  - Non-interactive push without =--push-to-remote=/=--yes=:
+    =std::process::exit(10)= in =handle_push_with_delivery= (=:3573-3577=,
+    =:3592-3596=). This runs after the task record was created and the
+    agent launched (=:2319-2326=; on the REST route after
+    =launch_task_via_rest=, =:2085=, push at =:2093=), so the caller gets exit 10 for a task
+    that is running, plus the metadata commit and branch left in place.
+  - =--devshell= validation (=flake.nix= missing or shell unknown) runs in
+    =handle_new_branch_creation= after =start_branch= (=:3247-3270=) and
+    before =task_result=, so its =Err= skips the cleanup too.
+
+  In each case the user's working copy is left on the new branch.
+
+* Expected
+
+  =specs/CLI/task.md:905@0abed1535a=: "On errors after creating a new branch
+  locally but before successful completion, the CLI MUST switch back to
+  the original branch and delete the newly created branch". Line 897: a
+  missing push decision "MUST abort with a non-interactive error (exit
+  code 10)"; the flowchart (lines 688-693) decides push before execution,
+  so an abort should come before anything runs. Lines 932-935: these
+  non-interactive checks abort.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading of the control flow above.
+
+* Related
+
+  =milestones/R15.status.md:34= ("Ensure branch cleanup on any
+  pre-execution failure").
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - =git switch main; ah task create t3 --non-interactive=: exit 10,
+    =git branch --show-current= prints =t3=.
+  - =ah task create t4 --devshell nope --prompt x= in a repo without
+    =flake.nix=: error, still on =t4=.
+  - =ah task create t5 --prompt x --non-interactive --agent mock= with
+    =origin= configured: a session is created, then exit 10.

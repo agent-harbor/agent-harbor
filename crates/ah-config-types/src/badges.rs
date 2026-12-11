@@ -171,9 +171,10 @@ pub type BadgesLayer = HostSectionLayer<BadgesConfig>;
 pub type ResolvedBadges = ResolvedHostSection<BadgesSettings>;
 
 /// Resolve the daemon's `[badges]` from its configuration's layers (lowest
-/// precedence first): only the system, managed and user files are read
-/// ([`resolve_host_section`]), every other layer's value is listed as
-/// ignored, and a refused value is the error.
+/// precedence first, [`resolve_host_section`]). Both keys are `host` scope
+/// ([`crate::key_scopes`]), so the loader has already removed a value any
+/// layer but the system, managed and user files set; a refused value is the
+/// error.
 pub fn resolve_badges(layers: &[BadgesLayer]) -> Result<ResolvedBadges, SectionKeyError> {
     resolve_host_section(layers)
 }
@@ -181,7 +182,6 @@ pub fn resolve_badges(layers: &[BadgesLayer]) -> Result<ResolvedBadges, SectionK
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy_floor::{ConfigScopeTier, ScopeRef};
 
     fn section(text: &str) -> BadgesConfig {
         toml::from_str(text).expect("a valid section")
@@ -263,68 +263,20 @@ mod tests {
         }
     }
 
+    /// Both keys are `host` scope with no process input, so the loader
+    /// takes them only from the system, managed and user files; the
+    /// loader's refusal is `tests/badges.rs`.
     #[test]
-    fn the_daemon_reads_the_section_only_from_host_files() {
-        let layer = |tag: &str, tier, text: &str| BadgesLayer {
-            scope: ScopeRef::new(tag, tier),
-            section: section(text),
-        };
-        let resolved = resolve_badges(&[
-            layer(
-                "system",
-                ConfigScopeTier::Configured,
-                "merge-detector-interval = \"2m\"",
-            ),
-            layer(
-                "user",
-                ConfigScopeTier::Configured,
-                "merge-detector-lookback = \"30d\"",
-            ),
-            layer(
-                "workspace-file",
-                ConfigScopeTier::Configured,
-                "merge-detector-interval = \"10s\"",
-            ),
-            layer(
-                "repo",
-                ConfigScopeTier::Untrusted,
-                // Out of range, and ignored with its layer rather than
-                // refused: a repository cannot stop the user's detector.
-                "merge-detector-lookback = \"0d\"",
-            ),
-            layer(
-                "environment",
-                ConfigScopeTier::InvokingUser,
-                "merge-detector-interval = \"15s\"",
-            ),
-            layer(
-                "command-line",
-                ConfigScopeTier::InvokingUser,
-                "merge-detector-lookback = \"1d\"",
-            ),
-        ])
-        .expect("valid");
-        assert_eq!(
-            resolved.settings.merge_detector_interval,
-            Some(Duration::from_secs(120))
-        );
-        assert_eq!(
-            resolved.settings.merge_detector_lookback,
-            Some(Duration::from_secs(30 * 86_400))
-        );
-        let ignored: Vec<(&str, &str)> = resolved
-            .ignored
-            .iter()
-            .map(|ignored| (ignored.key, ignored.scope.as_str()))
-            .collect();
-        assert_eq!(
-            ignored,
-            vec![
-                ("badges.merge-detector-interval", "workspace-file"),
-                ("badges.merge-detector-lookback", "repo"),
-                ("badges.merge-detector-interval", "environment"),
-                ("badges.merge-detector-lookback", "command-line"),
-            ]
-        );
+    fn both_keys_are_declared_host_without_process_input() {
+        use crate::key_scopes::{LayerClass, entry_for};
+        let both = section("merge-detector-interval = \"2m\"\nmerge-detector-lookback = \"30d\"");
+        assert_eq!(both.set_keys().len(), 2);
+        for key in both.set_keys() {
+            let entry = entry_for(key);
+            assert!(entry.scope.is_daemon_wide(), "{key}");
+            assert!(entry.admits(LayerClass::Host), "{key}");
+            assert!(!entry.admits(LayerClass::ProcessInput), "{key}");
+            assert!(!entry.admits(LayerClass::WorkspaceOrDatabase), "{key}");
+        }
     }
 }

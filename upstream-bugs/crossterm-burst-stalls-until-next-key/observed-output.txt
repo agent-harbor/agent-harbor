@@ -1,0 +1,29 @@
+== crossterm-0.28.1
+wrote 4096 keys in one write -> counter received 2048
+wrote 1 more key              -> counter received 3072 (all: 4097)
+   FAIL: the rest of the burst waited for the next key
+== crossterm-0.29.0
+wrote 4096 keys in one write -> counter received 2048
+wrote 1 more key              -> counter received 3072 (all: 4097)
+   FAIL: the rest of the burst waited for the next key
+== crossterm-0.29.0-use-dev-tty
+wrote 4096 keys in one write -> counter received 4096
+wrote 1 more key              -> counter received 4097 (all: 4097)
+   PASS
+== pr-1195
+wrote 4096 keys in one write -> counter received 4096
+wrote 1 more key              -> counter received 4097 (all: 4097)
+   PASS
+REPRO_RC=0
+
+# Exact multiples of the 1024-byte buffer (drive.py <binary> N), run by hand
+# 2026-12-09 against: crates.io 0.28.1 and 0.29.0; 0.28.1 with a local patch
+# that reads the tty once more after a read fills the buffer, without
+# checking FIONREAD; and the #1195 head (6dc006c).
+0.28.1             N=1000 -> 1000, then 1001;  N=1024 -> 1024, then 1025
+                   N=2048 -> 1024, then 2048
+0.29.0             N=1000 -> 1000, then 1001;  N=1023 -> 1023, then 1024
+                   N=1024 -> 1024, then 1025;  N=1025 -> 1024, then 1026
+0.28.1 + re-read   N=1000 -> 1000, then 1001;  N=1024 -> 0, then 1025
+                   N=2048 -> 0, then 2049;     N=4096 -> 0, then 4097
+#1195 head         N=1024 -> 1024, then 1025

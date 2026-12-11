@@ -102,6 +102,16 @@
   specification; the WebUI still posts on the message, so the record stays
   until the test below is written.
 
+  2026-12-05 (batch y001 of the spec-review campaign): a third review of
+  the cluster reported the same defect against the text before the
+  amendment. An independent reader at =0d0a59c40a14= found the amended
+  specification in place and the WebUI unchanged: the submit now reaches
+  =respond= through a second component as well,
+  =webui/app/src/components/task-details/FeedbackFormFrame.tsx=
+  (=onSubmit: response => props.onSubmit(response)=), which
+  =FeedbackResponse.tsx= renders with =onSubmit={respond}= in both of its
+  layouts. A test of the commit control must cover that component too.
+
 * Related
 
   - [[file:../specs/Agent-Feedback.md][Agent-Feedback.md]] § "Iframe rendering and the =postMessage= protocol", § "Iframe → parent messages", § "Security and abuse".

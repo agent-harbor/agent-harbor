@@ -109,6 +109,7 @@ fn agent_start(dir: &Path, claude: &Path) -> Child {
         .args([
             "agent",
             "start",
+            "--no-sandbox",
             "--agent",
             "claude",
             "--no-record",

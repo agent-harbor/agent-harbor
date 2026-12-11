@@ -1,0 +1,8 @@
+---
+source: crates/ah-tui/tests/halts_popup.rs
+expression: boxed
+---
+┌ Halts prevented ─────────────────────────────────────────┐
+│ Nothing has been needed yet                              │
+│ Open analytics                                           │
+└──────────────────────────────────────────────────────────┘

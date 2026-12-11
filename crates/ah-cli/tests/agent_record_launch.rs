@@ -43,6 +43,7 @@ fn agent_start(scratch: &Path, agent: &Path, agent_file: &Path) -> std::process:
         .args([
             "agent",
             "start",
+            "--no-sandbox",
             "--agent",
             "claude",
             "--non-interactive",

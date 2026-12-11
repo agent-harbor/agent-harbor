@@ -1389,9 +1389,10 @@ fn e2e_ah_desktop_json_results_carry_the_native_fields_via_guiassert() {
 /// (`{"set": {...}, "unset": [...]}`), holds the lifecycle for
 /// `AH_AGENT_START_WITH_DESKTOP_PROBE_HOLD_MS`, then drops it as the agent's
 /// exit does; no agent is run.
-const AGENT_START: [&str; 8] = [
+const AGENT_START: [&str; 9] = [
     "agent",
     "start",
+    "--no-sandbox",
     "--agent",
     "acp",
     "--non-interactive",
@@ -1782,6 +1783,7 @@ fn e2e_ah_agent_start_with_desktop_real_agent_never_inherits_env_unset() {
     cmd.args([
         "agent",
         "start",
+        "--no-sandbox",
         "--agent",
         "claude",
         "--non-interactive",

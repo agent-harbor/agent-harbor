@@ -291,6 +291,12 @@ impl SessionSeeder {
                                 // billed for it.
                                 debug!("Skipping usage directive in session seeding");
                             }
+
+                            ResponseElement::Hold { .. } => {
+                                // When the mocked PROVIDER delivers the
+                                // response; a seeded session records none.
+                                debug!("Skipping hold directive in session seeding");
+                            }
                         }
                     }
                 }

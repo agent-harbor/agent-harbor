@@ -1,0 +1,61 @@
+#+TITLE: The manager cancel_run tool marks a scheduled run Cancelled but leaves its task running
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-scheduled-tasks-tools/src/lib.rs (ScheduledTaskTools::cancel_run)
+  :spec: =specs/Scheduled-Tasks.md= "Run history"
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =ScheduledTaskTools::cancel_run=
+  (=crates/ah-scheduled-tasks-tools/src/lib.rs:612@421bab188b=) loads the run
+  and, if it is not terminal, only rewrites the row:
+
+  #+begin_example
+          self.store
+              .update_run_state(&self.org_id, run_id, RunState::Cancelled, Some(now), None)
+  #+end_example
+
+  It never touches the run's =target_task_id=. The task keeps running. Once
+  the row is =Cancelled=, nothing else stops the task:
+  - =Runner::track_running_runs= follows only =Running= runs;
+  - the timeout watcher follows only in-flight runs.
+
+  The REST =cancel_scheduled_task_run= does cancel the task first, through
+  =try_cancel_workspace_task=
+  (=crates/ah-rest-server/src/handlers/scheduled_tasks.rs:1423@421bab188b=).
+
+  This is latent today. Nothing registers the tools with a manager agent; see
+  =issues/2026-12-10-no-manager-agent-can-call-the-manager-scheduled-task-tools-because-nothing-registers-them.org=.
+
+* Expected
+  =specs/Scheduled-Tasks.md:708-710@421bab188b= ("Run history"):
+  "=POST /runs/{run_id}/cancel= cancels the underlying task (if still in
+  flight); the run row updates to =Cancelled=". Lines 918-920 say the tools
+  "perform the REST endpoints' operations", and line 933 says
+  =cancel_run= is to "Cancel an in-flight run."
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  =issues/2026-11-08-a-manager-tool-trigger-under-replace-leaves-the-replaced-runs-task-running.org=
+  has the same cause: the tool holds no task-cancel hook. That issue covers
+  only =trigger= under =Replace=.
+
+* Confirmation
+  Not yet confirmed. A test in =crates/ah-scheduled-tasks-tools=: fire a
+  =task= target, wait for the
+  run to be =Running= with a =target_task_id=, then call
+  =ScheduledTaskTools::cancel_run=. Expected: the downstream task's sessions
+  are cancelled. Actual: the run row says =Cancelled= while the task's
+  session goes on running. Control: the REST =POST /runs/{run_id}/cancel= on
+  the same kind of run cancels the task today.

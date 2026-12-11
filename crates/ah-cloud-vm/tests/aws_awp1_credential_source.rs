@@ -165,11 +165,10 @@ impl World {
     /// `credential_table` as its `credential` table (`Null`: no table).
     fn config(&self, credential_table: &serde_json::Value) -> AwsEc2Config {
         AwsEc2Config {
-            endpoint_override: Some(self.ec2.url().to_string()),
             credential: AwsCredentialConfig::from_config_table(credential_table)
                 .expect("the table parses"),
             session: Some(AwsSessionContext::new("run-awp1-source", "sess-awp1-source").unwrap()),
-            ..AwsEc2Config::default()
+            ..self.ec2.config()
         }
     }
 

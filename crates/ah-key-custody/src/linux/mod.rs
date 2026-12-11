@@ -10,14 +10,20 @@
 //! * [`process`]: what `/proc` says about a peer, bound to its pidfd.
 //! * [`sys`]: the system calls those rest on.
 //! * [`secret_service`]: the Secret Service client the negative control runs.
+//! * `tpm_decision` (the `tpm` feature): the TPM 2.0 backend of the decision
+//!   service ([`crate::decision`], APR-AREQ14).
 //!
 //! (A user-namespace uid-split measurement is not written yet.)
 
 pub mod broker;
+pub mod daemon;
+pub mod decision_client;
 pub mod policy;
 pub mod process;
 pub mod secret_service;
 pub mod sys;
+#[cfg(tpm_backend)]
+pub mod tpm_decision;
 
 pub use broker::{Broker, BrokerError, Client, Outcome};
 pub use policy::{PeerPolicy, PinnedExecutables, PolicyError};

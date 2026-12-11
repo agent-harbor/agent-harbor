@@ -1,0 +1,48 @@
+#+TITLE: The scoped pre-commit clippy hook gives false dead_code positives on Windows
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor @ sds3-win-keying (base 654e18217b; SDS3 Windows driver, eli-pc, 2026-12-01)
+  :area: .pre-commit-config.yaml's `clippy` hook; scripts/hooks/clippy-scope.py
+  :END:
+
+* Observed
+
+  Committing the Windows =daemon.sqlite= keying switch (an =ah-local-db=
+  change) on eli-pc, the pre-commit =clippy= hook narrowed its scope to the
+  packages the change reaches (=cargo clippy --locked $SCOPE --tests
+  --all-targets --all-features --no-deps -- -D warnings=, =$SCOPE= a =-p=
+  list from =scripts/hooks/clippy-scope.py=; 97 of the workspace's 311
+  members). It reported 21 =dead_code= findings in =ah-cli=
+  (=agent/monitor.rs=, =branch_interpose.rs=,
+  =credentials/device_enrollment.rs=, =daemon/status.rs=) and refused the
+  commit.
+
+  None of them reproduces under whole-workspace clippy on the same host and
+  toolchain: the whole-workspace log (=whole-workspace-lint.log=, kept
+  beside the driver's exported patches) was searched for every flagged
+  symbol and file, with no match. The previous SDS3 Windows driver recorded
+  the same shape of false positive on 2026-11-27, for a different commit.
+
+  =AH_ALLOW_FULL_PACKAGE_BUILD=1= does not change this hook: its
+  =args: [scoped]= is a literal with no environment branch, which the driver
+  confirmed by reading =.pre-commit-config.yaml= and by running the hook
+  with and without the variable.
+
+* Expected
+
+  The scoped hook reports only findings that whole-workspace clippy also
+  reports, so a commit on Windows is not refused for code that is not dead
+  in the build that ships.
+
+* Notes
+
+  - Because of this, the =sds3-win-keying= series could not be committed on
+    eli-pc; it was exported as patches and landed from Linux
+    (sds3-land@fsa-mgr, 2026-12-06). =ah-cli= was deliberately left
+    unchanged: fsa-mgr confirmed the findings are false positives.
+  - Patch 12 of the =sds3-win-keying= series was meant to file this issue
+    but did not contain it.
+  - Related: =issues/2026-12-01-the-windows-build-is-not-linted-in-ci-so-clippy-regressions-pile-up-unseen.org=.

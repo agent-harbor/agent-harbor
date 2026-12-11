@@ -48,15 +48,7 @@ Codex CLI can be started with a specific task prompt in several ways:
 
 To bypass Codex CLI's initial setup and authentication prompts for automated testing and programmatic integration:
 
-1. **Create `.config/codex/config.toml` file** in HOME directory:
-
-   ```toml
-   [user]
-   id = "test-user-id"
-
-   [api]
-   # API configuration will be overridden by environment variables
-   ```
+1. **Configuration lives in `$CODEX_HOME`** (default `~/.codex/`): `config.toml` and `auth.json`. There is no `~/.config/codex/`. Source: <https://learn.chatgpt.com/docs/config-file/config-reference>, checked 2026-12-04. Agent Harbor's onboarding recipe is in [Codex.md § How to skip the initial onboarding screens](Codex.md#how-to-skip-the-initial-onboarding-screens-on-first-launch-of-the-agent).
 
 2. **Set environment variables** for API access:
 
@@ -65,11 +57,10 @@ To bypass Codex CLI's initial setup and authentication prompts for automated tes
    export OPENAI_BASE_URL="https://api.openai.com/v1"  # or custom server
    ```
 
-3. **For custom HOME directory** (useful for isolated testing):
+3. **For an isolated home** (useful for testing), point `CODEX_HOME` at a directory you own:
 
    ```bash
-   export HOME=/path/to/custom/home
-   # Create .config/codex/config.toml as above
+   export CODEX_HOME=/path/to/custom/home/.codex
    codex exec "Your prompt here"
    ```
 
@@ -96,46 +87,21 @@ There is no evidence of an official checkpointing feature in the Codex CLI that 
 
 ### Session continuation (conversation resume)
 
-No built‑in persistent conversational sessions are documented. Each CLI invocation is independent.
+Codex persists sessions and resumes them (`codex resume`, `codex exec resume`); see [Codex.md § Session continuation](Codex.md#session-continuation-conversation-resume).
 
 ### Where are chat sessions stored?
 
-N/A — no persistent session format is documented.
+`$CODEX_HOME/sessions/` (rollout JSONL); see [Codex.md § Where are chat sessions stored?](Codex.md#where-are-chat-sessions-stored).
 
 ### How is the use of MCP servers configured?
 
-OpenAI Codex CLI has experimental MCP server support:
-
-**Command-line options:**
-
-- No specific MCP configuration command-line options documented (experimental feature)
-
-**MCP management commands:**
-
-- `codex mcp`: Experimental command to run Codex as an MCP server
-- Configuration overrides via `-c, --config` options can be applied to MCP mode
-
-**Configuration files:**
-
-- `~/.codex/config.toml`: Main configuration file that may include MCP-related settings
-- No specific MCP configuration file format documented
-
-**Environment variables:**
-
-- No specific MCP-related environment variables documented in help screens
-
-Note: MCP support is marked as experimental in Codex CLI.
+Codex is an MCP client: `[mcp_servers.<id>]` tables in `$CODEX_HOME/config.toml`, managed with `codex mcp`. Source: <https://learn.chatgpt.com/docs/config-file/config-reference>, checked 2026-12-04. The format and Agent Harbor's mapping are in [Codex.md § How to run the agent with a set of MCP servers?](Codex.md#how-to-run-the-agent-with-a-set-of-mcp-servers).
 
 ### Support for custom hooks
 
-For Agent Time Travel feature (commands executed after every agent step), OpenAI Codex CLI does not appear to have built-in support for custom step-level hooks. However, it does support broader customization through:
+Codex has lifecycle hooks in the Claude Code shape (`PreToolUse`, `PermissionRequest`, `PostToolUse`, `Pre/PostCompact`, `UserPromptSubmit`, `SubagentStart/Stop`, `Stop`, `Pre/PostModelRequest`, `Interrupt`, `SessionStart/End`), configured in `hooks.json` files or `[hooks]` in a config layer, each trusted by hash before it runs; the legacy per-turn `notify` command also remains. Source: <https://learn.chatgpt.com/docs/hooks>, checked 2026-12-04. Locations, trust and Agent Harbor's use are in [Codex.md § Support for custom hooks](Codex.md#support-for-custom-hooks).
 
-1. **Configuration profiles**: `-p, --profile` to use predefined configuration profiles from `~/.codex/config.toml`
-2. **Runtime configuration overrides**: `-c, --config` to override configuration values at runtime
-   - Examples: `-c model="o3"`, `-c 'sandbox_permissions=["disk-full-read-access"]'`
-3. **Experimental MCP support**: `codex mcp` for running as an MCP server
-
-Note: While configuration profiles and MCP support exist, there is no documented support for automatic execution of custom commands after every agent step as required for the Agent Time Travel feature.
+Profiles are files: `-p, --profile <name>` layers `$CODEX_HOME/<name>.config.toml`; `[profiles.<name>]` tables are not read since Codex 0.134. Runtime overrides use `-c, --config key=value`.
 
 ### Credentials
 
@@ -150,8 +116,9 @@ Codex CLI uses OpenAI authentication with the following precise storage location
 
 **Configuration files:**
 
-- **Main config file**: `~/.codex/config.toml` - Contains API keys, authentication tokens, default model settings, sandbox permissions, and configuration profiles
-- Configuration stored in TOML format with support for profiles and overrides
+- **Main config file**: `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`) - default model settings, sandbox and approval settings, MCP servers, hooks
+- **Credentials**: `$CODEX_HOME/auth.json`
+- **Profiles**: separate `$CODEX_HOME/<name>.config.toml` files selected with `--profile`
 
 **Environment variables:**
 
@@ -272,9 +239,7 @@ ah agent start --agent codex --model gpt-5
 
 ### Skill Files
 
-Codex discovers skill files from `.codex/skills/<skill-name>/SKILL.md` in the project directory or `~/.codex/skills/` in the user's home. Skill files use YAML frontmatter with `name` and `description` fields, matching the same format as Claude Code.
-
-Agent Harbor's `supports_skills()` returns `true` for Codex. When `--use-desktop-skill` is set, the desktop automation skill is written to `.codex/skills/desktop-automation/SKILL.md`.
+Documented locations: repo `.agents/skills/` (cwd up to the project root), user `$HOME/.agents/skills/`, admin `/etc/codex/skills/`. Source: <https://learn.chatgpt.com/docs/build-skills>, checked 2026-12-04. Codex also still reads the deprecated `$CODEX_HOME/skills/`, which is where Agent Harbor's launcher writes skills (`supports_skills()` is `true`); the Extensions translator uses `.agents/skills/`. Details and the reason are in [Codex.md § Skill Files](Codex.md#skill-files).
 
 ### Known Issues
 

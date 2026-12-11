@@ -43,7 +43,12 @@ export type RespondResult = VoiceRingRespondResult;
 
 /** The microphone, when asked for on Answer. */
 export type MicrophoneResult =
-  | { granted: true; release: () => void }
+  | {
+      granted: true;
+      release: () => void;
+      /** The stream, which the call captures from (absent in stand-ins). */
+      stream?: MediaStream;
+    }
   | { granted: false; reason: 'denied' | 'unavailable' };
 
 export interface CallsServices {
@@ -82,6 +87,8 @@ export interface AnsweredCall {
   callId: string;
   /** The microphone granted for the call; the call releases it. */
   releaseMicrophone: () => void;
+  /** Its stream, which the call captures from, so it is opened once. */
+  microphone?: MediaStream;
 }
 
 /** Whether a shown ring still rings: no notice, or one that leaves it ringing
@@ -127,6 +134,12 @@ export interface RingsVM {
 export interface RingsVMOptions {
   /** Called with the call an answer from this surface opened. */
   onAnswered?: (call: AnsweredCall) => void;
+  /**
+   * Called with a call Show on… sent to this surface (WCALL-AREQ9): the
+   * shell opens it as the companion display. A call shown on another surface
+   * is not this tab's.
+   */
+  onDisplay?: (call: { callId: string; title: string }) => void;
   /** The current time; tests fix it. */
   now?: () => Date;
 }
@@ -164,6 +177,12 @@ export function createRingsVM(services: CallsServices, options: RingsVMOptions =
             a.ring.ringEndsAt.localeCompare(b.ring.ringEndsAt),
           ),
         );
+      }
+      return;
+    }
+    if (frame.event === 'display') {
+      if (frame.surface === services.surface.id) {
+        options.onDisplay?.({ callId: frame.callId, title: frame.title });
       }
       return;
     }
@@ -247,6 +266,7 @@ export function createRingsVM(services: CallsServices, options: RingsVMOptions =
           ring: item.ring,
           callId: result.callId,
           releaseMicrophone: microphone.release,
+          ...(microphone.stream ? { microphone: microphone.stream } : {}),
         });
         return;
       }

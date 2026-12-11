@@ -31,11 +31,14 @@ import {
   type CallActivation,
   type CallActivationMode,
 } from '../../lib/voice/calls/activation';
+import { isBackKey, moveFocusByArrow } from '~/lib/voice/calls/keys';
+
+import { VerdictCard, orderVerdicts } from './VerdictCard';
 
 /** The microphone as the call panel shows it: always visible (WCALL-AREQ4). */
 export type CallMicrophoneState = 'live' | 'muted' | 'unavailable';
 
-const MICROPHONE_LABEL: Record<CallMicrophoneState, string> = {
+export const MICROPHONE_LABEL: Record<CallMicrophoneState, string> = {
   live: 'Microphone on',
   muted: 'Microphone muted',
   unavailable: 'No microphone',
@@ -148,6 +151,49 @@ function ActivationControls(props: { activation: CallActivation }): JSX.Element 
 }
 
 /** The call panel (WCALL-AREQ4). */
+/** A verdict's words for its state, once it is decided (WCALL-AREQ5). */
+/**
+ * After the call: "Writing the verdict…", then each verdict with Confirm,
+ * Edit and Discard while it waits (specs/WebUI-PRD.md WCALL-AREQ5), in the
+ * card a call's page shows too. Confirm hands the decision to the Manager,
+ * Edit confirms an edited text, Discard keeps the record and relays nothing;
+ * a delegated decision shows as recorded, without Confirm.
+ */
+function VerdictReview(props: { vm: CallVM }): JSX.Element {
+  return (
+    <section class="space-y-2" data-testid="call-verdicts">
+      <h3 class="text-[11px] font-semibold uppercase tracking-wide text-secondary">Verdict</h3>
+      <Show
+        when={props.vm.verdicts().length > 0}
+        fallback={
+          <p class="text-xs text-secondary" aria-live="polite" data-testid="call-verdict-writing">
+            Writing the verdict…
+          </p>
+        }
+      >
+        <For each={orderVerdicts(props.vm.verdicts())}>
+          {verdict => (
+            <VerdictCard
+              verdict={verdict}
+              many={props.vm.verdicts().length > 1}
+              under={3}
+              busy={props.vm.verdictBusy() !== undefined}
+              onAnswer={(n, action, text) => props.vm.answerVerdict(n, action, text)}
+            />
+          )}
+        </For>
+      </Show>
+      <Show when={props.vm.verdictError()}>
+        {message => (
+          <p class="text-xs text-status-error" role="alert" data-testid="call-verdict-error">
+            Could not answer the verdict: {message()}
+          </p>
+        )}
+      </Show>
+    </section>
+  );
+}
+
 export function CallPanel(props: CallPanelProps): JSX.Element {
   const microphone = () => props.microphone ?? 'live';
   return (
@@ -155,6 +201,15 @@ export function CallPanel(props: CallPanelProps): JSX.Element {
       class="flex h-full min-h-0 flex-col gap-3 overflow-y-auto bg-surface-page p-3"
       aria-label={`Call: ${props.vm.title}`}
       data-testid="call-panel"
+      // Back collapses the panel into the call bar; it never hangs up and
+      // never confirms (WCALL-AREQ10).
+      onKeyDown={event => {
+        // The arrows move the focus between the panel's controls.
+        if (moveFocusByArrow(event, event.currentTarget)) return;
+        if (event.defaultPrevented || !isBackKey(event) || !props.onCollapse) return;
+        event.preventDefault();
+        props.onCollapse();
+      }}
     >
       <header class="flex flex-wrap items-center gap-2">
         <div class="min-w-0 flex-1">
@@ -196,6 +251,9 @@ export function CallPanel(props: CallPanelProps): JSX.Element {
             {endedReasonText(reason())}
           </p>
         )}
+      </Show>
+      <Show when={props.vm.endedReason() !== undefined}>
+        <VerdictReview vm={props.vm} />
       </Show>
 
       <Show when={props.brief}>
@@ -344,6 +402,8 @@ export function CallBar(props: CallBarProps): JSX.Element {
       class="flex h-9 items-center gap-3 border-t border-default bg-surface-popup px-3 text-[13px]"
       role="region"
       aria-label={`Call: ${props.vm.title}`}
+      // The arrows move the focus between the bar's controls (WCALL-AREQ10).
+      onKeyDown={event => void moveFocusByArrow(event, event.currentTarget)}
       data-testid="call-bar"
       data-call-live={props.vm.endedReason() === undefined ? '' : undefined}
     >

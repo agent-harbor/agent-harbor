@@ -1,0 +1,87 @@
+#+TITLE: workspace.auto_detect is documented but nothing reads it, so setting it to false changes nothing
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b7b7b366b
+  :area: crates/config-core/src/schema.rs (=SchemaRoot=), crates/ah-core/src/workspace.rs (=detect_workspace=), specs/Workspaces.md
+  :spec: specs/Workspaces.md § Configuration
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  The configuration schema has no =[workspace]= section. =SchemaRoot=
+  (=crates/config-core/src/schema.rs:22@b7b7b366b=) has =workspace-tools=
+  and =codex-workspace= and no =workspace=; the generated
+  =specs/config.schema.expected.json= has no top-level =workspace=
+  property. No code reads an =auto_detect= key:
+
+  #+begin_example
+  $ rg -n 'auto_detect' crates/ah-core/src crates/ah-cli/src crates/config-core/src crates/ah-config-types/src
+  crates/ah-cli/src/health/fs_snapshot.rs:289:    fn auto_detection_reports_every_probed_provider() {
+  crates/ah-cli/src/health/fs_snapshot.rs:448:    fn test_auto_mode_uses_auto_detection() {
+  crates/ah-cli/src/tui.rs:4685:    fn auto_detect_skips_when_no_session_exists() {
+  #+end_example
+
+  (all three hits are unrelated test names).
+
+  =detect_workspace= (=crates/ah-core/src/workspace.rs:203-241=) takes
+  only the working directory and always runs the grouping and single-repo
+  rules after the marker.
+
+  The schema leaves unknown top-level tables open (the loader's own note,
+  =crates/config-core/src/loader.rs:229-230=, on =RETIRED_TABLE=: "The root
+  schema leaves unknown top-level tables open"), so a file that sets
+  =[workspace] auto_detect = false= loads without a warning and the value
+  is ignored.
+
+* Expected
+
+  =specs/Workspaces.md:437-450@b7b7b366b=:
+
+  #+begin_example
+  [workspace]
+  auto_detect = true       # enable auto-detection algorithm (default: true)
+  #+end_example
+
+  "| =workspace.auto_detect= | bool | =true= | Enable workspace auto-detection
+  from CWD. |" and "When =auto_detect= is =false=, AH only recognizes
+  workspaces that have an explicit =.ah-workspace= marker or are specified
+  via =--workspace=."
+
+  The section is not marked planned, and =specs/Configuration.md= does not
+  list the key. Either the key is implemented (a schema entry, a key scope,
+  and detection that skips rules 2 and 3 when it is false), or the
+  Configuration section of Workspaces.md drops it.
+
+* Evidence
+
+  Found by reading code and the generated schema at =b7b7b366b=; nothing
+  was run.
+
+  - =python3 -I -c "import json; print('workspace' in json.load(open('specs/config.schema.expected.json'))['properties'])"=
+    prints =False=.
+  - =grep -n 'auto_detect\|\[workspace\]' specs/Configuration.md
+    specs/configuration-keys-inventory.md= finds nothing.
+  - Inferred from code, not measured.
+
+* Related
+
+  - issues/2026-12-11-workspaces-md-promises-a-workspace-path-flag-on-every-command-that-no-command-set-has.org (the =--workspace= flag the same sentence relies on)
+  - issues/2026-12-11-the-single-repo-fallback-of-workspace-detection-selects-the-home-directory-or-a-top-level-directory-that-is-a-repository.org (detection rules the key would switch off)
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a test in =crates/ah-cli=
+  that writes =[workspace]\nauto_detect = false= to the user configuration,
+  creates a directory holding two Git repositories and no =.ah-workspace=,
+  runs =ah workspace show= there and asserts that no workspace is detected.
+  It fails today: the grouping rule detects the directory. A second
+  assertion: =ah config --explain= names the key; today it is not reported.
+
+  Control: the same directory with an =.ah-workspace= marker is detected with
+  the key set to =false=, today and after the fix.

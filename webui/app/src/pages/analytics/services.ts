@@ -14,7 +14,7 @@ import type { PluginPanelTransport } from '../../components/plugins/LivePluginPa
 
 export type AnalyticsApi = Pick<
   typeof apiClient,
-  'getAnalytics' | 'getPlatformAnalytics' | 'getPromptFeed'
+  'getAnalytics' | 'getPlatformAnalytics' | 'getPromptFeed' | 'getPreventedHaltLeaves'
 >;
 
 export interface AnalyticsServices {

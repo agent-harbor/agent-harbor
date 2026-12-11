@@ -529,7 +529,8 @@ The `phone` group (also owned by this brief) is the installed app on a phone
 `pages-taskdetails--default-i-phone`, `pages-notes--new-note-i-phone` and
 `pages-settings--notifications-i-phone` at `mobile` (390 × 844), and
 `pages-home--new-conversation-pixel`, `pages-taskdetails--default-pixel`,
-`pages-notes--new-note-pixel` and `pages-settings--general-pixel` at `pixel`
+`pages-notes--new-note-pixel`, `pages-notes--list-pixel` and
+`pages-settings--general-pixel` at `pixel`
 (412 × 915), and `pages-taskdetails--phone-keyboard-live-call` (a live call
 with a simulated on-screen keyboard) at `phone360` (360 × 640), dark and
 light. Each story sets the shell's

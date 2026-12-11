@@ -240,6 +240,74 @@ impl ServerNodeStore {
         }
     }
 
+    /// Whether `node_id`'s node lease is live: it has a row whose
+    /// `heartbeat_at` is at most `ttl_secs` behind database time (FHA-M8).
+    pub async fn lease_is_live(&self, node_id: &str, ttl_secs: i64) -> ShardResult<bool> {
+        let live_after = db_now_plus(&self.pool, -ttl_secs.max(0)).await?;
+        let sql = portable(
+            &self.pool,
+            "SELECT 1 AS live FROM server_nodes WHERE node_id = ? AND heartbeat_at >= ?",
+        )
+        .await?;
+        Ok(sqlx::query(&sql)
+            .bind(node_id)
+            .bind(&live_after)
+            .fetch_optional(&self.pool)
+            .await?
+            .is_some())
+    }
+
+    /// The endpoint `node_id` registered, if its node lease is live in
+    /// database time: the internal address its peers forward requests to
+    /// (FHA-M9 G2). `None` for a node that is gone, so nothing is forwarded to
+    /// a replica that cannot answer.
+    pub async fn live_endpoint(&self, node_id: &str, ttl_secs: i64) -> ShardResult<Option<String>> {
+        let live_after = db_now_plus(&self.pool, -ttl_secs.max(0)).await?;
+        let sql = portable(
+            &self.pool,
+            "SELECT endpoint FROM server_nodes WHERE node_id = ? AND heartbeat_at >= ?",
+        )
+        .await?;
+        let row = sqlx::query(&sql)
+            .bind(node_id)
+            .bind(&live_after)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(match row {
+            Some(row) => Some(row.try_get("endpoint")?),
+            None => None,
+        })
+    }
+
+    /// Every other node whose node lease is live in database time, with the
+    /// endpoint it registered, in node order: the peers a replica sends what
+    /// every replica must see (FHA-M9 G2, the `prompt_delivery` fan-out).
+    /// `except` is the asking node itself. A node that registered no endpoint
+    /// cannot be reached and is left out.
+    pub async fn live_peer_endpoints(
+        &self,
+        except: &str,
+        ttl_secs: i64,
+    ) -> ShardResult<Vec<(String, String)>> {
+        let live_after = db_now_plus(&self.pool, -ttl_secs.max(0)).await?;
+        let sql = portable(
+            &self.pool,
+            "SELECT node_id, endpoint FROM server_nodes \
+             WHERE node_id <> ? AND heartbeat_at >= ? ORDER BY node_id",
+        )
+        .await?;
+        let rows = sqlx::query(&sql).bind(except).bind(&live_after).fetch_all(&self.pool).await?;
+        let mut peers = Vec::with_capacity(rows.len());
+        for row in rows {
+            let node: String = row.try_get("node_id")?;
+            let endpoint: String = row.try_get("endpoint")?;
+            if !endpoint.is_empty() {
+                peers.push((node, endpoint));
+            }
+        }
+        Ok(peers)
+    }
+
     /// Refresh this node's `heartbeat_at` (DB time). Idempotent.
     pub async fn heartbeat(&self, node_id: &str) -> ShardResult<()> {
         let now = db_now(&self.pool).await?;

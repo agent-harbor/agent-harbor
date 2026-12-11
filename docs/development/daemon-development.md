@@ -138,7 +138,7 @@ which matched every worktree's daemon; nothing uses it now, and rerunning
 **Not for production:**
 
 - This configuration is intended for **local development only**
-- Do NOT deploy `/etc/sudoers.d/agent-harbor-dev` to production systems
+- Do NOT deploy `/etc/sudoers.d/agent-harbor-dev-<worktree-id>` to production systems
 - Production deployments should use proper service management (launchd, systemd)
 
 ### Troubleshooting
@@ -146,8 +146,8 @@ which matched every worktree's daemon; nothing uses it now, and rerunning
 **"sudo: command not found" or "permission denied"**
 
 - Make sure you ran `just setup-daemon-dev-sudo` first
-- Check that `/etc/sudoers.d/agent-harbor-dev` exists
-- Verify the file has correct permissions: `ls -l /etc/sudoers.d/agent-harbor-dev` (should be `-r--r-----`)
+- Check that `/etc/sudoers.d/agent-harbor-dev-<worktree-id>` exists
+- Verify the file has correct permissions: `ls -l /etc/sudoers.d/agent-harbor-dev-<worktree-id>` (should be `-r--r-----`)
 
 **Daemon fails to start**
 
@@ -159,7 +159,7 @@ which matched every worktree's daemon; nothing uses it now, and rerunning
 
 **Password still being requested**
 
-- Verify sudoers file syntax: `sudo visudo -c -f /etc/sudoers.d/agent-harbor-dev`
+- Verify sudoers file syntax: `sudo visudo -c -f /etc/sudoers.d/agent-harbor-dev-<worktree-id>`
 - Check that the path in this worktree's sudoers file matches its installed copy (`/usr/local/libexec/agent-harbor-dev/<worktree-id>/`)
 - Ensure you're on macOS (these commands are macOS-only)
 

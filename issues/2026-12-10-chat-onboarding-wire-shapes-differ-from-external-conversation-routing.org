@@ -1,0 +1,49 @@
+#+TITLE: Chat onboarding wire shapes differ from External-Conversation-Routing (=org_id= vs =tenant_id=, numeric =expires_at=)
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-rest-server/src/handlers/chat_onboarding.rs, crates/ah-rest-server/src/handlers/chat_rooms.rs
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The spec's =tenant_id= field is =org_id= in code (a =tenant_id= filter
+  is silently ignored); =expires_at= is an i64, not an ISO string;
+  responses carry undocumented fields (=chat_onboarding.rs:50-117, :1094=;
+  =chat_rooms.rs:52-80, :315@3f2dea326c=).
+
+* Expected
+
+  =specs/External-Conversation-Routing.md= REST shapes match the server,
+  or the server refuses unknown filters.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only (the section-8 reviewer's report). Audit item ECR-4 of
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A contract test in =crates/ah-rest-server/tests= against the spec's
+  tables: =POST /api/v1/chat/start-tokens= and
+  =POST /api/v1/chat/room-tokens= with ={"network", "tenant_id", ...}=
+  honour =tenant_id=, and their responses carry =expires_at= as an
+  RFC 3339 string; =GET /api/v1/chat/bindings?tenant_id=<other org>=
+  either filters by it or answers 400. It fails today: =tenant_id= is not
+  read, =expires_at= is a number, and the filter is ignored. If the spec
+  is changed to the server's shapes instead, the record closes with that
+  edit.

@@ -9,7 +9,8 @@
  */
 
 import { useSearchParams } from '@solidjs/router';
-import type { InboxItem, SessionEvent } from '@agent-harbor/rest-client';
+import type { SessionEvent } from '@agent-harbor/rest-client';
+import type { SessionInboxItem } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
 
 import {
   createLiveWorkspaceSidebarServices,
@@ -19,13 +20,14 @@ import { inboxItemPath, useInbox } from '../../contexts/InboxContext';
 import { usePlatform } from '../../contexts/PlatformContext';
 import { apiClient } from '../../lib/api';
 import { createRestSessionSearchServices } from '@agent-harbor/webui-shared/lib/session-search-results';
-import { requestScopeQuery } from '../../lib/inbox-page-path';
+import { followInboxHref, requestScopeQuery } from '../../lib/inbox-page-path';
 import { getAppMenuSections } from '../../lib/nav-registry';
 import { createLiveWorkspaceSwitcherServices } from '../../lib/workspace-switcher-live';
 import { currentRequestScope } from '../../state/live-store';
 import { createLiveTaskChangesApi } from '../task-details/live-services';
 import type { InboxCardServices } from './card-services';
 import type { InboxPageServices } from './services';
+import { sendReply } from './reply';
 
 export function createLiveInboxPageServices(
   navigate: InboxPageServices['navigate'],
@@ -36,7 +38,7 @@ export function createLiveInboxPageServices(
   const [searchParams, setSearchParams] = useSearchParams();
   return {
     readInbox: () => apiClient.getInbox(currentRequestScope()),
-    openItem: item => (inbox ? inbox.open(item) : navigate(inboxItemPath(item))),
+    openItem: item => (inbox ? inbox.open(item) : followInboxHref(inboxItemPath(item), navigate)),
     ...(inbox ? { approveBudget: inbox.approveBudget } : {}),
     changes: createLiveTaskChangesApi(),
     cards: createLiveInboxCardServices(),
@@ -80,7 +82,7 @@ function browserStorage(): InboxPageServices['storage'] | undefined {
 function createLiveInboxCardServices(): InboxCardServices {
   /** The task each read feedback request belongs to, for its answer. */
   const taskOf = new Map<string, string>();
-  const pendingFeedback = async (item: InboxItem) => {
+  const pendingFeedback = async (item: SessionInboxItem) => {
     const sessions = [item.session.id, item.managerDisposition?.forkSessionId].filter(
       (id): id is string => !!id,
     );
@@ -115,9 +117,8 @@ function createLiveInboxCardServices(): InboxCardServices {
         response,
       } as Parameters<typeof apiClient.respondToFeedback>[2]);
     },
-    reply: async (item, text) => {
-      await apiClient.promptSession(item.session.id, text);
-    },
+    reply: (item, text) =>
+      sendReply((id, prompt) => apiClient.promptSession(id, prompt), item.session.id, text),
     approvalRequestsFor: async item =>
       (await apiClient.listApprovalRequests('pending', item.session.id)).items,
     decideApprovalRequest: (requestId, decision) =>

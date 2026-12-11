@@ -1,0 +1,65 @@
+#+TITLE: The =--acp= option lists five ACP agents and omits MiniMax Code, which the code and the same spec's permission table treat as ACP-capable
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-domain-types/src/agent.rs= (=AgentSoftware::supports_acp=), =crates/ah-cli/src/common_agent_flags.rs= (=empty_start_refusal=)
+  :spec: =specs/CLI/direct-launchers.md= §20 COMMON OPTIONS =--acp=; § "Permission posture"
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =AgentSoftware::supports_acp= (crates/ah-domain-types/src/agent.rs:559-572@0abed1535a)
+  answers true for =Codex | Claude | Opencode | Goose | Grok | MiniMaxCode=
+  (plus the cloud variants). The =--acp= refusal agrees:
+
+  #+begin_src rust
+  "--acp is not supported for {}. Agents with ACP support: Codex, Claude, Opencode, Goose, Grok, MiniMax Code",
+  #+end_src
+
+  (crates/ah-cli/src/common_agent_flags.rs:1099@0abed1535a,
+  =CommonAgentFlags::into_agent_start_args=). The empty-start refusal for an
+  agent without ACP, in the same file, still lists only five:
+  "choose an agent with ACP support (codex, claude, opencode, goose, grok)"
+  (common_agent_flags.rs:1618-1622@0abed1535a, =empty_start_refusal=).
+
+* Expected
+
+  The spec contradicts itself. specs/CLI/direct-launchers.md:107-109@0abed1535a:
+
+  #+begin_quote
+  --acp                   Launch the ACP (Agent Control Protocol) flavour.
+                           Supported by: Codex, Claude, Opencode, Goose, Grok.
+                           Errors for agents without ACP support.
+  #+end_quote
+
+  while specs/CLI/direct-launchers.md:403@0abed1535a, § "Permission posture",
+  gives =ah minimax-code= a bypass "(TUI, ACP)", and
+  specs/3rd-Party-Agents/MiniMax-Code.md § "ACP" documents =mcode acp=. The
+  option text should list MiniMax Code (and the empty-start message should
+  match the =--acp= one).
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading. =grep -rn 'Supported by: Codex, Claude' specs=
+  finds only direct-launchers.md:108.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah minimax-code --acp= is accepted today (=supports_acp()= is true), which
+  the spec's list says should error. A test that derives the spec's/help's
+  ACP list from =supports_acp()= (or asserts the two refusal messages name the
+  same agents) would catch the drift.
