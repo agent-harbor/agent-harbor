@@ -45,18 +45,19 @@
 
 use ah_cmdtrace_allowlist::{Allowlist, AllowlistEntry};
 use ah_command_trace_proto::{
-    AllowlistInsertResponse, AllowlistMatchConsumeResponse, Request, Response, decode_ssz,
-    encode_ssz,
+    AllowlistInsertResponse, AllowlistMatchConsumeResponse, ExecCheckResponse, HandshakeResponse,
+    Request, Response, decode_ssz, encode_ssz,
 };
-use ah_ipc::{BoxedIpcStream, IpcListener as PlatformListener};
+use ah_ipc::IpcListener as PlatformListener;
 use futures::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use thiserror::Error;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::oneshot;
-use tracing::{debug, error, info};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tracing::{debug, error, info, warn};
 
 // Anti-halting subsystem for hang detection and diagnosis
 pub mod anti_halting;
@@ -84,6 +85,186 @@ pub enum ServerError {
 
     #[error("Server shutdown requested")]
     Shutdown,
+
+    /// A client declared a frame longer than any client sends (see
+    /// [`MAX_FRAME_BYTES`]). The connection is closed without reading the
+    /// body or allocating for it. A frame over the cap that a client could
+    /// have sent is discarded instead, and is not an error.
+    #[error("request frame of {declared} bytes is longer than any client sends ({max} bytes)")]
+    FrameTooLarge {
+        /// The length the client's 4-byte prefix declared.
+        declared: usize,
+        /// The longest frame a client can send.
+        max: usize,
+    },
+
+    /// A frame whose first byte had arrived was not complete within
+    /// [`ServerLimits::frame_read_timeout`].
+    #[error("request frame not complete within {0:?} of its first byte")]
+    FrameTimeout(Duration),
+}
+
+// cspell:ignore bprm argmax
+/// The longest request frame this server buffers: 16 MiB of SSZ body, the
+/// 4-byte length prefix not counted.
+///
+/// The length is the client's to declare, so it is checked against this cap
+/// (and against the session's [`MAX_BUFFERED_FRAME_BYTES`]) **before** a byte
+/// of the body is read or a buffer is allocated for it, and an accepted body
+/// is then read in reads of at most [`FRAME_READ_CHUNK_BYTES`] into a buffer
+/// that grows with what has arrived: never one allocation of the declared
+/// length up front.
+///
+/// Why 16 MiB. The longest request with a legitimate source is a
+/// `CommandStart`, which carries the traced process's argv **and its whole
+/// environment** (`ah-command-trace-shim`'s `send_command_start`; about
+/// 190 KB in a Nix development shell, see the client's
+/// `DEFAULT_SEND_BUFFER_BYTES`), and next to it an `ExecCheck` with the argv.
+/// Both are bounded by what `execve(2)` accepts. Linux refuses an exec whose
+/// argument and environment strings, with their pointers, exceed
+/// `min(RLIMIT_STACK / 4, 3/4 of _STK_LIM)`: 2 MiB at the default 8 MiB
+/// stack and 6 MiB at most (`bprm_stack_limits` in `fs/exec.c`,
+/// <https://github.com/torvalds/linux/blob/master/fs/exec.c>). macOS'
+/// `kern.argmax` is 1 MiB, and a Windows command line is at most 32,767
+/// UTF-16 units. SSZ spends no more per string than the kernel does (a
+/// 4-byte offset against an 8-byte pointer plus a NUL), so the longest
+/// request an exec can produce is a little over 6 MiB. 16 MiB is that with
+/// more than 2x headroom, and is the bound the task-manager wire already uses
+/// for its frames (`ah_core::task_manager_wire::MAX_TASK_MANAGER_FRAME_BYTES`).
+///
+/// The one request no exec limit bounds is a `CommandChunk`: the shim sends
+/// the bytes of one hooked `write(2)` whole, and nothing splits them, so a
+/// single write of more than 16 MiB to a traced stdout or stderr declares a
+/// longer frame. Such a frame is **discarded**, not refused by closing the
+/// connection: its body is read through a fixed-size buffer and dropped
+/// (within [`FRAME_READ_TIMEOUT`]), and the connection stays in step for the
+/// next frame. The shim writes with a plain `write(2)` and does not suppress
+/// `SIGPIPE`, so closing the connection under a writer would kill a traced
+/// program that does not ignore `SIGPIPE`, and would silently end tracing for
+/// that thread; dropping the frame costs that one chunk of trace. Only a
+/// declared length that no client can send, longer than any single
+/// `write(2)` Linux or macOS performs, closes the connection at once (see
+/// [`ServerError::FrameTooLarge`]); `0xFFFF_FFFF` is one.
+pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// Bytes of frame bodies one server buffers at once, across all of its
+/// connections: 64 MiB, four frames of [`MAX_FRAME_BYTES`].
+///
+/// A frame longer than [`FRAME_READ_CHUNK_BYTES`] holds its declared length
+/// of this budget from the moment its length is read until its request has
+/// been decoded; one the budget cannot cover at that moment is discarded like
+/// an oversized frame. Shorter frames (every handshake, exec check, allowlist
+/// op and end, and most starts) never wait on it, so a client holding the
+/// budget cannot stop the others' handshakes or exec checks.
+///
+/// Why a budget at all: the frame cap bounds one frame and the connection cap
+/// bounds the frames at once, but their product, [`MAX_CONNECTIONS`] frames
+/// of 16 MiB, is 16 GiB, which one session's processes could make the server
+/// hold by sending every frame but its last byte. With the budget a session
+/// can pin at most this much plus one read chunk per connection (64 MiB +
+/// 1024 x 64 KiB = 128 MiB), whatever it sends. Frames cross a local socket
+/// in microseconds to milliseconds, so legitimate traffic holds a few frames'
+/// worth of it at any moment: 64 MiB is several hundred concurrent 190 KB
+/// starts.
+pub const MAX_BUFFERED_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
+/// The connections one server serves at once: 1024.
+///
+/// One server serves one socket, and every production caller binds one
+/// socket per agent session (the recorder's `cmdtrace.sock`, the REST
+/// executor's per-session bridge, the in-VM services' per-session socket, the
+/// per-session allowlist service), so this is a **per-session** cap. The REST
+/// executor and the in-VM services host many sessions' servers in one
+/// process; a global cap would let one session's runaway or hostile
+/// processes take every other session's tracing, exec-time veto and
+/// allowlist with it, where a per-session one confines them to their own.
+///
+/// Why 1024. The shim opens one connection per thread that reports an event
+/// and keeps it, idle, for the thread's life (`ah-command-trace-shim`'s
+/// per-thread `CLIENT`); every traced process connects as it loads; a
+/// multithreaded parent opens one more per fork; and each exec check and
+/// allowlist match opens a short-lived one. A `make -j64` or a 64-job cargo
+/// build peaks at a few hundred, and a JVM holds one per thread that writes
+/// output. 1024 is several times that, and still bounds the descriptors and
+/// tasks one session can pin in the serving process.
+///
+/// A connection over the cap is not left waiting (a shim blocked in `connect`
+/// or on its handshake would hang the traced process) and is not simply
+/// closed (the shim's next `write(2)` would raise `SIGPIPE`). It is answered:
+/// its first frame is read and told no (a failed handshake, a denied exec
+/// check, a no-route allowlist match), then it is closed. The thread runs
+/// untraced, and an exec check fails closed.
+pub const MAX_CONNECTIONS: usize = 1024;
+
+/// How long the rest of a frame may take to arrive once its first byte has:
+/// 30 seconds.
+///
+/// Only a started frame is timed. A connection idle **between** frames is the
+/// shim's normal state (a thread that reported its start and is now working,
+/// for as long as it lives), so it is never closed for idleness; the
+/// per-session [`MAX_CONNECTIONS`] is what bounds those. A client that starts
+/// a frame and stalls is what this deadline is for: it bounds how long such a
+/// client can pin what it has sent and its share of the buffer budget. A
+/// whole 16 MiB frame crosses a local socket in milliseconds, and the client
+/// writes each frame as one buffer into a 1 MiB send buffer, so only a sender
+/// stopped in the middle of a frame longer than that can trip it.
+pub const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The most bytes of a frame body read per `read`, and so roughly the most a
+/// body buffer runs ahead of what has arrived (it doubles, never past the
+/// declared length). Frames up to this long do not draw on the buffer budget.
+pub const FRAME_READ_CHUNK_BYTES: usize = 64 * 1024;
+
+/// A declared length above this closes the connection instead of being
+/// discarded: no client sends a longer frame. The longest single `write(2)`
+/// is `0x7fff_f000` bytes on Linux and `INT_MAX` on macOS, and a
+/// `CommandChunk` adds tens of bytes of framing to it.
+const LONGEST_PLAUSIBLE_FRAME_BYTES: usize = (1 << 31) + 4096;
+
+/// Over-cap connections that may be in the middle of their refusal at once;
+/// any beyond this are closed straight after `accept`.
+const MAX_REFUSALS_IN_FLIGHT: usize = 64;
+
+/// How long an over-cap connection may take to send its first frame and be
+/// told no.
+const REFUSAL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long the accept loop waits after a transient `accept` failure (out of
+/// descriptors, a connection aborted before it was accepted) before trying
+/// again.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// The limits a [`CommandTraceServer`] holds its clients to.
+///
+/// Every field has a documented default ([`Default`]); tests and callers
+/// with unusual needs override them with [`CommandTraceServer::with_limits`].
+/// `#[non_exhaustive]`: start from [`ServerLimits::default`] and assign the
+/// fields to change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ServerLimits {
+    /// The longest frame body buffered; see [`MAX_FRAME_BYTES`].
+    pub max_frame_bytes: usize,
+    /// Bytes of frame bodies buffered at once across all connections; see
+    /// [`MAX_BUFFERED_FRAME_BYTES`]. A frame longer than this and than
+    /// [`FRAME_READ_CHUNK_BYTES`] is always discarded.
+    pub max_buffered_bytes: usize,
+    /// Connections served at once; see [`MAX_CONNECTIONS`].
+    pub max_connections: usize,
+    /// How long a started frame may take to complete; see
+    /// [`FRAME_READ_TIMEOUT`].
+    pub frame_read_timeout: Duration,
+}
+
+impl Default for ServerLimits {
+    fn default() -> Self {
+        Self {
+            max_frame_bytes: MAX_FRAME_BYTES,
+            max_buffered_bytes: MAX_BUFFERED_FRAME_BYTES,
+            max_connections: MAX_CONNECTIONS,
+            frame_read_timeout: FRAME_READ_TIMEOUT,
+        }
+    }
 }
 
 /// Handler function type for processing incoming requests
@@ -164,16 +345,32 @@ pub struct CommandTraceServer {
     /// hand and a server that cannot judge it must not let it through.
     /// @spec specs/Agent-Safety-Prompts.md § "Exec-time veto" ("Fail closed")
     exec_policy: Option<SharedExecPolicy>,
+    /// The frame-size, connection and frame-time limits clients are held to.
+    limits: ServerLimits,
 }
 
 impl CommandTraceServer {
-    /// Create a new server that will listen on the given socket path
+    /// Create a new server that will listen on the given socket path, with
+    /// the default [`ServerLimits`].
     pub fn new<P: AsRef<Path>>(socket_path: P) -> Self {
         Self {
             socket_path: socket_path.as_ref().to_path_buf(),
             allowlist: None,
             exec_policy: None,
+            limits: ServerLimits::default(),
         }
+    }
+
+    /// Hold clients to `limits` instead of the defaults. Takes effect for
+    /// the next [`run`](Self::run).
+    pub fn with_limits(mut self, limits: ServerLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// The limits this server holds its clients to.
+    pub fn limits(&self) -> ServerLimits {
+        self.limits
     }
 
     /// Attach a server-owned allowlist so this server answers the allowlist ops
@@ -228,6 +425,27 @@ impl CommandTraceServer {
         #[cfg(windows)]
         info!(path = %self.socket_path.display(), "Command trace server listening");
 
+        let limits = self.limits;
+        // One slot per connection being served, held by its task and so
+        // released however the task ends (returned, failed, or cancelled
+        // with its runtime). `Semaphore::new` panics above MAX_PERMITS.
+        let slots = Arc::new(Semaphore::new(
+            limits.max_connections.min(Semaphore::MAX_PERMITS),
+        ));
+        // The session's buffer budget, in bytes, shared by every connection.
+        let budget = Arc::new(Semaphore::new(
+            limits.max_buffered_bytes.min(Semaphore::MAX_PERMITS),
+        ));
+        // Refusals are bounded too, so a flood of connections over the cap
+        // costs at most this many short-lived tasks; the rest are closed
+        // straight away.
+        let refusals = Arc::new(Semaphore::new(MAX_REFUSALS_IN_FLIGHT));
+        // Whether the last connection was refused, and whether the last
+        // accept failed, so a burst logs one warning rather than one per
+        // connection.
+        let mut refusing = false;
+        let mut accept_failing = false;
+
         loop {
             // Wait for a connection or for shutdown. The shutdown receiver is
             // awaited in the `select!` itself, so an idle server has no timer
@@ -235,62 +453,127 @@ impl CommandTraceServer {
             // replaced woke every idle session's proxy ten times a second).
             // A sent signal and a dropped sender both end the server, as
             // before.
-            let stream = tokio::select! {
+            let accepted = tokio::select! {
                 biased;
                 _ = &mut shutdown => return Ok(()),
-                accepted = listener.accept() => match accepted {
-                    Ok(stream) => stream,
-                    Err(e) => {
-                        error!(error = ?e, "Accept error");
-                        return Err(ServerError::Io(e));
+                accepted = listener.accept() => accepted,
+            };
+            let stream = match accepted {
+                Ok(stream) => {
+                    accept_failing = false;
+                    stream
+                }
+                // Out of descriptors, or a connection that went away before
+                // it was accepted: the listener is fine, so wait and accept
+                // again. Ending here would end tracing, and the exec-time
+                // veto, for the rest of the session.
+                Err(e) if is_transient_accept_error(&e) => {
+                    if !accept_failing {
+                        warn!(error = %e, "Command trace server could not accept a connection; retrying");
+                        accept_failing = true;
                     }
-                },
+                    tokio::select! {
+                        biased;
+                        _ = &mut shutdown => return Ok(()),
+                        () = tokio::time::sleep(ACCEPT_RETRY_DELAY) => {}
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    error!(error = ?e, "Accept error");
+                    return Err(ServerError::Io(e));
+                }
+            };
+            let slot = match Arc::clone(&slots).try_acquire_owned() {
+                Ok(slot) => {
+                    if refusing {
+                        info!(
+                            max_connections = limits.max_connections,
+                            "Command trace server is below its connection limit again"
+                        );
+                        refusing = false;
+                    }
+                    slot
+                }
+                Err(_) => {
+                    if !refusing {
+                        warn!(
+                            max_connections = limits.max_connections,
+                            "Command trace server is at its connection limit; refusing new connections"
+                        );
+                        refusing = true;
+                    }
+                    match Arc::clone(&refusals).try_acquire_owned() {
+                        Ok(permit) => {
+                            tokio::spawn(async move {
+                                refuse_connection(stream, limits.max_connections).await;
+                                drop(permit);
+                            });
+                        }
+                        Err(_) => drop(stream),
+                    }
+                    continue;
+                }
             };
             debug!("Accepted connection");
             let handler = handler.clone();
             let allowlist = self.allowlist.clone();
             let exec_policy = self.exec_policy.clone();
+            let budget = Arc::clone(&budget);
             tokio::spawn(async move {
-                if let Err(e) =
-                    Self::handle_connection(stream, handler, allowlist, exec_policy).await
-                {
-                    error!(error = ?e, "Error handling connection");
+                let result = Self::handle_connection(
+                    stream,
+                    handler,
+                    allowlist,
+                    exec_policy,
+                    limits,
+                    budget,
+                )
+                .await;
+                drop(slot);
+                match result {
+                    Ok(()) => {}
+                    // A client held to a limit is the limit working, not a
+                    // server fault.
+                    Err(e @ (ServerError::FrameTooLarge { .. } | ServerError::FrameTimeout(_))) => {
+                        warn!(error = %e, "Closed a command trace connection");
+                    }
+                    Err(e) => error!(error = ?e, "Error handling connection"),
                 }
             });
         }
     }
 
-    /// Handle a single client connection
-    async fn handle_connection<F, Fut>(
-        mut stream: BoxedIpcStream,
+    /// Handle a single client connection: read frames until the client
+    /// closes it, each held to `limits` and the session's `budget` (see
+    /// [`read_frame`]), and answer them.
+    async fn handle_connection<S, F, Fut>(
+        mut stream: S,
         handler: F,
         allowlist: Option<SharedAllowlist>,
         exec_policy: Option<SharedExecPolicy>,
+        limits: ServerLimits,
+        budget: Arc<Semaphore>,
     ) -> Result<(), ServerError>
     where
+        S: AsyncRead + AsyncWrite + Unpin,
         F: Fn(Request) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Option<Response>> + Send + 'static,
     {
         loop {
-            // Read message length (4 bytes, little endian)
-            let mut len_buf = [0u8; 4];
-            match stream.read_exact(&mut len_buf).await {
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    // Connection closed cleanly
-                    break;
+            let request: Request = match read_frame(&mut stream, &limits, &budget).await? {
+                Frame::Closed => break,
+                Frame::Discarded { declared, why } => {
+                    warn!(declared, reason = why, "Discarded a command trace frame");
+                    continue;
                 }
-                Err(e) => return Err(ServerError::Io(e)),
-            }
-
-            let msg_len = u32::from_le_bytes(len_buf) as usize;
-
-            // Read SSZ message
-            let mut msg_buf = vec![0u8; msg_len];
-            stream.read_exact(&mut msg_buf).await?;
-
-            // Decode the request
-            let request: Request = decode_ssz(&msg_buf).map_err(|_| ServerError::SszDecode)?;
+                // Decoded while the body still holds its share of the
+                // budget; both are released before the request is handled.
+                Frame::Body {
+                    bytes,
+                    budget: _held,
+                } => decode_ssz(&bytes).map_err(|_| ServerError::SszDecode)?,
+            };
 
             // Server-owned allowlist ops (Proxy-Driven-Command-Routing): when an
             // allowlist is attached, answer AllowlistInsert / AllowlistMatchConsume
@@ -298,11 +581,7 @@ impl CommandTraceServer {
             // user handler. Every other request falls through to the handler.
             if let Some(allowlist) = allowlist.as_ref() {
                 if let Some(response) = handle_allowlist_request(allowlist, &request) {
-                    let response_bytes = encode_ssz(&response);
-                    let response_len = (response_bytes.len() as u32).to_le_bytes();
-                    stream.write_all(&response_len).await?;
-                    stream.write_all(&response_bytes).await?;
-                    stream.flush().await?;
+                    write_response(&mut stream, &response).await?;
                     continue;
                 }
             }
@@ -323,29 +602,256 @@ impl CommandTraceServer {
                     )),
                 };
                 if let Some(response) = response {
-                    let response_bytes = encode_ssz(&response);
-                    let response_len = (response_bytes.len() as u32).to_le_bytes();
-                    stream.write_all(&response_len).await?;
-                    stream.write_all(&response_bytes).await?;
-                    stream.flush().await?;
+                    write_response(&mut stream, &response).await?;
                 }
                 continue;
             }
 
             // Call the handler
             if let Some(response) = handler(request).await {
-                // Encode and send the response
-                let response_bytes = encode_ssz(&response);
-                let response_len = (response_bytes.len() as u32).to_le_bytes();
-
-                stream.write_all(&response_len).await?;
-                stream.write_all(&response_bytes).await?;
-                stream.flush().await?;
+                write_response(&mut stream, &response).await?;
             }
         }
 
         Ok(())
     }
+}
+
+/// One frame off the wire, as [`read_frame`] saw it.
+enum Frame {
+    /// The peer closed the connection between frames.
+    Closed,
+    /// A whole frame body. `budget` holds the body's share of the session's
+    /// buffer budget (`None` for a frame within one read chunk) until it is
+    /// dropped.
+    Body {
+        bytes: Vec<u8>,
+        budget: Option<OwnedSemaphorePermit>,
+    },
+    /// A frame the server would not buffer, read through a fixed-size buffer
+    /// and dropped. The connection is still in step for the next frame.
+    Discarded { declared: usize, why: &'static str },
+}
+
+/// Read one frame: a 4-byte little-endian length, then that many bytes of
+/// SSZ body.
+///
+/// The wait for a frame's first byte is untimed (an idle connection is
+/// normal, see [`FRAME_READ_TIMEOUT`]); from that byte on, the rest of the
+/// prefix and the body must arrive within `limits.frame_read_timeout`. The
+/// declared length is judged before any of the body is read:
+///
+/// - longer than any client sends: [`ServerError::FrameTooLarge`], and the
+///   caller closes the connection;
+/// - longer than `limits.max_frame_bytes`, or longer than one read chunk with
+///   no room left in `budget`: [`Frame::Discarded`];
+/// - otherwise the body is read with [`read_body`], growing with what
+///   arrives.
+async fn read_frame<R>(
+    reader: &mut R,
+    limits: &ServerLimits,
+    budget: &Arc<Semaphore>,
+) -> Result<Frame, ServerError>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut prefix = [0u8; 4];
+    let first = reader.read(&mut prefix).await?;
+    if first == 0 {
+        return Ok(Frame::Closed);
+    }
+    let rest = async {
+        reader.read_exact(&mut prefix[first..]).await?;
+        // `usize` is at least 32 bits wherever this builds; saturating keeps
+        // the comparison below honest if it were not.
+        let declared = usize::try_from(u32::from_le_bytes(prefix)).unwrap_or(usize::MAX);
+        if declared > LONGEST_PLAUSIBLE_FRAME_BYTES {
+            return Err(ServerError::FrameTooLarge {
+                declared,
+                max: LONGEST_PLAUSIBLE_FRAME_BYTES,
+            });
+        }
+        if declared > limits.max_frame_bytes {
+            discard(reader, declared).await?;
+            return Ok(Frame::Discarded {
+                declared,
+                why: "longer than the frame limit",
+            });
+        }
+        let held = if declared > FRAME_READ_CHUNK_BYTES {
+            let permit = u32::try_from(declared)
+                .ok()
+                .and_then(|bytes| Arc::clone(budget).try_acquire_many_owned(bytes).ok());
+            if permit.is_none() {
+                discard(reader, declared).await?;
+                return Ok(Frame::Discarded {
+                    declared,
+                    why: "the session's frame buffer budget is spent",
+                });
+            }
+            permit
+        } else {
+            None
+        };
+        let bytes = read_body(reader, declared).await?;
+        Ok(Frame::Body {
+            bytes,
+            budget: held,
+        })
+    };
+    match tokio::time::timeout(limits.frame_read_timeout, rest).await {
+        Ok(frame) => frame,
+        Err(_) => Err(ServerError::FrameTimeout(limits.frame_read_timeout)),
+    }
+}
+
+/// Read exactly `len` bytes, at most [`FRAME_READ_CHUNK_BYTES`] per read,
+/// into a buffer whose capacity doubles with what has arrived and never
+/// passes `len`: a client that declares a long frame and sends little of it
+/// holds little memory.
+async fn read_body<R>(reader: &mut R, len: usize) -> std::io::Result<Vec<u8>>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut body = Vec::new();
+    while body.len() < len {
+        let filled = body.len();
+        let want = (len - filled).min(FRAME_READ_CHUNK_BYTES);
+        if body.capacity() < filled + want {
+            let target = body.capacity().saturating_mul(2).max(filled + want).min(len);
+            body.reserve_exact(target - filled);
+        }
+        body.resize(filled + want, 0);
+        let read = reader.read(&mut body[filled..]).await;
+        let read = match read {
+            Ok(read) => read,
+            Err(e) => return Err(e),
+        };
+        body.truncate(filled + read);
+        if read == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "the connection closed inside a frame",
+            ));
+        }
+    }
+    Ok(body)
+}
+
+/// Read and drop `len` bytes through `tokio::io::copy`'s fixed-size buffer.
+async fn discard<R>(reader: &mut R, len: usize) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+{
+    let wanted = u64::try_from(len).unwrap_or(u64::MAX);
+    let dropped = tokio::io::copy(&mut reader.take(wanted), &mut tokio::io::sink()).await?;
+    if dropped < wanted {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "the connection closed inside a frame",
+        ));
+    }
+    Ok(())
+}
+
+/// Send `response` as one frame: its length as 4 little-endian bytes, then
+/// its SSZ encoding.
+async fn write_response<W>(stream: &mut W, response: &Response) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let bytes = encode_ssz(response);
+    let len = u32::try_from(bytes.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "response longer than a frame can declare",
+        )
+    })?;
+    stream.write_all(&len.to_le_bytes()).await?;
+    stream.write_all(&bytes).await?;
+    stream.flush().await
+}
+
+/// Turn away a connection over the per-session cap without leaving its
+/// client hanging or writing into a closed socket: read its first frame (the
+/// shim's handshake; the one-shot exec-check and allowlist clients send their
+/// request straight away), answer it with the refusal [`refusal_response`]
+/// gives, and close. Bounded by [`REFUSAL_TIMEOUT`] and by the read chunk.
+async fn refuse_connection<S>(mut stream: S, max_connections: usize)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let limits = ServerLimits {
+        max_frame_bytes: FRAME_READ_CHUNK_BYTES,
+        max_buffered_bytes: 0,
+        max_connections,
+        frame_read_timeout: REFUSAL_TIMEOUT,
+    };
+    // No frame this reads is longer than one chunk, so none draws on it.
+    let budget = Arc::new(Semaphore::new(0));
+    let reason = format!(
+        "the command trace server is already serving its limit of {max_connections} connections for this session"
+    );
+    let answer = async {
+        let Ok(Frame::Body { bytes, .. }) = read_frame(&mut stream, &limits, &budget).await else {
+            return;
+        };
+        let Ok(request) = decode_ssz::<Request>(&bytes) else {
+            return;
+        };
+        if let Some(response) = refusal_response(&request, &reason) {
+            let _ = write_response(&mut stream, &response).await;
+        }
+    };
+    let _ = tokio::time::timeout(REFUSAL_TIMEOUT, answer).await;
+}
+
+/// The answer a refused connection's first request gets: "no", in the form
+/// each request's client fails safe on. A failed handshake leaves the thread
+/// untraced; a denied exec check refuses the exec (fail closed, as a server
+/// with no policy does); no route runs the command locally; a notification
+/// gets no answer, as always.
+fn refusal_response(request: &Request, reason: &str) -> Option<Response> {
+    match request {
+        Request::Handshake(_) => Some(Response::Handshake(HandshakeResponse {
+            success: false,
+            error_message: Some(reason.as_bytes().to_vec()),
+        })),
+        Request::ExecCheck(_) => Some(Response::ExecCheck(ExecCheckResponse {
+            allow: false,
+            reason: reason.as_bytes().to_vec(),
+            policy_version: REMOVAL_POLICY_VERSION,
+        })),
+        Request::AllowlistInsert(_) => Some(Response::AllowlistInsert(AllowlistInsertResponse {
+            inserted: false,
+        })),
+        Request::AllowlistMatchConsume(_) => Some(Response::AllowlistMatchConsume(
+            AllowlistMatchConsumeResponse { route: false },
+        )),
+        Request::CommandStart(_)
+        | Request::CommandChunk(_)
+        | Request::CommandEnd(_)
+        | Request::FileWrite(_) => None,
+    }
+}
+
+/// Whether an `accept` failure is about this moment rather than the
+/// listener: the process or the system out of descriptors (`EMFILE`,
+/// `ENFILE`, which are 24 and 23 on Linux, macOS and the BSDs alike), or a
+/// connection aborted or reset before it was accepted.
+fn is_transient_accept_error(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    if matches!(error.raw_os_error(), Some(23 | 24)) {
+        return true;
+    }
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::OutOfMemory
+    )
 }
 
 impl Drop for CommandTraceServer {
@@ -637,6 +1143,116 @@ pub mod test_utils {
             drop(shutdown_tx);
             result
         }
+    }
+}
+
+/// The two decisions the limits make without a socket: which `accept`
+/// failures the server waits out, and what an over-cap connection's first
+/// request is told. The limits themselves are driven over real sockets in
+/// `tests/connection_and_frame_limits.rs` and `tests/frame_allocation.rs`.
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+    use ah_command_trace_proto::{
+        AllowlistInsert, AllowlistMatchConsume, CommandEnd, ExecCheckRequest, HandshakeMessage,
+    };
+    use std::io::{Error, ErrorKind};
+
+    /// Out of descriptors, or a connection gone before it was accepted: the
+    /// listener is fine, so the server waits and accepts again. Anything
+    /// else still ends it, as before.
+    #[test]
+    fn transient_accept_failures_are_waited_out_and_others_end_the_server() {
+        #[cfg(unix)]
+        {
+            assert!(
+                is_transient_accept_error(&Error::from_raw_os_error(24)),
+                "EMFILE"
+            );
+            assert!(
+                is_transient_accept_error(&Error::from_raw_os_error(23)),
+                "ENFILE"
+            );
+        }
+        for kind in [
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionReset,
+            ErrorKind::Interrupted,
+            ErrorKind::OutOfMemory,
+        ] {
+            assert!(is_transient_accept_error(&Error::from(kind)), "{kind:?}");
+        }
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::NotFound,
+            ErrorKind::InvalidInput,
+            ErrorKind::AddrInUse,
+        ] {
+            assert!(!is_transient_accept_error(&Error::from(kind)), "{kind:?}");
+        }
+    }
+
+    /// Each request that expects an answer is told no in its own form, the
+    /// one its client already fails safe on; a notification gets none.
+    #[test]
+    fn a_refused_request_is_answered_no_in_the_form_its_client_fails_safe_on() {
+        let reason = "at the limit";
+        let handshake = Request::Handshake(HandshakeMessage {
+            version: b"1.0".to_vec(),
+            pid: 1,
+            platform: b"linux".to_vec(),
+        });
+        match refusal_response(&handshake, reason) {
+            Some(Response::Handshake(answer)) => {
+                assert!(!answer.success);
+                assert_eq!(answer.error_message.as_deref(), Some(reason.as_bytes()));
+            }
+            other => panic!("expected a failed handshake, got {other:?}"),
+        }
+        let exec_check = Request::ExecCheck(ExecCheckRequest {
+            command_id: 0,
+            pid: 1,
+            ppid: 0,
+            cwd: b"/".to_vec(),
+            executable: b"rm".to_vec(),
+            args: vec![b"rm".to_vec(), b"-rf".to_vec(), b"build".to_vec()],
+            session_id: Vec::new(),
+        });
+        match refusal_response(&exec_check, reason) {
+            Some(Response::ExecCheck(verdict)) => {
+                assert!(!verdict.allow, "a refused exec check must fail closed");
+                assert_eq!(verdict.reason, reason.as_bytes());
+                assert_eq!(verdict.policy_version, REMOVAL_POLICY_VERSION);
+            }
+            other => panic!("expected a denial, got {other:?}"),
+        }
+        let insert = Request::AllowlistInsert(AllowlistInsert {
+            command: b"printf remote-only".to_vec(),
+            cwd: None,
+            tool_use_id: None,
+        });
+        assert!(matches!(
+            refusal_response(&insert, reason),
+            Some(Response::AllowlistInsert(AllowlistInsertResponse {
+                inserted: false
+            }))
+        ));
+        let matched = Request::AllowlistMatchConsume(AllowlistMatchConsume {
+            command: b"printf remote-only".to_vec(),
+        });
+        assert!(matches!(
+            refusal_response(&matched, reason),
+            Some(Response::AllowlistMatchConsume(
+                AllowlistMatchConsumeResponse { route: false }
+            ))
+        ));
+        let end = Request::CommandEnd(CommandEnd {
+            command_id: 0,
+            exit_code: 0,
+            signal: 0,
+            end_time_ns: 0,
+        });
+        assert!(refusal_response(&end, reason).is_none());
     }
 }
 

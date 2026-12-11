@@ -132,6 +132,8 @@ Error type for server operations:
 - `ServerError::Io` - I/O errors (socket binding, read/write failures)
 - `ServerError::SszDecode` - SSZ protocol decoding errors
 - `ServerError::Shutdown` - Server shutdown was requested
+- `ServerError::FrameTooLarge` - a client declared a frame longer than any client sends; its connection is closed unread
+- `ServerError::FrameTimeout` - a started frame did not finish within `ServerLimits::frame_read_timeout`; its connection is closed
 
 ## Protocol
 
@@ -143,8 +145,24 @@ The server uses a length-prefixed SSZ binary protocol:
    - `Handshake` - Initial connection handshake (requires response)
    - `CommandStart` - Process execution started (one-way)
    - `CommandChunk` - stdout/stderr output captured (one-way)
+   - `CommandEnd`, `FileWrite` - process ended, file written (one-way)
+   - `ExecCheck` - exec-time veto for a destructive-class command (requires response)
+   - `AllowlistInsert`, `AllowlistMatchConsume` - server-owned allowlist ops (require responses)
 
 See [`ah-command-trace-proto`](../ah-command-trace-proto) for complete message definitions.
+
+### Limits
+
+The length prefix is the client's to declare, so the server judges it before it reads or allocates any of the body (`ServerLimits`, defaults on the constants in `src/lib.rs`, agent-harbor #640):
+
+| Limit                      | Default | What happens past it                                                                                                                                     |
+| -------------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `MAX_FRAME_BYTES`          | 16 MiB  | The frame is read through a fixed buffer and dropped; the connection stays in step. A length beyond any single `write(2)` closes the connection unread.  |
+| `MAX_BUFFERED_FRAME_BYTES` | 64 MiB  | Per session, for frames over one 64 KiB read: a frame the budget cannot hold is dropped the same way. Shorter frames never wait on it.                   |
+| `MAX_CONNECTIONS`          | 1024    | Per session (one server per session socket): the connection's first request is answered no (failed handshake, denied exec check, no route), then closed. |
+| `FRAME_READ_TIMEOUT`       | 30 s    | From a frame's first byte to its last; the connection is closed. A connection idle between frames is never timed out.                                    |
+
+Bodies are read in reads of at most 64 KiB into a buffer that grows with what arrives, never one allocation of the declared length.
 
 ## Configuration
 
