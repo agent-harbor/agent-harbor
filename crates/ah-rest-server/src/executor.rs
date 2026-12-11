@@ -4952,6 +4952,12 @@ impl TaskExecutor {
             return Ok(());
         }
 
+        // FHA-M8 (G1): the replica that relaunches a session owns it, as the
+        // one that claims a queued session does. (A supervised session thawed
+        // above is this daemon's own already.) Taken before the status
+        // moves, so no replica starting meanwhile sees the session resuming
+        // without an owner and adopts it.
+        self.session_store.take_ownership(session_id).await?;
         self.transition_session_status(session_id, SessionStatus::Resuming, None)
             .await?;
 

@@ -1,0 +1,72 @@
+#+TITLE: SECURITY: AWS session launches leave IMDSv1 on unless require-imdsv2 is configured, but the AWS capability claims the bootstrap UserData is not IMDS-leakable
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a29
+  :area: crates/ah-cloud-vm/src/aws.rs (launch_parameters), crates/ah-cloud-bootstrap/src/platforms.rs (AWS PlatformSpec), infra/packer/aws-session-base.pkr.hcl
+  :kind: divergence
+  :severity: medium
+  :class: security
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =launch_parameters= (=crates/ah-cloud-vm/src/aws.rs:2708@0abed1535a29=) sends =MetadataOptions.HttpTokens=
+  only when =launch.require_imdsv2= is =Some=:
+  #+begin_src rust
+  if let Some(required) = launch.require_imdsv2 {
+      push("MetadataOptions.HttpEndpoint".into(), "enabled".into());
+      push("MetadataOptions.HttpTokens".into(), if required { "required" } else { "optional" }.into());
+  }
+  #+end_src
+  =require-imdsv2= is unset by default (Configuration.md =cloud.aws=), so =RunInstances= carries no metadata
+  option and the instance takes the AMI/account default. The session AMI does not set
+  =imds_support = "v2.0"= (=infra/packer/aws-session-base.pkr.hcl= sets =http_tokens = "required"= only on the
+  *build* instance, lines 256-260, with the comment "as session instances do" — they do not). The launch
+  contract (=aws_launch_contract.rs=) adds no metadata option either.
+  Yet the AWS =PlatformSpec= (=crates/ah-cloud-bootstrap/src/platforms.rs:151-161@0abed1535a29=) advertises
+  =user_data_imds_leakable: false= on the stated premise "IMDSv2 required on the image side".
+  Cloud-VM-Base-Images.md §3.0 says the IMDS firewall is "not yet part of this image", so nothing in the
+  guest blocks IMDS either.
+
+  Severity: security finding; the UserData carrying the enrollment JWT (and the
+  instance role, when one is configured) is reachable by an unauthenticated
+  IMDSv1 GET, i.e. by SSRF from any guest process; the in-image IMDS firewall is
+  not in the AWS image yet.
+
+* Expected
+
+  - =specs/Cloud-VM-Bootstrap-Wire.md:163@0abed1535a29= (§3 table, AWS EC2 row, "Auth on IMDS"):
+    "IMDSv2 token required (set as instance metadata option)".
+  - =specs/Cloud-VM-Adapter-Protocol.md:325-329@0abed1535a29= (§3.2.3 adapter responsibility 3): for
+    "IMDSv1 AWS" set =bootstrap_user_data_imds_leakable: true= so the image firewalls IMDS.
+  Either AWS launches always send =HttpTokens=required= (with =require-imdsv2 = false= as an explicit,
+  logged opt-out), or the AMI is registered with =imds_support = "v2.0"=, or the capability honestly says
+  leakable when IMDSv1 is on.
+
+* Evidence
+
+  Found by reading code at 0abed1535a29; nothing was run. Re-checked unchanged
+  at 3ea0520f0533.
+
+  Read =launch_parameters=, the =AwsLaunchOptions= =require_imdsv2= field (aws.rs:178-180, parsed at 346),
+  the Packer template, =platforms.rs=. =rg 'HttpTokens|imds_support'= finds no other site.
+
+* Related
+
+  specs/Cloud-VM-Bootstrap-Wire.md §3, §6; specs/Cloud-VM-Adapter-Protocol.md §3.2.3, §4.1;
+  specs/Cloud-VM-Adapters.md § Launch parameters; specs/Cloud-VM-Base-Images.md §3.0;
+  milestones/Cloud-VM-Bootstrap-Wire.plan.org BI3 (IMDS guards).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea (fails today): in =crates/ah-cloud-vm/tests/aws_awp2_launch_parameters.rs=, launch with a
+  default =[cloud.aws]= through the recording endpoint and assert the =RunInstances= form contains
+  =MetadataOptions.HttpTokens=required=.
+  Inferred, not measured: the effective IMDS mode of a real launch depends on the account-level default
+  (=ModifyInstanceMetadataDefaults=), which AH neither sets nor checks.

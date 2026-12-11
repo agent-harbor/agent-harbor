@@ -74,6 +74,8 @@
 
 * Confirmation
 
+  Not yet confirmed.
+
   A documentation check: for every backticked path in a Glossary =Code:=
   field, =test -e <path>=. For every backticked =Type::method= or type name,
   =rg -n 'struct <Type>|enum <Type>|trait <Type>|class <Type>|interface <Type>'=

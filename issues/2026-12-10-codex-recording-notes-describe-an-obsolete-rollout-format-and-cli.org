@@ -1,0 +1,48 @@
+#+TITLE: Codex-Recording-Notes.md describes an obsolete rollout format and Codex CLI surface that contradict Codex.md and the session writer
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading in a spec-vs-implementation audit; not measured)
+  :area: specs/3rd-Party-Agents/Codex-Recording-Notes.md; crates/ah-agents/src/codex_session/session_writer.rs (`CodexRolloutLine`, `CodexRolloutItem`, `CodexContentBlock`, `CodexLocalShellCallPayload`)
+  :spec: specs/3rd-Party-Agents/Codex-Recording-Notes.md § Session File Format, § Tools, § Hooks
+  :severity: low -- documentation; a reader building a converter from it would get the format wrong
+  :END:
+
+* Observed
+
+  - `CodexRolloutLine` is `{timestamp, type, payload}` (`#[serde(flatten)] item`),
+    session_writer.rs:118-124@0abed1535a; the items written are `session_meta`,
+    `response_item`, `event_msg` (session_writer.rs:150-168, module doc 20-36@0abed1535a).
+  - Files are `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-<ts>-<uuid>.jsonl`
+    (session_writer.rs:12-16@0abed1535a).
+  - `CodexContentBlock` has only `Text` and `Thinking` (session_writer.rs:317-327@0abed1535a).
+  - `CodexLocalShellCallPayload` is `{call_id, status, action{command: String, cwd}, output}`
+    (session_writer.rs:334-355@0abed1535a), no `exit_code`/`stdout`/`stderr`.
+
+* Expected
+
+  specs/3rd-Party-Agents/Codex-Recording-Notes.md@0abed1535a says:
+  - :12 "Written to `~/.codex/sessions/` or specified via `--output-dir`"; :13 "`<rollout-id>.jsonl`".
+  - :19-25 every line has `id`, `session_id`, `type`, `timestamp`, `content`; :32 a `thinking` entry type.
+  - :30, :48-49 `local_shell_call` has `command` (array), `exit_code`, `stdout`, `stderr`.
+  - :38-41 `CodexContentBlock` has `ToolUse` and `ToolResult`.
+  - :51-55 `--approval-mode suggest|auto-edit|full-auto`.
+  - :69-72 hooks are `--notify`, `--exec-before`/`--exec-after`; "no equivalent of Claude Code's `PreToolUse`".
+
+  specs/3rd-Party-Agents/Codex.md@0abed1535a contradicts these: :329-331 (rollout
+  name `rollout-{timestamp}-{conversationId}.jsonl`, first line `session_meta`),
+  :82-92 and :173 (`PreToolUse` and other lifecycle hooks under `[hooks]`),
+  :151-152 (`notify` is a config key), :200-203 (`approval_policy`, `--sandbox`,
+  `--ask-for-approval`).
+
+* Evidence
+
+  Code reading. Check: `codex --help` (0.165) has no `--approval-mode`,
+  `--output-dir`, `--notify` or `--exec-before`; a rollout written by
+  `CodexSessionWriter` has no `session_id` or `content` keys.
+
+* Related
+
+  - specs/3rd-Party-Agents/Codex.md § What is the format of the persistent chat sessions?

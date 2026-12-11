@@ -1,0 +1,38 @@
+#+TITLE: The Arena content is capped at 1152 px (max-w-6xl) and left-aligned, not ~1560 px and centred
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/pages/arena/ArenaPageView.tsx= (=ArenaPageView=)
+  :spec: =specs/Design-System/WebUI/arena-leaderboard.md= ARENA-5, ARENA-50, ARENA-52, § 2.1 and § 3
+  :severity: medium -- answer measure below 60–75 ch at wide sizes and an off-centre page
+  :END:
+
+* Observed
+
+  webui/app/src/pages/arena/ArenaPageView.tsx:161@0abed1535a: =<div class="max-w-6xl space-y-4">= with no =mx-auto=.
+  At 1600/1920 the content stops at 1152 px from the left gutter, so each pane is ≈ 568 px minus padding, and the
+  right side of the page is empty.
+
+  Related breakpoint: the panes go side by side at Tailwind =md= (=md:grid-cols-2=, line 235: a 768 px viewport),
+  not below 1024 px of content as ARENA-50 asks (arena-leaderboard.md:191-193@0abed1535a: "the panes stack
+  vertically (A then B) below 1024 px of content ... so neither drops under 45 ch").
+
+* Expected
+
+  arena-leaderboard.md:89-90@0abed1535a (ARENA-5): "at 1920 px the panes cap at ~760 px each and centre";
+  arena-leaderboard.md:198-199 (ARENA-52): "Arena content capped at ~1560 px and centred so each pane stays ≤ 75 ch".
+
+* Evidence
+
+  Read of ArenaPageView.tsx. Inferred from code reading; pane widths computed from Tailwind's =max-w-6xl= (72 rem).
+
+* Reproduction / test idea
+
+  Story =pages-arena--battle-complete= at 1920: the content box is centred (equal left/right margins) and each pane ≈ 760 px.
+
+* Related
+
+  The leaderboard table is =max-w-[1200px]= left-aligned (LeaderboardPageView.tsx:134), as its comment intends (ARENA-52 only caps it).

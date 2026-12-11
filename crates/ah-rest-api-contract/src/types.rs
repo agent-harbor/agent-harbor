@@ -3571,6 +3571,13 @@ pub struct SessionActivity {
     /// `legacy-park` (a recorder that predates the state, read from its park).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_source: Option<String>,
+    /// For `waiting_on_operator`, the wait's reason, named as the inbox
+    /// item's `kind` (`blocked_question`, `permission_gate`,
+    /// `login_request`, `login_expired`, `ended_turn`, …;
+    /// `specs/Session-Activity-States.md` § An expired login). Absent for
+    /// any other state, and from servers that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_reason: Option<String>,
     /// When the session entered `state`, in epoch milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_since: Option<u64>,
@@ -3795,6 +3802,10 @@ pub enum InboxItemKind {
     PermissionGate,
     /// The agent waits on a login.
     LoginRequest,
+    /// The agent's own login expired, which ended its turn; the item goes to
+    /// credential rotation (`specs/Session-Activity-States.md` § An expired
+    /// login, NI-AREQ3).
+    LoginExpired,
     /// The agent waits on a person's approval of an irreversible outward
     /// step it prepared (`specs/Interactive-Login-Requests.md` APR-AREQ1).
     ApprovalRequest,
@@ -3902,6 +3913,38 @@ pub struct InboxCallVerdict {
     pub n: u64,
     /// The call's title.
     pub title: String,
+}
+
+/// The credential rotation of an [`InboxItemKind::LoginExpired`] item
+/// (`specs/Session-Activity-States.md` § An expired login): what rotation did
+/// about the session's expired login, and what it leaves to the operator.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxLoginRotation {
+    /// `rotating` while rotation runs; `login_requested` once it could not
+    /// switch the account and raised a login request to renew the login
+    /// ([`InboxLoginRotation::login_request_id`]), whose completion resumes
+    /// the session; `needs_operator` when it could do neither. A rotation
+    /// that switched the account, or whose login request completed, resumes
+    /// the session, whose wait then leaves the inbox.
+    pub outcome: String,
+    /// Why rotation left the item to the operator: `holder_unreachable` (no
+    /// remote proxy of the organization serves the session, such as the
+    /// agent's own login behind this host's local proxy), `no_alternate`,
+    /// `pinned` (the session was launched with a named account), or the
+    /// switch's other failure codes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The login request rotation raised to renew the session's login
+    /// (`GET /api/v1/login-requests/{id}`), for `login_requested`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_request_id: Option<String>,
+    /// What the operator can do besides completing the login request:
+    /// `send_login` (send `/login` to the agent, whose sign-in then waits as
+    /// a `login` prompt).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<String>,
 }
 
 /// The command a [`InboxItemKind::InteractiveCommand`] item was handed over
@@ -4167,6 +4210,14 @@ pub struct InboxItem {
     /// the daemon's own items. The pair (`server`, `id`) identifies an item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
+    /// The base URL of the connected server the item lives on, alongside
+    /// `server`: the catalog entry's `url` with any path prefix, and no
+    /// userinfo, query, fragment or trailing `/`. A client opens an item with
+    /// no `session` under it (an `unreviewed_note` at
+    /// `<serverOrigin>/notes?note=<id>`). Absent for the daemon's own items
+    /// (`specs/REST-Service/API.md` § Inbox; approved 2026-12-10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_origin: Option<String>,
     /// The request the agent parked under, when it named one: the feedback
     /// request an answer to the item resolves (not an LLM request id). A
     /// Manager's scheduler on another server reads it, and so this and the
@@ -4198,6 +4249,10 @@ pub struct InboxItem {
     /// The command of an [`InboxItemKind::InteractiveCommand`] item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<InboxInteractiveCommand>,
+    /// The credential rotation of an [`InboxItemKind::LoginExpired`] item
+    /// (`specs/Session-Activity-States.md` § An expired login).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<InboxLoginRotation>,
     /// The call of a [`InboxItemKind::CallVerdict`] item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<InboxCallVerdict>,
@@ -7064,6 +7119,13 @@ pub enum AwaitingInputKind {
     /// No kind was recorded for this wait.
     #[default]
     Unknown,
+    /// The turn ended because the provider no longer accepts the agent's
+    /// login (`specs/Session-Activity-States.md` § An expired login). The
+    /// wait outlives the agent and goes to credential rotation. Appended
+    /// after every earlier variant (wire rule 3,
+    /// `specs/Session-Events.md` § Wire compatibility of the SSZ union): a
+    /// peer that predates it drops the refinement and keeps the park.
+    LoginExpired,
 }
 
 /// Session-lifecycle event: the session requested input and parked, going

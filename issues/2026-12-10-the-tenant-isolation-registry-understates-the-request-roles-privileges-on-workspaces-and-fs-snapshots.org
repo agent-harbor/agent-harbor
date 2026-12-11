@@ -75,6 +75,8 @@
 
 * Confirmation
 
+  Not yet confirmed.
+
   After a =full-current= migration, query
   =has_table_privilege('ah_request', 'workspaces', 'DELETE')=,
   =has_table_privilege('ah_request', 'workspaces', 'INSERT')=,

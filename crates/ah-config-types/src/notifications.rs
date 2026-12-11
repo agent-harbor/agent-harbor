@@ -81,6 +81,12 @@ pub struct NotificationsConfig {
     /// The most re-arms of one session's monitor (default 200).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monitor_rearm_max: Option<StringOrInteger>,
+
+    /// How long a message to a session idle at its prompt waits for a turn
+    /// to start before the recorder types it (default 10 seconds; ANC-AREQ7,
+    /// "Every channel has an idle backstop").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_backstop: Option<StringOrInteger>,
 }
 
 /// The configuration schema of the root `notifications` key.
@@ -113,6 +119,13 @@ pub const MONITOR_REARM_MIN_INTERVAL_KEY: &str = "notifications.monitor-rearm-mi
 
 /// The dotted key of `monitor-rearm-max`.
 pub const MONITOR_REARM_MAX_KEY: &str = "notifications.monitor-rearm-max";
+
+/// The dotted key of `idle-backstop`.
+pub const IDLE_BACKSTOP_KEY: &str = "notifications.idle-backstop";
+
+/// `idle-backstop`'s default (`specs/Configuration.md` § "`[notifications]`
+/// Section").
+pub const DEFAULT_IDLE_BACKSTOP: Duration = Duration::from_secs(10);
 
 impl NotificationsConfig {
     /// The `[notifications]` section of a resolved configuration document;
@@ -149,6 +162,22 @@ impl FromStr for MonitorRearmMinInterval {
     }
 }
 
+/// An `idle-backstop` value: a duration in the configuration syntax (a bare
+/// number is seconds). `0` is honoured: no grace, the backstop types as soon
+/// as the session is idle at its prompt and its gate is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdleBackstop(pub Duration);
+
+impl FromStr for IdleBackstop {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        parse_config_duration(raw)
+            .map(Self)
+            .map_err(|error| format!("{raw:?} is not a duration: {error}"))
+    }
+}
+
 /// A `monitor-rearm-max` value: a whole number of re-arms, from `0` (re-arm
 /// off for the session) to `u32::MAX`, written as a TOML integer or a string
 /// of digits.
@@ -172,6 +201,31 @@ impl FromStr for MonitorRearmMax {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_idle_backstop_parses_both_spellings_and_zero() {
+        assert_eq!(
+            "10s".parse::<IdleBackstop>(),
+            Ok(IdleBackstop(Duration::from_secs(10)))
+        );
+        assert_eq!(
+            "3".parse::<IdleBackstop>(),
+            Ok(IdleBackstop(Duration::from_secs(3)))
+        );
+        assert_eq!(
+            "0".parse::<IdleBackstop>(),
+            Ok(IdleBackstop(Duration::ZERO))
+        );
+        assert!("soon".parse::<IdleBackstop>().is_err());
+        let section = NotificationsConfig::from_resolved(&json!({"notifications": {
+            "idle-backstop": "1s"
+        }}))
+        .expect("parse");
+        assert_eq!(
+            section.idle_backstop.map(|value| value.as_text()),
+            Some("1s".to_string())
+        );
+    }
 
     #[test]
     fn the_rearm_values_parse_both_spellings_and_zero() {

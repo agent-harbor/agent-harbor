@@ -1,0 +1,54 @@
+#+TITLE: The =daemon.upgrade.*= events and upgrade metrics of Daemon-Hot-Upgrades § Observability are not emitted by any code
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: specs/Daemon-Hot-Upgrades.md, crates/ah-cli/src/daemon, crates/ah-server
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  No code under =crates/= emits =daemon.upgrade.requested=, =committed=,
+  =rolled_back=, =old_generation_exited= or the =upgrade_id= /
+  =old_generation= fields or metrics; the names appear only in
+  =crates/ah-cli/tests/milestone_lint_installed_version_activation_docs.rs:3479-3515@3f2dea326c=,
+  a doc lint pinning the spec wording. Operators get free-form tracing
+  lines and the =.handover= record.
+
+* Expected
+
+  =specs/Daemon-Hot-Upgrades.md:2292-2338@3f2dea326c=: "Daemon upgrades
+  emit operator-visible upgrade events with stable names" (table) and
+  metrics (generation, hand-off duration, last rollback reason), written
+  as current behaviour and not in the status header's planned list. The
+  events that apply to today's signal-based hand-over (requested,
+  committed, rolled_back, old_generation_exited) should exist, or the
+  section should be marked planned with a milestone.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only.
+
+* Related
+
+  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding DHU-1.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Run =ah server activate-installed-version= against a live daemon (an
+  integration test under =crates/ah-cli/tests/= that drives a hand-over),
+  then search =daemon.log= for =daemon.upgrade.requested= and
+  =daemon.upgrade.committed= carrying =upgrade_id= and =old_generation=.
+  Expected: both present (absent today). A forced rollback expects
+  =daemon.upgrade.rolled_back=. Linux and macOS, the platforms with the
+  hand-over. If the resolution is instead to mark the section planned,
+  the record is closed by that edit.

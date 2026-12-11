@@ -1,0 +1,85 @@
+#+TITLE: A Codex launch with MCP servers replaces the whole config.toml of the CODEX_HOME it runs with, including the user's real ~/.codex/config.toml
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading in a spec-vs-implementation audit; not measured)
+  :area: crates/ah-agents/src/codex.rs (`CodexAgent::configure_mcp_servers`, `CodexAgent::prepare_launch`, `host_launch_codex_home`, `prepare_session_codex_home`)
+  :spec: specs/3rd-Party-Agents/Codex.md § How to run the agent with a set of MCP servers?, § Hook trust follows a relocated `CODEX_HOME`
+  :severity: high -- data loss: the user's Codex settings, MCP servers, project trust and hook trust are overwritten on disk
+  :END:
+
+* Observed
+
+  `CodexAgent::configure_mcp_servers` builds a TOML string that holds only
+  the launch's `[mcp_servers.*]` tables and `[features] rmcp_client = true`,
+  then writes it over `config.toml` with no read or merge
+  (crates/ah-agents/src/codex.rs:1594-1703@0abed1535a):
+
+  #+begin_src rust
+  let config_path = codex_config_dir.join("config.toml");
+  ...
+  if let Err(e) = std::fs::write(&config_path, &toml_content) {
+  #+end_src
+
+  `prepare_launch` calls it whenever `config.mcp_servers` is non-empty, with
+  the finalized `codex_home` (codex.rs:2045-2046@0abed1535a). That home is:
+
+  - a host-home launch without `--llm-api`: `host_launch_codex_home`, i.e. the
+    launch's `CODEX_HOME` or `<caller home>/.codex` (codex.rs:659-662@0abed1535a).
+    The write replaces the user's real `~/.codex/config.toml`.
+  - a host-home launch with a stored account: the projection home's `.codex`,
+    whose `config.toml` is a symbolic link to the caller's
+    (`link_host_codex_config`, crates/ah-cli/src/agent/start_host_home_projection.rs:219-231@0abed1535a).
+    `std::fs::write` follows the link and replaces the caller's real file. The
+    doc comment there says "Agent Harbor writes nothing through the links".
+  - an isolated launch with an exported `CODEX_HOME` holding an OAuth login:
+    `prepare_session_codex_home` returns that directory itself
+    (codex.rs:603-607@0abed1535a), so the user's real `$CODEX_HOME/config.toml`
+    is replaced.
+  - an ordinary isolated launch: the session copy of the user's `config.toml`
+    is replaced. `relocated_hook_states` reads `run_home/config.toml` later
+    (codex.rs:2114-2117@0abed1535a, after the write at 2046), so no hook trust
+    is carried and the user's model/profile/project settings are gone for the
+    session.
+
+  MCP servers reach the launch from `--mcp-config`, the `--github`/`--slack`/...
+  convenience flags (crates/ah-cli/src/common_agent_flags.rs:82@0abed1535a) and
+  `--with-desktop` on Linux (crates/ah-cli/src/agent/start.rs:11040-11047@0abed1535a).
+
+* Expected
+
+  specs/3rd-Party-Agents/Codex.md:393@0abed1535a (§ Global vs project-scoped):
+  "Agent Harbor isolates MCP configuration by writing it into the session's
+  `CODEX_HOME`". Codex.md:488@0abed1535a: "Creates a dedicated `.codex`
+  directory in the agent's home directory".
+
+  Codex.md:113@0abed1535a (§ Hook trust follows a relocated `CODEX_HOME`): "All
+  three carry the user's trust with them", and Codex.md:128: "Nothing is
+  written".
+
+  The MCP tables should be merged into the session's own config (or passed as
+  `-c mcp_servers.<name>=…` overrides), never written over a file the user owns
+  or through a link to one.
+
+* Evidence
+
+  Code reading. Reproduction: in a scratch HOME (`_AH_TEST_HOME`) put
+  `.codex/config.toml` with `model = "x"` and a `[hooks.state]` entry, then run
+  `ah codex --home-isolation host --no-sandbox --github "hi"` with a stand-in
+  `codex`. Afterwards `config.toml` holds only `[mcp_servers.github]` and
+  `[features]`; a correct launcher leaves it byte-identical. Unit test idea:
+  `prepare_launch` with `home_dir` = the caller home and one MCP server; assert
+  the pre-existing `config.toml` is unchanged.
+
+  The existing test `test_prepare_launch_with_mcp_servers`
+  (codex.rs:5491@0abed1535a) starts from an empty home, so it does not see this.
+
+* Related
+
+  - issues/2026-10-16-host-home-launches-and-tests-still-write-into-the-users-real-agent-homes.org
+    (same class for Grok and prompt files; does not cover Codex MCP)
+  - issues/2026-10-01-extension-mcp-materialization-overwrites-and-then-deletes-the-workspace-mcp-json.org
+    (fixed; Extensions path, not this launcher path)
+  - specs/Credentials-Management.md § Stored accounts with the host HOME (decision Q109)
