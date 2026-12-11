@@ -233,7 +233,17 @@ _Approved 2026-12-09 by ZK (relayed by agent-upgrades)._
   `notifications.idle-backstop` (default 10 seconds), TUI injection types
   the event once. It types through the same gate as the fallback: only into
   an empty composer, never over the operator's typing. The typed text
-  carries the event's id (ANC-AREQ5's `id` attribute). A monitor that already wrote the event shows it
+  carries the event's id (ANC-AREQ5's `id` attribute). The events queued
+  before that message, which no reader that reaches the agent has passed,
+  are typed with it in the same paste, in order, each with its id: typed
+  alone they would start a turn and end the message's wait, and passed
+  over unread they would be lost. The backstop looks
+  `notifications.idle-backstop-window` events ahead (default 16); a message
+  further back than that is not typed, and the diagnostic (M18) flags it.
+  The paste relies on the agent's composer taking it whole: each agent's
+  measured paste limit, with the versions it was measured on, is recorded in
+  the agent's file under `3rd-Party-Agents/` (approved 2026-12-11 by ZK, notif-routing q16). A
+  monitor that already wrote the event shows it
   again on the agent's next read, with the same id, so the agent can tell it
   is one message. A session with no recorder has no TUI injection and so no
   backstop; the channel diagnostic (M18) lists it as a session whose channel
@@ -329,7 +339,8 @@ says; not typed by the operator]`. Nothing checks it; it is worded as
   Harbor has recorded the message. `delivered` when the session's reader has
   written the event into the agent, or the fallback's submit was verified.
   `processed` when the agent has retrieved the message, or, after the
-  fallback, has started the turn that the prompt began.
+  fallback or the idle backstop typed it, has started the turn that the
+  paste began (approved 2026-12-11 by ZK, notif-routing q16).
 - **Later, once delivery is proven reliable** (not part of this
   requirement's first delivery): a diagnostic lists the sessions with no
   active channel, and a command tells such a session to start
