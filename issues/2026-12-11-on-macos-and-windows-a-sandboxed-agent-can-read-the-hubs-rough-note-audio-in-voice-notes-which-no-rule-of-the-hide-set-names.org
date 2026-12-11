@@ -1,0 +1,72 @@
+#+TITLE: On macOS and Windows a sandboxed agent can read the hub's rough-note audio in =voice-notes/=, which no rule of the hide set names
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ e481375290
+  :area: crates/ah-domain-types/src/agent_harbor_state.rs (=SENSITIVE_STATE_DIR_NAMES=, =agent_harbor_sensitive_paths=); crates/ah-rest-server/src/voice_notes.rs (=default_root=, =NoteStore::put=)
+  :spec: specs/Sensitive-Data-Sources.md § "The sandbox removes every other path"; specs/Voice-Transcription.md § Real-Use Data Collection ("Where it is kept"); specs/Communication-Channels.md § Rough Notes
+  :kind: gap
+  :severity: high
+  :class: security
+  :source: independent review of the #649 fix (the desktop's voice capture folder), 2026-12-11
+  :END:
+
+* Observed
+
+  The hub keeps each rough note it transcribes as =<id>.json= (the redacted
+  transcript) and =<id>.wav= (the audio, which cannot be redacted) in
+  =dirs::data_dir()/agent-harbor/voice-notes/<org>/=
+  (=default_root=, =voice_notes.rs:134-136@e481375290=; =NoteStore::put=,
+  =voice_notes.rs:252-269=), directory 0700 and files 0600. The audio stays
+  until =purge_expired_audio= removes it, 30 days by default
+  (=DEFAULT_RETENTION_DAYS=, =voice_notes.rs:35=). The modes keep other
+  users out, not a sandboxed agent of the hub's own user.
+
+  =dirs::data_dir()= is =$XDG_DATA_HOME= or =~/.local/share= on Linux,
+  =~/Library/Application Support= on macOS and =%APPDATA%= (the
+  =RoamingAppData= known folder) on Windows. Each =agent-harbor= directory
+  there is a state root of =ah_domain_types::agent_harbor_state=
+  (=state_roots=, =agent_harbor_state.rs:514-540=), but:
+
+  - *Linux.* =sandbox-core= hides the root whole
+    (=linux_state_roots_to_hide=), so =voice-notes/= is hidden with it,
+    except for a root =whole_root_hiding_blocker= refuses (the user's home
+    inside it, a launch that grants the root itself), which keeps the
+    entry-by-entry hiding (=fs_policy.rs:165-171=).
+  - *macOS and Windows*, and that Linux fallback: only the entries the
+    module names are hidden. Directories are named by
+    =SENSITIVE_STATE_DIR_NAMES= (=recordings=, =vault=,
+    =connector-proposals=; =agent_harbor_state.rs:386-387=), which does not
+    list =voice-notes=. So the Seatbelt profile and the AgentHarborFS
+    blacklist leave =~/Library/Application Support/agent-harbor/voice-notes/=
+    and =%APPDATA%\agent-harbor\voice-notes\= readable.
+
+  Found while fixing #649, which hides the desktop's =voice-captures/= folder
+  in the user's cache directory. That folder is a different store, and #649
+  does not cover this one. The fix there was limited to =voice-captures/=.
+
+* Expected
+
+  Rough-note audio is a recording of the user's voice, like the desktop's
+  clips, and specs/Voice-Transcription.md keeps it "under the same directory
+  modes and redaction" as the real-use collection. A sandboxed agent should
+  not be able to read it on any platform, whatever the Linux whole-root
+  hiding decides.
+
+* Suggested fix
+
+  Add =voice-notes= to =SENSITIVE_STATE_DIR_NAMES= (or name it beside it
+  with a constant both crates share, as #649 did for =voice-captures=). Then
+  every consumer of the set hides =<state root>/voice-notes= on every
+  platform: =sandbox-core=, the Seatbelt profile, the AgentHarborFS
+  blacklist and the resolved =SandboxSpec=. The spec'd real-use collection
+  directory (=voice-collection/=, on macOS =voice-collection.noindex/=) has
+  no implementation yet. It belongs in the same list when it gets one.
+
+  Tests: per platform, like the #649 ones in =agent_harbor_state.rs=
+  (=linux_hides_the_voice_capture_folder= and its macOS and Windows
+  siblings), red before the change. Have =default_root= derive its
+  directory name from the shared constant, so the writer and the hide set
+  cannot drift apart.
