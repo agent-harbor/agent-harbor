@@ -46,7 +46,7 @@ Claude Code cloud environments split startup into two phases
 
 | Phase                                           | Runs                                                | Sees environment variables | Cached                                                  |
 | ----------------------------------------------- | --------------------------------------------------- | -------------------------- | ------------------------------------------------------- |
-| Setup script (`claude-code-setup`)              | As root, before Claude Code starts                  | No                         | Yes. The filesystem snapshot is reused for about 7 days |
+| Setup script (`claude-code-setup`)              | As root, before Claude Code starts                  | No                         | Yes. The filesystem snapshot is reused for about 2 days |
 | SessionStart hook (`claude-code-session-start`) | After Claude Code starts, on every start and resume | Yes                        | No                                                      |
 
 Because the snapshot is shared by every later session, the setup script must
@@ -72,6 +72,29 @@ steps. The marker is written only after a clean run, so failed steps are
 retried on the next start. The hook writes its full output to
 `/var/lib/agent-harbor/session-start.log` and prints only one status line,
 because SessionStart stdout is added to Claude's context.
+
+## Private artifacts
+
+A setup script has no secret mechanism of its own: it runs before the environment's variables are
+set, and Anthropic's agent proxy attaches network secrets only to requests made after Claude Code
+starts, and never to GitHub. So:
+
+- A read-only credential may be embedded in the setup script itself (operator decisions of
+  2026-12-11). Everyone who uses the environment can read it in the environment's settings, so give
+  each environment its own: a private key of the artifact-reader GitHub App, from which the script
+  mints a one-hour token for the artifact repository alone. It needs no rotation, and revoking it
+  affects only that environment.
+- The key lives only in the environment's **Setup script** field, put there by hand or by Agent
+  Harbor's provisioning: never in a committed file, a repository, a log or a chat.
+- Never print the key or a token, or write either to a file: switch tracing off (`set +x`) around
+  every line that sets or uses them, because setup output is logged and the setup snapshot keeps
+  whatever the script wrote.
+- The `GITLAB_TOKEN` and `BITBUCKET_TOKEN` of step 3 are readable the same way, in the
+  environment's variables, so scope them to the repositories sessions need.
+- Attach the artifact repository to the environment as well; the session's GitHub proxy serves the
+  GitHub API only for attached repositories.
+- How the artifacts are created, where they are uploaded and how setup scripts reach them on every
+  cloud service is in [Cloud-Private-Artifact-Fetch.md](../specs/Cloud-Private-Artifact-Fetch.md).
 
 ## Fallback: registering the hook in the repository
 

@@ -2214,6 +2214,18 @@ rather than on the host's own Manager model. `ah manager tui --print-seed` shows
 it (`model`). With `manager.model` unset, no process names a model and each runs
 the agent's default.
 
+**When the model is refused.** Claude Code substitutes an allowed model when the one it was
+given is refused. It checks the model alone, whether `--model` or its settings named it, and
+the conversation does not say so. The Manager keeps that behaviour by default. With
+`manager.model-fallback = false` in the workspace, the launcher adds
+`CLAUDE_CODE_NO_MODEL_FALLBACK=1` to the environment S and every fork share (the launch
+configuration's `env`), so S, the operator's fork and every event fork fail the turn rather
+than change model. `ah manager tui --print-seed` shows the setting (`modelFallback`). The
+daemon's own Manager sessions follow the host's value of the same key
+([Configuration.md → `[manager]` Section](Configuration.md#manager-section)).
+
+_Approved 2026-12-10 by ZK (manager.model-fallback), relayed by fm-mgr._
+
 <a id="the-seeded-launch-sandbox"></a>
 
 **The sandbox** (operator ruling, 2026-12-04: "The default in agent harbor should
@@ -4258,6 +4270,12 @@ was given, and so it does not schedule evaluations.
     scheduled; the server logs why. The proposed `[fleet_manager] agent` and
     `model` keys are these two keys: the fleet manager is the Manager session
     the scheduler uses when one runs.
+  - `manager.model-fallback` (`AH_MANAGER_MODEL_FALLBACK`): whether Claude Code may
+    substitute another model when a Manager session's model is refused. Default `true`.
+    `false` holds every Manager session, seeded or not, to its model: each process runs with
+    `CLAUDE_CODE_NO_MODEL_FALLBACK=1`, and a refused model fails the turn
+    ([Configuration.md → `[manager]` Section](Configuration.md#manager-section)).
+    _Approved 2026-12-10 by ZK (manager.model-fallback), relayed by fm-mgr._
   - **`manager.agent` names an agent that is not installed** (operator
     decision, 2026-11-12). It is the case above: there is no Manager and
     nothing is scheduled. The server neither refuses to start nor falls back

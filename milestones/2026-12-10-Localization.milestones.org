@@ -112,7 +112,7 @@
       falsifying_mutation: Disabling any one rule turns its fixture green.
       status: pending
     - test_name: l10n_lint_literal_strings
-      description: The rule reports JSX text and a literal aria-label in a file that imports the runtime, a t() call outside the file's namespace, and nothing in a file that does not import it.
+      description: The rule reports JSX text and a literal aria-label in a file that imports the runtime, a msg.<namespace> typed ID outside the file's namespace, and nothing in a file that does not import it.
       status: pending
     - test_name: l10n_direction_classes
       description: The architecture test reports ml-2 and text-left in a file that imports the runtime and accepts ms-2 and text-start.
@@ -137,11 +137,11 @@
    :PROPERTIES:
    :status: planned
    :depends_on: L10N.T6
-   :complexity: medium
+   :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] =crates/ah-l10n=, a leaf crate on =fluent-bundle=, =fluent-langneg=, =unic-langid= and =sys-locale= at versions =Cargo.lock= already holds (spec § ah-l10n; assumes D-L10N-4 A).
+    - [ ] =crates/ah-l10n= on =fluent-bundle=, =fluent-langneg=, =unic-langid= and =sys-locale=, with =crates/ah-l10n-macros= and the =build.rs= helper on =syn=, =quote=, =sha2= and =unicode-normalization=, all at versions =Cargo.lock= already holds and no other workspace crate (spec § ah-l10n; assumes D-L10N-4 A).
     - [ ] Negotiation from an explicit value and an injected environment (=LC_ALL=, =LC_MESSAGES=, =LANG=, the system's preferred languages); =C= and =POSIX= mean English (spec § Locale negotiation and fallback).
     - [ ] A localizer over compile-time-embedded catalogs per namespace with =en= fallback; bidi isolation only for right-to-left locales; the pseudo-locale transforms; the locale's direction.
     - [ ] The =locale= configuration key and =AH_LOCALE=, with the scope declaration Configuration.md § Key scopes requires, recorded in Configuration.md.
@@ -238,7 +238,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Every user-facing string of =webui/app/src/components/task-details= and =pages/task-details= moved to =webui/l10n/en/task-details.ftl= (spec § Namespaces, § Message format and message IDs).
+    - [ ] Every user-facing string of =webui/app/src/components/task-details= and =pages/task-details= extracted as spec § Message API, Which form where says: typed IDs in =webui/l10n/en/task-details.ftl=, literals in =webui/l10n/en/task-details.literals.ftl= written by =just l10n-extract= (spec § Namespaces, § Message format and message IDs).
     - [ ] Physical-direction utilities replaced by logical ones in each file touched; code, terminal panes, diffs and paths wrapped =dir="ltr"=, user and agent text =dir="auto"= (spec § Right-to-left layouts).
 
 *** Verification
@@ -260,7 +260,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Area (b) of spec § Namespaces (=components/task-feed=, =components/changes-sidebar=) extracted to =webui/l10n/en/task-feed.ftl=, with the right-to-left work of L10N.T15a.
+    - [ ] Area (b) of spec § Namespaces (=components/task-feed=, =components/changes-sidebar=) extracted as spec § Message API, Which form where says (typed IDs in =webui/l10n/en/task-feed.ftl=, literals in =webui/l10n/en/task-feed.literals.ftl= written by =just l10n-extract=), with the right-to-left work of L10N.T15a.
 
 *** Verification
     - test_name: l10n_area_b_lint_clean
@@ -281,7 +281,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Area (c) of spec § Namespaces (=components/layout=, =components/common=, =pages/home=, =routes/(app)=, =routes/(app).tsx=) extracted to =webui/l10n/en/app-shell.ftl=, with the right-to-left work of L10N.T15a.
+    - [ ] Area (c) of spec § Namespaces (=components/layout=, =components/common=, =pages/home=, =routes/(app)=, =routes/(app).tsx=) extracted as spec § Message API, Which form where says (typed IDs in =webui/l10n/en/app-shell.ftl=, literals in =webui/l10n/en/app-shell.literals.ftl= written by =just l10n-extract=), with the right-to-left work of L10N.T15a.
 
 *** Verification
     - test_name: l10n_area_c_lint_clean
@@ -302,7 +302,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Area (d) of spec § Namespaces (=components/portal=, =pages/portal=, =routes/portal=, =routes/portal.tsx=) extracted to =webui/l10n/en/portal.ftl=, with the right-to-left work of L10N.T15a. Legal and privacy texts are marked for no machine translation (assumes D-L10N-3 A).
+    - [ ] Area (d) of spec § Namespaces (=components/portal=, =pages/portal=, =routes/portal=, =routes/portal.tsx=) extracted as spec § Message API, Which form where says (typed IDs in =webui/l10n/en/portal.ftl=, literals in =webui/l10n/en/portal.literals.ftl= written by =just l10n-extract=), with the right-to-left work of L10N.T15a. Legal and privacy texts are marked for no machine translation (assumes D-L10N-3 A).
 
 *** Verification
     - test_name: l10n_area_d_lint_clean
@@ -323,7 +323,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Area (e) of spec § Namespaces (=components/admin=, =pages/admin=, =routes/admin=, =routes/admin.tsx=, =pages/auth=, =routes/auth=, =pages/sign-in=, =pages/sign-out= and the =webui/admin= workspace) extracted to =webui/l10n/en/admin.ftl=, with the right-to-left work of L10N.T15a.
+    - [ ] Area (e) of spec § Namespaces (=components/admin=, =pages/admin=, =routes/admin=, =routes/admin.tsx=, =pages/auth=, =routes/auth=, =pages/sign-in=, =pages/sign-out= and the =webui/admin= workspace) extracted as spec § Message API, Which form where says (typed IDs in =webui/l10n/en/admin.ftl=, literals in =webui/l10n/en/admin.literals.ftl= written by =just l10n-extract=), with the right-to-left work of L10N.T15a.
 
 *** Verification
     - test_name: l10n_area_e_lint_clean
@@ -344,7 +344,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Area (f) of spec § Namespaces (=components/calls=, =components/call=, =pages/call-demo=, =components/llm-traffic=, =pages/llm-traffic=, =components/platform=, =lib/voice=) extracted to =webui/l10n/en/calls.ftl=, with the right-to-left work of L10N.T15a. Traffic payloads and transcripts stay untranslated (spec § Never-localized outputs).
+    - [ ] Area (f) of spec § Namespaces (=components/calls=, =components/call=, =pages/call-demo=, =components/llm-traffic=, =pages/llm-traffic=, =components/platform=, =lib/voice=) extracted as spec § Message API, Which form where says (typed IDs in =webui/l10n/en/calls.ftl=, literals in =webui/l10n/en/calls.literals.ftl= written by =just l10n-extract=), with the right-to-left work of L10N.T15a. Traffic payloads and transcripts stay untranslated (spec § Never-localized outputs).
 
 *** Verification
     - test_name: l10n_area_f_lint_clean
@@ -365,7 +365,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Area (g) of spec § Namespaces (=webui/shared/src=, the runtime itself excepted) extracted to =webui/l10n/en/shared.ftl=, with the right-to-left work of L10N.T15a.
+    - [ ] Area (g) of spec § Namespaces (=webui/shared/src=, the runtime itself excepted) extracted as spec § Message API, Which form where says (typed IDs in =webui/l10n/en/shared.ftl=, literals in =webui/l10n/en/shared.literals.ftl= written by =just l10n-extract=), with the right-to-left work of L10N.T15a.
 
 *** Verification
     - test_name: l10n_area_g_lint_clean
@@ -386,7 +386,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Area (h) of spec § Namespaces extracted to =webui/l10n/en/app.ftl=, with the right-to-left work of L10N.T15a. The list in the spec was checked against the tree at =9f250772a=; it adds =components/markdown=, =hooks/=, =state/= and =lib/= other than =lib/voice=, which the task's first list left out.
+    - [ ] Area (h) of spec § Namespaces extracted as spec § Message API, Which form where says (typed IDs in =webui/l10n/en/app.ftl=, literals in =webui/l10n/en/app.literals.ftl= written by =just l10n-extract=), with the right-to-left work of L10N.T15a. The list in the spec was checked against the tree at =9f250772a=; it adds =components/markdown=, =hooks/=, =state/= and =lib/= other than =lib/voice=, which the task's first list left out.
 
 *** Verification
     - test_name: l10n_area_h_lint_clean
@@ -407,7 +407,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Main-process menus, tray, dialogs, notifications and the loading page, and the renderer's onboarding wizard and health page, through the WebUI runtime with =electron-app/l10n/= (namespace =electron=), with the right-to-left work of L10N.T15a (spec § Electron shell; assumes D-L10N-4 A).
+    - [ ] Main-process menus, tray, dialogs, notifications and the loading page, and the renderer's onboarding wizard and health page, through the WebUI runtime with =electron-app/l10n/= (namespace =electron=), extracted as spec § Message API, Which form where says (typed IDs in =electron.ftl=, literals in =electron.literals.ftl= written by =just l10n-extract=), with the right-to-left work of L10N.T15a (spec § Electron shell; assumes D-L10N-4 A).
     - [ ] Locale from the =locale= key, then =app.getPreferredSystemLanguages()=; menus rebuilt on change; Chromium started with =--lang=.
 
 *** Verification

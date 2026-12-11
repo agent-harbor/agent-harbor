@@ -15,6 +15,10 @@ export function createLiveCallPageServices(): CallPageServices {
   return {
     shell: useShellCalls(),
     records: { list: () => apiClient.listVoiceCallRecords() },
+    verdicts: {
+      answer: (callId, n, action, text) =>
+        apiClient.answerVoiceCallVerdict(callId, n, action, text).then(() => undefined),
+    },
     pollMs: 3000,
   };
 }
