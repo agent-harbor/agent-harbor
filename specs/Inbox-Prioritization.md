@@ -768,7 +768,7 @@ in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inb
   on its task's page, where the parts that need a session (the activity feed, the
   instructions composer, the terminal) are empty or absent and its form works as usual.
   _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)._
-  ☐ Proposed (ah-manager-questions q8, gaps found building the item; not built):
+  ✓ (ah-manager-questions q8, built with the item; _Approved 2026-12-11 by ZK (q8: async feedback inbox listing)._):
   - **A request the session is held on is listed once.** A blocking question that
     arrived as a feedback request is parked under the request's id
     ([Agent-Question-Automation.md → Delivering to a held question](Agent-Question-Automation.md#delivering-to-a-held-question)),
