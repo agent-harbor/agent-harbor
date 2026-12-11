@@ -16,6 +16,7 @@
 //! Each test writes its log to `.result/config-contracts-tests/` and prints
 //! the log's path and size when it fails.
 
+mod agent_config;
 mod data_sources;
 mod key_scopes;
 mod policy_floor;
