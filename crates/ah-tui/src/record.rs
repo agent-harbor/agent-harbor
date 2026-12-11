@@ -6138,7 +6138,9 @@ use self::passthrough_events::*;
 mod stop_signal_handover;
 pub use self::stop_signal_handover::StopSignalHandover;
 mod hand_over;
+mod memory_shed;
 mod memory_warning;
+use self::memory_shed::request_sheds;
 use self::memory_warning::record_memory_warnings;
 mod passthrough_questions;
 use self::passthrough_questions::{bridge_questions, spawn_question_events};
@@ -12284,6 +12286,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     let (silence_event_tx, mut silence_event_rx) = mpsc::unbounded_channel::<SessionEvent>();
     // The guard's soft-limit warning is a session fact too (memory_warning.rs).
     let _memory_warning_listener = record_memory_warnings(silence_event_tx.clone());
+    // And what it sheds is the loop's to drop (memory_shed.rs).
+    let (_memory_shedder, shed_requested) = request_sheds("agent-recorder");
     // Authoritative question content the proxy extracted upfront (the earliest
     // signal): the notification listener forwards `QuestionAsked` notifications
     // here, and the main loop hands them to the native-TUI question pipe so it
@@ -16684,6 +16688,23 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         }
                     }
                     // Process shim-triggered snapshots (CommandEnd from command trace bridge).
+                    // The memory guard shed (memory_shed.rs; PMB-AREQ6 step 2):
+                    // drop the held frame lines the recording holds, and skip
+                    // the snapshots queued for commands that ended.
+                    _ = shed_requested.notified() => {
+                        let frame_lines = recording_terminal_state.borrow_mut().shed_frame_scrollback();
+                        let mut skipped_snapshots = 0usize;
+                        while cmdtrace_snapshot_rx.try_recv().is_ok() {
+                            skipped_snapshots += 1;
+                        }
+                        warn!(
+                            event = "recorder_memory_shed",
+                            frame_lines,
+                            skipped_snapshots,
+                            "the recorder's memory guard shed: dropped held frame lines (the \
+                             recording holds them) and skipped the queued command snapshots"
+                        );
+                    }
                     // Every top-level tool process exit detected by the interpose shim
                     // triggers a filesystem snapshot here, making snapshots agent-agnostic.
                     cmdtrace_req = recv_until_closed(&mut cmdtrace_snapshot_rx, &mut cmdtrace_snapshot_open, "command-trace snapshot") => {
@@ -21273,9 +21294,17 @@ impl SessionStateFeed {
             ));
         }
         if update.park {
+            // An expired login parks under its own refinement (NI-AREQ3);
+            // every other park the feed emits is a turn end.
+            let kind = match update.park_kind {
+                Some(ah_agent_activity::ParkKind::LoginExpired) => {
+                    ah_rest_api_contract::AwaitingInputKind::LoginExpired
+                }
+                _ => ah_rest_api_contract::AwaitingInputKind::TurnEnded,
+            };
             events.extend(SessionEvent::awaiting_input_pair(
                 "claude-stop-hook",
-                ah_rest_api_contract::AwaitingInputKind::TurnEnded,
+                kind,
                 now_ms,
             ));
         }
@@ -21664,6 +21693,65 @@ mod activity_wiring_tests {
             ah_agent_activity::Observed::Known(Vec::new())
         );
         assert_eq!(observed(&feed.observe_followed(true)), 0, "only once");
+    }
+
+    /// NI-AREQ3 (`specs/Session-Activity-States.md` § An expired login): a
+    /// turn that ends on an expired login is parked at once, with the
+    /// `login_expired` refinement, and its published state names the reason;
+    /// an ordinary turn end keeps its `turn_ended` refinement.
+    #[test]
+    fn an_expired_login_parks_at_once_with_its_own_refinement() {
+        let refinements =
+            |events: &[SessionEvent]| -> Vec<ah_rest_api_contract::AwaitingInputKind> {
+                events
+                    .iter()
+                    .filter_map(|event| match event {
+                        SessionEvent::SessionAwaitingInputKind(kind) => Some(kind.kind),
+                        _ => None,
+                    })
+                    .collect()
+            };
+        let followed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut feed = SessionStateFeed::for_launch(Some("claude"), Some(followed), None)
+            .expect("Claude Code with a watcher has a feed");
+        let mut tracker = ah_agent_activity::ActivityTracker::new(
+            ah_agent_activity::ClaudeTaskLedger::observability(),
+        );
+        tracker.apply(ah_agent_activity::Signal::TurnStarted);
+        let _ = feed.publish(&tracker, 1_000);
+        tracker.apply(ah_agent_activity::Signal::ParkedAt {
+            kind: ah_agent_activity::ParkKind::LoginExpired,
+            at_ms: 2_000,
+        });
+        let events = feed.publish(&tracker, 2_000);
+        assert_eq!(
+            refinements(&events),
+            vec![ah_rest_api_contract::AwaitingInputKind::LoginExpired],
+            "parked at once, as an expired login"
+        );
+        assert!(events.iter().any(|event| matches!(event,
+            SessionEvent::SessionActivityObservation(observation)
+                if String::from_utf8_lossy(&observation.payload).contains(r#""reason":"login_expired""#))));
+
+        // A plain turn end waits for the quiet period, and is a turn end.
+        let followed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut feed = SessionStateFeed::for_launch(Some("claude"), Some(followed), None)
+            .expect("Claude Code with a watcher has a feed");
+        let mut tracker = ah_agent_activity::ActivityTracker::new(
+            ah_agent_activity::ClaudeTaskLedger::observability(),
+        );
+        tracker.apply(ah_agent_activity::Signal::TurnStarted);
+        let _ = feed.publish(&tracker, 1_000);
+        tracker.apply(ah_agent_activity::Signal::ParkedAt {
+            kind: ah_agent_activity::ParkKind::TurnEnded,
+            at_ms: 2_000,
+        });
+        assert!(refinements(&feed.publish(&tracker, 2_000)).is_empty());
+        let later = 2_000 + ah_agent_activity::QUIET_PERIOD_MS;
+        assert_eq!(
+            refinements(&feed.publish(&tracker, later)),
+            vec![ah_rest_api_contract::AwaitingInputKind::TurnEnded]
+        );
     }
 
     /// RA-M4: an idle recorder's flush runs every few seconds, so a step

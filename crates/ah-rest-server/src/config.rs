@@ -3087,7 +3087,9 @@ impl ApiKeySources {
 /// or by root that neither its group nor others can access, but for the group
 /// read of a systemd credential ([`key_file_access_problem`]). Checked on the opened descriptor, so what is checked is
 /// what is read; opened non-blocking, so a FIFO in its place cannot hang the
-/// server's start. A key anyone else can read is not a credential.
+/// server's start. A key anyone else can read is not a credential. Each file
+/// of the named-key directory is read the same way
+/// ([`crate::auth::NamedApiKeys::load_dir`]).
 fn read_private_key_file(path: &std::path::Path) -> Result<String, String> {
     read_private_secret_file(path, "API key file")
 }
@@ -3163,16 +3165,14 @@ pub(crate) fn read_private_secret_file(
 ///   `fd_add_uid_acl_permission(uid, ACL_READ)`). The same rule as
 ///   `ah_proxy_ca_custody::systemd_credential::file_protection`.
 #[cfg(unix)]
-fn key_file_access_problem(
+pub(crate) fn key_file_access_problem(
     mode: u32,
     owner: u32,
     euid: u32,
     in_credentials_dir: bool,
 ) -> Option<String> {
-    if owner != euid && owner != 0 {
-        return Some(format!(
-            "is owned by uid {owner}, neither root nor this server's uid {euid}"
-        ));
+    if let Some(problem) = key_owner_problem(owner, euid) {
+        return Some(problem);
     }
     let mode = mode & 0o777;
     if owner == 0 && in_credentials_dir {
@@ -3195,6 +3195,37 @@ fn key_file_access_problem(
              alone{credential_hint}"
         )
     })
+}
+
+/// Why a directory of key files (`AH_API_KEYS_DIR`) with this `st_mode` and
+/// owner must not be used by `euid`.
+///
+/// The directory decides who can add, remove or replace a key and who can
+/// learn the clients' names, so it is held to the key-file rule
+/// ([`key_file_access_problem`]) without the systemd-credential exception:
+/// owned by `euid` or by root, and neither its group nor others may read,
+/// write or enter it (`mode & 0o077 == 0`).
+#[cfg(unix)]
+pub(crate) fn key_directory_access_problem(mode: u32, owner: u32, euid: u32) -> Option<String> {
+    key_owner_problem(owner, euid).or_else(|| {
+        let mode = mode & 0o777;
+        (mode & 0o077 != 0).then(|| {
+            format!(
+                "is accessible to its group or others (mode {mode:03o}); it must be its owner's \
+                 alone"
+            )
+        })
+    })
+}
+
+/// Why a key file or key directory owned by `owner` must not be used by
+/// `euid`: it must be `euid`'s or root's. Another user could rewrite it, so a
+/// root server would accept a key that user chose; root can rewrite any file
+/// anyway, so a root-owned key is no one else's choice.
+#[cfg(unix)]
+fn key_owner_problem(owner: u32, euid: u32) -> Option<String> {
+    (owner != euid && owner != 0)
+        .then(|| format!("is owned by uid {owner}, neither root nor this server's uid {euid}"))
 }
 
 /// The canonical path of the file `path` names, with the metadata of
@@ -4555,6 +4586,16 @@ mod toml_tests {
         let keys_dir = dir.path().join("keys");
         std::fs::create_dir(&keys_dir).unwrap();
         std::fs::write(keys_dir.join("laptop"), "key-a").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&keys_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(
+                keys_dir.join("laptop"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+        }
 
         let config = ServerConfig::default()
             .with_api_key_sources(&ApiKeySources {

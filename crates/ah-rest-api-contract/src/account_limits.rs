@@ -497,6 +497,20 @@ pub struct AccountLatestBinding {
 /// [`RESET_CREDITS_UNIT`]); `ah_account_limits::RESET_CREDITS_SCOPE`.
 pub const RESET_CREDITS_SCOPE: &str = "reset_credits";
 
+/// The scope of an account's banked-expiry row (milestone CLD-M10,
+/// AL-AREQ17): a `credits` window whose `limit_value` is every banked reset
+/// (usable now or not) and whose `reset_at_ms` is when the soonest of them
+/// expires; `ah_account_limits::RESET_CREDITS_EXPIRY_SCOPE`.
+pub const RESET_CREDITS_EXPIRY_SCOPE: &str = "reset_credits_expiry";
+
+/// Whether a served window is one of the banked-reset rows
+/// ([`RESET_CREDITS_SCOPE`], [`RESET_CREDITS_EXPIRY_SCOPE`]): a count of
+/// resets, shown as [`AccountResetCredits`] and never as a credits balance.
+pub fn is_reset_credits_window(window_kind: &str, scope: &str) -> bool {
+    window_kind == "credits"
+        && (scope == RESET_CREDITS_SCOPE || scope == RESET_CREDITS_EXPIRY_SCOPE)
+}
+
 /// The unit of the banked-reset row; `ah_account_limits::RESET_CREDITS_UNIT`.
 pub const RESET_CREDITS_UNIT: &str = "resets";
 
@@ -542,6 +556,18 @@ pub struct AccountResetCredits {
     /// (unconfirmed) until a live observation confirms it.
     #[serde(default)]
     pub confirmed: bool,
+    /// Every banked reset, usable now or not (Claude's `cedar_ember` grants'
+    /// `resets_left` summed; milestone CLD-M10, AL-AREQ17), from the
+    /// banked-expiry row; `null` when the provider states no grants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banked_count: Option<u32>,
+    /// When the soonest banked reset expires (Unix milliseconds; the soonest
+    /// `ends_at` of a grant with resets left); `null` when none states one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    /// The windows the soonest-expiring grant clears (`five_hour,seven_day`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiring_window: Option<String>,
 }
 
 /// The limit providers whose banked-reset mapping is confirmed
@@ -562,6 +588,20 @@ impl AccountResetCredits {
             .limit_value
             .filter(|count| count.is_finite() && *count >= 0.0 && count.fract() == 0.0)
             .filter(|count| *count <= f64::from(u32::MAX))?;
+        // The banked-expiry row counts only when it was read with the
+        // banked-reset row (the same body), so that an old expiry is never
+        // paired with a newer count.
+        let expiry = windows
+            .iter()
+            .find(|window| {
+                window.window_kind == "credits" && window.scope == RESET_CREDITS_EXPIRY_SCOPE
+            })
+            .filter(|expiry| expiry.observed_at_ms == row.observed_at_ms);
+        let banked_count = expiry
+            .and_then(|expiry| expiry.limit_value)
+            .filter(|count| count.is_finite() && *count >= 0.0 && count.fract() == 0.0)
+            .filter(|count| *count <= f64::from(u32::MAX))
+            .map(|count| count as u32);
         Some(AccountResetCredits {
             available_count: count as u32,
             next_available_at_ms: row.reset_at_ms,
@@ -571,6 +611,9 @@ impl AccountResetCredits {
             source: row.source.clone(),
             device_id: row.device_id.clone(),
             confirmed: CONFIRMED_RESET_PROVIDERS.contains(&limit_provider),
+            banked_count,
+            expires_at_ms: banked_count.and(expiry.and_then(|expiry| expiry.reset_at_ms)),
+            expiring_window: banked_count.and(expiry.and_then(|expiry| expiry.label.clone())),
         })
     }
 }
@@ -1847,6 +1890,9 @@ mod tests {
                 source: "proxy_body".into(),
                 device_id: "dev-invented".into(),
                 confirmed: true,
+                banked_count: None,
+                expires_at_ms: None,
+                expiring_window: None,
             }
         );
         assert_eq!(

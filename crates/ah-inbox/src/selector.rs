@@ -35,6 +35,9 @@ pub enum InboxItemKind {
     PermissionGate,
     /// The agent waits on a login.
     LoginRequest,
+    /// The agent's own login expired, which ended its turn; the item goes to
+    /// credential rotation (NI-AREQ3). The agent is stopped.
+    LoginExpired,
     /// The agent waits on a person's approval of an irreversible outward step.
     ApprovalRequest,
     /// The agent asked for feedback and keeps working.
@@ -63,11 +66,12 @@ pub enum InboxItemKind {
 
 impl InboxItemKind {
     /// Every kind, in the table's order.
-    pub const ALL: [InboxItemKind; 12] = [
+    pub const ALL: [InboxItemKind; 13] = [
         InboxItemKind::BlockedQuestion,
         InboxItemKind::EndedTurn,
         InboxItemKind::PermissionGate,
         InboxItemKind::LoginRequest,
+        InboxItemKind::LoginExpired,
         InboxItemKind::ApprovalRequest,
         InboxItemKind::AsyncFeedback,
         InboxItemKind::BudgetApprovalRequired,
@@ -111,6 +115,7 @@ impl InboxItemKind {
             InboxItemKind::EndedTurn => "ended_turn",
             InboxItemKind::PermissionGate => "permission_gate",
             InboxItemKind::LoginRequest => "login_request",
+            InboxItemKind::LoginExpired => "login_expired",
             InboxItemKind::ApprovalRequest => "approval_request",
             InboxItemKind::AsyncFeedback => "async_feedback",
             InboxItemKind::BudgetApprovalRequired => "budget_approval_required",

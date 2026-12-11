@@ -1630,7 +1630,21 @@ pub async fn transition_login_request(
                 "login completed; hard-credential enrollment awaits `ah credentials enroll`"
             );
         }
-        deliver_login_completion_to_session(&state, &record).await;
+        // A login request credential rotation raised to renew an expired
+        // login resumes its session with rotation's continuation prompt
+        // instead (`specs/Session-Activity-States.md` § An expired login).
+        match state.inbox.take_rotation_login(&record.id.0.to_string()) {
+            Some((session_id, item_id)) => {
+                crate::login_rotation::resume_after_login(
+                    &state,
+                    &session_id,
+                    &item_id,
+                    &record.provider,
+                )
+                .await;
+            }
+            None => deliver_login_completion_to_session(&state, &record).await,
+        }
     }
 
     // Immediate reap on any terminal transition (Login-Surface-Lifecycle): the
