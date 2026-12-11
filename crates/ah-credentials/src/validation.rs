@@ -284,4 +284,140 @@ mod tests {
         assert!(validate_agent_type(&AgentSoftware::Copilot).is_ok());
         assert_eq!(VAULT_OBJECT_ONLY_AGENTS, [AgentSoftware::Copilot]);
     }
+
+    /// Account names are 1-64 characters long (the module's rule): 64 is the
+    /// longest name accepted and 65 is refused even when every character is
+    /// allowed. Aliases follow the same rule.
+    #[test]
+    fn account_names_and_aliases_are_at_most_64_characters() {
+        let log =
+            crate::test_utils::TestLog::new("account_names_and_aliases_are_at_most_64_characters");
+        let longest = "a".repeat(64);
+        let too_long = "a".repeat(65);
+        log.append(format!("lengths {} and {}", longest.len(), too_long.len()));
+        assert!(
+            validate_account_name(&longest).is_ok(),
+            "log: {}",
+            log.path().display()
+        );
+        assert!(
+            validate_account_name(&too_long).is_err(),
+            "log: {}",
+            log.path().display()
+        );
+        assert!(
+            validate_alias(&longest).is_ok(),
+            "log: {}",
+            log.path().display()
+        );
+        assert!(
+            validate_alias(&too_long).is_err(),
+            "log: {}",
+            log.path().display()
+        );
+    }
+
+    /// An alias has the same restrictions as an account name.
+    #[test]
+    fn aliases_are_refused_where_account_names_are() {
+        let log = crate::test_utils::TestLog::new("aliases_are_refused_where_account_names_are");
+        for alias in ["", "-work", "work_", "two  words", "work@home", "a--b"] {
+            log.append(format!("alias {alias:?}"));
+            assert!(
+                validate_alias(alias).is_err(),
+                "{alias:?}; log: {}",
+                log.path().display()
+            );
+        }
+        assert!(
+            validate_alias("work-2").is_ok(),
+            "log: {}",
+            log.path().display()
+        );
+    }
+
+    /// An account is stale when it is in `error` status and was last used
+    /// more than 90 days ago: both conditions are needed, and 90 whole days
+    /// is not yet "more than 90".
+    #[test]
+    fn stale_accounts_are_errored_and_unused_for_more_than_90_days() {
+        let log = crate::test_utils::TestLog::new(
+            "stale_accounts_are_errored_and_unused_for_more_than_90_days",
+        );
+        let account = |status: crate::types::AccountStatus, idle: chrono::Duration| {
+            let mut account = Account::new("idle".to_string(), AgentSoftware::Codex);
+            account.status = status;
+            account.last_used = chrono::Utc::now() - idle;
+            account
+        };
+        // Half a day of margin on either side keeps the whole-day count
+        // stable however long the test takes.
+        let just_over = chrono::Duration::days(91) + chrono::Duration::hours(12);
+        let just_under = chrono::Duration::days(90) + chrono::Duration::hours(12);
+        let long_ago = chrono::Duration::days(400);
+        use crate::types::AccountStatus;
+
+        assert!(is_stale_account(&account(AccountStatus::Error, just_over)));
+        assert!(is_stale_account(&account(AccountStatus::Error, long_ago)));
+        assert!(!is_stale_account(&account(
+            AccountStatus::Error,
+            just_under
+        )));
+        assert!(!is_stale_account(&account(
+            AccountStatus::Error,
+            chrono::Duration::zero()
+        )));
+        for status in [
+            AccountStatus::Active,
+            AccountStatus::Inactive,
+            AccountStatus::Expired,
+            AccountStatus::Retired,
+        ] {
+            log.append(format!("status {status:?}"));
+            assert!(
+                !is_stale_account(&account(status.clone(), long_ago)),
+                "{status:?} is never stale; log: {}",
+                log.path().display()
+            );
+        }
+    }
+
+    /// `validate_registry` accepts a consistent registry and refuses one with
+    /// a malformed account name or an alias held by two accounts.
+    #[test]
+    fn validate_registry_refuses_malformed_names_and_shared_aliases() {
+        let log = crate::test_utils::TestLog::new(
+            "validate_registry_refuses_malformed_names_and_shared_aliases",
+        );
+        let mut registry = AccountRegistry::new();
+        let mut work = Account::new("work".to_string(), AgentSoftware::Codex);
+        work.add_alias("office".to_string());
+        registry.add_account(work);
+        registry.add_account(Account::new("personal".to_string(), AgentSoftware::Claude));
+        assert!(
+            validate_registry(&registry).is_ok(),
+            "log: {}",
+            log.path().display()
+        );
+
+        let mut malformed = registry.clone();
+        malformed
+            .accounts
+            .push(Account::new("bad name".to_string(), AgentSoftware::Codex));
+        assert!(
+            validate_registry(&malformed).is_err(),
+            "log: {}",
+            log.path().display()
+        );
+
+        let mut shared_alias = registry.clone();
+        let mut other = Account::new("other".to_string(), AgentSoftware::Gemini);
+        other.add_alias("office".to_string());
+        shared_alias.accounts.push(other);
+        assert!(matches!(
+            validate_registry(&shared_alias),
+            Err(Error::DuplicateAlias(alias)) if alias == "office"
+        ));
+        log.append("registry validation refusals observed");
+    }
 }
