@@ -6,14 +6,15 @@
  * here, the ring full size; answered in this tab, the call panel (the
  * large-screen call with `?display=large`, WCALL-AREQ9); held on another
  * device, its state with no audio, read again until it ends; afterwards, its
- * record; an unknown id or an unreachable hub says so. Mocks: the page's
+ * record, whose verdict to confirm is answered there; an unknown id or an
+ * unreachable hub says so. Mocks: the page's
  * services stand-in over the calls stand-ins (stand-ins/calls.ts), since the
  * unit is the page; the shell's rings and the hub are tested elsewhere.
  */
 
 import { MetaProvider } from '@solidjs/meta';
 import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
-import { cleanup, render, screen, waitFor } from '@solidjs/testing-library';
+import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import type { VoiceCallRecord } from '@agent-harbor/rest-client';
@@ -93,6 +94,28 @@ describe('/calls/{id} (WCALL-AREQ7)', () => {
     show('request-unanswered');
     await waitFor(() => expect(page().dataset['state']).toBe('ended'));
     expect(screen.getByTestId('call-record-transcript').textContent).toContain('No transcript');
+  });
+
+  it("answers a verdict to confirm from the record, and shows the hub's new state", async () => {
+    const answers: string[] = [];
+    show('request-answered', { answers });
+    await waitFor(() => expect(page().dataset['state']).toBe('ended'));
+    fireEvent.click(screen.getByTestId('call-verdict-confirm'));
+    await waitFor(() =>
+      expect(screen.getByTestId('call-verdict-state').textContent).toBe('Confirmed'),
+    );
+    expect(answers).toEqual(['call-3 1 confirm']);
+    expect(screen.queryByTestId('call-verdict-confirm')).toBeNull();
+  });
+
+  it('shows a refused answer and keeps the verdict to confirm', async () => {
+    show('request-answered', { answerFails: true });
+    await waitFor(() => expect(page().dataset['state']).toBe('ended'));
+    fireEvent.click(screen.getByTestId('call-verdict-discard'));
+    expect((await screen.findByTestId('call-verdict-error')).textContent).toBe(
+      'Could not answer the verdict: no such call',
+    );
+    expect(screen.getByTestId('call-verdict-confirm')).toBeTruthy();
   });
 
   it('says so for an unknown call, and for a hub it cannot read', async () => {
