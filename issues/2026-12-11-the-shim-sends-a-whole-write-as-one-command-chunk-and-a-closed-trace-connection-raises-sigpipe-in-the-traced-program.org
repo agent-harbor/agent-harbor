@@ -82,6 +82,10 @@
 
   - SEC-640: the command-trace server's frame cap, buffer budget,
     per-session connection cap and frame deadline (=06a5ccfb8=).
+  - SEC-640's remainder (=90e45781c9=): a stopped server now closes its
+    session's connections, so "the session's server stopped" is a routine
+    trigger for any traced program that outlives its session. That change
+    depends on this issue's fix.
   - specs/Command-Execution-Tracing.md § "2. Fail-Open Connection Strategy",
     which now describes those limits.
 

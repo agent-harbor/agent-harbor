@@ -30,8 +30,8 @@
 //! (`CommandTraceServer::run`): over its session's share, the session's own
 //! request is answered "trace server busy". So a session at its share never
 //! costs another session its exec checks: it leaves three quarters of the
-//! pool. A **full** pool (four sessions at their shares, or connections a
-//! finished session's processes still hold) is different: there an exec check
+//! pool. A **full** pool (four live sessions at their shares: a stopped
+//! server closes its session's connections) is different: there an exec check
 //! sent as a connection's first frame is still judged, but a handshake is
 //! refused, and the shim's exec-time veto and the recorder's safety gate both
 //! handshake before their check, so theirs fail closed "trace server busy".

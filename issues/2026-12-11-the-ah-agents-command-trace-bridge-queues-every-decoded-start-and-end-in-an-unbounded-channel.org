@@ -1,0 +1,57 @@
+#+TITLE: The ah-agents command-trace bridge queues every decoded start and end in an unbounded channel
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ bff307ceae
+  :area: crates/ah-agents/src/command_trace_bridge.rs
+  :kind: gap
+  :severity: high
+  :source: review of the command-trace server's decoded-size budget (SEC-640), 2026-12-11
+  :END:
+
+* Observed
+
+  The bridge's command-trace handler forwards the =CommandStart= and
+  =CommandEnd= requests it is handed to its agent-command reporter through
+  an unbounded channel: the channel is made with =unbounded_channel()=
+  (=command_trace_bridge.rs:341=), and the handler sends =request.clone()=
+  into it and ignores the result (=:504=). The channel has one consumer,
+  =report_agent_commands= (=:710=).
+
+  The command-trace server counts a decoded request against its session's
+  buffer budget (64 MiB) only until the handler returns, so the copy this
+  channel queues is counted nowhere. A traced client that sends starts
+  faster than the reporter drains them grows the queue without bound, in a
+  process that may host other sessions.
+
+* Expected
+
+  What a session's requests make the bridge hold stays bounded, as the
+  server's budget bounds what the server itself holds
+  (specs/Command-Execution-Tracing.md § "2. Fail-Open Connection Strategy").
+
+* Suggested direction
+
+  One of:
+
+  - make the channel bounded and have the handler await =send=, so that the
+    request's share of the session budget stays held while the reporter is
+    behind (backpressure on that session's connection only);
+  - =try_send=, and drop the request with a counted, rate-limited warning
+    when the channel is full;
+  - pass the request's budget permit along with it, so that the budget is
+    released only once the reporter is done with the request.
+
+* Related
+
+  - SEC-640: the command-trace server's frame cap, buffer budget and
+    connection limits.
+
+* Confirmation
+
+  Not yet confirmed. A test in =crates/ah-agents= would demonstrate it: a
+  bridge whose reporter is stalled, flooded with starts by one client,
+  asserting that the channel's length and the process's allocation stay
+  bounded (today both grow with the flood).

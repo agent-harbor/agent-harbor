@@ -1,0 +1,50 @@
+#+TITLE: The command-trace server caps refusals in flight per session, not per process
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ bff307ceae
+  :area: crates/ah-command-trace-server/src/lib.rs
+  :kind: gap
+  :severity: low
+  :source: review of the command-trace server's decoded-size budget (SEC-640), 2026-12-11
+  :END:
+
+* Observed
+
+  A connection a server cannot take (over its session's share, or with the
+  process pool full) is answered "trace server busy" by a refusal task that
+  holds its socket for at most =REFUSAL_TIMEOUT= (2 s). A server runs at
+  most =MAX_REFUSALS_IN_FLIGHT= (64) of these at once and closes any further
+  connection straight after =accept=.
+
+  That semaphore is made per server, in =run= (=lib.rs:547=), so a process
+  that hosts N sessions can hold 64 × N refused sockets at once. They are
+  outside the process pool's count, so they come out of the descriptors the
+  pool leaves the rest of the process (half the soft limit, plus 128). With
+  enough sessions refusing at once, the process runs out of descriptors, and
+  every session's accepts and the host's own files fail with it.
+
+* Expected
+
+  The descriptors a process spends on refusals are bounded process-wide, as
+  its connections are by the pool.
+
+* Suggested direction
+
+  A process-wide semaphore beside the per-session one (sized from the
+  descriptors the pool leaves), taken before a refusal task starts. Past it,
+  a connection is closed straight after =accept=, which the client already
+  treats as a failure, so its exec check fails closed.
+
+* Related
+
+  - SEC-640: the command-trace server's frame cap, buffer budget and
+    connection limits.
+
+* Confirmation
+
+  Not yet confirmed. A test with many servers in one process, each at its
+  refusal cap, asserting that the process's open descriptors stay under its
+  limit, would demonstrate it.

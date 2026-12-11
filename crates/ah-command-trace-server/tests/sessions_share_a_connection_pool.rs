@@ -137,7 +137,11 @@ async fn at_the_pool_capacity_another_sessions_exec_checks_are_still_judged() {
     );
 
     // The third session holds nothing: the full pool costs it its tracing
-    // for now, but never its exec checks.
+    // for now, and every exec check it sends after a handshake. The shim's
+    // veto and the recorder's gate handshake first, so in production theirs
+    // fail closed "trace server busy" until those clients mark such
+    // connections one-shot (SEC-640). An exec check sent as a connection's
+    // first frame, as below, is still judged by the session's own policy.
     let mut traced = third.connect().await;
     let refused = handshake(&mut traced).await;
     assert!(!refused.success, "a handshake was served from a full pool");

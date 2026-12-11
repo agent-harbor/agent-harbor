@@ -778,10 +778,6 @@ impl Refusal {
     }
 }
 
-/// The idle connections a session may close: one per connection it was
-/// refused over its share, at most [`MAX_PENDING_RECLAIMS`] owed at once and
-/// each for [`RECLAIM_GRACE`] after the latest refusal, taken by connections
-/// that have been idle for the idle timeout (see [`IDLE_TIMEOUT`]).
 /// How often a session's denied frames and requests are logged: the first
 /// in each 10-second window, with the count of those left out since.
 const DENIAL_LOG_WINDOW: Duration = Duration::from_secs(10);
@@ -822,6 +818,10 @@ impl DenialLog {
     }
 }
 
+/// The idle connections a session may close: one per connection it was
+/// refused over its share, at most [`MAX_PENDING_RECLAIMS`] owed at once and
+/// each for [`RECLAIM_GRACE`] after the latest refusal, taken by connections
+/// that have been idle for the idle timeout (see [`IDLE_TIMEOUT`]).
 #[derive(Default)]
 struct Reclaims {
     owed: Mutex<Owed>,
