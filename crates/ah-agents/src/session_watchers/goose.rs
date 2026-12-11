@@ -60,9 +60,9 @@ use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
 use super::{
-    DEFAULT_POLL_INTERVAL, EntryParseFailures, IncrementalJsonlParser, SessionEntryType,
-    SessionFileEvent, SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
-    SqliteStoreSession, TailWake, recorded_time_span_ms, strip_leading_bom,
+    DEFAULT_POLL_INTERVAL, EntryParseFailures, IncrementalJsonlParser, JsonlFramingLimits,
+    SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
+    SessionWatcherResult, SqliteStoreSession, TailWake, recorded_time_span_ms,
 };
 
 // The JSONL block shape of Agent Harbor's earlier Goose fixtures, still read
@@ -268,7 +268,12 @@ impl GooseSessionWatcher {
     /// the file a session of its own.
     ///
     /// `Ok(false)` when there is no `sessions.db` beside the file, or it holds
-    /// no session of the file's stem.
+    /// no session of the file's stem. The file is framed as the watcher
+    /// frames it, and read only up to the per-session budget
+    /// ([`JsonlFramingLimits::max_session_read_bytes`]): a longer file, a line
+    /// longer than a record may be, or an unterminated last line that is not
+    /// a whole record, is `Ok(false)`, a session of its own, like any line
+    /// that cannot be matched to a row.
     ///
     /// # Errors
     ///
@@ -288,12 +293,19 @@ impl GooseSessionWatcher {
         // with a `created` time cannot be matched to a row: unless it is the
         // `SessionMetadata` header, the file is not held.
         let mut unmatched: HashMap<(String, i64), usize> = HashMap::new();
-        let text = std::fs::read_to_string(jsonl_path)?;
-        // The converter reads past a leading byte order mark
-        // (`IncrementalJsonlParser`), so this check does too: the header
-        // line is matched as the header it is.
-        let text = strip_leading_bom(&text);
-        for (index, line) in text.lines().filter(|line| !line.trim().is_empty()).enumerate() {
+        // The converter's framing ([`IncrementalJsonlParser`]), so the lines
+        // are the records the watcher reads: past a leading byte order mark
+        // (the header line is matched as the header it is), blank lines left
+        // out, and never more than a record's worth of one line in memory.
+        let limits = JsonlFramingLimits::SESSION_WATCHERS;
+        let mut file = std::fs::File::open(jsonl_path)?;
+        if file.metadata()?.len() > limits.max_session_read_bytes {
+            return Ok(false);
+        }
+        let mut parser = IncrementalJsonlParser::with_limits(0, limits);
+        let mut index = 0_usize;
+        let mut held = true;
+        let mut match_line = |line: &str| {
             let value = serde_json::from_str::<serde_json::Value>(line).ok();
             let role = value.as_ref().and_then(|v| v.get("role")).and_then(|r| r.as_str());
             let created = value.as_ref().and_then(|v| v.get("created")).and_then(|c| c.as_i64());
@@ -303,8 +315,22 @@ impl GooseSessionWatcher {
                 }
                 // The header has no `role`.
                 (None, _) if index == 0 && value.as_ref().is_some_and(|v| v.is_object()) => {}
-                _ => return Ok(false),
+                _ => held = false,
             }
+            index += 1;
+        };
+        let read = parser.read_records_from_blocking(
+            &mut file,
+            limits.max_session_read_bytes,
+            |_, line| match_line(&line),
+        )?;
+        // A file without a trailing newline: its last line is a record when
+        // it is a whole JSON value, as a line of its own would be.
+        if let Some((_, line)) = parser.take_complete_partial_line() {
+            match_line(&line);
+        }
+        if !held || !read.reached_end || parser.has_partial_line() || parser.skipped_lines() > 0 {
+            return Ok(false);
         }
         let io_error = |e: rusqlite::Error| SessionWatcherError::Io(std::io::Error::other(e));
         let conn = open_foreign_sqlite(&db_path, ForeignOpenOptions::new().without_side_files())
@@ -1011,14 +1037,15 @@ impl GooseSessionWatcher {
             if let Ok(pos) = file.seek(SeekFrom::End(0)).await {
                 offset.store(pos, Ordering::Relaxed);
                 parser.reset(pos);
-                // If starting from end, we've "missed" existing lines
-                // Count them for line_count tracking
-                if let Ok(content) = tokio::fs::read_to_string(&session_path).await {
-                    line_count = content.lines().count() as u64;
-                }
+                // The lines already written are not read. All the count
+                // decides is whether an appended line is the file's first
+                // (the header), and it is not when anything came before it:
+                // the prefix is not read to count its lines.
+                line_count = u64::from(pos > 0);
                 debug!(
-                    "GooseSessionWatcher: Starting from end at offset {}, line_count={}",
-                    pos, line_count
+                    "GooseSessionWatcher: Starting from end at offset {}, after a header: {}",
+                    pos,
+                    pos > 0
                 );
             }
         }

@@ -276,12 +276,15 @@ impl QwenSessionWatcher {
             if let Ok(pos) = file.seek(SeekFrom::End(0)).await {
                 offset.store(pos, Ordering::Relaxed);
                 parser.reset(pos);
-                if let Ok(content) = tokio::fs::read_to_string(&session_path).await {
-                    line_count = content.lines().count() as u64;
-                }
+                // The lines already written are not read. All the count
+                // decides is whether an appended line is the file's first,
+                // and it is not when anything came before it: the prefix is
+                // not read to count its lines.
+                line_count = u64::from(pos > 0);
                 debug!(
-                    "QwenSessionWatcher: Starting from end at offset {}, line_count={}",
-                    pos, line_count
+                    "QwenSessionWatcher: Starting from end at offset {}, after a first line: {}",
+                    pos,
+                    pos > 0
                 );
             }
         }

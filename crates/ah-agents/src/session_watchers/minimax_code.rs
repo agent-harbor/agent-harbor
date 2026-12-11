@@ -55,8 +55,8 @@ use uuid::Uuid;
 
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IgnoredRecordReason, IncrementalJsonlParser,
-    SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
-    SessionWatcherResult,
+    JsonlFramingLimits, SessionEntryType, SessionFileEvent, SessionFileWatcher,
+    SessionWatcherError, SessionWatcherResult, read_bounded_blocking,
 };
 
 /// The file name of a MiniMax Code session's message history.
@@ -106,8 +106,12 @@ pub fn session_id_from_dir_name(dir_name: &str) -> Option<String> {
 /// `sessionId` when it can be read, else the one the directory name encodes.
 fn session_id_for_log(session_path: &Path) -> Option<String> {
     let dir = session_path.parent()?;
-    let from_manifest = std::fs::read(dir.join(MANIFEST_FILE))
+    // The manifest is one JSON document, as long as a record may be at
+    // most: a larger one is not read.
+    let manifest_limit = JsonlFramingLimits::SESSION_WATCHERS.max_line_bytes as u64;
+    let from_manifest = read_bounded_blocking(&dir.join(MANIFEST_FILE), manifest_limit)
         .ok()
+        .flatten()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .and_then(|manifest| manifest.get("sessionId")?.as_str().map(str::to_string))
         .filter(|id| !id.trim().is_empty());

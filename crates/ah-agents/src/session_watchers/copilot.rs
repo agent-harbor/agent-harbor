@@ -35,9 +35,14 @@ use tracing::{debug, trace, warn};
 use super::recorder_ingest::{NativeSessionFileIdentity, native_session_file_identity};
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IgnoredRecordReason, IncrementalJsonlParser,
-    SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
-    SessionWatcherResult, TailWake,
+    JsonlFramingLimits, SessionEntryType, SessionFileEvent, SessionFileWatcher,
+    SessionWatcherError, SessionWatcherResult, TailWake, prefix_seed_start,
 };
+
+/// How many bytes before its offset the watch keeps, to verify that a log
+/// whose metadata changed still holds what was read (an append), rather than
+/// a rewind or a replacement.
+const CONSUMED_TAIL_VERIFY_BYTES: usize = 256;
 
 /// Return the session ID encoded by a Copilot 1.0.40 session-event path.
 ///
@@ -61,6 +66,16 @@ pub(crate) fn copilot_session_id_from_path(path: &Path) -> Option<String> {
 
     let session_id = uuid::Uuid::parse_str(candidate).ok()?;
     (session_id.get_version() == Some(uuid::Version::Random)).then(|| candidate.to_owned())
+}
+
+/// Where a watch that starts at the end of the log begins
+/// ([`CopilotSessionWatcher::seed_from_prefix`]).
+struct CopilotTailStart {
+    /// The first byte the tail reads.
+    offset: u64,
+    /// Whether [`Self::offset`] is inside a line, whose rest the tail passes
+    /// over.
+    inside_a_line: bool,
 }
 
 /// Progress the watch loop reports back to its [`CopilotSessionWatcher`].
@@ -401,21 +416,59 @@ impl CopilotSessionWatcher {
         Ok(vec![event])
     }
 
-    fn seed_seen_event_ids(bytes: &[u8], complete_end: usize, seen: &mut HashSet<String>) {
-        for line in bytes[..complete_end].split(|byte| *byte == b'\n') {
-            if line.is_empty() {
-                continue;
-            }
-            if let Ok(value) = serde_json::from_slice::<Value>(line) {
+    /// Where a watch that starts at the end of the log begins: just past the
+    /// last complete line of the log as it stands. The ids of the events
+    /// before it go into `seen`, without the events being forwarded, so that
+    /// a later replay of them is suppressed.
+    ///
+    /// The seed reads only the last [`JsonlFramingLimits::max_session_read_bytes`]
+    /// of the log, through the capped framing, never the whole log
+    /// (#680/#681): an event before that is not suppressed should the log
+    /// replay it. When those bytes hold no line end at all (they are all one
+    /// line, which the framing skips anyway), the tail starts inside that
+    /// line, at the first byte read, and `inside_a_line` says so: the tail
+    /// then passes over the rest of the line.
+    async fn seed_from_prefix(
+        file: &mut File,
+        seen: &mut HashSet<String>,
+    ) -> std::io::Result<CopilotTailStart> {
+        let limits = JsonlFramingLimits::SESSION_WATCHERS;
+        let end = file.metadata().await?.len();
+        let start = prefix_seed_start(end, &limits);
+        file.seek(SeekFrom::Start(start)).await?;
+        let mut seed = IncrementalJsonlParser::with_limits(start, limits);
+        if start > 0 {
+            seed.resync_at_next_line();
+        }
+        seed.read_records_from(file, end - start, |_, line| {
+            if let Ok(value) = serde_json::from_str::<Value>(&line) {
                 if let Some(event_id) = value.get("id").and_then(Value::as_str) {
                     seen.insert(event_id.to_string());
                 }
             }
-        }
+        })
+        .await?;
+        let offset = seed.complete_offset();
+        Ok(CopilotTailStart {
+            offset,
+            inside_a_line: start > 0 && offset == start,
+        })
+    }
+
+    /// The (at most [`CONSUMED_TAIL_VERIFY_BYTES`]) bytes of the log just
+    /// before `offset`: the consumed tail of a watch that starts there.
+    async fn bytes_before(file: &mut File, offset: u64) -> std::io::Result<Vec<u8>> {
+        let len = usize::try_from(offset).map_or(CONSUMED_TAIL_VERIFY_BYTES, |offset| {
+            offset.min(CONSUMED_TAIL_VERIFY_BYTES)
+        });
+        let mut bytes = vec![0_u8; len];
+        file.seek(SeekFrom::Start(offset - len as u64)).await?;
+        file.read_exact(&mut bytes).await?;
+        Ok(bytes)
     }
 
     fn extend_consumed_tail(consumed_tail: &mut Vec<u8>, bytes: &[u8]) {
-        const VERIFY_BYTES: usize = 256;
+        const VERIFY_BYTES: usize = CONSUMED_TAIL_VERIFY_BYTES;
         if bytes.len() >= VERIFY_BYTES {
             consumed_tail.clear();
             consumed_tail.extend_from_slice(&bytes[bytes.len() - VERIFY_BYTES..]);
@@ -494,21 +547,21 @@ impl CopilotSessionWatcher {
             .map(|metadata| SessionPathSnapshot::from_metadata(&session_path, &metadata));
 
         if start_from_end {
-            match tokio::fs::read(&session_path).await {
-                Ok(existing) => {
-                    let complete_end = existing
-                        .iter()
-                        .rposition(|byte| *byte == b'\n')
-                        .map_or(0, |newline| newline + 1);
-                    Self::seed_seen_event_ids(&existing, complete_end, &mut seen_event_ids);
-                    let start_offset = complete_end as u64;
-                    if let Err(error) = file.seek(SeekFrom::Start(start_offset)).await {
-                        warn!(%error, "failed to seek Copilot session log to its tail");
-                    } else {
-                        parser.reset(start_offset);
-                        offset.store(start_offset, Ordering::Relaxed);
-                        Self::extend_consumed_tail(&mut consumed_tail, &existing[..complete_end]);
+            let seeded = async {
+                let start = Self::seed_from_prefix(&mut file, &mut seen_event_ids).await?;
+                let before = Self::bytes_before(&mut file, start.offset).await?;
+                file.seek(SeekFrom::Start(start.offset)).await?;
+                Ok::<_, std::io::Error>((start, before))
+            }
+            .await;
+            match seeded {
+                Ok((start, before)) => {
+                    parser.reset(start.offset);
+                    if start.inside_a_line {
+                        parser.resync_at_next_line();
                     }
+                    offset.store(start.offset, Ordering::Relaxed);
+                    Self::extend_consumed_tail(&mut consumed_tail, &before);
                 }
                 Err(error) => {
                     warn!(%error, "failed to inspect Copilot session log before tailing");

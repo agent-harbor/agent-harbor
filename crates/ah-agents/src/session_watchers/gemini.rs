@@ -78,8 +78,9 @@ use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
 use super::{
-    DEFAULT_POLL_INTERVAL, IncrementalJsonlParser, SessionEntryType, SessionFileEvent,
-    SessionFileWatcher, SessionWatcherResult, TailWake,
+    DEFAULT_POLL_INTERVAL, IncrementalJsonlParser, JsonlFramingLimits, SessionEntryType,
+    SessionFileEvent, SessionFileWatcher, SessionWatcherResult, TailWake, prefix_seed_start,
+    read_bounded,
 };
 
 /// Flatten a `@google/genai` `PartListUnion` value into plain text.
@@ -639,6 +640,44 @@ impl GeminiSessionWatcher {
         reader.read(record).no_event_reason()
     }
 
+    /// Teach `reader` the records of the first `end` bytes of
+    /// `session_path` without forwarding them, as a watch that starts at
+    /// `end` must. The prefix is framed as the tail is (capped lines), and
+    /// only its last [`JsonlFramingLimits::max_session_read_bytes`] are read
+    /// ([`prefix_seed_start`]): a message appended again after more than that
+    /// was written since converts again, which is better than a watch that
+    /// cannot start. A read error leaves the reader with what it learned
+    /// before it, with a warning.
+    async fn seed_reader_from_prefix(
+        session_path: &Path,
+        end: u64,
+        reader: &mut GeminiRecordReader,
+    ) {
+        let limits = JsonlFramingLimits::SESSION_WATCHERS;
+        let start = prefix_seed_start(end, &limits);
+        let seeded = async {
+            let mut file = File::open(session_path).await?;
+            file.seek(SeekFrom::Start(start)).await?;
+            let mut seed = IncrementalJsonlParser::with_limits(start, limits);
+            if start > 0 {
+                seed.resync_at_next_line();
+            }
+            seed.read_records_from(&mut file, end - start, |_, line| {
+                let _ = reader.read_line(&line);
+            })
+            .await
+        }
+        .await;
+        if let Err(error) = seeded {
+            warn!(
+                "GeminiSessionWatcher: Error reading the records before offset {} of {}: {}",
+                end,
+                session_path.display(),
+                error
+            );
+        }
+    }
+
     /// Watch the file and emit events on the channel.
     async fn watch_loop(
         session_path: PathBuf,
@@ -699,11 +738,7 @@ impl GeminiSessionWatcher {
                 // The records already written are not forwarded, but the
                 // reader must know their messages, or the next append of one
                 // would convert again.
-                if let Ok(content) = tokio::fs::read_to_string(&session_path).await {
-                    for line in content.lines().filter(|line| !line.trim().is_empty()) {
-                        let _ = reader.read_line(line);
-                    }
-                }
+                Self::seed_reader_from_prefix(&session_path, pos, &mut reader).await;
                 debug!("GeminiSessionWatcher: Starting from end at offset {}", pos);
             }
         }
@@ -802,6 +837,10 @@ impl GeminiSessionWatcher {
         let mut event_index: u64 = 0;
         let mut forward = !start_from_end;
         let mut last_read: Option<Vec<u8>> = None;
+        // A document is one record: it is read whole only when it is no
+        // larger than one may be, and its size is checked before it is read.
+        let limit = JsonlFramingLimits::SESSION_WATCHERS.max_line_bytes as u64;
+        let mut too_large_warned: Option<u64> = None;
         loop {
             if !running.load(Ordering::Relaxed) {
                 return;
@@ -810,8 +849,34 @@ impl GeminiSessionWatcher {
                 running.store(false, Ordering::Relaxed);
                 return;
             }
-            let bytes = match tokio::fs::read(&session_path).await {
-                Ok(bytes) => bytes,
+            let read = match tokio::fs::metadata(&session_path).await {
+                Ok(metadata) if metadata.len() > limit => Ok(None),
+                Ok(_) => read_bounded(&session_path, limit).await,
+                Err(error) => Err(error),
+            };
+            let bytes = match read {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    let size = tokio::fs::metadata(&session_path)
+                        .await
+                        .map_or(limit.saturating_add(1), |metadata| metadata.len());
+                    if too_large_warned != Some(size) {
+                        warn!(
+                            "GeminiSessionWatcher: {} holds {} bytes, more than a session \
+                             document may ({} bytes); it is not read",
+                            session_path.display(),
+                            size,
+                            limit
+                        );
+                        too_large_warned = Some(size);
+                    }
+                    if complete_read {
+                        running.store(false, Ordering::Relaxed);
+                        return;
+                    }
+                    tail_wake.wait().await;
+                    continue;
+                }
                 Err(error) => {
                     trace!("GeminiSessionWatcher: cannot read document yet: {error}");
                     tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;

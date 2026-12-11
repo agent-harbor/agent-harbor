@@ -1,0 +1,1033 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The session watchers' JSONL framing, capped, and their bounded reads of
+//! the files an agent writes (#680/#681).
+//!
+//! Every session watcher reads files the agent controls, outside the agent's
+//! sandbox, in the process that records the session. Neither a hostile agent
+//! nor a damaged file may make that process buffer without bound, so:
+//!
+//! - every watcher frames JSONL through the one [`IncrementalJsonlParser`]
+//!   here, which keeps at most [`JsonlFramingLimits::max_line_bytes`] of a
+//!   line ([`CappedLine`], the bound itself, which other line readers of
+//!   agent-controlled bytes reuse). A longer line is skipped with a warning,
+//!   and framing resumes at the next newline: the watch goes on, and the
+//!   records after the line convert as they would have without it;
+//! - a watcher that reads more than its live tail (the prefix of a file it
+//!   starts at the end of, a document it parses whole, a file it checks
+//!   against another store) reads it through [`read_bounded`],
+//!   [`read_bounded_blocking`] or [`IncrementalJsonlParser::read_records_from`],
+//!   never whole: at most [`JsonlFramingLimits::max_read_bytes`] per read,
+//!   and at most [`JsonlFramingLimits::max_session_read_bytes`] of one
+//!   session's source in all.
+//!
+//! The framing is JSON Lines (<https://jsonlines.org/>): one value per line,
+//! `\n`-terminated (a `\r` before it is trimmed with the line's white space).
+
+use std::io::Read;
+
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tracing::{debug, warn};
+
+use super::jsonl_record_text;
+
+/// The bounds of the session watchers' JSONL framing and reads.
+///
+/// [`Self::SESSION_WATCHERS`] is what every watcher uses; a test that has to
+/// exceed a bound with a small input passes its own to
+/// [`IncrementalJsonlParser::with_limits`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JsonlFramingLimits {
+    /// Per line: the longest line the framing keeps, its `\n` excluded. A
+    /// longer line is skipped with a warning and framing resumes after its
+    /// newline. A document a watcher parses whole (a legacy Gemini CLI
+    /// `session-*.json`, a MiniMax Code `manifest.json`) is one record, and
+    /// is bounded by this too ([`read_bounded`]).
+    pub max_line_bytes: usize,
+    /// Per read: the most bytes one read of a session's source takes. The
+    /// live tails read 8 KiB to 1 MiB at a time; the bounded reads of this
+    /// module never read more than this at once.
+    pub max_read_bytes: usize,
+    /// Per session: the most bytes of one session's source a watcher reads
+    /// outside its live tail. A watch that starts at the end of a file
+    /// learns the records of only this much of the prefix (the end of it);
+    /// a check that has to read a whole file refuses a longer one.
+    pub max_session_read_bytes: u64,
+}
+
+impl JsonlFramingLimits {
+    /// The limits every session watcher frames and reads with.
+    ///
+    /// No record an agent writes in ordinary use comes near 32 MiB: the
+    /// largest the watchers' tests have met are Codex `item_completed`
+    /// records of a few megabytes (see `parse_new_content`'s notes), and a
+    /// Claude Code record holds one message, which the Messages API caps at
+    /// 32 MB per request. A legacy Gemini CLI document is one such record.
+    pub const SESSION_WATCHERS: Self = Self {
+        max_line_bytes: 32 * 1024 * 1024,
+        max_read_bytes: 1024 * 1024,
+        max_session_read_bytes: 256 * 1024 * 1024,
+    };
+}
+
+impl Default for JsonlFramingLimits {
+    fn default() -> Self {
+        Self::SESSION_WATCHERS
+    }
+}
+
+/// A line kept up to a maximum length: the one bound of the session
+/// watchers' framing. [`IncrementalJsonlParser`] keeps its partial line in
+/// one, and so can any other reader of agent-controlled bytes that collects
+/// a line at a time (a scanner of terminal output, say).
+///
+/// Once more than the maximum has arrived, the line is dropped: its bytes are
+/// let go, and the rest of it is refused until the reader ends the line
+/// ([`Self::end_line`], [`Self::clear`]). The next line starts empty, so a
+/// reader resynchronises at its own line terminator.
+#[derive(Debug)]
+pub struct CappedLine {
+    bytes: Vec<u8>,
+    max_bytes: usize,
+    /// Capacity kept between lines; a longer line's memory is given back.
+    retained_capacity: usize,
+    dropped: bool,
+}
+
+impl CappedLine {
+    /// A line of at most `max_bytes`, which keeps no more than `max_bytes`
+    /// (and no more than 64 KiB) of capacity between lines.
+    pub fn new(max_bytes: usize) -> Self {
+        Self::with_retained_capacity(max_bytes, max_bytes.min(64 * 1024))
+    }
+
+    /// A line of at most `max_bytes`, which keeps no more than
+    /// `retained_capacity` of capacity between lines.
+    pub fn with_retained_capacity(max_bytes: usize, retained_capacity: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            max_bytes,
+            retained_capacity,
+            dropped: false,
+        }
+    }
+
+    /// The longest line kept.
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    /// Add `bytes` to the line. `false` when the line is dropped: now,
+    /// because it would grow past the maximum, or already.
+    pub fn extend(&mut self, bytes: &[u8]) -> bool {
+        if self.dropped {
+            return false;
+        }
+        if self.bytes.len().saturating_add(bytes.len()) > self.max_bytes {
+            self.drop_line();
+            return false;
+        }
+        self.bytes.extend_from_slice(bytes);
+        true
+    }
+
+    /// Add one byte to the line ([`Self::extend`]).
+    pub fn push(&mut self, byte: u8) -> bool {
+        self.extend(std::slice::from_ref(&byte))
+    }
+
+    /// Drop the line: let its bytes go and refuse the rest of it.
+    pub fn drop_line(&mut self) {
+        self.release();
+        self.dropped = true;
+    }
+
+    /// Whether the line is dropped.
+    pub fn is_dropped(&self) -> bool {
+        self.dropped
+    }
+
+    /// The line kept so far: empty once dropped.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The length of the line kept so far.
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Whether nothing of the line is kept.
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// End the line: its bytes, or `None` when it was dropped. The next
+    /// line starts empty.
+    pub fn end_line(&mut self) -> Option<Vec<u8>> {
+        if std::mem::replace(&mut self.dropped, false) {
+            return None;
+        }
+        Some(std::mem::take(&mut self.bytes))
+    }
+
+    /// Forget the line, dropped or not: the next byte starts a new one.
+    pub fn clear(&mut self) {
+        self.release();
+        self.dropped = false;
+    }
+
+    fn release(&mut self) {
+        if self.bytes.capacity() > self.retained_capacity {
+            self.bytes = Vec::new();
+        } else {
+            self.bytes.clear();
+        }
+    }
+}
+
+/// What [`IncrementalJsonlParser::read_records_from`] read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundedRead {
+    /// The bytes read and framed.
+    pub bytes: u64,
+    /// Whether the source ended within the budget. `false` when the budget
+    /// was spent with more of the source left: what follows was not read.
+    pub reached_end: bool,
+}
+
+/// Incremental JSONL parser for append-only session files, with a bounded
+/// line buffer.
+///
+/// This struct handles the incremental parsing of JSONL files where new
+/// lines are appended over time. It tracks the current file position and
+/// only parses newly added content. It buffers the line a read ends inside
+/// until a later read brings its newline, but never more than
+/// [`JsonlFramingLimits::max_line_bytes`] of it ([`CappedLine`]): a longer
+/// line is skipped, with one warning, and the bytes up to its newline are
+/// passed over without being kept.
+#[derive(Debug)]
+pub struct IncrementalJsonlParser {
+    /// Current byte offset in the file
+    offset: u64,
+    /// The offset of the first byte of the line being read: buffered,
+    /// passed over, or not begun (then [`Self::offset`]).
+    line_start: u64,
+    /// Raw bytes for an incomplete line (partial JSON that spans reads).
+    ///
+    /// Keeping this buffer as bytes is important because an append/read
+    /// boundary may fall inside a multi-byte UTF-8 code point. Decoding only
+    /// after the terminating newline arrives preserves the original text.
+    /// Dropped while a line is passed over.
+    line: CappedLine,
+    /// Whether the line being passed over is the rest of a line a read
+    /// started inside ([`Self::resync_at_next_line`]) rather than an
+    /// over-long one: it is neither warned about nor counted.
+    resyncing: bool,
+    /// The bounds this parser frames with.
+    limits: JsonlFramingLimits,
+    /// Lines skipped for being longer than the per-line maximum.
+    skipped_lines: u64,
+    /// Bytes the newline search has examined so far, so that a test can bound
+    /// the framing's work by the input's size.
+    #[cfg(test)]
+    newline_scan_bytes: u64,
+    /// The most bytes the line buffer has held, so that a test can bound the
+    /// framing's memory by the per-line maximum.
+    #[cfg(test)]
+    peak_buffered_bytes: usize,
+}
+
+impl IncrementalJsonlParser {
+    /// Create a new incremental parser starting at the given offset, with
+    /// the session watchers' limits ([`JsonlFramingLimits::SESSION_WATCHERS`]).
+    pub fn new(start_offset: u64) -> Self {
+        Self::with_limits(start_offset, JsonlFramingLimits::SESSION_WATCHERS)
+    }
+
+    /// Create a new incremental parser starting at the given offset, with
+    /// `limits`.
+    pub fn with_limits(start_offset: u64, limits: JsonlFramingLimits) -> Self {
+        Self {
+            offset: start_offset,
+            line_start: start_offset,
+            line: CappedLine::with_retained_capacity(limits.max_line_bytes, limits.max_read_bytes),
+            resyncing: false,
+            limits,
+            skipped_lines: 0,
+            #[cfg(test)]
+            newline_scan_bytes: 0,
+            #[cfg(test)]
+            peak_buffered_bytes: 0,
+        }
+    }
+
+    /// The bounds this parser frames with.
+    pub fn limits(&self) -> JsonlFramingLimits {
+        self.limits
+    }
+
+    /// Bytes the newline search has examined since the parser was created.
+    #[cfg(test)]
+    pub(crate) fn newline_scan_bytes(&self) -> u64 {
+        self.newline_scan_bytes
+    }
+
+    /// The most bytes the line buffer has held since the parser was created.
+    #[cfg(test)]
+    pub(crate) fn peak_buffered_bytes(&self) -> usize {
+        self.peak_buffered_bytes
+    }
+
+    /// Get the current file offset.
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// How many lines this parser skipped for being longer than
+    /// [`JsonlFramingLimits::max_line_bytes`] (a line still being skipped
+    /// included).
+    pub fn skipped_lines(&self) -> u64 {
+        self.skipped_lines
+    }
+
+    /// Parse new content and extract complete JSON lines.
+    ///
+    /// This method handles partial lines that may span multiple reads.
+    /// It returns the (line_start_offset, json_string) pairs of the complete
+    /// lines, each trimmed ([`jsonl_record_text`]); blank lines are left out,
+    /// and so is a line longer than [`JsonlFramingLimits::max_line_bytes`],
+    /// which is warned about once and passed over up to its newline.
+    ///
+    /// # Arguments
+    ///
+    /// * `content` - New content to parse (bytes read from the file)
+    pub fn parse_new_content(&mut self, content: &[u8]) -> Vec<(u64, String)> {
+        let mut results = Vec::new();
+        let content_start = self.offset;
+        self.offset += content.len() as u64;
+        // Only the new bytes are searched: the buffered partial line holds no
+        // newline, since every call consumes the buffer up to its last one.
+        // Searching the whole partial line again on every read made a record
+        // that arrives over `k` reads cost `k²/2` reads' worth of scanning: a
+        // Codex `item_completed` record of 2.4 MB, read 8 KiB at a time,
+        // scanned 350 MB, and one 467 MB rollout of such records 6.4 GB,
+        // enough to exceed the import audit's per-file limit.
+        //
+        // A newline terminates the entire JSON record, so decoding only then
+        // cannot mistake a valid UTF-8 prefix for malformed input merely
+        // because a previous file read ended in the middle of a code point.
+        let mut from = 0;
+        loop {
+            let newline = self.find_newline(content, from);
+            let piece = &content[from..newline.unwrap_or(content.len())];
+            let Some(newline) = newline else {
+                if !piece.is_empty() {
+                    self.keep(piece);
+                }
+                break;
+            };
+            if self.line.is_dropped() {
+                self.end_skipped_line(content_start + newline as u64);
+            } else if self.line.is_empty() && piece.len() <= self.limits.max_line_bytes {
+                // The common case: a whole line within one read, framed
+                // where it lies.
+                push_record(&mut results, self.line_start, piece);
+            } else if self.keep(piece) {
+                push_record(&mut results, self.line_start, self.line.as_bytes());
+            }
+            self.line.clear();
+            self.resyncing = false;
+            from = newline + 1;
+            self.line_start = content_start + from as u64;
+        }
+        results
+    }
+
+    /// Add `piece` to the line being read, unless it is being passed over.
+    /// `false` when the line is passed over: from before, or from now on,
+    /// because `piece` takes it past the limit (warned about and counted).
+    fn keep(&mut self, piece: &[u8]) -> bool {
+        if self.line.is_dropped() {
+            return false;
+        }
+        let seen = self.line.len() + piece.len();
+        if self.line.extend(piece) {
+            #[cfg(test)]
+            {
+                self.peak_buffered_bytes = self.peak_buffered_bytes.max(self.line.len());
+            }
+            return true;
+        }
+        // Past the limit: the line is let go, and its bytes up to the
+        // newline are passed over, so the memory it takes is a read's, not
+        // the line's.
+        warn!(
+            line_offset = self.line_start,
+            bytes_seen = seen,
+            max_line_bytes = self.limits.max_line_bytes,
+            "session watcher: skipping a JSONL line longer than the limit; \
+             framing resumes at its newline"
+        );
+        self.skipped_lines += 1;
+        false
+    }
+
+    /// The index of the first newline in `content` at or after `from`.
+    fn find_newline(&mut self, content: &[u8], from: usize) -> Option<usize> {
+        let rest = &content[from..];
+        // `contains` on bytes is core's word-at-a-time `memchr`, so a read
+        // with no newline in it (most of a long or skipped line) is passed
+        // over without a byte-by-byte search.
+        let found = if rest.contains(&b'\n') {
+            rest.iter().position(|byte| *byte == b'\n')
+        } else {
+            None
+        };
+        #[cfg(test)]
+        {
+            self.newline_scan_bytes +=
+                found.map_or(content.len() - from, |position| position + 1) as u64;
+        }
+        found.map(|position| from + position)
+    }
+
+    /// The line being passed over ended with the newline at
+    /// `newline_offset`.
+    fn end_skipped_line(&self, newline_offset: u64) {
+        if !self.resyncing {
+            debug!(
+                line_offset = self.line_start,
+                line_bytes = newline_offset - self.line_start,
+                "session watcher: skipped an over-long JSONL line"
+            );
+        }
+    }
+
+    /// Frame nothing until the next newline: the parser's next byte may be
+    /// inside a line, which a read that starts there must not take for a
+    /// record of its own. Drops any buffered partial line.
+    pub fn resync_at_next_line(&mut self) {
+        self.line.drop_line();
+        self.resyncing = true;
+        self.line_start = self.offset;
+    }
+
+    /// Clear the parser state and reset to a new offset.
+    pub fn reset(&mut self, new_offset: u64) {
+        self.offset = new_offset;
+        self.line_start = new_offset;
+        self.line.clear();
+        self.resyncing = false;
+    }
+
+    /// Check if there's a partial line buffered, or one being passed over.
+    pub fn has_partial_line(&self) -> bool {
+        !self.line.is_empty() || self.line.is_dropped()
+    }
+
+    /// The offset just past the last complete line: [`Self::offset`] less the
+    /// buffered partial line, or the start of a line being passed over. A
+    /// reader whose progress marker must not count bytes it has not turned
+    /// into records yet reports this one.
+    pub fn complete_offset(&self) -> u64 {
+        self.line_start
+    }
+
+    /// Take the buffered partial line, with its offset, when it is already a
+    /// complete JSON value: the last record of a file written whole without a
+    /// trailing newline (Cursor's agent transcripts are, `crate::cursor_session`).
+    ///
+    /// A JSON value that parses cannot grow into another record without a
+    /// newline first, so taking it never splits a record a writer is still
+    /// appending; the newline that may follow it later yields an empty line,
+    /// which [`Self::parse_new_content`] skips. A partial line that does not
+    /// parse (a record still being written) stays buffered, and a line being
+    /// passed over is never a record.
+    pub fn take_complete_partial_line(&mut self) -> Option<(u64, String)> {
+        if self.line.is_dropped() {
+            return None;
+        }
+        let start = self.line_start;
+        let line = String::from_utf8_lossy(self.line.as_bytes());
+        let trimmed = jsonl_record_text(&line, start);
+        if trimmed.is_empty() || serde_json::from_str::<serde_json::Value>(trimmed).is_err() {
+            return None;
+        }
+        let record = trimmed.to_string();
+        self.line.clear();
+        self.line_start = self.offset;
+        Some((start, record))
+    }
+
+    /// Read `source` from where it stands, up to its end or for at most
+    /// `budget` bytes, in reads of at most [`JsonlFramingLimits::max_read_bytes`],
+    /// and hand each complete record to `on_record`. The parser's offset must
+    /// be the source's position. A record the budget cuts off stays
+    /// buffered ([`Self::has_partial_line`]).
+    ///
+    /// # Errors
+    ///
+    /// The first read error, after the records read before it were handed on.
+    ///
+    /// When the budget is spent, one more byte is read to learn whether the
+    /// source goes on ([`BoundedRead::reached_end`]); it is not framed, and
+    /// the source is left past it.
+    pub async fn read_records_from<R>(
+        &mut self,
+        source: &mut R,
+        budget: u64,
+        mut on_record: impl FnMut(u64, String),
+    ) -> std::io::Result<BoundedRead>
+    where
+        R: AsyncRead + Unpin + ?Sized,
+    {
+        let mut buffer = vec![0_u8; self.read_size(budget)];
+        let mut read = 0_u64;
+        while read < budget {
+            let want = chunk_len(buffer.len(), budget - read);
+            let got = source.read(&mut buffer[..want]).await?;
+            if got == 0 {
+                return Ok(BoundedRead {
+                    bytes: read,
+                    reached_end: true,
+                });
+            }
+            read += got as u64;
+            for (offset, record) in self.parse_new_content(&buffer[..got]) {
+                on_record(offset, record);
+            }
+        }
+        let more = source.read(&mut buffer[..1]).await? != 0;
+        Ok(BoundedRead {
+            bytes: read,
+            reached_end: !more,
+        })
+    }
+
+    /// [`Self::read_records_from`] for a blocking reader.
+    ///
+    /// # Errors
+    ///
+    /// The first read error, after the records read before it were handed on.
+    pub fn read_records_from_blocking<R>(
+        &mut self,
+        source: &mut R,
+        budget: u64,
+        mut on_record: impl FnMut(u64, String),
+    ) -> std::io::Result<BoundedRead>
+    where
+        R: Read + ?Sized,
+    {
+        let mut buffer = vec![0_u8; self.read_size(budget)];
+        let mut read = 0_u64;
+        while read < budget {
+            let want = chunk_len(buffer.len(), budget - read);
+            let got = match source.read(&mut buffer[..want]) {
+                Ok(got) => got,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            if got == 0 {
+                return Ok(BoundedRead {
+                    bytes: read,
+                    reached_end: true,
+                });
+            }
+            read += got as u64;
+            for (offset, record) in self.parse_new_content(&buffer[..got]) {
+                on_record(offset, record);
+            }
+        }
+        let mut probe = [0_u8; 1];
+        let more = loop {
+            match source.read(&mut probe) {
+                Ok(got) => break got != 0,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        };
+        Ok(BoundedRead {
+            bytes: read,
+            reached_end: !more,
+        })
+    }
+
+    /// The buffer size for a bounded read of `budget` bytes: one read's
+    /// worth at most, and at least one byte (the end-of-source probe).
+    fn read_size(&self, budget: u64) -> usize {
+        chunk_len(self.limits.max_read_bytes.max(1), budget).max(1)
+    }
+}
+
+/// `capacity`, or `remaining` when that is smaller.
+fn chunk_len(capacity: usize, remaining: u64) -> usize {
+    usize::try_from(remaining).map_or(capacity, |remaining| capacity.min(remaining))
+}
+
+/// Push the record on `line`, which starts at `line_offset`, unless it is
+/// blank.
+fn push_record(results: &mut Vec<(u64, String)>, line_offset: u64, line: &[u8]) {
+    let line = String::from_utf8_lossy(line);
+    let trimmed = jsonl_record_text(&line, line_offset);
+    if !trimmed.is_empty() {
+        results.push((line_offset, trimmed.to_string()));
+    }
+}
+
+/// The first byte a watch that starts at `end` of a file reads the file's
+/// records from, to learn them without forwarding them: the last
+/// [`JsonlFramingLimits::max_session_read_bytes`] of the prefix, and one byte
+/// before them, so that a line starting exactly there is kept
+/// ([`IncrementalJsonlParser::resync_at_next_line`] passes over the line the
+/// read starts in, up to and including its newline).
+pub fn prefix_seed_start(end: u64, limits: &JsonlFramingLimits) -> u64 {
+    end.saturating_sub(limits.max_session_read_bytes).saturating_sub(1)
+}
+
+/// Read `path` whole when it holds at most `limit` bytes: `Ok(None)` when it
+/// holds more. Never reads more than `limit + 1` bytes, whatever the file's
+/// metadata says, in reads of the file system's choosing.
+///
+/// # Errors
+///
+/// The file cannot be opened or read.
+pub async fn read_bounded(path: &std::path::Path, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
+    let file = tokio::fs::File::open(path).await?;
+    let hint = file.metadata().await.map_or(0, |metadata| metadata.len());
+    let mut bytes = Vec::with_capacity(bounded_capacity(hint, limit));
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes).await?;
+    Ok((bytes.len() as u64 <= limit).then_some(bytes))
+}
+
+/// [`read_bounded`], blocking.
+///
+/// # Errors
+///
+/// The file cannot be opened or read.
+pub fn read_bounded_blocking(
+    path: &std::path::Path,
+    limit: u64,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let file = std::fs::File::open(path)?;
+    let hint = file.metadata().map_or(0, |metadata| metadata.len());
+    let mut bytes = Vec::with_capacity(bounded_capacity(hint, limit));
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= limit).then_some(bytes))
+}
+
+/// The capacity to read a file of `len` bytes (its metadata's word, which a
+/// growing or lying file need not keep) into, when at most `limit + 1` bytes
+/// of it are read.
+fn bounded_capacity(len: u64, limit: u64) -> usize {
+    chunk_len(usize::MAX, len.min(limit.saturating_add(1)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+    use std::path::{Path, PathBuf};
+
+    use super::*;
+
+    /// A log file of its own for one test, under the crate's
+    /// `target/test-logs`; the assertions name it, with its size, on failure.
+    fn test_log(name: &str) -> PathBuf {
+        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-logs/session-watchers-capped-framing");
+        std::fs::create_dir_all(&directory).expect("create the test log directory");
+        let path = directory.join(format!(
+            "{name}-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, "capped JSONL framing test log\n").expect("create the test log");
+        path
+    }
+
+    /// `log` and its size, for an assertion message.
+    fn hint(log: &Path) -> String {
+        let size = std::fs::metadata(log).map(|metadata| metadata.len()).unwrap_or(0);
+        format!("log={} ({size} bytes)", log.display())
+    }
+
+    /// Append `line` to `log`.
+    fn note(log: &Path, line: &str) {
+        let mut file =
+            std::fs::OpenOptions::new().append(true).open(log).expect("open the test log");
+        writeln!(file, "{line}").expect("write the test log");
+    }
+
+    /// Limits small enough for a test to exceed with a few bytes.
+    fn small(max_line_bytes: usize) -> JsonlFramingLimits {
+        JsonlFramingLimits {
+            max_line_bytes,
+            max_read_bytes: 16,
+            max_session_read_bytes: 1024,
+        }
+    }
+
+    /// Feed `input` to `parser` in reads of `chunk` bytes, as a watcher does.
+    fn parse_in_chunks(
+        parser: &mut IncrementalJsonlParser,
+        input: &[u8],
+        chunk: usize,
+    ) -> Vec<(u64, String)> {
+        let mut results = Vec::new();
+        for piece in input.chunks(chunk) {
+            results.extend(parser.parse_new_content(piece));
+        }
+        results
+    }
+
+    /// A capped line keeps up to its maximum, drops the whole line past it
+    /// (letting its memory go), refuses the rest of it until it ends, and
+    /// starts the next one empty.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_capped_line_drops_a_line_past_its_maximum_until_the_line_ends() {
+        let mut line = CappedLine::new(4);
+        assert!(line.extend(b"ab"));
+        assert!(line.push(b'c'));
+        assert!(line.push(b'd'));
+        assert_eq!(line.as_bytes(), b"abcd");
+        assert_eq!(line.end_line(), Some(b"abcd".to_vec()));
+        assert!(line.is_empty());
+
+        assert!(line.extend(b"abc"));
+        assert!(!line.extend(b"de"), "past the maximum");
+        assert!(line.is_dropped());
+        assert!(line.is_empty(), "a dropped line's bytes are let go");
+        assert!(!line.push(b'f'), "the rest of a dropped line is refused");
+        assert_eq!(line.end_line(), None);
+        assert!(line.push(b'g'), "the next line starts empty");
+        assert_eq!(line.end_line(), Some(b"g".to_vec()));
+
+        let mut big = CappedLine::with_retained_capacity(1 << 20, 16);
+        assert!(big.extend(&[b'x'; 1000]));
+        big.clear();
+        assert!(
+            big.bytes.capacity() <= 16,
+            "a long line's memory is given back"
+        );
+        assert!(!big.is_dropped());
+    }
+
+    /// A line longer than the limit is skipped, whatever the read size, and
+    /// the records around it frame as they would without it, at their own
+    /// offsets; the line buffer never holds more than the limit; a line of
+    /// exactly the limit is kept.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn an_over_long_line_is_skipped_and_framing_resumes_at_its_newline() {
+        let log = test_log("over-long-line");
+        let limit = 32;
+        let exact = format!("{{\"k\":\"{}\"}}", "x".repeat(limit - 8));
+        assert_eq!(exact.len(), limit);
+        let over = format!("{{\"k\":\"{}\"}}", "y".repeat(limit - 7));
+        assert_eq!(over.len(), limit + 1);
+        let mut input = Vec::new();
+        input.extend_from_slice(b"{\"a\":1}\n");
+        input.extend_from_slice(over.as_bytes());
+        input.extend_from_slice(b"\n");
+        input.extend_from_slice(exact.as_bytes());
+        input.extend_from_slice(b"\n");
+        input.extend_from_slice(&[b'z'; 1000]);
+        input.extend_from_slice(b"\n{\"b\":2}\n");
+        let b_offset = (input.len() - b"{\"b\":2}\n".len()) as u64;
+        let exact_offset = (8 + over.len() + 1) as u64;
+        let expected = vec![
+            (0, "{\"a\":1}".to_string()),
+            (exact_offset, exact.clone()),
+            (b_offset, "{\"b\":2}".to_string()),
+        ];
+        for chunk in (1..=70).chain([999, 1000, 1001, input.len()]) {
+            let mut parser = IncrementalJsonlParser::with_limits(0, small(limit));
+            let results = parse_in_chunks(&mut parser, &input, chunk);
+            note(
+                &log,
+                &format!(
+                    "chunk={chunk} records={} skipped={} peak={} scanned={}",
+                    results.len(),
+                    parser.skipped_lines(),
+                    parser.peak_buffered_bytes(),
+                    parser.newline_scan_bytes()
+                ),
+            );
+            assert_eq!(results, expected, "read size {chunk}; {}", hint(&log));
+            assert_eq!(
+                parser.skipped_lines(),
+                2,
+                "read size {chunk}; {}",
+                hint(&log)
+            );
+            assert!(
+                parser.peak_buffered_bytes() <= limit,
+                "read size {chunk}: buffered {} bytes; {}",
+                parser.peak_buffered_bytes(),
+                hint(&log)
+            );
+            assert!(
+                parser.newline_scan_bytes() <= input.len() as u64,
+                "read size {chunk}; {}",
+                hint(&log)
+            );
+            assert_eq!(
+                (
+                    parser.offset(),
+                    parser.complete_offset(),
+                    parser.has_partial_line()
+                ),
+                (input.len() as u64, input.len() as u64, false),
+                "read size {chunk}; {}",
+                hint(&log)
+            );
+        }
+    }
+
+    /// While an over-long line is being passed over the parser reports a
+    /// partial line at the line's start, never takes it for a whole record,
+    /// and a reset ends the skip.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_line_being_skipped_is_a_partial_line_that_is_never_a_record() {
+        let mut parser = IncrementalJsonlParser::with_limits(0, small(8));
+        assert!(parser.parse_new_content(b"{}\n{\"long\":1}").len() == 1);
+        assert!(parser.has_partial_line());
+        assert_eq!(parser.complete_offset(), 3);
+        assert_eq!(parser.take_complete_partial_line(), None);
+        assert_eq!(parser.skipped_lines(), 1);
+        // More of it, then its newline: nothing, then the next record.
+        assert!(parser.parse_new_content(b"23}").is_empty());
+        assert_eq!(parser.complete_offset(), 3);
+        assert_eq!(
+            parser.parse_new_content(b"\n{}\n"),
+            vec![(17, "{}".to_string())]
+        );
+        assert!(!parser.has_partial_line());
+
+        parser.parse_new_content(b"{\"again\":true}");
+        assert!(parser.has_partial_line());
+        parser.reset(100);
+        assert!(!parser.has_partial_line());
+        assert_eq!(
+            parser.parse_new_content(b"{}\n"),
+            vec![(100, "{}".to_string())]
+        );
+        assert_eq!(parser.skipped_lines(), 2);
+    }
+
+    /// A read that starts inside a line frames nothing before the next
+    /// newline, quietly: it is not an over-long line.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_read_that_starts_inside_a_line_resynchronises_at_the_next_newline() {
+        let mut parser = IncrementalJsonlParser::new(40);
+        parser.resync_at_next_line();
+        assert!(parser.has_partial_line());
+        assert_eq!(parser.complete_offset(), 40);
+        assert_eq!(
+            parser.parse_new_content(b"\":1}\n{\"b\":2}\n"),
+            vec![(45, "{\"b\":2}".to_string())]
+        );
+        assert_eq!(parser.skipped_lines(), 0);
+    }
+
+    /// A gibibyte line with no newline, streamed through the watchers' own
+    /// limits a mebibyte at a time (and never allocated: one mebibyte is fed
+    /// 1024 times), keeps at most the per-line maximum in memory, and the
+    /// record after it frames at its offset.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_gibibyte_line_keeps_at_most_the_per_line_maximum() {
+        let log = test_log("gibibyte-line");
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let piece = vec![b'x'; 1024 * 1024];
+        let mut parser = IncrementalJsonlParser::new(0);
+        assert_eq!(
+            parser.parse_new_content(b"{\"before\":1}\n"),
+            vec![(0, "{\"before\":1}".to_string())]
+        );
+        for _ in 0..GIB / piece.len() as u64 {
+            assert!(
+                parser.parse_new_content(&piece).is_empty(),
+                "{}",
+                hint(&log)
+            );
+        }
+        let after = parser.parse_new_content(b"\n{\"after\":2}\n");
+        note(
+            &log,
+            &format!(
+                "peak_buffered={} skipped={} offset={}",
+                parser.peak_buffered_bytes(),
+                parser.skipped_lines(),
+                parser.offset()
+            ),
+        );
+        assert!(
+            parser.peak_buffered_bytes() <= JsonlFramingLimits::SESSION_WATCHERS.max_line_bytes,
+            "{}",
+            hint(&log)
+        );
+        assert_eq!(parser.skipped_lines(), 1, "{}", hint(&log));
+        assert_eq!(
+            after,
+            vec![(13 + GIB + 1, "{\"after\":2}".to_string())],
+            "{}",
+            hint(&log)
+        );
+        assert!(
+            parser.line.bytes.capacity() <= JsonlFramingLimits::SESSION_WATCHERS.max_read_bytes,
+            "a skipped line's memory is given back; {}",
+            hint(&log)
+        );
+    }
+
+    /// A reader that refuses a read larger than `max`.
+    struct ReadSizeGuard<R> {
+        inner: R,
+        max: usize,
+        largest: usize,
+    }
+
+    impl<R: std::io::Read> std::io::Read for ReadSizeGuard<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.largest = self.largest.max(buf.len());
+            assert!(buf.len() <= self.max, "a read of {} bytes", buf.len());
+            self.inner.read(buf)
+        }
+    }
+
+    /// A bounded read takes at most one read's worth at a time, stops at its
+    /// budget, and says whether the source went on past it; a record the
+    /// budget cuts off is not handed on.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_bounded_read_reads_at_most_its_budget_in_reads_of_at_most_the_read_size() {
+        let input = b"{\"a\":1}\n{\"b\":2}\n{\"c\":3}\n".to_vec();
+        let limits = small(64);
+        for budget in 0..=input.len() as u64 + 2 {
+            let mut source = ReadSizeGuard {
+                inner: std::io::Cursor::new(input.clone()),
+                max: limits.max_read_bytes,
+                largest: 0,
+            };
+            let mut parser = IncrementalJsonlParser::with_limits(0, limits);
+            let mut records = Vec::new();
+            let read = parser
+                .read_records_from_blocking(&mut source, budget, |offset, record| {
+                    records.push((offset, record));
+                })
+                .expect("read");
+            let complete =
+                input[..read.bytes as usize].iter().filter(|byte| **byte == b'\n').count();
+            assert_eq!(
+                read.bytes,
+                budget.min(input.len() as u64),
+                "budget {budget}"
+            );
+            assert_eq!(
+                read.reached_end,
+                budget >= input.len() as u64,
+                "budget {budget}"
+            );
+            assert_eq!(records.len(), complete, "budget {budget}");
+            assert!(source.largest <= limits.max_read_bytes, "budget {budget}");
+        }
+    }
+
+    /// The asynchronous bounded read frames as the blocking one does.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_async_bounded_read_frames_as_the_blocking_one() {
+        let input = b"{\"a\":1}\n{\"b\":2}\n{\"c\":3}".to_vec();
+        for budget in [0, 5, 8, 16, 23, 100] {
+            let mut blocking = IncrementalJsonlParser::with_limits(0, small(64));
+            let mut want = Vec::new();
+            let want_read = blocking
+                .read_records_from_blocking(
+                    &mut std::io::Cursor::new(input.clone()),
+                    budget,
+                    |offset, record| want.push((offset, record)),
+                )
+                .expect("read");
+            let mut parser = IncrementalJsonlParser::with_limits(0, small(64));
+            let mut got = Vec::new();
+            let got_read = parser
+                .read_records_from(
+                    &mut std::io::Cursor::new(input.clone()),
+                    budget,
+                    |offset, record| got.push((offset, record)),
+                )
+                .await
+                .expect("read");
+            assert_eq!((got, got_read), (want, want_read), "budget {budget}");
+            assert_eq!(parser.has_partial_line(), blocking.has_partial_line());
+        }
+    }
+
+    /// A file is read whole only when it is no larger than the limit, and a
+    /// huge (sparse) one is refused after reading one byte past the limit,
+    /// whatever its size.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_bounded_whole_read_refuses_a_file_over_its_limit() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let small_file = dir.path().join("small.json");
+        std::fs::write(&small_file, b"{\"a\":1}").expect("write");
+        assert_eq!(
+            read_bounded(&small_file, 7).await.expect("read"),
+            Some(b"{\"a\":1}".to_vec())
+        );
+        assert_eq!(read_bounded(&small_file, 6).await.expect("read"), None);
+        assert_eq!(
+            read_bounded_blocking(&small_file, 7).expect("read"),
+            Some(b"{\"a\":1}".to_vec())
+        );
+        assert_eq!(read_bounded_blocking(&small_file, 6).expect("read"), None);
+
+        let huge = dir.path().join("huge.json");
+        let file = std::fs::File::create(&huge).expect("create");
+        file.set_len(1 << 40).expect("a sparse file of a tebibyte");
+        drop(file);
+        assert_eq!(read_bounded(&huge, 1024).await.expect("read"), None);
+        assert_eq!(read_bounded_blocking(&huge, 1024).expect("read"), None);
+    }
+
+    /// A seed of a prefix reads its last per-session budget's worth, from one
+    /// byte before it, so that a line starting at the boundary is kept.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_prefix_seed_reads_the_end_of_the_prefix() {
+        let limits = small(64);
+        assert_eq!(prefix_seed_start(0, &limits), 0);
+        assert_eq!(prefix_seed_start(1024, &limits), 0);
+        assert_eq!(prefix_seed_start(1025, &limits), 0);
+        assert_eq!(prefix_seed_start(1026, &limits), 1);
+        assert_eq!(prefix_seed_start(5000, &limits), 5000 - 1024 - 1);
+
+        // A record that starts exactly at the boundary is framed.
+        let mut input = vec![b'x'; 9];
+        input.push(b'\n');
+        input.extend_from_slice(b"{\"kept\":1}\n");
+        let limits = JsonlFramingLimits {
+            max_session_read_bytes: (input.len() - 10) as u64,
+            ..small(64)
+        };
+        let start = prefix_seed_start(input.len() as u64, &limits);
+        assert_eq!(start, 9);
+        let mut parser = IncrementalJsonlParser::with_limits(start, limits);
+        parser.resync_at_next_line();
+        let mut records = Vec::new();
+        parser
+            .read_records_from_blocking(
+                &mut std::io::Cursor::new(input[start as usize..].to_vec()),
+                input.len() as u64 - start,
+                |offset, record| records.push((offset, record)),
+            )
+            .expect("read");
+        assert_eq!(records, vec![(10, "{\"kept\":1}".to_string())]);
+    }
+}

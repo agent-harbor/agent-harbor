@@ -92,7 +92,11 @@ pub mod discovery_wake;
 pub mod gemini;
 pub mod goose;
 pub mod grok;
+// The child processes it spawns measure their memory with `getrusage(2)`.
+#[cfg(all(test, unix))]
+mod hostile_stream_tests;
 pub mod ignored;
+pub mod jsonl_framing;
 pub mod minimax_code;
 pub mod muse;
 pub mod native_watch_hub;
@@ -138,6 +142,10 @@ pub use gemini::{
 pub use goose::GooseSessionWatcher;
 pub use grok::GrokSessionWatcher;
 pub use ignored::IgnoredRecordReason;
+pub use jsonl_framing::{
+    BoundedRead, CappedLine, IncrementalJsonlParser, JsonlFramingLimits, prefix_seed_start,
+    read_bounded, read_bounded_blocking,
+};
 pub use minimax_code::{MinimaxCodeSessionWatcher, is_minimax_code_session_log};
 pub use muse::{MuseRecordParser, MuseSessionWatcher};
 pub use one_shot::{holds_recognized_records, read_complete_session_file};
@@ -1440,150 +1448,6 @@ pub fn jsonl_record_text(line: &str, line_offset: u64) -> &str {
         line
     };
     line.trim()
-}
-
-/// Incremental JSONL parser for append-only session files.
-///
-/// This struct handles the incremental parsing of JSONL files where new
-/// lines are appended over time. It tracks the current file position and
-/// only parses newly added content.
-#[derive(Debug)]
-pub struct IncrementalJsonlParser {
-    /// Current byte offset in the file
-    offset: u64,
-    /// Raw bytes for an incomplete line (partial JSON that spans reads).
-    ///
-    /// Keeping this buffer as bytes is important because an append/read
-    /// boundary may fall inside a multi-byte UTF-8 code point. Decoding only
-    /// after the terminating newline arrives preserves the original text.
-    line_buffer: Vec<u8>,
-    /// Bytes the newline search has examined so far, so that a test can bound
-    /// the framing's work by the input's size.
-    #[cfg(test)]
-    newline_scan_bytes: u64,
-}
-
-impl IncrementalJsonlParser {
-    /// Create a new incremental parser starting at the given offset.
-    pub fn new(start_offset: u64) -> Self {
-        Self {
-            offset: start_offset,
-            line_buffer: Vec::new(),
-            #[cfg(test)]
-            newline_scan_bytes: 0,
-        }
-    }
-
-    /// Bytes the newline search has examined since the parser was created.
-    #[cfg(test)]
-    pub(crate) fn newline_scan_bytes(&self) -> u64 {
-        self.newline_scan_bytes
-    }
-
-    /// Get the current file offset.
-    pub fn offset(&self) -> u64 {
-        self.offset
-    }
-
-    /// Parse new content and extract complete JSON lines.
-    ///
-    /// This method handles partial lines that may span multiple reads.
-    /// It returns an iterator over (line_start_offset, json_string) pairs.
-    ///
-    /// # Arguments
-    ///
-    /// * `content` - New content to parse (bytes read from the file)
-    ///
-    /// # Returns
-    ///
-    /// An iterator of (offset, json_string) pairs for each complete line.
-    pub fn parse_new_content(&mut self, content: &[u8]) -> Vec<(u64, String)> {
-        let mut results = Vec::new();
-        let buffered_start = self.offset.saturating_sub(self.line_buffer.len() as u64);
-        // The buffered partial line holds no newline: every call consumes the
-        // buffer up to its last one. So only the new bytes are searched.
-        // Searching the whole partial line again on every read made a record
-        // that arrives over `k` reads cost `k²/2` reads' worth of scanning: a
-        // Codex `item_completed` record of 2.4 MB, read 8 KiB at a time,
-        // scanned 350 MB, and one 467 MB rollout of such records 6.4 GB,
-        // enough to exceed the import audit's per-file limit.
-        let mut search_from = self.line_buffer.len();
-        self.line_buffer.extend_from_slice(content);
-
-        // A newline terminates the entire JSON record, so decoding here cannot
-        // mistake a valid UTF-8 prefix for malformed input merely because a
-        // previous file read ended in the middle of a code point.
-        let mut consumed = 0;
-        while let Some(newline) = self.find_newline(search_from) {
-            let line_offset = buffered_start + consumed as u64;
-            let line = String::from_utf8_lossy(&self.line_buffer[consumed..newline]);
-            let trimmed = jsonl_record_text(&line, line_offset);
-            if !trimmed.is_empty() {
-                results.push((line_offset, trimmed.to_string()));
-            }
-            consumed = newline + 1;
-            search_from = consumed;
-        }
-
-        if consumed > 0 {
-            self.line_buffer.drain(..consumed);
-        }
-
-        // Update offset to end of parsed content
-        self.offset += content.len() as u64;
-
-        results
-    }
-
-    /// The index of the first newline in the buffer at or after `from`.
-    fn find_newline(&mut self, from: usize) -> Option<usize> {
-        let found = self.line_buffer[from..].iter().position(|byte| *byte == b'\n');
-        #[cfg(test)]
-        {
-            self.newline_scan_bytes +=
-                found.map_or(self.line_buffer.len() - from, |position| position + 1) as u64;
-        }
-        found.map(|position| from + position)
-    }
-
-    /// Clear the parser state and reset to a new offset.
-    pub fn reset(&mut self, new_offset: u64) {
-        self.offset = new_offset;
-        self.line_buffer.clear();
-    }
-
-    /// Check if there's a partial line buffered.
-    pub fn has_partial_line(&self) -> bool {
-        !self.line_buffer.is_empty()
-    }
-
-    /// The offset just past the last complete line: [`Self::offset`] less the
-    /// buffered partial line. A reader whose progress marker must not count
-    /// bytes it has not turned into records yet reports this one.
-    pub fn complete_offset(&self) -> u64 {
-        self.offset.saturating_sub(self.line_buffer.len() as u64)
-    }
-
-    /// Take the buffered partial line, with its offset, when it is already a
-    /// complete JSON value: the last record of a file written whole without a
-    /// trailing newline (Cursor's agent transcripts are, `crate::cursor_session`).
-    ///
-    /// A JSON value that parses cannot grow into another record without a
-    /// newline first, so taking it never splits a record a writer is still
-    /// appending; the newline that may follow it later yields an empty line,
-    /// which [`Self::parse_new_content`] skips. A partial line that does not
-    /// parse (a record still being written) stays buffered.
-    pub fn take_complete_partial_line(&mut self) -> Option<(u64, String)> {
-        let start = self.offset.saturating_sub(self.line_buffer.len() as u64);
-        let line = String::from_utf8_lossy(&self.line_buffer);
-        let trimmed = jsonl_record_text(&line, start);
-        if trimmed.is_empty() || serde_json::from_str::<serde_json::Value>(trimmed).is_err() {
-            return None;
-        }
-        let record = trimmed.to_string();
-        self.line_buffer.clear();
-        Some((start, record))
-    }
 }
 
 /// Content hash for deduplication with PTY-detected messages.
