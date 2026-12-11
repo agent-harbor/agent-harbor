@@ -1926,7 +1926,10 @@ pub(crate) mod tests {
         if let Some(value) = inherited_mavis {
             child.env(MAVIS_REGION_ENV, value);
         }
-        let output = child.output().expect("run the probe");
+        let output = {
+            use ah_process_output::ReliableOutput as _;
+            child.reliable_output().expect("run the probe")
+        };
         let stdout = String::from_utf8_lossy(&output.stdout);
         let case = format!(
             "inherited {MINIMAX_ACCOUNT_REGION_ENV}={inherited_account:?}, \
@@ -2029,14 +2032,16 @@ pub(crate) mod tests {
             );
         }
         assert!(MinimaxRegion::from_launch(Some("mars")).is_err());
-        // (account, launch-level MAVIS_REGION, inherited MAVIS_REGION, run)
-        // `None`: no MAVIS_REGION is set (fails closed; `mcode` means China).
-        let runs: [(
+        // (account, launch-level MAVIS_REGION, inherited MAVIS_REGION, run);
+        // a run of `None` sets no MAVIS_REGION (fails closed; `mcode` means
+        // China).
+        type Run<'a> = (
             Option<MinimaxRegion>,
-            Option<&str>,
-            Option<&str>,
-            Option<&str>,
-        ); 7] = [
+            Option<&'a str>,
+            Option<&'a str>,
+            Option<&'a str>,
+        );
+        let runs: [Run; 7] = [
             (Some(Global), Some("cn"), Some("cn"), Some("en")),
             (Some(China), Some("en"), None, Some("cn")),
             (None, Some("cn"), Some("en"), Some("cn")),
