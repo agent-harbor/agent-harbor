@@ -32,6 +32,7 @@
 //! exec check is still judged, so a session at its share never costs another
 //! session its exec checks.
 
+// cspell:ignore rlim getrlimit setrlimit syslimits
 use std::sync::{Arc, OnceLock};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::info;

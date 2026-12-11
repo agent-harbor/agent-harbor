@@ -222,3 +222,50 @@ async fn an_idle_connection_is_closed_when_its_session_needs_the_room() {
     drop((first, second, third, replacement));
     server.stop().await;
 }
+
+/// A refusal leaves a closure owed for two seconds only. With a share of two
+/// and a 2.5 s idle timeout, a connection refused while the two held ones
+/// are fresh closes neither of them once they pass the timeout; a refusal
+/// made once they are idle past it closes one at once.
+#[tokio::test]
+async fn a_refusal_long_past_closes_no_connection_that_went_idle_since() {
+    const IDLE: Duration = Duration::from_millis(2500);
+    let pool = ConnectionPool::new(16, 16);
+    let workspace = tempfile::tempdir().expect("a workspace");
+    let mut limits = ServerLimits::default();
+    limits.max_connections = 2;
+    limits.idle_timeout = IDLE;
+    let server = session(&pool, workspace.path(), limits).await;
+    settled(&pool).await;
+
+    let mut first = held(&server).await;
+    let mut second = held(&server).await;
+    let mut early = server.connect().await;
+    assert!(
+        !handshake(&mut early).await.success,
+        "a third connection was served with a share of two"
+    );
+
+    // Past the idle timeout, and past the refusal's grace well before it.
+    tokio::time::sleep(IDLE + Duration::from_millis(500)).await;
+    assert!(
+        !closed_within(&mut first, Duration::from_millis(500)).await
+            && !closed_within(&mut second, Duration::from_millis(500)).await,
+        "a refusal long past closed a connection that went idle after it"
+    );
+
+    // A refusal now, with both idle past the timeout, closes one of them.
+    let mut late = server.connect().await;
+    assert!(!handshake(&mut late).await.success);
+    let closed = tokio::select! {
+        closed = closed_within(&mut first, support::STEP) => closed,
+        closed = closed_within(&mut second, support::STEP) => closed,
+    };
+    assert!(
+        closed,
+        "no idle connection was closed for a refusal made just now"
+    );
+
+    drop((first, second, early, late));
+    server.stop().await;
+}

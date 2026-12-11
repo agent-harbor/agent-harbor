@@ -47,8 +47,8 @@ tokio = { version = "1.0", features = [
 tracing = "0.1"
 
 [target.'cfg(unix)'.dependencies]
-# `getrlimit`/`setrlimit`: the process-wide connection pool is sized from
-# `RLIMIT_NOFILE`, raised to the hard limit first (`connection_pool.rs`).
+# The process-wide connection pool is sized from the open-file limit
+# (`RLIMIT_NOFILE`), raised to the hard limit first (`connection_pool.rs`).
 libc = { workspace = true }
 
 [dev-dependencies]

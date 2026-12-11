@@ -27,6 +27,7 @@
 //! process's.
 
 #![cfg(unix)]
+// cspell:ignore rlim getrlimit setrlimit
 
 mod support;
 
@@ -47,8 +48,23 @@ const OPEN_FILE_LIMIT: libc::rlim_t = 600;
 /// refused: a connection the server cannot accept is never answered.
 const FILL_STEP: Duration = Duration::from_secs(2);
 
-/// Lower this process's `RLIMIT_NOFILE` to `limit`, soft and hard.
+/// Lower this process's `RLIMIT_NOFILE` to `limit` (or to the hard limit,
+/// if that is lower already), soft and hard.
 fn lower_open_file_limit(limit: libc::rlim_t) {
+    let mut current = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `getrlimit` writes into the struct it is given, which is valid
+    // and exclusively borrowed.
+    let read = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut current) };
+    assert_eq!(
+        read,
+        0,
+        "read the open-file limit: {}",
+        std::io::Error::last_os_error()
+    );
+    let limit = limit.min(current.rlim_max);
     let lowered = libc::rlimit {
         rlim_cur: limit,
         rlim_max: limit,

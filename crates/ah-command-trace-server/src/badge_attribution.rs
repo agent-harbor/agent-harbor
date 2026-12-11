@@ -388,6 +388,7 @@ impl AttributionJob {
 
 #[cfg(test)]
 mod tests {
+    // cspell:ignore gitk
     use super::*;
 
     fn args(line: &str) -> Vec<String> {

@@ -52,9 +52,8 @@ use ah_ipc::IpcListener as PlatformListener;
 use futures::future::Future;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
@@ -219,10 +218,11 @@ pub const BUSY_REASON: &str = "trace server busy";
 /// server may close it to make room for one of its own session's new
 /// connections: 10 minutes.
 ///
-/// A connection idle past this is closed only when its session has just
-/// been refused a connection (at its share, or at the process's pool
-/// capacity), one idle connection per refused one, never merely for being
-/// idle. An idle shim connection is a thread that is working, or waiting on a
+/// A connection idle past this is closed only when its own session has just
+/// been refused a connection over its share, one idle connection per refused
+/// one, and only while that refusal is recent ([`RECLAIM_GRACE`]): never
+/// merely for being idle, and never for another session's refusals. An idle
+/// shim connection is a thread that is working, or waiting on a
 /// child, and the shim neither suppresses `SIGPIPE` nor notices a closed
 /// connection: closing it under a long `make` or a shell waiting on a long
 /// build would kill that program at its next trace write (see
@@ -238,11 +238,14 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// [`decoded_request_bytes`]).
 pub const DECODED_REQUEST_EXEMPT_BYTES: usize = FRAME_READ_CHUNK_BYTES;
 
-/// Refused connections whose sessions may each have one connection idle past
-/// [`ServerLimits::idle_timeout`] closed, outstanding at once. A refusal that
-/// no idle connection could answer is not owed for ever: at most this many
-/// closures wait for connections to pass the idle timeout.
+/// The most closures of idle connections a session is owed at once, however
+/// many connections it was refused.
 const MAX_PENDING_RECLAIMS: usize = 4;
+
+/// How long a refusal leaves a closure owed: 2 seconds. Long enough for the
+/// connections already idle past the timeout to take it, and short enough
+/// that a burst long past does not close connections that went idle since.
+const RECLAIM_GRACE: Duration = REFUSAL_TIMEOUT;
 
 /// How long the rest of a frame may take to arrive once its first byte has:
 /// 30 seconds.
@@ -595,10 +598,15 @@ impl CommandTraceServer {
                         );
                         refusing = Some(refusal);
                     }
-                    // One of the session's own connections idle past the
-                    // idle timeout may now be closed to make room for its
-                    // next one; another session's never are.
-                    session.reclaims.request();
+                    // Over its own share, one of the session's own
+                    // connections idle past the idle timeout may now be
+                    // closed to make room for its next one. Not when the
+                    // pool is full: a slot it gave back could go to whoever
+                    // filled the pool, and another session's connections are
+                    // never closed for it.
+                    if refusal == Refusal::SessionShare {
+                        session.reclaims.request();
+                    }
                     match Arc::clone(&refusals).try_acquire_owned() {
                         Ok(permit) => {
                             let session = Arc::clone(&session);
@@ -705,6 +713,7 @@ enum Refusal {
     /// answer, are still answered as if served; only a handshake, which
     /// would hold the connection for a thread's life, is told it is busy. So
     /// other sessions filling the pool never cost a session its exec checks.
+    /// None of the session's idle connections is closed for it.
     ProcessPool,
 }
 
@@ -726,36 +735,57 @@ impl Refusal {
 }
 
 /// The idle connections a session may close: one per connection it was
-/// refused, at most [`MAX_PENDING_RECLAIMS`] owed at once, each taken by a
-/// connection that has been idle for the idle timeout (see [`IDLE_TIMEOUT`]).
+/// refused over its share, at most [`MAX_PENDING_RECLAIMS`] owed at once and
+/// each for [`RECLAIM_GRACE`] after the latest refusal, taken by connections
+/// that have been idle for the idle timeout (see [`IDLE_TIMEOUT`]).
 #[derive(Default)]
 struct Reclaims {
-    /// Closures owed and not yet taken.
-    owed: AtomicUsize,
+    owed: Mutex<Owed>,
     /// Wakes one connection that is idle past the timeout and waiting to be
     /// told it may close.
     wake: Notify,
 }
 
+/// The closures a session is owed, and until when.
+#[derive(Default)]
+struct Owed {
+    count: usize,
+    until: Option<Instant>,
+}
+
 impl Reclaims {
-    /// The session was refused a connection: one of its connections idle
-    /// past the timeout may close.
+    fn owed(&self) -> std::sync::MutexGuard<'_, Owed> {
+        self.owed.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The session was refused a connection over its share: one of its
+    /// connections idle past the timeout may close, within the grace.
     fn request(&self) {
-        let _ = self.owed.fetch_update(Ordering::AcqRel, Ordering::Acquire, |owed| {
-            (owed < MAX_PENDING_RECLAIMS).then_some(owed + 1)
-        });
+        let now = Instant::now();
+        {
+            let mut owed = self.owed();
+            if owed.until.is_some_and(|until| now > until) {
+                // Lapsed: what was owed was owed to a burst long past.
+                owed.count = 0;
+            }
+            owed.count = (owed.count + 1).min(MAX_PENDING_RECLAIMS);
+            owed.until = Some(now + RECLAIM_GRACE);
+        }
         // Wakes the connection that has waited longest, or, with none
         // waiting, the next one to wait.
         self.wake.notify_one();
     }
 
-    /// Take one owed closure, if there is one.
+    /// Take one owed closure, if one is owed and has not lapsed.
     fn take(&self) -> bool {
-        self.owed
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |owed| {
-                owed.checked_sub(1)
-            })
-            .is_ok()
+        let mut owed = self.owed();
+        let live = owed.until.is_some_and(|until| Instant::now() <= until);
+        if live && owed.count > 0 {
+            owed.count -= 1;
+            true
+        } else {
+            false
+        }
     }
 
     /// Complete once a connection that is idle from now has been idle for

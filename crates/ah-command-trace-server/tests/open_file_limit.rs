@@ -11,6 +11,7 @@
 //! changes are the process's.
 
 #![cfg(unix)]
+// cspell:ignore rlim setrlimit
 
 use ah_command_trace_server::ConnectionPool;
 use ah_command_trace_server::connection_pool::open_file_limits;
