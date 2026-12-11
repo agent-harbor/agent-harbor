@@ -1,0 +1,555 @@
+#+TITLE: A panic while one inbound email is dispatched ends the worker that polled it, and a release server with it
+
+* Issue
+  :PROPERTIES:
+  :status: provisional (confirming: cloud-land-4, 2026-12-11)
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ ca3400bf8
+  :area: crates/ah-rest-server/src/email_inbound.rs, Cargo.toml
+  :kind: defect
+  :severity: medium
+  :source: audit-mgr #641, the fleet half of the email parser char-boundary fix (917fd3e70)
+  :END:
+
+* Observed
+
+  Found by reading the code at =ca3400bf8=. Nothing in =ah-rest-server= was
+  built or run: the session that fixed the parser was not allowed to build it.
+
+  - Every path into the Email Channel's dispatcher awaits
+    =dispatcher.dispatch(...)= with nothing that contains a panic: the
+    per-install poll loop =spawn_mailbox_poll_loop=
+    (=crates/ah-rest-server/src/email_inbound.rs:1200=), the supervisor's
+    =run_one_poll_cycle= (=:1557=), and =dispatch_verified_email= (=:1661=),
+    the shared tail of the chat relay webhook and of the inbound message API.
+    The inbound-email purpose dispatch contains its own handlers' panics
+    (=crates/ah-rest-server/src/inbound_email/dispatch.rs:318=); these three
+    paths do not.
+  - audit-mgr #641 shows what reaches them: =ah_bot_manager::parse_email_command=
+    panicked on the Subject =Привет= ("byte index 3 is not a char boundary"),
+    for every message that was not a DKIM =Fail=, unsigned mail included. The
+    bounce parser (which runs first) and the reply-subject builder had the same
+    defect. All three are fixed in =917fd3e70=; any other panic on the
+    dispatch path still ends the worker.
+  - =Cargo.toml= =[profile.release]= sets =panic = "abort"= (line 1300). In a
+    release binary such a panic ends the whole =ah-rest-server= or =ah daemon=
+    process, and a =catch_unwind= cannot contain it there.
+
+  What a restart does was read, not run: each of the three paths claims the
+  message's dedup key (=ChatWebhookDeliveryStore::record_if_new=) before it
+  dispatches, so after a restart the message is found as a duplicate, marked
+  seen and not dispatched again. One message ends the worker (in a release
+  build, the process) once; a stream of distinct messages ends it once per
+  message.
+
+* Expected
+
+  Not specified. Proposed: a panic while one message is dispatched costs only
+  that message. The worker logs it with the message's identity, marks the
+  message seen so the mailbox stops offering it, and goes on to the next
+  message; a restart does not dispatch it again.
+
+* Evidence
+
+  Read at =ca3400bf8= (=email_inbound.rs= is the same at =917fd3e70=):
+  =crates/ah-rest-server/src/email_inbound.rs= lines 1097-1220 (poll loop),
+  1494-1560 (supervisor cycle) and 1588-1662 (relay and inbound-API tail);
+  =crates/ah-rest-server/src/inbound_email/dispatch.rs:317-329=;
+  =Cargo.toml:1291-1300=. Inferred, not run: under unwinding, tokio ends the
+  spawned task whose future panicked, which for the poll loop and the
+  supervisor is the install's whole worker; under =panic = "abort"= the
+  process ends.
+
+  Reachability at =ca3400bf8= (read only, for the severity of #641): no
+  shipped entry point reaches =ProductionEmailDispatcher::dispatch= in the
+  default configuration.
+
+  - The per-install IMAP supervisor never starts:
+    =crates/ah-rest-server/src/dependencies.rs:6638-6639= leave
+    =email_dispatcher= and =email_api_per_row= =None=, and no non-test code
+    sets the resolver (=crates/ah-rest-server/src/server.rs:857-860= starts
+    the supervisor only when both are set).
+  - The chat relay webhook (=/api/v1/chat/email/relay-webhook/:secret=, not
+    tenant-exempt) needs =relay_provider= install metadata that no shipped
+    code writes.
+  - The inbound message API (=/api/v1/inbound-email/...=, tenant-exempt) hands
+    a DKIM-aligned message to the dispatcher only for an email install whose
+    =bot_email_address= is an agent mailbox of the deployment's mail domain,
+    and =crates/ah-rest-server/src/handlers/email_oauth.rs:133-146= refuses to
+    install such an address. An install made before =inbound-email.mail-domain=
+    was set (or changed) is not refused, and would then be served.
+
+* Suggested direction
+
+  Contain each message's dispatch in one helper that the three paths share;
+  the patch under * Confirmation does that (=dispatch_contained=) and adds the
+  tests. It changes nothing in a release build while =panic = "abort"= holds
+  there: whether the server binary should unwind instead (a profile of its
+  own, or =panic = "unwind"= for the server) is the owner's decision. Until
+  then the release defence is parsers that do not panic, and the dedup claim
+  taken before dispatch.
+
+* Related
+
+  - audit-mgr #641, and its parser fix =917fd3e70= ("fix(ah-bot-manager):
+    char-boundary-safe prefix matching in the email parsers (#641)").
+  - =issues/2026-11-29-an-inbound-email-answered-202-waits-in-an-in-process-queue-so-a-restart-before-dispatch-loses-it-and-every-retry-is-a-duplicate.org=
+    (the in-process queue in front of the purpose dispatch: a restart there
+    loses a message rather than repeating it).
+
+* Confirmation
+
+  Not run: the session that wrote the patch was not allowed to build
+  =ah-rest-server=, so it is checked only by reading, by =rustfmt --check=
+  and by =git apply --check= against =917fd3e70=. The tests are in
+  =mod panic_containment_tests= of =crates/ah-rest-server/src/email_inbound.rs=:
+
+  - =a_supervisor_poll_cycle_survives_a_panicking_message_and_never_redispatches_it=
+  - =the_mailbox_poll_loop_survives_a_panicking_message=
+  - =a_relayed_message_whose_dispatch_panics_is_an_error_and_its_retry_is_not_dispatched=
+  - =panic_text_reads_str_and_string_payloads=
+
+  To confirm (cloud-land-4): apply the patch and run the tests, which should
+  pass; then, in =dispatch_contained=, replace the =catch_unwind= with a plain
+  =dispatcher.dispatch(install.clone(), event, Arc::clone(&client)).await= and
+  run them again. The first three must fail: the cycle and relay tests panic
+  with "byte index 3 is not a char boundary", and the loop test finds the
+  worker ended. That demonstrates the defect, and the commit that lands the
+  patch deletes this file (closure is deletion).
+
+  #+begin_example
+  awk '/^  #\+begin_src diff$/{f=1;next} /^  #\+end_src$/{f=0} f' <this file> | sed 's/^  //' > /tmp/641-fleet-half.diff
+  git apply /tmp/641-fleet-half.diff
+  just test-rust-package-focused ah-rest-server panic_containment_tests
+  #+end_example
+
+  Proposed commit message for the patch:
+
+  #+begin_example
+  fix(ah-rest-server): contain a dispatch panic to its message in the email workers (#641)
+
+  The fleet half of audit-mgr #641. The email command parser panicked
+  on an ordinary `Привет` Subject (fixed in ah-bot-manager); a panic
+  anywhere in a message's dispatch ended the worker that ran it: the
+  per-install IMAP poll loop, the supervisor's poll cycle, or the
+  relay and inbound-API requests through `dispatch_verified_email`.
+
+  `dispatch_contained` now runs each message's dispatch under
+  `catch_unwind`: a panic is logged with the install, UID and
+  Message-ID, the message is marked seen, and the caller gets an error
+  and goes on to its next message. Every path claims the message's
+  dedup key before dispatch, so the message is never dispatched again,
+  also not after a restart that lost the `\Seen` flag.
+
+  The containment holds where panics unwind. `[profile.release]` sets
+  `panic = "abort"`, so a release binary still ends the process on a
+  panic; there the dedup claim taken before dispatch is what keeps a
+  restart from dispatching the message again.
+
+  Tests (`email_inbound::panic_containment_tests`): a poll cycle and
+  the spawned poll loop go on past a message whose dispatch panics,
+  mark it seen, and do not dispatch it again after a restart that lost
+  `\Seen`; a relayed message whose dispatch panics is an error and its
+  retry is acknowledged without dispatch.
+  #+end_example
+
+  The patch applies to =917fd3e70= (and to =ca3400bf8=, where the file is the
+  same):
+
+  #+begin_src diff
+  diff --git a/crates/ah-rest-server/src/email_inbound.rs b/crates/ah-rest-server/src/email_inbound.rs
+  index fe9afa53c..9f6252d40 100644
+  --- a/crates/ah-rest-server/src/email_inbound.rs
+  +++ b/crates/ah-rest-server/src/email_inbound.rs
+  @@ -1197,7 +1197,8 @@ pub fn spawn_mailbox_poll_loop(
+                       None => continue,
+                   };
+
+  -                if let Err(err) = dispatcher.dispatch(install.clone(), event, client.clone()).await
+  +                if let Err(err) =
+  +                    dispatch_contained(dispatcher.as_ref(), &install, event, client.clone()).await
+                   {
+                       tracing::warn!(
+                           install_id = install.id,
+  @@ -1554,7 +1555,9 @@ async fn run_one_poll_cycle(
+               Some(e) => e,
+               None => continue,
+           };
+  -        if let Err(err) = dispatcher.dispatch(install.clone(), event, client.clone()).await {
+  +        if let Err(err) =
+  +            dispatch_contained(dispatcher.as_ref(), install, event, client.clone()).await
+  +        {
+               tracing::warn!(install_id = install.id, error = %err, "email supervisor: dispatch error");
+           }
+       }
+  @@ -1658,5 +1661,368 @@ pub async fn dispatch_verified_email(
+           Some(e) => e,
+           None => anyhow::bail!("parse_email_event returned None"),
+       };
+  -    email.dispatcher.dispatch(email.install, event, email.client).await
+  +    dispatch_contained(
+  +        email.dispatcher.as_ref(),
+  +        &email.install,
+  +        event,
+  +        email.client,
+  +    )
+  +    .await
+  +}
+  +
+  +/// Dispatch one inbound message with a panic contained to that message
+  +/// (audit-mgr #641: the command parser panicked on an ordinary `Привет`
+  +/// Subject).
+  +///
+  +/// Every caller claims the message's dedup key before it dispatches
+  +/// ([`ah_bot_manager::ChatWebhookDeliveryStore::record_if_new`]), so a message
+  +/// whose dispatch panicked is never dispatched again: a later poll, the first
+  +/// poll after a restart included, finds the claim and only marks the message
+  +/// seen. Here the message is marked seen at once, so the mailbox stops
+  +/// offering it, and the panic is logged with the message's identity. The
+  +/// caller gets the panic back as an error and goes on to its next message.
+  +///
+  +/// The containment holds only where panics unwind (tests and debug builds).
+  +/// The workspace's `[profile.release]` sets `panic = "abort"`, so in a release
+  +/// binary a panic still ends the process; there the claim taken before
+  +/// dispatch is what keeps a restart from dispatching the message again, and
+  +/// parsers that cannot panic are the fix.
+  +pub async fn dispatch_contained(
+  +    dispatcher: &dyn EmailInboundDispatcher,
+  +    install: &ChatOrgInstall,
+  +    event: ParsedEmailEvent,
+  +    client: Arc<dyn EmailApiClient>,
+  +) -> anyhow::Result<()> {
+  +    let uid = event.uid;
+  +    let message_id = event.parsed.message_id.clone();
+  +    // `AssertUnwindSafe` is the judgement `inbound_email::dispatch` makes for
+  +    // its purpose handlers: a dispatch that panicked is abandoned like one
+  +    // that failed, and the next message is dispatched afresh.
+  +    let dispatch = dispatcher.dispatch(install.clone(), event, Arc::clone(&client));
+  +    let dispatched = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(dispatch)).await;
+  +    let panic = match dispatched {
+  +        Ok(outcome) => return outcome,
+  +        Err(payload) => panic_text(payload.as_ref()),
+  +    };
+  +    tracing::error!(
+  +        install_id = install.id,
+  +        uid,
+  +        message_id = %message_id,
+  +        panic = %panic,
+  +        "email: dispatch panicked; the message is marked seen and is not dispatched again"
+  +    );
+  +    let org = install_to_org(install);
+  +    if let Err(err) = client.mark_as_seen(&org, uid).await {
+  +        tracing::warn!(
+  +            install_id = install.id,
+  +            uid,
+  +            error = %err,
+  +            "email: marking a message whose dispatch panicked seen failed"
+  +        );
+  +    }
+  +    Err(anyhow::anyhow!("dispatch panicked: {panic}"))
+  +}
+  +
+  +/// The text a panic carries: the `&str` or `String` payload `panic!` builds,
+  +/// or a placeholder for any other payload.
+  +fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+  +    if let Some(text) = payload.downcast_ref::<&'static str>() {
+  +        (*text).to_string()
+  +    } else if let Some(text) = payload.downcast_ref::<String>() {
+  +        text.clone()
+  +    } else {
+  +        "a panic with a non-text payload".to_string()
+  +    }
+  +}
+  +
+  +#[cfg(test)]
+  +mod panic_containment_tests {
+  +    //! A panic while one inbound message is dispatched costs only that
+  +    //! message (audit-mgr #641, the fleet half): the worker goes on to the
+  +    //! next message, the message is marked seen, and a later poll, as after a
+  +    //! restart that lost the `\Seen` flag, does not dispatch it again.
+  +    //!
+  +    //! The mailbox is an in-memory fake and the dispatcher panics on demand,
+  +    //! as the command parser did on a `Привет` Subject; the poll cycle, the
+  +    //! poll loop, the dedup claim and the shared dispatch tail are the
+  +    //! production code.
+  +
+  +    use std::sync::Mutex;
+  +
+  +    use ah_bot_manager::{
+  +        ChatWebhookDeliveryStore, EmailError, EmailInboxStream, InboundMessageUid, RawEmail,
+  +    };
+  +    use ah_local_db::Database;
+  +
+  +    use super::*;
+  +
+  +    /// The Message-ID whose dispatch panics.
+  +    const POISON: &str = "poison@example.test";
+  +    /// A Message-ID dispatched normally.
+  +    const PLAIN: &str = "plain@example.test";
+  +
+  +    fn raw_message(message_id: &str, subject: &str) -> Vec<u8> {
+  +        format!(
+  +            "From: alice@example.test\r\nTo: bot@example.test\r\nSubject: {subject}\r\n\
+  +             Message-ID: <{message_id}>\r\nDate: Fri, 11 Dec 2026 12:00:00 +0000\r\n\r\nhello\r\n"
+  +        )
+  +        .into_bytes()
+  +    }
+  +
+  +    /// An in-memory mailbox. `poll_inbox` offers the messages not marked seen,
+  +    /// in UID order; nothing is sent anywhere.
+  +    struct FakeMailbox {
+  +        messages: Vec<(u32, Vec<u8>)>,
+  +        seen: Mutex<Vec<u32>>,
+  +    }
+  +
+  +    impl FakeMailbox {
+  +        /// UID 1 panics its dispatch, UID 2 does not.
+  +        fn poisoned() -> Arc<Self> {
+  +            Arc::new(Self {
+  +                messages: vec![
+  +                    (1, raw_message(POISON, "Привет")),
+  +                    (2, raw_message(PLAIN, "hello")),
+  +                ],
+  +                seen: Mutex::new(Vec::new()),
+  +            })
+  +        }
+  +
+  +        fn seen(&self) -> Vec<u32> {
+  +            let mut seen = self.seen.lock().expect("seen lock").clone();
+  +            seen.sort_unstable();
+  +            seen.dedup();
+  +            seen
+  +        }
+  +
+  +        /// Forget every `\Seen` flag, as when the process died before it
+  +        /// stored them.
+  +        fn forget_seen(&self) {
+  +            self.seen.lock().expect("seen lock").clear();
+  +        }
+  +    }
+  +
+  +    #[async_trait::async_trait]
+  +    impl EmailApiClient for FakeMailbox {
+  +        async fn poll_inbox(&self, _install: &OrgInstall) -> Result<EmailInboxStream, EmailError> {
+  +            let seen = self.seen();
+  +            let unseen: Vec<Result<InboundMessageUid, EmailError>> = self
+  +                .messages
+  +                .iter()
+  +                .filter(|(uid, _)| !seen.contains(uid))
+  +                .map(|(uid, _)| Ok(InboundMessageUid { uid: *uid }))
+  +                .collect();
+  +            Ok(Box::pin(futures::stream::iter(unseen)))
+  +        }
+  +
+  +        async fn fetch_message_by_uid(
+  +            &self,
+  +            _install: &OrgInstall,
+  +            uid: u32,
+  +        ) -> Result<RawEmail, EmailError> {
+  +            self.messages
+  +                .iter()
+  +                .find(|(candidate, _)| *candidate == uid)
+  +                .map(|(uid, raw)| RawEmail {
+  +                    uid: *uid,
+  +                    raw: raw.clone(),
+  +                })
+  +                .ok_or_else(|| EmailError::Imap(format!("no message with UID {uid}")))
+  +        }
+  +
+  +        async fn send_message(
+  +            &self,
+  +            _install: &OrgInstall,
+  +            _message: OutboundEmail,
+  +        ) -> Result<String, EmailError> {
+  +            Ok("reply@example.test".to_string())
+  +        }
+  +
+  +        async fn mark_as_seen(&self, _install: &OrgInstall, uid: u32) -> Result<(), EmailError> {
+  +            self.seen.lock().expect("seen lock").push(uid);
+  +            Ok(())
+  +        }
+  +
+  +        async fn move_to_folder(
+  +            &self,
+  +            _install: &OrgInstall,
+  +            _uid: u32,
+  +            _folder: &str,
+  +        ) -> Result<(), EmailError> {
+  +            Ok(())
+  +        }
+  +
+  +        async fn verify_dkim(&self, _raw: &[u8], _from_domain: &str) -> DkimResult {
+  +            DkimResult::None
+  +        }
+  +    }
+  +
+  +    /// Records every dispatch, and panics on [`POISON`] with the message the
+  +    /// byte-slicing parser panicked with.
+  +    #[derive(Default)]
+  +    struct PoisonedDispatcher {
+  +        attempts: Mutex<Vec<String>>,
+  +    }
+  +
+  +    impl PoisonedDispatcher {
+  +        fn attempts(&self) -> Vec<String> {
+  +            self.attempts.lock().expect("attempts lock").clone()
+  +        }
+  +    }
+  +
+  +    #[async_trait::async_trait]
+  +    impl EmailInboundDispatcher for PoisonedDispatcher {
+  +        async fn dispatch(
+  +            &self,
+  +            _install: ChatOrgInstall,
+  +            event: ParsedEmailEvent,
+  +            _client: Arc<dyn EmailApiClient>,
+  +        ) -> anyhow::Result<()> {
+  +            self.attempts
+  +                .lock()
+  +                .expect("attempts lock")
+  +                .push(event.parsed.message_id.clone());
+  +            if event.parsed.message_id == POISON {
+  +                panic!(
+  +                    "byte index 3 is not a char boundary; it is inside 'р' (bytes 2..4) of `Привет`"
+  +                );
+  +            }
+  +            Ok(())
+  +        }
+  +    }
+  +
+  +    fn email_install() -> ChatOrgInstall {
+  +        ChatOrgInstall {
+  +            id: 7,
+  +            channel_id: "email-channel-7".to_string(),
+  +            channel_type: EMAIL_CHANNEL_TYPE.to_string(),
+  +            platform_org_id: "bot@example.test".to_string(),
+  +            platform_base_url: None,
+  +            access_token_enc: Vec::new(),
+  +            org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+  +            installed_by_ah_user_id: "user-1".to_string(),
+  +            installed_at: "2026-12-11T00:00:00Z".to_string(),
+  +            revoked_at: None,
+  +            install_metadata: Some(r#"{"bot_email_address":"bot@example.test"}"#.to_string()),
+  +            enterprise_id: None,
+  +        }
+  +    }
+  +
+  +    async fn deliveries() -> Arc<ChatWebhookDeliveryStore> {
+  +        let db = Database::open_in_memory().await.expect("in-memory database");
+  +        Arc::new(ChatWebhookDeliveryStore::new(Arc::new(db)))
+  +    }
+  +
+  +    fn expected_attempts() -> Vec<String> {
+  +        vec![POISON.to_string(), PLAIN.to_string()]
+  +    }
+  +
+  +    #[tokio::test]
+  +    async fn a_supervisor_poll_cycle_survives_a_panicking_message_and_never_redispatches_it() {
+  +        let install = email_install();
+  +        let org = install_to_org(&install);
+  +        let mailbox = FakeMailbox::poisoned();
+  +        let deliveries = deliveries().await;
+  +        let dispatcher = Arc::new(PoisonedDispatcher::default());
+  +
+  +        run_one_poll_cycle(
+  +            &install,
+  +            &org,
+  +            mailbox.clone(),
+  +            dispatcher.clone(),
+  +            deliveries.clone(),
+  +        )
+  +        .await
+  +        .expect("the cycle completes");
+  +        // The cycle went on past the panic to the next message.
+  +        assert_eq!(dispatcher.attempts(), expected_attempts());
+  +        // The message whose dispatch panicked is marked seen.
+  +        assert_eq!(mailbox.seen(), vec![1]);
+  +
+  +        // A restart that lost the `\Seen` flags: the mailbox offers both
+  +        // messages again, and the dedup claims keep either from being
+  +        // dispatched again.
+  +        mailbox.forget_seen();
+  +        let restarted = Arc::new(PoisonedDispatcher::default());
+  +        run_one_poll_cycle(
+  +            &install,
+  +            &org,
+  +            mailbox.clone(),
+  +            restarted.clone(),
+  +            deliveries,
+  +        )
+  +        .await
+  +        .expect("the cycle after the restart completes");
+  +        assert_eq!(restarted.attempts(), Vec::<String>::new());
+  +        assert_eq!(mailbox.seen(), vec![1, 2]);
+  +    }
+  +
+  +    #[tokio::test]
+  +    async fn the_mailbox_poll_loop_survives_a_panicking_message() {
+  +        let mailbox = FakeMailbox::poisoned();
+  +        let dispatcher = Arc::new(PoisonedDispatcher::default());
+  +        let worker = spawn_mailbox_poll_loop(
+  +            email_install(),
+  +            mailbox.clone(),
+  +            dispatcher.clone(),
+  +            deliveries().await,
+  +            Duration::from_millis(10),
+  +        );
+  +        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+  +        while dispatcher.attempts().len() < 2 && tokio::time::Instant::now() < deadline {
+  +            tokio::time::sleep(Duration::from_millis(10)).await;
+  +        }
+  +        let alive = !worker.is_finished();
+  +        worker.abort();
+  +        assert!(
+  +            alive,
+  +            "the poll loop ended at the panic; attempts: {:?}",
+  +            dispatcher.attempts()
+  +        );
+  +        assert_eq!(dispatcher.attempts(), expected_attempts());
+  +        assert!(mailbox.seen().contains(&1), "seen: {:?}", mailbox.seen());
+  +    }
+  +
+  +    #[tokio::test]
+  +    async fn a_relayed_message_whose_dispatch_panics_is_an_error_and_its_retry_is_not_dispatched() {
+  +        let install = email_install();
+  +        let mailbox = FakeMailbox::poisoned();
+  +        let deliveries = deliveries().await;
+  +        let dispatcher = Arc::new(PoisonedDispatcher::default());
+  +        let raw = raw_message(POISON, "Привет");
+  +        let delivery = || VerifiedEmail {
+  +            install: install.clone(),
+  +            client: mailbox.clone(),
+  +            dispatcher: dispatcher.clone(),
+  +            deliveries: deliveries.clone(),
+  +            raw: &raw,
+  +            uid: 0,
+  +            dkim: DkimResult::Pass,
+  +        };
+  +
+  +        let err = dispatch_verified_email(delivery(), POISON)
+  +            .await
+  +            .expect_err("a panicking dispatch is an error");
+  +        assert!(err.to_string().contains("dispatch panicked"), "{err:#}");
+  +        assert!(err.to_string().contains("not a char boundary"), "{err:#}");
+  +        // The relay retries the same delivery: acknowledged, not dispatched.
+  +        dispatch_verified_email(delivery(), POISON)
+  +            .await
+  +            .expect("the retry is acknowledged");
+  +        assert_eq!(dispatcher.attempts(), vec![POISON.to_string()]);
+  +    }
+  +
+  +    #[test]
+  +    fn panic_text_reads_str_and_string_payloads() {
+  +        let from_str = std::panic::catch_unwind(|| panic!("static text")).unwrap_err();
+  +        assert_eq!(panic_text(from_str.as_ref()), "static text");
+  +        let value = 3;
+  +        let from_string = std::panic::catch_unwind(|| panic!("formatted {value}")).unwrap_err();
+  +        assert_eq!(panic_text(from_string.as_ref()), "formatted 3");
+  +        let other = std::panic::catch_unwind(|| std::panic::panic_any(7_u8)).unwrap_err();
+  +        assert_eq!(
+  +            panic_text(other.as_ref()),
+  +            "a panic with a non-text payload"
+  +        );
+  +    }
+   }
+  #+end_src
