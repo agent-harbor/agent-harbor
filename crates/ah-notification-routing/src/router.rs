@@ -851,15 +851,16 @@ impl BasicNotificationRouter {
             if is_terminal_delivery(d.state) {
                 continue;
             }
-            if let Err(err) =
-                self.store.update_delivery_state(d.id, DeliveryState::Superseded, None).await
-            {
-                tracing::warn!(
-                    delivery_id = %d.id,
-                    error = %err,
-                    "failed to supersede delivery during retract_by_correlation",
-                );
-                continue;
+            match self.store.update_delivery_state(d.id, DeliveryState::Superseded, None).await {
+                Ok(outcome) => note_refused_supersession(&d, outcome),
+                Err(err) => {
+                    tracing::warn!(
+                        delivery_id = %d.id,
+                        error = %err,
+                        "failed to supersede delivery during retract_by_correlation",
+                    );
+                    continue;
+                }
             }
             if let Some(sink) = self.registry.get(&d.sink_id) {
                 if let Err(err) = sink.retract(&d).await {
@@ -867,7 +868,7 @@ impl BasicNotificationRouter {
                         sink_id = %d.sink_id,
                         delivery_id = %d.id,
                         error = %err,
-                        "sink retract returned an error; superseded state already recorded",
+                        "sink retract returned an error; the delivery's state is already recorded",
                     );
                 }
             }
@@ -947,6 +948,25 @@ async fn advance_delivery(
     Ok(())
 }
 
+/// Log a retraction's move to `superseded` that the compare-and-set refused
+/// ([`NotificationStore::update_delivery_state`]): the delivery became
+/// terminal after the retraction read it as open (its recipient answered or
+/// acknowledged it, it expired, or another retraction superseded it first),
+/// and it keeps that state. The caller still retracts the sink's message, as
+/// it did before the move became a compare-and-set: the notification is
+/// answered or withdrawn either way.
+fn note_refused_supersession(delivery: &Delivery, outcome: DeliveryTransition) {
+    if let DeliveryTransition::Refused { current } = outcome {
+        tracing::debug!(
+            delivery_id = %delivery.id,
+            notification_id = %delivery.notification_id,
+            sink_id = %delivery.sink_id,
+            kept = current.as_str(),
+            "the delivery became terminal before the retraction superseded it; its state is kept",
+        );
+    }
+}
+
 /// Deliver one notification to one more sink after publish: the next
 /// target of a reach-order walk, or a failover hop (A.10b,
 /// `crate::escalation`). The same delivery bookkeeping the publish loop
@@ -1012,13 +1032,16 @@ pub async fn retract_siblings(
         }
         // Transition to Superseded first so concurrent reads see the
         // right state even if `Sink::retract` is slow.
-        if let Err(err) = store.update_delivery_state(d.id, DeliveryState::Superseded, None).await {
-            tracing::warn!(
-                delivery_id = %d.id,
-                error = %err,
-                "failed to mark sibling delivery as superseded",
-            );
-            continue;
+        match store.update_delivery_state(d.id, DeliveryState::Superseded, None).await {
+            Ok(outcome) => note_refused_supersession(&d, outcome),
+            Err(err) => {
+                tracing::warn!(
+                    delivery_id = %d.id,
+                    error = %err,
+                    "failed to mark sibling delivery as superseded",
+                );
+                continue;
+            }
         }
         if let Some(sink) = registry.get(&d.sink_id) {
             if let Err(err) = sink.retract(&d).await {
@@ -1026,13 +1049,13 @@ pub async fn retract_siblings(
                     sink_id = %d.sink_id,
                     delivery_id = %d.id,
                     error = %err,
-                    "sink retract returned an error; superseded state already recorded",
+                    "sink retract returned an error; the delivery's state is already recorded",
                 );
             }
         } else {
             tracing::debug!(
                 sink_id = %d.sink_id,
-                "sink no longer registered for retract; superseded state already recorded",
+                "sink no longer registered for retract; the delivery's state is already recorded",
             );
         }
         retracted += 1;
@@ -1370,13 +1393,16 @@ pub async fn retract_open_notification(
         if is_terminal_delivery(d.state) {
             continue;
         }
-        if let Err(err) = store.update_delivery_state(d.id, DeliveryState::Superseded, None).await {
-            tracing::warn!(
-                delivery_id = %d.id,
-                error = %err,
-                "failed to supersede delivery of a withdrawn notification",
-            );
-            continue;
+        match store.update_delivery_state(d.id, DeliveryState::Superseded, None).await {
+            Ok(outcome) => note_refused_supersession(&d, outcome),
+            Err(err) => {
+                tracing::warn!(
+                    delivery_id = %d.id,
+                    error = %err,
+                    "failed to supersede delivery of a withdrawn notification",
+                );
+                continue;
+            }
         }
         if let Some(sink) = registry.get(&d.sink_id) {
             if let Err(err) = sink.retract(&d).await {
@@ -1384,7 +1410,7 @@ pub async fn retract_open_notification(
                     sink_id = %d.sink_id,
                     delivery_id = %d.id,
                     error = %err,
-                    "sink retract returned an error; superseded state already recorded",
+                    "sink retract returned an error; the delivery's state is already recorded",
                 );
             }
         }
