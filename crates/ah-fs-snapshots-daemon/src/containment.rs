@@ -515,15 +515,15 @@ impl UserRoot {
                          be writable by no group or other",
             });
         }
-        if euid != 0 {
-            // A non-root daemon's base is its user's alone (0700), also when
-            // an earlier daemon made it 0755: tightened through the
-            // descriptor just checked to be the daemon's.
-            // SAFETY: `base_fd` is a live descriptor of a directory the
-            // daemon owns.
-            cvt(unsafe { libc::fchmod(base_fd.as_raw_fd(), 0o700) })
-                .map_err(|error| io_err(base, error))?;
-        }
+        // The base gets exactly its mode, whatever the umask made of it or
+        // an earlier daemon left: a root daemon's is passed through by the
+        // users it serves (0711; a umask-reduced 0700 would lock them all
+        // out), a non-root daemon's is its user's alone (0700). Set through
+        // the descriptor just checked to be the daemon's.
+        // SAFETY: `base_fd` is a live descriptor of a directory the daemon
+        // owns.
+        cvt(unsafe { libc::fchmod(base_fd.as_raw_fd(), base_mode as libc::mode_t) })
+            .map_err(|error| io_err(base, error))?;
 
         let path = base.join(uid.to_string());
         let name = CString::new(uid.to_string()).expect("a decimal uid holds no NUL byte");

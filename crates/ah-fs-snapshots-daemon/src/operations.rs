@@ -2957,8 +2957,20 @@ async fn create_btrfs_snapshot(
     #[cfg(target_os = "linux")]
     {
         if running_as_root() {
-            return btrfs_snapshot_by_ioctl(source.as_fd(), parent.as_fd(), &name)
-                .map_err(|e| format!("BTRFS_IOC_SNAP_CREATE_V2: {e}"));
+            // The ioctl, unlike `btrfs subvolume snapshot`, does not refuse a
+            // source that is a plain directory on every kernel: before Linux
+            // 6.6 ("btrfs: don't allow non-subvolume root targets for
+            // snapshot") it snapshots the subvolume that holds the directory,
+            // which could be a whole parent subvolume of other users' files.
+            // So the checked descriptor itself must be a subvolume root on
+            // btrfs before root snapshots it.
+            check_btrfs_subvolume_root(source.as_fd())?;
+            return tokio::task::spawn_blocking(move || {
+                btrfs_snapshot_by_ioctl(source.as_fd(), parent.as_fd(), &name)
+                    .map_err(|e| format!("BTRFS_IOC_SNAP_CREATE_V2: {e}"))
+            })
+            .await
+            .map_err(|e| format!("BTRFS_IOC_SNAP_CREATE_V2 task: {e}"))?;
         }
     }
     let source_arg = proc_fd_path(source.as_fd());
@@ -2973,6 +2985,45 @@ async fn create_btrfs_snapshot(
     )
     .await
     .map(drop)
+}
+
+/// `statfs(2)` `f_type` of btrfs on Linux (`BTRFS_SUPER_MAGIC`,
+/// <https://man7.org/linux/man-pages/man2/statfs.2.html>).
+#[cfg(target_os = "linux")]
+const BTRFS_SUPER_MAGIC: i64 = 0x9123_683e;
+
+/// Refuse a descriptor that is not the root directory of a btrfs subvolume:
+/// it must be on btrfs (`fstatfs`) and be inode
+/// [`BTRFS_SUBVOLUME_ROOT_INO`] (`fstat`). Checked on the descriptor that
+/// will be snapshotted, so no path is resolved again.
+#[cfg(target_os = "linux")]
+fn check_btrfs_subvolume_root(fd: std::os::fd::BorrowedFd<'_>) -> Result<(), String> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: an all-zero `statfs` is a valid out-parameter; `fd` is open.
+    let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(fd.as_raw_fd(), &mut fs) } != 0 {
+        return Err(format!(
+            "the clone source cannot be examined: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    #[allow(clippy::unnecessary_cast)]
+    if fs.f_type as i64 != BTRFS_SUPER_MAGIC {
+        return Err("the clone source is not on a btrfs filesystem".to_string());
+    }
+    // SAFETY: an all-zero `stat` is a valid out-parameter; `fd` is open.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(format!(
+            "the clone source cannot be examined: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    #[allow(clippy::unnecessary_cast)]
+    if st.st_ino as u64 != BTRFS_SUBVOLUME_ROOT_INO {
+        return Err("the clone source is not the root directory of a subvolume".to_string());
+    }
+    Ok(())
 }
 
 /// Clone the subvolume `source` to `destination` for `peer` (audit-mgr #351).
@@ -7480,6 +7531,22 @@ mod btrfs_containment_tests {
     /// `struct btrfs_ioctl_vol_args_v2` is 4096 bytes with the name at
     /// offset 56, and the request number is `_IOW(0x94, 23, that size)`.
     #[cfg(target_os = "linux")]
+    /// The root daemon's ioctl snapshots only a subvolume root on btrfs: a
+    /// plain directory (here a temporary one, which is neither) is refused on
+    /// its descriptor, before the ioctl (older kernels would snapshot the
+    /// subvolume holding it).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn contain_btrfs_clone_source_must_be_a_subvolume_root() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let fd = std::fs::File::open(dir.path()).expect("open temp dir");
+        let refused = super::check_btrfs_subvolume_root(std::os::fd::AsFd::as_fd(&fd));
+        assert!(
+            refused.is_err(),
+            "a plain directory was accepted as a subvolume root"
+        );
+    }
+
     #[test]
     fn contain_btrfs_snapshot_ioctl_matches_the_kernel_abi() {
         use super::{BTRFS_IOC_SNAP_CREATE_V2, BtrfsIoctlVolArgsV2};

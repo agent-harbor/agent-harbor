@@ -3,7 +3,7 @@
 
 #[cfg(target_os = "linux")]
 use ah_process_output::ReliableOutput;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::ffi::CString;
 use std::fs;
 #[cfg(unix)]
@@ -74,14 +74,20 @@ struct TmpfsMount {
 
 #[cfg(target_os = "linux")]
 impl TmpfsMount {
-    /// Create and mount a tmpfs at `path` with the given size limit.
+    /// Create and mount a tmpfs at `path` with the given size limit, its
+    /// root owned by `uid:gid` and private to it (`mode=0700`).
     ///
     /// The size is specified in MiB and translates to the `size=` mount option
-    /// (see `mount(8)` — tmpfs section). Requires `CAP_SYS_ADMIN` / root.
-    fn create(path: &Path, size_mb: u32) -> Result<Self, FuseError> {
+    /// (see `mount(8)` — tmpfs section: `size`, `mode`, `uid`, `gid`).
+    /// Requires `CAP_SYS_ADMIN` / root. The root's owner and mode are set by
+    /// the mount itself, never by a later chown or chmod of the path: a tmpfs
+    /// root defaults to `1777`, and the path is reachable by every local user
+    /// through the per-user root, so a default-mode backstore would be open
+    /// to all of them.
+    fn create(path: &Path, size_mb: u32, uid: u32, gid: u32) -> Result<Self, FuseError> {
         fs::create_dir_all(path)?;
 
-        let size_opt = format!("size={}m", size_mb);
+        let size_opt = format!("size={size_mb}m,mode=0700,uid={uid},gid={gid}");
         let output = std::process::Command::new("mount")
             .args(["-t", "tmpfs", "-o", &size_opt, "tmpfs"])
             .arg(path)
@@ -358,13 +364,10 @@ impl AgentHarborFsFuseManager {
                         tmpfs_path.display()
                     ))
                 })?;
-            let mount = TmpfsMount::create(tmpfs_path, opts.size_mb)?;
-
-            // Chown the tmpfs to the requesting user so the FUSE host (which
-            // drops privileges) can read/write the backstore directory.
-            if request.uid != 0 {
-                chown_path(tmpfs_path, request.uid, request.gid);
-            }
+            // The tmpfs root is the requester's and private (`mode=0700`),
+            // set by the mount options, so the FUSE host (which drops
+            // privileges to the requester) can use it and nobody else can.
+            let mount = TmpfsMount::create(tmpfs_path, opts.size_mb, request.uid, request.gid)?;
             Some(mount)
         } else {
             None
@@ -1594,28 +1597,6 @@ async fn spawn_agentharborfs_host(
         ))
     })?;
     Ok((child, process_group))
-}
-
-/// Best-effort chown of `path` to `uid:gid`. Logs a warning on failure.
-///
-/// Note: This function is currently unused but kept for potential future use
-/// when FUSE mounting requires chown operations.
-#[cfg(unix)]
-#[allow(dead_code)]
-fn chown_path(path: &Path, uid: u32, gid: u32) {
-    let path_cstr = match CString::new(path.as_os_str().as_bytes()) {
-        Ok(c) => c,
-        Err(_) => {
-            warn!(path = %path.display(), "path contains interior null bytes; skipping chown");
-            return;
-        }
-    };
-    unsafe {
-        if libc::chown(path_cstr.as_ptr(), uid, gid) != 0 {
-            let err = std::io::Error::last_os_error();
-            warn!(error = %err, path = %path.display(), uid, gid, "failed to chown path");
-        }
-    }
 }
 
 async fn wait_for_control(
