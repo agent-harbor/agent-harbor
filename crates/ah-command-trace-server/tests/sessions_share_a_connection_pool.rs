@@ -31,10 +31,27 @@ use tokio::net::UnixStream;
 async fn session(pool: &Arc<ConnectionPool>, workspace: &Path, limits: ServerLimits) -> Serving {
     let policy = RemovalPolicy::for_workspace(workspace);
     let pool = Arc::clone(pool);
-    serve(move |server| {
+    let serving = serve(move |server| {
         server.with_connection_pool(pool).with_limits(limits).with_exec_policy(policy)
     })
-    .await
+    .await;
+    // `serve`'s probe connection may not have been accepted yet, and would
+    // take its slots whenever it is. Connections are accepted in the order
+    // they arrive, so one served handshake after it proves it has been, and
+    // `settled` then waits for both to be given back.
+    let deadline = tokio::time::Instant::now() + support::STEP;
+    loop {
+        let mut stream = serving.connect().await;
+        if handshake(&mut stream).await.success {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the new server never served a handshake"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    serving
 }
 
 /// An exec check of `rm -rf ./build` in `workspace`, which the workspace's
@@ -224,12 +241,13 @@ async fn an_idle_connection_is_closed_when_its_session_needs_the_room() {
 }
 
 /// A refusal leaves a closure owed for two seconds only. With a share of two
-/// and a 2.5 s idle timeout, a connection refused while the two held ones
-/// are fresh closes neither of them once they pass the timeout; a refusal
-/// made once they are idle past it closes one at once.
+/// and a 4 s idle timeout, a connection refused while the two held ones are
+/// fresh closes neither of them once they pass the timeout (the refusal has
+/// 2 s to land before that stops being true); a refusal made once they are
+/// idle past it closes one at once.
 #[tokio::test]
 async fn a_refusal_long_past_closes_no_connection_that_went_idle_since() {
-    const IDLE: Duration = Duration::from_millis(2500);
+    const IDLE: Duration = Duration::from_secs(4);
     let pool = ConnectionPool::new(16, 16);
     let workspace = tempfile::tempdir().expect("a workspace");
     let mut limits = ServerLimits::default();

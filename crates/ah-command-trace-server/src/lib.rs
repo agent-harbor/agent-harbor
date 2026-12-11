@@ -262,6 +262,17 @@ const RECLAIM_GRACE: Duration = REFUSAL_TIMEOUT;
 /// stopped in the middle of a frame longer than that can trip it.
 pub const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a client may take to read an answer: 30 seconds.
+///
+/// Every client that is answered (a handshake, an exec check, an allowlist
+/// op) waits for its answer before it sends anything else, and an answer is
+/// tens of bytes, so a write that stalls this long is to a client that has
+/// stopped reading. Its connection is closed rather than left holding a task,
+/// a descriptor and its slots for as long as the client likes. Nothing the
+/// request cost is held while the answer waits: the request and its share of
+/// the budget are let go before the write starts ([`handle_connection`]).
+pub const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The most bytes of a frame body read per `read`, and so roughly the most a
 /// body buffer runs ahead of what has arrived (it doubles, never past the
 /// declared length). Frames up to this long do not draw on the buffer budget.
@@ -311,6 +322,9 @@ pub struct ServerLimits {
     /// How long a connection must have been idle before it may be closed to
     /// make room for its session; see [`IDLE_TIMEOUT`].
     pub idle_timeout: Duration,
+    /// How long a client may take to read an answer; see
+    /// [`RESPONSE_WRITE_TIMEOUT`].
+    pub response_write_timeout: Duration,
 }
 
 impl Default for ServerLimits {
@@ -321,6 +335,7 @@ impl Default for ServerLimits {
             max_connections: MAX_CONNECTIONS,
             frame_read_timeout: FRAME_READ_TIMEOUT,
             idle_timeout: IDLE_TIMEOUT,
+            response_write_timeout: RESPONSE_WRITE_TIMEOUT,
         }
     }
 }
@@ -632,6 +647,9 @@ impl CommandTraceServer {
                     Err(e @ (ServerError::FrameTooLarge { .. } | ServerError::FrameTimeout(_))) => {
                         warn!(error = %e, "Closed a command trace connection");
                     }
+                    Err(ServerError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+                        warn!(error = %e, "Closed a command trace connection");
+                    }
                     Err(e) => error!(error = ?e, "Error handling connection"),
                 }
             });
@@ -708,12 +726,16 @@ enum Refusal {
     /// session's own request is told it is busy, exec checks included: the
     /// session that filled its share is the one that pays for it.
     SessionShare,
-    /// The process's pool is full while the session is under its share. Its
-    /// exec checks and allowlist ops, which need the connection only for one
-    /// answer, are still answered as if served; only a handshake, which
-    /// would hold the connection for a thread's life, is told it is busy. So
-    /// other sessions filling the pool never cost a session its exec checks.
-    /// None of the session's idle connections is closed for it.
+    /// The process's pool is full while the session is under its share. An
+    /// exec check or allowlist op sent as the connection's first frame, which
+    /// needs the connection only for one answer, is still answered as if
+    /// served; a handshake, which would hold the connection for a thread's
+    /// life, is told it is busy. The shim's exec-time veto and the recorder's
+    /// safety gate handshake before their check, and their handshake is the
+    /// same as a thread's, so at a full pool their checks fail closed: a
+    /// session at its share leaves the others three quarters of the pool,
+    /// but four sessions at theirs can cost a fifth its exec checks. None of
+    /// the session's idle connections is closed for it.
     ProcessPool,
 }
 
@@ -815,12 +837,12 @@ where
     let limits = &session.limits;
     loop {
         let idle = session.reclaims.idle_past(limits.idle_timeout);
-        // `_held` is the decoded request's share of the budget: held until
-        // the request has been answered (or handed to the handler, for a
-        // notification), then released.
-        let (request, _held) = match read_request(&mut stream, limits, &session.budget, idle)
-            .await?
-        {
+        // Each arm lets go of the request, and of its share of the budget,
+        // before the answer is written: a client that does not read its
+        // answer then holds only the connection, and that only until
+        // `send_response` gives up on it. An over-budget request, which no
+        // share counts, is the one that must not outlive its arm.
+        let response = match read_request(&mut stream, limits, &session.budget, idle).await? {
             Incoming::Closed => break,
             Incoming::Reclaimed => {
                 info!(
@@ -838,21 +860,43 @@ where
                     decoded,
                     "Refused a command trace request the session's buffer budget cannot hold"
                 );
-                if let Some(response) =
-                    refusal_response(&request, &over_budget_reason(decoded, limits))
-                {
-                    write_response(&mut stream, &response).await?;
-                }
-                continue;
+                refusal_response(&request, &over_budget_reason(decoded, limits))
             }
-            Incoming::Request { request, held } => (request, held),
+            Incoming::Request { request, held } => {
+                // Held while the request is answered (or handed to the
+                // handler, for a notification), then released.
+                let response = session.dispatch.answer(request).await;
+                drop(held);
+                response
+            }
         };
-        if let Some(response) = session.dispatch.answer(request).await {
-            write_response(&mut stream, &response).await?;
+        if let Some(response) = response {
+            send_response(&mut stream, &response, limits.response_write_timeout).await?;
         }
     }
 
     Ok(())
+}
+
+/// Send `response` with [`write_response`], giving up after `deadline`: a
+/// client that has not taken a tens-of-bytes answer by then has stopped
+/// reading (see [`RESPONSE_WRITE_TIMEOUT`]). Giving up is an
+/// [`std::io::ErrorKind::TimedOut`] error, which closes the connection.
+async fn send_response<W>(
+    stream: &mut W,
+    response: &Response,
+    deadline: Duration,
+) -> Result<(), ServerError>
+where
+    W: AsyncWrite + Unpin,
+{
+    match tokio::time::timeout(deadline, write_response(stream, response)).await {
+        Ok(written) => Ok(written?),
+        Err(_) => Err(ServerError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("the client did not read its answer within {deadline:?}"),
+        ))),
+    }
 }
 
 /// One frame off the wire, as [`read_frame`] saw it.
@@ -1090,9 +1134,15 @@ fn hold_decoded(decoded: usize, budget: &Arc<Semaphore>) -> Option<Option<OwnedS
     Arc::clone(budget).try_acquire_many_owned(permits).ok().map(Some)
 }
 
-/// What one heap allocation is counted as costing beyond the bytes it holds:
-/// the allocator's header and rounding. glibc's `malloc` spends 8 bytes of
-/// header and rounds to 16, so a 1-byte string occupies a 32-byte chunk.
+/// The granule a heap allocation's size is rounded up to before
+/// [`HEAP_ALLOCATION_OVERHEAD_BYTES`] is added.
+const HEAP_ALLOCATION_GRANULE_BYTES: usize = 16;
+
+/// What one heap allocation is counted as costing beyond its rounded size:
+/// the allocator's header. glibc's `malloc` spends 8 bytes of header, rounds
+/// to 16 and allocates no chunk under 32 bytes, so a 1-byte string occupies
+/// 32 bytes, which is what [`heap_bytes`] counts it as (16 + 16); it counts
+/// no allocation as less than glibc's chunk.
 const HEAP_ALLOCATION_OVERHEAD_BYTES: usize = 16;
 
 /// What a buffer of `capacity` bytes costs on the heap (nothing when empty:
@@ -1101,7 +1151,10 @@ fn heap_bytes(capacity: usize) -> usize {
     if capacity == 0 {
         0
     } else {
-        capacity.saturating_add(HEAP_ALLOCATION_OVERHEAD_BYTES)
+        capacity
+            .checked_next_multiple_of(HEAP_ALLOCATION_GRANULE_BYTES)
+            .unwrap_or(usize::MAX)
+            .saturating_add(HEAP_ALLOCATION_OVERHEAD_BYTES)
     }
 }
 
@@ -1126,8 +1179,14 @@ fn list_cost(list: &Vec<Vec<u8>>) -> usize {
 /// an element of a list of strings (its offset), and the decoded element is a
 /// 24-byte `Vec` header plus its own allocation. A `CommandStart` whose
 /// environment is a million empty strings is a 4 MB frame and a 24 MB
-/// request; with one-byte strings, 5 MB and 41 MB. So the decoded request is
+/// request; with one-byte strings, 5 MB and 56 MB. So the decoded request is
 /// counted against the session's budget on its own ([`read_request`]).
+///
+/// It is counted once decoded: what the decoder allocates on the way (the
+/// same buffers, and a list's spare capacity while it grows) is not. Decoding
+/// does not yield, so that is at most one frame's worth per thread decoding
+/// at the time, and it is released (or counted) before the next request is
+/// read.
 pub fn decoded_request_bytes(request: &Request) -> usize {
     let owned = match request {
         Request::Handshake(handshake) => {
@@ -1161,16 +1220,17 @@ fn over_budget_reason(decoded: usize, limits: &ServerLimits) -> String {
 }
 
 /// Turn away a connection that `refusal` refused, without leaving its client
-/// hanging or writing into a closed socket: read its first frame (the shim's
-/// handshake; the one-shot exec-check and allowlist clients send their
-/// request straight away), answer it, and close. Bounded by
-/// [`REFUSAL_TIMEOUT`], and by the session's limits and budget.
+/// hanging or writing into a closed socket: read its first frame (a
+/// handshake from the shim's threads, its exec-time veto and the recorder's
+/// safety gate; the shim's allowlist RPC sends its request straight away),
+/// answer it, and close. Bounded by [`REFUSAL_TIMEOUT`], and by the session's
+/// limits and budget.
 ///
 /// Over the session's share, the request is answered with the refusal
 /// [`refusal_response`] gives, and a frame longer than one read chunk is not
 /// read at all. At the process's pool capacity, an exec check or allowlist op
-/// is answered as a served connection's would be (see
-/// [`Refusal::ProcessPool`]); anything else is refused.
+/// sent as the first frame is answered as a served connection's would be (see
+/// [`Refusal::ProcessPool`]); anything else, a handshake included, is refused.
 async fn answer_refused<S, F, Fut>(mut stream: S, refusal: Refusal, session: &Session<F>)
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1197,7 +1257,7 @@ where
         Refusal::ProcessPool => &session.budget,
     };
     let answer = async {
-        let (request, _held, over_budget) =
+        let (request, held, over_budget) =
             match read_request(&mut stream, &limits, budget, std::future::pending()).await {
                 Ok(Incoming::Request { request, held }) => (request, held, None),
                 Ok(Incoming::OverBudget { request, decoded }) => (
@@ -1224,8 +1284,13 @@ where
                 (Refusal::ProcessPool, Some(over_budget)) => over_budget,
                 _ => refusal.reason(session),
             };
-            refusal_response(&request, &reason)
+            let response = refusal_response(&request, &reason);
+            drop(request);
+            response
         };
+        // As for a served connection: nothing the request cost waits on the
+        // client reading its answer.
+        drop(held);
         if let Some(response) = response {
             let _ = write_response(&mut stream, &response).await;
         }
@@ -1919,5 +1984,110 @@ mod exec_check_dispatch_tests {
             "the user handler answered instead of the policy: {}",
             String::from_utf8_lossy(&inside.reason)
         );
+    }
+}
+
+/// What a served connection holds while its client does not read an answer:
+/// nothing the request cost, and the connection itself only until
+/// [`ServerLimits::response_write_timeout`]. Driven over an in-memory duplex
+/// whose 16-byte buffer the answer does not fit into, so the answer's write
+/// stalls exactly as one to a client that has stopped reading does.
+#[cfg(test)]
+mod answer_write_tests {
+    use super::*;
+    use ah_command_trace_proto::ExecCheckRequest;
+
+    const BUDGET: usize = 1 << 20;
+
+    /// An exec check whose decoded form the budget counts (4,000 one-byte
+    /// arguments decode to well over [`DECODED_REQUEST_EXEMPT_BYTES`]) while
+    /// its frame, about 20 KB, is within one read chunk and so draws nothing.
+    fn wide_exec_check() -> Request {
+        Request::ExecCheck(ExecCheckRequest {
+            command_id: 1,
+            pid: 1,
+            ppid: 0,
+            cwd: b"/".to_vec(),
+            executable: b"rm".to_vec(),
+            args: vec![b"x".to_vec(); 4000],
+            session_id: Vec::new(),
+        })
+    }
+
+    fn frame(request: &Request) -> Vec<u8> {
+        let body = encode_ssz(request);
+        let mut frame = u32::try_from(body.len()).expect("frame length").to_le_bytes().to_vec();
+        frame.extend_from_slice(&body);
+        frame
+    }
+
+    #[test]
+    fn a_one_byte_string_is_counted_as_the_32_bytes_it_occupies() {
+        assert_eq!(heap_bytes(0), 0);
+        assert_eq!(heap_bytes(1), 32);
+        assert_eq!(heap_bytes(16), 32);
+        assert_eq!(heap_bytes(17), 48);
+        assert_eq!(heap_bytes(usize::MAX), usize::MAX);
+    }
+
+    #[tokio::test]
+    async fn an_answer_the_client_does_not_read_holds_no_budget_and_is_given_up_on() {
+        let limits = ServerLimits {
+            max_buffered_bytes: BUDGET,
+            response_write_timeout: Duration::from_millis(300),
+            ..ServerLimits::default()
+        };
+        let request = wide_exec_check();
+        let decoded = decoded_request_bytes(&request);
+        assert!(
+            decoded > DECODED_REQUEST_EXEMPT_BYTES && decoded < BUDGET,
+            "the request must be one the budget counts and holds: {decoded} bytes"
+        );
+        let session = Session {
+            // No policy: the exec check is answered with a denial whose
+            // reason is far longer than the duplex's buffer.
+            dispatch: Dispatch {
+                handler: |_request: Request| std::future::ready(None::<Response>),
+                allowlist: None,
+                exec_policy: None,
+            },
+            limits,
+            budget: Arc::new(Semaphore::new(BUDGET)),
+            reclaims: Reclaims::default(),
+            share: 1,
+            pool_capacity: 1,
+        };
+        let (mut client, server) = tokio::io::duplex(16);
+        let connection = handle_connection(server, &session);
+        tokio::pin!(connection);
+        let sent = frame(&request);
+        tokio::select! {
+            ended = &mut connection => panic!("the connection ended before its request was sent: {ended:?}"),
+            sent = client.write_all(&sent) => sent.expect("send the request"),
+        }
+
+        // The server reads the rest, decodes, answers, and stalls writing an
+        // answer nobody reads. The connection's future is not polled while
+        // the budget is looked at, so the deadline cannot pass in between.
+        let stalled = tokio::time::timeout(Duration::from_millis(100), &mut connection).await;
+        assert!(
+            stalled.is_err(),
+            "the connection ended although its answer was never read: {stalled:?}"
+        );
+        assert_eq!(
+            session.budget.available_permits(),
+            BUDGET,
+            "a client that does not read its answer still holds its request's {decoded} \
+             bytes of the session's budget"
+        );
+
+        let ended = tokio::time::timeout(Duration::from_secs(10), &mut connection).await.expect(
+            "the server is still waiting, past its deadline, for a client that does not read",
+        );
+        match ended {
+            Err(ServerError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => {}
+            other => panic!("expected the answer's write to time out, got {other:?}"),
+        }
+        drop(client);
     }
 }
