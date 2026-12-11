@@ -228,4 +228,57 @@ mod tests {
         assert_eq!(gemini[8].pause_after, INK_SUBMIT_PAUSE);
         assert_eq!(gemini[9].bytes, b"\r");
     }
+
+    /// `trigger_compaction` types the agent's compaction command into the
+    /// session it drives and submits it with a separate Enter (Claude Code:
+    /// `/compact <instructions>` in one write, then CR). A command that cannot
+    /// be built (Codex takes no per-call instructions) is refused before
+    /// anything is typed, and a session that takes no raw terminal input is a
+    /// `Send` error, never a reported success. Tokio's clock is paused, so the
+    /// pause before Enter passes at once.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::parallel(env)]
+    async fn trigger_types_the_command_then_enter_into_the_session() {
+        use ah_running_agent::AgentCapabilities;
+        use ah_running_agent::mock::MockRunningAgent;
+
+        let typed = |inputs: Vec<AgentInput>| -> Vec<Vec<u8>> {
+            inputs
+                .into_iter()
+                .map(|input| match input {
+                    AgentInput::Keystrokes(bytes) => bytes,
+                    other => panic!("a compaction is typed as keystrokes: {other:?}"),
+                })
+                .collect()
+        };
+
+        let session = MockRunningAgent::new("compaction-trigger", Vec::new());
+        trigger_compaction(&session, &AgentType::ClaudeCode, Some("keep refs"))
+            .await
+            .expect("Claude Code takes per-call instructions");
+        assert_eq!(
+            typed(session.recorded_inputs().await),
+            vec![b"/compact keep refs".to_vec(), b"\r".to_vec()]
+        );
+
+        let refused = MockRunningAgent::new("compaction-trigger-refused", Vec::new());
+        assert!(matches!(
+            trigger_compaction(&refused, &AgentType::Codex, Some("keep refs")).await,
+            Err(CompactionTriggerError::InstructionsNotAccepted { .. })
+        ));
+        assert!(
+            refused.recorded_inputs().await.is_empty(),
+            "a refused compaction types nothing"
+        );
+
+        let no_keystrokes = MockRunningAgent::with_capabilities(
+            "compaction-trigger-no-keystrokes",
+            Vec::new(),
+            AgentCapabilities::ACP,
+        );
+        assert!(matches!(
+            trigger_compaction(&no_keystrokes, &AgentType::ClaudeCode, None).await,
+            Err(CompactionTriggerError::Send(_))
+        ));
+    }
 }
