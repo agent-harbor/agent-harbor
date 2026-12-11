@@ -1,0 +1,151 @@
+#+TITLE: A server test sets HOME for the whole ah-config-types test process, so the tighten-only sandbox-profile test flakes under cargo test
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 5715f5a58 (agents) and @ 0c8ffcb28 (claude/ah-config-types-mutation-tests-5c9njt, with agents e2ae89b39 merged); =crates/ah-config-types= is the same at both
+  :area: crates/ah-config-types/src/server.rs (=key_file_path_expands_tilde=, =ServerEntry::resolve_api_key=, =ServerEntry::resolved_ca_cert_file=); crates/ah-config-types/src/sandbox_profiles.rs (=SandboxRequest::default=); crates/ah-config-types/src/sandbox_profiles/tests.rs (=test_tighten_only_profile_refuses_each_widening_override=)
+  :kind: defect
+  :severity: low
+  :source: mutation testing of ah-config-types with cargo-mutants 27.1.0, 2026-12-11
+  :END:
+
+* Observed
+
+  =server::api_key_resolution_tests::key_file_path_expands_tilde= (server.rs:532-546) points
+  =HOME= at a temporary directory with =std::env::set_var= so that
+  =ServerEntry::resolve_api_key= expands =~/k.apikey= into it. It never
+  restores =HOME=, and the directory is deleted when the test returns.
+  =cargo test= runs a crate's unit tests as threads of one process, so
+  every unit test that reads =HOME= after the =set_var= sees the
+  temporary directory.
+
+  =sandbox_profiles::tests::test_tighten_only_profile_refuses_each_widening_override=
+  (sandbox_profiles/tests.rs:510) is one of them. It resolves profiles with
+  =SandboxRequest::default()= (sandbox_profiles.rs:1799-1811), whose
+  =sensitive_data_paths= is =host_agent_harbor_sensitive_paths()=. That
+  reads the process environment on every call
+  (crates/ah-domain-types/src/agent_harbor_state.rs:707-709). At
+  tests.rs:597 it compares two resolutions that must be equal: the
+  profile with a tightening override applied, and the profile with the
+  tighter value written in. When the =set_var= lands between the two
+  resolutions, or inside one, their =filesystem.hidden_paths= differ and
+  the assertion fails, naming the case key (=mode= in the captured
+  failures):
+
+  #+begin_example
+  thread 'sandbox_profiles::tests::test_tighten_only_profile_refuses_each_widening_override' (6707) panicked at crates/ah-config-types/src/sandbox_profiles/tests.rs:597:13:
+  assertion `left == right` failed: mode
+    left: Object {... "hidden_paths": Array [String("/root/.local/state/agent-harbor/daemon.sqlite"), ..., String("/root/.mozilla"), ...
+   right: Object {... "hidden_paths": Array [String("/root/.local/state/agent-harbor/daemon.sqlite"), ..., String("/tmp/.tmpI7d5sU/.mozilla"), ...
+  #+end_example
+
+  In that failure the right-hand list still has =/root= for the Agent
+  Harbor state, messenger and mail stores but =/tmp/.tmpI7d5sU= for the
+  browser stores. =agent_harbor_sensitive_paths_on_host= builds each
+  store family from its own environment lookups, and =HOME= changed
+  between two of them within a single call.
+
+  Under =cargo test= the lib test binary runs first and =cargo test=
+  stops at the first failing binary, so a race failure also keeps the
+  integration test binaries from running. Rates seen:
+
+  | run                                                         | commit    | race failures |
+  |-------------------------------------------------------------+-----------+---------------|
+  | cargo-mutants pass, round-robin shard 0/50, default test tool | 5715f5a58 | 6 of 59 test runs (58 viable mutants and the baseline) |
+  | the same pass after the new tests                           | 0c8ffcb28 | 14 of 59 test runs |
+  | =cargo test -p ah-config-types=, once plain and three times with =--no-fail-fast= | 168024e20 | 1 of 4 |
+  | =cargo test -p ah-config-types --no-fail-fast=              | 0c8ffcb28 | 2 of 4 |
+  | =cargo test -q -p ah-config-types --lib=, two batches of 50  | 0c8ffcb28 | 17 of 100 (6 and 11) |
+  | the same with =--skip server::api_key_resolution_tests::key_file_path_expands_tilde= (the test filtered out in all 50 runs) | 0c8ffcb28 | 0 of 50 |
+
+  Every one of those failures is the assertion at tests.rs:597; no other
+  test failed in the 150 lib runs.
+
+  The race misleads mutation testing. In the first pass it recorded
+  =sandbox_profiles.rs:2321:33= (=replace == with != in
+  set_floor_value=) as caught although no test then killed it
+  deterministically. In the second, five mutants were recorded as caught
+  only through it, before the binaries that kill them had run. A
+  cargo-mutants pass would also stop at its unmutated baseline run if that
+  run lost the race, since cargo-mutants tests no mutant after a failing
+  baseline.
+
+  =cargo nextest= runs each test in a process of its own, so the =set_var=
+  cannot reach another test, and the =just test-rust-package= route, which
+  runs nextest, should not show the flake. Nextest was not run here.
+
+* Expected
+
+  A test's outcome does not depend on which other tests run beside it.
+  The crate's other test that sets an environment variable,
+  =session_trust::tests::t_the_env_reader_actually_reads_the_environment=
+  (session_trust.rs:739-755), restores it on drop and says why: nextest
+  keeps the change in one process, and "under a thread-based runner it
+  would need serializing". =key_file_path_expands_tilde= neither restores
+  =HOME= nor is serialized, and =HOME= is read by code that other tests
+  run. A flake that turns a surviving mutant into a "caught" one hides a
+  gap in the tests.
+
+* Evidence
+
+  At 0c8ffcb28 (=crates/ah-config-types= unchanged from 5715f5a58):
+  - crates/ah-config-types/src/server.rs:137-142 (=resolved_ca_cert_file=)
+    and :156-171 (=resolve_api_key=) expand =~= with
+    =shellexpand::tilde=, which reads =HOME=; :532-546 is the test that
+    sets it. =grep -n 'set_var("HOME"' -r crates/ah-config-types/src= has
+    that one hit.
+  - crates/ah-config-types/src/sandbox_profiles.rs:1799-1811
+    (=impl Default for SandboxRequest=).
+  - crates/ah-config-types/src/sandbox_profiles/tests.rs:589-602 (the two
+    resolutions compared at :597).
+  - crates/ah-domain-types/src/agent_harbor_state.rs:667-709
+    (=agent_harbor_sensitive_paths_on_host=, =host_agent_harbor_sensitive_paths=).
+
+  Commands: =cargo mutants --in-place -p ah-config-types --timeout 120
+  --shard 0/50 --sharding round-robin= (cargo-mutants 27.1.0, rustc 1.97.0)
+  and =cargo test [-q] -p ah-config-types [--lib] [--no-fail-fast]=, with
+  =CARGO_BUILD_JOBS=2=, outside the Nix dev shell.
+
+* Suggested direction
+
+  Pass the home directory in rather than reading the environment. This
+  is a production change, so it is a follow-up and not part of the
+  mutation-testing branch:
+
+  - give =ServerEntry= home-taking forms, for example
+    =resolve_api_key_with_home(&self, home: Option<&Path>)= and
+    =resolved_ca_cert_file_with_home(&self, home: Option<&Path>)=, which
+    expand a leading =~= with =shellexpand::tilde_with_context= against
+    =home= (leaving =~= as written when =home= is =None=, as
+    =shellexpand::tilde= does today);
+  - keep =resolve_api_key()= and =resolved_ca_cert_file()= as wrappers
+    that pass the process's home directory, so callers in =ah-cli= keep
+    their behaviour;
+  - make =key_file_path_expands_tilde= pass its temporary directory and
+    drop the =set_var=.
+
+  Independently, a test that compares two resolutions can build its
+  =SandboxRequest= with an explicit =sensitive_data_paths= instead of
+  =SandboxRequest::default()=, so it no longer depends on the
+  environment at all.
+
+  Until then, mutation passes over this crate can use
+  =cargo mutants --test-tool nextest=, whose per-test processes avoid the
+  race.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed against a fix.
+
+  With the fix, 100 runs of =cargo test -q -p ah-config-types --lib=
+  show no failure of
+  =test_tighten_only_profile_refuses_each_widening_override=, where 17
+  of 100 failed at 0c8ffcb28. The negative control already holds: with
+  =--skip server::api_key_resolution_tests::key_file_path_expands_tilde=,
+  0 of 50 runs failed.
