@@ -89,6 +89,10 @@
 
   Apply § "FLEET half (ah-rest-server REST install)" below. Both REST writers
   then call the one =check_replacement= the update comparator already reports.
+  Every REST write lands in state the whole server shares (its § 0), so on a
+  multi-tenant hub only a platform administrator may install or update an
+  Extension. A tenant installs its own only once the store is one per
+  organization.
 
 * Related
 
@@ -113,9 +117,37 @@
 
 * FLEET half (ah-rest-server REST install)
 
-  This applies on top of the =ah-extensions= commit on this branch, which
-  adds =ah_extensions::check_replacement= and =ReleaseRelation::between=. It
-  was not compiled here: this container may not build =ah-rest-server=.
+  This applies on top of the =ah-extensions= commits on this branch, which
+  add =ah_extensions::check_replacement= and =ReleaseRelation::between=. It
+  was not compiled here: this container may not build =ah-rest-server=. A
+  read-only review checked it against the sources at =b01557a66b=.
+
+** 0. Every REST write is to a shared Extension
+
+   - The install and update routes write state that exists once per server,
+     not once per organization:
+     - the installed tree, =ah_extensions::extensions_store_root()/<name>=
+       (=handlers/extension_install.rs:187=, =:475=);
+     - the plugin host's plugin directory, and its reload;
+     - the store root's revocation list (=handlers/extension_install.rs:201-207=);
+     - the host's =[extensions] default= set, through
+       =add_extra(&host_paths(), …)= (=handlers/extension_install.rs:210-212=).
+   - The handler says so itself: "An Extension install changes the server's
+     store, which every organization resolves (Enabled-Practices EP5)"
+     (=handlers/extension_install.rs:214-215=). An installed tree also
+     shadows a built-in Extension of the same name for every organization.
+   - So every REST write passes =InstallScope::Shared=. On a multi-tenant hub
+     only a platform administrator may install or update an Extension.
+   - An organization's owner or operator keeps the grants routes: approvals,
+     revoke and read. A tenant can install its own Extension only once there
+     is one store per organization. That is the owner's decision.
+   - Outside a multi-tenant deployment, the owning organization's
+     administrator is the host's administrator (=config_reload.rs:190-195=),
+     so it writes as a platform administrator.
+   - An earlier draft of this section treated an Extension as the tenant's
+     own while only its record named it. That misses built-in names, trees
+     with no record, and the host-wide writes listed above, so it was
+     dropped.
 
 ** 1. =crates/ah-rest-server/src/extension_install.rs=
 
@@ -132,8 +164,8 @@
       #[error(transparent)]
       Replacement(#[from] ReplacementError),
       #+end_src
-   3. =ServerInstall= gains a field, set by the handler from the
-      authenticated principal and never from the request body:
+   3. =ServerInstall= gains a field. The handler sets it from the
+      authenticated principal, never from the request body:
       #+begin_src rust
       /// The caller's install authority.
       pub role: InstallerRole<'a>,
@@ -143,6 +175,7 @@
       /// Every organization's installed revision of `extension`. The
       /// installed tree is one per server (`<store_root>/<name>`), so a
       /// write over it replaces what each of these organizations runs.
+      /// Only a caller that `check_write` has authorized reaches this read.
       async fn installed_everywhere(
           db: &Database,
           extension: &str,
@@ -170,13 +203,16 @@
           Ok(installed)
       }
 
-      /// Refuse, before anything is written, a write of `artifact` the
-      /// caller may not make, or one that does not continue what is
-      /// installed. The Extension is shared when an organization other than
-      /// the caller's has it installed, or when its tree is in the store and
-      /// no organization's record names it; it is the caller's own
-      /// otherwise. Every installed record is a release the write replaces,
-      /// so the incoming release must continue each one.
+      /// Refuse, before anything is written, a write of `artifact` that the
+      /// caller may not make, or one that does not continue what an
+      /// organization has installed.
+      ///
+      /// Every write here is to a shared Extension: the installed tree, the
+      /// plugin host, the store's revocation list and the host's default set
+      /// are the server's, and every organization resolves them. Authority
+      /// is decided first, before any organization's record is read. Then
+      /// the incoming release must continue every organization's installed
+      /// release, because the write replaces each of them.
       async fn check_write(
           request: &ServerInstall<'_>,
           artifact: &VerifiedArtifact,
@@ -184,66 +220,63 @@
           let incoming = artifact
               .revision_snapshot()
               .map_err(|error| ExtensionInstallError::Invalid(format!("{error:#}")))?;
-          let name = &artifact.identity().name;
-          let installed = installed_everywhere(&request.db, name).await?;
-          // The CLI and the server share one store (`extensions_store_root`).
-          // A tree no organization's record names was written outside these
-          // routes (the host's `ah extensions install`, or
-          // `POST /api/v1/extensions`), so it is the host's.
-          let host_tree = if installed.is_empty() {
-              match std::fs::symlink_metadata(request.store_root.join(name)) {
-                  Ok(_) => true,
-                  Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                  // An unreadable store is refused, never read as "not installed".
-                  Err(error) => {
-                      return Err(ExtensionInstallError::Invalid(format!(
-                          "cannot tell whether '{name}' is installed in {}: {error}",
-                          request.store_root.display()
-                      )));
-                  }
-              }
-          } else {
-              false
-          };
-          let scope = if host_tree || installed.iter().any(|(org, _)| org != request.org) {
-              InstallScope::Shared
-          } else {
-              InstallScope::Tenant { tenant: request.org }
-          };
-          if installed.is_empty() {
+          // With nothing to compare, the decision is the caller's authority
+          // over a shared Extension alone.
+          check_replacement(&ReplacementRequest {
+              role: request.role,
+              scope: InstallScope::Shared,
+              installed: None,
+              incoming: &incoming,
+              release: ReleaseRelation::Unknown,
+          })?;
+          for (_, installed) in installed_everywhere(&request.db, &artifact.identity().name).await? {
               check_replacement(&ReplacementRequest {
                   role: request.role,
-                  scope,
-                  installed: None,
+                  scope: InstallScope::Shared,
+                  installed: Some(&installed),
                   incoming: &incoming,
-                  release: ReleaseRelation::Unknown,
-              })?;
-          }
-          for (_, revision) in &installed {
-              check_replacement(&ReplacementRequest {
-                  role: request.role,
-                  scope,
-                  installed: Some(revision),
-                  incoming: &incoming,
-                  release: ReleaseRelation::between(revision.version(), incoming.version()),
+                  release: ReleaseRelation::between(installed.version(), incoming.version()),
               })?;
           }
           Ok(())
       }
       #+end_src
+      - The comparison is against every organization's install record. A
+        platform administrator's write over a tree that no record names is
+        not checked for continuity. Such a tree comes from:
+        - the host's =ah extensions install=;
+        - =POST /api/v1/extensions=;
+        - =uninstall=, which forgets the record but leaves
+          =<store_root>/<name>= in place (=:852-909=).
+      - That tree's =.provenance.toml= names the publisher account and the
+        version identity, but not the key
+        (=crates/ah-extensions/src/provenance.rs:64-89=). So no
+        =ExtensionRevision= can be rebuilt from it today. Recording the key
+        there, or removing the tree once no record names it, would close
+        this. That is a follow-up.
+      - =installed_everywhere= must read every organization's record. The
+        hosted row policy planned in
+        =issues/2026-11-27-hosted-postgresql-serves-no-extension-owner-grants-record.org=
+        must keep a platform-level read for it. Otherwise the comparison
+        sees only the caller's record.
+      - A platform administrator's upgrade in one organization leaves the
+        other organizations' records naming the replaced revision. Their
+        grants routes then answer "install it again"
+        (=crates/ah-extensions/src/install.rs:1373-1376=). This is today's
+        one-tree-per-server behaviour, not new.
    5. =install=: call =check_write(&request, &artifact).await?;= right after
       the legacy-publisher refusal (=:489-491=) and before
       =envelopes(&artifact)= (=:492=). Everything before it is a read; the
       first write is the scratch directory at =:540=.
-      - A reinstall of the installed version with other bytes answered =400=
-        (=HardCheck::ImmutableVersion= from =activation_checks=, =:366=). It
-        now answers =409= from =check_write=. The hard check stays as a second
-        line. No REST test asserts the =400=.
-      - The check and the write are not under one lock. Two organizations'
-        concurrent first installs of one name can both pass, and the later
-        write replaces the earlier one's tree. Closing that needs the
-        check inside the store's install lock. That is a follow-up, not part
-        of this change.
+      - A reinstall of the installed version with other bytes used to answer
+        =400= (=HardCheck::ImmutableVersion= from =activation_checks=,
+        =:366=). It now answers =409= from =check_write=. The hard check
+        stays as a second line. No REST test asserts the =400=.
+      - The check and the write are not under one lock. Two platform
+        administrators' concurrent writes of one name can both pass the
+        check, and the later write wins. Closing that needs the check inside
+        the store's install lock. That is a follow-up, not part of this
+        change.
    6. =update=: call =check_write(&request, &artifact).await?;= right after
       =let name = …= (=:675=) and before =owner_document= (=:676=) and the
       scratch directory (=:694=).
@@ -251,27 +284,32 @@
         (=:713=) with =ReleaseRelation::between(&installed_version,
         &candidate_version)=, and delete the private =release_relation=
         (=:630-645=). Both paths then share one ordering rule.
-      - =between= is stricter than the private copy: =1.0= against =1.0.0=,
-        =1.01= against =1.1=, and a version with a leading =+= are not
-        ordered, so they are refused.
+      - =between= is stricter than the private copy in two cases, both now
+        unordered and so refused:
+        - two spellings of one release that differ by trailing zero
+          segments (=1.0= against =1.0.0=), which the private copy ordered
+          by length;
+        - a segment with a leading =+= (=+2=), which =u64::from_str=
+          accepts.
    7. The =UpdateOutcome::Pending= doc (=:656-657=) says a pending update
       waits for "an install of it with approvals". For a publisher change or
-      a downgrade that install is now refused with =409=. Say so there, and in
-      the contract's doc at =crates/ah-rest-api-contract/src/types.rs:13054=.
+      a downgrade that install is now refused with =409=, and on a
+      multi-tenant hub only a platform administrator may make it. Say so
+      there, and in the contract's doc at
+      =crates/ah-rest-api-contract/src/types.rs:13054=.
 
 ** 2. =crates/ah-rest-server/src/handlers/extension_install.rs=
 
    1. Imports: =use ah_extensions::{InstallerRole, ReplacementError};=,
       =use crate::DeploymentMode;= and
       =use crate::security_audit::SecurityAuditLogger;=.
-   2. The install authority, following =handlers/config_reload.rs:190-195=
-      (a platform administrator, or the owning organization's administrator
-      outside a multi-tenant deployment):
+   2. The install authority, following =handlers/config_reload.rs:190-195=:
       #+begin_src rust
       /// The caller's install authority. A platform administrator may write
-      /// any Extension, and so may the administrator of the one organization
-      /// that owns a host which is not multi-tenant. Any other organization
-      /// owner or operator may write only its own organization's Extension.
+      /// any Extension. So may the administrator of the one organization
+      /// that owns a host that is not multi-tenant. Any other organization
+      /// owner or operator may write only its own organization's Extension,
+      /// and on a multi-tenant hub every Extension is shared.
       fn installer_role<'a>(
           state: &AppState,
           principal: &AuthenticatedTenantPrincipal,
@@ -294,21 +332,21 @@
           }
       }
       #+end_src
-      - Without a hosted request pool, the role is the token's
-        (=middleware/tenant.rs:1109=, =:1140-1146=), so a token whose roles
-        hold both =owner= and =platform_admin= resolves to =owner= and is a
-        tenant administrator here.
+      - Without a hosted request pool, the role comes from the token
+        (=middleware/tenant.rs:1109=, =:1140-1146=). A token whose roles
+        hold both =owner= and =platform_admin= resolves to =owner=, so it
+        acts as a tenant administrator here.
       - With a hosted request pool, the role is the caller's live membership
         role in the organization (=middleware/tenant.rs:1098-1107=). If that
-        never reads =platform_admin=, no REST caller on a hosted hub may write
-        a shared Extension. That fails closed, as =config_reload.rs= does
-        today; how a platform administrator is named there is the owner's
-        decision.
+        never reads =platform_admin=, no REST caller on a hosted hub may
+        install or update an Extension. That fails closed, as
+        =config_reload.rs= does today. How a platform administrator is named
+        there is the owner's decision.
    3. In =install= (=:165=) and =update= (=:464=), replace
       =require_org_admin(&principal)?;= with
-      =let role = installer_role(&state, &principal, tenant.org_id().as_str())?;=,
-      and pass =role= in =ServerInstall {..}= (=:179=, =:467=). The other
-      routes keep =require_org_admin=.
+      =let role = installer_role(&state, &principal, tenant.org_id().as_str())?;=.
+      Pass =role= in the =ServerInstall= literal (=:179-191=, =:467-479=).
+      The other routes keep =require_org_admin=.
    4. =to_server_error=: map the new variant before the =other => Internal=
       arm (=:60=):
       #+begin_src rust
@@ -320,11 +358,27 @@
       }
       #+end_src
    5. Record a refused authority before answering =403=, as
-      =config_reload.rs:200-213= does. In =install= (resource
-      =/api/v1/extensions/install=, action =extensions.install=) and =update=
-      (=/api/v1/extensions/update=, =extensions.update=):
+      =config_reload.rs:200-213= does. In =install=, the call at =:179-194=
+      becomes the following. =update= does the same with its own literal
+      (=:467-482=), resource =/api/v1/extensions/update= and action
+      =extensions.update=.
       #+begin_src rust
-      let result = server_install::install(server_install::ServerInstall { role, .. }).await;
+      let result = server_install::install(server_install::ServerInstall {
+          db: state.db.clone(),
+          org: tenant.org_id().as_str(),
+          installed_by: principal.user_id.clone(),
+          role,
+          registry_root: &registry_root,
+          spec: &req.name,
+          approvals,
+          update_policy,
+          store_root: ah_extensions::extensions_store_root(),
+          plugins_dir: crate::plugin_frames::plugin_frames_enabled()
+              .then(server_install::host_plugins_dir)
+              .flatten(),
+          supervisor: crate::plugin_host_supervisor::current_supervisor(),
+      })
+      .await;
       if let Err(ExtensionInstallError::Replacement(
           refusal @ ReplacementError::Forbidden { .. },
       )) = &result
@@ -344,22 +398,23 @@
       #+end_src
    6. The =utoipa= responses:
       - install's =403= reads "The caller is not an organization owner or
-        operator, or the Extension is shared and the caller is not a platform
-        administrator";
+        operator, or, on a multi-tenant hub, not a platform administrator";
       - install's =409= adds "or the release changes the publisher, is not
-        newer than the installed one, or reuses its version";
+        newer than an installed one, or reuses its version";
       - update gains the same =403= text and a =409=.
 
 ** 3. Tests in =crates/ah-rest-server=
 
    1. New test in =tests/extension_grants_routes.rs=. It reuses that file's
-      =Fixture= (multi-tenant mode, HS256 tenant JWTs), =bearer= and =send=.
-      =Fixture::install= plans as the same caller, and planning is unchanged.
+      =Fixture= (multi-tenant mode, HS256 tenant JWTs), =bearer=, =send=
+      and =link_of=. =Fixture::install= plans as the same caller, and
+      planning is unchanged.
       #+begin_src rust
-      /// #635: once two organizations run one Extension, neither one's
-      /// administrator can swap its publisher or roll it back, or write it at
-      /// all; a platform administrator can upgrade it, but not swap or roll
-      /// it back either.
+      /// #635: every REST write lands in the server's one store, which every
+      /// organization resolves. So an organization's administrator may not
+      /// install or update an Extension at all. A platform administrator
+      /// may, but cannot swap its publisher or roll it back over any
+      /// organization's install.
       #[tokio::test]
       async fn a_tenant_admin_cannot_swap_or_roll_back_a_shared_extension() {
           let mut log = TestLog::new("a_tenant_admin_cannot_swap_or_roll_back_a_shared_extension");
@@ -368,37 +423,44 @@
           fx.publish("2.0.0", false);
           let (owner_a, _, org_a) = fx.org();
           let (owner_b, _, org_b) = fx.org();
+          let platform_a = bearer(&fx.secret, "platform-operator", &org_a, "platform_admin");
           let platform_b = bearer(&fx.secret, "platform-operator", &org_b, "platform_admin");
+          let spec = |version: &str| format!("{EXTENSION}@{version}");
 
-          // A tenant admin installs into its own organization: allowed.
-          let (status, body) = fx.install(&mut log, &owner_a, &format!("{EXTENSION}@2.0.0"), None).await;
-          assert_eq!(status, StatusCode::OK, "{body}");
-          // B's tenant admin may not write the tree A runs: refused,
-          // even at the same release.
-          let (status, body) = fx.install(&mut log, &owner_b, &format!("{EXTENSION}@2.0.0"), None).await;
+          // An organization's administrator may not write the server's
+          // store, not even a first install, and nothing is written.
+          let (status, body) = fx.install(&mut log, &owner_a, &spec("2.0.0"), None).await;
           assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-          // A platform admin may: B now shares it.
-          let (status, body) = fx.install(&mut log, &platform_b, &format!("{EXTENSION}@2.0.0"), None).await;
-          assert_eq!(status, StatusCode::OK, "{body}");
+          assert!(body.to_string().contains("only a platform administrator may"), "{body}");
+          assert!(link_of(&fx.harness.db, &org_a, PLUGIN).await.unwrap().is_none());
+          // A platform administrator may: A and then B run acme's 2.0.0.
+          for platform in [&platform_a, &platform_b] {
+              let (status, body) = fx.install(&mut log, platform, &spec("2.0.0"), None).await;
+              assert_eq!(status, StatusCode::OK, "{body}");
+          }
 
-          // Rollback: A's tenant admin may not write the shared Extension,
-          // and the platform admin's rollback conflicts with the installed
-          // release.
-          let (status, body) = fx.install(&mut log, &owner_a, &format!("{EXTENSION}@1.0.0"), None).await;
+          // Rollback, through install and through update: refused to A's
+          // administrator (403) and to the platform administrator (409).
+          let (status, body) = fx.install(&mut log, &owner_a, &spec("1.0.0"), None).await;
           assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-          let (status, body) = fx.install(&mut log, &platform_b, &format!("{EXTENSION}@1.0.0"), None).await;
+          let (status, body) = fx.install(&mut log, &platform_b, &spec("1.0.0"), None).await;
           assert_eq!(status, StatusCode::CONFLICT, "{body}");
           assert!(body.to_string().contains("older than the installed one"), "{body}");
-          let (status, body) = fx
-              .send(
-                  &mut log,
-                  reqwest::Method::POST,
-                  "/extensions/update",
-                  &owner_a,
-                  Some(json!({ "name": format!("{EXTENSION}@1.0.0"), "marketplace": fx.registry })),
-              )
-              .await;
-          assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+          for (caller, expected) in [
+              (&owner_a, StatusCode::FORBIDDEN),
+              (&platform_a, StatusCode::CONFLICT),
+          ] {
+              let (status, body) = fx
+                  .send(
+                      &mut log,
+                      reqwest::Method::POST,
+                      "/extensions/update",
+                      caller,
+                      Some(json!({ "name": spec("1.0.0"), "marketplace": fx.registry })),
+                  )
+                  .await;
+              assert_eq!(status, expected, "{body}");
+          }
 
           // Publisher swap: another account signs a newer release of the
           // same name in the same registry.
@@ -423,11 +485,21 @@
           Registry::new(&fx.registry)
               .publish(&load_extension(&dir).unwrap(), &dir, &mallory)
               .unwrap();
-          let (status, body) = fx.install(&mut log, &owner_a, &format!("{EXTENSION}@3.0.0"), None).await;
+          let (status, body) = fx.install(&mut log, &owner_a, &spec("3.0.0"), None).await;
           assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-          let (status, body) = fx.install(&mut log, &platform_b, &format!("{EXTENSION}@3.0.0"), None).await;
+          let (status, body) = fx.install(&mut log, &platform_b, &spec("3.0.0"), None).await;
           assert_eq!(status, StatusCode::CONFLICT, "{body}");
           assert!(body.to_string().contains("the publisher changed from 'acme'"), "{body}");
+          let (status, body) = fx
+              .send(
+                  &mut log,
+                  reqwest::Method::POST,
+                  "/extensions/update",
+                  &platform_a,
+                  Some(json!({ "name": spec("3.0.0"), "marketplace": fx.registry })),
+              )
+              .await;
+          assert_eq!(status, StatusCode::CONFLICT, "{body}");
 
           // Nothing moved: both organizations still run acme's 2.0.0. Each
           // record is read by its organization's owner, since the grants
@@ -444,16 +516,25 @@
       }
       #+end_src
       - =Registry::publish= registers a new publisher's designation on first
-        use (=crates/ah-extensions/src/market.rs:557-569=), so =mallory= needs
-        no separate registration.
+        use (=crates/ah-extensions/src/market.rs:557-569=), so =mallory=
+        needs no separate registration.
       - The grants response carries =publisher=
         (=ExtensionGrantsResponse=, =crates/ah-rest-api-contract/src/types.rs:13003=).
-   2. =an_update_that_widens_the_intents_waits_unless_the_policy_extends_grants=
-      (=tests/extension_grants_routes.rs:474=) installs one Extension in
-      three organizations on one server. After the change, the second and
-      third installs are =403=, because the Extension is then shared. Split
-      it into three tests, one =Fixture= each (one organization per store),
-      and keep every assertion.
+   2. The other tests in that file run multi-tenant, so their installs and
+      updates now need a platform administrator's token:
+      - =an_owners_approval_is_the_owner_layer_within_the_org_ceiling=
+        (=:298=):
+        - the owner's install (=:315=) becomes
+          =bearer(&fx.secret, "platform-operator", &org_a, "platform_admin")=;
+        - the member's =403= (=:306-307=) and the owner's grants calls stay.
+      - =an_update_that_widens_the_intents_waits_unless_the_policy_extends_grants=
+        (=:475=) installs one Extension in three organizations on one
+        server.
+        - Give each of its installs and =Fixture::update= calls that
+          organization's platform administrator token.
+        - Across the three organizations its versions only move forward
+          (=1.0.0=, =1.0.1=, then =1.1.0=). So no write rolls back an
+          installed record, and every assertion should hold as written.
    3. Run:
       - =just test-rust-package-focused ah-rest-server a_tenant_admin_cannot_swap_or_roll_back_a_shared_extension=
       - =just test-rust-package-focused ah-rest-server extension_grants_routes=
@@ -462,10 +543,10 @@
       - =just test-rust-package-focused ah-rest-server plugin_intent_end_to_end=
       - =just test-rust-package-focused ah-cli granted_intent_reaches_viewer_m9h=
 
-      The last four run in single-user mode, where the owner is the host's
-      administrator. They should pass unchanged unless one of them
-      reinstalls an older release or another publisher's artifact over an
-      installed one, which is now =409=.
+      The last four run single-user (the default deployment mode), where
+      the owner writes as a platform administrator. They should pass
+      unchanged, unless one of them reinstalls an older release or another
+      publisher's artifact over an installed one, which is now =409=.
    4. Proof by revert: with =check_write= removed from =install=, the new
       test fails at its first =FORBIDDEN= assertion (=200= instead).
 
@@ -474,7 +555,9 @@
    - =POST /api/v1/extensions= and =DELETE /api/v1/extensions/:name?purge=true=
      write the same store with no principal check (see * Related). They need
      the same =installer_role= and =check_write= before #635 is closed.
-   - =specs/REST-Service/API.md= (install and update, around lines 10283-10316)
-     lists neither the =403= for a shared Extension nor the =409= for a
-     publisher change, a downgrade or a reused version. That text needs the
-     owner's approval.
+   - =specs/REST-Service/API.md= (install and update, around lines
+     10283-10316) does not list:
+     - the =403= for a caller that is not a platform administrator on a
+       multi-tenant hub;
+     - the =409= for a publisher change, a downgrade or a reused version.
+     That text needs the owner's approval.
