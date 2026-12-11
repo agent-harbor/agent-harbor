@@ -221,8 +221,9 @@ rotating it everywhere.
        its missing marker
        ([a new device's first pass](Platform-Login-and-Credential-Sync.md#object-binding)).
        A grant without the marker is refused while
-       `ENROLLMENT_FORMAT_MARKER_REQUIRED` is on (the default; keeping it is
-       the operator's ruling). No device compares its floors with another
+       `ENROLLMENT_FORMAT_MARKER_REQUIRED` is on (the default, so that a
+       stripped marker fails closed; whether it stays on is the owner's
+       decision, still pending). No device compares its floors with another
        device's; consistency across devices is an open design decision for
        the operator.
      - _Versions are not authenticated in format 1, and no vault is in

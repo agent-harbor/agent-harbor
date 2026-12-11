@@ -109,7 +109,8 @@ pub use unlock::{
     release_local_device_secret, tpm_available,
 };
 pub use vault::{
-    ENROLLMENT_FORMAT_MARKER_REQUIRED, FormatMigration, LocalObject, PulledObject, Vault,
+    ENROLLMENT_FORMAT_MARKER_REQUIRED, ENROLLMENT_GRANT_SIGHTING, FormatMigration, LocalObject,
+    PulledObject, Vault,
 };
 
 #[cfg(test)]

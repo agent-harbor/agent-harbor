@@ -798,21 +798,28 @@ therefore fixed:
 - **The vault's format: from the enrollment grant first.** The approving
   device seals its own format for the vault into the grant
   (`EnrollmentGrant::format_marker`): one byte, format 1 on a vault it has not
-  migrated and format 2 otherwise (a step running, a marker missing beside a
-  format-2 object, or a markers file it cannot read count as migrated), under
-  the UMK, with a domain, the vault id and the joining device's id in the
-  associated data. The relay that carries the grant can neither forge the
+  migrated and has not seen migrated elsewhere, and format 2 otherwise (a step
+  running, a marker missing beside a format-2 object, a markers file it cannot
+  read, or a format-2 copy that opened, which a relay cannot make, count as
+  migrated), under the UMK, with a domain, the vault id and the joining
+  device's id in the associated data. The relay that carries the grant can neither forge the
   marker nor move it into another device's grant or a grant of another vault.
-  The joining device opens it once it has unwrapped the UMK. On format 2 it
-  writes the vault's completed marker as it joins, so its first pass installs
-  each format-2 object that opens and refuses every format-1 copy as a format
-  downgrade, whatever the relay serves. A marker that does not open, or names
-  no known format, refuses the grant. A grant without a marker (from an
-  approving device of an earlier release, or one a relay stripped) is refused
-  while `ENROLLMENT_FORMAT_MARKER_REQUIRED` is on. It is on by default, as the
-  landing review recommends; keeping it is the operator's ruling. Turning it
-  off lets devices of earlier releases approve again, and lets a relay that
-  strips the marker fall back to the rule below.
+  The joining device opens it once it has unwrapped the UMK. On format 2 a
+  device that holds nothing of the vault writes the vault's completed marker
+  as it joins, so its first pass installs each format-2 object that opens and
+  refuses every format-1 copy as a format downgrade, whatever the relay
+  serves. A host that enrolls again and keeps the objects it held, unmigrated,
+  is not marked migrated, since its own unacknowledged writes are format 1 and
+  only its step certifies them: it records the vault as migrated elsewhere, as
+  a format-2 copy that opened would, and its sync pauses until its user runs
+  the step, under the rule for such a device below. A marker that does not
+  open, or names no known format, refuses the grant. A grant without a marker
+  (from an approving device of an earlier release, or one a relay stripped) is
+  refused while `ENROLLMENT_FORMAT_MARKER_REQUIRED` is on. It is on by default,
+  so that a stripped marker fails closed; whether it stays on is the owner's
+  decision, still pending. Turning it off lets devices of earlier releases
+  approve new devices again, and lets a relay that strips the marker fall back
+  to the rule below.
 - **Then, the vault's format from the objects that open, never from a missing
   marker.** A grant that names format 1 (its approving device had not migrated
   the vault, though another device may have) leaves the joining device not
@@ -862,8 +869,11 @@ therefore fixed:
   which binds nothing, until it serves one; the device's step would then
   certify what it installed meanwhile. The same holds for a device that holds
   objects and is never served a format-2 copy that opens: its user's step
-  certifies what it holds. No device compares its floors or its marker with
-  another device's.
+  certifies what it holds. The marker binds the joining device, not the
+  approval: when the user approves the same request again after the vault
+  migrated, a relay that kept the grant of the first approval can deliver
+  that grant, which names format 1. No device compares its floors or its
+  marker with another device's.
 
 > **Implementation status:** the format-2 primitives are implemented in
 > `ah-vault-crypto`: `binding::ObjectBinding` and `binding::payload_digest` (the

@@ -11,8 +11,8 @@
 //! and may alter.
 
 use ah_vault::{
-    ENROLLMENT_FORMAT_MARKER_REQUIRED, EnrollmentGrant, Vault, VaultError, generate_device,
-    new_enrollment_request,
+    ENROLLMENT_FORMAT_MARKER_REQUIRED, ENROLLMENT_GRANT_SIGHTING, EnrollmentGrant, Vault,
+    VaultError, generate_device, new_enrollment_request,
 };
 use ah_vault_crypto::vault_format::MarkerVerdict;
 
@@ -148,4 +148,71 @@ fn a_format_marker_moved_to_another_grant_or_altered_is_refused() {
         "{joined:?}"
     );
     assert!(!c.is_initialized(), "nothing is written");
+}
+
+/// An approving device that has not migrated the vault but has seen it
+/// migrated elsewhere (a format-2 copy that opened under the vault's key,
+/// which a relay cannot make) seals format 2: the joining device starts
+/// migrated rather than in format 1.
+#[test]
+fn an_approver_that_saw_the_vault_migrated_elsewhere_grants_format_2() {
+    let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut a = approving_device(&dir_a, false);
+    a.record_format_2_seen("acct_work_claude").expect("seen migrated elsewhere");
+    assert_eq!(
+        a.object_format_verdict().expect("verdict"),
+        MarkerVerdict::NotMigrated
+    );
+    let (generated, grant) = grant_for(&mut a, "device-b");
+
+    let mut b = Vault::open(dir_b.path().join("credentials"));
+    b.join_with_grant(generated, &grant, PASS_B).expect("join");
+    assert_eq!(
+        b.object_format_verdict().expect("verdict"),
+        MarkerVerdict::Migrated
+    );
+}
+
+/// A host that enrolls again and keeps the objects it held, unmigrated
+/// (`join_with_grant_moving_aside`), is not marked migrated by a grant for
+/// a migrated vault: its own format-1 write stays readable, and it records
+/// the vault as migrated elsewhere, so its sync pauses until its user runs
+/// the step, which certifies that write and clears the sighting.
+#[test]
+fn a_host_enrolling_again_over_its_held_objects_pauses_for_the_step() {
+    let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut a = approving_device(&dir_a, false);
+    let (generated, grant) = grant_for(&mut a, "device-b");
+    let mut b = Vault::open(dir_b.path().join("credentials"));
+    b.join_with_grant(generated, &grant, PASS_B).expect("join");
+    b.unlock(PASS_B).expect("unlock");
+    let own = b
+        .seal_registry_credential("home", "claude", br#"{"token":"b-own"}"#)
+        .expect("an own write");
+
+    a.migrate_to_format_2().expect("the step on the approving device");
+    let (generated, grant) = grant_for(&mut a, "device-b-again");
+    let mut b = Vault::open(dir_b.path().join("credentials"));
+    b.join_with_grant_moving_aside(generated, &grant, PASS_B).expect("enroll again");
+    b.unlock(PASS_B).expect("unlock");
+    assert_eq!(
+        b.object_format_verdict().expect("verdict"),
+        MarkerVerdict::NotMigrated
+    );
+    assert_eq!(
+        b.format_2_seen().expect("sighting").as_deref(),
+        Some(ENROLLMENT_GRANT_SIGHTING)
+    );
+    assert_eq!(
+        b.open_object(&own).expect("the own write stays readable"),
+        br#"{"token":"b-own"}"#
+    );
+
+    let step = b.migrate_to_format_2().expect("the step");
+    assert!(step.resealed.contains(&own), "{step:?}");
+    assert_eq!(
+        b.object_format_verdict().expect("verdict"),
+        MarkerVerdict::Migrated
+    );
+    assert_eq!(b.format_2_seen().expect("sighting"), None);
 }

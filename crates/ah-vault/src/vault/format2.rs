@@ -54,10 +54,17 @@ const FORMAT_2_SEEN_FILE: &str = "format-2-seen.json";
 /// relay serves its first pass; a relay that strips it from a grant that
 /// need not carry one keeps the joining device in format 1 until the relay
 /// serves it a format-2 copy (`specs/Platform-Login-and-Credential-Sync.md`
-/// § "Object binding", "A new device's first pass"). On, as the landing
-/// review recommends; the operator's ruling on that open decision may turn
-/// it off, which lets devices of earlier releases approve again.
+/// § "Object binding", "A new device's first pass"). On by default, so that
+/// a stripped marker fails closed. Whether it stays on is the owner's
+/// decision, still pending: off, a device of an earlier release can approve
+/// a new device again, and a relay that strips the marker leaves the joining
+/// device to the objects that open on its first pass.
 pub const ENROLLMENT_FORMAT_MARKER_REQUIRED: bool = true;
+
+/// What [`Vault::format_2_seen`] names when the vault was learned to be
+/// migrated from an enrollment grant's format marker, not from an object a
+/// relay presented (a host that enrolls again over the objects it holds).
+pub const ENROLLMENT_GRANT_SIGHTING: &str = "(the enrollment grant's format marker)";
 
 /// The associated-data domain of an enrollment grant's format marker.
 const GRANT_MARKER_DOMAIN: &[u8] = b"AH/vault/enrollment-format-marker/v1";
@@ -664,14 +671,19 @@ impl Vault {
 
     /// The format marker this approving device seals into the enrollment
     /// grant for `device_id` ([`crate::EnrollmentGrant::format_marker`]), hex:
-    /// format 1 on a vault this device has not migrated, and format 2
-    /// otherwise: the step running, a marker missing beside a format-2 object
-    /// at rest, or a markers file that cannot be read count as migrated (the
-    /// grant fails closed). Requires an unlocked session.
+    /// format 1 on a vault this device has not migrated and has not seen
+    /// migrated elsewhere, and format 2 otherwise. The step running, a marker
+    /// missing beside a format-2 object at rest, or a markers file that cannot
+    /// be read count as migrated (the grant fails closed), and so does a
+    /// sighting ([`Self::format_2_seen`]): a format-2 copy that opened under
+    /// the vault's key, which a relay cannot make. Requires an unlocked
+    /// session.
     pub(super) fn seal_grant_format_marker(&mut self, device_id: &str) -> Result<String> {
         let umk = self.unlocked()?.umk.clone();
         let vault_id = self.object_vault_id()?;
-        let format = if self.verdict_under(&umk, &vault_id)? == MarkerVerdict::NotMigrated {
+        let format = if self.verdict_under(&umk, &vault_id)? == MarkerVerdict::NotMigrated
+            && self.format_2_seen()?.is_none()
+        {
             GRANT_MARKER_FORMAT_1
         } else {
             GRANT_MARKER_FORMAT_2
@@ -685,21 +697,48 @@ impl Vault {
         Ok(crate::hex::encode(&blob))
     }
 
-    /// Start a device that joined a migrated vault migrated: write the
-    /// vault's completed marker under `umk`, so its first pass refuses every
-    /// format-1 copy. Called by the join once the vault's files are written.
+    /// Start a device that joined a migrated vault (its grant's marker names
+    /// format 2). Called by the join once the vault's files are written.
+    ///
+    /// - A device that holds nothing of the vault (a new host) writes the
+    ///   vault's completed marker under `umk`, so its first pass refuses
+    ///   every format-1 copy, whatever the relay serves.
+    /// - A host that enrolls again and keeps the objects it held, unmigrated
+    ///   ([`Vault::join_with_grant_moving_aside`]), is not marked migrated:
+    ///   its own unacknowledged writes are format 1, which only its step
+    ///   certifies, and would otherwise become unreadable. It records the
+    ///   vault as migrated elsewhere instead, as a format-2 copy that opened
+    ///   would ([`Self::record_format_2_seen`], naming
+    ///   [`ENROLLMENT_GRANT_SIGHTING`]): its sync pauses until its user runs
+    ///   the step, which certifies only the device's own content and leaves
+    ///   what a relay fed it for the relay's format-2 copies.
+    /// - A device that already writes and accepts format 2 only (the step
+    ///   running, or a marker missing beside a format-2 object) is left as it
+    ///   is; a migrated one forgets a sighting left from before, which would
+    ///   otherwise pause every pass of a vault whose step does not run again.
     pub(super) fn start_migrated_from_grant(&self, umk: &SymmetricKey) -> Result<()> {
         let vault_id = self.object_vault_id()?;
         let verdict = self.verdict_under(umk, &vault_id)?;
-        if verdict == MarkerVerdict::Migrated {
-            return Ok(());
+        match verdict {
+            MarkerVerdict::NotMigrated => {}
+            MarkerVerdict::Migrated => {
+                self.clear_format_2_seen();
+                return Ok(());
+            }
+            MarkerVerdict::Migrating | MarkerVerdict::Missing => return Ok(()),
+            // `Invalid`, and any verdict a later release adds: fail closed.
+            _ => {
+                return Err(VaultError::Malformed(
+                    "the format markers file cannot be read, and is not overwritten",
+                ));
+            }
         }
-        if verdict == MarkerVerdict::Invalid {
-            return Err(VaultError::Malformed(
-                "the format markers file cannot be read, and is not overwritten",
-            ));
+        if !self.holds_no_object()? {
+            return self.record_format_2_seen(ENROLLMENT_GRANT_SIGHTING);
         }
-        self.write_format_marker(umk, &vault_id, MigrationStep::Complete, verdict)
+        self.write_format_marker(umk, &vault_id, MigrationStep::Complete, verdict)?;
+        self.clear_format_2_seen();
+        Ok(())
     }
 
     /// The personal objects whose content at rest came from a relay: a copy a

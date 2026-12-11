@@ -45,7 +45,8 @@ use ah_vault_crypto::envelope::{unwrap_dek, wrap_dek};
 use ah_vault_crypto::wrap::{RecipientPublicKey, wrap_to_recipient};
 use format2::ContentOrigin;
 pub use format2::{
-    ENROLLMENT_FORMAT_MARKER_REQUIRED, FormatMigration, PERSONAL_VAULT_ID_PREFIX, PulledObject,
+    ENROLLMENT_FORMAT_MARKER_REQUIRED, ENROLLMENT_GRANT_SIGHTING, FormatMigration,
+    PERSONAL_VAULT_ID_PREFIX, PulledObject,
 };
 use rand_core::{OsRng, RngCore};
 use std::fs;
@@ -790,8 +791,9 @@ impl Vault {
             }
             None if format2::ENROLLMENT_FORMAT_MARKER_REQUIRED => {
                 return Err(VaultError::Malformed(
-                    "the enrollment grant carries no format marker (an approving device of an \
-                     earlier release, or one the relay removed)",
+                    "the enrollment grant carries no format marker: the approving device runs \
+                     an earlier release, or the relay removed it. Upgrade the approving device, \
+                     then enroll again with a new request (this request's grant will not change)",
                 ));
             }
             None => false,
