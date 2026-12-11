@@ -17,8 +17,14 @@
 #![cfg(unix)]
 
 use ah_activation_store::{
-    ActivationStore, ActivationStoreError, CleanupBlocker, CleanupOutcome, LiveReference,
-    LiveReferenceKind, VersionId,
+    ActivationStore, ActivationStoreError, AuthorizedSessionObligationPayloadRelease,
+    CleanupBlocker, CleanupOutcome, LiveReference, LiveReferenceKind, PinnedPayloadReceipt,
+    SessionObligationPayloadPinRequest, VersionId,
+};
+use ah_domain_types::{
+    ActivationPayloadIdentity, ActivationPayloadSource, DesiredProgress, ObservedExecution,
+    SessionObligationState, session_obligation_payload_reference_id,
+    session_obligation_release_authority_digest,
 };
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -480,6 +486,312 @@ fn test_activation_reference_removal_is_idempotent_but_fails_closed_on_unreadabl
         "unreadable manifest was removed; {}",
         log.failure_hint()
     );
+}
+
+// --- Session-obligation pins and terminal release ----------------------------
+
+/// Every existing binding is checked before the first write. A request
+/// whose second payload is already pinned for another obligation of the same
+/// session publishes nothing, not even the pin of its first payload.
+#[test]
+fn test_activation_pin_preflight_conflict_publishes_nothing() {
+    let mut log = TestLog::new("test_activation_pin_preflight_conflict_publishes_nothing");
+    let temp = TempDir::new().expect("tempdir");
+    let store = ActivationStore::open(temp.path().join("store")).expect("open store");
+    for name in ["agent", "runtime"] {
+        stage_payload(
+            &store,
+            &VersionId::new(name).expect("version id"),
+            name,
+            &mut log,
+        );
+    }
+    let agent = version_payload(&store, "agent");
+    let runtime = version_payload(&store, "runtime");
+    pin(
+        &store,
+        "first-obligation",
+        "session",
+        std::slice::from_ref(&runtime),
+        "first-capability",
+    )
+    .expect("first pin");
+    let before = snapshot_live_references(&store);
+
+    let result = pin(
+        &store,
+        "second-obligation",
+        "session",
+        &[agent, runtime],
+        "second-capability",
+    );
+    writeln!(
+        log.file,
+        "conflicting pin: {:?}",
+        result.as_ref().map(|_| ())
+    )
+    .expect("write log");
+    let conflict_id = reference_id("session", "runtime");
+    assert!(
+        matches!(&result, Err(ActivationStoreError::ObligationReferenceConflict { reference_id }) if reference_id == &conflict_id),
+        "{:?}; {}",
+        result.as_ref().map(|_| ()),
+        log.failure_hint()
+    );
+    assert_eq!(
+        snapshot_live_references(&store),
+        before,
+        "{}",
+        log.failure_hint()
+    );
+    assert!(
+        !pin_path(&store, "session", "agent").exists(),
+        "first payload was published before the conflict was detected; {}",
+        log.failure_hint()
+    );
+}
+
+/// An existing pin manifest that cannot be read stops the request in
+/// preflight; nothing is published for the request's other payloads.
+#[test]
+fn test_activation_pin_preflight_unreadable_pin_publishes_nothing() {
+    let mut log = TestLog::new("test_activation_pin_preflight_unreadable_pin_publishes_nothing");
+    let temp = TempDir::new().expect("tempdir");
+    let store = ActivationStore::open(temp.path().join("store")).expect("open store");
+    for name in ["agent", "runtime"] {
+        stage_payload(
+            &store,
+            &VersionId::new(name).expect("version id"),
+            name,
+            &mut log,
+        );
+    }
+    place_unix_socket(&pin_path(&store, "session", "runtime"), temp.path());
+
+    let result = pin(
+        &store,
+        "obligation",
+        "session",
+        &[
+            version_payload(&store, "agent"),
+            version_payload(&store, "runtime"),
+        ],
+        "capability",
+    );
+    writeln!(
+        log.file,
+        "pin over unreadable manifest: {:?}",
+        result.as_ref().map(|_| ())
+    )
+    .expect("write log");
+    assert!(
+        matches!(result, Err(ActivationStoreError::Io { .. })),
+        "{:?}; {}",
+        result.as_ref().map(|_| ()),
+        log.failure_hint()
+    );
+    assert!(
+        !pin_path(&store, "session", "agent").exists(),
+        "first payload was published before the unreadable pin was found; {}",
+        log.failure_hint()
+    );
+}
+
+/// A terminal fence that exists but cannot be read is not an absent fence:
+/// the capability it fences can neither pin nor release, and nothing is
+/// published.
+#[test]
+fn test_activation_unreadable_terminal_fence_fails_closed() {
+    let mut log = TestLog::new("test_activation_unreadable_terminal_fence_fails_closed");
+    let temp = TempDir::new().expect("tempdir");
+    let store = ActivationStore::open(temp.path().join("store")).expect("open store");
+    stage_payload(
+        &store,
+        &VersionId::new("runtime").expect("version id"),
+        "runtime",
+        &mut log,
+    );
+    let values = vec![version_payload(&store, "runtime")];
+    let digest = session_obligation_release_authority_digest("capability").expect("digest");
+    let fence = store.root().join("terminal-releases").join(format!(
+        "{}.json",
+        digest.strip_prefix("sha256:").expect("sha256 digest")
+    ));
+    place_unix_socket(&fence, temp.path());
+
+    let pinned = pin(&store, "obligation", "session", &values, "capability");
+    writeln!(
+        log.file,
+        "pin behind unreadable fence: {:?}",
+        pinned.as_ref().map(|_| ())
+    )
+    .expect("write log");
+    assert!(
+        matches!(pinned, Err(ActivationStoreError::Io { .. })),
+        "{:?}; {}",
+        pinned.as_ref().map(|_| ()),
+        log.failure_hint()
+    );
+    assert!(
+        snapshot_live_references(&store).is_empty(),
+        "{}",
+        log.failure_hint()
+    );
+
+    let released = release(&store, "obligation", "session", &values, "capability");
+    writeln!(log.file, "release behind unreadable fence: {released:?}").expect("write log");
+    assert!(
+        matches!(released, Err(ActivationStoreError::Io { .. })),
+        "{released:?}; {}",
+        log.failure_hint()
+    );
+}
+
+/// A terminal release request without its obligation, session, capsule
+/// revision or payload set carries no ledger authority. It is refused as
+/// unauthorized and changes neither the pin nor the terminal fences.
+#[test]
+fn test_activation_incomplete_release_request_is_unauthorized() {
+    let mut log = TestLog::new("test_activation_incomplete_release_request_is_unauthorized");
+    let temp = TempDir::new().expect("tempdir");
+    let store = ActivationStore::open(temp.path().join("store")).expect("open store");
+    stage_payload(
+        &store,
+        &VersionId::new("runtime").expect("version id"),
+        "runtime",
+        &mut log,
+    );
+    let values = vec![version_payload(&store, "runtime")];
+    pin(&store, "obligation", "session", &values, "capability").expect("pin");
+    let before = snapshot_live_references(&store);
+
+    for (label, obligation_id, session_id, capsule, payloads) in [
+        ("obligation", "", "session", "capsule", &values[..]),
+        ("session", "obligation", " ", "capsule", &values[..]),
+        ("capsule", "obligation", "session", "", &values[..]),
+        ("payloads", "obligation", "session", "capsule", &[][..]),
+    ] {
+        let result = store.release_authorized_session_obligation_payloads(
+            AuthorizedSessionObligationPayloadRelease::new(
+                obligation_id,
+                session_id,
+                capsule,
+                payloads,
+                "capability",
+            ),
+        );
+        writeln!(log.file, "release without {label}: {result:?}").expect("write log");
+        assert!(
+            matches!(
+                result,
+                Err(ActivationStoreError::UnauthorizedObligationPayloadRelease)
+            ),
+            "release without {label}: {result:?}; {}",
+            log.failure_hint()
+        );
+        assert_eq!(
+            snapshot_live_references(&store),
+            before,
+            "{}",
+            log.failure_hint()
+        );
+        assert_eq!(terminal_fence_count(&store), 0, "{}", log.failure_hint());
+    }
+    assert_eq!(
+        release(&store, "obligation", "session", &values, "capability").expect("complete release"),
+        1,
+        "{}",
+        log.failure_hint()
+    );
+}
+
+fn obligation_state(session_id: &str) -> SessionObligationState {
+    SessionObligationState::new(
+        session_id,
+        0,
+        DesiredProgress::Progressing,
+        ObservedExecution::Absent,
+    )
+    .expect("obligation state")
+}
+
+/// The payload identity of the committed store version `version`.
+fn version_payload(store: &ActivationStore, version: &str) -> ActivationPayloadIdentity {
+    ActivationPayloadIdentity {
+        component: version.into(),
+        version: version.into(),
+        root: store
+            .version_root(&VersionId::new(version).expect("version id"))
+            .to_str()
+            .expect("utf-8 version root")
+            .into(),
+        source: ActivationPayloadSource::ActivationStoreVersion,
+    }
+}
+
+fn pin(
+    store: &ActivationStore,
+    obligation_id: &str,
+    session_id: &str,
+    payloads: &[ActivationPayloadIdentity],
+    capability: &str,
+) -> Result<PinnedPayloadReceipt, ActivationStoreError> {
+    store.pin_session_obligation_payloads(SessionObligationPayloadPinRequest::new(
+        obligation_id,
+        "capsule",
+        &obligation_state(session_id),
+        payloads,
+        capability,
+    ))
+}
+
+fn release(
+    store: &ActivationStore,
+    obligation_id: &str,
+    session_id: &str,
+    payloads: &[ActivationPayloadIdentity],
+    capability: &str,
+) -> Result<usize, ActivationStoreError> {
+    store.release_authorized_session_obligation_payloads(
+        AuthorizedSessionObligationPayloadRelease::new(
+            obligation_id,
+            session_id,
+            "capsule",
+            payloads,
+            capability,
+        ),
+    )
+}
+
+fn reference_id(session_id: &str, component: &str) -> String {
+    session_obligation_payload_reference_id(session_id, component).expect("reference id")
+}
+
+fn pin_path(store: &ActivationStore, session_id: &str, component: &str) -> PathBuf {
+    store
+        .live_references_dir()
+        .join(format!("{}.json", reference_id(session_id, component)))
+}
+
+fn terminal_fence_count(store: &ActivationStore) -> usize {
+    fs::read_dir(store.root().join("terminal-releases"))
+        .expect("read terminal fences")
+        .count()
+}
+
+/// Every live-reference manifest, by file name, with its exact bytes.
+fn snapshot_live_references(store: &ActivationStore) -> Vec<(String, Vec<u8>)> {
+    let mut entries = fs::read_dir(store.live_references_dir())
+        .expect("read live references")
+        .map(|entry| {
+            let entry = entry.expect("live reference entry");
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let bytes = fs::read(entry.path()).unwrap_or_default();
+            (name, bytes)
+        })
+        .collect::<Vec<_>>();
+    entries.sort();
+    entries
 }
 
 // --- Shared fixtures ---------------------------------------------------------
