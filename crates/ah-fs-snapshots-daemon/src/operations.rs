@@ -2338,13 +2338,22 @@ pub async fn handle_btrfs_clone(
 }
 
 /// Whether the caller may clone or delete a subvolume (or make one in a
-/// directory) owned by `owner`: its owner may, and so may root, and so may a
-/// request with no peer (the daemon's own stdin mode, run by root).
-fn may_act_on_subvolume(peer: Option<PeerCred>, owner: u32) -> bool {
-    match peer {
-        None => true,
-        Some(cred) => cred.uid == 0 || cred.uid == owner,
-    }
+/// directory) owned by `owner`: its owner may, and so may root.
+fn may_act_on_subvolume(peer: PeerCred, owner: u32) -> bool {
+    peer.uid == 0 || peer.uid == owner
+}
+
+/// The peer a btrfs mutation acts for, or its refusal (audit-mgr #568): a
+/// request whose peer credentials could not be read may come from anyone, so
+/// it changes no subvolume. (It used to be treated as root's.)
+fn require_btrfs_peer(path: &Path, peer: Option<PeerCred>) -> Result<PeerCred, String> {
+    peer.ok_or_else(|| {
+        format!(
+            "Btrfs subvolume {} refused: the request carries no peer credential, so the \
+             daemon cannot tell whose subvolumes it may change",
+            path.display()
+        )
+    })
 }
 
 /// A path naming exactly the inode behind `fd` for a helper command run as
@@ -2354,21 +2363,14 @@ fn proc_fd_path(fd: std::os::fd::BorrowedFd<'_>) -> String {
     format!("/proc/{}/fd/{}", std::process::id(), fd.as_raw_fd())
 }
 
-/// The uid and gid sudo ran the daemon for (stdin mode), when there is no
-/// peer to give a clone to.
-fn sudo_ids() -> Option<(u32, u32)> {
-    let uid = std::env::var("SUDO_UID").ok()?.parse().ok()?;
-    let gid = std::env::var("SUDO_GID").ok()?.parse().ok()?;
-    Some((uid, gid))
-}
-
 /// Clone the subvolume `source` to `destination` for `peer` (audit-mgr #351).
 ///
 /// - `source` and the directory of `destination` are opened with no symlink
 ///   anywhere in their paths (`containment::open_no_symlinks`); the paths are
 ///   the canonical ones the dispatch validated against the allowlist.
 /// - The source must be the caller's (or the caller root): cloning another
-///   user's subvolume handed the caller that user's files.
+///   user's subvolume handed the caller that user's files. A request with no
+///   peer credential is refused (audit-mgr #568).
 /// - `snapshot` (the `btrfs subvolume snapshot` step; tests pass a fake) is
 ///   given `/proc/<pid>/fd` paths of those descriptors.
 /// - The clone is then reached again through the destination directory's
@@ -2392,6 +2394,7 @@ where
     };
     use std::os::fd::AsFd;
 
+    let peer = require_btrfs_peer(source, peer)?;
     let source_dir = open_no_symlinks(source, libc::O_RDONLY | libc::O_DIRECTORY).map_err(|e| {
         format!(
             "Btrfs subvolume {} refused: it cannot be opened without following a symlink ({e})",
@@ -2404,7 +2407,7 @@ where
             "Btrfs subvolume {} refused: it belongs to uid {source_owner}, not to the caller \
              (uid {}); a clone would hand the caller another user's files",
             source.display(),
-            peer.map(|c| c.uid).unwrap_or(0)
+            peer.uid
         ));
     }
     let (parent, name) = open_parent_no_symlinks(destination).map_err(|e| {
@@ -2450,11 +2453,9 @@ where
     // Give the clone to the requesting peer. `btrfs subvolume snapshot` run
     // by root produces a clone with the top-level directory owned by root,
     // which the sandbox's user namespace (where only the peer's uid is
-    // mapped) sees as `nobody` and rejects writes to. Prefer the peer's
-    // SO_PEERCRED identity; fall back to sudo's for stdin-mode invocations.
-    let Some((uid, gid)) = peer.map(|cred| (cred.uid, cred.gid)).or_else(sudo_ids) else {
-        return Ok(());
-    };
+    // mapped) sees as `nobody` and rejects writes to. A request with no
+    // peer was refused above.
+    let (uid, gid) = (peer.uid, peer.gid);
     let clone =
         open_beneath(parent.as_fd(), &name, libc::O_RDONLY | libc::O_DIRECTORY).map_err(|e| {
             format!(
@@ -2488,12 +2489,8 @@ pub async fn handle_btrfs_delete(target: String, peer_cred: Option<PeerCred>) ->
         return Response::error(format!("Btrfs subvolume {} does not exist", target));
     }
 
-    let delete = |target: String| async move {
-        run_privileged_command("btrfs", &["subvolume", "delete", "-R", &target])
-            .await
-            .map(drop)
-    };
-    match delete_btrfs_subvolume(Path::new(&target), peer_cred, delete).await {
+    match delete_btrfs_subvolume(Path::new(&target), peer_cred, delete_btrfs_subvolume_by_id).await
+    {
         Ok(()) => Response::success(),
         Err(e) => {
             error!(operation = "btrfs_delete", target = %target, error = %e, "Btrfs delete refused or failed");
@@ -2502,11 +2499,79 @@ pub async fn handle_btrfs_delete(target: String, peer_cred: Option<PeerCred>) ->
     }
 }
 
-/// Delete the subvolume `target` for `peer` (audit-mgr #351): only the
-/// subvolume's owner (or root) may, where any peer could delete any
-/// allowlisted subvolume before. The subvolume is opened with no symlink in
-/// its path, checked, and `delete` (the `btrfs subvolume delete` step) is
-/// given its name under a `/proc/<pid>/fd` path of its checked directory.
+/// Inode number of the root directory of every btrfs subvolume
+/// (`BTRFS_FIRST_FREE_OBJECTID`,
+/// <https://github.com/torvalds/linux/blob/master/include/uapi/linux/btrfs_tree.h>).
+const BTRFS_SUBVOLUME_ROOT_INO: u64 = 256;
+
+/// The `btrfs` arguments that delete the subvolume whose id is `id`, reached
+/// through `subvolume`, a path of that subvolume: by id
+/// (`btrfs subvolume delete --subvolid`, btrfs-progs and Linux 5.7+), so the
+/// kernel finds the subvolume from its id and no name the caller can rename
+/// decides what is deleted; never recursively (no `-R`), so a subvolume
+/// that holds nested subvolumes, which may be other users', is refused by
+/// the kernel (`ENOTEMPTY`) instead of deleted with them
+/// (<https://btrfs.readthedocs.io/en/latest/btrfs-subvolume.html>).
+fn btrfs_delete_by_id_args(id: u64, subvolume: &str) -> Vec<String> {
+    vec![
+        "subvolume".to_string(),
+        "delete".to_string(),
+        "--subvolid".to_string(),
+        id.to_string(),
+        subvolume.to_string(),
+    ]
+}
+
+/// The subvolume id `btrfs inspect-internal rootid` printed. Ids below
+/// [`BTRFS_SUBVOLUME_ROOT_INO`] (the top-level tree, 5) name no subvolume a
+/// request may delete.
+fn parse_btrfs_rootid(stdout: &[u8]) -> Result<u64, String> {
+    let text = String::from_utf8_lossy(stdout);
+    let id: u64 = text.trim().parse().map_err(|_| {
+        format!(
+            "btrfs inspect-internal rootid printed {:?}, not a subvolume id",
+            text.trim()
+        )
+    })?;
+    if id < BTRFS_SUBVOLUME_ROOT_INO {
+        return Err(format!("subvolume id {id} is not one a request may delete"));
+    }
+    Ok(id)
+}
+
+/// The `delete` step of [`handle_btrfs_delete`]: delete exactly the
+/// subvolume behind `subvolume`, the `/proc/<pid>/fd` path of the descriptor
+/// [`delete_btrfs_subvolume`] opened and checked and keeps open meanwhile.
+/// That magic link names the checked inode whatever its name is now, so the
+/// id read through it (`btrfs inspect-internal rootid`) is the checked
+/// subvolume's, and the delete names that id.
+async fn delete_btrfs_subvolume_by_id(subvolume: String) -> Result<(), String> {
+    // A directory inside a subvolume would report the id of the subvolume
+    // that holds it: only the root of a subvolume is deleted.
+    let meta = std::fs::metadata(&subvolume)
+        .map_err(|e| format!("the checked subvolume cannot be examined: {e}"))?;
+    if meta.ino() != BTRFS_SUBVOLUME_ROOT_INO {
+        return Err("it is not the root directory of a subvolume".to_string());
+    }
+    let output =
+        run_privileged_command("btrfs", &["inspect-internal", "rootid", &subvolume]).await?;
+    let id = parse_btrfs_rootid(&output.stdout)?;
+    let args = btrfs_delete_by_id_args(id, &subvolume);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_privileged_command("btrfs", &args).await.map(drop)
+}
+
+/// Delete the subvolume `target` for `peer`: only the subvolume's owner (or
+/// root) may (audit-mgr #351), and only with a peer credential, and only
+/// the subvolume that was checked (audit-mgr #568).
+///
+/// The subvolume is opened with no symlink in its path and its owner
+/// checked on that descriptor, which stays open until `delete` (the
+/// `btrfs subvolume delete` step; tests pass a fake) returns. `delete` is
+/// given the descriptor's `/proc/<pid>/fd` path, never the parent and name:
+/// a caller who may write the parent could otherwise rename the checked
+/// subvolume away and another user's into its name between the check and
+/// the delete.
 pub(crate) async fn delete_btrfs_subvolume<F, Fut>(
     target: &Path,
     peer: Option<PeerCred>,
@@ -2519,6 +2584,7 @@ where
     use crate::containment::{open_beneath, open_parent_no_symlinks, owner_of};
     use std::os::fd::AsFd;
 
+    let peer = require_btrfs_peer(target, peer)?;
     let (parent, name) = open_parent_no_symlinks(target).map_err(|e| {
         format!(
             "Btrfs subvolume {} refused: its directory cannot be opened without following a \
@@ -2539,18 +2605,16 @@ where
         return Err(format!(
             "Btrfs subvolume {} refused: it belongs to uid {owner}, not to the caller (uid {})",
             target.display(),
-            peer.map(|c| c.uid).unwrap_or(0)
+            peer.uid
         ));
     }
-    drop(subvolume);
-    let target_arg = format!(
-        "{}/{}",
-        proc_fd_path(parent.as_fd()),
-        name.to_string_lossy()
-    );
-    delete(target_arg)
+    let subvolume_arg = proc_fd_path(subvolume.as_fd());
+    let result = delete(subvolume_arg)
         .await
-        .map_err(|e| format!("Failed to delete Btrfs subvolume {}: {e}", target.display()))
+        .map_err(|e| format!("Failed to delete Btrfs subvolume {}: {e}", target.display()));
+    // Held until here: the path `delete` was given names this descriptor.
+    drop(subvolume);
+    result
 }
 
 /// Marker fragment in [`Response::Error`] returned by
@@ -6460,13 +6524,14 @@ mod btrfs_containment_tests {
             before,
             "the link is not followed"
         );
-        let target = Arc::new(std::sync::Mutex::new(String::new()));
+        let target = Arc::new(std::sync::Mutex::new((String::new(), None)));
         let record = target.clone();
         let own_delete = delete_btrfs_subvolume(
             &pool.join("copy"),
             Some(PeerCred::new(uid, gid)),
             |t| async move {
-                *record.lock().unwrap() = t;
+                let resolved = std::fs::canonicalize(&t).ok();
+                *record.lock().unwrap() = (t, resolved);
                 Ok(())
             },
         )
@@ -6475,10 +6540,136 @@ mod btrfs_containment_tests {
             own_delete.is_ok(),
             "the caller deletes its own subvolume: {own_delete:?}"
         );
-        let named = target.lock().unwrap().clone();
+        let (named, resolved) = target.lock().unwrap().clone();
         assert!(
-            named.starts_with("/proc/") && named.ends_with("/copy"),
-            "btrfs is given the checked directory's descriptor path: {named}"
+            named.starts_with("/proc/") && named.contains("/fd/"),
+            "btrfs is given the checked subvolume's descriptor path: {named}"
         );
+        // Only Linux has `/proc/<pid>/fd` to resolve.
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(pool.join("copy")).ok(),
+            "the descriptor path names the checked subvolume"
+        );
+        #[cfg(not(target_os = "linux"))]
+        let _ = resolved;
+    }
+
+    /// A delete step that does what `btrfs subvolume delete` does with the
+    /// path it is given: resolve it (`realpath`, which reads a
+    /// `/proc/<pid>/fd` magic link as the path its inode has now) and remove
+    /// what that names.
+    #[cfg(target_os = "linux")]
+    fn fake_delete(path: &str) -> Result<(), String> {
+        let named = std::fs::canonicalize(path).map_err(|e| format!("{path}: {e}"))?;
+        std::fs::remove_dir_all(&named).map_err(|e| format!("{}: {e}", named.display()))
+    }
+
+    /// audit-mgr #568: between the owner check and the delete, a caller who
+    /// may write the parent renames the checked subvolume away and another
+    /// user's into its name. The delete used to name the parent and the name,
+    /// so it deleted the other user's subvolume; it now names the checked
+    /// subvolume's descriptor, so the one deleted is the caller's own,
+    /// wherever it went.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn contain_btrfs_delete_swapped_after_the_check_deletes_only_the_checked_subvolume() {
+        let (_temp, _victim, pool, mine) = tree();
+        let (uid, gid) = caller();
+        let theirs = pool.join("theirs");
+        std::fs::create_dir(&theirs).unwrap();
+        std::fs::write(theirs.join("file"), b"theirs").unwrap();
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            std::os::unix::fs::chown(&theirs, Some(4343), Some(4343)).unwrap();
+        }
+        let moved = pool.join("mine.moved");
+        let (race_mine, race_theirs, race_moved) = (mine.clone(), theirs.clone(), moved.clone());
+        let result =
+            delete_btrfs_subvolume(&mine, Some(PeerCred::new(uid, gid)), |path| async move {
+                // The race, after the owner check: the checked subvolume
+                // leaves its name and the other user's takes it.
+                std::fs::rename(&race_mine, &race_moved).map_err(|e| e.to_string())?;
+                std::fs::rename(&race_theirs, &race_mine).map_err(|e| e.to_string())?;
+                fake_delete(&path)
+            })
+            .await;
+        let survivor = std::fs::read(mine.join("file")).ok();
+        let path = log(
+            "contain_btrfs_delete_swapped_after_the_check_deletes_only_the_checked_subvolume",
+            &format!(
+                "result: {result:?}\nat the name now: {survivor:?}\nmoved left: {}\n",
+                moved.exists()
+            ),
+        );
+        assert_eq!(
+            survivor.as_deref(),
+            Some(&b"theirs"[..]),
+            "the other user's subvolume swapped into the name must survive; log {}",
+            path.display()
+        );
+        assert!(
+            result.is_ok() && !moved.exists(),
+            "the checked subvolume itself is the one deleted: {result:?}; log {}",
+            path.display()
+        );
+    }
+
+    /// audit-mgr #568: a request whose peer credentials could not be read
+    /// changes no subvolume (it used to count as root's), and no btrfs step
+    /// runs for it.
+    #[tokio::test]
+    async fn contain_btrfs_mutation_without_a_peer_credential_is_refused() {
+        let (_temp, _victim, pool, mine) = tree();
+        let called = Arc::new(AtomicBool::new(false));
+        let seen = called.clone();
+        let deleted = delete_btrfs_subvolume(&mine, None, |_| async move {
+            seen.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .await;
+        let seen = called.clone();
+        let cloned = clone_btrfs_subvolume(&mine, &pool.join("copy"), None, |s, d| async move {
+            seen.store(true, Ordering::SeqCst);
+            fake_snapshot(&s, &d)
+        })
+        .await;
+        let path = log(
+            "contain_btrfs_mutation_without_a_peer_credential_is_refused",
+            &format!("delete: {deleted:?}\nclone: {cloned:?}\n"),
+        );
+        for (what, result) in [("delete", &deleted), ("clone", &cloned)] {
+            assert!(
+                result.as_ref().is_err_and(|e| e.contains("no peer credential")),
+                "a {what} without a peer must be refused: {result:?}; log {}",
+                path.display()
+            );
+        }
+        assert!(
+            !called.load(Ordering::SeqCst),
+            "no btrfs step may run without a peer; log {}",
+            path.display()
+        );
+        assert!(mine.join("file").exists() && !pool.join("copy").exists());
+    }
+
+    /// audit-mgr #568: the delete names the subvolume by id and never
+    /// recurses (`-R` deleted nested subvolumes, other users' too).
+    #[test]
+    fn contain_btrfs_delete_argv_names_the_id_and_never_recurses() {
+        let args = super::btrfs_delete_by_id_args(257, "/proc/1/fd/7");
+        assert_eq!(
+            args,
+            ["subvolume", "delete", "--subvolid", "257", "/proc/1/fd/7"]
+        );
+        assert!(
+            !args.iter().any(|a| a == "-R" || a == "--recursive"),
+            "{args:?}"
+        );
+        assert_eq!(super::parse_btrfs_rootid(b"257\n"), Ok(257));
+        // The top-level tree and garbage name nothing a request may delete.
+        assert!(super::parse_btrfs_rootid(b"5\n").is_err());
+        assert!(super::parse_btrfs_rootid(b"ERROR: not a btrfs\n").is_err());
     }
 }
