@@ -18,6 +18,8 @@ pub mod interpose_manager;
 pub mod operations;
 #[cfg(unix)]
 pub mod replacement;
+#[cfg(test)]
+mod root_only_tests;
 #[cfg(unix)]
 pub mod server;
 #[cfg(unix)]

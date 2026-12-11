@@ -2525,7 +2525,9 @@ while true; do sleep 1; done
         #[test]
         fn detach_branch_view_never_follows_a_symlink_planted_in_the_store() {
             let log_path = unique_test_log("detach-branch-view-never-follows-a-symlink");
-            if unsafe { libc::geteuid() } != 0 {
+            if !crate::root_only_tests::running_as_root(
+                "detach_branch_view_never_follows_a_symlink_planted_in_the_store",
+            ) {
                 std::fs::write(&log_path, "skipped: mounting a tmpfs needs root\n")
                     .expect("write skip log");
                 return;

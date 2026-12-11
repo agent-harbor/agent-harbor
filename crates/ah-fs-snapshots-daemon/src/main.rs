@@ -38,6 +38,8 @@ mod interpose_manager;
 mod operations;
 #[cfg(unix)]
 mod replacement;
+#[cfg(test)]
+mod root_only_tests;
 #[cfg(unix)]
 mod server;
 #[cfg(unix)]

@@ -3156,7 +3156,9 @@ while true; do sleep 1; done
     async fn teardown_unmounts_only_agentharborfs_at_the_mount_point() {
         let _guard = TEST_GUARD.lock().await;
         let log_path = unique_test_log("teardown-unmounts-only-agentharborfs");
-        if unsafe { libc::geteuid() } != 0 {
+        if !crate::root_only_tests::running_as_root(
+            "teardown_unmounts_only_agentharborfs_at_the_mount_point",
+        ) {
             fs::write(&log_path, "skipped: mounting needs root\n").expect("write skip log");
             return;
         }
@@ -3227,7 +3229,8 @@ while true; do sleep 1; done
     async fn readiness_accepts_only_an_agentharborfs_mount() {
         let _guard = TEST_GUARD.lock().await;
         let log_path = unique_test_log("readiness-accepts-only-an-agentharborfs-mount");
-        if unsafe { libc::geteuid() } != 0 {
+        if !crate::root_only_tests::running_as_root("readiness_accepts_only_an_agentharborfs_mount")
+        {
             fs::write(&log_path, "skipped: mounting needs root\n").expect("write skip log");
             return;
         }
@@ -3309,7 +3312,9 @@ while true; do sleep 1; done
     async fn orphan_reaper_never_detaches_through_a_symlink() {
         let _guard = TEST_GUARD.lock().await;
         let log_path = unique_test_log("orphan-reaper-never-detaches-through-a-symlink");
-        if unsafe { libc::geteuid() } != 0 {
+        if !crate::root_only_tests::running_as_root(
+            "orphan_reaper_never_detaches_through_a_symlink",
+        ) {
             fs::write(&log_path, "skipped: mounting needs root\n").expect("write skip log");
             return;
         }
