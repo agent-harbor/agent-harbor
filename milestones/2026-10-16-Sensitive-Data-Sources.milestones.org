@@ -400,6 +400,18 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
   file: crates/ah-local-db/tests/sds3_migration.rs
   description: Issue #71, existing installs. An older build left its world-readable backup and a marker it wrote without checking anything. The new build's next start checks the copy against daemon.sqlite and against the backup itself, removes the backup and records the copy as verified. This holds with the legacy tables in place and with them dropped (the hub's case, where the backup is the only other copy).
   status: passing 2026-12-11 (Linux)
+- test_name: a_session_deleted_on_a_host_an_older_build_migrated_stays_deleted, on_the_hub_a_session_deleted_since_does_not_keep_the_plaintext_backup
+  file: crates/ah-local-db/tests/sds3_migration.rs
+  description: Issue #71, a session deleted since an older build migrated. That build's deletion removed the record from history.sqlite and recorded nothing, and daemon.sqlite's legacy table keeps it. The new build's first start copies nothing (a copy is recorded), backfills a tombstone for the record, verifies the copy and removes the backup. With the legacy tables dropped (the hub), the backup is the only other copy, and the deleted session no longer keeps the copy unverified and the backup for ever.
+  status: passing 2026-12-11 (Linux)
+- test_name: a_session_deleted_before_the_copy_finished_is_not_copied_back, a_session_merged_away_before_the_copy_finished_is_not_copied_back
+  file: crates/ah-local-db/tests/sds3_migration.rs
+  description: Issue #71, a removal while no copy is recorded. The session index's delete writes a tombstone in its own transaction, and the chat-history sync's merge writes an alias in daemon.sqlite. The next open copies again (no marker yet): neither record is brought back or counted as missing, so the copy verifies and the backup is removed.
+  status: passing 2026-12-11 (Linux)
+- test_name: a_delete_that_removes_nothing_records_no_tombstone
+  file: crates/ah-local-db/tests/sds3_migration.rs
+  description: Issue #71, the bound of the delete-time tombstone. A session-index delete that removes nothing (no such entry, or another organisation's id) writes no tombstone, so it cannot keep a record from being copied or vouch for one the copy lacks.
+  status: passing 2026-12-11 (Linux)
 - test_name: a_backup_holding_records_history_lacks_is_kept_owner_only_and_stops_the_later_steps
   file: crates/ah-local-db/tests/sds3_migration.rs
   description: The control. The backup holds a record that history.sqlite lacks: the older build's copy missed it, and the legacy tables were dropped since. The start tightens the backup to 0600 and keeps it, and records the copy as unverified; drop-legacy-history and encrypt-database refuse, and the database is unchanged.

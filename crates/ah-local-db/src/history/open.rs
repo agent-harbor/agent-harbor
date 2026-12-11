@@ -32,9 +32,10 @@ use sqlx::Row as _;
 
 use super::fts_store::{Fts5HistoryStore, history_database_key, history_database_path_beside};
 use super::migration::{
-    CopyPacing, CopyVerification, backup_before_migration, backup_files_for, backup_path_for,
-    copy_conversations_paced, remove_pre_migration_backup, tighten_pre_migration_backup_logged,
-    verify_backup_copied, verify_copy,
+    BackupRecordIds, CopyPacing, CopyVerification, backfill_session_tombstones,
+    backup_before_migration, backup_files_for, backup_path_for, copy_conversations_paced,
+    remove_pre_migration_backup, tighten_pre_migration_backup_logged, verify_backup_copied,
+    verify_copy,
 };
 use super::pg_session_index::PgSessionIndex;
 use super::pg_store::PgContentStore;
@@ -353,8 +354,12 @@ async fn migration_pending(
 /// vouches for a copy nothing checked, and its plaintext backup. The first
 /// open of each process start checks such a copy, and any backup still
 /// there, the same way (legacy tables present or dropped), and removes the
-/// backup once the copy verifies. A copy recorded unverified is copied
-/// again (what is missing) and checked at the next start.
+/// backup once the copy verifies. Once a copy is recorded nothing is
+/// copied again, since a copy would bring back the sessions deleted since; a
+/// copy recorded unverified is checked again at the next start. On such a
+/// host the records the older build removed without recording it (deleted
+/// sessions) are recorded as removed before the check
+/// ([`backfill_session_tombstones`]).
 ///
 /// # Errors
 ///
@@ -542,8 +547,8 @@ async fn migrate_on_first_open(
     result
 }
 
-/// The migration's work, under its lock: copy what `daemon.sqlite` still
-/// holds unless a verified copy is recorded, check the copy ([`check_copy`]),
+/// The migration's work, under its lock: copy what `daemon.sqlite` holds
+/// while no copy is recorded, check the copy ([`check_copy`]),
 /// record the result in the marker, and remove the pre-migration backup once
 /// the copy is verified.
 ///
@@ -561,7 +566,11 @@ async fn copy_and_check(
 ) -> ChatHistoryResult<()> {
     // Another process may have migrated or checked while this one waited.
     let record = migration_record(history);
-    let copy = !record.is_verified() && has_legacy_history(sync.pool()).await?;
+    // Copy only while no copy is recorded (issue #71). Once a marker exists,
+    // the store has served, and sessions have been deleted from it since: a
+    // copy from daemon.sqlite's legacy tables, which keep every record, would
+    // bring them back, and would take a new plaintext backup to do so.
+    let copy = record == MigrationRecord::None && has_legacy_history(sync.pool()).await?;
     let backup = backup_path_for(daemon);
     if !copy
         && matches!(record, MigrationRecord::Verified | MigrationRecord::None)
@@ -592,7 +601,10 @@ async fn copy_and_check(
         );
     }
     let recorded = copy || record != MigrationRecord::None;
-    match check_copy(sync, target, daemon).await {
+    // An older build's marker: that build removed deleted sessions' records
+    // without recording it, so the check first records them as removed.
+    let backfill = record == MigrationRecord::Unchecked;
+    match check_copy(sync, target, daemon, backfill).await {
         Ok(check) if check.is_complete() => {
             if recorded {
                 // Only a recorded copy removes the backup: without the marker
@@ -605,7 +617,7 @@ async fn copy_and_check(
                         error = %error,
                         backup = %backup.display(),
                         "chat history: could not record the verified migration; a later open \
-                         copies and checks again, and the pre-migration backup is kept until then"
+                         or start checks again, and the pre-migration backup is kept until then"
                     );
                     return Ok(());
                 }
@@ -665,27 +677,56 @@ impl std::fmt::Display for CopyCheck {
 
 /// Check the copy into `target`: every record `daemon.sqlite`'s legacy tables
 /// list ([`verify_copy`]) and every record its pre-migration backup holds
-/// ([`verify_backup_copied`]), if the backup is there.
+/// ([`verify_backup_copied`]), if the backup is there. A chat-session record
+/// removed from `target` on purpose is not missing
+/// ([`session_record_removed`](super::migration::session_record_removed)).
 ///
 /// The backup is checked as well as the tables because it is what a verified
 /// check removes, and the tables may no longer hold what it holds: on a host
 /// where `drop-legacy-history` has run, they are empty, and the backup is the
 /// only other copy of what the copy took over (issue #71).
+///
+/// With `backfill` (a copy an older build recorded), the records that build
+/// removed without a tombstone get one first
+/// ([`backfill_session_tombstones`]).
 async fn check_copy(
     sync: &EncryptedChatHistoryStore,
     target: &Fts5HistoryStore,
     daemon: &Path,
+    backfill: bool,
 ) -> Result<CopyCheck, String> {
+    // The backup's ids are read once, for the backfill and the check: on a
+    // hub the backup is tens of gigabytes.
+    let backup_path = backup_path_for(daemon);
+    let backup = if backup_path.exists() {
+        Some(
+            BackupRecordIds::read(sync.pool(), &backup_path)
+                .await
+                .map_err(|error| error.to_string())?,
+        )
+    } else {
+        None
+    };
+    if backfill {
+        let added = backfill_session_tombstones(sync, backup.as_ref(), target)
+            .await
+            .map_err(|error| error.to_string())?;
+        if added > 0 {
+            tracing::info!(
+                added,
+                "chat history: recorded the chat-session records the older build's copy no \
+                 longer holds as removed on purpose (deleted sessions)"
+            );
+        }
+    }
     let legacy = verify_copy(&EncryptedHistoryStore::new(sync.clone()), target)
         .await
         .map_err(|error| error.to_string())?;
-    let backup_path = backup_path_for(daemon);
-    let backup = if backup_path.exists() {
-        verify_backup_copied(sync.pool(), &backup_path, target)
+    let backup = match &backup {
+        Some(backup) => verify_backup_copied(sync.pool(), backup, target)
             .await
-            .map_err(|error| error.to_string())?
-    } else {
-        CopyVerification::default()
+            .map_err(|error| error.to_string())?,
+        None => CopyVerification::default(),
     };
     Ok(CopyCheck { legacy, backup })
 }

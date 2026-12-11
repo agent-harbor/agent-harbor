@@ -631,7 +631,8 @@ impl Fts5HistoryStore {
         Ok(SessionIndexAppendOutcome::Conflict)
     }
 
-    /// Remove an entry and its segments.
+    /// Remove an entry and its segments, and record the removal of an entry
+    /// the store held in a tombstone (`chat_session_tombstones`, issue #71).
     pub(crate) async fn delete_entry(
         &self,
         org_id: &str,
@@ -641,11 +642,35 @@ impl Fts5HistoryStore {
         let mut tx = ImmediateTx::begin(&self.pool).await?;
         let result = Box::pin(async {
             drop_entry_segments(tx.conn(), features, org_id, session_id, false, usize::MAX).await?;
-            sqlx::query("DELETE FROM chat_sessions WHERE session_id = ? AND org_id = ?")
-                .bind(session_id)
-                .bind(org_id)
-                .execute(&mut *tx.conn())
-                .await?;
+            let removed =
+                sqlx::query("DELETE FROM chat_sessions WHERE session_id = ? AND org_id = ?")
+                    .bind(session_id)
+                    .bind(org_id)
+                    .execute(&mut *tx.conn())
+                    .await?
+                    .rows_affected();
+            // Issue #71: the removal is recorded with it, so the SDS3
+            // migration's copy does not bring the record back from
+            // daemon.sqlite's legacy table, which keeps it, and its check
+            // does not count it as missing. Only a removal is recorded: a
+            // call that removed nothing (no such entry in `org_id`) records
+            // nothing, so it cannot keep another organisation's record from
+            // being copied. A re-import removes an entry to rebuild it; the
+            // rebuilt entry makes the tombstone moot, since the copy and the
+            // check read one only for a record the store lacks.
+            if removed == 0 {
+                return Ok(());
+            }
+            sqlx::query(
+                "INSERT INTO chat_session_tombstones (session_id, removed_at, reason) \
+                 VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET \
+                 removed_at = excluded.removed_at, reason = excluded.reason",
+            )
+            .bind(session_id)
+            .bind(chrono::Utc::now().to_rfc3339())
+            .bind(super::fts_sessions::TOMBSTONE_REMOVED)
+            .execute(&mut *tx.conn())
+            .await?;
             Ok(())
         })
         .await;

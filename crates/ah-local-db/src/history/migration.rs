@@ -40,6 +40,7 @@ use ah_domain_types::conversation::ADAPTER_SOURCES;
 use ah_vault_crypto::SymmetricKey;
 use sqlx::{Executor as _, Row as _};
 
+use super::fts_sessions::TOMBSTONE_BACKFILLED;
 use super::fts_store::Fts5HistoryStore;
 use super::{EncryptedHistoryStore, HistoryError, HistoryFilter, HistoryResult, HistoryStore as _};
 use crate::chat_history::EncryptedChatHistoryStore;
@@ -305,56 +306,169 @@ pub(crate) fn tighten_pre_migration_backup_logged(source: &Path) {
 }
 
 /// The schema name a pre-migration backup is attached under while
-/// [`verify_backup_copied`] reads it.
+/// [`BackupRecordIds::read`] reads it.
 const BACKUP_SCHEMA: &str = "ah_pre_sds3_backup";
 
-/// Check that `target` holds every record the pre-migration `backup` holds:
-/// each adapter conversation and each chat-session record, by id, as
-/// [`verify_copy`] checks those of the legacy tables.
+/// The records a pre-migration backup holds, by id: what
+/// [`BackupRecordIds::read`] reads of the file, which [`verify_backup_copied`]
+/// checks and [`backfill_session_tombstones`] lists. They are read once per
+/// check: the backup is a complete copy of `daemon.sqlite`, tens of gigabytes
+/// on a hub.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackupRecordIds {
+    /// Each adapter conversation's id, with its source.
+    pub conversations: Vec<(String, String)>,
+    /// Each chat-session record's id.
+    pub sessions: Vec<String>,
+}
+
+impl BackupRecordIds {
+    /// Read the ids the pre-migration backup at `backup` holds.
+    ///
+    /// The backup is attached on one connection of `daemon` (the pool over
+    /// the `daemon.sqlite` it is a copy of), under that database's key first
+    /// (a backup of an encrypted database is encrypted under the same key:
+    /// SQLCipher's `ATTACH` without `KEY` uses the main database's), then as
+    /// plaintext (a plaintext backup beside a database converted since,
+    /// `KEY ''`; <https://www.zetetic.net/sqlcipher/sqlcipher-api/#attach>).
+    /// Only the plaintext id columns are read
+    /// (`history_conversations.conversation_id` and `source`,
+    /// `chat_sessions.session_id`): nothing is decrypted and nothing is
+    /// written. The connection detaches the backup before it returns to the
+    /// pool, and is closed instead if it cannot.
+    ///
+    /// # Errors
+    ///
+    /// [`HistoryError::Index`] when the backup can be read neither way, and a
+    /// database error.
+    pub async fn read(daemon: &sqlx::AnyPool, backup: &Path) -> HistoryResult<Self> {
+        let (conversations, sessions) = backup_record_ids(daemon, backup).await?;
+        Ok(Self {
+            conversations,
+            sessions,
+        })
+    }
+}
+
+/// Check that `target` holds every record the pre-migration backup holds
+/// (`backup`, as [`BackupRecordIds::read`] read it): each adapter
+/// conversation and each chat-session record, by id, as [`verify_copy`]
+/// checks those of the legacy tables (a chat-session record removed from
+/// `target` on purpose is not missing, [`session_record_removed`]).
 ///
 /// The backup is the file a verified check removes, so this checks the file
 /// itself, not the legacy tables it was taken from: on a host where
 /// `drop-legacy-history` has run, the tables are empty and the backup is the
-/// only other copy of what the copy took over (issue #71).
-///
-/// The backup is attached on one connection of `daemon` (the pool over the
-/// `daemon.sqlite` it is a copy of), under that database's key first (a backup
-/// of an encrypted database is encrypted under the same key: SQLCipher's
-/// `ATTACH` without `KEY` uses the main database's), then as plaintext (a
-/// plaintext backup beside a database converted since, `KEY ''`;
-/// <https://www.zetetic.net/sqlcipher/sqlcipher-api/#attach>). Only the
-/// plaintext id columns are read (`history_conversations.conversation_id`
-/// and `source`, `chat_sessions.session_id`): nothing is decrypted and
-/// nothing is written. The connection detaches the backup before it returns to
-/// the pool, and is closed instead if it cannot.
+/// only other copy of what the copy took over (issue #71). `daemon` is the
+/// pool over the `daemon.sqlite` the backup is a copy of: its sync state
+/// records the sessions merged into others.
 ///
 /// # Errors
 ///
-/// [`HistoryError::Index`] when the backup can be read neither way, and a
-/// database error of either store.
+/// A database error of either store.
 pub async fn verify_backup_copied(
     daemon: &sqlx::AnyPool,
-    backup: &Path,
+    backup: &BackupRecordIds,
     target: &Fts5HistoryStore,
 ) -> HistoryResult<CopyVerification> {
-    let (conversations, sessions) = backup_record_ids(daemon, backup).await?;
     let mut verification = CopyVerification::default();
-    for (id, source) in conversations {
-        if ADAPTER_SOURCES.contains(&source.as_str()) && !target.has_conversation(&id).await? {
+    for (id, source) in &backup.conversations {
+        if ADAPTER_SOURCES.contains(&source.as_str()) && !target.has_conversation(id).await? {
             verification.conversations_missing += 1;
         }
     }
-    for id in sessions {
-        if !target.has_session_record(&id).await? {
+    for id in &backup.sessions {
+        if !target.has_session_record(id).await?
+            && !session_record_removed(daemon, target, id).await?
+        {
             verification.sessions_missing += 1;
         }
     }
     Ok(verification)
 }
 
+/// Whether the chat-session record `id`, which `target` lacks, left it on
+/// purpose (issue #71): a tombstone in `target` records its removal
+/// ([`Fts5HistoryStore::has_session_tombstone`]: a deleted session, or one an
+/// older build's copy no longer held), or the sync state in `daemon` merged
+/// it into another session (an alias in `chat_session_aliases`, which the
+/// merge writes as it removes the record). The copy does not bring such a
+/// record back, and its check does not count it as missing.
+///
+/// # Errors
+///
+/// A database error of either store.
+pub async fn session_record_removed(
+    daemon: &sqlx::AnyPool,
+    target: &Fts5HistoryStore,
+    id: &str,
+) -> HistoryResult<bool> {
+    if target.has_session_tombstone(id).await? {
+        return Ok(true);
+    }
+    // The aliases are sync state that `daemon.sqlite`'s migrations create; a
+    // database without the table has merged nothing.
+    let aliases = sqlx::query(
+        "SELECT 1 AS one FROM sqlite_master WHERE type = 'table' AND name = 'chat_session_aliases'",
+    )
+    .fetch_optional(daemon)
+    .await?;
+    if aliases.is_none() {
+        return Ok(false);
+    }
+    Ok(
+        sqlx::query("SELECT 1 AS one FROM chat_session_aliases WHERE old_session_id = ?")
+            .bind(id)
+            .fetch_optional(daemon)
+            .await?
+            .is_some(),
+    )
+}
+
+/// Record a tombstone ([`TOMBSTONE_BACKFILLED`]) for each chat-session record
+/// that the legacy tables of `legacy`'s database or the pre-migration
+/// `backup` (as [`BackupRecordIds::read`] read it) list and `target` lacks,
+/// unless its removal is accounted for already ([`session_record_removed`]).
+/// Returns how many were added.
+///
+/// For a host an older build migrated (issue #71; operator decision of
+/// 2026-12-11). That build's copy took over every record the legacy tables
+/// held, and it later removed a deleted session's record from
+/// `history.sqlite` without recording the removal. A record listed there and
+/// missing from `history.sqlite` was therefore removed on purpose since.
+/// Without its tombstone the check would count it as missing for ever and
+/// keep the backup, and a copy would bring the deleted session back. Only
+/// chat-session records are backfilled: nothing removes an adapter
+/// conversation from `history.sqlite`, so one missing there is missing.
+///
+/// # Errors
+///
+/// A database error of either store.
+pub async fn backfill_session_tombstones(
+    legacy: &EncryptedChatHistoryStore,
+    backup: Option<&BackupRecordIds>,
+    target: &Fts5HistoryStore,
+) -> HistoryResult<u64> {
+    let mut listed = legacy.all_session_ids().await?;
+    if let Some(backup) = backup {
+        listed.extend(backup.sessions.iter().cloned());
+    }
+    listed.sort_unstable();
+    listed.dedup();
+    let mut removed = Vec::new();
+    for id in listed {
+        if !target.has_session_record(&id).await?
+            && !session_record_removed(legacy.pool(), target, &id).await?
+        {
+            removed.push(id);
+        }
+    }
+    Ok(target.record_session_tombstones(&removed, TOMBSTONE_BACKFILLED).await?)
+}
+
 /// The adapter conversation ids (with their sources) and the chat-session ids
 /// the backup at `backup` holds, read on a connection of `daemon` (see
-/// [`verify_backup_copied`]).
+/// [`BackupRecordIds::read`]).
 async fn backup_record_ids(
     daemon: &sqlx::AnyPool,
     backup: &Path,
@@ -477,8 +591,10 @@ impl CopyVerification {
 /// listing names but whose transcript reads as absent is passed over, as is a
 /// record an older binary writes after the listing. The backup is the recovery
 /// copy of such a record, so it is removed only after this finds nothing
-/// missing. The sync cursors are not checked: a cursor may be dropped
-/// ([`MigrationReport::cursors_dropped`]), and its source then syncs again.
+/// missing. A chat-session record removed from `target` on purpose is not
+/// missing ([`session_record_removed`], issue #71). The sync cursors are not
+/// checked: a cursor may be dropped ([`MigrationReport::cursors_dropped`]),
+/// and its source then syncs again.
 ///
 /// # Errors
 ///
@@ -495,7 +611,9 @@ pub async fn verify_copy(
         }
     }
     for id in legacy.inner().all_session_ids().await? {
-        if !target.has_session_record(&id).await? {
+        if !target.has_session_record(&id).await?
+            && !session_record_removed(legacy.inner().pool(), target, &id).await?
+        {
             verification.sessions_missing += 1;
         }
     }
@@ -644,7 +762,8 @@ pub async fn copy_conversations_paced(
 }
 
 /// Copy every chat-session record of the legacy `chat_sessions` into
-/// `target`'s, skipping one already there. Returns how many were copied and
+/// `target`'s, skipping one already there and one removed from it on purpose
+/// ([`session_record_removed`], issue #71). Returns how many were copied and
 /// skipped.
 ///
 /// The record carries what the conversation model has no place for (the
@@ -663,6 +782,13 @@ async fn copy_session_records(
     let (mut copied, mut skipped) = (0u64, 0u64);
     for id in legacy.all_session_ids().await? {
         if target.has_session_record(&id).await? {
+            skipped += 1;
+            continue;
+        }
+        // Issue #71: a record removed from `history.sqlite` on purpose stays
+        // removed; the legacy table still holds it, since the online path
+        // drops nothing there.
+        if session_record_removed(legacy.pool(), target, &id).await? {
             skipped += 1;
             continue;
         }

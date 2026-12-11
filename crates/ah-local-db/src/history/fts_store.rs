@@ -262,6 +262,19 @@ const SCHEMA: &[&str] = &[
         ON chat_sessions (org_id, updated_at DESC, session_id, provider, session_kind,
                           index_source_seq)
         WHERE session_kind = 'coding' AND index_source_seq IS NOT NULL",
+    // Issue #71: the chat-session records removed on purpose, by session id.
+    // The session index records one when it removes an entry (a deleted
+    // session, or a re-import that rebuilds the entry), and on a host an older
+    // build migrated the first check records every record that build's copy
+    // no longer holds (`super::migration::backfill_session_tombstones`). The
+    // SDS3 migration's copy does not bring such a record back from
+    // daemon.sqlite's legacy tables, which keep it, and its check does not
+    // count it as missing (`super::migration::session_record_removed`).
+    "CREATE TABLE IF NOT EXISTS chat_session_tombstones (
+        session_id TEXT PRIMARY KEY NOT NULL,
+        removed_at TEXT NOT NULL,
+        reason     TEXT NOT NULL
+    )",
 ];
 
 /// `bytes` framed as `AHZ1` + little-endian uncompressed length + a `zstd`

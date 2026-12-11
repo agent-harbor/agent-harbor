@@ -67,6 +67,15 @@ use crate::chat_history::{
 /// The source-capture column of `history.sqlite`'s `chat_sessions`.
 const SOURCE_COLUMN: &str = PAGED_SOURCE_COLUMN;
 
+/// The reason of a tombstone the session index records when it removes an
+/// entry (`Fts5HistoryStore::delete_entry`; issue #71).
+pub(crate) const TOMBSTONE_REMOVED: &str = "removed";
+
+/// The reason of a tombstone the first check on a host an older build
+/// migrated records for a record that build's copy no longer holds
+/// (`super::migration::backfill_session_tombstones`; issue #71).
+pub(crate) const TOMBSTONE_BACKFILLED: &str = "backfilled";
+
 /// What the open-time repair of the two-file commit window did
 /// ([`Fts5HistoryStore::with_sync_state`]). Never carries ids.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -653,6 +662,59 @@ impl Fts5HistoryStore {
                 .await?
                 .is_some(),
         )
+    }
+
+    /// Whether a tombstone records that the chat-session record `session_id`
+    /// was removed on purpose (issue #71): the session index removed its
+    /// entry ([`TOMBSTONE_REMOVED`]), or the first check on a host an older
+    /// build migrated found it gone ([`TOMBSTONE_BACKFILLED`]). A record that
+    /// was written again since is stored as well; the SDS3 migration's copy
+    /// and check look at a tombstone only for a record the store lacks.
+    ///
+    /// # Errors
+    ///
+    /// The database error.
+    pub async fn has_session_tombstone(&self, session_id: &str) -> ChatHistoryResult<bool> {
+        Ok(
+            sqlx::query("SELECT 1 AS one FROM chat_session_tombstones WHERE session_id = ?")
+                .bind(session_id)
+                .fetch_optional(&self.pool)
+                .await?
+                .is_some(),
+        )
+    }
+
+    /// Record a tombstone, with `reason`, for each of `session_ids`: records
+    /// removed on purpose (issue #71). A tombstone already there is kept.
+    /// Returns how many were added.
+    pub(crate) async fn record_session_tombstones(
+        &self,
+        session_ids: &[String],
+        reason: &str,
+    ) -> ChatHistoryResult<u64> {
+        if session_ids.is_empty() {
+            return Ok(0);
+        }
+        let removed_at = chrono::Utc::now().to_rfc3339();
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let result = async {
+            let mut added = 0;
+            for session_id in session_ids {
+                added += sqlx::query(
+                    "INSERT INTO chat_session_tombstones (session_id, removed_at, reason) \
+                     VALUES (?, ?, ?) ON CONFLICT(session_id) DO NOTHING",
+                )
+                .bind(session_id)
+                .bind(&removed_at)
+                .bind(reason)
+                .execute(&mut *tx.conn())
+                .await?
+                .rows_affected();
+            }
+            Ok(added)
+        }
+        .await;
+        tx.finish(result).await
     }
 
     /// The records a search finds, scored from the segment index alone

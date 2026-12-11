@@ -12,7 +12,10 @@
 //! No mocks: real SQLite files, real SQLCipher on the target, the real SDS8
 //! store as the source.
 
-use ah_local_db::chat_history::EncryptedChatHistoryStore;
+use ah_local_db::chat_history::{
+    ChatAeadCipher, ChatConversationPayload, ChatOrigin, ChatRole, ChatSurface, ChatTurn,
+    EncryptedChatHistoryStore, UpsertChatSessionRequest,
+};
 use ah_local_db::history::conversation::{
     Conversation, ConversationTranscript, ConversationUnit, HistoryAuthorRole, HistoryMessage,
     InboundMessage, MESSAGES_SOURCE,
@@ -22,7 +25,8 @@ use ah_local_db::history::migration::{
     migrate_history, remove_pre_migration_backup, verify_copy,
 };
 use ah_local_db::history::{
-    EncryptedHistoryStore, Fts5HistoryStore, HistoryFilter, HistoryStore, SyncAccount, SyncPage,
+    EncryptedHistoryStore, Fts5HistoryStore, HistoryFilter, HistoryStore, SessionIndexStore as _,
+    SyncAccount, SyncPage,
 };
 use ah_local_db::{Database, PoolConfig};
 use ah_vault_crypto::SymmetricKey;
@@ -1408,9 +1412,9 @@ async fn a_copy_that_finishes_but_checks_incomplete_is_recorded_unverified_and_s
         leftover_backup_files(&daemon)
     );
 
-    // The next start checks again: history.sqlite holds every record
-    // daemon.sqlite lists and the backup that check takes holds, so the copy
-    // is verified, and that backup is removed.
+    // The next start checks again, and copies nothing (a copy is recorded,
+    // so no new backup is taken either): history.sqlite holds every record
+    // daemon.sqlite lists, and no backup is left, so the copy is verified.
     ah_local_db::history::forget_this_process_check_for_tests(&daemon);
     start_the_new_build(&daemon).await;
     assert_eq!(
@@ -1462,4 +1466,376 @@ async fn the_daemon_start_makes_a_leftover_backup_owner_only() {
         );
     }
     db.close().await;
+}
+
+/// Write a chat-session record for each of `ids` into the legacy store of
+/// `legacy`, as the SDS8 store keeps one beside its transcript. Returns the
+/// stored ids.
+async fn write_chat_sessions(legacy: &EncryptedHistoryStore, ids: &[&str]) -> Vec<String> {
+    let mut stored = Vec::new();
+    for (day, id) in (10u32..).zip(ids) {
+        let request = UpsertChatSessionRequest {
+            session_id: (*id).to_string(),
+            // A local chat: no provider account to record.
+            provider: "local".to_string(),
+            profile_name: "default".to_string(),
+            provider_conversation_id: Some(format!("conversation-{id}")),
+            origin: ChatOrigin::Human {
+                surface: ChatSurface::Backfill,
+            },
+            cipher: ChatAeadCipher::Aes256Gcm,
+            created_at: format!("2026-11-{day:02}T08:00:00Z"),
+            updated_at: format!("2026-11-{day:02}T09:00:00Z"),
+            payload: ChatConversationPayload {
+                title: format!("chat {id}"),
+                provider_url: None,
+                model: None,
+                turns: vec![ChatTurn {
+                    turn_index: 0,
+                    role: ChatRole::User,
+                    content: format!("what the session {id} said"),
+                    created_at: None,
+                    model: None,
+                    citations: Vec::new(),
+                }],
+                extra_metadata: std::collections::BTreeMap::new(),
+            },
+            source: None,
+            account: None,
+        };
+        stored.push(legacy.inner().upsert_session(&request).await.expect("write a chat session"));
+    }
+    stored
+}
+
+/// The `history.sqlite` beside `daemon`, opened under the history key.
+async fn open_history_beside(daemon: &std::path::Path) -> Fts5HistoryStore {
+    Fts5HistoryStore::open(
+        &ah_local_db::history::history_database_path_beside(daemon),
+        ah_local_db::history::history_database_key(&SymmetricKey::from_bytes(MASTER_KEY)),
+    )
+    .await
+    .expect("open history.sqlite")
+}
+
+/// Whether `history.sqlite` beside `daemon` holds the chat-session record `id`.
+async fn history_holds_session(daemon: &std::path::Path, id: &str) -> bool {
+    let target = open_history_beside(daemon).await;
+    sqlx::query("SELECT 1 AS one FROM chat_sessions WHERE session_id = ?")
+        .bind(id)
+        .fetch_optional(target.pool())
+        .await
+        .expect("read history.sqlite")
+        .is_some()
+}
+
+/// Whether `history.sqlite` beside `daemon` records the chat-session record
+/// `id` as removed on purpose: a tombstone, with its reason.
+async fn history_tombstone(daemon: &std::path::Path, id: &str) -> Option<String> {
+    let target = open_history_beside(daemon).await;
+    sqlx::query_scalar("SELECT reason FROM chat_session_tombstones WHERE session_id = ?")
+        .bind(id)
+        .fetch_optional(target.pool())
+        .await
+        .expect("read the tombstones")
+}
+
+/// #71, a session deleted at the new build's delete time. The first copy has
+/// taken two chat-session records over and stopped before its marker; the
+/// user deletes one of the sessions, which the session index removes and
+/// records in a tombstone. The next open resumes the copy: it does not bring
+/// the record back from daemon.sqlite's legacy table, which still holds it,
+/// and the check does not count it as missing, so the copy is verified and
+/// the backup, which holds the record too, is removed.
+#[tokio::test]
+async fn a_session_deleted_before_the_copy_finished_is_not_copied_back() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = dir.path().join("daemon.sqlite");
+    let (legacy, _) = populate(&daemon).await;
+    let ids = write_chat_sessions(&legacy, &["chat-kept", "chat-deleted"]).await;
+    let (kept, deleted) = (ids[0].clone(), ids[1].clone());
+    ah_local_db::history::migration::backup_before_migration(&daemon).expect("the copy's backup");
+    let target = open_history_beside(&daemon).await;
+    copy_conversations(&legacy, &target)
+        .await
+        .expect("a copy without its marker yet");
+    let org: String = sqlx::query_scalar("SELECT org_id FROM chat_sessions WHERE session_id = ?")
+        .bind(&deleted)
+        .fetch_one(target.pool())
+        .await
+        .expect("the copied record");
+    let mut conn = target.pool().acquire().await.expect("a connection");
+    target
+        .delete_session_index(&mut conn, &org, &deleted)
+        .await
+        .expect("the user deletes the session");
+    drop(conn);
+    drop(target);
+    drop(legacy);
+    assert!(!marker_beside(&daemon).exists(), "no copy is recorded yet");
+
+    start_the_new_build(&daemon).await;
+
+    assert!(
+        !history_holds_session(&daemon, &deleted).await,
+        "the deleted session is not copied back"
+    );
+    assert!(
+        history_holds_session(&daemon, &kept).await,
+        "the other one is there"
+    );
+    assert_eq!(
+        std::fs::read_to_string(marker_beside(&daemon)).expect("a marker"),
+        "sds3 copy verified\n",
+        "the deleted session does not count as missing"
+    );
+    assert!(
+        leftover_backup_files(&daemon).is_empty(),
+        "the backup is removed: {:?}",
+        leftover_backup_files(&daemon)
+    );
+    assert_eq!(
+        history_tombstone(&daemon, &deleted).await.as_deref(),
+        Some("removed"),
+        "the deletion recorded the removal"
+    );
+}
+
+/// What an older build left on a host it migrated, with a session deleted
+/// since: two chat-session records copied, that build's unchecked marker, and
+/// one record removed from history.sqlite by that build's deletion, which
+/// recorded nothing. With `dropped`, the legacy tables were dropped since, as
+/// on the hub. Returns the kept and the deleted session's ids.
+async fn older_build_deleted_a_session(
+    daemon: &std::path::Path,
+    dropped: bool,
+) -> (String, String) {
+    let (legacy, _) = populate(daemon).await;
+    let ids = write_chat_sessions(&legacy, &["chat-kept", "chat-deleted"]).await;
+    ah_local_db::history::migration::backup_before_migration(daemon)
+        .expect("the older build's backup");
+    let target = open_history_beside(daemon).await;
+    copy_conversations(&legacy, &target).await.expect("the older build's copy");
+    std::fs::write(marker_beside(daemon), b"sds3 copy complete\n")
+        .expect("the older build's marker");
+    sqlx::query("DELETE FROM chat_sessions WHERE session_id = ?")
+        .bind(&ids[1])
+        .execute(target.pool())
+        .await
+        .expect("the older build deletes the session");
+    drop(target);
+    drop(legacy);
+    if dropped {
+        let db = Database::open_sqlite_path(daemon, &PoolConfig::default())
+            .await
+            .expect("open daemon.sqlite");
+        ah_local_db::history::migration::drop_legacy_history_tables_only(db.pool())
+            .await
+            .expect("drop the legacy tables");
+        db.close().await;
+    }
+    (ids[0].clone(), ids[1].clone())
+}
+
+/// What this build's first start must leave after
+/// [`older_build_deleted_a_session`]: the deleted session still deleted, the
+/// copy verified, no backup, and the removal recorded (a backfilled
+/// tombstone).
+async fn assert_the_deleted_session_stays_deleted(
+    daemon: &std::path::Path,
+    kept: &str,
+    deleted: &str,
+) {
+    assert!(
+        !history_holds_session(daemon, deleted).await,
+        "the deleted session is not copied back"
+    );
+    assert!(
+        history_holds_session(daemon, kept).await,
+        "the other one is there"
+    );
+    assert_eq!(
+        std::fs::read_to_string(marker_beside(daemon)).expect("a marker"),
+        "sds3 copy verified\n",
+        "the deleted session does not count as missing"
+    );
+    assert!(
+        leftover_backup_files(daemon).is_empty(),
+        "the plaintext backup is removed: {:?}",
+        leftover_backup_files(daemon)
+    );
+    assert_eq!(
+        history_tombstone(daemon, deleted).await.as_deref(),
+        Some("backfilled"),
+        "the removal the older build did not record is recorded"
+    );
+}
+
+/// #71, a host an older build migrated, with the legacy tables in place: a
+/// session the user deleted since stays deleted and does not keep the copy
+/// unverified. This build's first start copies nothing (a copy is recorded),
+/// although the legacy table still holds the record, records the removal,
+/// verifies the copy and removes the backup.
+#[tokio::test]
+async fn a_session_deleted_on_a_host_an_older_build_migrated_stays_deleted() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = dir.path().join("daemon.sqlite");
+    let (kept, deleted) = older_build_deleted_a_session(&daemon, false).await;
+
+    start_the_new_build(&daemon).await;
+
+    assert_the_deleted_session_stays_deleted(&daemon, &kept, &deleted).await;
+    let db = Database::open_sqlite_path(&daemon, &PoolConfig::default())
+        .await
+        .expect("open daemon.sqlite");
+    let legacy_row = sqlx::query("SELECT 1 AS one FROM chat_sessions WHERE session_id = ?")
+        .bind(&deleted)
+        .fetch_optional(db.pool())
+        .await
+        .expect("read the legacy table");
+    db.close().await;
+    assert!(
+        legacy_row.is_some(),
+        "the legacy table still holds the record: the online path drops nothing"
+    );
+}
+
+/// #71, the hub's case: an older build migrated it, `drop-legacy-history`
+/// dropped the legacy tables, and the backup is the only other copy of a
+/// session the user deleted since. That session does not keep the copy
+/// unverified, so the plaintext backup does not stay for ever.
+#[tokio::test]
+async fn on_the_hub_a_session_deleted_since_does_not_keep_the_plaintext_backup() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = dir.path().join("daemon.sqlite");
+    let (kept, deleted) = older_build_deleted_a_session(&daemon, true).await;
+
+    start_the_new_build(&daemon).await;
+
+    assert_the_deleted_session_stays_deleted(&daemon, &kept, &deleted).await;
+}
+
+/// #71, a session the chat-history sync merged into another while the first
+/// copy was unfinished. The merge removed the record it merged away from
+/// history.sqlite and wrote its alias into daemon.sqlite's sync state; the
+/// legacy table still holds it. The next open resumes the copy: the alias
+/// accounts for the record, so the copy does not bring it back and the check
+/// does not count it as missing, without a tombstone.
+#[tokio::test]
+async fn a_session_merged_away_before_the_copy_finished_is_not_copied_back() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = dir.path().join("daemon.sqlite");
+    let (legacy, _) = populate(&daemon).await;
+    let ids = write_chat_sessions(&legacy, &["chat-winner", "chat-merged"]).await;
+    let (winner, merged) = (ids[0].clone(), ids[1].clone());
+    ah_local_db::history::migration::backup_before_migration(&daemon).expect("the copy's backup");
+    let target = open_history_beside(&daemon).await;
+    copy_conversations(&legacy, &target)
+        .await
+        .expect("a copy without its marker yet");
+    // What the sync's merge does to the record it merges away
+    // (`chat_history::sync`'s `merge_set`): it drops it from the records'
+    // store and points its id at the session it was merged into.
+    sqlx::query("DELETE FROM chat_sessions WHERE session_id = ?")
+        .bind(&merged)
+        .execute(target.pool())
+        .await
+        .expect("the merge removes the record");
+    drop(target);
+    drop(legacy);
+    let db = Database::open_sqlite_path(&daemon, &PoolConfig::default())
+        .await
+        .expect("open daemon.sqlite");
+    sqlx::query(
+        "INSERT INTO chat_session_aliases (old_session_id, session_id, merged_at) VALUES (?, ?, ?)",
+    )
+    .bind(&merged)
+    .bind(&winner)
+    .bind("2026-11-20T10:00:00Z")
+    .execute(db.pool())
+    .await
+    .expect("the merge records the alias");
+    db.close().await;
+
+    start_the_new_build(&daemon).await;
+
+    assert!(
+        !history_holds_session(&daemon, &merged).await,
+        "the merged-away session is not copied back"
+    );
+    assert!(
+        history_holds_session(&daemon, &winner).await,
+        "the session it went into is there"
+    );
+    assert_eq!(
+        std::fs::read_to_string(marker_beside(&daemon)).expect("a marker"),
+        "sds3 copy verified\n",
+        "the merged-away session does not count as missing"
+    );
+    assert!(
+        leftover_backup_files(&daemon).is_empty(),
+        "the backup is removed: {:?}",
+        leftover_backup_files(&daemon)
+    );
+    assert_eq!(
+        history_tombstone(&daemon, &merged).await,
+        None,
+        "the alias accounts for it, not a tombstone"
+    );
+}
+
+/// #71, the bound of the delete-time tombstone: a session-index delete that
+/// removes nothing (no such entry in the organisation it names) records
+/// nothing. Such a call, under another organisation's id, must not keep a
+/// record from being copied or vouch for one the copy lacks; a record the
+/// store holds is not removed by it, and keeps no tombstone either.
+#[tokio::test]
+async fn a_delete_that_removes_nothing_records_no_tombstone() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = dir.path().join("daemon.sqlite");
+    let (legacy, _) = populate(&daemon).await;
+    let ids = write_chat_sessions(&legacy, &["chat-elsewhere"]).await;
+    let id = ids[0].clone();
+    drop(legacy);
+    let target = open_history_beside(&daemon).await;
+    let mut conn = target.pool().acquire().await.expect("a connection");
+    target
+        .delete_session_index(&mut conn, "another-org", &id)
+        .await
+        .expect("a delete of an entry the store lacks");
+    drop(conn);
+    drop(target);
+    assert_eq!(
+        history_tombstone(&daemon, &id).await,
+        None,
+        "nothing was removed"
+    );
+
+    start_the_new_build(&daemon).await;
+
+    assert!(
+        history_holds_session(&daemon, &id).await,
+        "the record is copied"
+    );
+    assert_eq!(
+        std::fs::read_to_string(marker_beside(&daemon)).expect("a marker"),
+        "sds3 copy verified\n"
+    );
+    let target = open_history_beside(&daemon).await;
+    let mut conn = target.pool().acquire().await.expect("a connection");
+    target
+        .delete_session_index(&mut conn, "another-org", &id)
+        .await
+        .expect("a delete under an organisation the entry is not in");
+    drop(conn);
+    drop(target);
+    assert!(
+        history_holds_session(&daemon, &id).await,
+        "the record is still there"
+    );
+    assert_eq!(
+        history_tombstone(&daemon, &id).await,
+        None,
+        "nothing was removed"
+    );
 }
