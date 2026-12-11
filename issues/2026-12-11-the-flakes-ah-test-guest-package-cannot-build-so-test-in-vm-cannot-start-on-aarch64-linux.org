@@ -101,7 +101,7 @@
 
 * Related
 
-  - A security record held until its fix lands.
+  - tracked as #558
   - issues/2026-11-17-the-in-vm-harness-never-checks-host-ram-and-test-in-vm-skips-the-wrapper.org
     (another test-in-vm gap)
 

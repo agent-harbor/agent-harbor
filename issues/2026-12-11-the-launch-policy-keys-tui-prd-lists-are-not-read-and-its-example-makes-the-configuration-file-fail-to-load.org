@@ -70,8 +70,8 @@
     path. That a wrong-typed key drops the file is the same mechanism
     =crates/config-core/tests/status_bar_template_layer.rs= exercises for
     =[tui.status-bar]=.
-  - One of the modal's defaults is outside this record: it is a security
-    record held until its fix lands.
+  - One of the modal's defaults is outside this record: it is
+    tracked as #486.
 
 * Suggested direction
 

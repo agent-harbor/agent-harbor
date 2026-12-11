@@ -70,7 +70,8 @@
 
 * Related
 
-  - Two security records held until their fixes land.
+  - issues/2026-12-11-an-explicit-or-follower-terminal-resize-has-no-upper-bound-so-a-huge-grid-reaches-the-recorders-terminal-models-security.org
+  - issues/2026-12-11-a-read-only-terminal-attachment-resizes-the-sessions-pty-security.org
 
 * Confirmation
 

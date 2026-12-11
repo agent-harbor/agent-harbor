@@ -122,7 +122,7 @@
 
 * Related
 
-  - A security record held until its fix lands.
+  - tracked as #562
   - issues/2026-12-10-a-child-voice-app-sessions-speech-reaches-the-hosted-correction-model-and-the-on-disk-correction-log.org
     (the planned strategy 4 and log)
 
