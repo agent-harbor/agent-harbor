@@ -2520,6 +2520,29 @@ impl DaemonState {
             Request::StatusAgentHarborFsInterpose(socket) => {
                 self.handle_status_agentharborfs_interpose(&socket).await
             }
+            Request::ResolveUserRoot(req) => {
+                // SECURITY: a peer learns, and has the daemon make, only the
+                // per-user root of an identity it holds, as for a mount
+                // request. A peer without credentials is refused outright:
+                // it could otherwise make roots for the daemon's own uid.
+                if peer_cred.is_none() {
+                    warn!(
+                        operation = "requested_identity_denied",
+                        request = "ResolveUserRoot",
+                        requested_uid = req.uid,
+                        "Rejected a per-user root request from a peer without credentials"
+                    );
+                    return Response::error(
+                        "ResolveUserRoot refused: peer credentials unavailable".to_string(),
+                    );
+                }
+                if let Some(refusal) =
+                    refuse_unauthorized_identity("ResolveUserRoot", req.uid, req.gid, peer_cred)
+                {
+                    return refusal;
+                }
+                self.handle_resolve_user_root(req.uid, req.gid)
+            }
             Request::LaunchAgentHarborFsSandbox(req) => {
                 // SECURITY: the trampoline accepts arbitrary argv/uid/gid
                 // and exec's them. When the daemon is running as root
@@ -2722,6 +2745,33 @@ impl DaemonState {
         gid: u32,
     ) -> Result<crate::containment::UserRoot, crate::containment::ContainError> {
         crate::containment::UserRoot::open(&self.user_root_base, uid, gid)
+    }
+
+    /// Answer `ResolveUserRoot` for an identity already authorised: make the
+    /// per-user root of `uid` when missing (daemon-owned, 0755) and name it,
+    /// so the client places its mount points and interpose sockets where
+    /// the containment of its later requests accepts them.
+    fn handle_resolve_user_root(&self, uid: u32, gid: u32) -> Response {
+        match self.user_root(uid, gid) {
+            Ok(root) => {
+                debug!(
+                    operation = "resolve_user_root",
+                    uid,
+                    user_root = %root.path().display(),
+                    "Resolved the per-user root"
+                );
+                Response::success_with_path(root.path().to_string_lossy().into_owned())
+            }
+            Err(error) => {
+                warn!(
+                    operation = "resolve_user_root",
+                    uid,
+                    error = %error,
+                    "Could not open the per-user root"
+                );
+                Response::error(format!("ResolveUserRoot failed: {error}"))
+            }
+        }
     }
 
     /// Contain the FUSE mount point `req` names under the caller's per-user

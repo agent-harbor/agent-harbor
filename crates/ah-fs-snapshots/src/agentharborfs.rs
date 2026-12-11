@@ -563,7 +563,9 @@ mod interpose_cleanup_token_tests {
 
     /// The on-demand mount point is keyed per workspace (so distinct workspaces
     /// never collide on one mount) and stable for a given workspace (so repeated
-    /// branch-creates reuse its host); an explicit override is honoured verbatim.
+    /// branch-creates reuse its host); it lies directly beneath the daemon's
+    /// per-user root when the daemon names one, and beside the default mount
+    /// for an older daemon; an explicit override is honoured verbatim.
     #[cfg(target_os = "linux")]
     #[serial_test::serial(agentharborfs_mount_env)]
     #[test]
@@ -581,33 +583,55 @@ mod interpose_cleanup_token_tests {
         std::env::remove_var("AGENTHARBORFS_FUSE_MOUNT_POINT");
 
         let base = ah_domain_types::get_default_mount_point();
+        let user_root = Path::new("/run/agentharborfsd/1000");
         let w1 = Path::new("/home/u/project-one");
         let w2 = Path::new("/home/u/project-two");
 
-        assert_ne!(
-            on_demand_mount_point(w1),
-            on_demand_mount_point(w2),
-            "distinct workspaces must get distinct mount points"
+        for root in [Some(user_root), None] {
+            assert_ne!(
+                on_demand_mount_point_in(root, w1),
+                on_demand_mount_point_in(root, w2),
+                "distinct workspaces must get distinct mount points"
+            );
+            assert_eq!(
+                on_demand_mount_point_in(root, w1),
+                on_demand_mount_point_in(root, w1),
+                "a workspace's mount point must be stable"
+            );
+            assert_ne!(
+                on_demand_mount_point_in(root, w1),
+                base,
+                "a per-workspace mount must differ from the bare default"
+            );
+            let name = on_demand_mount_point_in(root, w1)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            assert!(
+                name.starts_with("agentharborfs-"),
+                "the daemon's orphan reaper recognises the name: {name}"
+            );
+        }
+        assert_eq!(
+            on_demand_mount_point_in(Some(user_root), w1).parent(),
+            Some(user_root),
+            "a mount point lies directly beneath the per-user root"
         );
         assert_eq!(
-            on_demand_mount_point(w1),
-            on_demand_mount_point(w1),
-            "a workspace's mount point must be stable"
-        );
-        assert_eq!(on_demand_mount_point(w1).parent(), base.parent());
-        assert_ne!(
-            on_demand_mount_point(w1),
-            base,
-            "a per-workspace mount must differ from the bare default"
+            on_demand_mount_point_in(None, w1).parent(),
+            base.parent(),
+            "an older daemon keeps the pre-containment mount point"
         );
 
         let explicit = Path::new("/run/user/1000/custom-mount");
         std::env::set_var("AGENTHARBORFS_FUSE_MOUNT_POINT", explicit);
-        assert_eq!(
-            on_demand_mount_point(w1),
-            explicit,
-            "an explicit override is honoured verbatim"
-        );
+        for root in [Some(user_root), None] {
+            assert_eq!(
+                on_demand_mount_point_in(root, w1),
+                explicit,
+                "an explicit override is honoured verbatim"
+            );
+        }
     }
 }
 
@@ -928,18 +952,23 @@ fn ensure_process_winfsp_host(workspace_root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The on-demand FUSE mount point for `workspace_root`.
+/// The on-demand FUSE mount point for `workspace_root`, placed beneath
+/// `user_root` (the daemon's per-user root, from `ResolveUserRoot`) or, for a
+/// daemon that predates path containment (`None`), beside the default mount
+/// [`ah_domain_types::get_default_mount_point`] returns.
 ///
 /// Derived per-workspace so the daemon can serve several on-demand overlays at
-/// once — one host per workspace — instead of colliding on the single default
-/// mount [`ah_domain_types::get_default_mount_point`] returns. Repeated
-/// branch-creates on the same workspace resolve to the same mount point (and
-/// reuse its host); different workspaces get different ones.
+/// once — one host per workspace — instead of colliding on a single mount.
+/// Repeated branch-creates on the same workspace resolve to the same mount
+/// point (and reuse its host); different workspaces get different ones. The
+/// name keeps the default mount's `agentharborfs[-<worktree>]` stem, so the
+/// daemon's startup reaper still recognises an orphaned one.
 ///
 /// An explicit `AGENTHARBORFS_FUSE_MOUNT_POINT` override names one mount point
-/// for the caller's one workspace and is honored verbatim.
+/// for the caller's one workspace and is honored verbatim; a current daemon
+/// refuses it unless it lies strictly beneath the caller's per-user root.
 #[cfg(target_os = "linux")]
-fn on_demand_mount_point(workspace_root: &Path) -> PathBuf {
+fn on_demand_mount_point_in(user_root: Option<&Path>, workspace_root: &Path) -> PathBuf {
     if let Ok(explicit) = std::env::var("AGENTHARBORFS_FUSE_MOUNT_POINT") {
         if !explicit.is_empty() {
             return PathBuf::from(explicit);
@@ -956,10 +985,42 @@ fn on_demand_mount_point(workspace_root: &Path) -> PathBuf {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "agentharborfs".to_string());
-    match base.parent() {
-        Some(parent) => parent.join(format!("{leaf}-{suffix}")),
-        None => PathBuf::from(format!("{leaf}-{suffix}")),
+    let name = format!("{leaf}-{suffix}");
+    match (user_root, base.parent()) {
+        // The daemon makes this directory and gives it to the caller; every
+        // directory above it is the daemon's (`containment`).
+        (Some(root), _) => root.join(name),
+        (None, Some(parent)) => parent.join(name),
+        (None, None) => PathBuf::from(name),
     }
+}
+
+/// The mount point an on-demand FUSE mount of `workspace_root` asks the
+/// daemon at `client` for, as `uid:gid` (the identity the mount request
+/// names): `<per-user root>/agentharborfs[-<worktree>]-<workspace hash>`.
+///
+/// The root daemon serves a mount point only strictly beneath the caller's
+/// per-user root `<base>/<uid>/` (`specs/Sandboxing/Privileged-Daemon.md`
+/// § "Request paths are contained"), so the root is asked for first
+/// (`ResolveUserRoot`). A daemon that predates that request also predates
+/// containment, and gets the pre-containment mount point beside
+/// [`ah_domain_types::get_default_mount_point`]. An explicit
+/// `AGENTHARBORFS_FUSE_MOUNT_POINT` is returned verbatim without asking.
+#[cfg(target_os = "linux")]
+pub fn on_demand_fuse_mount_point(
+    client: &ah_fs_snapshots_daemon::client::DaemonClient,
+    workspace_root: &Path,
+    uid: u32,
+    gid: u32,
+) -> std::result::Result<PathBuf, ah_fs_snapshots_daemon::client::DaemonError> {
+    if std::env::var_os("AGENTHARBORFS_FUSE_MOUNT_POINT").is_some_and(|v| !v.is_empty()) {
+        return Ok(on_demand_mount_point_in(None, workspace_root));
+    }
+    let user_root = client.user_root_if_supported(uid, gid)?;
+    Ok(on_demand_mount_point_in(
+        user_root.as_deref(),
+        workspace_root,
+    ))
 }
 
 /// Ensure a user-mode AgentHarborFS FUSE host is serving the default mount
@@ -986,7 +1047,7 @@ fn on_demand_mount_point(workspace_root: &Path) -> PathBuf {
 /// its own, matching the macOS production contract
 /// (`macos_daemon_not_running_error`).
 ///
-/// Each workspace gets its own mount point ([`on_demand_mount_point`]), so the
+/// Each workspace gets its own mount point ([`on_demand_fuse_mount_point`]), so the
 /// daemon runs one host per workspace concurrently: the fast path reuses the
 /// host already overlaying *this* workspace, and a branch-create on a different
 /// workspace mounts its own host instead of colliding on a single default
@@ -998,9 +1059,6 @@ fn ensure_fuse_host_for_workspace(workspace_root: &Path) -> Result<PathBuf> {
         AgentHarborFsHostFsBackstore, DaemonClient,
     };
     use ah_fs_snapshots_daemon::types::AgentHarborFsMaterializationMode;
-
-    let mount_point = on_demand_mount_point(workspace_root);
-    let control_path = mount_point.join(".agentharborfs").join("control");
 
     let client = DaemonClient::new();
     if !client.socket_exists() {
@@ -1016,6 +1074,15 @@ fn ensure_fuse_host_for_workspace(workspace_root: &Path) -> Result<PathBuf> {
         )));
     }
 
+    // Own the overlay files as the caller (or, for a root caller, as the
+    // workspace owner), never as the daemon's euid: the daemon may run as root
+    // and refuses an identity the caller does not hold. The mount point lies
+    // under that identity's per-user root, which the daemon names.
+    let (uid, gid) = daemon_mount_identity(workspace_root);
+    let mount_point = on_demand_fuse_mount_point(&client, workspace_root, uid, gid)
+        .map_err(|e| provider_error("resolve the daemon's per-user root", e))?;
+    let control_path = mount_point.join(".agentharborfs").join("control");
+
     // Reuse an existing host when it already overlays this workspace: repeated
     // branch-creates on the same repo must not remount and disturb live
     // sessions on the shared default mount.
@@ -1030,11 +1097,6 @@ fn ensure_fuse_host_for_workspace(workspace_root: &Path) -> Result<PathBuf> {
             }
         }
     }
-
-    // Own the overlay files as the caller (or, for a root caller, as the
-    // workspace owner), never as the daemon's euid: the daemon may run as root
-    // and refuses an identity the caller does not hold.
-    let (uid, gid) = daemon_mount_identity(workspace_root);
 
     let request = AgentHarborFsFuseMountRequest {
         mount_point: mount_point.to_string_lossy().into_owned().into_bytes(),
@@ -6655,6 +6717,67 @@ mod fskit_control {
     }
 }
 
+/// The directory of the per-user root that holds the runtime directories of
+/// interpose sessions a client names. It is not the daemon's own default
+/// (`<root>/interpose`, the runtime directory of a session that names none),
+/// which belongs to its caller: a directory above a caller's must be the
+/// daemon's (`containment`).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const INTERPOSE_SESSIONS_DIR: &str = "interpose-sessions";
+
+/// A name for a new interpose session's runtime directory, unique to this
+/// process and call, and short enough to keep the socket in it within the
+/// limit of a Unix socket path (`unix(7)`).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn unique_interpose_session_name() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.subsec_nanos())
+        .unwrap_or_default();
+    format!(
+        "{}-{}-{nanos:08x}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// The socket and runtime directory hints of a new interpose session that
+/// the daemon at `client` serves for `uid:gid` (the identity the mount
+/// request names): `<per-user root>/interpose-sessions/<unique>/` and
+/// `agentharborfs.sock` in it.
+///
+/// The root daemon serves an interpose session only when its runtime
+/// directory and socket lie strictly beneath the caller's per-user root
+/// `<base>/<uid>/` (`specs/Sandboxing/Privileged-Daemon.md` § "Request paths
+/// are contained"), so the root is asked for first (`ResolveUserRoot`). The
+/// caller creates nothing there: the daemon makes `interpose-sessions` as its
+/// own and the runtime directory as the caller's, and removes the runtime
+/// directory with the session. `None` for a daemon that predates the request
+/// (and containment): the caller keeps its pre-containment location.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn interpose_session_hints(
+    client: &ah_fs_snapshots_daemon::client::DaemonClient,
+    uid: u32,
+    gid: u32,
+) -> std::result::Result<
+    Option<ah_fs_snapshots_daemon::client::AgentHarborFsInterposeMountHints>,
+    ah_fs_snapshots_daemon::client::DaemonError,
+> {
+    let Some(user_root) = client.user_root_if_supported(uid, gid)? else {
+        return Ok(None);
+    };
+    let runtime_dir = user_root.join(INTERPOSE_SESSIONS_DIR).join(unique_interpose_session_name());
+    let socket_path = runtime_dir.join("agentharborfs.sock");
+    Ok(Some(
+        ah_fs_snapshots_daemon::client::AgentHarborFsInterposeMountHints {
+            socket_path: socket_path.to_string_lossy().into_owned().into_bytes(),
+            runtime_dir: runtime_dir.to_string_lossy().into_owned().into_bytes(),
+        },
+    ))
+}
+
 /// The uid and gid this process names in an `ah-fs-snapshots-daemon` mount
 /// request (`MountAgentHarborFsFuse`, `MountAgentHarborFsInterpose[WithHints]`)
 /// for files rooted at `owner_dir`.
@@ -7258,14 +7381,39 @@ mod runtime {
                 .map(|val| val.to_string_lossy().into_owned().into_bytes())
                 .unwrap_or_default();
 
+            // Name the caller's identity (or, for a root caller, the
+            // workspace owner's), never the daemon's euid: the daemon may run
+            // as root, and it refuses an identity the caller does not hold.
+            let (owner_uid, owner_gid) = super::daemon_mount_identity(repo);
+
             if socket_hint.is_empty() && runtime_hint.is_empty() {
-                // Default to creating the ephemeral runtime dir under
-                // XDG_RUNTIME_DIR (e.g. `/run/user/$UID/...`) rather than
-                // `/tmp`, so the socket is reachable inside Linux sandboxes
-                // that remount `/tmp` as a private tmpfs.  `/run/user/$UID`
-                // is owned by the invoking user and inherited as-is across
-                // mount/PID namespaces created by sandbox-core (it is not
-                // shadowed by the sandbox's tmpfs).
+                // The daemon serves a session only under the identity's
+                // per-user root; ask it where that is
+                // (`super::interpose_session_hints`). The daemon makes the
+                // runtime directory and removes it with the session.
+                match super::interpose_session_hints(&client, owner_uid, owner_gid) {
+                    Ok(Some(hints)) => {
+                        socket_hint = hints.socket_path;
+                        runtime_hint = hints.runtime_dir;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        return Err(anyhow!(
+                            "failed to launch AgentHarborFS interpose daemon via supervisor: {err}"
+                        ));
+                    }
+                }
+            }
+
+            if socket_hint.is_empty() && runtime_hint.is_empty() {
+                // A daemon that predates path containment: create the
+                // ephemeral runtime dir under XDG_RUNTIME_DIR (e.g.
+                // `/run/user/$UID/...`) rather than `/tmp`, so the socket is
+                // reachable inside Linux sandboxes that remount `/tmp` as a
+                // private tmpfs.  `/run/user/$UID` is owned by the invoking
+                // user and inherited as-is across mount/PID namespaces
+                // created by sandbox-core (it is not shadowed by the
+                // sandbox's tmpfs).
                 let runtime_base: PathBuf = std::env::var_os("XDG_RUNTIME_DIR")
                     .map(PathBuf::from)
                     .filter(|p| p.is_dir())
@@ -7293,10 +7441,6 @@ mod runtime {
                 })
             };
 
-            // Name the caller's identity (or, for a root caller, the
-            // workspace owner's), never the daemon's euid: the daemon may run
-            // as root, and it refuses an identity the caller does not hold.
-            let (owner_uid, owner_gid) = super::daemon_mount_identity(repo);
             let request = AgentHarborFsInterposeMountRequest {
                 repo_root: repo.to_string_lossy().into_owned().into_bytes(),
                 uid: owner_uid,

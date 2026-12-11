@@ -156,6 +156,26 @@ pub enum Request {
     /// [`Response::SuccessWithList`] with a JSON [`ZfsCloneTeardownPlan`].
     /// Appended to preserve every existing selector.
     PrepareZfsCloneTeardownExact((Vec<u8>, ZfsExactResourcePolicy)),
+    /// Name the per-user root of the requested identity: `<base>/<uid>`, the
+    /// daemon-owned directory every mount point, interpose runtime directory
+    /// and interpose socket of that uid must lie strictly beneath
+    /// (`containment`). The daemon authorises the identity against the
+    /// peer's credentials exactly as it does for a mount request (a non-root
+    /// peer may name only its own uid and a gid it holds; a peer without
+    /// credentials is refused), makes the root when missing (daemon-owned,
+    /// 0755) and answers [`Response::SuccessWithPath`]. Clients ask before
+    /// choosing paths; a daemon that predates this selector cannot decode it
+    /// and closes the connection, which tells the client to keep its
+    /// pre-containment paths. Appended to preserve every existing selector.
+    ResolveUserRoot(UserRootRequest),
+}
+
+/// Payload of [`Request::ResolveUserRoot`]: the identity whose per-user root
+/// is asked for, the one the caller will name in its mount requests.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+pub struct UserRootRequest {
+    pub uid: u32,
+    pub gid: u32,
 }
 
 /// What [`Request::PrepareZfsCloneTeardownExact`] did, and what the clone's
@@ -651,6 +671,7 @@ impl Request {
             Self::UnmountZfsExact(..) => "UnmountZfsExact",
             Self::ConfirmZfsAbsentExact(..) => "ConfirmZfsAbsentExact",
             Self::PrepareZfsCloneTeardownExact(..) => "PrepareZfsCloneTeardownExact",
+            Self::ResolveUserRoot(..) => "ResolveUserRoot",
         }
     }
 
@@ -866,6 +887,12 @@ impl Request {
     /// extension, force-unmount live AgentHarborFS mounts, reset fskitd).
     pub fn recover_agentharborfs_wedge() -> Self {
         Self::RecoverAgentHarborFsWedge(RecoverAgentHarborFsWedgeRequest {})
+    }
+
+    /// Create a request for the per-user root of `uid` (see
+    /// [`Request::ResolveUserRoot`]).
+    pub fn resolve_user_root(uid: u32, gid: u32) -> Self {
+        Self::ResolveUserRoot(UserRootRequest { uid, gid })
     }
 }
 
@@ -1223,6 +1250,42 @@ mod tests {
         assert_eq!(
             Request::from_ssz_bytes(&encoded).expect("decode exact absence request"),
             confirm
+        );
+
+        let teardown = Request::prepare_zfs_clone_teardown_exact(
+            "pool/work-clone".to_string(),
+            ZfsExactResourcePolicy {
+                owner: b"ah-local".to_vec(),
+                branch: b"branch".to_vec(),
+                lease_id: b"lease".to_vec(),
+                lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+            },
+        );
+        let encoded = teardown.as_ssz_bytes();
+        assert_eq!(
+            encoded.first().copied(),
+            Some(36),
+            "clone-teardown selector changed; log={}",
+            log.display()
+        );
+        assert_eq!(
+            Request::from_ssz_bytes(&encoded).expect("decode clone teardown request"),
+            teardown
+        );
+
+        // The per-user root query is the newest selector; every client that
+        // falls back for an older daemon relies on it staying last.
+        let user_root = Request::resolve_user_root(1000, 1000);
+        let encoded = user_root.as_ssz_bytes();
+        assert_eq!(
+            encoded.first().copied(),
+            Some(37),
+            "per-user root selector changed; log={}",
+            log.display()
+        );
+        assert_eq!(
+            Request::from_ssz_bytes(&encoded).expect("decode per-user root request"),
+            user_root
         );
     }
 }

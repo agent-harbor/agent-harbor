@@ -164,6 +164,62 @@ mod tests {
         }
     }
 
+    /// `ResolveUserRoot` round-trips, and the daemon refuses it, before
+    /// touching the filesystem, for a peer without credentials and for a
+    /// non-root peer naming another uid.
+    #[test]
+    fn resolve_user_root_roundtrips_and_refuses_unverified_or_foreign_peers() {
+        use crate::server::{ActiveSessions, PeerCred};
+
+        let log_path = write_protocol_test_log(
+            "resolve-user-root-refusals",
+            "verifies ResolveUserRoot SSZ round-trip and its identity refusals\n",
+        );
+        let request = Request::resolve_user_root(4242, 4242);
+        let decoded = Request::from_ssz_bytes(&request.as_ssz_bytes()).unwrap();
+        assert_eq!(request, decoded);
+        assert_eq!(request.kind(), "ResolveUserRoot");
+
+        let state = DaemonState::default();
+        // SAFETY: geteuid and getegid have no preconditions and cannot fail.
+        let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let foreign_uid = if euid == 4242 { 4243 } else { 4242 };
+        for (what, request, peer) in [
+            (
+                "a peer without credentials",
+                Request::resolve_user_root(euid, egid),
+                None,
+            ),
+            (
+                "a non-root peer naming another uid",
+                Request::resolve_user_root(foreign_uid, egid),
+                Some(PeerCred::new(if euid == 0 { 1 } else { euid }, egid)),
+            ),
+        ] {
+            let response = tokio_test::block_on(state.process_request(
+                request,
+                "test-session".to_string(),
+                Vec::new(),
+                ActiveSessions::new(),
+                peer,
+            ));
+            match response {
+                Response::Error(message) => {
+                    let message = String::from_utf8_lossy(&message);
+                    assert!(
+                        message.contains("ResolveUserRoot refused"),
+                        "{what}: unexpected refusal {message}; log={}",
+                        log_path.display()
+                    );
+                }
+                other => panic!(
+                    "{what}: ResolveUserRoot must be refused, got {other:?}; log={}",
+                    log_path.display()
+                ),
+            }
+        }
+    }
+
     #[test]
     fn test_ping_response() {
         use crate::server::ActiveSessions;
