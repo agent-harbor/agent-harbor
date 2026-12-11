@@ -1769,6 +1769,10 @@ fn qwen_native_0_23_4() -> RecoveryCapability {
 fn cursor_cli_native() -> RecoveryCapability {
     let software = AgentSoftware::CursorCli;
     let mut entry = base(software, Backend::NativeCli, IdentityKind::LocalSession);
+    // r2 (2026-12-11): the sources no longer cite `ah-cli resume_launch.rs
+    // RESUME_OPTION`, a constant gone since M2 P2, when resume_launch.rs
+    // began rendering this registry's recipe (`Registry::native_resume`).
+    entry.revision = 2;
     entry.state_authority = StateAuthority::Hybrid;
     entry.identity.discovery = DiscoveryMethod::NativeStore {
         location: s("chats/<md5>/<id>/store.db"),
@@ -1793,7 +1797,6 @@ fn cursor_cli_native() -> RecoveryCapability {
     entry.probe = version_probe("cursor-agent");
     entry.sources = vec![
         s("ah-core session_forker.rs agent_restore_support (`cursor-agent --resume <id>`)"),
-        s("ah-cli resume_launch.rs RESUME_OPTION (`--resume <id>`)"),
         s("specs/3rd-Party-Agents/Cursor-CLI.md (`cursor-agent --resume <chatId>`)"),
     ];
     entry
@@ -1805,15 +1808,17 @@ fn cursor_cli_native() -> RecoveryCapability {
 /// by the native-id cell of the native resume history matrix once the mocked
 /// Cursor endpoint serves the conversation state Cursor's protocol carries
 /// (M2 P7, 2026-11-15). r1 (M2 P6) was the same entry, `Unproven` until the
-/// cell passed; a launch that probed 2026.9.28 recorded it, so r1 migrates
-/// to r2 by an explicit pair.
+/// cell passed, and r2 (M2 P7) the same entry with the classification's
+/// stale `resume_launch.rs` source, removed on 2026-12-11 (r3). A launch
+/// that probed 2026.9.28 recorded r1 or r2, so each migrates to r3 by an
+/// explicit pair of its own.
 fn cursor_cli_native_2026_9_28() -> RecoveryCapability {
     let mut entry = native_id_version_entry(
         cursor_cli_native(),
         "2026.9.28",
         supported_by_native_resume_history_matrix(),
     );
-    entry.revision = 2;
+    entry.revision = 3;
     entry
 }
 

@@ -106,15 +106,17 @@ const GROK_R1_TO_R3: &str = "Between r1 and r3 the Grok Build entry changed in i
      materialization, `--resume <id>` recipe, wake behavior and completion predicate are \
      identical, so a session recorded under r1 recovers exactly as under r3.";
 
-/// What M2 P7 changed in the Cursor CLI 2026.9.28 entry (r1 → r2): the
-/// disposition only.
-const CURSOR_PROMOTED: &str = "M2 P7 changed only the disposition of the Cursor CLI \
-     2026.9.28 entry, Unproven to Supported by the native-id cell of the native resume history \
-     matrix (the mocked Cursor endpoint now serves the conversation state Cursor's protocol \
-     carries). The disposition decides what admission promises (SS-7), not how a recorded \
-     session resumes; the identity, the `--resume <id>` recipe and every other field recovery \
-     reads are identical. M2 P6 builds recorded r1 for a launch that probed 2026.9.28, because \
-     admission records the selected entry whatever its disposition.";
+/// Cursor CLI 2026.9.28 r1 → r3: M2 P7 and the removal of the stale
+/// `resume_launch.rs` source (2026-12-11).
+const CURSOR_R1_TO_R3: &str = "Between r1 and r3 the Cursor CLI 2026.9.28 entry changed in \
+     declarations only. M2 P7 changed its disposition, Unproven to Supported by the native-id \
+     cell of the native resume history matrix (the mocked Cursor endpoint now serves the \
+     conversation state Cursor's protocol carries), which decides what admission promises \
+     (SS-7), not how a recorded session resumes; and on 2026-12-11 its sources dropped \"ah-cli \
+     resume_launch.rs RESUME_OPTION (`--resume <id>`)\", a constant gone since M2 P2, which \
+     recovery does not read. The identity, the `--resume <id>` recipe and every other field \
+     recovery reads are identical. M2 P6 builds recorded r1 for a launch that probed 2026.9.28, \
+     because admission records the selected entry whatever its disposition.";
 
 /// What the removal of the stale `resume_launch.rs` source (2026-12-11)
 /// changed in each entry it bumped: the sources only.
@@ -146,7 +148,8 @@ const RESUME_OPTION_SOURCE_REMOVED: &str = "The entry no longer lists \"ah-cli \
 ///
 /// The removal of the stale `resume_launch.rs` source (2026-12-11) bumped
 /// each entry that cited it. The Copilot CLI 1.0.40 entry's r1 was recorded
-/// from M2 P6 (1c320ce1b7) up to that removal, which made it r2.
+/// from M2 P6 (1c320ce1b7) up to that removal, which made it r2, and the
+/// Cursor CLI 2026.9.28 entry's r2 from M2 P7 up to it, which made it r3.
 ///
 /// A pair is listed only when the two revisions agree on every field a
 /// resume reads (the resume argv, identity discovery, state authority,
@@ -197,8 +200,13 @@ pub const COMPATIBLE_MIGRATIONS: &[CompatibleMigration<'static>] = &[
     },
     CompatibleMigration {
         from: "cursor-cli/native_cli@2026.9.28..=2026.9.28#r1+sha256:640160d8b62108b295030dc669770e82a6246e1d7dca27d40974cec2319e1b20",
-        to: "cursor-cli/native_cli@2026.9.28..=2026.9.28#r2+sha256:d7346645a700e806232f6e344a9323819d8f4c2b730fec354b7612b2ac505b31",
-        justification: CURSOR_PROMOTED,
+        to: "cursor-cli/native_cli@2026.9.28..=2026.9.28#r3+sha256:e9e5f3a5f1fec14a23340bc38737a8b8b21a792221235f5f67f008e5fc3996e1",
+        justification: CURSOR_R1_TO_R3,
+    },
+    CompatibleMigration {
+        from: "cursor-cli/native_cli@2026.9.28..=2026.9.28#r2+sha256:d7346645a700e806232f6e344a9323819d8f4c2b730fec354b7612b2ac505b31",
+        to: "cursor-cli/native_cli@2026.9.28..=2026.9.28#r3+sha256:e9e5f3a5f1fec14a23340bc38737a8b8b21a792221235f5f67f008e5fc3996e1",
+        justification: RESUME_OPTION_SOURCE_REMOVED,
     },
     CompatibleMigration {
         from: "opencode/native_cli@1.19.4..=1.19.4#r1+sha256:cdf340094be136455169b03973d93d10da65e7cc4c9a297234935da651152894",

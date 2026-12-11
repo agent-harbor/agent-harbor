@@ -154,7 +154,7 @@
   },
   "key": "cursor-cli/native_cli@undeclared",
   "program": "cursor-agent",
-  "revision_id": "cursor-cli/native_cli@undeclared#r1+sha256:3c879ea01d6b2b2b5c0ace5ac1e83b47536ac96f30bc73fae71935c2ff6f5660",
+  "revision_id": "cursor-cli/native_cli@undeclared#r2+sha256:05bfeae6dcb23bcbcec8c6c3fa0f4d5d9f5e3c8c8cca4ff065e12a31d268817c",
   "version_boundaries": {
     "any": {
       "refused": {

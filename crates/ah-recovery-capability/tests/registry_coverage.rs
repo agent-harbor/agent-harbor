@@ -1111,6 +1111,10 @@ const GROK_R2: &str = "grok/native_cli@1.0.70..=1.0.70#r2+sha256:2bf64c67f69968c
 /// promoted the entry (r2).
 const CURSOR_R1: &str = "cursor-cli/native_cli@2026.9.28..=2026.9.28#r1+sha256:640160d8b62108b295030dc669770e82a6246e1d7dca27d40974cec2319e1b20";
 
+/// The Cursor CLI 2026.9.28 revision builds recorded from M2 P7 until the
+/// removal of its stale resume_launch.rs source made it r3.
+const CURSOR_R2: &str = "cursor-cli/native_cli@2026.9.28..=2026.9.28#r2+sha256:d7346645a700e806232f6e344a9323819d8f4c2b730fec354b7612b2ac505b31";
+
 /// The disposition Cursor CLI 2026.9.28 r1 declared.
 const CURSOR_R1_UNPROVEN: &str = "the native-id cell of \
      test_session_supervision_native_resume_history_matrix has not passed on this version";
@@ -1164,8 +1168,8 @@ fn rebuilt_revision(
 }
 
 /// SS-8: every revision production builds recorded for Claude Code (r1, r2,
-/// r3), Qwen Code (r1, r2), Grok Build (r1, r2), Cursor CLI 2026.9.28 (r1)
-/// and Copilot CLI 1.0.40 (r1) recovers under the entry's current revision
+/// r3), Qwen Code (r1, r2), Grok Build (r1, r2), Cursor CLI 2026.9.28 (r1,
+/// r2) and Copilot CLI 1.0.40 (r1) recovers under the entry's current revision
 /// through its own explicit pair, because the revisions differ from the
 /// current one in declarations only (operator rule, 2026-11-14: a pair is
 /// listed when the resume argv, identity discovery, state authority and
@@ -1177,8 +1181,8 @@ fn rebuilt_revision(
 /// sub-agent report of NI-M5; Qwen Code: the Blocked disposition, sources
 /// and compaction reason of M2 P5, the bare mode of M2 P3; Grok Build: the
 /// structured_context mode of M2 P7, the bare mode of M2 P3; Cursor CLI: the
-/// Unproven disposition of M2 P7; Copilot CLI: the stale resume_launch.rs
-/// source removed on 2026-12-11) reproduces each
+/// stale resume_launch.rs source removed on 2026-12-11, the Unproven
+/// disposition of M2 P7; Copilot CLI: that source) reproduces each
 /// recorded digest from the current entry, so every resume-relevant field is
 /// byte-for-byte the recorded one. A resume-relevant change (the resume
 /// recipe, the identity format) on top refuses every old revision, and pairs
@@ -1216,13 +1220,13 @@ fn test_session_supervision_recorded_revisions_migrate_to_current() {
     let r4 = claude.revision_id();
     let qwen_r3 = qwen.revision_id();
     let grok_r3 = grok.revision_id();
-    let cursor_r2 = cursor.revision_id();
+    let cursor_r3 = cursor.revision_id();
     let copilot_r2 = copilot.revision_id();
     log.line(format!(
-        "grok current={grok_r3}\ncursor current={cursor_r2}"
+        "grok current={grok_r3}\ncursor current={cursor_r3}"
     ));
-    if grok.revision != 3 || cursor.revision != 2 {
-        fail(format!("grok is {grok_r3}, cursor is {cursor_r2}"));
+    if grok.revision != 3 || cursor.revision != 3 {
+        fail(format!("grok is {grok_r3}, cursor is {cursor_r3}"));
     }
     log.line(format!("copilot current={copilot_r2}"));
     if copilot.revision != 2 {
@@ -1301,8 +1305,15 @@ fn test_session_supervision_recorded_revisions_migrate_to_current() {
             }),
         ),
         (
+            CURSOR_R2,
+            rebuilt_revision(cursor, 2, |value| revert_resume_option(value, 1)),
+        ),
+        (
             CURSOR_R1,
-            rebuilt_revision(cursor, 1, |value| revert_p7_cursor(value)),
+            rebuilt_revision(cursor, 1, |value| {
+                revert_resume_option(value, 1);
+                revert_p7_cursor(value);
+            }),
         ),
         (
             CLAUDE_R3,
@@ -1418,7 +1429,13 @@ fn test_session_supervision_recorded_revisions_migrate_to_current() {
             AgentSoftware::CursorCli,
             CURSOR_R1,
             "2026.9.28",
-            cursor_r2.as_str(),
+            cursor_r3.as_str(),
+        ),
+        (
+            AgentSoftware::CursorCli,
+            CURSOR_R2,
+            "2026.9.28",
+            cursor_r3.as_str(),
         ),
         (
             AgentSoftware::Copilot,
@@ -1444,7 +1461,8 @@ fn test_session_supervision_recorded_revisions_migrate_to_current() {
     for (from, to) in [
         (GROK_R1, grok_r3.as_str()),
         (GROK_R2, grok_r3.as_str()),
-        (CURSOR_R1, cursor_r2.as_str()),
+        (CURSOR_R1, cursor_r3.as_str()),
+        (CURSOR_R2, cursor_r3.as_str()),
         (COPILOT_R1, copilot_r2.as_str()),
         (CLAUDE_R1, r4.as_str()),
         (CLAUDE_R2, r4.as_str()),
@@ -1524,7 +1542,7 @@ fn test_session_supervision_recorded_revisions_migrate_to_current() {
             (
                 AgentSoftware::CursorCli,
                 cursor,
-                vec![CURSOR_R1, cursor_r2.as_str()],
+                vec![CURSOR_R1, CURSOR_R2, cursor_r3.as_str()],
                 "2026.9.28",
             ),
             (
