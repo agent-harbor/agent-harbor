@@ -1,0 +1,50 @@
+#+TITLE: The LLM view redesign (LTV-AREQ1-10) is marked "☐ Proposed" though it is what ships, and the superseded WebUI page section is still the only non-proposed WebUI text
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/LLM-Traffic-Visualizer.md= (§ WebUI page, § WebUI redesign: the LLM view), =webui/app/src/components/llm-traffic/=
+  :severity: low
+  :classification: CONTRADICTS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  The WebUI implements the redesign's normative numbers and keys:
+  =STACK_BELOW_PX = 900= (webui/app/src/components/llm-traffic/LlmTrafficView.tsx:61@455b516656),
+  =VIRTUALIZE_FROM = 200= (TrafficTable.tsx:55), the 200 KB line viewer, 5 MB
+  download, 2 KB string clamp and 100-item pages (BodyViewer.tsx:22-28), the
+  =#= / =@= / =!= filter sigils (llm-traffic-table.ts:566) and the key table
+  (traffic-keys.ts). Users see this view. No milestone file tracks it:
+  =rg -l 'LTV-' milestones= finds nothing.
+
+* Expected
+
+  specs/LLM-Traffic-Visualizer.md:390@0abed1535a marks the redesign "☐
+  Proposed (operator, 2026-11-19)". The older § WebUI page (:341-386: five tabs
+  including Terminal, selects and checkboxes, a header link) is still the only
+  WebUI text not marked proposed, and it describes a page that no longer
+  exists. The redesign should be marked implemented (with a milestone or a
+  status note), and § WebUI page marked as superseded.
+
+* Evidence
+
+  Spec reading at 0abed1535a, unchanged at 455b516656 (re-checked at 455b516656; code read,
+  not run), compared with the
+  WebUI constants above. The visual details (colours, badges, tints) were not
+  checked.
+
+* Related
+
+  [[file:2026-12-10-view-25-asks-for-gui-and-tui-buttons-in-the-llm-detail-header-that-ltv-areq4-removed.org]],
+  [[file:2026-12-10-the-specs-still-describe-an-llm-traffic-header-link-where-the-task-page-has-an-llm-centre-view-tab.org]].
+
+* Confirmation
+
+  Not yet confirmed. By reading: the cited lines at 0abed1535a show the redesign marked "☐
+  Proposed" at :390 while the WebUI ships its constants and keys, and § WebUI page (:341-386)
+  still describing the old page as the only non-proposed WebUI text; expected: the redesign
+  marked implemented and § WebUI page marked superseded. No program check applies beyond
+  comparing the constants quoted above with the spec's numbers.

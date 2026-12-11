@@ -1,0 +1,45 @@
+#+TITLE: ChatGPT, Claude and Grok login surfaces default to the Electron host where the spec requires a real system Chromium for every provider
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/use_cmd/desktop/login_session_cmd.rs= (=LoginService::login_browser=, =LoginBrowserChoice=)
+  :severity: medium
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =LoginService::login_browser= (login_session_cmd.rs:102-109@0abed1535a) maps Gemini
+  to =RealChromium= and =Chatgpt|Claude|Grok= to =EmbeddedAutomation=. The default
+  =--browser auto= follows it, and =--browser embedded= forces Electron; the help text
+  (:245-251) documents "others → embedded Electron" and stdout says "An interactive
+  login window will open in the Electron host". Only the server's opt-in
+  auto-provision passes =real-chromium= (handlers/login.rs:470-484).
+
+* Expected
+
+  specs/Interactive-Login-Requests.md:254-264: every interactive login surface, for
+  every provider, runs a real, non-Electron Chromium; Electron is never the login
+  host; the engine is not a per-provider choice. Guarantee 5 (:447-451).
+
+* Evidence
+
+  Code reading at 0abed1535a, re-checked at 455b516656, unchanged (code read, not run). The descriptor
+  test =test_login_surface_engine_is_real_chromium_for_all_providers= checks the
+  =LoginSurface= descriptor, not what is launched.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a unit test beside
+  crates/ah-cli/src/use_cmd/desktop/login_session_cmd.rs that asserts
+  =LoginBrowserChoice::Auto.resolve(s) == RealChromium= for every =LoginService= (Gemini,
+  ChatGPT, Claude, Grok), and that no flag (=--browser embedded= included) selects Electron
+  for a login. It fails today for =Chatgpt=, =Claude= and =Grok=, which resolve to
+  =EmbeddedAutomation=. Control: the same assertion for Gemini passes today.
