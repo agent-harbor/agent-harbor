@@ -786,4 +786,62 @@ mod tests {
         store.store_bundle(&create_test_bundle()).expect("store");
         assert_eq!(store.list_bundle_ids().expect("list").len(), 1);
     }
+
+    /// A store whose directory was never created holds no bundles: loading
+    /// one reports the same "Bundle not found" error, naming the ID, as a
+    /// store that exists but lacks the bundle, not the bare error of reading
+    /// a missing directory.
+    #[test]
+    fn test_artifact_load_from_a_store_that_was_never_created() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let store = ArtifactStore::new(temp_dir.path().join("never-created"));
+
+        let err = match store.load_bundle("some-id") {
+            Err(e) => e,
+            Ok(_) => panic!("a store with no directory has no bundles"),
+        };
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(err.to_string(), "Bundle not found: some-id");
+    }
+
+    /// A store directory that does not exist yet is simply empty, but one
+    /// that cannot be read is an error: listing must not pass off an
+    /// unreadable store as a store with no bundles.
+    #[test]
+    fn test_artifact_list_tells_a_missing_store_from_an_unreadable_one() {
+        let temp_dir = TempDir::new().expect("temp dir");
+
+        let missing = ArtifactStore::new(temp_dir.path().join("never-created"));
+        assert!(missing.list_bundle_ids().expect("a missing store is empty").is_empty());
+
+        let a_file = temp_dir.path().join("a-file");
+        fs::write(&a_file, "not a store").expect("write");
+        let unreadable = ArtifactStore::new(a_file);
+        assert!(
+            unreadable.list_bundle_ids().is_err(),
+            "a store path that is a file cannot be listed"
+        );
+    }
+
+    /// Deleting validates the ID the way loading does: an ID holding a path
+    /// separator or a parent-directory component is refused as invalid
+    /// input before the store is searched.
+    #[test]
+    fn test_artifact_delete_rejects_ids_that_loading_rejects() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let store = ArtifactStore::new(temp_dir.path().to_path_buf());
+
+        for id in [
+            "../etc/passwd",
+            "..\\windows\\system32",
+            "foo/../bar",
+            "foo/bar",
+        ] {
+            let err = match store.delete_bundle(id) {
+                Err(e) => e,
+                Ok(()) => panic!("deleted a bundle with the ID {id:?}"),
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "for the ID {id:?}");
+        }
+    }
 }

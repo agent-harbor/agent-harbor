@@ -670,4 +670,31 @@ mod tests {
         let summary = degraded.summary();
         assert!(summary.contains("degraded"));
     }
+
+    /// The marker between head and tail counts exactly the lines left out,
+    /// whatever the sizes of the head and the tail.
+    #[test]
+    fn test_output_sample_all_lines_counts_the_omitted_lines() {
+        let sample = OutputSample::new(
+            vec![
+                "head 1".to_string(),
+                "head 2".to_string(),
+                "head 3".to_string(),
+            ],
+            vec!["tail 1".to_string()],
+            10,
+            100,
+        );
+
+        assert_eq!(
+            sample.all_lines(),
+            [
+                "head 1",
+                "head 2",
+                "head 3",
+                "[... 6 lines omitted ...]",
+                "tail 1"
+            ]
+        );
+    }
 }
