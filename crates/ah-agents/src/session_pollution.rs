@@ -514,6 +514,25 @@ mod tests {
         }
     }
 
+    /// A branch's view of another drive is `<branch-id>@<letter>`, the
+    /// suffix exactly one ASCII letter
+    /// (`agentharborfs_core::config::parse_other_drive_view_name`). A
+    /// `branches` entry whose suffix is a digit, punctuation or a non-ASCII
+    /// letter is no AgentHarborFS branch directory, so a session started
+    /// there may be the operator's own and is not test pollution.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_branch_view_suffix_that_is_no_drive_letter_is_not_a_test_branch() {
+        for cwd in [
+            "T:\\branches\\0123456789abcdef@1\\repo",
+            "T:\\branches\\0123456789abcdef@_\\repo",
+            "T:\\branches\\0123456789abcdef@\u{e9}\\repo",
+        ] {
+            let facts = facts_for(&[json!({"cwd": cwd})]);
+            assert_eq!(roots().classify(&facts), None, "{cwd}");
+        }
+    }
+
     /// `AH_WIN_TEST_DRIVE` moves the test drive; the spellings the setup
     /// script accepts all name it, the default drive stays a test drive, and
     /// a value that is no drive letter adds nothing.
