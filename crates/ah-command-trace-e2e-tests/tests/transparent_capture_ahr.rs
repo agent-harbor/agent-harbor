@@ -539,6 +539,14 @@ const STAND_IN_CLAUDE: StandInAgent = StandInAgent {
     endpoint_env: &["ANTHROPIC_BASE_URL"],
 };
 
+const STAND_IN_CODEX: StandInAgent = StandInAgent {
+    launcher: "codex",
+    binary_env: "AH_CODEX_BINARY",
+    fake_env: &[("OPENAI_API_KEY", "test-key-not-a-real-credential")],
+    has_session_watcher: true,
+    endpoint_env: &["OPENAI_BASE_URL", "OPENAI_API_BASE", "CODEX_API_BASE"],
+};
+
 const STAND_IN_AMP: StandInAgent = StandInAgent {
     launcher: "amp",
     binary_env: "AH_AMP_BINARY",
@@ -603,6 +611,10 @@ enum StandInTraffic<'a> {
     // which is `#[cfg(target_os = "linux")]` because the local sandbox is.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     InSandbox(InSandboxBackend<'a>),
+    /// One inference request to `<OPENAI_BASE_URL>/responses`, through the
+    /// environment proxy as Codex sends it, with this `proxied_http_client`
+    /// ([`write_proxied_codex_stand_in`]).
+    ProxiedCodex(&'a Path),
 }
 
 /// The inference backend a sandboxed stand-in runs on its own loopback: the
@@ -692,6 +704,9 @@ async fn run_recorded_launch(
         }
         StandInTraffic::InSandbox(backend) => {
             write_in_sandbox_request_stand_in(&temp.path().join("sender"), &stand_in, &backend)
+        }
+        StandInTraffic::ProxiedCodex(client) => {
+            write_proxied_codex_stand_in(&temp.path().join("sender"), &stand_in, client)
         }
         StandInTraffic::None => stand_in,
     };
@@ -1292,6 +1307,106 @@ async fn own_endpoint_capture_forwards_to_the_named_endpoint() {
     }
 }
 
+/// HL24 for an agent redirected at the network (`specs/LLM-Request-Capture.md`
+/// § "When capture runs", second bullet: "the launch's route covers the
+/// endpoint's host and port, with the endpoint as the upstream … A plain-HTTP
+/// endpoint, such as a local backend, is proxied the same way"): a Codex
+/// launch whose `OPENAI_BASE_URL` names a plain-HTTP endpoint on loopback,
+/// with no capture variable set, sends its inference request through the
+/// capture proxy's environment proxy (the loopback bypass no longer covers
+/// the endpoint); the request reaches the endpoint and is recorded as one
+/// token-bearing `LlmRequest`. The same launch with `AH_REQUEST_CAPTURE=0`
+/// reaches the endpoint directly and records none (the control).
+#[cfg(unix)]
+#[tokio::test]
+async fn own_plain_http_endpoint_of_a_network_agent_is_captured() {
+    let ah = ah_path();
+    let proxy = llm_api_proxy_path();
+    let shim = ah_command_trace_e2e_tests::find_shim_path();
+    let client = https_origin_client_path().with_file_name("proxied_http_client");
+    let case = TRANSPARENT_AHR_CASES
+        .iter()
+        .find(|case| case.agent == "codex")
+        .copied()
+        .expect("the codex capture case");
+
+    for captured in [true, false] {
+        let (endpoint, mut heads, endpoint_task) =
+            start_plain_http_endpoint(case.response_body).await;
+        let mut env: Vec<(&str, std::ffi::OsString)> = vec![
+            ("AH_LLM_API_PROXY_BIN", proxy.clone().into_os_string()),
+            ("AH_CMDTRACE_SHIM_PATH", shim.clone().into_os_string()),
+            ("OPENAI_BASE_URL", format!("http://{endpoint}/v1").into()),
+            // Hermetic: the production routes' origins are not resolved.
+            ("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:9".into()),
+        ];
+        if !captured {
+            env.push(("AH_REQUEST_CAPTURE", "0".into()));
+        }
+        let label = if captured {
+            "own-plain-endpoint"
+        } else {
+            "own-plain-endpoint-control"
+        };
+        let launch = run_recorded_launch(
+            &ah,
+            &STAND_IN_CODEX,
+            label,
+            &env,
+            // An inherited proxy would carry the control's request elsewhere.
+            &[
+                "LLM_API_PROXY",
+                "HTTP_PROXY",
+                "http_proxy",
+                "HTTPS_PROXY",
+                "https_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+                "NO_PROXY",
+                "no_proxy",
+            ],
+            StandInTraffic::ProxiedCodex(&client),
+            false,
+        )
+        .await;
+        let context = format!("captured={captured}; log={}", launch.log_path.display());
+
+        let head = timeout(Duration::from_secs(10), heads.recv())
+            .await
+            .unwrap_or_else(|_| panic!("the endpoint received no request; {context}"))
+            .expect("endpoint channel");
+        assert!(
+            head.starts_with("POST /v1/responses HTTP/1.1"),
+            "the inference request reached the launch's own endpoint: {head}; {context}"
+        );
+        endpoint_task.abort();
+
+        let llm_events = llm_request_events(&launch.events);
+        if captured {
+            assert_eq!(
+                monitoring_capabilities(&launch.events)["llm_request_capture"],
+                true,
+                "an own-endpoint launch is captured by default; {context}"
+            );
+            assert_eq!(
+                llm_events.len(),
+                1,
+                "one LlmRequest, the inference; {context}"
+            );
+            let usage = llm_events[0]
+                .usage
+                .as_ref()
+                .unwrap_or_else(|| panic!("the LlmRequest carries no token usage; {context}"));
+            assert_token_usage(case, usage);
+        } else {
+            assert!(
+                llm_events.is_empty(),
+                "capture off records nothing; {context}"
+            );
+        }
+    }
+}
+
 /// A **sandboxed** launch's captured requests reach the recorder
 /// (`specs/LLM-Request-Capture.md` § "The notification sink").
 ///
@@ -1424,6 +1539,92 @@ exec {sender} "$addr" 127.0.0.1 "${{AH_RAW_TLS_MITM_CA_CERT:?no MITM CA}}" /agen
 #[cfg(not(unix))]
 fn write_request_sending_stand_in(_dir: &Path, fake: &Path, _sender: &Path) -> PathBuf {
     fake.to_path_buf()
+}
+
+/// Write a Codex stand-in at `dir/codex` that runs `fake` with its
+/// arguments, and then, for a launch given `OPENAI_BASE_URL`, POSTs one
+/// request to `<OPENAI_BASE_URL>/responses` with `client`, which goes through
+/// whatever environment proxy the launch was given, as Codex's own client
+/// does.
+#[cfg(unix)]
+fn write_proxied_codex_stand_in(dir: &Path, fake: &Path, client: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    std::fs::create_dir_all(dir).expect("create sender stand-in dir");
+    let quote = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
+    let script = format!(
+        r#"#!/bin/sh
+{fake} "$@" || exit $?
+case " $* " in *" --version "*|*" -v "*) exit 0 ;; esac
+[ -n "${{OPENAI_BASE_URL:-}}" ] || exit 0
+exec {client} "${{OPENAI_BASE_URL%/}}/responses"
+"#,
+        fake = quote(fake),
+        client = quote(client),
+    );
+    let path = dir.join("codex");
+    std::fs::write(&path, script).expect("write sender stand-in");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        .expect("make sender stand-in executable");
+    path
+}
+
+#[cfg(not(unix))]
+fn write_proxied_codex_stand_in(_dir: &Path, fake: &Path, _client: &Path) -> PathBuf {
+    fake.to_path_buf()
+}
+
+/// A plain-HTTP endpoint on loopback that answers each request with `body`
+/// and reports each request's head on the returned channel.
+async fn start_plain_http_endpoint(
+    body: &'static str,
+) -> (SocketAddr, mpsc::UnboundedReceiver<String>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind plain endpoint");
+    let addr = listener.local_addr().expect("plain endpoint address");
+    let (heads, received) = mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let heads = heads.clone();
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                // The head, then as much body as it announces.
+                let complete = loop {
+                    let Ok(read) = stream.read(&mut chunk).await else {
+                        return;
+                    };
+                    if read == 0 {
+                        return;
+                    }
+                    seen.extend_from_slice(&chunk[..read]);
+                    let text = String::from_utf8_lossy(&seen).to_string();
+                    let Some(end) = text.find("\r\n\r\n") else {
+                        continue;
+                    };
+                    let length = text[..end]
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    if seen.len() >= end + 4 + length {
+                        break text[..end].to_string();
+                    }
+                };
+                let _ = heads.send(complete);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (addr, received, task)
 }
 
 /// Write a Claude stand-in at `dir/claude` that runs `fake` with its
