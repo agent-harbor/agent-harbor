@@ -701,7 +701,11 @@ nothing can tell. A device that lost its marker and holds no format-2 object of
 the vault that opens cannot tell the vault from one never migrated, and that
 confirmation is then the only check. The step is idempotent: an object already
 in format 2 is left byte-for-byte unchanged, and each ordinary open checks it,
-so a resumed step re-seals only what is still in format 1.
+so a resumed step re-seals only what is still in format 1. The step writes the
+ledger once, after the files, so an interrupted run can leave an object
+re-sealed and its write unrecorded: a file bound above the ledger's version for
+the object. A resumed step records that write as the run would have, and leaves
+the file as it is, so the next pass pushes the object.
 
 **Adopting a format-1 object.** A format-1 object stays refused by every
 device that has migrated the vault, or fails closed: an object that only the

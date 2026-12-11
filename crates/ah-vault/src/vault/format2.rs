@@ -622,6 +622,23 @@ impl Vault {
                 },
             );
             match migrated {
+                // An object a run interrupted after its re-seal and before its
+                // ledger write: the file is bound above the ledger's version.
+                // Record that write now, as the run would have, so the next
+                // pass pushes it; the file stays as it is.
+                Ok(Migration::Current)
+                    if in_ledger
+                        && object.bound_version.is_some_and(|bound| {
+                            state.get(&id).is_some_and(|entry| bound > entry.version)
+                        }) =>
+                {
+                    let bound = object.bound_version.unwrap_or(version);
+                    state.record_write(&id);
+                    if let Some(entry) = state.objects.get_mut(&id) {
+                        entry.version = bound;
+                    }
+                    report.resealed.push(id);
+                }
                 Ok(Migration::Current) => report.current.push(id),
                 Ok(Migration::Resealed(envelope)) => {
                     let resealed = SealedObject {
@@ -923,5 +940,75 @@ mod tests {
         assert!(payload_names_object("acct_w_next", unknown));
         assert!(!payload_names_object("acct_x_next", unknown));
         assert!(payload_names_object("svc_figma_figma", b"not json"));
+    }
+
+    /// **An interrupted step resumes its ledger writes.** A run that re-sealed
+    /// an object and stopped before the ledger recorded the write leaves the
+    /// running marker, the file in format 2 bound at the ledger's version + 1,
+    /// and the ledger as it was. Resumed, the step records that write (the
+    /// file stays), so the next pass pushes the object as the run would have;
+    /// before, the object counted as current and was never pushed.
+    #[test]
+    fn a_resumed_step_records_the_writes_an_interrupted_run_left() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut vault = Vault::open(dir.path().join("credentials"));
+        vault.create("passphrase").expect("create the vault");
+        vault.unlock("passphrase").expect("unlock the vault");
+        let id = crate::object::object_id("work", "claude");
+        vault.seal_personal_with_id(&id, br#"{"token":"work-1"}"#).expect("seal");
+        vault.set_object_version(&id, 4).expect("acknowledged at 4");
+        let ledger_before = fs::read(vault.paths.sync_state_file()).expect("the ledger");
+
+        let first = vault.migrate_to_format_2().expect("the step");
+        assert_eq!(first.resealed, vec![id.clone()]);
+        let resealed = vault.read_sealed_object(&id).expect("read").expect("held");
+        assert_eq!(resealed.bound_version, Some(5));
+
+        // The interruption: the ledger as it was, and the running marker.
+        write_private(&vault.paths.sync_state_file(), &ledger_before).expect("the old ledger");
+        let umk = vault.unlocked().expect("unlocked").umk.clone();
+        let vault_id = vault.object_vault_id().expect("vault id");
+        vault
+            .write_format_marker(
+                &umk,
+                &vault_id,
+                MigrationStep::Running,
+                MarkerVerdict::Migrating,
+            )
+            .expect("the running marker");
+        assert_eq!(
+            vault.object_format_verdict().expect("verdict"),
+            MarkerVerdict::Migrating
+        );
+        let entry = vault.read_sync_state().expect("ledger").get(&id).cloned().expect("entry");
+        assert_eq!((entry.version, entry.synced_version), (4, Some(4)));
+
+        let resumed = vault.migrate_to_format_2().expect("the resumed step");
+        assert_eq!(resumed.resealed, vec![id.clone()], "{resumed:?}");
+        assert!(resumed.current.is_empty(), "{resumed:?}");
+        let entry = vault.read_sync_state().expect("ledger").get(&id).cloned().expect("entry");
+        assert_eq!((entry.version, entry.synced_version), (5, Some(4)));
+        assert!(entry.changed_since_sync(), "the next pass pushes it");
+        let at_rest = vault.read_sealed_object(&id).expect("read").expect("held");
+        assert_eq!(
+            (
+                at_rest.bound_version,
+                &at_rest.wrapped_dek,
+                &at_rest.sealed_secret
+            ),
+            (
+                resealed.bound_version,
+                &resealed.wrapped_dek,
+                &resealed.sealed_secret
+            ),
+            "the file stays as the interrupted run left it"
+        );
+        assert_eq!(
+            vault.object_format_verdict().expect("verdict"),
+            MarkerVerdict::Migrated
+        );
+
+        // Resumed once more on a completed vault, it refuses to run.
+        assert!(vault.migrate_to_format_2().is_err());
     }
 }
