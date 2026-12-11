@@ -19,15 +19,96 @@
 //! between `fork` and `exec`
 //! ([`crate::launch_secrets::attach_descriptor`]), and nowhere else.
 //!
-//! Every pipe this crate makes, and every descriptor it receives, goes
-//! through here, so the one place that cannot be atomic is this module.
-//! Apple's platforms have neither call (no `pipe2`, no `MSG_CMSG_CLOEXEC`,
-//! no `SOCK_CLOEXEC`), so there the flag is set right after the descriptor is
-//! made: the window is as short as the platform allows, and still open (the
-//! Rust standard library's own pipes and socket pairs have the same window on
-//! those platforms).
+//! The pipes this crate makes on every platform, and the descriptors it
+//! receives, go through here (Linux-only code calls `pipe2(O_CLOEXEC)`
+//! itself). Apple's platforms have neither call (no `pipe2`, no
+//! `MSG_CMSG_CLOEXEC`, no `SOCK_CLOEXEC`). There [`pipe`] and
+//! [`after_receive`] set the flag right after the descriptor is made, which
+//! leaves the window as short as those calls allow, and still open (the Rust
+//! standard library's own pipes and socket pairs have the same window there).
+//! The pipe that carries the launch's secrets has no window there either:
+//! [`secret_pipe`] makes it with [`fifo_pipe`], whose ends `open` creates
+//! close-on-exec, which it does atomically on every platform.
 
-pub(crate) use platform::{RECVMSG_FLAGS, after_receive, pipe};
+pub(crate) use platform::{RECVMSG_FLAGS, after_receive, pipe, secret_pipe};
+
+use std::io;
+use std::os::fd::{AsRawFd as _, BorrowedFd};
+
+/// Set or clear `O_NONBLOCK` on `fd`, leaving its other status flags as they
+/// are.
+pub(crate) fn set_nonblocking(fd: BorrowedFd<'_>, on: bool) -> io::Result<()> {
+    // SAFETY: a borrowed, so open, descriptor and a valid command.
+    let status = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    if status < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let wanted = if on {
+        status | libc::O_NONBLOCK
+    } else {
+        status & !libc::O_NONBLOCK
+    };
+    // SAFETY: as above.
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, wanted) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// A pipe, `(read, write)`, with no moment at which either end is
+/// inheritable, made without `pipe2`: a FIFO in a fresh directory only this
+/// user can enter, each end opened with `O_CLOEXEC` (which `open` sets as it
+/// makes the descriptor, on every platform:
+/// <https://pubs.opengroup.org/onlinepubs/9799919799/functions/open.html>),
+/// and its name removed before this returns. Both ends block, as a pipe's do.
+///
+/// [`secret_pipe`] uses it where there is no `pipe2`. It is compiled for tests
+/// everywhere, so that Linux runs this same code, and races it.
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "illumos"
+    ))
+))]
+pub(crate) fn fifo_pipe() -> io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    use std::os::fd::{AsFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::Builder::new().prefix("ahfifo").tempdir()?;
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
+    let path = directory.path().join("fifo");
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: a NUL-terminated path.
+    if unsafe { libc::mkfifo(name.as_ptr(), 0o600) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let open = |flags: libc::c_int| -> io::Result<OwnedFd> {
+        // SAFETY: a NUL-terminated path, and no `O_CREAT`, so no mode.
+        let fd = unsafe { libc::open(name.as_ptr(), flags | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `open` succeeded, so it is an open descriptor nothing else
+        // owns.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    };
+    // The read end first, without waiting for a writer; then the write end,
+    // which finds that reader and so does not wait either.
+    let read = open(libc::O_RDONLY | libc::O_NONBLOCK)?;
+    let write = open(libc::O_WRONLY)?;
+    // From here on nothing can open it by name.
+    std::fs::remove_file(&path)?;
+    directory.close()?;
+    set_nonblocking(read.as_fd(), false)?;
+    Ok((read, write))
+}
 
 /// Where the kernel sets the flag as it makes the descriptor: each of these
 /// has both `pipe2` and `MSG_CMSG_CLOEXEC` (and the `libc` crate exposes
@@ -59,6 +140,12 @@ mod platform {
         Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
     }
 
+    /// The pipe that carries the launch's secrets: [`pipe`], which has no
+    /// window here.
+    pub(crate) fn secret_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+        pipe(0)
+    }
+
     /// The `recvmsg` flags under which the kernel installs every descriptor
     /// it receives close-on-exec.
     pub(crate) const RECVMSG_FLAGS: libc::c_int = libc::MSG_CMSG_CLOEXEC;
@@ -71,7 +158,8 @@ mod platform {
 
 /// Apple's platforms, and any other without `pipe2` and `MSG_CMSG_CLOEXEC`:
 /// the flag is set as soon as the descriptor exists (see the module's
-/// documentation for the window that leaves).
+/// documentation for the window that leaves), except on the pipe that
+/// carries secrets, which [`super::fifo_pipe`] makes with no window.
 #[cfg(not(any(
     target_os = "linux",
     target_os = "android",
@@ -114,6 +202,12 @@ mod platform {
         Ok(pair)
     }
 
+    /// The pipe that carries the launch's secrets: a FIFO whose ends are
+    /// opened close-on-exec, so that unlike [`pipe`] it has no window.
+    pub(crate) fn secret_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+        super::fifo_pipe()
+    }
+
     /// No flag makes `recvmsg` install the descriptors close-on-exec here:
     /// [`after_receive`] marks each one.
     pub(crate) const RECVMSG_FLAGS: libc::c_int = 0;
@@ -137,7 +231,7 @@ mod platform {
 mod tests {
     use super::*;
     use crate::test_log::{ensure, logged};
-    use std::os::fd::{AsRawFd as _, OwnedFd};
+    use std::os::fd::OwnedFd;
 
     fn descriptor_flags(fd: &OwnedFd) -> libc::c_int {
         // SAFETY: querying an open descriptor.
@@ -174,6 +268,82 @@ mod tests {
                 Ok(())
             },
         );
+    }
+
+    /// The FIFO pipe [`secret_pipe`] uses where there is no `pipe2`: both ends
+    /// close-on-exec and blocking, a FIFO, nameless, and what is written into
+    /// it is read back, then end of file.
+    #[test]
+    fn a_fifo_pipe_is_close_on_exec_blocking_and_nameless() {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::fs::FileTypeExt as _;
+        logged(
+            "a_fifo_pipe_is_close_on_exec_blocking_and_nameless",
+            |log| {
+                let (read, write) = fifo_pipe().map_err(|e| format!("FIFO pipe: {e}"))?;
+                for (end, fd) in [("read", &read), ("write", &write)] {
+                    ensure!(
+                        log,
+                        descriptor_flags(fd) & libc::FD_CLOEXEC != 0,
+                        "the {end} end is close-on-exec"
+                    );
+                    ensure!(
+                        log,
+                        status_flags(fd) & libc::O_NONBLOCK == 0,
+                        "the {end} end blocks"
+                    );
+                }
+                let read = std::fs::File::from(read);
+                let kind = read.metadata().map_err(|e| format!("fstat: {e}"))?.file_type();
+                ensure!(log, kind.is_fifo(), "the read end is a FIFO: {kind:?}");
+                #[cfg(target_os = "linux")]
+                {
+                    let name = std::fs::read_link(format!("/proc/self/fd/{}", read.as_raw_fd()))
+                        .map_err(|e| format!("read the name: {e}"))?;
+                    ensure!(
+                        log,
+                        name.to_string_lossy().ends_with(" (deleted)"),
+                        "its name is removed: {name:?}"
+                    );
+                }
+                std::fs::File::from(write)
+                    .write_all(b"through")
+                    .map_err(|e| format!("write: {e}"))?;
+                let mut seen = Vec::new();
+                (&read).read_to_end(&mut seen).map_err(|e| format!("read: {e}"))?;
+                ensure!(
+                    log,
+                    seen == b"through",
+                    "read back, then end of file: {seen:?}"
+                );
+                Ok(())
+            },
+        );
+    }
+
+    /// #666 where there is no `pipe2`: the FIFO pipe's ends are close-on-exec
+    /// from the moment `open` makes them, so a child that another thread
+    /// spawns meanwhile never holds either ([`crate::test_inheritance`]). Linux
+    /// runs the same [`fifo_pipe`] Apple platforms use for the secrets pipe.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::serial(inheritance_race)]
+    fn a_child_another_thread_spawns_never_holds_a_fifo_pipe() {
+        const NAME: &str = "a_child_another_thread_spawns_never_holds_a_fifo_pipe";
+        logged(NAME, |log| {
+            crate::test_inheritance::no_child_holds_what_was_made(
+                log,
+                (module_path!(), NAME),
+                "FIFO pipes",
+                // A FIFO pipe takes far longer to make than its window lasts:
+                // more children, for as many chances to fork in the window.
+                10 * crate::test_inheritance::SPAWNS,
+                || {
+                    let (read, write) = fifo_pipe()?;
+                    Ok(vec![read, write])
+                },
+            )
+        });
     }
 
     /// A descriptor received with [`RECVMSG_FLAGS`] is close-on-exec once

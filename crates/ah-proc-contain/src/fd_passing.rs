@@ -305,6 +305,7 @@ mod tests {
                 log,
                 (module_path!(), NAME),
                 "received pipes",
+                crate::test_inheritance::SPAWNS,
                 || {
                     let (from, to) = std::os::unix::net::UnixStream::pair()?;
                     send_fds(&from, &[sent.as_raw_fd()], b"x")?;

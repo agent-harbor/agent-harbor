@@ -170,6 +170,7 @@ fn a_child_another_thread_spawns_never_holds_the_wake_pipe() {
             log,
             (module_path!(), NAME),
             "wake-up pipes",
+            crate::test_inheritance::SPAWNS,
             || {
                 let (read, write) =
                     wake_pipe().ok_or_else(|| io::Error::other("no wake-up pipe"))?;

@@ -264,15 +264,46 @@ mod unix {
     }
 
     /// A pipe holding `values`, closed for writing. Both ends are close-on-exec
-    /// from the moment they exist ([`crate::cloexec::pipe`], #666): a child
-    /// another thread forks while this runs cannot keep the read end across its
-    /// `exec` and read the values written after. Only a command
-    /// [`attach_descriptor`] names inherits it, in its own child.
+    /// from the moment they exist, on every platform
+    /// ([`crate::cloexec::secret_pipe`], #666): a child another thread forks
+    /// while this runs cannot keep the read end across its `exec` and read the
+    /// values written after. Only a command [`attach_descriptor`] names
+    /// inherits it, in its own child.
     pub fn open_descriptor(values: &LaunchSecrets) -> io::Result<OwnedFd> {
         let payload = encode(values)?;
-        let (read, write) = crate::cloexec::pipe(0)?;
-        File::from(write).write_all(&payload)?;
+        let (read, write) = crate::cloexec::secret_pipe()?;
+        write_payload(write, payload)?;
         Ok(read)
+    }
+
+    /// Write `payload` into the pipe `write` is the write end of, then close
+    /// it. What the pipe cannot hold yet is written by a thread of its own as
+    /// the reader takes it: on Apple platforms the secrets pipe is a FIFO,
+    /// which holds 8 KiB, less than [`MAX_PAYLOAD_BYTES`]. That thread ends
+    /// once the rest is written, or with `EPIPE` once no reader is left (Rust
+    /// programs ignore `SIGPIPE`).
+    pub(super) fn write_payload(write: OwnedFd, payload: Vec<u8>) -> io::Result<()> {
+        use std::os::fd::AsFd as _;
+        crate::cloexec::set_nonblocking(write.as_fd(), true)?;
+        let mut file = File::from(write);
+        let mut written = 0;
+        while written < payload.len() {
+            match file.write(&payload[written..]) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(count) => written += count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => return Err(error),
+            }
+        }
+        if written == payload.len() {
+            return Ok(());
+        }
+        crate::cloexec::set_nonblocking(file.as_fd(), false)?;
+        std::thread::Builder::new().name("launch-secrets".into()).spawn(move || {
+            let _ = file.write_all(&payload[written..]);
+        })?;
+        Ok(())
     }
 
     /// Have `command`, and only it, inherit `read`, named by [`FD_ENV`]. Keep `read`
@@ -375,17 +406,18 @@ mod tests {
     /// A real child: it gets the pipe, can read it once, and its own child, spawned
     /// after, has the descriptor neither open nor named.
     ///
-    /// `sh` (dash) takes `<&N` only for a single-digit `N`, so this runs apart
-    /// from the inheritance races (`serial(inheritance_race)`): the descriptors
-    /// the test waiting on a race holds in this process meanwhile pushed the
-    /// pipe's number past 9 in two of three runs of this crate's unit tests.
+    /// The child reads it through `/dev/fd/N`, whatever its number: `sh`
+    /// (dash) takes `<&N` only for a single-digit `N`, and the tests running
+    /// beside this one decide which number the pipe gets.
     #[test]
-    #[serial_test::serial(inheritance_race)]
     fn a_child_reads_the_descriptor_once() {
         let read = open_descriptor(&both()).unwrap();
         let fd = read.as_raw_fd();
         let mut command = std::process::Command::new("sh");
-        command.args(["-c", &format!("cat <&{fd}; echo; cat <&{fd}; echo end")]);
+        command.args([
+            "-c",
+            &format!("cat /dev/fd/{fd}; echo; cat /dev/fd/{fd}; echo end"),
+        ]);
         attach_descriptor(&mut command, &read);
         let output = command.reliable_output().unwrap();
         drop(read);
@@ -426,9 +458,49 @@ mod tests {
                 log,
                 (module_path!(), NAME),
                 "launch-secrets pipes",
+                crate::test_inheritance::SPAWNS,
                 || Ok(vec![open_descriptor(&values)?]),
             )
         });
+    }
+
+    /// A payload larger than the pipe holds (as on Apple platforms, where the
+    /// secrets pipe is an 8 KiB FIFO) is all read, in order, then end of file:
+    /// what did not fit is written as the reader takes it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_payload_larger_than_the_pipe_is_written_as_it_is_read() {
+        use crate::test_log::{ensure, logged};
+        use std::io::Read as _;
+        logged(
+            "a_payload_larger_than_the_pipe_is_written_as_it_is_read",
+            |log| {
+                let (read, write) = crate::cloexec::pipe(0).map_err(|e| format!("pipe: {e}"))?;
+                // SAFETY: an open descriptor and a valid command.
+                let capacity = unsafe { libc::fcntl(write.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
+                ensure!(
+                    log,
+                    capacity == 4096,
+                    "the pipe holds 4096 bytes: {capacity}"
+                );
+                let payload: Vec<u8> =
+                    (0..super::MAX_PAYLOAD_BYTES).map(|i| (i % 251) as u8).collect();
+                unix::write_payload(write, payload.clone())
+                    .map_err(|e| format!("write the payload: {e}"))?;
+                let mut seen = Vec::new();
+                std::fs::File::from(read)
+                    .read_to_end(&mut seen)
+                    .map_err(|e| format!("read the payload: {e}"))?;
+                ensure!(
+                    log,
+                    seen == payload,
+                    "all {} bytes read, in order, then end of file (read {})",
+                    payload.len(),
+                    seen.len()
+                );
+                Ok(())
+            },
+        );
     }
 
     #[test]
