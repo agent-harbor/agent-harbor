@@ -19,8 +19,11 @@
 mod agent_config;
 mod data_sources;
 mod key_scopes;
+mod llm_policy;
 mod policy_floor;
 mod sandbox_profiles;
+mod secret_shielding;
+mod workspace_tools;
 
 use std::fs;
 use std::io::Write as _;
