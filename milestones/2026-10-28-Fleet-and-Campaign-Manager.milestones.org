@@ -4397,7 +4397,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 *** Deliverables
     - [x] Slice 0 (=notes/fm27-slice0-acp-client-probe.md=): a read-only probe of what Zed shows for an ACP v2 =subagent_update=, a =resource_link= and an available command. Also how far our ACP 0.4 fork is from v2.
-    - [ ] Slice 1: the fused stream (=GET /manager/conversations/{id}/events=). It covers turns, lineage frames and each serving session's events without the server's prompts, and is resumable by frame id.
+    - [x] Slice 1: the fused stream (=GET /manager/conversations/{id}/events=). It covers turns, lineage frames and each serving session's events without the server's prompts, and is resumable by frame id.
     - [ ] Slice 2: the turn router. One function decides sticky or fresh fork and starts the distillation session. The REST turn route calls it. The sticky path is built.
     - [ ] Slice 3: the WebUI conversation page and the TUI chat read the fused stream (FM18, FM19). The conversation gets its sessionId, served at =/sessions/{id}/events=.
     - [ ] Slice 4: the ACP facade on the daemon's ACP host, on the pinned v2 schema (list, load, resume, prompt, cancel, permissions, close, set_title).
@@ -4408,10 +4408,16 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 *** Verification
     - test_name: a_conversation_stream_fuses_two_forks_into_one_conversation
       file: crates/ah-rest-server/tests/manager_conversation_stream.rs
-      description: Slice 1. Two operator turns answered by two different sessions stream as one conversation. The stream holds both turns and a lineage frame before each session's first event. It holds each session's events without the server's prompts. A reconnect with Last-Event-ID gets the rest and nothing twice.
-      status: pending
-      allowed_mocks: an in-memory session store with recorded fork events (no agent process)
+      description: Slice 1. Two operator turns answered by two different sessions stream as one conversation. The stream holds both turns and a lineage frame before each session's first event. It holds each session's events without the server's prompts. A live event and a live turn arrive on the open stream. A reconnect with Last-Event-ID gets the rest and nothing twice.
+      status: passing
+      falsifying_mutation: left_out in manager_conversation_stream.rs answering false (the server's prompts kept), 2026-12-11. Red, "a server prompt reached the stream".
+      allowed_mocks: none. It uses the real server, its session store and its Manager-session credentials. No agent process runs; the sessions' events are written to the store as a recording writes them.
       negative_control: an event of a session that served another conversation never appears in this one's stream
+    - test_name: manager_conversation_stream::tests
+      file: crates/ah-rest-server/src/manager_conversation_stream_tests.rs
+      description: Slice 1. fuse and Cursor. A session is named before its first event. Prompts are left out but still move the cursor. A kept session is named again for the next turn. A resumed read gets the rest from any frame. A session keeps its store order whatever its stamps say. A foreign id is refused.
+      status: passing
+      allowed_mocks: none (pure functions)
     - test_name: a_turn_after_the_stickiness_window_lands_in_a_new_fork
       file: crates/ah-rest-server/tests/manager_turn_router.rs
       description: Slice 2. A turn within conversation-stickiness-secs reaches the live serving session (reused). A turn after the window reaches a fresh fork whose kick-off names the conversation. Every operator turn starts one distillation session. The client's fused stream stays one continuous conversation, and only its lineage frames differ.
