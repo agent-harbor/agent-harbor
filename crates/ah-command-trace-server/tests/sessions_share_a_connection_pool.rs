@@ -287,3 +287,31 @@ async fn a_refusal_long_past_closes_no_connection_that_went_idle_since() {
     drop((first, second, early, late));
     server.stop().await;
 }
+
+/// A session's connections end with it. Its clients still hold their
+/// connections when its server stops, as a process that outlives its session
+/// would; the server closes them, and every slot they held in the shared
+/// pool comes back for the sessions still running.
+#[tokio::test]
+async fn a_stopped_sessions_connections_give_their_slots_back() {
+    let pool = ConnectionPool::new(8, 4);
+    let workspace = tempfile::tempdir().expect("a workspace");
+    let server = session(&pool, workspace.path(), ServerLimits::default()).await;
+    settled(&pool).await;
+
+    let mut first = held(&server).await;
+    let mut second = held(&server).await;
+    assert_eq!(
+        pool.available(),
+        pool.capacity() - 2,
+        "the two served connections should hold two slots of the pool"
+    );
+
+    server.stop().await;
+    assert!(
+        closed_within(&mut first, support::STEP).await
+            && closed_within(&mut second, support::STEP).await,
+        "a stopped session's connections were left open"
+    );
+    settled(&pool).await;
+}

@@ -542,6 +542,14 @@ impl CommandTraceServer {
         // costs at most this many short-lived tasks; the rest are closed
         // straight away.
         let refusals = Arc::new(Semaphore::new(MAX_REFUSALS_IN_FLIGHT));
+        // The session's connections end with it. Each connection task waits
+        // on this channel beside its connection; the sender is dropped when
+        // `run` returns or its future is dropped, which ends every task, so
+        // their slots of the session's share and of the process's pool come
+        // back instead of being held by processes that outlive the session.
+        // (Such a process sees its trace connection closed, and the shim
+        // does not survive that yet: see the SIGPIPE issue under `issues/`.)
+        let (_session_open, session_ended) = tokio::sync::watch::channel(());
         // The limit the last connection was refused by, and whether the last
         // accept failed, so a burst logs one warning rather than one per
         // connection.
@@ -637,8 +645,17 @@ impl CommandTraceServer {
             };
             debug!("Accepted connection");
             let session = Arc::clone(&session);
+            let mut session_ended = session_ended.clone();
             tokio::spawn(async move {
-                let result = handle_connection(stream, &session).await;
+                let result = tokio::select! {
+                    result = handle_connection(stream, &session) => result,
+                    // Only a dropped sender ends this wait: nothing is ever
+                    // sent on the channel.
+                    _ = session_ended.changed() => {
+                        debug!("Closed a command trace connection: its session ended");
+                        Ok(())
+                    }
+                };
                 drop((slot, pooled));
                 match result {
                     Ok(()) => {}
