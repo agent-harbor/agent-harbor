@@ -1149,7 +1149,7 @@ built, in a container of that distribution: `agent-harbor` from each of them. Th
 check does not start the GUI ([System Dependencies](#system-dependencies)). It then runs `ah --version` and `oq --version`, and
 checks that `/usr/bin/ah` and `/usr/bin/oq` belong to the installed package
 (`scripts/lib/verify-installed-cli.sh`). A failure stops the release before anything is
-published. ☐ Proposed: these installs check signatures in every format, the Arch and
+published. Approved 2026-12-11, ☐ not implemented: these installs check signatures in every format, the Arch and
 Alpine ones included ([Signed Arch and Alpine repositories](#signed-arch-and-alpine-repositories)).
 
 - **The release gate.** The last job of `release.yml`, `public-channels-gate`, calls
@@ -2458,7 +2458,7 @@ files that clients and probes read are listed in
 its signed `Release` file, YUM through its signed metadata and a signature on each `.rpm`
 ([RPM package signatures](#rpm-package-signatures)). Alpine uses
 RSA keys (not GPG) per apk conventions. The release workflow currently builds the Arch and
-Alpine repositories unsigned (see [Observed state](#observed-state-2026-11-13)); ☐ Proposed:
+Alpine repositories unsigned (see [Observed state](#observed-state-2026-11-13)); approved 2026-12-11, ☐ not implemented:
 both are signed ([Signed Arch and Alpine repositories](#signed-arch-and-alpine-repositories)).
 
 The repositories are built from the nFPM packages only (`packaging/nfpm/*.yaml`),
@@ -2582,7 +2582,7 @@ writes a keyring, a `signed-by=` line or a `gpgkey=` line.
   `agent-harbor-archive-keyring.pgp` (binary) and `agent-harbor-archive-keyring.asc`
   (armoured), the names the guideline gives. They replace `gpg-key.asc`.
 - **Arch and Alpine** have their own keyring packages
-  ([Signed Arch and Alpine repositories](#signed-arch-and-alpine-repositories), ☐ Proposed).
+  ([Signed Arch and Alpine repositories](#signed-arch-and-alpine-repositories), approved 2026-12-11, ☐ not implemented).
 
 ##### The install script
 
@@ -2638,10 +2638,10 @@ signing is unchanged. In N, both keys sign the metadata for at least 60 days; ea
 
 #### Signed Arch and Alpine repositories
 
-☐ Proposed (BPP, 2026-12-11). The operator decided on 2026-12-11 to sign both
+_Approved 2026-12-11 by ZK (signed Arch and Alpine repositories)._ The operator decided on 2026-12-11 to sign both
 repositories, with no `TrustAll` and no `--allow-untrusted` anywhere. It follows the
-guideline's pacman and apk section, [Package Repository Signing Keys][mdg-keys] §4, which
-is itself a proposed amendment. ☐ Not implemented.
+guideline's pacman and apk section, [Package Repository Signing Keys][mdg-keys] §4
+(approved the same day). ☐ Not implemented.
 
 | Repository | Signed with                                                                                                                                                                                         | Keyring package                                                                                                                                                                                                         |
 | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -4064,13 +4064,13 @@ Every host that is not NixOS takes this flow ([Installation Method Selection](#i
      `/etc/yum.repos.d/agent-harbor.repo` with `repo_gpgcheck=1` and `gpgcheck=1`: the repository
      metadata is signed (`repodata/repomd.xml.asc`), and so is each package
      ([RPM package signatures](#rpm-package-signatures)).
-   - Pacman (☐ Proposed, [Signed Arch and Alpine repositories](#signed-arch-and-alpine-repositories)):
+   - Pacman (approved 2026-12-11, ☐ not implemented, [Signed Arch and Alpine repositories](#signed-arch-and-alpine-repositories)):
      the script downloads `${ARCH_REPO_URL}/agent-harbor-archive-keyring.asc` and refuses it
      unless every key in it is pinned. It runs `pacman-key --init` if the keyring has no
      local key, then `pacman-key --add` the file and `pacman-key --lsign-key` each pinned
      fingerprint. `/etc/pacman.conf` gains an `[agent-harbor]` section with
      `SigLevel = Required DatabaseRequired` and `Server = ${ARCH_REPO_URL}/$arch`.
-   - APK (☐ Proposed): the script downloads `${APK_REPO_URL}/keys/<keyname>.rsa.pub` and
+   - APK (approved 2026-12-11, ☐ not implemented): the script downloads `${APK_REPO_URL}/keys/<keyname>.rsa.pub` and
      refuses it unless its SHA-256 is pinned. It writes the file to `/etc/apk/keys/`
      under the same name, only while no package owns it (`apk info --who-owns`), and adds
      `${APK_REPO_URL}/v3.19/main` to `/etc/apk/repositories`.
@@ -4090,7 +4090,7 @@ Every host that is not NixOS takes this flow ([Installation Method Selection](#i
    - Pacman: `pacman -Syu --needed --noconfirm agent-harbor-keyring agent-harbor tmux`. This
      is a full upgrade, because Arch does not support partial upgrades.
    - APK: `apk update`, then `apk add --upgrade agent-harbor-keys agent-harbor tmux`.
-   - (☐ Proposed: the keyring package names on these two lines.)
+   - (Approved 2026-12-11, ☐ not implemented: the keyring package names on these two lines.)
 
    The script names no other package and removes none. A host with an `agent-harbor-fs` alone
    gets `agent-harbor` beside it, which depends on it. The retired `agent-harbor-cli` is not
