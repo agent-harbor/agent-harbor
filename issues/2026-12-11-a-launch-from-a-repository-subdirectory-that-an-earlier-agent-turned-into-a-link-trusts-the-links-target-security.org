@@ -10,7 +10,7 @@
   :class: security
   :severity: high
   :source: the #579 family (audit-mgr numbers it), handed to a cloud session by the campaign manager; reproduced there by the tests below
-  :fix: commits 728beefa6d, fd6c509512 and bae55f3249 on branch =claude/agent-symlink-trust-boundary-j85dsu= (ah-proc-contain); the fleet half, this file's =.fleet-half.patch=
+  :fix: commits 728beefa6d, fd6c509512, bae55f3249 and edb15e462c on branch =claude/agent-symlink-trust-boundary-j85dsu= (ah-proc-contain); the fleet half, this file's =.fleet-half.patch=
   :END:
 
 * Observed
@@ -220,23 +220,46 @@
   =sandbox_repository_boundary= tests, and the pre-commit and pre-push hooks.
   =ah-cli= was not built here.
 
+  The held directory belongs to this task (owner decision of 2026-12-11,
+  second answer), not to a follow-up. The leaf has it:
+  =TaskRoot::set_child_directory= (edb15e462c) makes a child =fchdir= to the
+  held directory before =exec=, tested by
+  =a_child_starts_in_the_checked_directory_after_its_path_is_swapped_for_a_link=
+  (mutation M8, starting the child at the path, is red). The =ah-cli= uses
+  are not in the patch, because =ah-cli= cannot be built here. The intended
+  changes, each with a test on the fleet:
+  - =crates/ah-cli/src/agent/start.rs:11311=, =:11380= and =:14950= set the
+    agent's working directory by path (=config.working_dir(...)=). Carry the
+    =TaskRoot= from the launch check to where the agent's =Command= is built
+    and call =set_child_directory= on it.
+  - =crates/ah-cli/src/agent/extensions_launch.rs:2353=
+    (=materialize_role_extensions=): write the Extensions under the task
+    root with =openat= from the held directory, not by path.
+  - =crates/ah-cli/src/sandbox.rs:1856=: bind the held directory
+    (=/proc/self/fd/N=) as the workspace, not the canonicalized path.
+  - =crates/ah-cli/src/repo.rs:1266=: =resolve_repository_path= with no spec
+    returns =std::env::current_dir()=. Return
+    =check_launch_directory(&logical_current_dir()?)= instead, so that
+    =ah task= (=crates/ah-cli/src/task.rs:1743=) opens the checked
+    directory, and check an explicit =repo_override= path the same way.
+    Test: =ah task= from a linked subdirectory is refused.
+  - =crates/ah-cli/src/agent/start.rs:9992=: the direct remote dispatch
+    returns before the =--cwd= check at =:10051=. Move the check, with its
+    =logical_current_dir= fallback, above =dispatch_direct_remote=, so a
+    remote launch sends only a checked directory. Test: a remote launch
+    from a linked subdirectory is refused before any request.
+
   Follow-ups, in order (owner decisions of 2026-12-11):
 
-  1. *Blocking.* Act on the held directory (=TaskRoot::directory=) instead
-     of its path: the agent's working directory (=fchdir= in the child),
-     the Extensions written under the task root (=openat= from it), and the
-     sandbox's workspace bind. The patch still checks a path and then uses
-     it by name, which a link swapped in between can redirect. That is more
-     than a small change to =ah-cli='s launch, so it is not in the patch.
-  2. Audit the REST server's and the TUI's task-creation paths. They start
+  1. Audit the REST server's and the TUI's task-creation paths. They start
      =ah agent start= without =--cwd= and without a =PWD= that names the
      launch directory, so the check sees =getcwd='s resolved path and has
      nothing to refuse. They should pass the directory as the user named
      it. Not changed here.
-  3. Record the repository root at the first launch, so that a later
+  2. Record the repository root at the first launch, so that a later
      launch can still be checked after an agent deletes the markers (today
      that launch is refused).
-  4. On Linux, walk with =O_PATH | O_NOFOLLOW= plus
+  3. On Linux, walk with =O_PATH | O_NOFOLLOW= plus
      =fstatat(AT_SYMLINK_NOFOLLOW)=, which needs no read permission, so a
      directory the user can enter but not list is walked instead of
      refused. It fails closed today, which the owner accepted.
@@ -260,6 +283,16 @@
       What it gives up: a session whose writable workspace is =~= itself (a
       launch from =~= with =~/.git=) can plant a link anywhere below =~=,
       and a later launch would follow it.
+  - Q-2350-4, the owner's: a launch outside any repository or workspace is
+    refused (=NoRepositoryRoot=), since nothing above it can be checked for
+    links. Until the owner decides, it keeps refusing. The two options:
+    - A, refuse (today, closed). =ah agent start= from a directory with no
+      repository or workspace root above it fails with a message naming
+      the directory.
+    - B, an explicit opt-in (a flag) that starts such a launch at the
+      directory as given, and logs that it did. What it gives up: a link
+      above that directory, or the directory itself swapped for a link
+      before the launch, is followed.
   - Off Linux, and on Linux before 5.6, a link that stays inside the
     repository is still refused (no =openat2=). On Linux, an absolute link
     and one that leaves the repository to come back (=../repo/src=) are
@@ -410,3 +443,12 @@
     neither =repro= nor =prek= is in this container, and the clone has no
     hooks installed), a build of =ah-cli=, and any platform other than
     Linux.
+
+  At edb15e462c (the held directory): the test target, 9 passed, exit 0,
+  4 s. Mutation M8 (start the child at the path, as the launch does
+  today): exit 101, 3 s, only the new test failed. =cargo test -p
+  ah-proc-contain --no-fail-fast=: exit 101, 28 s, the same 14 environment
+  failures as at the base. =cargo clippy -p ah-proc-contain --all-targets
+  -- -D warnings=: exit 0. =cargo fmt --check -p ah-proc-contain=: exit 0.
+  The =.red-at-base.patch= does not carry this test: the base holds no
+  directory to start a child in, and M8 is the base's behaviour.
