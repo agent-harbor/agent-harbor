@@ -1,0 +1,76 @@
+#+TITLE: =ah milestone= has no way to mark a milestone =superseded=, and =complete= refuses legacy files at lint
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: ah 0.6.26-dev (=/nix/store/dk0ypgqb12vanw1kjibrxnnp69scw8bw-agent-harbor-cli-0.6.26=), run on gpu-server-001; source read at agent-harbor @ bb2ee510df (origin/agents)
+  :area: =crates/ah-cli/src/milestone.rs= (=MilestoneCommands=, the =complete= path that calls =set_milestone_status_on_disk(&path, id, "completed")=), =specs/Milestones-Files.md= §"Terminal statuses"
+  :END:
+
+  Searched before filing: no issue under =issues/= names a supersede verb or
+  closing a milestone as =superseded= (=grep -il superseded issues/*= finds
+  only unrelated records).
+
+* Observed
+
+  =specs/Milestones-Files.md= §"Terminal statuses: =completed=, =blocked=,
+  =superseded=" defines =superseded= as the status of a milestone "whose
+  product path was retired", says why none of the other statuses can stand
+  in for it, and asks for a =:superseded_by:= property. Work selection
+  already honours it (=milestone.rs=, the test
+  =current_milestone_skips_terminal_statuses_including_superseded=).
+
+  The CLI cannot write it. =ah milestone= has =create=, =check=,
+  =complete=, =announce=, =list= and =status=; =complete= is the only verb
+  that changes =:status:=, and it writes =completed= only
+  (=set_milestone_status_on_disk(&path, id, "completed")=). None of its
+  options selects another status. A workspace whose rule is "=:status:=
+  changes only through =ah milestone complete=" therefore has no way to
+  record a decision to retire a milestone.
+
+  Second, =complete= runs =ah lint= first and refuses on any structural
+  error in the file, including errors unrelated to the target milestone. A
+  milestone file written before the current schema cannot be closed in any
+  way until the whole file is migrated.
+
+* The case
+
+  reprobuild-pm =milestones/ReproOS-Multi-OS-Catalog-PoC.milestones.org=
+  (at reprobuild-pm branch =ros-specs/reprobuild-pm= @ 042287c70). The
+  operator decided on 2026-12-11 (D-MAC-12 = A) to close its D4 (=:status:
+  partially-done 2026-06-16 …=), M1 and M2 (=:status: planned=) as
+  superseded by the new macOS Tier 4 plan (ROSMAC-AREQ12 of
+  =spec/ReproOS-macOS-Apps.md=). For each of the three:
+
+  #+begin_example
+  $ ah milestone complete D4 milestones/ReproOS-Multi-OS-Catalog-PoC.milestones.org
+    [1/4] Structural lint...
+    [ERROR] Line: Missing required section: * Milestones, * Milestone Index, or * Milestone Groups [sections.execution]
+    [ERROR] Line:3: Document section missing required property: :next_steps:  [document.properties]
+    [ERROR] Line:12: Invalid date format '2026-06-16 (D4 followup: …)', expected YYYY-MM-DD [document.last-updated]
+    [ERROR] Line:6: Invalid milestone format 'D4-followup (…)', expected an ID like M0, F.13, S.2, or IP-M1 [document.current-milestone]
+    [ERROR] Line:15: Introduction section missing required property: :related_specs:  [introduction.properties]
+  5 error(s), 0 warning(s) in 1 file(s)
+  Error: milestone D4 not closed: structural lint failed
+  #+end_example
+
+  =ah lint --fix= fixes none of the five. Even after a migration, =complete=
+  would mark the three =completed=, which the spec says claims the work
+  shipped. They now carry =:superseded_by:= and a dated note with
+  =:status:= unchanged, so =ah implement='s default selection still
+  includes M1 and M2 (=planned=) and D4 (an unrecognised free-text
+  status).
+
+* Expected
+
+  A verb, for example =ah milestone supersede <ID> [FILE] --by <ref>=,
+  that sets =:status: superseded= and =:superseded_by:= after the gates
+  that apply to retiring work (the milestone exists, is not already
+  terminal, and no live milestone =:depends_on:= it, as §"Terminal
+  statuses" requires), with the decision's reference recorded. Its lint
+  gate should judge the target milestone's own drawer, or report other
+  errors in the file without refusing, so that a legacy plan can have a
+  milestone retired without migrating the whole file first. A regression
+  test covers both: a superseded milestone drops out of work selection,
+  and a file with unrelated schema errors can still retire a milestone.
