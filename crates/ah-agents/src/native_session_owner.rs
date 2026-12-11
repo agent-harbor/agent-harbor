@@ -660,7 +660,7 @@ fn process_is_live(pid: u32, proc_start: Option<&str>) -> bool {
 /// and only checks the pid: `EPERM` means it exists under another account
 /// (kill(2)).
 #[cfg(unix)]
-fn unix_pid_exists(pid: u32) -> bool {
+pub(crate) fn unix_pid_exists(pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return false;
     };

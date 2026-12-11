@@ -410,39 +410,63 @@ impl AmpAgent {
         serde_json::to_string(&serde_json::Value::Object(mcp_config)).ok()
     }
 
-    /// Where this launch's `--mcp-config` file goes (issue #394).
+    /// Where this launch's `--mcp-config` file goes (issue #394): in a
+    /// directory of this launch's own, owner-only, that a sandboxed Amp sees
+    /// ([`crate::private_file::create_launch_dir`]).
     ///
-    /// An isolated session home is this session's own, so the file sits there.
-    /// A host-home launch must not write into the caller's real HOME, which
-    /// every concurrent session shares (the defect
-    /// `issues/2026-12-10-host-home-claude-launch-writes-mcp-config-and-skills-into-the-callers-real-home.org`
-    /// records for Claude Code): it gets a fresh owner-only (`0700`) directory
-    /// under the system temp directory, one per launch. That directory is not
-    /// removed when the session ends; nothing in `prepare_launch` outlives the
-    /// returned command to remove it.
+    /// - An isolated session home is the agent's own, and every isolation
+    ///   profile hands it to the agent, so the directory sits inside it. A
+    ///   managed home (`$AH_HOME/agents/amp`) is shared by the agent's
+    ///   concurrent sessions, so one fixed file there would be one session's
+    ///   servers replacing another's.
+    /// - A host-home launch must not write into the caller's real HOME, which
+    ///   every concurrent session shares (the defect
+    ///   `issues/2026-12-10-host-home-claude-launch-writes-mcp-config-and-skills-into-the-callers-real-home.org`
+    ///   records for Claude Code). The launcher's `/tmp` is no place either:
+    ///   this command is prepared outside the sandbox, and the Linux sandbox
+    ///   mounts a private `/tmp` (sandbox-core
+    ///   `ProcessManager::mount_private_tmp_carrying_mounts`), where Amp would
+    ///   find no file. The directory goes under `/var/tmp`, which the sandbox
+    ///   shows read-only, and under the system temporary directory only where
+    ///   `/var/tmp` is not a writable directory.
+    ///
+    /// The directory outlives the launch, since only the launcher that runs
+    /// the returned command knows when Amp has exited; each Amp launch first
+    /// removes the directories of earlier launches whose launcher has exited.
     fn mcp_config_path(config: &AgentLaunchConfig) -> AgentResult<PathBuf> {
-        if config.uses_isolated_home() {
-            return Ok(config.home_dir.join(AMP_MCP_CONFIG_FILE));
-        }
-        let mut builder = tempfile::Builder::new();
-        builder.prefix("ah-amp-mcp-");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            builder.permissions(std::fs::Permissions::from_mode(0o700));
-        }
-        let dir = builder.tempdir().map_err(|e| {
+        use crate::private_file::{create_launch_dir, create_private_dir_all};
+
+        let created = if config.uses_isolated_home() {
+            let root = config.home_dir.join(AMP_HOME_LAUNCHES_DIR);
+            create_private_dir_all(&root)
+                .and_then(|()| create_launch_dir(&root, AMP_LAUNCH_DIR_PREFIX))
+        } else {
+            #[cfg(unix)]
+            let persistent_temp = create_launch_dir(Path::new("/var/tmp"), AMP_LAUNCH_DIR_PREFIX);
+            #[cfg(not(unix))]
+            let persistent_temp: std::io::Result<PathBuf> =
+                Err(std::io::ErrorKind::Unsupported.into());
+            persistent_temp
+                .or_else(|_| create_launch_dir(&std::env::temp_dir(), AMP_LAUNCH_DIR_PREFIX))
+        };
+        let dir = created.map_err(|e| {
             AgentError::ConfigCreationFailed(format!(
                 "Failed to create a private directory for the Amp MCP config: {e}"
             ))
         })?;
-        Ok(dir.keep().join(AMP_MCP_CONFIG_FILE))
+        Ok(dir.join(AMP_MCP_CONFIG_FILE))
     }
 }
 
 /// The file an Amp launch's MCP servers are handed in (`--mcp-config <path>`),
-/// written owner-only by [`crate::mcp_config::write_private_file`].
+/// written owner-only by [`crate::private_file::write_private_file`].
 const AMP_MCP_CONFIG_FILE: &str = "amp-mcp-config.json";
+
+/// The name prefix of the directory each Amp launch keeps that file in.
+const AMP_LAUNCH_DIR_PREFIX: &str = "ah-amp-mcp";
+
+/// Where, inside an isolated session home, those directories go.
+const AMP_HOME_LAUNCHES_DIR: &str = ".agent-harbor-launches";
 
 impl Default for AmpAgent {
     fn default() -> Self {
@@ -683,12 +707,13 @@ impl AgentExecutor for AmpAgent {
         if !config.mcp_servers.is_empty() {
             if let Some(mcp_json) = Self::build_mcp_config_json(&config) {
                 let mcp_config_path = Self::mcp_config_path(&config)?;
-                crate::mcp_config::write_private_file(&mcp_config_path, mcp_json.as_bytes())
-                    .map_err(|e| {
+                crate::private_file::write_private_file(&mcp_config_path, &mcp_json).map_err(
+                    |e| {
                         AgentError::ConfigCreationFailed(format!(
                             "Failed to write the Amp MCP config {mcp_config_path:?}: {e}"
                         ))
-                    })?;
+                    },
+                )?;
                 cmd.arg("--mcp-config");
                 cmd.arg(&mcp_config_path);
                 info!(

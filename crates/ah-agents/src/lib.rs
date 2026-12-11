@@ -180,6 +180,7 @@ pub mod overload_timing;
 pub mod passthrough_args;
 pub(crate) mod paths;
 pub mod pending_request;
+pub mod private_file;
 pub mod process_pool;
 pub mod prompt_stdin;
 pub mod pty_running_agent;

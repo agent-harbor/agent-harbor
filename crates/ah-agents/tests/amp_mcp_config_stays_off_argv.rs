@@ -12,6 +12,13 @@
 //! not know URL userinfo. Amp's `--mcp-config` also takes a file path; the
 //! launch now writes an owner-only file and passes, and logs, only its path.
 //!
+//! Where that file goes: a directory of its own per launch (`0700`, the file
+//! `0600`), so concurrent sessions never share or clobber one, in a place the
+//! Linux sandbox shows the agent (it mounts a private `/tmp`, so the
+//! launcher's `/tmp` is not one): inside an isolated session home, and under
+//! `/var/tmp` for a host-home launch, never in the caller's HOME. Each launch
+//! removes the directories of earlier launches whose launcher has exited.
+//!
 //! `prepare_launch` builds the command without spawning it, so no Amp binary
 //! is needed.
 
@@ -21,7 +28,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use ah_agents::amp::AmpAgent;
-use ah_agents::mcp_config::{McpServerConfig, McpTransportType, write_mcp_config_file};
+use ah_agents::mcp_config::{
+    McpServerConfig, McpTransportType, merge_and_write_mcp_config, write_mcp_config_file,
+};
 use ah_agents::{AgentExecutor as _, AgentLaunchConfig};
 
 /// The dummy broker secret. Distinctive, so any appearance is unambiguous.
@@ -204,6 +213,23 @@ fn mode_of(path: &Path) -> u32 {
     std::fs::metadata(path).expect("metadata").permissions().mode() & 0o777
 }
 
+/// The directory a launch's `--mcp-config` file sits in: that launch's own.
+fn launch_dir_of(path: &Path) -> &Path {
+    path.parent().expect("the MCP config has a directory")
+}
+
+/// The pid of a process that has exited and been reaped.
+#[cfg(unix)]
+fn exited_pid() -> u32 {
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "exit 0"])
+        .spawn()
+        .expect("spawn /bin/sh");
+    let pid = child.id();
+    child.wait().expect("reap /bin/sh");
+    pid
+}
+
 /// Every regular file under `dir`, recursively.
 fn files_under(dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
@@ -251,7 +277,14 @@ fn amp_mcp_servers_reach_amp_through_an_owner_only_file_never_argv() {
         "an isolated launch keeps its MCP config in its own session home: {path:?}"
     );
     #[cfg(unix)]
-    assert_eq!(mode_of(&path), 0o600, "the MCP config is owner-only");
+    {
+        assert_eq!(mode_of(&path), 0o600, "the MCP config is owner-only");
+        assert_eq!(
+            mode_of(launch_dir_of(&path)),
+            0o700,
+            "its directory is owner-only"
+        );
+    }
     let written = written_config(&path);
     assert_eq!(written["saas-connector"]["command"], "ah-mcp-connector");
     assert_eq!(
@@ -259,10 +292,38 @@ fn amp_mcp_servers_reach_amp_through_an_owner_only_file_never_argv() {
         proxy_url().as_str(),
         "Amp still gets the server's env, from the file"
     );
+
+    // A managed home is shared by the agent's concurrent sessions: a second
+    // launch into it gets a file of its own and leaves the first one alone.
+    let mut other = connector_server();
+    other.name = "second-session-connector".to_string();
+    let mut second_config = launch_config(&home, &work);
+    second_config.mcp_servers = vec![other];
+    let (second_args, _) = prepare(second_config);
+    let second = PathBuf::from(mcp_config_value(&second_args));
+    log.line(format!(
+        "the second launch's --mcp-config names {}",
+        second.display()
+    ));
+    assert_ne!(
+        launch_dir_of(&path),
+        launch_dir_of(&second),
+        "each launch into a shared home gets a directory of its own"
+    );
+    assert!(
+        written_config(&path).get("saas-connector").is_some(),
+        "the first launch's MCP config is still its own"
+    );
+    assert!(written_config(&second).get("second-session-connector").is_some());
 }
 
+/// A host-home launch's file is outside the caller's HOME and outside the
+/// launcher's `/tmp`, which the Linux sandbox replaces with a private one
+/// (sandbox-core `mount_private_tmp_carrying_mounts`), so Amp would find no
+/// file there: under `/var/tmp`, which the sandbox shows read-only, whenever
+/// that is a writable directory.
 #[test]
-fn a_host_home_amp_launch_writes_its_mcp_config_outside_home_once_per_launch() {
+fn a_host_home_amp_launch_writes_its_mcp_config_where_a_sandbox_sees_it_once_per_launch() {
     let _env = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut log = TestLog::new("amp_mcp_config_host_home");
     let root = tempfile::tempdir().expect("tempdir");
@@ -300,16 +361,27 @@ fn a_host_home_amp_launch_writes_its_mcp_config_outside_home_once_per_launch() {
         paths[0], paths[1],
         "each launch gets its own file, not one every host-home session shares"
     );
+    let var_tmp_is_writable = tempfile::tempdir_in("/var/tmp").is_ok();
+    log.line(format!("/var/tmp is writable: {var_tmp_is_writable}"));
     for path in &paths {
         assert!(
             !path.starts_with(&home),
             "a host-home launch must not write into the caller's HOME: {path:?}"
         );
+        if var_tmp_is_writable {
+            assert!(
+                path.starts_with("/var/tmp"),
+                "a host-home launch writes where the sandbox sees it, under /var/tmp: {path:?}"
+            );
+        }
         #[cfg(unix)]
         {
             assert_eq!(mode_of(path), 0o600, "the MCP config is owner-only");
-            let dir = path.parent().expect("the file has a directory");
-            assert_eq!(mode_of(dir), 0o700, "its directory is owner-only");
+            assert_eq!(
+                mode_of(launch_dir_of(path)),
+                0o700,
+                "its directory is owner-only"
+            );
         }
         assert_eq!(
             written_config(path)["saas-connector"]["env"]["HTTPS_PROXY"],
@@ -329,10 +401,81 @@ fn a_host_home_amp_launch_writes_its_mcp_config_outside_home_once_per_launch() {
 
     // The per-launch directories are this test's; leave nothing behind.
     for path in &paths {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::remove_dir_all(dir);
-        }
+        let _ = std::fs::remove_dir_all(launch_dir_of(path));
     }
+}
+
+/// The directories earlier launches left behind are removed once their
+/// launcher has exited: the launch that prepares Amp's command runs it and
+/// waits for it, so a launcher that is gone means a session that has ended.
+/// The directory of a launcher that still runs (here the process that runs
+/// this test), a symbolic link and any other entry stay.
+#[cfg(unix)]
+#[test]
+fn an_amp_launch_removes_the_mcp_configs_of_launches_whose_launcher_has_exited() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut log = TestLog::new("amp_mcp_config_sweep");
+    let root = tempfile::tempdir().expect("tempdir");
+    let home = root.path().join("session-home");
+    let work = root.path().join("work");
+    std::fs::create_dir_all(&work).expect("create the work dir");
+
+    let (args, _) = prepare(launch_config(&home, &work));
+    let own = launch_dir_of(Path::new(mcp_config_value(&args))).to_path_buf();
+    let launches = own.parent().expect("the launch directories' parent").to_path_buf();
+    let own_name = own.file_name().expect("a name").to_string_lossy().into_owned();
+    let pid_mark = format!("-{}-", std::process::id());
+    log.line(format!("own launch directory: {own_name}"));
+    let prefix = own_name
+        .split_once(&pid_mark)
+        .map(|(prefix, _)| prefix.to_string())
+        .expect("a launch directory is named after its launcher's pid");
+
+    let exited = exited_pid();
+    let stale = launches.join(format!("{prefix}-{exited}-stale"));
+    std::fs::create_dir(&stale).expect("plant a stale launch directory");
+    std::fs::write(stale.join("amp-mcp-config.json"), proxy_url()).expect("plant its config");
+    let running = std::os::unix::process::parent_id();
+    let live = launches.join(format!("{prefix}-{running}-live"));
+    std::fs::create_dir(&live).expect("plant a running launcher's directory");
+    let elsewhere = root.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).expect("create a directory outside");
+    std::fs::write(elsewhere.join("keep.txt"), "untouched").expect("write a file outside");
+    let link = launches.join(format!("{prefix}-{exited}-link"));
+    std::os::unix::fs::symlink(&elsewhere, &link).expect("plant a symlink");
+    let unrelated = launches.join("unrelated");
+    std::fs::create_dir(&unrelated).expect("plant an unrelated directory");
+
+    let (next_args, _) = prepare(launch_config(&home, &work));
+    let next = launch_dir_of(Path::new(mcp_config_value(&next_args))).to_path_buf();
+    log.line(format!(
+        "after the next launch: stale {} live {} link {} unrelated {} own {}",
+        stale.exists(),
+        live.exists(),
+        std::fs::symlink_metadata(&link).is_ok(),
+        unrelated.exists(),
+        own.exists()
+    ));
+    assert!(
+        next.starts_with(&launches),
+        "the next launch uses the same place"
+    );
+    assert!(
+        !stale.exists(),
+        "the directory of a launch whose launcher exited is removed"
+    );
+    assert!(live.exists(), "a running launcher's directory stays");
+    assert!(own.exists(), "this launcher's earlier directory stays");
+    assert!(
+        std::fs::symlink_metadata(&link).is_ok(),
+        "a symlink is left alone"
+    );
+    assert_eq!(
+        std::fs::read_to_string(elsewhere.join("keep.txt")).expect("read the file outside"),
+        "untouched",
+        "nothing is removed through a symlink"
+    );
+    assert!(unrelated.exists(), "an entry of another shape stays");
 }
 
 /// The shared writer behind Claude Code's and Copilot's `mcp-config.json`
@@ -382,4 +525,56 @@ fn the_shared_mcp_config_writer_is_owner_only_and_never_writes_through_a_symlink
         .filter(|entry| entry.file_name().to_string_lossy().starts_with(".ah-private-"))
         .collect();
     assert!(staged.is_empty(), "no staging file is left behind");
+}
+
+/// The merging writer behind Cursor's and Antigravity's `mcp.json` writes the
+/// same server `env`: owner-only as well, it keeps the servers already
+/// configured there, and replaces a symlink planted where the file goes rather
+/// than writing through it.
+#[cfg(unix)]
+#[test]
+fn the_merging_mcp_config_writer_is_owner_only_and_never_writes_through_a_symlink() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut log = TestLog::new("amp_mcp_config_merging_writer");
+    let root = tempfile::tempdir().expect("tempdir");
+    let config = root.path().join("workspace/.cursor/mcp.json");
+    std::fs::create_dir_all(config.parent().expect("parent")).expect("create .cursor");
+    std::fs::write(
+        &config,
+        r#"{"mcpServers":{"user-server":{"type":"stdio","command":"user-tool"}}}"#,
+    )
+    .expect("write the user's config");
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    merge_and_write_mcp_config(&[connector_server()], &config).expect("merge the config");
+    log.line(format!("merged config mode {:o}", mode_of(&config)));
+    assert_eq!(mode_of(&config), 0o600, "a merged config is owner-only");
+    let merged: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&config).expect("read")).expect("JSON");
+    assert!(
+        merged["mcpServers"]["user-server"].is_object(),
+        "the user's server stays"
+    );
+    assert!(merged["mcpServers"]["saas-connector"].is_object());
+
+    let target = root.path().join("elsewhere.json");
+    std::fs::write(&target, r#"{"mcpServers":{}}"#).expect("write the symlink target");
+    let planted = root.path().join("workspace/.cursor/planted.json");
+    std::os::unix::fs::symlink(&target, &planted).expect("plant the symlink");
+    merge_and_write_mcp_config(&[connector_server()], &planted).expect("merge the config");
+    let replaced = std::fs::symlink_metadata(&planted).expect("metadata");
+    log.line(format!(
+        "planted path is a symlink after the merge: {}",
+        replaced.file_type().is_symlink()
+    ));
+    assert!(
+        !replaced.file_type().is_symlink(),
+        "the symlink is replaced by the config"
+    );
+    assert_eq!(mode_of(&planted), 0o600);
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("read the target"),
+        r#"{"mcpServers":{}}"#,
+        "nothing is written through the symlink"
+    );
 }
