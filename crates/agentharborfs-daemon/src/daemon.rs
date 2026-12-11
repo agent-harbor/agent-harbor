@@ -124,8 +124,6 @@ mod posix_errno {
     pub const EOPNOTSUPP: u32 = 95;
 }
 
-#[cfg(unix)]
-use std::ffi::CString;
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
@@ -1078,12 +1076,42 @@ fn parse_branch_id_bytes(bytes: &[u8]) -> Result<BranchId, String> {
 }
 
 struct ReadonlyExport {
+    /// The export directory; removed when the export is released or dropped.
     #[allow(dead_code)]
-    temp_dir: TempDir,
-    #[allow(dead_code)]
-    path: PathBuf,
+    dir: ExportDirGuard,
     #[allow(dead_code)]
     snapshot_id: SnapshotId,
+    /// The uid the export was handed to: only it (or root) may release it.
+    owner_uid: u32,
+}
+
+/// Removes a published export directory when its record goes away. The
+/// directory sits in its requester's own directory, so it is removed with
+/// `remove_dir_all`, which never follows a symlink planted in its place
+/// (<https://doc.rust-lang.org/std/fs/fn.remove_dir_all.html>).
+struct ExportDirGuard {
+    path: PathBuf,
+    /// Before publication the export is still a `TempDir` in the staging
+    /// directory, which removes itself.
+    #[allow(dead_code)]
+    staged: Option<TempDir>,
+}
+
+impl Drop for ExportDirGuard {
+    fn drop(&mut self) {
+        if self.staged.is_none() {
+            if let Err(err) = std::fs::remove_dir_all(&self.path) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    warn!(
+                        component = COMPONENT,
+                        path = %self.path.display(),
+                        error = %err,
+                        "failed to remove a released snapshot export"
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Per-session daemon-side state owned by `AgentHarborFsDaemon::sessions`.
@@ -1177,6 +1205,10 @@ pub struct AgentHarborFsDaemon {
     fsevents_ports: HashMap<u32, CFMessagePortWrapper>, // pid -> CFMessagePort for FSEvents
     readonly_exports: HashMap<String, ReadonlyExport>,
     export_counter: u64,
+    /// Where `snapshot.export` materialises exports
+    /// (`crate::export_dir`): the daemon binary sets it beside its socket;
+    /// `None` uses `export_dir::default_export_root`.
+    export_root: Option<PathBuf>,
     process_owners: HashMap<u32, (u32, u32)>,
     default_owner: Option<(u32, u32)>,
     /// Per-session state populated by `Request::CloseSession`
@@ -1386,6 +1418,7 @@ impl AgentHarborFsDaemon {
             fsevents_ports: HashMap::new(),
             readonly_exports: HashMap::new(),
             export_counter: 0,
+            export_root: None,
             process_owners: HashMap::new(),
             default_owner: None,
             sessions: HashMap::new(),
@@ -1582,6 +1615,7 @@ impl AgentHarborFsDaemon {
             fsevents_ports: HashMap::new(),
             readonly_exports: HashMap::new(),
             export_counter: 0,
+            export_root: None,
             process_owners: HashMap::new(),
             default_owner: owner_override,
             sessions: HashMap::new(),
@@ -2952,7 +2986,7 @@ impl AgentHarborFsDaemon {
             }
             Request::SnapshotExportRelease((_, release_req)) => {
                 let token = decode_string(&release_req.cleanup_token)?;
-                self.handle_snapshot_export_release(token.clone())
+                self.handle_snapshot_export_release(token.clone(), Some(client_pid))
                     .map(|_| Response::snapshot_export_release(token))
             }
             Request::SnapshotInfo((_, info_req)) => {
@@ -3931,13 +3965,15 @@ impl AgentHarborFsDaemon {
     /// kernel attested (`crate::peer_credentials`).
     ///
     /// Returns the caller's binding (`None`: an unbound caller, which this
-    /// gate does not restrict) for the request's handler to act on, or the
+    /// gate restricts only in refusing `snapshot.export` and its release,
+    /// `unbound_export_refused`) for the request's handler to act on, or the
     /// response refusing the request. A bound caller is confined to its
     /// branch's scope (`crate::bound_scope`):
     ///
     /// - `snapshot.create` of a branch outside the scope, and
     ///   `snapshot.export` or `snapshot.info` of a snapshot outside it, are
-    ///   `outside_branch_scope`;
+    ///   `outside_branch_scope` (an export of a snapshot in scope is served,
+    ///   to the caller's own uid);
     /// - `branch.create` with an empty `from` (a blank branch reads the lower
     ///   layer: the baseline under interpose) or from a snapshot outside the
     ///   scope is `outside_branch_scope`; one naming a path policy or a
@@ -3956,6 +3992,26 @@ impl AgentHarborFsDaemon {
     ) -> Result<Option<BranchId>, Box<Response>> {
         use crate::bound_scope::{BoundRefusal, REFUSAL_CODE};
         let Some(root) = self.connection_scope(client_pid, endpoint) else {
+            // An export is a host directory handed to its requester. It is
+            // served only on a connection bound to the snapshot's scope —
+            // the session's own processes, which its launcher bound — never
+            // to whoever can open the daemon's socket (audit-mgr #361).
+            if matches!(
+                request,
+                Request::SnapshotExport(_) | Request::SnapshotExportRelease(_)
+            ) {
+                let refusal = BoundRefusal::UnboundExport;
+                warn!(
+                    component = COMPONENT,
+                    client_pid,
+                    refusal = %refusal.message(),
+                    "refused a snapshot export on an unbound connection"
+                );
+                return Err(Box::new(Response::error(
+                    refusal.message(),
+                    Some(REFUSAL_CODE),
+                )));
+            }
             return Ok(None);
         };
         let refuse = |refusal: BoundRefusal| {
@@ -3989,17 +4045,16 @@ impl AgentHarborFsDaemon {
                     }
                 }
             }
-            // Out of scope first (the answer names nothing the caller does
-            // not already hold), then refused as daemon-wide: an export is a
-            // host directory outside every branch.
+            // A bound caller exports only a snapshot in its scope; the export
+            // is handed to the caller's own uid, in its own 0700 directory
+            // (`crate::export_dir`).
             Request::SnapshotExport((_, req)) => match snapshot_in_scope(&req.snapshot) {
-                Ok(true) => return refuse(BoundRefusal::DaemonScope("snapshot.export")),
+                Ok(true) => {}
                 Ok(false) => return refuse(BoundRefusal::OutsideScope),
                 Err(err) => return invalid(err),
             },
-            Request::SnapshotExportRelease(_) => {
-                return refuse(BoundRefusal::DaemonScope("snapshot.export release"));
-            }
+            // Its handler releases only an export handed to the caller's uid.
+            Request::SnapshotExportRelease(_) => {}
             Request::InterposeSetGet((_, req)) if req.value.is_some() => {
                 return refuse(BoundRefusal::DaemonScope("interpose.set"));
             }
@@ -4360,12 +4415,89 @@ impl AgentHarborFsDaemon {
         format!("agentharborfs-export-{}", self.export_counter)
     }
 
+    /// Where this daemon's export root is set by its launcher: beside its
+    /// socket (`export_dir::export_root_for`).
+    pub fn set_export_root(&mut self, root: PathBuf) {
+        self.export_root = Some(root);
+    }
+
     /// Handle a snapshot export request.
+    ///
+    /// The export is materialised in the daemon's staging directory, handed
+    /// to the requesting process's owner without following any symlink it
+    /// holds, and only then renamed into that owner's own 0700 directory
+    /// (`crate::export_dir`; audit-mgr #361). The bound-connection gate has
+    /// already decided that the requester may export this snapshot.
     ///
     /// # Arguments
     /// * `snapshot_id` - The snapshot to export
-    /// * `requester_pid` - Optional PID of the requesting process (for permission adjustment)
+    /// * `requester_pid` - PID of the requesting process; its kernel-attested
+    ///   owner receives the export
     /// * `scoped_path` - Optional subtree path to export (None = full export)
+    #[cfg(unix)]
+    pub fn handle_snapshot_export(
+        &mut self,
+        snapshot_id: SnapshotId,
+        requester_pid: Option<u32>,
+        scoped_path: Option<&Path>,
+    ) -> Result<(PathBuf, String), String> {
+        use std::os::fd::AsFd;
+
+        let (uid, gid) = self.owner_for_pid(requester_pid).ok_or_else(|| {
+            "snapshot export refused: the requester has no known owner".to_string()
+        })?;
+        let export_root =
+            self.export_root.clone().unwrap_or_else(crate::export_dir::default_export_root);
+        let dirs = crate::export_dir::prepare_export_dirs(&export_root, uid, gid)
+            .map_err(|e| format!("failed to prepare the export directory: {e}"))?;
+        let temp_dir = tempfile::Builder::new()
+            .prefix("agentharborfs_ro_")
+            .tempdir_in(&dirs.staging_path)
+            .map_err(|e| format!("failed to create export directory: {}", e))?;
+        let staged_path = temp_dir.path().to_path_buf();
+        let name = staged_path
+            .file_name()
+            .map(|n| n.to_os_string())
+            .ok_or_else(|| "the staged export has no name".to_string())?;
+
+        // Materialize the snapshot contents into the staged export directory.
+        // If scoped_path is provided, only export that subtree
+        self.core
+            .lock()
+            .unwrap()
+            .export_snapshot(snapshot_id, &staged_path, scoped_path)
+            .map_err(|e| format!("failed to export snapshot contents: {:?}", e))?;
+
+        // Hand the finished tree over by descriptor, never through a link,
+        // while only the daemon can reach it; then publish it.
+        let staged = crate::export_dir::open_dir_nofollow(&staged_path)
+            .map_err(|e| format!("failed to open the staged export: {e}"))?;
+        crate::export_dir::give_tree_nofollow(staged.as_fd(), uid, gid)
+            .map_err(|e| format!("failed to hand the export to uid {uid}: {e}"))?;
+        drop(staged);
+        let export_path = crate::export_dir::publish_export(&dirs, &name)
+            .map_err(|e| format!("failed to publish the export: {e}"))?;
+        // Published: the staging `TempDir` no longer owns the directory.
+        let _ = temp_dir.keep();
+
+        let token = self.next_export_token();
+        self.readonly_exports.insert(
+            token.clone(),
+            ReadonlyExport {
+                dir: ExportDirGuard {
+                    path: export_path.clone(),
+                    staged: None,
+                },
+                snapshot_id,
+                owner_uid: uid,
+            },
+        );
+
+        Ok((export_path, token))
+    }
+
+    /// Handle a snapshot export request (no POSIX ownership to hand over).
+    #[cfg(not(unix))]
     pub fn handle_snapshot_export(
         &mut self,
         snapshot_id: SnapshotId,
@@ -4374,50 +4506,50 @@ impl AgentHarborFsDaemon {
     ) -> Result<(PathBuf, String), String> {
         let temp_dir = tempfile::Builder::new()
             .prefix("agentharborfs_ro_")
-            .tempdir_in("/tmp")
+            .tempdir()
             .map_err(|e| format!("failed to create export directory: {}", e))?;
         let export_path = temp_dir.path().to_path_buf();
-
-        // Materialize the snapshot contents into the export directory
-        // If scoped_path is provided, only export that subtree
         self.core
             .lock()
             .unwrap()
             .export_snapshot(snapshot_id, &export_path, scoped_path)
             .map_err(|e| format!("failed to export snapshot contents: {:?}", e))?;
-
+        let owner_uid = self.owner_for_pid(requester_pid).map(|(uid, _)| uid).unwrap_or(0);
         let token = self.next_export_token();
         self.readonly_exports.insert(
             token.clone(),
             ReadonlyExport {
-                temp_dir,
-                path: export_path.clone(),
+                dir: ExportDirGuard {
+                    path: export_path.clone(),
+                    staged: Some(temp_dir),
+                },
                 snapshot_id,
+                owner_uid,
             },
         );
-
-        if let Some((uid, gid)) = self.owner_for_pid(requester_pid) {
-            if let Err(err) = fix_export_permissions(&export_path, uid, gid) {
-                warn!(
-                    component = COMPONENT,
-                    path = %export_path.display(),
-                    error = %err,
-                    "failed to adjust readonly export permissions"
-                );
-            }
-        }
-
         Ok((export_path, token))
     }
 
-    pub fn handle_snapshot_export_release(&mut self, cleanup_token: String) -> Result<(), String> {
-        if let Some(export) = self.readonly_exports.remove(&cleanup_token) {
-            // TempDir is dropped here, removing the directory
-            let _ = export;
-            Ok(())
-        } else {
-            Err("unknown cleanup token".to_string())
+    /// Release an export. Only the uid it was handed to (or root) may
+    /// release it; any other caller gets the answer an unknown token gets.
+    pub fn handle_snapshot_export_release(
+        &mut self,
+        cleanup_token: String,
+        requester_pid: Option<u32>,
+    ) -> Result<(), String> {
+        let requester_uid = self.owner_for_pid(requester_pid).map(|(uid, _)| uid);
+        let may_release = match self.readonly_exports.get(&cleanup_token) {
+            Some(export) => {
+                matches!(requester_uid, Some(uid) if uid == 0 || uid == export.owner_uid)
+            }
+            None => false,
+        };
+        if !may_release {
+            return Err("unknown cleanup token".to_string());
         }
+        // Dropping the record removes the directory.
+        self.readonly_exports.remove(&cleanup_token);
+        Ok(())
     }
 
     fn owner_for_pid(&self, pid: Option<u32>) -> Option<(u32, u32)> {
@@ -4428,36 +4560,6 @@ impl AgentHarborFsDaemon {
         }
         self.default_owner
     }
-}
-
-fn fix_export_permissions(path: &Path, uid: u32, gid: u32) -> std::io::Result<()> {
-    set_owner_and_mode(path, uid, gid, path.is_dir())?;
-    if path.is_dir() {
-        for entry in std::fs::read_dir(path)? {
-            let entry = entry?;
-            fix_export_permissions(&entry.path(), uid, gid)?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn set_owner_and_mode(path: &Path, uid: u32, gid: u32, is_dir: bool) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::PermissionsExt;
-    let c_path = CString::new(path.as_os_str().as_bytes())?;
-    unsafe {
-        libc::chown(c_path.as_ptr(), uid, gid);
-    }
-    let mut perms = std::fs::metadata(path)?.permissions();
-    perms.set_mode(if is_dir { 0o755 } else { 0o644 });
-    std::fs::set_permissions(path, perms)?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn set_owner_and_mode(_path: &Path, _uid: u32, _gid: u32, _is_dir: bool) -> std::io::Result<()> {
-    Ok(())
 }
 
 /// Dispatch a handle-based [`FsRequest`] against the daemon's `FsCore`
@@ -5151,7 +5253,7 @@ pub fn handle_client_connection_with_options(
                                 match daemon
                                     .lock()
                                     .unwrap()
-                                    .handle_snapshot_export_release(token.clone())
+                                    .handle_snapshot_export_release(token.clone(), Some(client_pid))
                                 {
                                     Ok(()) => {
                                         let response = Response::snapshot_export_release(token);

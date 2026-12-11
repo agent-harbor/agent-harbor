@@ -363,6 +363,14 @@ fn main() {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         daemon.lock().unwrap().set_scoped_endpoint_dir(dir);
+        // Exports go beside the socket too, in the session's runtime
+        // directory, never in a shared `/tmp` (audit-mgr #361).
+        daemon
+            .lock()
+            .unwrap()
+            .set_export_root(agentharborfs_daemon::export_dir::export_root_for(
+                std::path::Path::new(&socket_path),
+            ));
     }
 
     // Before the listener exists, so no client can name the workspace

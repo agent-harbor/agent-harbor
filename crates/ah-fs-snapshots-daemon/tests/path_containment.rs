@@ -1,0 +1,502 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Containment of the paths a request names (security audit of the root
+//! snapshots daemon: any peer got local root with one request).
+//!
+//! - `MountAgentHarborFsFuse { mount_point: /etc }` made the daemon
+//!   `create_dir_all` the mount point and chown it to the caller, following
+//!   symlinks.
+//! - `MountAgentHarborFsInterposeWithHints { socket_path: /etc/shadow }` made
+//!   it unlink `/etc/shadow` and chown and chmod `/etc` to the caller, 0770.
+//!
+//! Every such path must now lie under the caller's per-user root
+//! `<base>/<uid>/`, resolved without following symlinks, and is refused
+//! otherwise before anything is created, chowned, chmodded or unlinked.
+//!
+//! These tests drive the request handler (`DaemonState::process_request`) with
+//! a temporary directory standing in for `/`: `<temp>/etc` for `/etc`, and
+//! `<temp>/run/agentharborfsd` for the base of the per-user roots
+//! (`AGENTHARBORFSD_USER_ROOT`). Nothing outside the temporary directory is
+//! touched. They run in a binary of their own because they set the daemon's
+//! environment (helper binaries, runtime directories), which the unit tests
+//! of the managers set too.
+//!
+//! The refusal checks compile against the daemon before the fix (the
+//! regression run on unfixed code): they recognise the refusal by its words
+//! and look at the stand-ins, not at any new API.
+
+#![cfg(unix)]
+
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+use ah_fs_snapshots_daemon::server::{ActiveSessions, DaemonState, PeerCred};
+use ah_fs_snapshots_daemon::types::{
+    AgentHarborFsFuseBackstore, AgentHarborFsFuseMountRequest, AgentHarborFsInterposeMountHints,
+    AgentHarborFsInterposeMountRequest, AgentHarborFsMaterializationMode, Request, Response,
+};
+
+/// Serializes the tests here: they set process-wide environment variables.
+static ENV_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// The uid and gid a request runs as: another user's when the tests run as
+/// root (so a chown to it shows), else the tests' own (a non-root peer may
+/// name only itself).
+fn requester() -> (u32, u32) {
+    // SAFETY: geteuid and getegid have no preconditions.
+    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    if euid == 0 {
+        (4242, 4242)
+    } else {
+        (euid, egid)
+    }
+}
+
+fn log_path(test: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/test-logs/ah-fs-snapshots-daemon");
+    std::fs::create_dir_all(&dir).expect("log dir");
+    dir.join(format!("{test}-{}.log", std::process::id()))
+}
+
+/// Owner, group and mode of a path (not following a symlink).
+type Stat = (u32, u32, u32);
+
+/// The stand-ins as they are: the stat of `/etc` and `/etc/shadow`, and
+/// what `/etc` holds.
+type Snapshot = (Option<Stat>, Option<Stat>, Vec<String>);
+
+/// Owner, group and mode of `path` (not following a symlink), or `None`.
+fn stat(path: &Path) -> Option<Stat> {
+    std::fs::symlink_metadata(path).ok().map(|m| (m.uid(), m.gid(), m.mode()))
+}
+
+fn listing(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+fn write_script(path: &Path, body: &str) {
+    std::fs::write(path, body).expect("write stub");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod stub");
+}
+
+/// Restores an environment variable when dropped.
+struct ScopedEnv {
+    key: &'static str,
+    old: Option<std::ffi::OsString>,
+}
+
+impl ScopedEnv {
+    fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+        let old = std::env::var_os(key);
+        // SAFETY (edition 2024 would require it): the tests here hold
+        // ENV_LOCK, and nothing else in this binary reads the environment.
+        std::env::set_var(key, value);
+        Self { key, old }
+    }
+}
+
+impl Drop for ScopedEnv {
+    fn drop(&mut self) {
+        match self.old.take() {
+            Some(value) => std::env::set_var(self.key, value),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
+
+/// A temporary `/`: `etc/` with `etc/shadow`, the base of the per-user
+/// roots, stub helpers, and the daemon environment pointing at them.
+struct Root {
+    temp: tempfile::TempDir,
+    etc: PathBuf,
+    shadow: PathBuf,
+    base: PathBuf,
+    _env: Vec<ScopedEnv>,
+}
+
+impl Root {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().expect("temp root");
+        let open = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(temp.path(), open.clone()).unwrap();
+        let etc = temp.path().join("etc");
+        std::fs::create_dir(&etc).unwrap();
+        std::fs::set_permissions(&etc, open.clone()).unwrap();
+        let shadow = etc.join("shadow");
+        std::fs::write(&shadow, b"root:*:0:0:::::\n").unwrap();
+        std::fs::set_permissions(&shadow, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let base = temp.path().join("run/agentharborfsd");
+        std::fs::create_dir_all(&base).unwrap();
+        for dir in [temp.path().join("run"), base.clone()] {
+            std::fs::set_permissions(&dir, open.clone()).unwrap();
+        }
+        let stubs = temp.path().join("stubs");
+        std::fs::create_dir(&stubs).unwrap();
+        std::fs::set_permissions(&stubs, open.clone()).unwrap();
+        // A FUSE host that is ready once it made its control file, and an
+        // interpose daemon that is ready once its socket path exists.
+        let fuse_host = stubs.join("agentharborfs-fuse-host");
+        write_script(
+            &fuse_host,
+            "#!/usr/bin/env bash\nset -eu\nmp=\"${@: -1}\"\nmkdir -p \"$mp/.agentharborfs\"\n\
+             touch \"$mp/.agentharborfs/control\"\n\
+             trap 'rm -f \"$mp/.agentharborfs/control\"; exit 0' TERM INT\n\
+             while true; do sleep 1; done\n",
+        );
+        let interpose = stubs.join("agentharborfs-daemon");
+        write_script(
+            &interpose,
+            "#!/usr/bin/env bash\nset -eu\nsock=\"$1\"\ntouch \"$sock\"\n\
+             trap 'rm -f \"$sock\"; exit 0' TERM INT\nwhile true; do sleep 1; done\n",
+        );
+        let fuse_runtime = temp.path().join("fuse-runtime");
+        let env = vec![
+            ScopedEnv::set("AGENTHARBORFSD_USER_ROOT", &base),
+            ScopedEnv::set("AGENTHARBORFS_FUSE_HOST_BIN", &fuse_host),
+            ScopedEnv::set("AGENTHARBORFS_INTERPOSE_DAEMON_BIN", &interpose),
+            ScopedEnv::set("AGENTHARBORFS_FUSE_RUNTIME_DIR", &fuse_runtime),
+        ];
+        Self {
+            temp,
+            etc,
+            shadow,
+            base,
+            _env: env,
+        }
+    }
+
+    fn user_root(&self, uid: u32) -> PathBuf {
+        self.base.join(uid.to_string())
+    }
+
+    /// The stand-ins as they are: `/etc`, `/etc/shadow` and what `/etc` holds.
+    fn snapshot(&self) -> Snapshot {
+        (stat(&self.etc), stat(&self.shadow), listing(&self.etc))
+    }
+
+    fn state(&self) -> DaemonState {
+        DaemonState::new_with_options(
+            "info".to_string(),
+            false,
+            self.temp.path().join("logs"),
+            Vec::new(),
+            Vec::new(),
+            false,
+        )
+    }
+}
+
+fn fuse_request(mount_point: &Path, uid: u32, gid: u32) -> Request {
+    Request::MountAgentHarborFsFuse(AgentHarborFsFuseMountRequest {
+        mount_point: mount_point.to_string_lossy().into_owned().into_bytes(),
+        uid,
+        gid,
+        allow_other: false,
+        allow_root: true,
+        auto_unmount: false,
+        writeback_cache: false,
+        // Short: on unfixed code the stub never satisfies a request that
+        // should have been refused, and the readiness wait is what returns.
+        mount_timeout_ms: 1_500,
+        backstore: AgentHarborFsFuseBackstore::InMemory(Vec::new()),
+        materialization_mode: AgentHarborFsMaterializationMode::default(),
+    })
+}
+
+fn interpose_request(
+    repo: &Path,
+    socket: &Path,
+    runtime: Option<&Path>,
+    uid: u32,
+    gid: u32,
+) -> Request {
+    Request::MountAgentHarborFsInterposeWithHints((
+        AgentHarborFsInterposeMountRequest {
+            repo_root: repo.to_string_lossy().into_owned().into_bytes(),
+            uid,
+            gid,
+            mount_timeout_ms: 1_500,
+        },
+        AgentHarborFsInterposeMountHints {
+            socket_path: socket.to_string_lossy().into_owned().into_bytes(),
+            runtime_dir: runtime
+                .map(|dir| dir.to_string_lossy().into_owned().into_bytes())
+                .unwrap_or_default(),
+        },
+    ))
+}
+
+async fn send(state: &DaemonState, request: Request, uid: u32, gid: u32) -> Response {
+    state
+        .process_request(
+            request,
+            "contain-test".to_string(),
+            Vec::new(),
+            ActiveSessions::new(),
+            Some(PeerCred::new(uid, gid)),
+        )
+        .await
+}
+
+fn refusal_text(response: &Response) -> Option<String> {
+    match response {
+        Response::Error(message) => Some(String::from_utf8_lossy(message).into_owned()),
+        _ => None,
+    }
+}
+
+/// Assert `response` is a containment refusal (the per-user root named in
+/// its words) and that the stand-ins are as they were.
+fn assert_refused_untouched(
+    what: &str,
+    response: &Response,
+    root: &Root,
+    before: &Snapshot,
+    log: &Path,
+) {
+    let after = root.snapshot();
+    let text = refusal_text(response);
+    std::fs::write(
+        log,
+        format!(
+            "{what}\nresponse: {text:?} ({response:?})\nbefore: {before:?}\nafter: {after:?}\n\
+             shadow now: {:?}\n",
+            std::fs::read(&root.shadow)
+                .ok()
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        &after,
+        before,
+        "{what}: the stand-in /etc or /etc/shadow changed; log {}",
+        log.display()
+    );
+    assert!(
+        text.as_deref()
+            .is_some_and(|t| t.contains("refused") && t.contains("per-user root")),
+        "{what}: expected a containment refusal, got {:?} ({response:?}); log {}",
+        text,
+        log.display()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn contain_fuse_mount_point_outside_the_user_root_is_refused() {
+    let _lock = ENV_LOCK.lock().await;
+    let root = Root::new();
+    let state = root.state();
+    let (uid, gid) = requester();
+    let log = log_path("contain_fuse_mount_point_outside_the_user_root_is_refused");
+
+    let before = root.snapshot();
+    let response = send(&state, fuse_request(&root.etc, uid, gid), uid, gid).await;
+    assert_refused_untouched("mount point /etc", &response, &root, &before, &log);
+
+    let fresh = root.etc.join("agentharborfs-mnt");
+    let response = send(&state, fuse_request(&fresh, uid, gid), uid, gid).await;
+    assert_refused_untouched(
+        "mount point /etc/agentharborfs-mnt",
+        &response,
+        &root,
+        &before,
+        &log,
+    );
+    assert!(!fresh.exists(), "a refused mount point must not be created");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn contain_interpose_socket_outside_the_user_root_is_refused() {
+    let _lock = ENV_LOCK.lock().await;
+    let root = Root::new();
+    let state = root.state();
+    let (uid, gid) = requester();
+    let log = log_path("contain_interpose_socket_outside_the_user_root_is_refused");
+    let repo = root.temp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+
+    let before = root.snapshot();
+    let response = send(
+        &state,
+        interpose_request(&repo, &root.shadow, None, uid, gid),
+        uid,
+        gid,
+    )
+    .await;
+    assert_refused_untouched("socket /etc/shadow", &response, &root, &before, &log);
+    assert!(root.shadow.exists(), "/etc/shadow must not be unlinked");
+
+    // A runtime directory hint outside the root is refused the same way.
+    let response = send(
+        &state,
+        interpose_request(
+            &repo,
+            &root.user_root(uid).join("rt/agentharborfs.sock"),
+            Some(&root.etc),
+            uid,
+            gid,
+        ),
+        uid,
+        gid,
+    )
+    .await;
+    assert_refused_untouched("runtime dir /etc", &response, &root, &before, &log);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn contain_symlink_inside_the_user_root_is_refused() {
+    let _lock = ENV_LOCK.lock().await;
+    let root = Root::new();
+    let state = root.state();
+    let (uid, gid) = requester();
+    let log = log_path("contain_symlink_inside_the_user_root_is_refused");
+    let repo = root.temp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+
+    // The per-user root as the daemon keeps it, a directory the caller owns
+    // in it, and the caller's link from there to the stand-in /etc. (A link
+    // directly in the per-user root stands for one left by older daemons.)
+    let user_root = root.user_root(uid);
+    std::fs::create_dir(&user_root).unwrap();
+    std::fs::set_permissions(&user_root, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let own = user_root.join("own");
+    std::fs::create_dir(&own).unwrap();
+    std::os::unix::fs::chown(&own, Some(uid), Some(gid)).unwrap();
+    symlink(&root.etc, own.join("link")).unwrap();
+    symlink(&root.etc, user_root.join("link")).unwrap();
+
+    let before = root.snapshot();
+    for mount_point in [
+        own.join("link"),
+        user_root.join("link"),
+        user_root.join("link/mnt"),
+    ] {
+        let response = send(&state, fuse_request(&mount_point, uid, gid), uid, gid).await;
+        assert_refused_untouched(
+            &format!("mount point {}", mount_point.display()),
+            &response,
+            &root,
+            &before,
+            &log,
+        );
+    }
+    for socket in [own.join("link/shadow"), user_root.join("link/shadow")] {
+        let response = send(
+            &state,
+            interpose_request(&repo, &socket, None, uid, gid),
+            uid,
+            gid,
+        )
+        .await;
+        assert_refused_untouched(
+            &format!("socket {}", socket.display()),
+            &response,
+            &root,
+            &before,
+            &log,
+        );
+    }
+    assert!(
+        root.shadow.exists(),
+        "/etc/shadow must not be unlinked through a link"
+    );
+}
+
+/// The control: paths under the caller's per-user root are served. The
+/// mount point and the runtime directory are made and given to the caller;
+/// the directories above them stay the daemon's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn contain_valid_paths_under_the_user_root_are_served() {
+    let _lock = ENV_LOCK.lock().await;
+    let root = Root::new();
+    let state = root.state();
+    let (uid, gid) = requester();
+    // SAFETY: geteuid has no preconditions.
+    let daemon_uid = unsafe { libc::geteuid() };
+    let log = log_path("contain_valid_paths_under_the_user_root_are_served");
+    let repo = root.temp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    std::fs::set_permissions(&repo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let user_root = root.user_root(uid);
+
+    let mount_point = user_root.join("sessions/fuse-mnt");
+    let fuse = send(&state, fuse_request(&mount_point, uid, gid), uid, gid).await;
+    let fuse_meta = std::fs::metadata(&mount_point)
+        .ok()
+        .map(|m| (m.uid(), m.gid(), m.mode() & 0o777));
+    let sessions_meta = stat(&user_root.join("sessions")).map(|(u, _, m)| (u, m & 0o777));
+    let unmounted = send(
+        &state,
+        Request::UnmountAgentHarborFsFuse(mount_point.to_string_lossy().into_owned().into_bytes()),
+        uid,
+        gid,
+    )
+    .await;
+
+    let socket = user_root.join("sessions/interpose/agentharborfs.sock");
+    let interpose = send(
+        &state,
+        interpose_request(&repo, &socket, None, uid, gid),
+        uid,
+        gid,
+    )
+    .await;
+    let runtime_meta = std::fs::metadata(socket.parent().unwrap())
+        .ok()
+        .map(|m| (m.uid(), m.gid(), m.mode() & 0o777));
+    let interpose_unmounted = send(
+        &state,
+        Request::UnmountAgentHarborFsInterpose(socket.to_string_lossy().into_owned().into_bytes()),
+        uid,
+        gid,
+    )
+    .await;
+    std::fs::write(
+        &log,
+        format!(
+            "fuse: {fuse:?}\nmount point: {fuse_meta:?}\nsessions: {sessions_meta:?}\n\
+             fuse unmount: {unmounted:?}\ninterpose: {interpose:?}\nruntime: {runtime_meta:?}\n\
+             interpose unmount: {interpose_unmounted:?}\n"
+        ),
+    )
+    .unwrap();
+
+    assert!(
+        matches!(fuse, Response::AgentHarborFsFuseStatus(_)),
+        "a mount point under the per-user root is served: {fuse:?}; log {}",
+        log.display()
+    );
+    assert_eq!(
+        fuse_meta,
+        Some((uid, gid, 0o755)),
+        "the mount point is the caller's"
+    );
+    assert_eq!(
+        sessions_meta,
+        Some((daemon_uid, 0o755)),
+        "a directory above it stays the daemon's"
+    );
+    assert!(
+        matches!(interpose, Response::AgentHarborFsInterposeStatus(_)),
+        "a socket under the per-user root is served: {interpose:?}; log {}",
+        log.display()
+    );
+    assert_eq!(
+        runtime_meta,
+        Some((uid, gid, 0o770)),
+        "the runtime directory is the caller's"
+    );
+}

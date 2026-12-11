@@ -5,9 +5,9 @@
 //!
 //! Under interpose every file operation of a session goes to the daemon, so a
 //! hosted session reaches the daemon's control requests as well. The daemon
-//! therefore confines a bound connection itself: it may snapshot and branch
-//! within its own branch's scope and bind itself or its descendants down
-//! into it, and nothing else of the branch and snapshot surface
+//! therefore confines a bound connection itself: it may snapshot, branch and
+//! export within its own branch's scope and bind itself or its descendants
+//! down into it, and nothing else of the branch and snapshot surface
 //! (`issues/2026-11-20-the-interpose-daemon-does-not-confine-bound-connections.org`;
 //! the operator, 2026-11-20: "A branch cannot change its own details, but it
 //! can create new branches").
@@ -49,9 +49,13 @@ pub enum BoundRefusal {
     /// branch cannot change its own details.
     OwnBranchImmutable,
     /// A daemon-wide request (`interpose.set`, `backstore.*`,
-    /// `snapshot.export` and its release, `daemon_state.*`): none of them
-    /// is a request about the caller's own subtree.
+    /// `daemon_state.*`): none of them is a request about the caller's own
+    /// subtree.
     DaemonScope(&'static str),
+    /// `snapshot.export` or its release on an *unbound* connection: an export
+    /// is served only to a connection bound to the snapshot's scope, and
+    /// handed to that connection's own uid (audit-mgr #361).
+    UnboundExport,
 }
 
 impl BoundRefusal {
@@ -73,6 +77,9 @@ impl BoundRefusal {
             BoundRefusal::DaemonScope(what) => {
                 format!("daemon_scope_refused: {what} is a daemon-wide request")
             }
+            BoundRefusal::UnboundExport => "unbound_export_refused: snapshot.export is served \
+                 only on a connection bound to the snapshot's branch scope"
+                .to_string(),
         }
     }
 }
@@ -143,5 +150,6 @@ mod tests {
         assert!(BoundRefusal::PolicyInherited.message().starts_with("branch_policy_inherited"));
         assert!(BoundRefusal::OwnBranchImmutable.message().starts_with("own_branch_immutable"));
         assert!(BoundRefusal::DaemonScope("x").message().starts_with("daemon_scope_refused"));
+        assert!(BoundRefusal::UnboundExport.message().starts_with("unbound_export_refused"));
     }
 }
