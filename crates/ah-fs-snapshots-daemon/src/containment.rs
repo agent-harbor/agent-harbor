@@ -799,26 +799,31 @@ pub fn give_socket_at(
     }
 }
 
-/// Write `bytes` to the regular file `name` in `dir` (made if missing) and
-/// give it to `uid:gid` with `mode`. A symlink there is refused
-/// (`O_NOFOLLOW`), and so is a file of another uid or with other links, so
-/// the daemon never writes through a link to a file elsewhere.
-pub fn write_file_at(
+/// Open the regular file `name` in `dir` for writing (made with `mode` when
+/// missing, `extra_flags` added) and check it is a private regular file of
+/// `uid` or of the daemon: one link, not a FIFO or device. A symlink there
+/// is refused (`O_NOFOLLOW`), and a FIFO fails instead of blocking
+/// (`O_NONBLOCK`), so the daemon never writes through a link to a file
+/// elsewhere. Nothing is truncated before the checks.
+fn open_private_file_at(
     dir: BorrowedFd<'_>,
     name: &CStr,
-    bytes: &[u8],
+    extra_flags: libc::c_int,
     uid: u32,
-    gid: u32,
     mode: libc::mode_t,
-) -> io::Result<()> {
-    use std::io::Write;
-    // SAFETY: `dir` is live and `name` NUL-terminated; no O_TRUNC before
-    // the checks below.
+) -> io::Result<OwnedFd> {
+    // SAFETY: `dir` is live and `name` NUL-terminated; the flags hold no
+    // O_TRUNC.
     let fd = cvt(unsafe {
         libc::openat(
             dir.as_raw_fd(),
             name.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            libc::O_WRONLY
+                | libc::O_CREAT
+                | libc::O_NOFOLLOW
+                | libc::O_CLOEXEC
+                | libc::O_NONBLOCK
+                | extra_flags,
             mode as libc::c_uint,
         )
     })?;
@@ -838,11 +843,85 @@ pub fn write_file_at(
             ),
         ));
     }
+    Ok(fd)
+}
+
+/// Write `bytes` to the regular file `name` in `dir` (made if missing) and
+/// give it to `uid:gid` with `mode`. A symlink there is refused
+/// (`O_NOFOLLOW`), and so is a file of another uid or with other links, so
+/// the daemon never writes through a link to a file elsewhere.
+pub fn write_file_at(
+    dir: BorrowedFd<'_>,
+    name: &CStr,
+    bytes: &[u8],
+    uid: u32,
+    gid: u32,
+    mode: libc::mode_t,
+) -> io::Result<()> {
+    use std::io::Write;
+    let fd = open_private_file_at(dir, name, 0, uid, mode)?;
     // SAFETY: `fd` is a live, writable regular file.
     cvt(unsafe { libc::ftruncate(fd.as_raw_fd(), 0) })?;
     let mut file = std::fs::File::from(fd);
     file.write_all(bytes)?;
     fchown_fchmod(file.as_fd(), uid, gid, mode)
+}
+
+/// Open the regular file `name` in `dir` (made if missing) for appending,
+/// with the checks of [`write_file_at`], and give it to `uid:gid` with
+/// `mode`: a log the daemon hands a child as its stdout and stderr.
+pub fn append_file_at(
+    dir: BorrowedFd<'_>,
+    name: &CStr,
+    uid: u32,
+    gid: u32,
+    mode: libc::mode_t,
+) -> io::Result<std::fs::File> {
+    let fd = open_private_file_at(dir, name, libc::O_APPEND, uid, mode)?;
+    fchown_fchmod(fd.as_fd(), uid, gid, mode)?;
+    Ok(std::fs::File::from(fd))
+}
+
+/// Open the directory `path`, which the daemon's own configuration names,
+/// as one of the daemon's: not through a symlink in its last component
+/// (`O_NOFOLLOW`; the operator chose the components above it), owned by the
+/// daemon's uid, and written by no one else. With `fix_mode`, a directory
+/// the daemon owns is made exactly `fix_mode` through the descriptor (a
+/// permissive umask may have made it group-writable); without it, a
+/// group- or other-writable one is refused. A directory of another uid is
+/// always refused: what the daemon writes or mounts in it could be
+/// redirected by an entry its owner planted.
+pub fn open_daemon_dir(path: &Path, fix_mode: Option<libc::mode_t>) -> io::Result<OwnedFd> {
+    let dir = open_dir_nofollow(path)?;
+    let st = fstat(dir.as_fd())?;
+    let (euid, _) = effective_ids();
+    if st.st_uid != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "it belongs to uid {}, not to the daemon's uid {euid}",
+                st.st_uid
+            ),
+        ));
+    }
+    match fix_mode {
+        Some(mode) => {
+            // SAFETY: `dir` is a live descriptor of a directory the daemon
+            // owns.
+            cvt(unsafe { libc::fchmod(dir.as_raw_fd(), mode) })?;
+        }
+        None if st.st_mode & 0o022 != 0 => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "its mode {:o} lets group or others write to it",
+                    st.st_mode & 0o7777
+                ),
+            ));
+        }
+        None => {}
+    }
+    Ok(dir)
 }
 
 /// Make the directory `name` in `dir` (a directory of the caller's) when
