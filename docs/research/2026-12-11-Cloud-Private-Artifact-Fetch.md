@@ -189,7 +189,10 @@ embedded in setup scripts, private binaries go to GitHub release assets, and eac
 a token in the way most appropriate for its service; creating, uploading and accessing artifacts
 are orthogonal operations a workspace defines, with Agent Harbor shipping implementations; setup
 scripts are managed through each service's means, or browser automation. The spec records the
-answer as CPAF-AREQ2 and keeps §4.2's gateway as a later implementation of the access operation.
+answer as CPAF-AREQ2 and keeps §4.2's gateway as a later implementation of the access operation. On
+CPAF-D2 the operator ruled out manual rotation and accepted a GitHub App: installation tokens
+refreshed by the fleet where a service's API can write its secret, and a long-lived credential
+scoped to the artifact repository elsewhere (CPAF-AREQ3).
 
 ## 7. Sources
 

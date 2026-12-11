@@ -79,10 +79,12 @@ A setup script has no secret mechanism of its own: it runs before the environmen
 set, and Anthropic's agent proxy attaches network secrets only to requests made after Claude Code
 starts, and never to GitHub. So:
 
-- A read-only token may be embedded in the setup script itself (operator decision of 2026-12-11).
-  Everyone who uses the environment can read it in the environment's settings, so give each
-  environment its own token, scoped to the artifact repository alone, and rotate it.
-- Never print the token or write it to a file: the setup snapshot keeps whatever the script wrote.
+- A read-only credential may be embedded in the setup script itself (operator decisions of
+  2026-12-11). Everyone who uses the environment can read it in the environment's settings, so give
+  each environment its own: a private key of the artifact-reader GitHub App, from which the script
+  mints a one-hour token for the artifact repository alone. It needs no rotation, and revoking it
+  affects only that environment.
+- Never print the key or a token, or write either to a file: the setup snapshot keeps whatever the script wrote.
 - Attach the artifact repository to the environment as well; the session's GitHub proxy serves the
   GitHub API only for attached repositories.
 - How the artifacts are created, where they are uploaded and how setup scripts reach them on every
