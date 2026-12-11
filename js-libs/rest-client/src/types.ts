@@ -1532,6 +1532,13 @@ export interface InboxItem {
    */
   server?: string;
   /**
+   * The base URL of the connected server the item lives on, alongside
+   * `server` (any path prefix kept; no userinfo, query, fragment or trailing
+   * `/`). An item with no `session` opens under it: an `unreviewed_note` at
+   * `<serverOrigin>/notes?note=<id>`. Absent for the daemon's own items.
+   */
+  serverOrigin?: string;
+  /**
    * The request the agent parked under, when it named one: the feedback
    * request an answer to the item resolves (not an LLM request id).
    */
@@ -1558,7 +1565,7 @@ export interface InboxItem {
   command?: InboxInteractiveCommand;
   /** The call of a `call_verdict` item (not listed by the server yet). */
   call?: InboxCallVerdict;
-  /** The note of an `unreviewed_note` item; opened at `/notes?note=<id>` on its hub. */
+  /** The note of an `unreviewed_note` item; opened at `/notes?note=<id>` on its hub (under `serverOrigin` for a connected server's). */
   note?: InboxNote;
 }
 
@@ -7247,8 +7254,12 @@ export interface CreateFeedbackRequest {
   attachments?: FeedbackAttachment[];
   /** Agent-supplied structured context */
   context?: unknown;
-  /** Optional session ID that created this request */
-  sessionId?: string;
+  /**
+   * The session that asks. Every feedback request names its session, so an
+   * async request is an inbox item of that session; the server refuses a
+   * request without it with `400`.
+   */
+  sessionId: string;
   /** Optional content directory metadata */
   contentDir?: string;
   /** Human-friendly timeout metadata */

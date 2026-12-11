@@ -1,0 +1,45 @@
+#+TITLE: Time-travel resume keeps no pre-trim backup under .ah/restore/ in the branch
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Time-Travel.md, crates/ah-core/src/session_forker.rs
+  :kind: divergence
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Time-Travel.md vs ah-core session forker
+  :END:
+
+* Observed
+  - =specs/Agent-Time-Travel.md= § "Safety and validation", line 133@0abed1535a: "For resume/trim,
+    operate only on copied artifacts in the SessionBranch. Maintain a backup of pre-trim copies in
+    the branch under =.ah/restore/= for diagnostics."
+  - Code: =crates/ah-core/src/session_forker.rs= (=SessionForker::fork_session= line 1300,
+    =fork_session_with_messages= line 1333, =fork_session_in_place= line 1565) contains no
+    "backup", "pre-trim" or =.ah/= path (=rg -n -i 'backup|pre.trim|\.ah/'= on the file: no match);
+    =rg -n 'ah/restore' crates --type rust= finds nothing. The forker writes the trimmed session
+    through the target agent's session writer from the recorded history rather than copying and
+    truncating the native files, so no pre-trim copy is made at all.
+
+* Expected
+  Either a pre-trim copy in =.ah/restore/= of the branch for every resume/trim fork, or a spec that
+  matches the writer-based fork (the trimmed session is generated, there is no pre-trim artifact to
+  keep) and names what diagnostic record replaces it (e.g. the import coverage report).
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read: Agent-Time-Travel § Safety and
+  validation and flow 2; =session_forker.rs= fork entry points; searches as above.
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Fix the spec: the fork already never touches the original session files (the safety property the
+  sentence protects); replace the =.ah/restore/= sentence with the record the fork does keep.
+
+* Related
+  specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md.
+
+* Confirmation
+  Not yet confirmed. Test idea: a forker test in =crates/ah-core= forking a recorded Claude Code
+  session at a mid-session moment into a temp branch workspace and asserting that
+  =<branch>/.ah/restore/= exists and holds the untrimmed transcript; today the directory is absent.
+  Exact path check; Linux/macOS.

@@ -1,0 +1,77 @@
+#+TITLE: =ah search refs= and =ah search orphans= print "not yet implemented" and exit 0, and Semantic-Index.md describes the crates and cross-reference graph behind them as built
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-cli/src/search.rs (run, SearchCommands::Refs, SearchCommands::Orphans)
+  :spec: =specs/Semantic-Index.md= "Crate Architecture", "CLI Integration (=ah-cli=)"
+  :severity: low
+  :kind: gap
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  =run= answers both subcommands with a message on stderr and success
+  (crates/ah-cli/src/search.rs:238-245@56b0a9b1b7):
+  #+begin_src rust
+  Some(SearchCommands::Refs { .. }) => {
+      eprintln!("ah search refs: not yet implemented");
+      Ok(())
+  }
+  #+end_src
+  (and the same for =Orphans=). The exit status is 0.
+
+  Nothing extracts links or builds a cross-reference graph: there is no
+  =crates/semantic-search= and no =crates/ah-doc-index=, and no =DocLink=,
+  =LinkStrength=, =AhDocIndex= or =cross_reference_graph= anywhere. The index is
+  one crate, =ah-semantic-index=, and =ah search= calls it directly, not through
+  =ah-core=. specs/Repository-Layout.md:649@56b0a9b1b7 records that:
+  "=semantic-search= and =ah-doc-index= — folded into =ah-semantic-index=".
+
+* Expected
+  specs/Semantic-Index.md:468-621@56b0a9b1b7 ("Crate Architecture") says, with
+  no planned marker: "The Semantic Index is implemented across three crate
+  layers", the project-agnostic =semantic-search=, =ah-doc-index= with "Link
+  extraction" and a "Cross-reference graph" (=DocLink=, =LinkStrength=,
+  =cross_reference_graph=), and =ah-core= wiring. "CLI Integration" lists, as
+  working commands:
+  #+begin_example
+  # Show cross-reference graph for a spec
+  ah search refs specs/ACP.md
+
+  # Find orphaned specs (no incoming links)
+  ah search orphans
+  #+end_example
+  (:602-606), and :609 says "These commands delegate to =ah-core= APIs".
+  specs/CLI/search.md documents both subcommands the same way.
+
+  The same spec's own Implementation list (:143-150) names only
+  =crates/ah-semantic-index= files, so the spec contradicts itself.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading; not run.
+
+* Related
+  - issues/2026-12-10-the-manager-agent-crate-architecture-section-describes-a-typescript-only-manager-and-crates-that-no-longer-exist.org
+    (audit area ah-top-6a): the same stale crate names in Manager-Agent.md.
+  - issues/2026-12-10-agent-memory-says-ah-doc-index-watches-and-re-indexes-the-memory-directory-but-no-such-crate-or-watcher-exists.org
+    (audit area ah-top-1): the same for Agent-Memory.md.
+  - Both names are from the audit ledger; neither file is in issues/ at
+    56b0a9b1b7 yet.
+  - specs/Voice-Backend-System.md:366 also names the =semantic-search= crate.
+  - milestones/2026-11-24-Semantic-Index-Embeddings.milestones.org plans no link
+    graph. Searched issues/ for "orphans", "search refs", "ah-doc-index".
+
+* Confirmation
+  Not yet confirmed. =ah search orphans; echo $?= prints
+  "ah search orphans: not yet implemented" and =0=. Expected: a list of
+  documents without incoming links, or a non-zero exit with the commands marked
+  planned in the spec. A CLI test asserting that (and the same for
+  =ah search refs specs/ACP.md=) fails today; a doc check that every crate the
+  "Crate Architecture" section names exists under =crates/= fails on
+  =semantic-search= and =ah-doc-index=. Control: =ah-semantic-index=, which the
+  spec's Implementation list names, passes the doc check.

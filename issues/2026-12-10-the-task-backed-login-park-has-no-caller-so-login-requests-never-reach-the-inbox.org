@@ -1,0 +1,49 @@
+#+TITLE: The task-backed login park (Session::await_login) has no production caller, so a login request never becomes an inbox item
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-running-agent/src/session.rs= (=await_login=), =crates/ah-cli/src/login_acquisition/mod.rs= (=ensure_authenticated=), =crates/ah-rest-server/src/inbox.rs=
+  :severity: medium
+  :classification: MISSING
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =Session::await_login= (session.rs:542-569@0abed1535a) is the only emitter of
+  =SessionEvent::login_required=. =git grep 'await_login(' origin/agents -- crates apps=
+  finds only its definition and test modules (plus the unrelated Electron RPC
+  =call_await_login=). =ensure_authenticated= (login_acquisition/mod.rs:651-697)
+  always long-polls. So the inbox fold (inbox.rs:744, :943) never sees a login item:
+  login requests are absent from =GET /api/v1/inbox=, the selector order, Next/Prev,
+  =ah inbox list=, the TUI dashboard and fleet merges. The WebUI shows login cards
+  only through a separate poll of =/login-requests?status=pending=.
+
+* Expected
+
+  specs/Interactive-Login-Requests.md:221-228: a task-backed caller parks its
+  =Session= via =Session::await_login= → =SessionEvent::LoginRequired=; :392-395: that
+  event is the first-class signal the card keys off. specs/Inbox-Prioritization.md:89
+  and :740-742: a login request is an inbox kind, folded from =login_required=.
+
+* Evidence
+
+  Code reading at 0abed1535a; re-checked by =git grep= at 455b516656 (code read, not run).
+  The existing test =crates/ah-running-agent/tests/login_required_park_release.rs=
+  exercises the method in isolation only.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: an end-to-end test in
+  crates/ah-rest-server/tests that raises a login request for a running session's task
+  through the production path (=ensure_authenticated=), then calls =GET /api/v1/inbox=
+  and asserts a =login_request= item; today there is none. Control: the same request is
+  listed by =GET /login-requests?status=pending= today, and calling
+  =Session::await_login= directly, as login_required_park_release.rs does, emits
+  =login_required=.

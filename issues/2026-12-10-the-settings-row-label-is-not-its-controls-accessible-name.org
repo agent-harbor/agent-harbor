@@ -1,0 +1,62 @@
+#+TITLE: The Settings row label is not its control's accessible name, so five Settings controls have no name
+# cspell:ignore labelledby radiogroups spinbutton
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/pages/settings/SettingsPageView.tsx= (=SettingRow=, =GeneralSettings=, =AgentSettings=)
+  :spec: =specs/Design-System/WebUI/settings.md= SET-5 (Setting row)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  =SettingRow= (=SettingsPageView.tsx:945-955=) renders the label as
+  =<p class="text-sm font-medium text-heading">{props.label}</p>= and the
+  control in a sibling =<div>{props.children}</div>=; nothing ties them
+  together. The controls inside carry no name of their own:
+
+  - Default IDE =<select>= (=:1025=)
+  - Activity Lines =<input type="number" ...>= (=:1035=)
+  - Default Agent =<select>= (=:1107=)
+  - Sandbox Mode =<select>= (=:1114=)
+  - Working Copy Mode =<select>= (=:1121=)
+
+  The Motion and Motion speed rows work around it with =aria-label= on their
+  radiogroups (=:984=, =:1005=).
+
+  Severity: medium. Screen readers announce "combo box" / "spin button" with
+  no name.
+
+* Expected
+
+  =settings.md:87-89= SET-5: "The label is the control's accessible name
+  (=<label for>= or =aria-labelledby=); today the =SettingRow= label is a
+  =<p>= that names nothing."
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git show origin/agents:webui/app/src/pages/settings/SettingsPageView.tsx | sed -n 945,955p=.
+  - A fix in =SettingRow= (an =id= on the label, and =aria-labelledby= on
+    the child or a render prop that passes the id) covers every row.
+
+* Related
+
+  - =settings.md:88-89= notes this gap; no issue or milestone records it.
+  - The "General and Agent Settings save nothing" issue of 2026-12-10
+    covers the same controls' missing behaviour.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea (inferred from source, not run): render the General tab and
+    assert =getByRole('combobox', { name: 'Default IDE' })= and
+    =getByRole('spinbutton', { name: 'Activity Lines' })= resolve; the same
+    for the three Agent Settings selects.

@@ -1,0 +1,40 @@
+#+TITLE: Local-Mode names a POST /api/v1/sessions/{id}/deliver route the REST server does not register
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/Local-Mode.md= § 3.5, =crates/ah-rest-server/src/server.rs=
+  :severity: low
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  The session routes that take input are =/sessions/:id/prompt= (crates/ah-rest-server/src/server.rs:2743@0abed1535a),
+  =/sessions/:id/input= (:2772) and =/sessions/:id/messages= (:2868). =git grep -n '/deliver' origin/agents -- crates/ah-rest-server/src=
+  finds only =/email/outbound/{id}/deliver=; no session route is named =deliver=.
+
+* Expected
+
+  specs/Local-Mode.md:112@0abed1535a (§ 3.5 Local Agent Execution, Session Continuation): "When
+  a dormant session receives input via `POST /api/v1/sessions/{id}/prompt` or `POST
+  /api/v1/sessions/{id}/deliver`, the local daemon materializes a new agent process". The
+  second route should be dropped or replaced by the one that actually resumes a dormant session.
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged when re-checked at 61eecd26de (code read, not run).
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. Reproduction that would show the expected behaviour:
+  =curl -X POST http://127.0.0.1:3001/api/v1/sessions/<id>/deliver= on a dormant session is
+  accepted and resumes it, as the spec says. Today it returns 404. Control: the same request to
+  =/api/v1/sessions/<id>/prompt= is routed (not 404). If the spec is corrected instead, the
+  check is by reading: the cited line no longer names =/deliver=.

@@ -1,0 +1,56 @@
+#+TITLE: "Whose queue a producer publishes to" cites an asymmetry "recorded in § Implementation gap" that the section has never recorded
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Notification-Channel.md, crates/ah-cli/src/session_progress.rs
+  :kind: contradiction
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Notification-Channel.md vs ah-cli session_progress
+  :END:
+
+* Observed
+  =specs/Agent-Notification-Channel.md= § "Whose queue a producer publishes to", lines
+  2188-2192@0abed1535a: "An id that names no session row is still used — the producer
+  does not resolve it the way =ah agent notifications= does, which is the asymmetry
+  recorded in §_Implementation gap_ — so an exported-but-empty variable must not become
+  a queue key nothing can ever open."
+
+  § "Implementation gap" (lines 3596-3607@0abed1535a) lists the macOS chroot drain
+  endpoint, class 1 without a trace, and the AHR log, followed by the shipped-features
+  paragraph. It says nothing about a producer using an id that names no session row. In
+  the commit that introduced the sentence (d5bb1517ba, 2026-10-03) the section did not
+  record it either. The reference has been dangling since it was written.
+
+  The code does have the asymmetry: =crates/ah-cli/src/session_progress.rs=
+  =resolve_recipient_session= (line 1112@0abed1535a) trims and uses whatever id a source
+  names, without looking up a session row.
+
+* Expected
+  A cross-reference should point at text that exists. Either § "Implementation gap"
+  records the asymmetry (an unresolved recipient id becomes a queue key that the
+  monitor, which resolves the row, may never open), or the sentence states it without
+  the reference.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read: spec lines 2117-2200 and
+  3596-3607, =git show d5bb1517ba:specs/Agent-Notification-Channel.md= § "Implementation
+  gap", =session_progress.rs= lines 1100-1160.
+  Re-checked at f358c1fb7f: still present. The sentence is now at lines 2207-2211 of the tip and
+  § "Implementation gap" (line 3625) still does not record the asymmetry;
+  =resolve_recipient_session= is at line 1117.
+
+* Suggested direction
+  Add one bullet to § "Implementation gap" stating the asymmetry, or drop the clause.
+
+* Related
+  None.
+
+* Confirmation
+  Not yet confirmed. Doc check: § "Implementation gap" of
+  =specs/Agent-Notification-Channel.md= should contain a bullet about a producer using a
+  recipient id that names no session row. Today it does not. Behavioural test idea, in
+  =crates/ah-cli/src/session_progress.rs= tests, all platforms:
+  =resolve_recipient_session(None, Some("no-such-session"), None)= returns that id
+  unchanged (it does today), documenting the asymmetry the spec should record.

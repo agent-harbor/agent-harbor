@@ -406,6 +406,7 @@ fn item(
         cache_warmth,
         budget: None,
         server: None,
+        server_origin: None,
         request_id: None,
         manager: None,
         manager_role: None,
@@ -417,6 +418,7 @@ fn item(
         note: None,
         last_message: None,
         manager_disposition: None,
+        rotation: None,
     }
 }
 

@@ -1,0 +1,66 @@
+#+TITLE: Nothing moves a login request to Completed when the login is detected, so ah ask long-polls forever and the surface respawns
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/use_cmd/desktop/login_session_cmd.rs=, =electron-app/src/main/automation-rpc.ts= (=handleAwaitLogin=), =crates/ah-cli/src/login_acquisition/gateway.rs=
+  :severity: high
+  :classification: MISSING
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  The request-scoped =ah desktop login-session --request-id <id>= polls
+  =verify_chat_service_login_with_display_session= and, on =status.authenticated=,
+  kills Chromium, prints =Login result: …= and returns =Ok(())=
+  (login_session_cmd.rs:798-826@0abed1535a). It never calls
+  =POST /api/v1/login-requests/{id}/transition=. Electron's =handleAwaitLogin=
+  (automation-rpc.ts:1880-2010) returns =authenticated= / =carry_failed= to its RPC
+  caller and does not touch the REST record either.
+
+  =rg -n 'login-requests/.*transition|transition_login' crates/ah-cli/src crates/ah-credentials/src electron-app/src=
+  finds nothing; the only production clients of the transition route are the WebUI
+  Cancel (=withdrawn=) and =ah capabilities=.
+
+  Consequences: the =ah ask= gateway (gateway.rs:77-104) long-polls a record that
+  stays =Pending= and, raised without =expiresAt=, waits forever; the next viewer
+  heartbeat (handlers/login.rs:835-875) sees the login-session gone and
+  re-provisions a surface; the card's ✓ state is unreachable.
+
+* Expected
+
+  specs/Interactive-Login-Requests.md § Completion detection (Normative decision 6,
+  :312-318@0abed1535a): on the first =authenticated= observation the request runs the
+  Credential carry and only then transitions =Pending → Completed=, firing the resume
+  seam (deliver to the parked session, or satisfy the long-poll). Also :336-343 and
+  the in-place success state at :376-385.
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged at 455b516656 (re-checked at 455b516656; code read,
+  not run). The only test,
+  =crates/ah-rest-server/tests/login_completion_resume.rs:221-232=, calls
+  =transition_login_request(… Completed)= directly; its comment calls this "the same
+  path the electron-side carry-gate drives", which no production code does.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it:
+  - An integration test (beside =crates/ah-rest-server/tests/login_completion_resume.rs=)
+    that spawns the request-scoped login-session against a verify stub that reports
+    authenticated, and asserts that the record becomes =completed= and that a waiting
+    long-poll returns. It fails today: the login-session prints "Login result:
+    authenticated" and exits, and the record stays =pending=. Control: the existing test's
+    direct =transition_login_request(… Completed)= call completes the record and releases
+    the long-poll in the same fixture.
+  - An end-to-end run: with =AH_LOGIN_AUTO_PROVISION=1=, raise via =ah ask --service gemini=
+    with an expired profile and complete the login in =/novnc/{id}/=. Expected: login-session
+    prints "Login result: authenticated", =GET /api/v1/login-requests/{id}= says
+    =completed= and =ah ask= returns. Today the record still says =pending= and =ah ask=
+    keeps polling. Linux, with the Chromium login host.

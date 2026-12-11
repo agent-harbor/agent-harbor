@@ -1,0 +1,70 @@
+#+TITLE: The Extension default editor silently drops a malformed option override and enables the Extension without it
+# cspell:ignore describedby extensionsdefaulteditors
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/pages/settings/SettingsPageView.tsx= (=parseOptionsInput=, =ExtensionsDefaultEditors= =handleAdd= and add form)
+  :spec: =specs/Design-System/WebUI/settings.md= SET-61 (Add form), SET-13 (Helper and error text)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  =parseOptionsInput= (=SettingsPageView.tsx:1333-1343=) splits on commas and
+  skips any piece without a key before an ===:
+
+  #+begin_src ts
+  const eq = trimmed.indexOf('=');
+  if (eq <= 0) continue;
+  #+end_src
+
+  =handleAdd= (=:1379-1397=) then sends whatever survived:
+  =Object.keys(options).length > 0 ? { name, options } : { name }=. So
+  =foo=, =foo:bar= or ==bar= are dropped, and the Extension is enabled with
+  no options and no message. The form's two inputs are named only by
+  =aria-label= and =placeholder= (=:1448-1463=); there is no visible label
+  and no example under the overrides field.
+
+  Severity: medium. A typed override is lost without a word, and the Extension
+  is enabled with default options at an org-wide scope.
+
+* Expected
+
+  =settings.md:378-380= SET-61: "Add form: Extension name and option
+  overrides (=key=value, …=) inputs with visible labels and an example under
+  the overrides field; an Enable button. A malformed override is a field
+  error (SET-13), not a banner."
+
+  =settings.md:129-133= SET-13: "A validation error replaces the helper:
+  12 px, =--status-error= (...), linked by =aria-describedby=, and the
+  control's border turns =--status-error=."
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git show origin/agents:webui/app/src/pages/settings/SettingsPageView.tsx | sed -n 1333,1343p=.
+
+* Related
+
+  - The row-level SET-62 deltas (tier badge, mono options chip, "Remove"
+    label) are in the 2026-12-10 Settings small-details issue.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Reproduction (inferred from source, not run): story
+    =components-settings-extensionsdefaulteditors--default=, name
+    =figma-wireframing=, overrides =foo=, Enable; the request carries no
+    options and nothing on the page mentions =foo=.
+
+  - Test idea: in =routes/(app)/__tests__/settings.extensions.defaults.test.tsx=,
+    type =foo= into "Option overrides", submit, and assert
+    =setExtensionDefaults= was not called and the overrides input has
+    =aria-invalid="true"= with an =aria-describedby= error.

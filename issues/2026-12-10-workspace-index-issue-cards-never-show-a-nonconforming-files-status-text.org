@@ -1,0 +1,70 @@
+#+TITLE: Workspace index issue cards never show a nonconforming file's :status: text
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx= (=IssueCard=)
+  :spec: =specs/Design-System/WebUI/workspace-index.md= WSI-17 (§ 2.3 Issue cards)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  =IssueCard= (=WorkspaceIndexPageView.tsx:93-115@70a2eb2cae=) renders the
+  status pill, the =:recorded:= date, the title and the =:area:= line. It never
+  reads =props.issue.statusText=.
+
+  =statusText= is shown only in the right sidebar's contents
+  (=IssueContents=, =:172-174@70a2eb2cae=):
+  =<Show when={props.issue.statusText && props.issue.statusText !== props.issue.status}>=.
+
+  The listing already carries the text: =WorkspaceIssue.status_text= ("=:status:=
+  as written; =None= when absent", =crates/ah-rest-api-contract/src/workspace_index.rs:170-171@70a2eb2cae=),
+  and the story fixture fills =statusText= for every item. Nothing has to be
+  fetched to show it.
+
+  The story =Nonconforming= (=webui/app/src/stories/pages/WorkspaceIndex.stories.tsx:245-249@70a2eb2cae=)
+  is documented as "cards with their =:status:= text (WSI-17)", but its cards
+  show only =NONCONFORMING=.
+
+  Severity: medium. A nonconforming card shows only the pill, so the reason
+  the file is listed is hidden until it is opened.
+
+* Expected
+
+  =specs/Design-System/WebUI/workspace-index.md:229-232@70a2eb2cae= (WSI-17):
+  "A =nonconforming= card shows its =:status:= text after the pill (e.g. =fixed
+  in 4989e26d95=), muted at ≥ 4.5:1, one line — the reason it is listed
+  (WSIX-AREQ5: listed "with its full =:status:= text"). A card with no
+  =:status:= property says =no :status:=."
+
+  WSI-15 (=:221-224=) lists what an issue card shows "exactly"; WSI-17 is the
+  stated addition for =nonconforming= cards.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Read of =IssueCard= and =IssueContents= at =70a2eb2cae=.
+  - Inferred from source, not measured.
+  - Repro: story =pages-workspace-index--nonconforming=: the cards show the
+    pill, date, title and area only.
+
+* Related
+
+  - =specs/Design-System/WebUI/spec-audit.md:942-946= records the PRD-side
+    contradiction (WSIX-AREQ4 vs WSIX-AREQ5) only, not this code gap.
+  - =issues/2026-12-10-campaign-results-md-reports-states-workspace-index-and-states-arena-leaderboard-as-exited-while-their-hard-gates-fail.org=
+    (the story claims states the view does not render).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea: render the page with one issue =status: 'nonconforming',
+    statusText: 'fixed in abc'= and one with =statusText: null=; expect
+    =fixed in abc= and =no :status:= inside their =workspace-index-row= cards.

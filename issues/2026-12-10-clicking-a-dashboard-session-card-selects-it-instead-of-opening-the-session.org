@@ -1,0 +1,66 @@
+#+TITLE: Clicking a dashboard session card selects it instead of opening the session
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/components/task-feed/session/SessionCard.tsx= (=handleSelect=), =webui/shared/src/components/task-feed/session/SessionCardView.tsx= (the card root's =onClick={props.onSelect}=)
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-59, DASH-24; =specs/WebUI-PRD.md= § Task Feed Cards (keyboard-only selection, click behavior)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  The card root's click handler is =onClick={props.onSelect}=
+  (=webui/shared/src/components/task-feed/session/SessionCardView.tsx:406@70a2eb2cae=). On the
+  dashboard =onSelect= is =handleSelect= (=webui/app/src/components/task-feed/session/SessionCard.tsx:51-57=,
+  passed at =:71=), which sets the keyboard index, the session focus and =selectedSessionId=. The
+  card then draws =SESSION_CARD_SELECTED= (=border-brand bg-brand/[0.06]=, =SessionCardView.tsx:80=).
+  Nothing navigates; only the title link (=SessionCardView.tsx:423-431=, =detailHref=) opens the
+  session.
+
+  The unit test records the conflict but asserts the current behaviour:
+  =test_session_card_click_no_selection= (=webui/app/src/components/task-feed/session/SessionCard.test.tsx:798-813=)
+  says "NOTE: Current implementation contradicts PRD - it DOES select on click" and "TODO: Update
+  SessionCard.tsx to remove onClick={handleSelect}", then expects =setSessionFocus= to have been
+  called.
+
+  Severity: medium. A click on the card does nothing visible except a
+  selection style the spec reserves for the keyboard.
+
+* Expected
+
+  - =specs/Design-System/WebUI/dashboard.md:370-372@70a2eb2cae= (DASH-59): "Whole card is a click
+    target opening the task-details page; the title is the real link (middle-click opens a new
+    tab); inner buttons (actions, progress bar, research thread, filter) stop propagation."
+  - =dashboard.md:183-188= (DASH-24): the selected style is for keyboard selection; "mouse click does
+    not show it".
+  - =specs/WebUI-PRD.md:941-942@70a2eb2cae=: "Cards display blue border *ONLY when selected via
+    keyboard*"; "Click title to navigate to task details".
+
+  A click on the card body opens the session (DASH-59) and does not show the keyboard-selected
+  style.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Read the lines above at =70a2eb2cae=.
+  - Inferred from source, not measured.
+
+* Related
+
+  - =issues/2026-12-10-dash-24-allows-only-border-and-ring-for-a-selected-card-where-lsb-20-and-lsb-33-require-a-brand-tint.org=
+    (audit ah-ds-a: what the selected style looks like, a separate question).
+  - =issues/2026-12-10-the-task-cards-title-is-not-a-link.org= (audit ah-ds-a: the task card's title).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test: turn =test_session_card_click_no_selection= into the assertion its comment describes:
+    after =card.click()= expect =setSessionFocus= not called and the router to have navigated to
+    the card's =detailHref=.

@@ -1,0 +1,76 @@
+#+TITLE: The sticky "message in effect" disappears in a long (virtualized) feed once its row leaves the DOM
+# cspell:ignore overscan
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/shared/src/components/activity-feed/StickyMessage.tsx= (=measure=, =jump=), =webui/shared/src/components/activity-feed/ActivityFeedView.tsx= (=VIRTUAL_FROM=, =virtualized=), =webui/shared/src/hooks/createRowVirtualizer.ts= (=overscanPx=)
+  :spec: =specs/Design-System/WebUI/activity-feed-gui.md= FST-B-30 (The user message in effect sticks to the top), FST-B-55 (A long session is a virtual list)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  =StickyMessage= finds the message in effect only by querying the rendered rows:
+
+  - =StickyMessage.tsx:95-109@70a2eb2cae= (=measure=):
+    : for (const row of scroller.querySelectorAll('[data-feed-row][data-row-kind="user"]')) {
+    :   if (row.getBoundingClientRect().top > zone) break;
+    :   found = row;
+    : }
+    : if (!found || found.getBoundingClientRect().bottom > top + STICKY_ZONE) return show(undefined);
+  - The feed virtualizes above 150 top-level rows (=ActivityFeedView.tsx:1935=, =VIRTUAL_FROM = 150=;
+    =:2131= =virtualized = () => … visibleTop().length > VIRTUAL_FROM=). The virtualizer renders the viewport
+    plus =overscanPx=, 300 px by default (=createRowVirtualizer.ts:69=, =:129-130=). The only row it keeps
+    outside the window is =keepRowId=, the fork row (=ActivityFeedView.tsx:2138-2143=).
+  - So once the last human message above the viewport is more than about 300 px above it, its row is
+    unmounted, =querySelectorAll= finds no user row above the zone, and =show(undefined)= hides the copy.
+  - =jump()= (=StickyMessage.tsx:139-144=) also looks up the row in the DOM and returns when it is absent, so
+    a click on a copy shown just before the row unmounts can do nothing.
+
+  No test covers the sticky message: =git grep -ln "StickyMessage\|data-sticky-user\|af-sticky" origin/agents
+  -- webui= finds only =StickyMessage.tsx=, =sticky-message.css= and =ActivityFeed.tsx=.
+
+  Severity: medium. In any session over 150 rows the sticky copy vanishes once
+  the reader scrolls about 300 px past the last human message, which is when
+  it is needed.
+
+* Expected
+
+  - =specs/Design-System/WebUI/activity-feed-gui.md:478-487@70a2eb2cae= (FST-B-30): "While the feed scrolls, the
+    latest human message (self or another operator) whose top is at or above the top of the visible feed —
+    the message in effect for the activity being read, not the newest overall — is shown stuck to the top …
+    A click (or Enter on focus) scrolls to that message and expands it."
+  - =activity-feed-gui.md:980-983= (FST-B-55): "From 150 top-level rows only the rows near the viewport are in
+    the DOM … a seek is an index lookup and a scroll."
+
+  The two together require the message in effect to be resolved from the item list, not from the DOM.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  Read from the source at =70a2eb2cae=; not exercised.
+
+  Fix direction: pick the message in effect from the visible item list with the virtualizer's offsets
+  (=offsetOf= / =indexAtOffset=), and have =jump()= scroll by index (=scrollToIndex=) before looking for the
+  row.
+
+* Related
+
+  - =milestones/2026-11-30-WebUI-Brief-Gaps.milestones.org= WBG-M2 (members of an expanded group are not
+    windowed; another FST-B-55 gap).
+  - =issues/2026-12-10-feed-53-caps-sticky-elements-at-24px-while-fst-b-30-adds-a-32px-sticky-message.org=
+    (audit ah-ds-a; the sticky message's height, not its presence).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: reuse the long fixture of =webui/app/src/components/task-details/__tests__/activity-feed.test.tsx=
+  (=describe('tdp_areq25 the virtualized feed')=, line 209) with one =user_input= near the top. Scroll the
+  container 2,000 px below it and expect =[data-sticky-user]= to be present; today it is absent.
