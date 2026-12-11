@@ -1,0 +1,102 @@
+#+TITLE: Remote-LLM-Proxy-Account-Selection.md says the proxy accepts =burn_hint= (it refuses it) and marks built behaviour as proposed
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 56b0a9b1b7
+  :area: =crates/llm-api-proxy/src/remote/capture.rs= (=CaptureSessionRequest=)
+  :spec: =specs/Remote-LLM-Proxy-Account-Selection.md= § The capture-session request; § Which account a session gets step 4; ASTR-AREQ1; § Operator-initiated switch
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-8, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  - =CaptureSessionRequest= is =#[serde(deny_unknown_fields)]= and has
+    =launch_class= and =deferral_age_ms= but no =burn_hint= and no =model=
+    (crates/llm-api-proxy/src/remote/capture.rs:240-304@56b0a9b1b7). An opening
+    that carries =burn_hint= is refused =400
+    remote_proxy_invalid_capture_session_request=
+    (=CaptureSessions::parse_request=, capture.rs:1497-1503@56b0a9b1b7).
+  - Live load already uses the 3-hour inference window and the 30-minute grace
+    for a session with no inference yet (=LIVE_INFERENCE_WINDOW=,
+    =LIVE_GRACE_WITHOUT_INFERENCE=, crates/llm-api-proxy/src/remote/selection.rs:76-81@56b0a9b1b7);
+    EWS14 ("Live load counts inference within 3 hours") is =completed= in
+    milestones/2026-11-14-Expiry-Weighted-Selection.milestones.org:3623@56b0a9b1b7.
+  - The strategy reordering (=highest-limit=, =round-robin=) is built
+    (=StrategyReadings=, selection.rs:2050ff), the device sends
+    =selection_strategy= only for those two and refuses the launch with
+    =remote_proxy_unknown_strategy= on an older host
+    (crates/ah-cli/src/agent/remote_llm_proxy.rs:868-871, 957-1000@56b0a9b1b7).
+  - The operator-initiated switch already refuses a limited or unhealthy target,
+    and one that already is the session's account, with =target_not_permitted=
+    (=ConnectionInjection::operator_switch=,
+    crates/llm-api-proxy/src/remote/injection.rs:3609-3644@56b0a9b1b7).
+
+  Impact: the status markers contradict each other and the wire contract; no
+  runtime fault, but a device written to the ✓ text gets a 400
+
+* Expected
+  The spec states each of these two ways at once:
+  - specs/Remote-LLM-Proxy-Account-Selection.md:78-85@56b0a9b1b7 ("🚧 Proposed …
+    the request gains the optional =model=, =launch_class=, =deferral_age_ms= and
+    =burn_hint=") vs :185-196 ("✓ Implemented … The opening request may also carry
+    =launch_class=, =deferral_age_ms= and =burn_hint=").
+    Only =launch_class= and =deferral_age_ms= are accepted. =burn_hint= is still
+    open work (OD-17 in specs/Credentials-Management.md; deliverable in
+    milestones/2026-11-15-Model-Access-And-Reserve-Planning.milestones.org:478).
+  - :153-159 states the 3-hour rule and its 30-minute grace "(proposed)", then
+    says "until EWS14 ships, any request within the last 30 minutes counts".
+    EWS14 has shipped.
+  - :339 "Headroom and recency =[status:proposed]=" and :368 "a device sends it
+    =[status:proposed]=" describe behaviour that is built and tested
+    (=remote_account_selection_strategies.rs=,
+    =e2e_remote_proxy_account_switch_by_strategy_orders_by_headroom_and_recency=).
+  - :1131-1141 first says "a target must be one the policy permits and not
+    limited" as a requirement, then marks the refusal of a limited/unhealthy/
+    current target as =[status:proposed]=. It is implemented.
+
+* Evidence
+  Inferred from reading the specifications and the code at `agents` 56b0a9b1b7; nothing
+  was built or run (code reading during the ah-top-8 spec/implementation audit; not
+  measured in a process).
+
+  =git show origin/agents:crates/llm-api-proxy/src/remote/capture.rs | sed -n 240,304p=
+  lists the request fields.
+  Fix: in the step-4 ✓ bullet, list only =launch_class= and =deferral_age_ms=, and
+  leave =model= and =burn_hint= in the 🚧 paragraph. Drop "(proposed)", the
+  EWS14 caveat and the three =[status:proposed]= tags.
+
+* Related
+  - milestones/2026-11-15-Model-Access-And-Reserve-Planning.milestones.org (=burn_hint=)
+  - specs/Credentials-Management.md OD-17
+  - milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org M7 (operator switch, completed)
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a test in
+  =crates/llm-api-proxy/tests/remote_account_selection_admission.rs= (beside
+  the existing =deferral_age_ms= cases) that drives =serve-remote= through
+  =CaptureSessions::parse_request=. Test idea from the audit: post a
+  capture-session request with
+  ={"ah_session_id":"s","agent":"claude","burn_hint":{"burn_p90":1,"total_p90":1}}=
+  to =serve-remote= and observe =400 remote_proxy_invalid_capture_session_request=.
+  The step-4 text says that opening is accepted.
+  - Assertion 1 (=burn_hint=): the step-4 ✓ text expects that opening to be
+    accepted (=200=, a session opened). It fails today with the =400= above.
+    Control: the same opening with =launch_class= and =deferral_age_ms= and no
+    =burn_hint= is accepted, both today and after the fix.
+  - Assertions 2-4 (the three built features marked proposed) are text checks,
+    because each is already covered by a passing test: the live-load window
+    by =is_live_load= (selection.rs), the strategy reordering by
+    =remote_account_selection_strategies.rs= and
+    =e2e_remote_proxy_account_switch_by_strategy_orders_by_headroom_and_recency=,
+    and the operator-switch refusal by =target_not_permitted= in
+    =crates/ah-cli/tests/remote_llm_proxy_e2e.rs=. The finding is demonstrated
+    when those tests pass at the commit while specs/Remote-LLM-Proxy-Account-Selection.md
+    :153-159, :339, :368 and :1131-1141 still mark the same behaviour
+    "(proposed)" or =[status:proposed]=. Control: a section the spec marks ✓
+    and the code implements (=launch_class= acceptance) carries no such
+    marker.
+  Platform-independent; Linux CI suffices.
