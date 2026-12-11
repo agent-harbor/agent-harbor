@@ -44,7 +44,7 @@
 
 ** PHN-S1: The specs: Phone-PWA.md, and the rough-note mode
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on:
    :complexity: medium
    :END:
