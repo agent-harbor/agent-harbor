@@ -238,8 +238,7 @@ in the terminal. It holds no Manager session of its own: each message the
 operator types goes through the turn router
 ([Manager-Agent.md → The turn router](../Manager-Agent.md#the-turn-router)),
 and each conversation's fused stream is shown as its chat. No fork outlives its
-conversation's stickiness window. _☐ Proposed 2026-12-10 (operator ruling relayed
-by fm-mgr: the operator's fork goes away), approval pending._ A failed seed ends
+conversation's stickiness window. _Approved 2026-12-11 by ZK (FM27 Manager conversations)._ A failed seed ends
 the command with the proxy's reason. The
 state of each launch (feed state, the system prompt file, the captures with
 S's ledger) is under `<ah state>/manager-seed/<conversation>/`.

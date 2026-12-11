@@ -1,0 +1,57 @@
+#+TITLE: An empty workspace index says "No issue matches the filter." instead of saying there are no issue files
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx= (listing =Switch=, =shown()=, =total()=)
+  :spec: =specs/Design-System/WebUI/workspace-index.md= WSI-44 (§ 2.9 Page-level states)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  The listing has one empty branch, =WorkspaceIndexPageView.tsx:455-457@70a2eb2cae=:
+  =<Match when={shown() === 0}>= → =No {noun()} matches the filter.=
+
+  It does not look at =total()= (=:309@70a2eb2cae=). A workspace whose listing
+  has zero items therefore reads "No issue matches the filter." (or "No AREQ
+  matches the filter."). =git grep -n 'No issue files' origin/agents -- webui/=
+  finds nothing.
+
+  The story =EmptyWorkspace= (=WorkspaceIndex.stories.tsx:251-263@70a2eb2cae=,
+  "A workspace with no issue files (WSI-44)") returns =items: []= and shows
+  the no-match text.
+
+  Severity: medium. The page blames the filter for an empty workspace;
+  clearing the filter changes nothing and the user is not told why.
+
+* Expected
+
+  =specs/Design-System/WebUI/workspace-index.md:371-373@70a2eb2cae= (WSI-44):
+  "Nothing listed: a workspace with no issue files (or no cards) says so in
+  words (=No issue files under issues/.=), distinct from the no-match state."
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Read of the view at =70a2eb2cae=; the grep above.
+  - Inferred from source, not measured.
+  - Repro: story =pages-workspace-index--empty-workspace=.
+
+* Related
+
+  - =issues/2026-12-10-the-workspace-index-no-match-state-has-no-reset-filter-button.org=
+    (the no-match state proper).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea: render with =listIssues= returning =items: []= and expect
+    =No issue files under issues/.= and no "matches the filter" text; same on
+    the AREQs tab with its own wording.

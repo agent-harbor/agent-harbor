@@ -126,6 +126,18 @@
             ahPackage = self'.packages.ah;
           };
         }
+        // pkgs.lib.optionalAttrs (self'.packages ? ah) {
+          # The hub database's backups (FHA-M6, t_hub_pg_backup_restore): WAL
+          # archiving and a full backup into an encrypted SFTP repository from a
+          # node on LUKS, the restore drill, and a point-in-time restore onto a
+          # fresh node behind the restore barrier, which the packaged `ah`
+          # raises and a hub on the restored database obeys (Durable-HA M20).
+          # `just test-nixos-hub-pg-backup-restore` runs it against a local build.
+          ah-hub-pg-backup-restore-test = import ./nixos-modules/tests/ah-hub-pg-backup-restore-test.nix {
+            inherit pkgs system;
+            ahPackage = self'.packages.ah;
+          };
+        }
         // {
           # Test the Admin API service module and runtime EnvironmentFile boundary.
           ah-admin-api-test = import ./nixos-modules/tests/ah-admin-api-test.nix {
@@ -224,14 +236,6 @@
           # The hub's PostgreSQL pair (FHA-M6, t_hub_pg_failover): Patroni with
           # etcd, synchronous replication, the router; the primary powered off.
           ah-hub-pg-failover-test = import ./nixos-modules/tests/ah-hub-pg-failover-test.nix {
-            inherit pkgs system;
-          };
-
-          # The hub database's backups (FHA-M6, t_hub_pg_backup_restore): WAL
-          # archiving and a full backup into an encrypted SFTP repository from a
-          # node on LUKS, the restore drill, and a point-in-time restore onto a
-          # fresh node behind the restore-barrier hook.
-          ah-hub-pg-backup-restore-test = import ./nixos-modules/tests/ah-hub-pg-backup-restore-test.nix {
             inherit pkgs system;
           };
 

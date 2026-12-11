@@ -1,0 +1,74 @@
+#+TITLE: Agent-Capability-Model.md still marks the screen-facts records as planned, though they landed with status-row M16, and quotes a facet-diff wording the code does not print
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Capability-Model.md, crates/ah-scenario-format/src/agent_question/screen_facts.rs
+  :kind: stale
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Capability-Model.md vs ah-scenario-format screen facts
+  :END:
+
+* Observed
+
+  =specs/Agent-Capability-Model.md= § "Status-Row Facts on the Agent's
+  Screen" (lines 255-257 @0abed1535a):
+
+  #+begin_quote
+  - **Records** (`crates/ah-scenario-format/src/agent_question/screen_facts.rs`,
+    ☐ planned, M16 of the status-row plan), each citing the captured screen it
+    rests on:
+  #+end_quote
+
+  and, for the upkeep check (lines 276-278): "a fact recognized but not
+  recorded, or recorded but not recognized, is a facet-diff line
+  (`agy 1.6.0: screen shows model, recorded: none`)".
+
+  The records exist: =crates/ah-scenario-format/src/agent_question/screen_facts.rs=,
+  =SCREEN_FACTS= (lines 89-108) holds the agy (=From("1.3.5")=, =model=) and
+  Claude Code (=Any=, none) records with their evidence; =screen_facts=
+  (line 113) is read by the session viewer
+  (=crates/ah-tui/src/view/status_bar.rs=, =agent_screen_facts=, line 113);
+  =crates/ah-scenario-format/tests/screen_facts_m16.rs= tests them; and
+  =milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org= M16 is
+  =completed=.
+
+  The diff lines differ from the quoted example: =screen_facts_diff=
+  (lines 238-275) prints =<agent> <version>: screen shows model, recorded: not shown=
+  and =...: screen does not show model, recorded: shown=, never
+  =recorded: none=.
+
+* Expected
+
+  The spec states the facet's current status (landed) and quotes the line
+  format the check prints, so a reader of the upkeep output and of the spec
+  agree.
+
+* Evidence
+
+  Inferred from reading at 0abed1535a; nothing was run. Read the spec
+  section, =screen_facts.rs=, =status_bar.rs= (=agent_screen_facts=), the
+  M16 test file and the milestone status. Unchanged at =origin/agents=
+  =e7c6710207= (the spec's only change there is in § Configuration Facet).
+
+* Suggested direction
+
+  Drop "☐ planned" (cite M16 as landed) and change the example to
+  =agy 1.6.0: screen shows model, recorded: not shown=, or change the code's
+  wording to the spec's.
+
+* Related
+
+  =specs/Session-Viewer-Status-Bar.md= SVSB-AREQ16. No open issue found
+  (searched =issues/= for =screen_facts=, =screen facts=).
+
+* Confirmation
+
+  Not yet confirmed. Test idea: in =crates/ah-scenario-format/tests/screen_facts_m16.rs=,
+  assert =screen_facts_diff(AgentSoftware::AntiGravity, Some("1.6.0"), <a screen without the model>, "gpt-6-astra")=
+  equals the line the spec quotes for the reverse case; and for a Claude
+  Code screen that shows the served model, that the line equals the spec's
+  =...: screen shows model, recorded: none= (fails today: =recorded: not shown=).
+  Exact string comparison; platform-independent.

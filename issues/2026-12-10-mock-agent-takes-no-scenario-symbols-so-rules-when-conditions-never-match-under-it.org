@@ -1,0 +1,55 @@
+#+TITLE: mock-agent takes no scenario symbols, so a rules "when" condition never matches under it
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/mock-agent/src/main.rs (Args, main)
+  :spec: =specs/Scenario-Format.md= "Symbol-Based Conditions", "Symbol Sources & Precedence"
+  :severity: medium
+  :kind: gap
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =mock-agent='s =Args= (=crates/mock-agent/src/main.rs:20-102@421bab188b=)
+  has no =--define= or =--scenario-define= flag. =main= loads scenarios with
+  =ScenarioLoader::from_sources(sources)= (line 135), which starts from an
+  empty =SymbolTable= (=crates/ah-scenario-format/src/loader.rs:45-56=). No
+  file in =crates/mock-agent/src= reads =AH_SCENARIO_DEFINES=.
+
+  =SymbolTable::evaluate_condition= returns =false= for an undefined symbol
+  (=crates/ah-scenario-format/src/model.rs:3110-3140=). So under
+  =mock-agent= every =when: '$x'= rule is skipped and only =default= rules
+  apply. Only =llm-api-proxy test-server= and the mock REST server
+  (=crates/ah-rest-server/src/bin/mock_server.rs:51=) accept symbols.
+
+* Expected
+  specs/Scenario-Format.md:85@421bab188b: "Rules support conditional
+  configuration based on symbols provided by the test runner or =mock-agent=
+  CLI via =--define= options." The section's first example (lines 108-132)
+  switches =acp.capabilities=, which only =mock-agent= reads.
+  =milestones/Scenario-Format.status.md:54= marks "Wire symbol
+  definition/passing from CLI/test runners (=--define= / =--scenario-define=)
+  and env into loader" as done.
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  None found. Searched issues/ and milestones/ for "--define",
+  "AH_SCENARIO_DEFINES", "scenario-define".
+
+* Confirmation
+  Not yet confirmed. Take the "ACP Capabilities Based on Test Mode"
+  example (Scenario-Format.md:108-132) and run
+  =mock-agent --scenario s.yaml --define full_test_suite= (the flag is
+  refused by clap) or =AH_SCENARIO_DEFINES=full_test_suite mock-agent
+  --scenario s.yaml=. Expected: =loadSession: true= advertised. Actual
+  (inferred): the default rule's =loadSession: false=. Control: the same
+  file loaded through =ScenarioLoader= with =full_test_suite= in its
+  =SymbolTable= (as the symbol-accepting servers do) resolves
+  =loadSession: true= today, so the rule itself matches when given a symbol.

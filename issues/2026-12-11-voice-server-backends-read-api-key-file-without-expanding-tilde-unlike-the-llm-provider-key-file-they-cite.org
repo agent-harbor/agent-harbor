@@ -1,0 +1,89 @@
+#+TITLE: The voice server backends read =api_key_file= without expanding =~=, unlike the =[[llm-provider]]= key file the spec says they share, so the spec's own example key path cannot be read
+# cspell:ignore shellexpand
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b7b7b366b
+  :area: crates/ah-voice/src/http_backends.rs (=KeySource::from_definition=, =KeySource::read=), used by the =openai-audio-http= backends and =crates/ah-voice/src/realtime_ws.rs=
+  :spec: specs/Voice-Backend-System.md § Self-Hosted Server Backends, § Configuration Shape
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  =KeySource::from_definition= takes =api_key_file= as the =PathBuf= the TOML
+  string deserialized to, and =KeySource::read= opens it as it is
+  (=http_backends.rs:66-96@b7b7b366b=):
+
+  #+begin_example
+  Self::File(path) => std::fs::read_to_string(path)
+      .map_err(|e| VoiceError::Config(format!("cannot read {}: {e}", path.display())))?,
+  #+end_example
+
+  Nothing in =crates/ah-voice= expands a leading =~= (=rg -n
+  'expand|tilde|home_dir|shellexpand' crates/ah-voice/src= finds nothing). The
+  =openai-audio-http= ASR and TTS backends and the =realtime-ws= dialogue
+  backend all read their key through this type. A key file written as
+  =~/.config/agent-harbor/inference-node-key= is looked up as a relative path
+  beginning with a directory named =~=, so the backend reports itself
+  unavailable ("cannot read ~/.config/agent-harbor/inference-node-key: …") and
+  every request fails before it is sent.
+
+* Expected
+
+  =specs/Voice-Backend-System.md:765-768@b7b7b366b=: "The =openai-audio-http=
+  and =realtime-ws= kinds take =url= and a bearer key from =api_key_env= (an
+  environment variable) or =api_key_file= (a file), the same two sources
+  =[[llm-provider]]= offers (Configuration.md), in this file's snake_case."
+
+  =specs/Configuration.md:5076@b7b7b366b= on =[[llm-provider]]=: "=api-key-file=:
+  Path to file containing API key (recommended - supports =~= expansion)";
+  =:5003= restates that file key's semantics as "=~= is expanded, surrounding
+  whitespace is trimmed, a missing or unreadable file is an error".
+
+  The spec's own example uses the form that fails:
+  =api_key_file = "~/.config/agent-harbor/inference-node-key"=
+  (=Voice-Backend-System.md:743=).
+
+  So the key file should expand a leading =~= to the user's home directory,
+  as the =[[llm-provider]]= and the server catalog's =api_key_file= do.
+
+* Evidence
+
+  Found by reading code at b7b7b366b; nothing was built or run.
+
+  - Code read: =http_backends.rs:56-135=, =realtime_ws.rs:151= (it builds its
+    =Server= from the same definition), =config.rs:176-182= (the field).
+  - The server catalog's =api_key_file= does expand it
+    (=crates/ah-config-types/src/server.rs:164=, the error names the
+    =expanded= path), which is the behaviour the spec points to.
+  - =crates/ah-voice/tests/openai_audio_http.rs:121= tests the key file only
+    with an absolute temporary path.
+  - Inferred from code, not measured.
+
+* Related
+
+  - issues/2026-12-11-voice-backend-system-examples-name-backend-ids-a-voice-tts-table-and-bench-flags-the-code-refuses-or-ignores.org
+    (other examples of the same spec that do not run)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction: put a key in =~/.config/agent-harbor/inference-node-key=,
+  declare an =openai-audio-http= TTS backend with
+  =api_key_file = "~/.config/agent-harbor/inference-node-key"= in the hub's
+  =AH_VOICE_REST_CONFIG= file, and call =GET /api/v1/voice/tts/backends=: the
+  backend is listed =unavailable= with the reason "cannot read
+  ~/.config/agent-harbor/inference-node-key" (=tts_backends_response=,
+  =crates/ah-rest-server/src/handlers/voice.rs:1977-1986=).
+
+  Test idea: in =crates/ah-voice/tests/openai_audio_http.rs=, a key file named
+  with =~/= under a temporary =HOME= is read and sent as the bearer token.
+
+  Control: the same key file named by its absolute path is read and sent
+  today (=crates/ah-voice/tests/openai_audio_http.rs:121=).

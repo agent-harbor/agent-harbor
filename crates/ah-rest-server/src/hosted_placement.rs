@@ -997,7 +997,7 @@ pub async fn place_session(
         .with_team(team.clone())
         // FHA-M8 (G1): the replica that places the session records itself
         // as its owner in the placement's transaction, as every insert does.
-        .with_owner_node(state.config.replica_node_id.clone())
+        .with_owner_node(state.config.replica.as_ref().and_then(|r| r.session_owner()))
         .insert_on(&mut tx, &record)
         .await
         .map_err(|err| persist_failed("hosted session row", err.to_string()))?;

@@ -1,0 +1,57 @@
+#+TITLE: The Benchmarks workflow runs only sandbox mode and sets up no test filesystems or daemon, though the spec says it runs both suites
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: .github/workflows/benchmarks.yml, scripts/run-ci-benchmarks.sh, specs/Agent-Harbor-Benchmarks.md
+  :kind: divergence
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Harbor-Benchmarks.md vs .github/workflows/benchmarks.yml
+  :END:
+
+* Observed
+  The spec's CI section. specs/Agent-Harbor-Benchmarks.md § CI Integration, lines 272-281@0abed1535a: "GitHub Actions
+  workflow (`.github/workflows/benchmarks.yml`): Runs on `[self-hosted, nixos, x86-64-v3, bare-metal]`; Sets up
+  test filesystems and daemon; Builds release binaries; Runs both sandbox and agent benchmarks; Stores results via
+  `benchmark-action/github-action-benchmark`". Goal 5 (line 30) is "Catch regressions over time via CI tracking".
+
+  The workflow at 0abed1535a:
+  - `runs-on: [self-hosted, linux, x64, x86-64-v3, bare-metal]` (.github/workflows/benchmarks.yml, job `bench`).
+  - Its steps: generate a token, checkout, Setup Nix, reclaim disk, `just ci-benchmark-build`, `just
+    test-benchmark-throughput-contracts`, `just ci-benchmark-run`, upload artifacts, and on `dev` store results. No
+    step creates test filesystems or starts `ah-fs-snapshots-daemon`. `rg -n
+    'create-test-filesystems|fs-snapshots-daemon' .github/workflows/benchmarks.yml` finds nothing.
+  - `just ci-benchmark-run` runs scripts/run-ci-benchmarks.sh. That script passes a fixed `--tier ci --mode sandbox`
+    to bench/ah_bench.py, so agent mode never runs in CI. `ci-benchmark-build` does build `llm-api-proxy`, which
+    only agent mode uses. The workflow_dispatch inputs (projects, configs, runs) cannot select agent mode either.
+
+  Unless the self-hosted runner already has test filesystems and a running daemon from outside the workflow, the
+  ZFS, Btrfs and daemon-backed AgentHarborFS configs have nothing to run against, and CI tracking covers only what
+  runs on the plain filesystem, in sandbox mode. (Inferred: this audit did not check ah_bench's provider probes for
+  each config.)
+
+* Expected
+  § CI Integration as quoted, or a spec that states what CI actually runs: CI tier, sandbox mode only, no
+  daemon-backed providers.
+
+* Evidence
+  Inferred from reading .github/workflows/benchmarks.yml, scripts/run-ci-benchmarks.sh and the Justfile recipes
+  `ci-benchmark-build` / `ci-benchmark-run` at 0abed1535a; nothing was run. The workflow and script are unchanged at
+  the GitHub tip f358c1fb7f.
+
+* Suggested direction
+  Either correct the spec's § CI Integration to the shipped workflow and say why agent mode is not run (it needs a
+  real agent CLI on the runner), or add steps that create the test filesystems, start the daemon and run `--mode
+  all`. Correcting the spec is cheap; adding agent mode needs agent binaries on the runner.
+
+* Related
+  - 2026-12-10-ah-bench-agent-mode-timing-metrics-reach-no-output-file.org: even if CI ran agent mode, its timings
+    would not reach bench-results.json.
+  - No milestone or issue covers the workflow: `rg -il 'benchmarks.yml' milestones/ issues/` finds nothing.
+
+* Confirmation
+  Not yet confirmed. A repository check in the Python harness tests (bench/test_ah_bench.py) parses
+  .github/workflows/benchmarks.yml and scripts/run-ci-benchmarks.sh. It asserts that the CI invocation includes
+  `--mode agent` or `--mode all` and that a step runs `just create-test-filesystems` and starts the daemon (today
+  all three fail), or, if the spec is corrected, that the spec's list matches the steps. Exact; any platform.

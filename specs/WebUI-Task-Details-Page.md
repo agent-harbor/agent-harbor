@@ -929,8 +929,9 @@ Decided (operator, 2026-11-18: "The UI I imagine is mostly a chat window with
 the sidebar being cleverly managed by the system"). The page of a Manager
 conversation is this page in the **GUI** view, as a chat: the
 conversation's fused stream, which this page reads as it reads any session's
-events (_☐ Proposed 2026-12-10, approval pending_;
-[Manager-Agent.md → A conversation is a session](Manager-Agent.md#a-conversation-is-a-session)).
+events
+([Manager-Agent.md → A conversation is a session](Manager-Agent.md#a-conversation-is-a-session)).
+_Approved 2026-12-11 by ZK (FM27 Manager conversations)._
 The stream holds whichever session served each turn: the conversation's own
 session during a back-and-forth, or a fresh fork after it went quiet
 ([Manager-Agent.md → FM-AREQ47](Manager-Agent.md#fm-areq47-a-continued-conversation-starts-from-the-fresh-journal-and-is-told-where-its-history-is)).
@@ -1247,6 +1248,20 @@ opened feedback request/question item."
 - **Inbox navigation.** When Next in inbox (or Alt+[ back) lands on a feedback
   request, the page shows it in the central column with its row opened, the
   strip paged to it.
+- ☐ **A request with no session** (operator, 2026-12-04, ah-manager-questions
+  q6: "the agent activity feed may be displayed empty, with no instructions
+  composer"). A request that names no session, such as a human-response wait's,
+  is a row of its task's page. The page opens for a task with no session: the
+  rows and the open form work as above, while the parts that need a session
+  are empty or absent. The activity feed is shown empty, and there is no
+  Instructions Card, no terminal, no live-agents pill, no TDP-AREQ26 glyphs
+  and no running-items line; the right sidebar opens on the first of its tabs
+  that has content, as always (RS-AREQ1). The empty feed says why in one line:
+  "No session yet. This task waits for your answer." Once answered, the row
+  goes; when the task then starts a session, the page shows that session as
+  usual. Until then, Next in inbox moves on. The page is the task's own URL;
+  it needs no session id.
+  _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)._
 - **Rich agent-written content.** The form renders the request as
   [Agent-Feedback.md](Agent-Feedback.md) specifies: its type and options, and
   the agent-prepared HTML, images and videos from the request's content
@@ -1267,7 +1282,10 @@ opened feedback request/question item."
 - _Observed by:_ a component test that opening a row leaves the feed's and the
   card's bounding boxes unchanged; a component test of the lightbox keys; a
   story per rich-content example; a component test that Next onto a feedback
-  request opens its row and pages the strip to it.
+  request opens its row and pages the strip to it; ☐ a component test that a
+  task with no session renders the rows and the open form, the empty feed's
+  line, and no card, terminal, pill or glyphs.
+  _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)._
 - ✓ Amended (operator, 2026-11-19, later; built):
   - **Wording from the user's side.** "The "FEEDBACK" label feels a bit
     strange to me. We describe the feature as "feedback requests", but this is

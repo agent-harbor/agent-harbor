@@ -1,0 +1,53 @@
+#+TITLE: The semantic index vocabulary is every word of three or more characters, not domain terms, and its counts grow on every re-index and never drop
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-semantic-index/src/sqlite_backend.rs (update_vocabulary, index_document, remove)
+  :spec: =specs/Semantic-Index.md= "Domain Vocabulary Extraction"
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  =update_vocabulary= (crates/ah-semantic-index/src/sqlite_backend.rs:1143-1165@56b0a9b1b7)
+  splits the whole document on non-alphanumerics and keeps every piece of three
+  bytes or more: =if word.len() >= 3 { ... }=. Common words ("the", "and",
+  "for") go in with the identifiers.
+
+  It upserts with =frequency = frequency + ?2, doc_count = doc_count + 1=.
+  =index_document= calls it every time a document is written (:1210), and
+  =update= rewrites a document whenever its content or chunking changed, so a
+  document edited five times counts five times in =doc_count=. =remove=
+  (:1235-1243) deletes the document and its chunks but leaves its terms and
+  counts. =vocabulary()= exports the top 10,000 by =doc_count DESC= (:1274),
+  which is what =ah_voice::corrector_from_index= and =ah voice correct= feed to
+  the transcription corrector.
+
+* Expected
+  specs/Semantic-Index.md:435-444@56b0a9b1b7 ("Domain Vocabulary Extraction"):
+  "a =vocabulary= table of domain-specific terms"; "Extract capitalized terms,
+  camelCase/PascalCase identifiers, and acronyms. Track term frequency and
+  document count."
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading; not run.
+
+* Related
+  - issues/2026-12-10-ah-voice-rebuild-dictionary-only-prints-the-vocabulary-and-rebuilds-nothing.org
+    (audit area cli-c, ledger name) is about the voice command, not the table.
+  - Searched issues/ for "vocabulary": nothing on the semantic index table.
+
+* Confirmation
+  Not yet confirmed. Unit-test idea (=crates/ah-semantic-index=, SQLite
+  backend): index a document ="the CoW snapshot uses AgentFS"=, re-index it
+  with one word changed, then remove it. Expected: =vocabulary()= holds =CoW=
+  and =AgentFS= with =doc_count= 1, then nothing. Actual, from the code:
+  =the=, =snapshot=, =uses= are in it too, =doc_count= is 2 after the edit,
+  and the terms stay after the removal. Control: after the first index alone,
+  =CoW= and =AgentFS= are present with =doc_count= 1, which holds today.

@@ -1,0 +1,49 @@
+#+TITLE: The feedback content size caps (50 MiB a file, 500 MiB a request) are compiled-in constants, though the spec calls them configurable per deployment
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/handlers/feedback.rs, specs/Agent-Feedback.md
+  :kind: divergence
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Feedback.md vs crates/ah-rest-server/src/handlers/feedback.rs
+  :END:
+
+* Observed
+  Spec, =specs/Agent-Feedback.md= § "Security and abuse" (lines 1390-1392@0abed1535a):
+  "**Content size cap.** Each file upload is capped at 50 MiB; total
+  directory size per feedback is capped at 500 MiB. Configurable per
+  deployment."
+
+  Code, =crates/ah-rest-server/src/handlers/feedback.rs= lines 59-60@0abed1535a:
+  =const FEEDBACK_CONTENT_FILE_LIMIT_BYTES: u64 = 50 * 1024 * 1024;= and
+  =const FEEDBACK_CONTENT_TOTAL_LIMIT_BYTES: u64 = 500 * 1024 * 1024;=, used
+  directly by =put_feedback_content= (lines 1830, 1863) and the serving paths
+  (lines 564, 575, 614, 1793). No server configuration key reads them
+  (=rg -n -i 'feedback.*(limit|cap|max).*bytes' crates/ah-rest-server/src/config.rs crates/ah-config-types/src=
+  finds nothing).
+
+* Expected
+  The defaults as stated, overridable per deployment (a server configuration
+  key), or the spec says they are fixed.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read the constants
+  and their uses, and searched the server and config-type crates for a
+  setting. Unchanged at the GitHub tip f358c1fb7f.
+
+* Suggested direction
+  Add the two limits to the server configuration with these defaults, or
+  drop "Configurable per deployment." from the spec. Nothing in use depends
+  on configuring them today.
+
+* Related
+  - [[file:../specs/Agent-Feedback.md][Agent-Feedback.md]] § "Security and abuse".
+  - [[file:../specs/REST-Service/API.md][REST-Service/API.md]] § Feedback content upload (states the same caps).
+
+* Confirmation
+  Not yet confirmed. A REST server test configured with a per-file cap of
+  1 KiB: =PUT= a 2 KiB content file and assert =413=; the same upload against a
+  default server is accepted. Today no such setting exists, so the test
+  cannot be configured. Exact status comparison; platform independent.

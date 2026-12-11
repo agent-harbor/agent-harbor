@@ -1,0 +1,83 @@
+#+TITLE: Workspaces.md promises a --workspace <PATH> flag on every command, which ah does not have, and CLI-Repository-Selection.md gives the flag another meaning
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b7b7b366b
+  :area: crates/ah-cli/src/lib.rs (=Cli=), crates/ah-cli/src/task.rs (=TaskCommands=, =--workspace <NAME>=), specs/Workspaces.md, specs/CLI-Repository-Selection.md
+  :spec: specs/Workspaces.md § Relationship to Repository Selection
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  The top-level =Cli= (=crates/ah-cli/src/lib.rs:352@b7b7b366b=) declares
+  =--config=, =--repo=, =--api-base-url=, =--self-digest=, =--fs-snapshots=
+  and =--experimental-features=, and no =--workspace=. A workspace path is
+  accepted only by the few commands that declare one of their own, for
+  example =ah spec bootstrap-index --workspace <PATH>=
+  (=crates/ah-cli/src/spec.rs:893-895=) and the manager command
+  (=crates/ah-cli/src/manager.rs:502-504=, "Workspace path"). Every other
+  command detects the workspace from the working directory.
+
+  =ah task= has no =list= subcommand: =TaskCommands=
+  (=crates/ah-cli/src/task.rs:350-367=) is =create=, =get=, =sessions=,
+  =pause=, =resume=, =stop=, =cancel= and =diff=. Its =create= takes
+  =--workspace <NAME>= (=:651-653=, "Named workspace (cloud agents)"), a
+  name and not a path.
+
+* Expected
+
+  The two documents disagree, and the code follows neither as a general
+  rule.
+
+  =specs/Workspaces.md:281-287@b7b7b366b=: "The =--workspace= flag allows
+  any command to explicitly specify a workspace root, bypassing
+  auto-detection. ... =ah task list --workspace
+  /home/user/projects/my-workspace= ... When =--workspace= is provided,
+  CWD-based auto-detection is skipped entirely." The same document's
+  Configuration section (=:450=) relies on it: with =auto_detect = false=,
+  AH recognizes only marked workspaces "or [those] specified via
+  =--workspace=".
+
+  =specs/CLI-Repository-Selection.md:12@b7b7b366b= says commands "Accept
+  =--repo <PATH|URL>= and optionally =--workspace <NAME>=", and =:58=:
+  "When =--workspace= is specified in local mode, commands that require a
+  single repository MUST reject the option with a clear message
+  (workspaces are defined for server mode unless otherwise specified by
+  the command's own doc)."
+
+  One definition should govern: either a global =--workspace <PATH>= that
+  replaces detection, or per-command flags whose meaning each command's
+  reference states, with Workspaces.md's sentence and example corrected.
+
+* Evidence
+
+  Found by reading code and specifications at =b7b7b366b=; nothing was
+  run.
+
+  - =rg -n 'long = "workspace"|pub workspace: Option<PathBuf>' crates/ah-cli/src=
+    lists the per-command flags (=task.rs=, =spec.rs=, =manager.rs=,
+    =design_cmd.rs=, =session_report.rs=, =server/run_as_user.rs=); none is
+    =global = true=.
+  - Inferred from code, not measured: =ah task list --workspace /tmp/ws=
+    should fail with Clap's unknown-subcommand error.
+
+* Related
+
+  - issues/2026-12-11-workspace-auto-detect-is-documented-but-nothing-reads-it-so-setting-it-false-changes-nothing.org
+  - issues/2026-12-10-ah-session-list-has-no-workspace-or-repo-filter-that-its-reference-lists.org (a per-command =--workspace= filter)
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a CLI test in
+  =crates/ah-cli/tests= that runs =ah workspace show --workspace <dir>=
+  from an unrelated working directory, where =<dir>= holds an
+  =.ah-workspace= marker, and asserts the reported root is =<dir>=. It
+  fails today because =show= takes no such flag. For the contradiction, a
+  check over the two documents that fails while both definitions stand.
+
+  Control: the same command run from inside =<dir>= reports =<dir>= today.

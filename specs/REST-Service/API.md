@@ -3156,7 +3156,12 @@ Every item waiting for the operator, in the next-item selector's order
 ([Inbox-Prioritization.md](../Inbox-Prioritization.md#next-item-selector)), so
 the WebUI, the TUI and the CLI render one order instead of computing their own.
 The sessions are scoped as on `GET /api/v1/sessions`, including its `org_id`
-and `project_id` query filters.
+and `project_id` query filters. ☐ An `async_feedback` item whose request names
+no session (q6, operator 2026-12-04) has no `session`; it carries `taskId` and
+the task's title instead, its id is `feedback:<requestId>`, and its task is
+scoped as on `GET /api/v1/tasks`
+([Inbox-Prioritization.md → How the server serves it](../Inbox-Prioritization.md#how-the-server-serves-it)).
+_Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)._
 
 ```json
 {
@@ -3588,6 +3593,24 @@ loop's decision point and an agentic campaign manager all claim here.
       feedback, a sudo or egress gate, an AREQ's approval, an interactive
       command, a call's verdict, an unreviewed note) is a person's to decide, which no consent covers: a Manager's
       claim on it is refused with `403`. _Approved 2026-12-09 by ZK (Manager claim kinds)._
+      ☐ Not built. _Approved 2026-12-10 by ZK (q7: Manager auto-answer of async feedback; user default set)._ (ah-manager-questions q7, amending the 2026-12-09 Manager claim kinds ruling; the operator, 2026-12-10: "Yes, when opted in"): async feedback leaves that list. An
+      `async_feedback` item's claim needs its session's consent to `feedback`
+      (or `all`), since the Manager answering the agent's request is that
+      category's act ([Agent-Question-Automation.md → the categories](../Agent-Question-Automation.md));
+      otherwise it is refused with `403`, naming consent, as above. A request
+      that names no session (its item id is `feedback:<requestId>`) has no
+      session's consent; it is opted in by the **default auto-answer set** of
+      the user who created its task (`manager_default_auto_answer`, § User
+      Preferences; the operator chose this 2026-12-10). A Manager's claim on it
+      needs `feedback` (or `all`) in that set, and is otherwise refused with
+      `403`, naming consent. When the set covers it, it is claimed, released
+      and stopped as any item is, and the Manager answers it through
+      `POST /api/v1/tasks/{id}/feedback/{fid}/respond`, which applies the same
+      check. When it does not, a claim, its release and `stop-manager` by any
+      other caller answer `404`, as for an `unreviewed_note`. A request that
+      names a session is decided by that session's consent alone: the user's
+      default neither widens nor narrows it, so a session launched with no
+      set, or `none`, still gets no Manager act.
     - A direct session's item is claimed and released at its origin, as for
       any caller (below).
     - A Manager token never calls § Deliver a Manager decision: the Manager
@@ -4456,6 +4479,23 @@ sending client says; not typed by the operator]`, ANC-AREQ7): that is part of th
     origin's answer) from one never answered (`origin_no_answer`, by answer or by event). A daemon
     that predates the `prompt` request kind ignores it: the caller is answered `202 relayed`, and
     no answer follows.
+  - On a hub of several replicas (`AH_COORDINATION_MODE=db-claimed`;
+    [Durable-Execution-State-and-HA.md § 10](../Durable-Execution-State-and-HA.md#10-hub-high-availability-on-postgresql)),
+    the replica that holds the origin's reverse stream relays the prompt, whichever replica the
+    caller reached. Another replica forwards the prompt to it and hands back what it answers
+    unchanged: the origin's answer, the `202 relayed`, or the error. So a caller is answered
+    alike on every replica, after at most the same 5 s wait. That replica keeps the late answer,
+    and a retry through any replica is forwarded to it and answered with what it keeps; if it
+    stops, what it kept goes with it, and the replica that holds the stream next relays the retry
+    again, as a single server does after a restart, the origin's journal delivering it at most
+    once. It
+    publishes each `prompt_delivery` (the late answer, `origin_no_answer`, and a later
+    `promptStatus`) on its own event streams of the session, and sends it to every peer whose
+    node lease is live. A peer publishes a frame it is sent on its own event streams of that
+    session only, and never sends it on. The sending runs after the local publication and never
+    delays an answer. It is bounded per peer and never retried, so a slow or dead peer misses
+    only its own copy. As on a single server, a `prompt_delivery` is never persisted or
+    replayed, and a retry with the same `operationId` is how a client that missed one recovers.
   - `ah session prompt` prints `relayed (operation <id>)` for a `202`; with `--wait` it follows the
     session's event stream for the answer and reports it as if it had come at once, or says it
     did not come within `--wait-timeout` (300 s).
@@ -5734,8 +5774,8 @@ A feedback request flows through four stages:
   - `timeout` _(optional, default 24h)_: ISO-8601 duration or shorthand
     (`24h`, `30m`). After expiry the server moves the request to
     `expired` and emits a `feedback_expired` SSE event.
-  - `sessionId` _(required; ☐ proposed, operator 2026-11-27, not built: a
-    request without it is refused with `400`)_: the session that created the
+  - `sessionId` _(required, operator 2026-11-27: a request without it is
+    refused with `400`)_: the session that created the
     request. Every feedback request names its session, so an async request is an
     inbox item of that session. Used
     by the loop driver to route the response back via the system-message
@@ -6912,6 +6952,25 @@ are updated.
     chip of a task card or list row show the real figure when it is `true` and
     the API-equivalent one when it is `false`
     ([WPAR-AREQ1](../WebUI-PRD.md#wpar-areq1)).
+  - ☐ Not built. _Approved 2026-12-10 by ZK (q7: Manager auto-answer of async feedback; user default set)._ (ah-manager-questions q7, amending the 2026-12-09 Manager claim kinds ruling; the operator, 2026-12-10: "Yes, when opted in", option (b)): `manager_default_auto_answer`
+    (array of auto-answer category strings, the values of
+    [Agent-Question-Automation.md § Category values](../Agent-Question-Automation.md#category-values))
+    is the user's **default auto-answer set**. When it is unset, the set is
+    `questions`, `permissions`, `feedback` and `continue`: `all` without
+    `product-decisions`, so a Manager starts with broad rights that the user
+    narrows or widens by setting it (the operator, 2026-12-10).
+    `safety-prompts` keeps its own on-by-default rule. The set decides
+    which of the user's requests that name no session a Manager may answer: a
+    feedback request with no session (a human-response wait's) is answered by
+    a Manager only when the set holds `feedback` or `all`
+    (§ A Manager session's own claim). It never applies to a request that
+    names a session; that session's own consent decides it. Only the user sets
+    it: the route keeps its rule that a `PUT` writes the caller's own document,
+    a Manager's credential is refused (`403`, the route is not on the Manager
+    token allowlist) and an SDK token is refused. A `PUT` with a value that is
+    not a category is `400`, naming it. A local server reads and writes
+    `[manager] default-auto-answer` in the user's configuration file instead
+    ([Configuration.md → `[manager]`](../Configuration.md#manager-section)).
   - ☐ `ui_activity` (operator, 2026-11-23) is, on a multi-user server,
     the user's copy of their personal `[ui.activity]` configuration table
     (the saved GUI style, the style rules, each style's overrides and the
@@ -7946,8 +8005,8 @@ Body (optional): `{ "reason"?: string }`. `200 AreqEntry` with
   "waiting": { "proposedAreqs": 2, "feedbackRequests": 0 },  // badge; feedbackRequests is 0 until forks link to the inbox
   "summary": null,                      // written on expiry (FM-AREQ48), Markdown
   "currentSessionId": "s_01JD...",      // the session that answered the latest Manager turn, which takes the next message within conversation-stickiness-secs; null before one
-  "sessionId": "s_conv_01JD...",        // ☐ Proposed 2026-12-10: the conversation's own session id, whose event stream is the fused stream
-  "main": false,                        // ☐ Proposed 2026-12-10: the Manager's main conversation (one per Manager; never settled or hidden; listed first)
+  "sessionId": "s_conv_01JD...",        // the conversation's own session id, whose event stream is the fused stream
+  "main": false,                        // the Manager's main conversation (one per Manager; never settled or hidden; listed first)
 }
 ```
 
@@ -8032,7 +8091,7 @@ live conversation.
 
 ###### `GET /api/v1/manager/conversations/{id}/events` (SSE)
 
-_☐ Proposed 2026-12-10, approval pending._ The conversation's fused stream
+_Approved 2026-12-11 by ZK (FM27 Manager conversations)._ The conversation's fused stream
 ([Manager-Agent.md → A conversation is a session](../Manager-Agent.md#a-conversation-is-a-session)).
 It replays from the start, or from after `Last-Event-ID` or `from`, and then
 follows the conversation live. It has three frame types:
@@ -8068,12 +8127,12 @@ fresh fork from the latest journal, whose kick-off prompt names the conversation
 and its history (the template is
 `ah-lib/agents/manager/Conversation-Kickoff.md`). When the server runs no
 Manager, or the fork fails, a `system` turn says so. The answer arrives as a
-later turn and streams on the conversation's events (☐ Proposed 2026-12-10).
+later turn and streams on the conversation's events.
 
 ###### `POST /api/v1/manager/conversations/{id}/settle`
 
 Body: `{ "note"?: string }`. `200 ConversationSummary`. `409 Conflict` for the
-main conversation (☐ Proposed 2026-12-10), and while a
+main conversation, and while a
 proposed AREQ belongs to it; its `detail` names their keys (FM-AREQ46). An open feedback request of the
 conversation refuses it too (FM-AREQ46). ☐ Later (ux-ledger): the conversation's
 forks are not linked to the inbox yet, so v1 checks proposed AREQs only.
@@ -9518,6 +9577,47 @@ request body contains `workspacePath` and `delta`; the target workspace must be 
 valid VCS repository checked out at the delta's ancestor commit. Response fields
 include `success`, `layersApplied`, `untrackedFilesWritten`,
 `binaryFilesWritten`, optional `error`, and optional `conflictLayer`.
+
+**Who may apply, and where.** ☐ Proposed (2026-12-10; security fix for
+the audit's delta/apply finding: before it, any tenant of a hosted server
+could write into any checkout the server could write).
+The route writes a host path the caller names, so it is a route of a server
+that hosts its owner's checkouts (a single-user daemon, or the REST access
+point of a container or VM that the owner launched), never a tenant-facing one:
+
+- **Multi-tenant and hosted deployments do not serve it.** The route is not
+  mounted: a caller the server authenticates gets `404`, and one it does not
+  gets the authentication refusal (`401`, or `403` for a local daemon
+  credential). The handler refuses a multi-tenant server `403` if it is ever
+  reached anyway, as the other host-filesystem routes are refused. Nothing is
+  written either way.
+- **On a single-user server it needs the owner's REST credential** (`ApiKey`
+  or `Bearer`, validated by the tenant middleware), and only when REST
+  authentication is configured; a server without REST authentication cannot
+  verify one and refuses every request `401`, as it does on the data
+  endpoints. A session capability token, a UI credential and an SDK token are
+  refused `403`: an agent session must not write into the owner's checkouts.
+  No credential, or an unknown scheme, is `401`.
+- **The target is confined to the owner's workspace roots**: the server's
+  `workspace_root` and each `execution.allowed_workspace_prefixes` entry. A
+  server with none configured refuses every request `403`. The server
+  canonicalizes the roots and `workspacePath` (resolving `..` and every
+  symbolic link) and requires the canonical path to lie inside a canonical root,
+  by path component. It then requires the root of the repository it opens
+  there, and that repository's git directory (a symbolic-linked `.git`, a
+  linked worktree's or a submodule's `gitdir`, and a worktree's `commondir`),
+  to lie inside the same roots, so neither an enclosing repository nor git
+  metadata elsewhere is written. It writes through the canonical path. A path
+  outside every root, including one that leaves a root through a symbolic link,
+  is `403`, and nothing is written. A delta entry inside `.git` (any case) is
+  `400`: the delta never writes the repository's metadata.
+- The confinement is checked once, before the writes; a local process that can
+  rename directories inside a root between the check and the writes is not
+  defended against. The roots are the owner's own directories.
+
+The host's client (`ah_workspace_delta::apply_delta_remote`) therefore needs
+the environment's owner credential, and the environment's server needs a
+workspace root that covers its checkout.
 
 #### Draft Task Management
 

@@ -34,6 +34,7 @@ pub mod conversation_dispatches;
 pub mod coordination_mode;
 pub mod crash_recovery;
 pub mod credential_pool_claims;
+pub mod daemon_channels;
 pub mod daemon_db_conversion;
 pub mod daemon_db_key;
 pub mod db_status;
@@ -54,6 +55,7 @@ pub mod executor_epoch;
 pub mod executor_features;
 pub mod executor_gateways;
 pub mod executor_policy;
+pub mod executor_session_routes;
 pub mod executor_team_authorizations;
 pub mod extension_owner_grants;
 pub mod fork_sessions;
@@ -88,6 +90,7 @@ pub mod recording_generations;
 pub mod recording_summaries;
 pub mod repository_fetcher;
 pub mod resource_intents;
+pub mod restore_barriers;
 pub mod safety_action_store;
 pub mod scheduled_tasks;
 pub mod schema;
@@ -727,12 +730,16 @@ pub use shards::{
 /// The explicit write-coordination mode of a deployment and one replica's
 /// identity in it (Durable-HA M14's selector, pulled forward by FHA-M8).
 pub use coordination_mode::{CoordinationMode, ReplicaIdentity, ReplicaIdentityError};
+pub use daemon_channels::{DaemonChannelOwner, DaemonChannelStore};
+pub use executor_session_routes::{ExecutorSessionRoute, ExecutorSessionRouteStore};
+pub use restore_barriers::RestoreBarrierStore;
 
 /// Database leases with fencing terms for the jobs one hub replica runs at a
 /// time (FHA-M8 G5, FHA-AREQ8) and Durable-HA M17's single inventory worker
 /// per cloud account.
 pub use singleton_leases::{
-    InventoryLeaseStore, InventoryScope, LeaseTerm, PrewarmClaimStore, SingletonLeaseStore,
+    EffectClaimStore, FencedClaim, FencingToken, InventoryLeaseStore, InventoryScope, LeaseTerm,
+    PrewarmClaimStore, SingletonLeaseStore,
 };
 
 /// Which hub replica owns each session (Durable-Execution-State-and-HA § 10,

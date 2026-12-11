@@ -1,0 +1,73 @@
+#+TITLE: A resumed sub-session that does not rewrite its report republishes the earlier execution's outcome
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-cli/src/session_settle.rs (read_report_file); crates/ah-cli/src/detach.rs (finish_detached_report)
+  :spec: =specs/Sub-Session-Reporting.md= "How the result reaches the parent"
+  :severity: medium
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  The settlement takes whatever =report.md= holds. =read_report_file_before_open=
+  checks that the path is a regular file with one link in an artifacts
+  directory that is not a symlink, opens it =O_NOFOLLOW | O_NONBLOCK=, keeps
+  the first 200 lines / 16 KiB, and treats an empty file as absent
+  (=crates/ah-cli/src/session_settle.rs:82-177@56b0a9b1b7=). It never looks at
+  when the file was last written.
+
+  =finish_detached_report= calls it for the session's report path and uses a
+  =Written= result as the conclusion, with =ConclusionSource::ReportFile=,
+  and parses the reported outcome from it
+  (=crates/ah-cli/src/detach.rs:2482-2532@56b0a9b1b7=).
+
+  A resumed execution keeps the same session id, so the same
+  =<recordings_root>/<id>/artifacts/report.md=. Its launch does not reset
+  the file: a continuation returns before reporting setup ("Forks and
+  continuations reuse their prompt snapshot and bypass assembly",
+  =crates/ah-cli/src/sub_session_reporting.rs:16-17@56b0a9b1b7=), and a first
+  launch opens the file =create(true).append(true)= so it "Never truncate[s]
+  an account already written" (=sub_session_reporting.rs:160-167@56b0a9b1b7=).
+
+  So a =--print= sub-session that ended with =outcome: blocked=, resumed by
+  its parent with the help it asked for (=ah session resume <id>=, then
+  =ah session prompt <id>=), and finishing without rewriting the report,
+  settles with the old file: its =session.finished= says "the agent reports
+  outcome blocked" again, and =ah session report= shows the first
+  execution's account as the resumed execution's result.
+
+* Expected
+  =specs/Sub-Session-Reporting.md:173-176@56b0a9b1b7= ("How the result reaches
+  the parent"): "An empty file is absent, and so is a file last written
+  before the settling execution's latest start: a resumed execution that did
+  not rewrite the report has none of its own, and an earlier execution's
+  =outcome:= is never published as its result."
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  - =issues/2026-11-29-session-lifecycle-calls-an-ended-session-dormant-and-resumable-at-any-time-while-the-glossary-says-completed-failed-and-cancelled-end-the-work.org=
+    and =issues/2026-12-11-session-lifecycle-refuses-to-resume-a-completed-session-while-its-one-turn-rule-the-rest-api-and-sub-session-reporting-resume-one.org=
+    (whether such a session is resumed at all).
+  - Searched =issues/= for =AH_SESSION_REPORT_FILE=, "report file", "earlier
+    execution" and the cross-session ledger; no record.
+
+* Confirmation
+  Not yet confirmed. Test idea: launch a sub-session whose scripted
+  agent writes =outcome: blocked= to =$AH_SESSION_REPORT_FILE= and exits;
+  resume it with =ah session resume <id>= and a prompt whose scripted turn
+  writes nothing to the file and prints a final message. Expected: the
+  resumed settlement treats the file as absent, falls back to the final
+  message, and annotates a missing report. Actual (from the code): the
+  stored report's conclusion is the old =outcome: blocked= text from
+  =report-file=, and the =session.finished= summary repeats it.
+  Control: the first execution's settlement publishes =outcome: blocked= from
+  the file, and a resumed turn that does rewrite the file publishes the new
+  outcome.
