@@ -67,11 +67,12 @@ pub use environment::{
 };
 pub use error::{Result, VaultError};
 pub use object::{
-    CREDENTIAL_PREFIX, CREDENTIAL_STATUS_PREFIX, HANDOVER_PREFIX, ObjectState,
-    PAYMENT_METHOD_PREFIX, PAYMENT_METHOD_SUFFIX, SealedObject, ServiceCredentialKind, SyncState,
-    credential_object_id, credential_status_object_id, handover_account_object_id,
-    handover_object_id, handover_target, object_id, payment_method_object_id, projection_object_id,
-    secret_id, session_credential_object_id, svc_object_id, svc_secret_id, validate_object_id,
+    CREDENTIAL_PREFIX, CREDENTIAL_STATUS_PREFIX, HANDOVER_PREFIX, ObjectFormat, ObjectState,
+    PAYMENT_METHOD_PREFIX, PAYMENT_METHOD_SUFFIX, SEALED_OBJECT_FORMAT_1, SEALED_OBJECT_FORMAT_2,
+    SealedObject, ServiceCredentialKind, SyncState, credential_object_id,
+    credential_status_object_id, handover_account_object_id, handover_object_id, handover_target,
+    object_id, payload_is_tombstone, payment_method_object_id, projection_object_id, secret_id,
+    session_credential_object_id, svc_object_id, svc_secret_id, validate_object_id,
 };
 pub use passphrase_change::{
     ChangeFailed, ChangeLock, ChangeStage, Committed, Recovery, StagedItem,
@@ -107,7 +108,7 @@ pub use unlock::{
     os_keychain_available, os_keyring_refusal, os_keyring_refusal_with, passkey_prf_disposition,
     release_local_device_secret, tpm_available,
 };
-pub use vault::{LocalObject, Vault};
+pub use vault::{FormatMigration, LocalObject, PulledObject, Vault};
 
 #[cfg(test)]
 mod tests {

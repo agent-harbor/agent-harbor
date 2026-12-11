@@ -186,6 +186,52 @@ pub enum VaultError {
     /// exists to verify a refresh against.
     #[error("no authorized refresher is designated for shared secret {0}")]
     NoRefresher(String),
+
+    /// A vault object's labels contradict what its reader expects
+    /// (`specs/Platform-Login-and-Credential-Sync.md` § "Object binding",
+    /// "Opening"): its `id` field names another object than the one asked
+    /// for, the version is 0 for an object a relay serves, or its payload's
+    /// tombstone field disagrees with the flag it is sealed under. The object
+    /// is refused, never installed.
+    #[error("vault object binding refused: {0}")]
+    ObjectBinding(String),
+
+    /// A **format downgrade**: a format-1 object (which binds no label) met on a
+    /// vault this device migrated to format 2, or treats as migrated because its
+    /// format marker is missing or invalid. It is refused unopened: not
+    /// installed, overwritten, re-sealed or pushed, and its floor is not raised.
+    /// Only an explicit adoption takes one over.
+    #[error(
+        "vault object {0} is in format 1, which this device refuses on a vault migrated to \
+         format 2 (a format downgrade)"
+    )]
+    FormatDowngrade(String),
+
+    /// A format-2 object of a vault this device has not migrated opened under
+    /// its labels: a device of the vault ran the migration step. This device
+    /// installs and pushes nothing more for the vault until its user runs the
+    /// step on it (`specs/Platform-Login-and-Credential-Sync.md` § "Object
+    /// binding", "A vault in both formats").
+    #[error(
+        "vault object {0} is in format 2: another device migrated this vault, so run the \
+         migration step on this device before it syncs the vault again"
+    )]
+    FormatMigrationRequired(String),
+
+    /// A format-2 object bound at a version below the one the sync ledger
+    /// acknowledged for it: an older copy, refused.
+    #[error(
+        "vault object {object_id} is bound at version {version}, below version {acknowledged} \
+         that the ledger acknowledged: an older copy, refused"
+    )]
+    StaleObject {
+        /// The object id.
+        object_id: String,
+        /// The version the copy is bound at.
+        version: u64,
+        /// The version the ledger acknowledged for the object.
+        acknowledged: u64,
+    },
 }
 
 impl VaultError {

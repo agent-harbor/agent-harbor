@@ -203,11 +203,19 @@ rotating it everywhere.
        No device compares its floors with another device's; consistency
        across devices, and an enrollment that hands the joining device the
        approving device's marker, are open design decisions for the operator.
-     - _Versions are not authenticated in format 1._ Until format 2 is wired
-       into `ah-vault`, the AEAD of a sealed object binds neither its object id
-       nor its version, so a relay can present an old ciphertext under a
-       version at or above the floor, or under another object id, and no floor
-       detects it.
+     - _Versions are not authenticated in format 1._ A personal object in
+       format 2 binds its vault, object id, version and tombstone flag
+       ([object binding](Platform-Login-and-Credential-Sync.md#object-binding)):
+       the sync client installs a pulled copy only once it opened under the
+       version the listing named, and refuses one that does not as a relay
+       integrity alert, so with the floors a relay can no longer present an
+       older copy of it as a current one. On a device whose user has not run
+       the migration step, and for shared and handover objects, which are
+       still format 1, the AEAD binds neither the object id nor the version: a
+       relay can present an old ciphertext under a version at or above the
+       floor, or under another object id, and no floor detects it. The readers
+       of relay objects in `ah-cli` do not go through the client's checked
+       readers yet.
      - _Pulling back._ A pull installs a copy listed above the local ledger
        version without comparing freshness, and the ledger version follows the
        relay the vault last synced with. Back on a relay after syncing with

@@ -129,6 +129,32 @@ pub enum RelayIntegrityViolation {
         /// The version the relay answered it stored.
         answered: i64,
     },
+    /// The copy the relay served does not open under the labels the reader
+    /// built from what it holds (`specs/Platform-Login-and-Credential-Sync.md`
+    /// § "Object binding", "Opening"): the vault's id, the object id it asked
+    /// for and the version the relay presented. In format 2 that is a copy
+    /// relabelled with another version (an older ciphertext presented as a
+    /// current one), moved from another object or vault, or a tombstone
+    /// replayed at a later version; in format 1, a copy that does not open
+    /// under the vault's key. Nothing from it was installed, and the object's
+    /// floor stayed.
+    Unauthenticated {
+        /// The object id asked for.
+        object_id: String,
+        /// The version the relay presented it at.
+        presented: i64,
+    },
+    /// The relay served an older version of the object than the one its
+    /// listing named, in the same pass (a newer one is a write that landed
+    /// in between, left to the next pass). Nothing from it was installed.
+    ServedBelowListing {
+        /// The object id.
+        object_id: String,
+        /// The version the listing named.
+        listed: i64,
+        /// The version the fetch served.
+        served: i64,
+    },
 }
 
 impl RelayIntegrityViolation {
@@ -137,19 +163,25 @@ impl RelayIntegrityViolation {
         match self {
             Self::Rollback { object_id, .. }
             | Self::Missing { object_id, .. }
-            | Self::Misacknowledged { object_id, .. } => object_id,
+            | Self::Misacknowledged { object_id, .. }
+            | Self::Unauthenticated { object_id, .. }
+            | Self::ServedBelowListing { object_id, .. } => object_id,
         }
     }
 
     /// The floor the relay contradicted: the version it acknowledged for the
     /// object earlier. `None` for a misacknowledged write, which contradicts
-    /// the version it was asked to store instead.
+    /// the version it was asked to store instead, and for a copy that does
+    /// not open under its labels or is not the version listed, which
+    /// contradict the relay's own labels.
     pub fn floor(&self) -> Option<u64> {
         match self {
             Self::Rollback { acknowledged, .. } | Self::Missing { acknowledged, .. } => {
                 Some(*acknowledged)
             }
-            Self::Misacknowledged { .. } => None,
+            Self::Misacknowledged { .. }
+            | Self::Unauthenticated { .. }
+            | Self::ServedBelowListing { .. } => None,
         }
     }
 }
@@ -182,6 +214,24 @@ impl fmt::Display for RelayIntegrityViolation {
                 f,
                 "object {object_id}: the relay acknowledged the write as version {answered}, \
                  not the version {requested} it was asked to store (misacknowledged write)"
+            ),
+            Self::Unauthenticated {
+                object_id,
+                presented,
+            } => write!(
+                f,
+                "object {object_id}: the copy the relay presented as version {presented} does \
+                 not open under that version, this object id and this vault (relabelled, moved \
+                 or replayed copy)"
+            ),
+            Self::ServedBelowListing {
+                object_id,
+                listed,
+                served,
+            } => write!(
+                f,
+                "object {object_id}: the relay listed version {listed} and served the older \
+                 version {served}"
             ),
         }
     }
@@ -249,6 +299,41 @@ pub(crate) fn presented_violation(
     match presented {
         None => missing_check(object_id, acknowledged, false),
         Some(version) => rollback_check(object_id, acknowledged, version),
+    }
+}
+
+/// The contradiction, if any, of a fetch of `object_id` that served version
+/// `served` after the listing of the same pass named `listed`: a reader that
+/// installs a pulled copy opens it under the version the listing named, so a
+/// fetch must serve that version (`specs/Platform-Login-and-Credential-Sync.md`
+/// § "Object binding", "Opening"). An older one contradicts the listing; a
+/// newer one is a write that landed between the two requests, which the
+/// caller also refuses, without an alert ([`served_newer_than_listed`]).
+pub(crate) fn served_below_listing(
+    object_id: &str,
+    listed: i64,
+    served: i64,
+) -> Option<RelayIntegrityViolation> {
+    (served < listed).then(|| RelayIntegrityViolation::ServedBelowListing {
+        object_id: object_id.to_string(),
+        listed,
+        served,
+    })
+}
+
+/// Whether a fetch served a newer version than the listing of the same pass
+/// named: a write that landed in between, refused without an alert and left
+/// to the next pass, whose listing names it.
+pub(crate) fn served_newer_than_listed(listed: i64, served: i64) -> bool {
+    served > listed
+}
+
+/// The contradiction of a copy of `object_id` the relay presented at
+/// `presented` that does not open under its labels.
+pub(crate) fn unauthenticated(object_id: &str, presented: i64) -> RelayIntegrityViolation {
+    RelayIntegrityViolation::Unauthenticated {
+        object_id: object_id.to_string(),
+        presented,
     }
 }
 

@@ -177,6 +177,7 @@ async fn malicious_pull_rejects_object_id_confusion_without_overwriting_umk() {
     let malicious = SealedObject {
         version: 1,
         id: "../umk".to_string(),
+        bound_version: None,
         wrapped_dek: vec![1, 2, 3, 4],
         sealed_secret: vec![5, 6, 7, 8],
     };

@@ -27,6 +27,8 @@ use crate::object::{
 };
 use crate::paths::VaultPaths;
 use crate::recovery::{CustodianShare, EmergencyKit, RecoveryConfig, RecoveryKey};
+
+mod format2;
 use crate::session::SessionCache;
 use crate::team::{
     RemovalOutcome, SharedObject, TeamKey, TeamState, sanitize_team_id, validate_team_id,
@@ -41,6 +43,7 @@ use crate::unlock::{
 use ah_vault_crypto::SymmetricKey;
 use ah_vault_crypto::envelope::{unwrap_dek, wrap_dek};
 use ah_vault_crypto::wrap::{RecipientPublicKey, wrap_to_recipient};
+pub use format2::{FormatMigration, PERSONAL_VAULT_ID_PREFIX, PulledObject};
 use rand_core::{OsRng, RngCore};
 use std::fs;
 use std::path::Path;
@@ -1078,6 +1081,7 @@ impl Vault {
         let outer = SealedObject {
             version: inner.version,
             id,
+            bound_version: None,
             wrapped_dek: wrap_to_recipient(&recipient, &dek)?,
             sealed_secret: ah_vault_crypto::envelope::seal_secret(&dek, &inner_bytes)?,
         };
@@ -1239,10 +1243,12 @@ impl Vault {
     /// versions/epochs are bumped to reflect the rotation.
     fn rewrap_all_objects(&mut self, old_umk: &SymmetricKey, new_umk: &SymmetricKey) -> Result<()> {
         let objects_dir = self.paths.objects_dir();
-        if !objects_dir.is_dir() {
-            return Ok(());
-        }
         let _ledger = self.lock_ledger()?;
+        // The format marker is sealed under the UMK too: re-sealed below.
+        let marker = self.marker_before_rotation(old_umk)?;
+        if !objects_dir.is_dir() {
+            return self.reseal_marker(marker, new_umk);
+        }
         let mut state = self.read_sync_state()?;
         let entries = fs::read_dir(&objects_dir).map_err(|e| VaultError::io(&objects_dir, e))?;
         for entry in entries {
@@ -1263,10 +1269,19 @@ impl Vault {
             {
                 continue;
             }
-            // Unwrap the DEK under the old UMK, re-wrap it under the new UMK.
-            let dek = unwrap_dek(old_umk, &object.wrapped_dek)?;
-            object.wrapped_dek = wrap_dek(new_umk, &dek)?;
-            self.write_object(&object)?;
+            if object.format() == crate::object::ObjectFormat::Format2 {
+                // A format-2 DEK wrap binds the version: re-bound under the new
+                // UMK at the version the ledger moves it to below (an object
+                // outside the ledger keeps its version), the payload unchanged.
+                let to_version = state.objects.get(&object.id).map(|os| os.version + 1);
+                let rebound = self.rotate_format_2(old_umk, new_umk, &object, to_version)?;
+                self.write_object(&rebound)?;
+            } else {
+                // Unwrap the DEK under the old UMK, re-wrap it under the new UMK.
+                let dek = unwrap_dek(old_umk, &object.wrapped_dek)?;
+                object.wrapped_dek = wrap_dek(new_umk, &dek)?;
+                self.write_object(&object)?;
+            }
             // Bump the object's epoch (new UMK generation) and version.
             if let Some(os) = state.objects.get_mut(&object.id) {
                 os.epoch += 1;
@@ -1274,6 +1289,7 @@ impl Vault {
             }
         }
         self.write_sync_state(&state)?;
+        self.reseal_marker(marker, new_umk)?;
         Ok(())
     }
 
@@ -1366,6 +1382,7 @@ impl Vault {
         let outer = SealedObject {
             version: inner.version,
             id: id.clone(),
+            bound_version: None,
             wrapped_dek: wrap_to_recipient(&recipient, &dek)?,
             sealed_secret: ah_vault_crypto::envelope::seal_secret(&dek, &inner_bytes)?,
         };
@@ -1482,7 +1499,8 @@ impl Vault {
             let unlocked = self.unlocked()?;
             unlocked.umk.clone()
         };
-        let object = SealedObject::seal(id.clone(), &umk, plaintext)?;
+        // Never synced: bound at version 0 in format 2, which no relay object has.
+        let object = self.seal_personal_in_format(&umk, id.clone(), plaintext, 0)?;
         self.ensure_objects_dir()?;
         self.write_object(&object)?;
         Ok(id)
@@ -1556,7 +1574,8 @@ impl Vault {
             let unlocked = self.unlocked()?;
             unlocked.umk.clone()
         };
-        let object = SealedObject::seal(id.clone(), &umk, plaintext)?;
+        // Never synced: bound at version 0 in format 2, which no relay object has.
+        let object = self.seal_personal_in_format(&umk, id.clone(), plaintext, 0)?;
         self.ensure_objects_dir()?;
         self.write_object(&object)?;
         Ok(id)
@@ -1669,6 +1688,14 @@ impl Vault {
     /// ([`seal_registry_credential`](Self::seal_registry_credential)) and
     /// service-secret ([`seal_service_credential`](Self::seal_service_credential))
     /// paths — the only difference between them is the id namespace.
+    ///
+    /// The object is written in the format this device writes the vault in
+    /// (`specs/Platform-Login-and-Credential-Sync.md` § "Object binding",
+    /// "Writing"): format 1 on a vault it has not migrated, and otherwise
+    /// format 2, bound at the version it is written at (the ledger's version +
+    /// 1, or 1 for a new object), which the version is worked out for before
+    /// sealing, under the ledger lock. The object file is written whole before
+    /// the ledger.
     fn seal_personal_object(&mut self, id: String, plaintext: &[u8]) -> Result<String> {
         // Clone the UMK so we don't hold a borrow of `self.session` across the
         // subsequent `&mut self` filesystem writes.
@@ -1676,14 +1703,20 @@ impl Vault {
             let unlocked = self.unlocked()?;
             unlocked.umk.clone()
         };
-        let object = SealedObject::seal(id.clone(), &umk, plaintext)?;
+        let _ledger = self.lock_ledger()?;
+        let mut state = self.read_sync_state()?;
+        let version = self.next_write_version(&state, &id)?;
+        let object = self.seal_personal_in_format(&umk, id.clone(), plaintext, version)?;
 
         self.ensure_objects_dir()?;
         self.write_object(&object)?;
 
-        let _ledger = self.lock_ledger()?;
-        let mut state = self.read_sync_state()?;
         state.record_write(&id);
+        if let (Some(bound), Some(entry)) = (object.bound_version, state.objects.get_mut(&id)) {
+            // The ledger's version is the one the file is bound to, also when
+            // an interrupted write had left the file ahead of the ledger.
+            entry.version = bound;
+        }
         self.write_sync_state(&state)?;
 
         Ok(id)
@@ -1698,11 +1731,9 @@ impl Vault {
         }
         let bytes = fs::read(&path).map_err(|e| VaultError::io(&path, e))?;
         let object: SealedObject = serde_json::from_slice(&bytes)?;
-        let umk = {
-            let unlocked = self.unlocked()?;
-            unlocked.umk.clone()
-        };
-        object.open(&umk)
+        // Format 2 opens under the version its file records; format 1 only on a
+        // vault this device has not migrated.
+        self.open_personal_at_rest(object_id, &object)
     }
 
     /// Hold the vault's ledger lock until the returned guard is dropped.
@@ -1844,12 +1875,16 @@ impl Vault {
     /// Open an already-parsed [`SealedObject`] under the unlocked UMK, returning
     /// its plaintext. Lets the sync client decrypt a freshly fetched remote
     /// object before installing it (e.g. to run conflict resolution).
+    ///
+    /// The object is opened as one held at rest: a format-2 object under its
+    /// own `id` and the version it records ([`SealedObject::bound_version`]),
+    /// refused below the version the ledger acknowledged, and a format-1 object
+    /// only on a vault this device has not migrated. A reader of a **relay**
+    /// copy binds the id it asked for and the version the relay listed instead:
+    /// [`Self::open_bound_object`].
     pub fn open_sealed_object(&mut self, object: &SealedObject) -> Result<Vec<u8>> {
-        let umk = {
-            let unlocked = self.unlocked()?;
-            unlocked.umk.clone()
-        };
-        object.open(&umk)
+        let id = object.id.clone();
+        self.open_personal_at_rest(&id, object)
     }
 
     /// The local modification time (Unix seconds) of an object file, for the

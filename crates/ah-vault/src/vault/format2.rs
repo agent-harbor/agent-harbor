@@ -1,0 +1,927 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Format 2 in the vault (`specs/Platform-Login-and-Credential-Sync.md` §
+//! "Object binding"): the vault id personal objects bind, this device's
+//! format markers (`vault/format-markers.json`) and the verdict they give,
+//! opening an object at rest or from a relay under the binding its reader
+//! expects, installing a pulled copy only once it opened, re-binding a copy
+//! to the version a push presents, and the explicit migration step.
+//!
+//! A vault is written in format 1 until its user runs the migration step on
+//! this device ([`Vault::migrate_to_format_2`]); every format-2 path below is
+//! reached only on a vault this device migrated, treats as migrated (its
+//! marker is missing or invalid: it fails closed), or, on a new device, took
+//! the format of from the relay's objects that open
+//! ([`Vault::take_relay_format_2`], "A new device's first pass").
+
+use super::{Vault, write_private};
+use crate::error::{Result, VaultError};
+use crate::object::{
+    HANDOVER_PREFIX, ObjectFormat, SEALED_OBJECT_FORMAT_2, SealedObject, SyncState,
+    open_bound_blobs, payload_is_tombstone, rebind_blobs, validate_object_id,
+};
+use crate::team::SharedObject;
+use ah_vault_crypto::binding::ObjectBinding;
+use ah_vault_crypto::envelope::{Migration, migrate_object};
+use ah_vault_crypto::vault_format::{
+    MarkerRecord, MarkerVerdict, MigrationStep, ObjectAtRest, VaultFormat, read_format_marker,
+    seal_format_marker,
+};
+use ah_vault_crypto::{CryptoError, SymmetricKey};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use zeroize::Zeroizing;
+
+/// The on-disk format version of `vault/format-markers.json`.
+const MARKERS_FILE_VERSION: u8 = 1;
+
+/// The prefix of a personal vault's id: `personal:` and the 64 lowercase hex
+/// digits of the vault fingerprint ([`Vault::vault_fingerprint`]).
+pub const PERSONAL_VAULT_ID_PREFIX: &str = "personal:";
+
+/// The file that records that a relay presented a format-2 object of a vault
+/// this device has not migrated: until its user runs the step, a sync pass
+/// installs and pushes nothing for the vault (`vault/format-2-seen.json`).
+const FORMAT_2_SEEN_FILE: &str = "format-2-seen.json";
+
+/// `vault/format-markers.json`: this device's markers, by vault id, each a
+/// hex [`seal_format_marker`] blob. Replaced whole, never synced.
+#[derive(Serialize, Deserialize)]
+struct MarkersFile {
+    version: u8,
+    #[serde(default)]
+    markers: BTreeMap<String, serde_json::Value>,
+}
+
+/// What `vault/format-markers.json` yields.
+enum Markers {
+    /// No markers file.
+    Absent,
+    /// The file parsed: its entries by vault id.
+    Parsed(BTreeMap<String, serde_json::Value>),
+    /// The file exists and cannot be read or parsed: an invalid marker for
+    /// every vault, never "no marker".
+    Unreadable,
+}
+
+/// The record `vault/format-2-seen.json` keeps.
+#[derive(Serialize, Deserialize)]
+struct Format2Seen {
+    /// The first object the relay presented in format 2.
+    object_id: String,
+    /// When it was seen (Unix seconds).
+    seen_at: i64,
+}
+
+/// A copy a relay served, opened under the labels the relay listed it at
+/// ([`Vault::open_pulled_object`]). Only the vault makes one, so a copy is
+/// installed ([`Vault::install_pulled_object`]) only once it opened. Its
+/// plaintext is wiped on drop and never printed.
+pub struct PulledObject {
+    object: SealedObject,
+    object_id: String,
+    version: u64,
+    plaintext: Zeroizing<Vec<u8>>,
+}
+
+impl PulledObject {
+    /// The object id it opened under (the one asked for).
+    pub fn object_id(&self) -> &str {
+        &self.object_id
+    }
+
+    /// The version it opened under (the relay's label, checked).
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// The format of its blobs, authenticated by the open.
+    pub fn format(&self) -> ObjectFormat {
+        self.object.format()
+    }
+
+    /// The plaintext it opened to.
+    pub fn plaintext(&self) -> &[u8] {
+        &self.plaintext
+    }
+
+    /// The copy as it would be installed (format 2: the version it opened
+    /// under recorded as its bound version).
+    pub fn object(&self) -> &SealedObject {
+        &self.object
+    }
+}
+
+impl std::fmt::Debug for PulledObject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PulledObject")
+            .field("object_id", &self.object_id)
+            .field("version", &self.version)
+            .field("format", &self.format())
+            .field("plaintext", &"<redacted>")
+            .finish()
+    }
+}
+
+/// What the migration step did ([`Vault::migrate_to_format_2`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FormatMigration {
+    /// The format-1 objects it re-sealed in format 2.
+    pub resealed: Vec<String>,
+    /// The objects already in format 2, left byte-for-byte as they were.
+    pub current: Vec<String>,
+    /// The handover objects it left as they are: their outer layer is sealed
+    /// to one device's key, and the device that sent them writes them again.
+    pub left: Vec<String>,
+    /// The objects it refused and left in format 1, with the reason (a payload
+    /// that names another object, or one that does not open).
+    pub refused: Vec<(String, String)>,
+}
+
+impl Vault {
+    /// The vault id this vault's personal objects bind: `personal:` and the
+    /// 64 lowercase hex digits of the vault fingerprint
+    /// ([`Self::vault_fingerprint`]). Every device of the vault computes the
+    /// same value, and no other vault has it. It needs no unlocked session.
+    pub fn object_vault_id(&self) -> Result<String> {
+        Ok(format!(
+            "{PERSONAL_VAULT_ID_PREFIX}{}",
+            self.vault_fingerprint()?.digest_hex
+        ))
+    }
+
+    /// What this device's format marker says about this vault
+    /// ([`read_format_marker`]): the markers file's entry for the vault, and,
+    /// without one, the personal objects at rest that open in format 2 under
+    /// the version their file records as evidence. Requires an unlocked
+    /// session. [`MarkerVerdict::vault_format`] gives the format the device
+    /// writes and accepts; [`MarkerVerdict::is_alert`] the verdicts it fails
+    /// closed on and reports.
+    pub fn object_format_verdict(&mut self) -> Result<MarkerVerdict> {
+        let umk = self.unlocked()?.umk.clone();
+        let vault_id = self.object_vault_id()?;
+        self.verdict_under(&umk, &vault_id)
+    }
+
+    /// The verdict of `vault_id` under `umk`, as [`Self::object_format_verdict`].
+    pub(super) fn verdict_under(
+        &self,
+        umk: &SymmetricKey,
+        vault_id: &str,
+    ) -> Result<MarkerVerdict> {
+        let markers = self.read_markers();
+        let entry: Option<Vec<u8>>;
+        let record = match &markers {
+            Markers::Absent => MarkerRecord::Absent,
+            Markers::Unreadable => MarkerRecord::Unreadable,
+            Markers::Parsed(map) => match map.get(vault_id) {
+                None => MarkerRecord::Absent,
+                Some(value) => {
+                    entry = value.as_str().and_then(|hex| crate::hex::decode(hex).ok());
+                    match &entry {
+                        Some(blob) => MarkerRecord::Present(blob),
+                        None => MarkerRecord::Unreadable,
+                    }
+                }
+            },
+        };
+        let at_rest = self.personal_objects_at_rest()?;
+        let evidence = at_rest.iter().filter_map(|(id, object)| {
+            let version = object.bound_version?;
+            (object.format() == ObjectFormat::Format2).then_some(ObjectAtRest {
+                object_id: id.as_bytes(),
+                version,
+                wrapped_dek: &object.wrapped_dek,
+                sealed_secret: &object.sealed_secret,
+            })
+        });
+        Ok(read_format_marker(
+            umk,
+            vault_id.as_bytes(),
+            record,
+            umk,
+            evidence,
+        ))
+    }
+
+    /// The format this device writes this vault's objects in and accepts,
+    /// from [`Self::verdict_under`].
+    fn format_under(&self, umk: &SymmetricKey, vault_id: &str) -> Result<VaultFormat> {
+        Ok(self.verdict_under(umk, vault_id)?.vault_format())
+    }
+
+    /// Seal `plaintext` as the personal object `id` in the format this device
+    /// writes the vault in: format 1 on a vault it has not migrated, and
+    /// otherwise format 2, bound at `version` (for an object the ledger holds,
+    /// its version + 1; 1 for a new one; 0 for one that is never synced).
+    pub(super) fn seal_personal_in_format(
+        &self,
+        umk: &SymmetricKey,
+        id: String,
+        plaintext: &[u8],
+        version: u64,
+    ) -> Result<SealedObject> {
+        let vault_id = self.object_vault_id()?;
+        match self.format_under(umk, &vault_id)? {
+            VaultFormat::Format1 => SealedObject::seal(id, umk, plaintext),
+            _ => SealedObject::seal_bound(id, umk, plaintext, &vault_id, version),
+        }
+    }
+
+    /// The version a new write of the ledger object `id` binds: the ledger's
+    /// version + 1, or 1 for an object the ledger has never held. A file left
+    /// ahead of the ledger by an interrupted write gives its version instead,
+    /// so a version is never bound twice to two contents.
+    pub(super) fn next_write_version(&self, state: &SyncState, id: &str) -> Result<u64> {
+        let ledger = state.get(id).map_or(0, |object| object.version);
+        let file = self
+            .read_sealed_object(id)
+            .ok()
+            .flatten()
+            .and_then(|object| object.bound_version)
+            .unwrap_or(0);
+        Ok(ledger.max(file).saturating_add(1))
+    }
+
+    /// Open the personal object `object_id`, held at rest, under the binding
+    /// its file records: in format 2 the version the file records, refused
+    /// when it is below the version the ledger acknowledged (an older copy);
+    /// in format 1 only on a vault this device has not migrated (anything else
+    /// is a [`VaultError::FormatDowngrade`]).
+    pub(super) fn open_personal_at_rest(
+        &mut self,
+        object_id: &str,
+        object: &SealedObject,
+    ) -> Result<Vec<u8>> {
+        let umk = self.unlocked()?.umk.clone();
+        let vault_id = self.object_vault_id()?;
+        match object.format() {
+            ObjectFormat::Format2 => {
+                if object.id != object_id {
+                    return Err(VaultError::ObjectBinding(format!(
+                        "the object file of {object_id} names {}",
+                        object.id
+                    )));
+                }
+                let version = object.bound_version.ok_or(VaultError::Malformed(
+                    "a format-2 object file records no bound version",
+                ))?;
+                self.ensure_not_older_than_acknowledged(object_id, version)?;
+                open_bound_blobs(
+                    &umk,
+                    &object.wrapped_dek,
+                    &object.sealed_secret,
+                    &vault_id,
+                    object_id,
+                    version,
+                )
+            }
+            ObjectFormat::Format1 => {
+                if self.format_under(&umk, &vault_id)? != VaultFormat::Format1 {
+                    return Err(VaultError::FormatDowngrade(object_id.to_string()));
+                }
+                object.open(&umk)
+            }
+            ObjectFormat::Mixed => Err(CryptoError::Decryption.into()),
+        }
+    }
+
+    /// Open a personal object a relay served under the binding its reader
+    /// expects, built from values the reader holds
+    /// (`specs/Platform-Login-and-Credential-Sync.md` § "Object binding",
+    /// "Opening"): `object_id`, the id it asked for (the request path, or the
+    /// listing entry), and `version`, the version the listing names (or, for a
+    /// fetch without a listing, the version of the answer). The served copy is
+    /// never installed here.
+    ///
+    /// Refused: an `id` field that names another object, a version 0 (no relay
+    /// object has one), a format-2 copy that does not open under this vault's
+    /// id, `object_id` and `version` live or as a tombstone
+    /// ([`VaultError::Crypto`], `Decryption`: a relabelled version, a moved
+    /// ciphertext, a replayed tombstone), and a format-1 copy on a vault this
+    /// device migrated or treats as migrated ([`VaultError::FormatDowngrade`]).
+    /// On a vault this device has not migrated a format-1 copy opens as before,
+    /// and a format-2 copy that opens is [`VaultError::FormatMigrationRequired`]:
+    /// a device of the vault ran the step.
+    ///
+    /// The version is a relay's own label, so whether it is older than what
+    /// that relay acknowledged is for its caller to check, against the
+    /// object's floor at that relay (`ah-vault-sync-client`, control 8): the
+    /// ledger's version may come from another relay, whose counter it
+    /// followed.
+    pub fn open_bound_object(
+        &mut self,
+        object: &SealedObject,
+        object_id: &str,
+        version: u64,
+    ) -> Result<Vec<u8>> {
+        Ok(self.open_pulled_object(object, object_id, version)?.plaintext.to_vec())
+    }
+
+    /// [`Self::open_bound_object`] for a copy a sync pass pulls: the
+    /// [`PulledObject`] it returns is what [`Self::install_pulled_object`]
+    /// installs, so a copy is installed only once it opened under the labels
+    /// the relay listed it at. A locked vault opens (and so installs) nothing
+    /// ([`VaultError::Locked`]).
+    pub fn open_pulled_object(
+        &mut self,
+        object: &SealedObject,
+        object_id: &str,
+        version: u64,
+    ) -> Result<PulledObject> {
+        validate_object_id(object_id)?;
+        if object.id != object_id {
+            return Err(VaultError::ObjectBinding(format!(
+                "the relay served object {} for {object_id}",
+                object.id
+            )));
+        }
+        if version == 0 {
+            return Err(VaultError::ObjectBinding(format!(
+                "{object_id}: version 0, which no relay object has"
+            )));
+        }
+        let umk = self.unlocked()?.umk.clone();
+        let vault_id = self.object_vault_id()?;
+        let format = self.format_under(&umk, &vault_id)?;
+        let (installed, plaintext) = match object.format() {
+            ObjectFormat::Format2 => {
+                let plaintext = Zeroizing::new(open_bound_blobs(
+                    &umk,
+                    &object.wrapped_dek,
+                    &object.sealed_secret,
+                    &vault_id,
+                    object_id,
+                    version,
+                )?);
+                if format == VaultFormat::Format1 {
+                    return Err(VaultError::FormatMigrationRequired(object_id.to_string()));
+                }
+                let mut installed = object.clone();
+                installed.version = SEALED_OBJECT_FORMAT_2;
+                installed.bound_version = Some(version);
+                (installed, plaintext)
+            }
+            ObjectFormat::Format1 => {
+                if format != VaultFormat::Format1 {
+                    return Err(VaultError::FormatDowngrade(object_id.to_string()));
+                }
+                let plaintext = Zeroizing::new(object.open(&umk)?);
+                let mut installed = object.clone();
+                installed.bound_version = None;
+                (installed, plaintext)
+            }
+            ObjectFormat::Mixed => return Err(CryptoError::Decryption.into()),
+        };
+        Ok(PulledObject {
+            object: installed,
+            object_id: object_id.to_string(),
+            version,
+            plaintext,
+        })
+    }
+
+    /// Install a copy that opened under the relay's labels
+    /// ([`Self::open_pulled_object`]): its file (in format 2 recording the
+    /// version it opened under) is written whole first, then the ledger records
+    /// the version as acknowledged (`synced_version`).
+    pub fn install_pulled_object(&mut self, pulled: &PulledObject) -> Result<()> {
+        self.ensure_objects_dir()?;
+        let _ledger = self.lock_ledger()?;
+        self.write_object(&pulled.object)?;
+        let mut state = self.read_sync_state()?;
+        state.mark_synced(&pulled.object_id, pulled.version);
+        self.write_sync_state(&state)
+    }
+
+    /// The copy of the personal object `object_id` a push presents at
+    /// `version` (`specs/Platform-Login-and-Credential-Sync.md` § "Object
+    /// binding", "Which version is bound"): the version after the object's
+    /// floor at the relay vault it pushes to, or the stored version + 1 after
+    /// a `409`. A format-2 copy whose file records another version is
+    /// re-bound to `version` (KEK only, the payload unchanged), which needs
+    /// an unlocked session ([`VaultError::Locked`]); one already bound at
+    /// `version` is returned as it is. A format-1 copy binds no version and is
+    /// returned as it is, except on a vault this device migrated, which never
+    /// pushes one ([`VaultError::FormatDowngrade`]). `Ok(None)` when the vault
+    /// holds no such object.
+    pub fn personal_copy_for_push(
+        &mut self,
+        object_id: &str,
+        version: u64,
+    ) -> Result<Option<SealedObject>> {
+        let Some(object) = self.read_sealed_object(object_id)? else {
+            return Ok(None);
+        };
+        match object.format() {
+            ObjectFormat::Format2 => {
+                if object.bound_version == Some(version) && object.id == object_id {
+                    return Ok(Some(object));
+                }
+                let umk = self.unlocked()?.umk.clone();
+                let vault_id = self.object_vault_id()?;
+                Ok(Some(object.rebound(&umk, &umk, &vault_id, version)?))
+            }
+            ObjectFormat::Format1 => {
+                if object_id.starts_with(HANDOVER_PREFIX) || !self.refuses_format_1()? {
+                    Ok(Some(object))
+                } else {
+                    Err(VaultError::FormatDowngrade(object_id.to_string()))
+                }
+            }
+            ObjectFormat::Mixed => Err(CryptoError::Decryption.into()),
+        }
+    }
+
+    /// Record that a relay stored `pushed` (a copy
+    /// [`Self::personal_copy_for_push`] returned) at `version`: a format-2
+    /// copy re-bound for the push is written to its file first, and then the
+    /// ledger records the version as acknowledged. When the file holds another
+    /// payload than the one pushed (a local write since the push read it), the
+    /// file and its ledger version stay, and the newer write is pushed by the
+    /// next pass. A format-1 copy is recorded as before
+    /// ([`Self::set_object_version`]). Returns whether the ledger recorded
+    /// `version` for the copy.
+    pub fn record_pushed_object(&mut self, pushed: &SealedObject, version: u64) -> Result<bool> {
+        validate_object_id(&pushed.id)?;
+        if pushed.format() != ObjectFormat::Format2 {
+            self.set_object_version(&pushed.id, version)?;
+            return Ok(true);
+        }
+        let _ledger = self.lock_ledger()?;
+        let Some(current) = self.read_sealed_object(&pushed.id)? else {
+            return Ok(false);
+        };
+        if current.sealed_secret != pushed.sealed_secret {
+            return Ok(false);
+        }
+        if current.bound_version != pushed.bound_version
+            || current.wrapped_dek != pushed.wrapped_dek
+        {
+            self.write_object(pushed)?;
+        }
+        let mut state = self.read_sync_state()?;
+        state.mark_synced(&pushed.id, version);
+        self.write_sync_state(&state)?;
+        Ok(true)
+    }
+
+    /// Whether this device refuses format-1 objects of this vault: with the
+    /// vault unlocked, its verdict; locked, a markers file that holds an entry
+    /// for the vault, or that cannot be read, counts as migrated (fail closed),
+    /// since the marker cannot be opened to tell.
+    fn refuses_format_1(&mut self) -> Result<bool> {
+        if self.is_unlocked() {
+            return Ok(self.object_format_verdict()?.vault_format() != VaultFormat::Format1);
+        }
+        let vault_id = self.object_vault_id()?;
+        Ok(match self.read_markers() {
+            Markers::Absent => false,
+            Markers::Unreadable => true,
+            Markers::Parsed(map) => map.contains_key(&vault_id),
+        })
+    }
+
+    /// Whether this device holds nothing of the vault yet: no object at rest
+    /// and no ledger entry. A pull on such a device whose verdict is
+    /// [`MarkerVerdict::NotMigrated`] takes the vault's format from the relay's
+    /// objects that open (`specs/Platform-Login-and-Credential-Sync.md` §
+    /// "Object binding", "A new device's first pass").
+    pub fn holds_no_object(&self) -> Result<bool> {
+        Ok(self.read_sync_state()?.objects.is_empty() && self.object_files()?.is_empty())
+    }
+
+    /// A new device's first pass found a format-2 object that opened under
+    /// the relay's labels: a device of the vault ran the migration step.
+    /// Holding nothing a step could certify, this device writes the vault's
+    /// completed marker at once, and from then on writes and accepts format 2
+    /// only. Refused unless the verdict is [`MarkerVerdict::NotMigrated`] and
+    /// the device [holds no object](Self::holds_no_object): a device with
+    /// objects at rest runs the step, which names them first.
+    pub fn take_relay_format_2(&mut self) -> Result<()> {
+        let umk = self.unlocked()?.umk.clone();
+        let vault_id = self.object_vault_id()?;
+        let _ledger = self.lock_ledger()?;
+        let verdict = self.verdict_under(&umk, &vault_id)?;
+        if verdict != MarkerVerdict::NotMigrated || !self.holds_no_object()? {
+            return Err(VaultError::Malformed(
+                "only a device that holds no object of a vault it has not migrated takes the \
+                 vault's format from the relay",
+            ));
+        }
+        self.write_format_marker(&umk, &vault_id, MigrationStep::Complete, verdict)?;
+        self.clear_format_2_seen();
+        Ok(())
+    }
+
+    /// Record that a relay presented `object_id` in format 2, and it opened,
+    /// while this device has not migrated the vault: a sync pass installs and
+    /// pushes nothing more for the vault until its user runs the step.
+    pub fn record_format_2_seen(&self, object_id: &str) -> Result<()> {
+        if self.format_2_seen()?.is_some() {
+            return Ok(());
+        }
+        let record = Format2Seen {
+            object_id: object_id.to_string(),
+            seen_at: super::now_unix(),
+        };
+        let path = self.paths.vault_dir().join(FORMAT_2_SEEN_FILE);
+        write_private(&path, &serde_json::to_vec_pretty(&record)?)
+    }
+
+    /// The object a relay presented in format 2 on this vault, which this
+    /// device has not migrated, if one was recorded
+    /// ([`Self::record_format_2_seen`]): the vault's sync is paused until its
+    /// user runs the migration step.
+    pub fn format_2_seen(&self) -> Result<Option<String>> {
+        let path = self.paths.vault_dir().join(FORMAT_2_SEEN_FILE);
+        match fs::read(&path) {
+            Ok(bytes) => Ok(serde_json::from_slice::<Format2Seen>(&bytes)
+                .map(|record| record.object_id)
+                .ok()
+                .or_else(|| Some(String::new()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(VaultError::io(&path, e)),
+        }
+    }
+
+    /// Forget the format-2 sighting once the vault is migrated on this device.
+    fn clear_format_2_seen(&self) {
+        let _ = fs::remove_file(self.paths.vault_dir().join(FORMAT_2_SEEN_FILE));
+    }
+
+    /// **The migration step** of this vault on this device
+    /// (`specs/Platform-Login-and-Credential-Sync.md` § "Object binding", "The
+    /// migration step"), which only its user runs, once every device of the
+    /// vault runs a release with format 2; never on unlock or on sight of an
+    /// object. It writes the running marker durably, re-seals each format-1
+    /// personal object at rest in format 2 ([`migrate_object`]), makes the
+    /// re-sealed files and their ledger records durable, and then writes the
+    /// completed marker:
+    ///
+    /// - an object the ledger holds is bound at the ledger's version + 1 and
+    ///   recorded as a write of that version, so the next pass pushes it over
+    ///   the relay's format-1 copy;
+    /// - an object the ledger does not hold (a session credential, a payment
+    ///   method) is bound at version 0 and stays out of the ledger;
+    /// - a handover object is left as it is (its outer layer is sealed to one
+    ///   device's key; the device that sent it writes it again);
+    /// - an `ah-registry-credential/v1` payload must name this object (its
+    ///   account and agent), or the object is refused and left in format 1.
+    ///
+    /// It starts only on a vault not migrated ([`MarkerVerdict::NotMigrated`])
+    /// and resumes only on its own running marker ([`MarkerVerdict::Migrating`]);
+    /// on every other verdict it fails before writing anything. Idempotent: an
+    /// object already in format 2 is left byte-for-byte as it is.
+    pub fn migrate_to_format_2(&mut self) -> Result<FormatMigration> {
+        let umk = self.unlocked()?.umk.clone();
+        let vault_id = self.object_vault_id()?;
+        let _ledger = self.lock_ledger()?;
+        let verdict = self.verdict_under(&umk, &vault_id)?;
+        if !matches!(
+            verdict,
+            MarkerVerdict::NotMigrated | MarkerVerdict::Migrating
+        ) {
+            return Err(VaultError::Crypto(CryptoError::InvalidParameter(
+                "the migration step runs only on a vault this device has not migrated, or \
+                 resumes its own interrupted run",
+            )));
+        }
+        self.write_format_marker(&umk, &vault_id, MigrationStep::Running, verdict)?;
+        let mut state = self.read_sync_state()?;
+        let mut report = FormatMigration::default();
+        for (id, object) in self.personal_objects_at_rest()? {
+            if id.starts_with(HANDOVER_PREFIX) && object.format() == ObjectFormat::Format1 {
+                report.left.push(id);
+                continue;
+            }
+            let in_ledger = state.get(&id).is_some();
+            let version = if in_ledger {
+                self.next_write_version(&state, &id)?
+            } else {
+                0
+            };
+            let migrated = migrate_object(
+                &umk,
+                &object.wrapped_dek,
+                &object.sealed_secret,
+                MarkerVerdict::Migrating,
+                |plaintext| {
+                    if !payload_names_object(&id, plaintext) {
+                        return Err(CryptoError::InvalidParameter(
+                            "the payload names another object than the one it is stored as",
+                        ));
+                    }
+                    Ok(
+                        ObjectBinding::live(vault_id.as_bytes(), id.as_bytes(), version)
+                            .with_tombstone(payload_is_tombstone(plaintext)),
+                    )
+                },
+            );
+            match migrated {
+                Ok(Migration::Current) => report.current.push(id),
+                Ok(Migration::Resealed(envelope)) => {
+                    let resealed = SealedObject {
+                        version: SEALED_OBJECT_FORMAT_2,
+                        id: id.clone(),
+                        bound_version: Some(version),
+                        wrapped_dek: envelope.wrapped_dek,
+                        sealed_secret: envelope.sealed_secret,
+                    };
+                    self.write_object(&resealed)?;
+                    if in_ledger {
+                        state.record_write(&id);
+                        if let Some(entry) = state.objects.get_mut(&id) {
+                            entry.version = version;
+                        }
+                    }
+                    report.resealed.push(id);
+                }
+                Err(error) => report.refused.push((id, error.to_string())),
+            }
+        }
+        self.write_sync_state(&state)?;
+        sync_dir(&self.paths.objects_dir())?;
+        sync_dir(&self.paths.vault_dir())?;
+        self.write_format_marker(
+            &umk,
+            &vault_id,
+            MigrationStep::Complete,
+            MarkerVerdict::Migrating,
+        )?;
+        self.clear_format_2_seen();
+        Ok(report)
+    }
+
+    /// Re-seal this vault's format marker, and re-bind every format-2
+    /// personal object at rest, from `old_umk` to `new_umk` (a UMK rotation).
+    /// A format-2 object moves to the version its ledger entry moves to (the
+    /// rotation bumps it); an object outside the ledger keeps its version. The
+    /// marker keeps its step; a verdict that fails closed is left to fail
+    /// closed under the new UMK too.
+    pub(super) fn rotate_format_2(
+        &self,
+        old_umk: &SymmetricKey,
+        new_umk: &SymmetricKey,
+        object: &SealedObject,
+        to_version: Option<u64>,
+    ) -> Result<SealedObject> {
+        let vault_id = self.object_vault_id()?;
+        let from = object.bound_version.ok_or(VaultError::Malformed(
+            "a format-2 object file records no bound version",
+        ))?;
+        let wrapped_dek = rebind_blobs(
+            old_umk,
+            new_umk,
+            &object.wrapped_dek,
+            &object.sealed_secret,
+            &vault_id,
+            &object.id,
+            from,
+            to_version.unwrap_or(from),
+        )?;
+        Ok(SealedObject {
+            version: SEALED_OBJECT_FORMAT_2,
+            id: object.id.clone(),
+            bound_version: Some(to_version.unwrap_or(from)),
+            wrapped_dek,
+            sealed_secret: object.sealed_secret.clone(),
+        })
+    }
+
+    /// The verdict under `old_umk` before a UMK rotation, to re-seal the
+    /// marker under the new one afterwards ([`Self::reseal_marker`]).
+    pub(super) fn marker_before_rotation(&self, old_umk: &SymmetricKey) -> Result<MarkerVerdict> {
+        let vault_id = self.object_vault_id()?;
+        self.verdict_under(old_umk, &vault_id)
+    }
+
+    /// Re-seal the marker the verdict `before` recorded under `new_umk`: a
+    /// completed or running marker keeps its step; no marker stays none; a
+    /// verdict that fails closed is not repaired by a rotation.
+    pub(super) fn reseal_marker(
+        &self,
+        before: MarkerVerdict,
+        new_umk: &SymmetricKey,
+    ) -> Result<()> {
+        let vault_id = self.object_vault_id()?;
+        match before {
+            MarkerVerdict::Migrated => {
+                self.write_format_marker(new_umk, &vault_id, MigrationStep::Complete, before)
+            }
+            MarkerVerdict::Migrating => {
+                self.write_format_marker(new_umk, &vault_id, MigrationStep::Running, before)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Seal and write the marker of `vault_id` recording `step`, given
+    /// `current`, replacing the markers file whole (a temporary file, flushed,
+    /// renamed over it, and the directory flushed). A markers file that cannot
+    /// be read is never overwritten: it is an invalid marker for every vault,
+    /// and replacing it would turn the other vaults' markers into none.
+    fn write_format_marker(
+        &self,
+        umk: &SymmetricKey,
+        vault_id: &str,
+        step: MigrationStep,
+        current: MarkerVerdict,
+    ) -> Result<()> {
+        let blob = seal_format_marker(umk, vault_id.as_bytes(), step, current)?;
+        let mut markers = match self.read_markers() {
+            Markers::Absent => BTreeMap::new(),
+            Markers::Parsed(map) => map,
+            Markers::Unreadable => {
+                return Err(VaultError::Malformed(
+                    "the format markers file cannot be read, and is not overwritten",
+                ));
+            }
+        };
+        markers.insert(
+            vault_id.to_string(),
+            serde_json::Value::String(crate::hex::encode(&blob)),
+        );
+        let file = MarkersFile {
+            version: MARKERS_FILE_VERSION,
+            markers,
+        };
+        let path = self.paths.format_markers_file();
+        write_private(&path, &serde_json::to_vec_pretty(&file)?)?;
+        sync_dir(&self.paths.vault_dir())
+    }
+
+    /// Read `vault/format-markers.json`.
+    fn read_markers(&self) -> Markers {
+        let path = self.paths.format_markers_file();
+        match fs::read(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Markers::Absent,
+            Err(_) => Markers::Unreadable,
+            Ok(bytes) => match serde_json::from_slice::<MarkersFile>(&bytes) {
+                Ok(file) if file.version == MARKERS_FILE_VERSION => Markers::Parsed(file.markers),
+                _ => Markers::Unreadable,
+            },
+        }
+    }
+
+    /// The ids of the object files under `vault/objects/`.
+    fn object_files(&self) -> Result<Vec<String>> {
+        let dir = self.paths.objects_dir();
+        if !dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut ids = Vec::new();
+        for entry in fs::read_dir(&dir).map_err(|e| VaultError::io(&dir, e))? {
+            let path = entry.map_err(|e| VaultError::io(&dir, e))?.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
+                if validate_object_id(stem).is_ok() {
+                    ids.push(stem.to_string());
+                }
+            }
+        }
+        ids.sort();
+        Ok(ids)
+    }
+
+    /// The personal objects at rest, by the id their file is stored under. A
+    /// shared object's file, or one that does not parse, is skipped.
+    fn personal_objects_at_rest(&self) -> Result<Vec<(String, SealedObject)>> {
+        let mut objects = Vec::new();
+        for id in self.object_files()? {
+            let path = self.paths.object_file(&id);
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            if serde_json::from_slice::<SharedObject>(&bytes).is_ok() {
+                continue;
+            }
+            if let Ok(object) = serde_json::from_slice::<SealedObject>(&bytes) {
+                objects.push((id, object));
+            }
+        }
+        Ok(objects)
+    }
+
+    /// Refuse a format-2 copy of `object_id` bound below the version the
+    /// ledger acknowledged for it: an older copy.
+    fn ensure_not_older_than_acknowledged(&self, object_id: &str, version: u64) -> Result<()> {
+        let acknowledged =
+            self.read_sync_state()?.get(object_id).and_then(|state| state.synced_version);
+        match acknowledged {
+            Some(acknowledged) if version < acknowledged => Err(VaultError::StaleObject {
+                object_id: object_id.to_string(),
+                version,
+                acknowledged,
+            }),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Flush a directory, so a rename into it is durable. Best effort off Unix.
+fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        if dir.is_dir() {
+            let handle = fs::File::open(dir).map_err(|e| VaultError::io(dir, e))?;
+            handle.sync_all().map_err(|e| VaultError::io(dir, e))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// Whether the plaintext of the object stored as `id` names that object, as
+/// the migration step checks before it certifies a format-1 object
+/// (`specs/Platform-Login-and-Credential-Sync.md` § "Object binding", "The
+/// migration step"). An `ah-registry-credential/v1` payload names its account
+/// and agent, and the object is `acct/{account}/{agent}` (sanitized). Any
+/// other payload carries no name to check, and passes.
+fn payload_names_object(id: &str, plaintext: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Account {
+        name: String,
+        agent: String,
+    }
+    #[derive(Deserialize)]
+    struct Envelope {
+        format: String,
+        account: Account,
+    }
+    let Ok(envelope) = serde_json::from_slice::<Envelope>(plaintext) else {
+        return true;
+    };
+    if envelope.format != "ah-registry-credential/v1" {
+        return true;
+    }
+    let name = &envelope.account.name;
+    match agent_object_segment(&envelope.account.agent) {
+        Some(agent) => crate::object::object_id(name, agent) == id,
+        // An agent this table does not know (added after it): the account name
+        // must still be the object's.
+        None => id.starts_with(&crate::object::object_id(name, "")),
+    }
+}
+
+/// The object-id segment of an agent, by the name an
+/// `ah-registry-credential/v1` payload serializes it under: the
+/// `AgentSoftware` variant name, mapped as `AgentSoftware::cli_arg` maps it
+/// (`crates/ah-domain-types/src/agent.rs`), which `ah-vault` does not depend
+/// on. `None` for a name this table does not know.
+fn agent_object_segment(serialized: &str) -> Option<&'static str> {
+    Some(match serialized {
+        "Codex" => "codex",
+        "Claude" => "claude",
+        "Copilot" => "copilot",
+        "Gemini" => "gemini",
+        "Opencode" => "opencode",
+        "Qwen" => "qwen",
+        "CursorCli" => "cursor-cli",
+        "Cursor" => "cursor-gui",
+        "Goose" => "goose",
+        "Grok" => "grok",
+        "Amp" => "amp",
+        "Muse" => "muse",
+        "Zcode" => "zcode",
+        "MinimaxCode" => "minimax-code",
+        "AntiGravity" => "agy",
+        "Antigravity" => "antigravity",
+        "Acp" => "acp",
+        "CloudCodex" => "cloud-codex",
+        "CloudCopilot" => "cloud-copilot",
+        "CloudCursor" => "cloud-cursor",
+        "CloudJules" => "cloud-jules",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A payload names the object it is stored as by its account and agent;
+    /// one moved to another account's or agent's id does not.
+    #[test]
+    fn a_registry_payload_names_its_own_object_only() {
+        let payload =
+            br#"{"format":"ah-registry-credential/v1","account":{"name":"work","agent":"Claude"}}"#;
+        assert!(payload_names_object("acct_work_claude", payload));
+        assert!(!payload_names_object("acct_home_claude", payload));
+        assert!(!payload_names_object("acct_work_codex", payload));
+        let cursor =
+            br#"{"format":"ah-registry-credential/v1","account":{"name":"w","agent":"Cursor"}}"#;
+        assert!(payload_names_object("acct_w_cursor-gui", cursor));
+        let unknown =
+            br#"{"format":"ah-registry-credential/v1","account":{"name":"w","agent":"Next"}}"#;
+        assert!(payload_names_object("acct_w_next", unknown));
+        assert!(!payload_names_object("acct_x_next", unknown));
+        assert!(payload_names_object("svc_figma_figma", b"not json"));
+    }
+}

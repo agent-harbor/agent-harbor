@@ -124,6 +124,7 @@ mod tests {
         let personal = SealedObject {
             version: 1,
             id: "acct_work_codex".into(),
+            bound_version: None,
             wrapped_dek: vec![1, 2, 3, 4],
             sealed_secret: vec![5, 6, 7, 8],
         };

@@ -57,10 +57,46 @@
 //! explicit user action [`VaultSyncClient::accept_relay_loss`] (or forgotten
 //! with the object, when the vault no longer holds it).
 //!
-//! Relay versions are **not authenticated** yet: the sealed objects do not
-//! bind their id and version, so a relay can still present an older
-//! ciphertext relabelled with a current version, which no floor can see,
-//! until the AEAD binding task (`1-ahsec-vault-aead-bind-id-version`) lands.
+//! ## Format 2: the relay's labels are authenticated
+//!
+//! A personal object in format 2 (`specs/Platform-Login-and-Credential-Sync.md`
+//! § "Object binding") binds the vault's id, its object id, its version and
+//! its tombstone flag into its AEAD associated data. A pulled copy is
+//! installed only once it opened under the labels the reader holds: the id it
+//! asked for, the version the listing named, and the vault's id
+//! ([`ah_vault::Vault::open_pulled_object`]). A copy that does not open under
+//! them (an older ciphertext relabelled with a current version, one moved
+//! from another object or vault, a replayed tombstone) is refused as
+//! [`RelayIntegrityViolation::Unauthenticated`], and a fetch that serves an
+//! older version than the listing named as
+//! [`RelayIntegrityViolation::ServedBelowListing`]: with the floors, a relay
+//! can no longer present an older copy as a current one.
+//!
+//! The version a copy binds is the relay's, decided at the push (§ "Which
+//! version is bound"): a push presents the version after the object's floor
+//! (the client's `put_slot`) and re-binds the copy to it when its
+//! file records another version ([`ah_vault::Vault::personal_copy_for_push`]:
+//! the DEK wrap only, the payload unchanged). The re-bound file is written
+//! once the relay acknowledged it, then the ledger and the floor record the
+//! version ([`ah_vault::Vault::record_pushed_object`]).
+//!
+//! A device writes and accepts format 2 for a vault only once its user ran
+//! the migration step there ([`ah_vault::Vault::migrate_to_format_2`]), or,
+//! on a device that holds nothing of the vault yet, once its first pass found
+//! a format-2 copy that opened ([`ah_vault::Vault::take_relay_format_2`], §
+//! "A new device's first pass"). On a migrated vault a format-1 copy, which
+//! binds nothing, is a **format downgrade** ([`SyncReport::format_downgrades`]):
+//! refused, never installed or pushed. On a vault this device has not
+//! migrated, a format-2 copy that opens shows that a device of the vault ran
+//! the step: the pass installs and pushes nothing more, and the vault's sync
+//! stays paused ([`SyncReport::migration_required`]) until its user runs the
+//! step on this device. A locked vault opens nothing: it installs no pulled
+//! personal copy and pushes only the copies already bound at the version the
+//! push presents, and leaves the others to a pass of the unlocked vault
+//! ([`SyncReport::deferred`]).
+//!
+//! Shared objects and handover objects are still format 1, which binds no
+//! version: for them the floors are the only rollback check.
 //!
 //! ## Conflict resolution
 //!
@@ -78,12 +114,14 @@
 //! designated refresher ([`ah_vault::SharedObject::open_verified`], reused
 //! verbatim from M7). A tampered or unauthorized version is rejected and never
 //! installed. When the vault is locked or the team is unknown, the opaque
-//! ciphertext is still installed (it cannot be verified without the Team Key),
-//! mirroring the personal path which installs locked-vault ciphertext unopened.
+//! ciphertext is still installed (it cannot be verified without the Team Key);
+//! a personal copy, by contrast, is installed only once it opened.
 
 use ah_vault::{
-    LocalObject, SharedObject, TeamKey, TeamState, Vault, VaultError, validate_object_id,
+    HANDOVER_PREFIX, LocalObject, PulledObject, SealedObject, SharedObject, TeamKey, TeamState,
+    Vault, VaultError, validate_object_id,
 };
+use ah_vault_crypto::vault_format::MarkerVerdict;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -95,6 +133,7 @@ use crate::integrity::{self, RelayIntegrityViolation};
 use crate::merge::{ConflictDecision, ObjectMerger, PullDecision};
 use crate::objectkind::{self, WireObject};
 use crate::transport::{PutOutcome, VaultSyncTransport};
+use crate::wire::GetObjectResponse;
 
 /// A summary of what a single `sync_once` pass did, for status/`--dry-run`
 /// reporting and tests.
@@ -139,6 +178,31 @@ pub struct SyncReport {
     /// configuration returns to them. Nothing a relay sends starts fresh
     /// floors.
     pub fresh_relay: Option<RelayIdentity>,
+    /// **Format downgrades** (`specs/Platform-Login-and-Credential-Sync.md`
+    /// § "Object binding"): personal objects the relay presented in format 1,
+    /// which binds nothing, to a vault this device migrated (or treats as
+    /// migrated, failing closed), and local format-1 copies such a vault does
+    /// not push. Each was refused: nothing from the copy was installed or
+    /// uploaded, and its floor and the local copy stayed. Each is also logged
+    /// as a `tracing` error under [`crate::integrity::ALERT_TARGET`].
+    pub format_downgrades: Vec<String>,
+    /// Set when the vault's sync is **paused for the migration step**: the
+    /// relay presented this personal object in format 2, and it opened, while
+    /// this device has not migrated the vault, so a device of the vault ran
+    /// the step. The pass installed and pushed nothing more, and every pass
+    /// after it asks the relay nothing until the vault's user runs the step on
+    /// this device ([`ah_vault::Vault::migrate_to_format_2`]).
+    pub migration_required: Option<String>,
+    /// Set when this was a **new device's first pass** and it took the vault's
+    /// format from the relay: a format-2 copy opened under the relay's labels,
+    /// so the device wrote the vault's completed marker before it installed
+    /// anything, and refused the format-1 copies the relay presented
+    /// ([`ah_vault::Vault::take_relay_format_2`]).
+    pub took_relay_format_2: bool,
+    /// Personal object ids the pass left to a pass of the unlocked vault: a
+    /// pulled copy a locked vault cannot open (and so does not install), and a
+    /// format-2 copy whose push needs a re-bind under the vault's key.
+    pub deferred: Vec<String>,
 }
 
 impl SyncReport {
@@ -472,10 +536,17 @@ impl VaultSyncClient {
     /// `floor` (read before the put) is refused the same way, and one older
     /// than an acknowledgement another pass recorded meanwhile is dropped
     /// ([`Self::acknowledge`]). Returns whether the version was recorded.
+    ///
+    /// `pushed` is the copy the put carried: a personal copy is recorded with
+    /// [`Vault::record_pushed_object`] (a format-2 copy re-bound for the push
+    /// is written to its file first, unless a local write replaced the file
+    /// meanwhile, which the next pass pushes), a shared one by its version.
+    #[allow(clippy::too_many_arguments)]
     fn stamp_stored(
         &self,
         vault: &mut Vault,
         id: &str,
+        pushed: &WireObject,
         floor: Option<u64>,
         requested: i64,
         answered: i64,
@@ -495,8 +566,140 @@ impl VaultSyncClient {
         }
         let version = Self::relay_version(id, answered)?;
         self.acknowledge(vault, id, version, |vault| {
-            Ok(vault.set_object_version(id, version)?)
+            match pushed {
+                WireObject::Personal(copy) => {
+                    vault.record_pushed_object(copy, version)?;
+                }
+                WireObject::Shared(_) => vault.set_object_version(id, version)?,
+            }
+            Ok(())
         })
+    }
+
+    /// Whether the vault's sync is paused for the migration step
+    /// ([`SyncReport::migration_required`]): a relay presented a format-2
+    /// object, and it opened, on a vault this device has not migrated
+    /// ([`Vault::format_2_seen`]). A paused pass asks the relay nothing, and
+    /// installs and pushes nothing.
+    fn paused(vault: &Vault, report: &mut SyncReport) -> Result<bool> {
+        let Some(object_id) = vault.format_2_seen()? else {
+            return Ok(false);
+        };
+        tracing::warn!(
+            target: integrity::ALERT_TARGET,
+            object = %object_id,
+            "vault sync is paused: a device of the vault migrated it to format 2; run the \
+             migration step on this device to resume"
+        );
+        report.migration_required = Some(object_id);
+        Ok(true)
+    }
+
+    /// Record `id` as a format downgrade ([`SyncReport::format_downgrades`]),
+    /// logged as an alert once per pass.
+    fn downgrade(report: &mut SyncReport, id: &str, what: &str) {
+        if !report.format_downgrades.iter().any(|known| known == id) {
+            tracing::error!(
+                target: integrity::ALERT_TARGET,
+                object = id,
+                "vault format downgrade refused: {what}"
+            );
+            report.format_downgrades.push(id.to_string());
+        }
+    }
+
+    /// The copy of `id` a push presents at `version`: a personal object as
+    /// [`Vault::personal_copy_for_push`] gives it (a format-2 copy bound to
+    /// `version`, re-bound when its file records another version; a format-1
+    /// copy as it is), and a shared object as it is (format 1). `None`, with
+    /// the object reported, when nothing is pushed: a re-bind a locked vault
+    /// cannot do ([`SyncReport::deferred`]), a format-1 copy of a vault this
+    /// device migrated ([`SyncReport::format_downgrades`]), or an object the
+    /// vault no longer holds.
+    fn copy_for_push(
+        vault: &mut Vault,
+        id: &str,
+        object: WireObject,
+        version: i64,
+        report: &mut SyncReport,
+    ) -> Result<Option<WireObject>> {
+        if let WireObject::Shared(_) = object {
+            return Ok(Some(object));
+        }
+        let version = Self::relay_version(id, version)?;
+        match vault.personal_copy_for_push(id, version) {
+            Ok(copy) => Ok(copy.map(WireObject::Personal)),
+            Err(VaultError::Locked) => {
+                note(&mut report.deferred, id);
+                Ok(None)
+            }
+            Err(VaultError::FormatDowngrade(_)) => {
+                Self::downgrade(
+                    report,
+                    id,
+                    "a vault this device migrated does not push a format-1 copy",
+                );
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Open the personal copy of `id` the relay presented at `version` under
+    /// the labels the reader holds ([`Vault::open_pulled_object`]): the id it
+    /// asked for, that version, and the vault's id. `None` when the copy is
+    /// refused, with the refusal recorded in `report`, and nothing installed:
+    ///
+    /// - a copy that does not open under those labels, or whose `id` field
+    ///   names another object, or a version no relay object has:
+    ///   [`RelayIntegrityViolation::Unauthenticated`];
+    /// - a format-1 copy of a vault this device migrated:
+    ///   [`SyncReport::format_downgrades`];
+    /// - a format-2 copy that opens on a vault this device has not migrated:
+    ///   the vault's sync pauses ([`SyncReport::migration_required`]);
+    /// - a locked vault, which opens nothing: [`SyncReport::deferred`].
+    fn open_remote_personal(
+        vault: &mut Vault,
+        id: &str,
+        version: i64,
+        object: &SealedObject,
+        report: &mut SyncReport,
+    ) -> Result<Option<PulledObject>> {
+        let Ok(bound) = u64::try_from(version) else {
+            integrity::record(report, Some(integrity::unauthenticated(id, version)));
+            return Ok(None);
+        };
+        match vault.open_pulled_object(object, id, bound) {
+            Ok(pulled) => Ok(Some(pulled)),
+            Err(VaultError::Locked) => {
+                note(&mut report.deferred, id);
+                Ok(None)
+            }
+            Err(VaultError::FormatMigrationRequired(_)) => {
+                vault.record_format_2_seen(id)?;
+                tracing::warn!(
+                    target: integrity::ALERT_TARGET,
+                    object = id,
+                    "vault sync paused: the relay presented a format-2 copy that opened, on a \
+                     vault this device has not migrated; run the migration step to resume"
+                );
+                report.migration_required.get_or_insert_with(|| id.to_string());
+                Ok(None)
+            }
+            Err(VaultError::FormatDowngrade(_)) => {
+                Self::downgrade(
+                    report,
+                    id,
+                    "the relay presented a format-1 copy of a vault this device migrated",
+                );
+                Ok(None)
+            }
+            Err(VaultError::Crypto(_)) | Err(VaultError::ObjectBinding(_)) => {
+                integrity::record(report, Some(integrity::unauthenticated(id, version)));
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Run one full sync pass in the requested direction, returning a report.
@@ -523,13 +726,14 @@ impl VaultSyncClient {
     /// vs remote versions without writing anything on either side.
     pub async fn dry_run(&self, vault: &Vault, direction: SyncDirection) -> Result<SyncReport> {
         let mut report = SyncReport::default();
+        if Self::paused(vault, &mut report)? {
+            return Ok(report);
+        }
         let local = vault.read_sync_state()?;
         // The floors as they were before the relay was asked (control 8),
         // read without writing the floor store; the pass it previews is
         // refused the same way when the token names another identity.
-        let presented = TokenIdentity::of(self.transport.bearer());
-        let peeked = floors::peek(vault, &self.relay, &presented)?;
-        let floors = self.opened(peeked.floors, peeked.fresh, peeked.changes, &mut report).await?;
+        let floors = self.peeked_floors(vault, &mut report).await?;
         let remote = self.transport.list_objects().await?;
         // The pass this previews refuses every object the listing contradicts:
         // the preview reports the same alerts, and leaves those objects out of
@@ -594,6 +798,9 @@ impl VaultSyncClient {
     /// other hosts pull it and bump it again: on the fleet hub on 2026-12-01,
     /// `PUT /api/v1/vault/objects/{id}` ran at 0.96/s, 51 % of it 409.
     pub async fn push(&self, vault: &mut Vault, report: &mut SyncReport) -> Result<()> {
+        if Self::paused(vault, report)? {
+            return Ok(());
+        }
         let state = vault.read_sync_state()?;
         // The floors as they were before the relay was asked (control 8).
         let floors = self.begin(vault, report).await?;
@@ -639,6 +846,9 @@ impl VaultSyncClient {
         ids: &[String],
         report: &mut SyncReport,
     ) -> Result<()> {
+        if Self::paused(vault, report)? {
+            return Ok(());
+        }
         self.begin(vault, report).await?;
         self.push_ids(vault, ids, report).await
     }
@@ -651,27 +861,33 @@ impl VaultSyncClient {
         report: &mut SyncReport,
     ) -> Result<()> {
         for id in ids {
+            // A conflict that found the vault migrated by another device
+            // paused its sync: nothing more is pushed.
+            if report.migration_required.is_some() {
+                break;
+            }
             let id = id.clone();
             Self::validate_object_id_for_sync(&id)?;
             let Some(local) = vault.read_object(&id)? else {
                 continue;
             };
-            let wire = Self::to_wire(local);
-            Self::ensure_wire_object_matches("local object", &id, &wire)?;
             let local_version = Self::local_version(vault, &id)?;
-            let ciphertext = objectkind::encode(&wire)?;
 
             // First attempt: the version after the one this relay last
             // acknowledged, over that one as the base (`put_slot`), so a copy
             // the relay holds that this device never saw is a conflict to
-            // resolve, never overwritten.
+            // resolve, never overwritten. A format-2 copy is bound to that
+            // version first (`copy_for_push`).
             let floor = self.floor(vault, &id)?;
             let (target_version, base) = Self::put_slot(&id, local_version, floor)?;
-            match self
-                .transport
-                .put_object(&id, ciphertext.clone(), target_version, Some(base))
-                .await?
-            {
+            let Some(wire) =
+                Self::copy_for_push(vault, &id, Self::to_wire(local), target_version, report)?
+            else {
+                continue;
+            };
+            Self::ensure_wire_object_matches("local object", &id, &wire)?;
+            let ciphertext = objectkind::encode(&wire)?;
+            match self.transport.put_object(&id, ciphertext, target_version, Some(base)).await? {
                 PutOutcome::Stored(resp) => {
                     Self::ensure_stored_response_matches("put response", &id, &resp.object_id)?;
                     // An unchanged object is put over a base below the version
@@ -681,7 +897,15 @@ impl VaultSyncClient {
                     // copy, and the loss is still an alert (control 8), never
                     // passed over in silence.
                     integrity::record(report, integrity::stored_over_violation(&id, floor, base));
-                    if self.stamp_stored(vault, &id, floor, target_version, resp.version, report)? {
+                    if self.stamp_stored(
+                        vault,
+                        &id,
+                        &wire,
+                        floor,
+                        target_version,
+                        resp.version,
+                        report,
+                    )? {
                         report.pushed.push(id.clone());
                     }
                 }
@@ -693,11 +917,47 @@ impl VaultSyncClient {
         Ok(())
     }
 
+    /// Put the local copy of `id` at `version` over `base` while resolving a
+    /// conflict, bound to `version` first ([`Self::copy_for_push`]), and
+    /// record the acknowledgement ([`Self::stamp_stored`]). Returns the
+    /// relay's detail when it refused the put as stale again; nothing is put
+    /// when the copy is not pushed (reported by [`Self::copy_for_push`]).
+    #[allow(clippy::too_many_arguments)]
+    async fn put_resolved(
+        &self,
+        vault: &mut Vault,
+        id: &str,
+        floor: Option<u64>,
+        local_object: &WireObject,
+        version: i64,
+        base: i64,
+        report: &mut SyncReport,
+    ) -> Result<Option<String>> {
+        let Some(copy) = Self::copy_for_push(vault, id, local_object.clone(), version, report)?
+        else {
+            return Ok(None);
+        };
+        let ciphertext = objectkind::encode(&copy)?;
+        match self.transport.put_object(id, ciphertext, version, Some(base)).await? {
+            PutOutcome::Stored(resp) => {
+                Self::ensure_stored_response_matches("put response", id, &resp.object_id)?;
+                if self.stamp_stored(vault, id, &copy, floor, version, resp.version, report)? {
+                    report.pushed.push(id.to_string());
+                }
+                Ok(None)
+            }
+            PutOutcome::Conflict(detail) => Ok(Some(detail)),
+        }
+    }
+
     /// Resolve a push conflict for one object: fetch the remote copy, decrypt
     /// both, pick the fresher, and either re-push the local winner at
     /// `remote_version + 1` or install the remote winner locally. Works for both
     /// personal and shared objects; a shared object decrypts via the Team Key
-    /// after its M7 provenance verifies.
+    /// after its M7 provenance verifies, and a personal one only under the
+    /// labels the relay presented ([`Self::open_remote_personal`]: the id asked
+    /// for and the version of the answer). A re-push binds the local copy to
+    /// the version it presents ([`Self::copy_for_push`]).
     ///
     /// `floor` is the object's floor read before the conflicting put: a remote
     /// copy below it, or none at all, is refused as a relay rollback or
@@ -725,15 +985,7 @@ impl VaultSyncClient {
             if integrity::record(report, integrity::presented_violation(id, floor, None)) {
                 return Ok(());
             }
-            let ciphertext = objectkind::encode(&local_object)?;
-            if let PutOutcome::Stored(resp) =
-                self.transport.put_object(id, ciphertext, 1, Some(0)).await?
-            {
-                Self::ensure_stored_response_matches("put response", id, &resp.object_id)?;
-                if self.stamp_stored(vault, id, floor, 1, resp.version, report)? {
-                    report.pushed.push(id.to_string());
-                }
-            }
+            self.put_resolved(vault, id, floor, &local_object, 1, 0, report).await?;
             return Ok(());
         };
 
@@ -750,28 +1002,47 @@ impl VaultSyncClient {
         Self::ensure_wire_object_matches("remote object body", id, &remote_object)?;
 
         // Decrypt both candidates to read their freshness fields, dispatching on
-        // kind. A shared object is gated by M7 provenance before it can win.
-        let local_plain = self.open_for_conflict(vault, &local_object)?;
-        let remote_plain = match self.open_for_conflict(vault, &remote_object) {
-            Ok(p) => p,
-            Err(SyncError::Vault(VaultError::ProvenanceVerification(_)))
-            | Err(SyncError::Vault(VaultError::MissingProvenance(_))) => {
-                // A tampered/unauthorized remote shared version cannot win a
-                // conflict: keep the local copy authoritative by re-pushing it.
-                report.rejected.push(id.to_string());
-                let next = remote.version + 1;
-                let ciphertext = objectkind::encode(&local_object)?;
-                if let PutOutcome::Stored(resp) =
-                    self.transport.put_object(id, ciphertext, next, Some(remote.version)).await?
-                {
-                    Self::ensure_stored_response_matches("put response", id, &resp.object_id)?;
-                    if self.stamp_stored(vault, id, floor, next, resp.version, report)? {
-                        report.pushed.push(id.to_string());
-                    }
-                }
+        // kind. A shared object is gated by M7 provenance before it can win; a
+        // personal one must open under the relay's labels, or it is refused
+        // (and the local copy is not pushed over it).
+        let local_plain = match self.open_for_conflict(vault, &local_object) {
+            Err(SyncError::Vault(VaultError::Locked)) => {
+                note(&mut report.deferred, id);
                 return Ok(());
             }
-            Err(e) => return Err(e),
+            other => other?,
+        };
+        let (remote_plain, served) = match remote_object {
+            WireObject::Personal(sealed) if !sealed.id.starts_with(HANDOVER_PREFIX) => {
+                let Some(pulled) =
+                    Self::open_remote_personal(vault, id, remote.version, &sealed, report)?
+                else {
+                    return Ok(());
+                };
+                (pulled.plaintext().to_vec(), Served::Opened(pulled))
+            }
+            remote_object => match self.open_for_conflict(vault, &remote_object) {
+                Ok(plain) => (plain, Served::AsItCame(remote_object)),
+                Err(SyncError::Vault(VaultError::ProvenanceVerification(_)))
+                | Err(SyncError::Vault(VaultError::MissingProvenance(_))) => {
+                    // A tampered/unauthorized remote shared version cannot win a
+                    // conflict: keep the local copy authoritative by re-pushing it.
+                    report.rejected.push(id.to_string());
+                    let next = remote.version + 1;
+                    self.put_resolved(
+                        vault,
+                        id,
+                        floor,
+                        &local_object,
+                        next,
+                        remote.version,
+                        report,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            },
         };
         // The platform already holds this content (another host pushed the
         // same plaintext, or this ledger predates `synced_version` and its
@@ -781,18 +1052,16 @@ impl VaultSyncClient {
         if local_plain == remote_plain {
             // Dropped when another pass recorded a newer acknowledgement
             // meanwhile: unchanged either way.
-            self.install(vault, &remote_object, floor, remote.version)?;
-            if !report.unchanged.iter().any(|known| known == id) {
-                report.unchanged.push(id.to_string());
-            }
+            self.install_served(vault, &served, floor, remote.version)?;
+            note(&mut report.unchanged, id);
             return Ok(());
         }
         // A merged object: the merger decides, on the plaintexts.
-        if let (Some(merger), WireObject::Personal(_)) = (self.merger_for(id), &remote_object) {
+        if let (Some(merger), Served::Opened(_)) = (self.merger_for(id), &served) {
             match merger.on_conflict(id, &local_plain, &remote_plain) {
                 ConflictDecision::Default => {}
                 ConflictDecision::TakeRemote => {
-                    if self.install(vault, &remote_object, floor, remote.version)? {
+                    if self.install_served(vault, &served, floor, remote.version)? {
                         report.pulled.push(id.to_string());
                     }
                     return Ok(());
@@ -804,31 +1073,26 @@ impl VaultSyncClient {
                             "{id}: the merged object was not stored"
                         )));
                     };
-                    let ciphertext = objectkind::encode(&Self::to_wire(sealed))?;
                     let next = remote.version + 1;
-                    match self
-                        .transport
-                        .put_object(id, ciphertext, next, Some(remote.version))
+                    let merged_object = Self::to_wire(sealed);
+                    if let Some(detail) = self
+                        .put_resolved(
+                            vault,
+                            id,
+                            floor,
+                            &merged_object,
+                            next,
+                            remote.version,
+                            report,
+                        )
                         .await?
                     {
-                        PutOutcome::Stored(resp) => {
-                            Self::ensure_stored_response_matches(
-                                "put response",
-                                id,
-                                &resp.object_id,
-                            )?;
-                            if self.stamp_stored(vault, id, floor, next, resp.version, report)? {
-                                report.pushed.push(id.to_string());
-                            }
-                            report.merged.push(id.to_string());
-                        }
-                        PutOutcome::Conflict(detail) => {
-                            return Err(SyncError::Conflict {
-                                object_id: id.to_string(),
-                                detail,
-                            });
-                        }
+                        return Err(SyncError::Conflict {
+                            object_id: id.to_string(),
+                            detail,
+                        });
                     }
+                    report.merged.push(id.to_string());
                     return Ok(());
                 }
             }
@@ -842,28 +1106,30 @@ impl VaultSyncClient {
             Winner::Local => {
                 // Re-push local at remote_version + 1 (the platform's next slot).
                 let next = remote.version + 1;
-                let ciphertext = objectkind::encode(&local_object)?;
-                match self.transport.put_object(id, ciphertext, next, Some(remote.version)).await? {
-                    PutOutcome::Stored(resp) => {
-                        Self::ensure_stored_response_matches("put response", id, &resp.object_id)?;
-                        if self.stamp_stored(vault, id, floor, next, resp.version, report)? {
-                            report.pushed.push(id.to_string());
-                        }
-                    }
-                    PutOutcome::Conflict(detail) => {
-                        // Another writer raced us again; surface it rather than
-                        // looping unboundedly. A subsequent sync pass retries.
-                        return Err(SyncError::Conflict {
-                            object_id: id.to_string(),
-                            detail,
-                        });
-                    }
+                if let Some(detail) = self
+                    .put_resolved(
+                        vault,
+                        id,
+                        floor,
+                        &local_object,
+                        next,
+                        remote.version,
+                        report,
+                    )
+                    .await?
+                {
+                    // Another writer raced us again; surface it rather than
+                    // looping unboundedly. A subsequent sync pass retries.
+                    return Err(SyncError::Conflict {
+                        object_id: id.to_string(),
+                        detail,
+                    });
                 }
             }
             Winner::Remote => {
                 // Remote is fresher: install it locally at the remote version
                 // (unless another pass recorded a newer one meanwhile).
-                if self.install(vault, &remote_object, floor, remote.version)? {
+                if self.install_served(vault, &served, floor, remote.version)? {
                     report.pulled.push(id.to_string());
                 }
             }
@@ -872,26 +1138,38 @@ impl VaultSyncClient {
     }
 
     /// Pull remote objects into the local registry: for each remote object newer
-    /// than (or absent) locally, fetch, verify, and install. Personal objects are
-    /// verified to decrypt under the unlocked UMK; shared objects must pass the
-    /// M7 authorized-refresher provenance gate before being accepted — a
+    /// than (or absent) locally, fetch, verify, and install. A personal object
+    /// is installed only once it opened under the labels the relay presented
+    /// ([`Self::open_remote_personal`]: the id asked for, the version the
+    /// listing named, the vault's id); shared objects must pass the M7
+    /// authorized-refresher provenance gate before being accepted — a
     /// tampered/unauthorized shared version is rejected and not installed.
     /// Objects already at-or-behind the local version are skipped.
     ///
     /// The relay's answers are checked against the versions it acknowledged
     /// ([`crate::integrity`], control 8) before they are applied. An object
     /// the listing puts below its acknowledged version or leaves out, or that
-    /// a fetch serves below it or no longer finds, is refused: nothing from
-    /// the relay is installed for it, its local copy stays as it is, and the
-    /// alert is recorded in [`SyncReport::relay_integrity`]. The other objects
-    /// are pulled as usual. A copy another pass of this vault already replaced
-    /// with a newer acknowledged one while it was fetched is dropped
-    /// ([`Self::acknowledge`]), and reported unchanged.
+    /// a fetch serves below it, below the version the listing named, or no
+    /// longer finds, is refused: nothing from the relay is installed for it,
+    /// its local copy stays as it is, and the alert is recorded in
+    /// [`SyncReport::relay_integrity`]. A fetch that serves a newer version
+    /// than the listing named (a write that landed in between) is left to the
+    /// next pass. The other objects are pulled as usual. A copy another pass
+    /// of this vault already replaced with a newer acknowledged one while it
+    /// was fetched is dropped ([`Self::acknowledge`]), and reported unchanged.
+    ///
+    /// Every copy is fetched before any is installed, so that a new device's
+    /// first pass takes the vault's format from the copies that open before it
+    /// installs one ([`Self::take_relay_format`]).
     pub async fn pull(&self, vault: &mut Vault, report: &mut SyncReport) -> Result<()> {
+        if Self::paused(vault, report)? {
+            return Ok(());
+        }
         // The floors as they were before the relay was asked.
         let floors = self.begin(vault, report).await?;
         let list = self.transport.list_objects().await?;
         let refused = integrity::record_listing(report, &floors, &list.objects);
+        let mut fetched = Vec::new();
         for summary in list.objects {
             let id = summary.object_id;
             Self::validate_object_id_for_sync(&id)?;
@@ -912,31 +1190,148 @@ impl VaultSyncClient {
                 integrity::record(report, integrity::presented_violation(&id, floor, None));
                 continue;
             };
-            Self::ensure_stored_response_matches("get response", &id, &remote.object_id)?;
-            // The served copy, not only the listed version, must be at or above
-            // the floor: a relay can list one version and serve an older one.
+            if let Some(object) =
+                Self::checked_served(&id, floor, Some(summary.version), &remote, report)?
+            {
+                fetched.push(Fetched {
+                    id,
+                    floor,
+                    version: remote.version,
+                    object,
+                });
+            }
+        }
+        self.take_relay_format(vault, &fetched, report)?;
+        for copy in fetched {
+            // A copy that showed the vault migrated by another device paused
+            // its sync: nothing more is installed.
+            if report.migration_required.is_some() {
+                break;
+            }
+            self.pull_fetched(vault, copy, report)?;
+        }
+        Ok(())
+    }
+
+    /// The checks every copy the relay served of `id` passes before it is
+    /// opened: the answer names `id`, it is not below the object's `floor`
+    /// (the served copy, not only the listed version: a relay can list one
+    /// version and serve an older one), and, with the version the listing
+    /// named (`listed`), it is that version. The copy decoded, or `None` when
+    /// it is refused (recorded in `report`) or left to the next pass.
+    fn checked_served(
+        id: &str,
+        floor: Option<u64>,
+        listed: Option<i64>,
+        remote: &GetObjectResponse,
+        report: &mut SyncReport,
+    ) -> Result<Option<WireObject>> {
+        Self::ensure_stored_response_matches("get response", id, &remote.object_id)?;
+        if integrity::record(
+            report,
+            integrity::presented_violation(id, floor, Some(remote.version)),
+        ) {
+            return Ok(None);
+        }
+        if let Some(listed) = listed {
             if integrity::record(
                 report,
-                integrity::presented_violation(&id, floor, Some(remote.version)),
-            ) {
+                integrity::served_below_listing(id, listed, remote.version),
+            ) || integrity::served_newer_than_listed(listed, remote.version)
+            {
+                return Ok(None);
+            }
+        }
+        let object = objectkind::decode(&remote.ciphertext)?;
+        Self::ensure_wire_object_matches("remote object body", id, &object)?;
+        Ok(Some(object))
+    }
+
+    /// **A new device's first pass** (`specs/Platform-Login-and-Credential-Sync.md`
+    /// § "Object binding", "A new device's first pass"). On an unlocked vault
+    /// that holds no object yet ([`Vault::holds_no_object`]) and that this
+    /// device has not migrated, the vault's format is taken from the fetched
+    /// personal copies that open: when one opens in format 2 under the labels
+    /// the relay presented, the device writes the vault's completed marker
+    /// before it installs anything ([`Vault::take_relay_format_2`]), and then
+    /// refuses the format-1 copies (format downgrades). Otherwise it installs
+    /// them as a vault not migrated. Only a copy that opened counts, so a
+    /// relay cannot make one up; it can withhold every format-2 copy, and the
+    /// device then starts in format 1 and pauses at the first format-2 copy
+    /// it is served later ([`SyncReport::migration_required`]).
+    fn take_relay_format(
+        &self,
+        vault: &mut Vault,
+        fetched: &[Fetched],
+        report: &mut SyncReport,
+    ) -> Result<()> {
+        if !vault.is_unlocked()
+            || !vault.holds_no_object()?
+            || vault.object_format_verdict()? != MarkerVerdict::NotMigrated
+        {
+            return Ok(());
+        }
+        for copy in fetched {
+            let WireObject::Personal(object) = &copy.object else {
+                continue;
+            };
+            let Ok(version) = u64::try_from(copy.version) else {
+                continue;
+            };
+            if copy.id.starts_with(HANDOVER_PREFIX) {
                 continue;
             }
-            let object = objectkind::decode(&remote.ciphertext)?;
-            Self::ensure_wire_object_matches("remote object body", &id, &object)?;
+            if let Err(VaultError::FormatMigrationRequired(_)) =
+                vault.open_pulled_object(object, &copy.id, version)
+            {
+                vault.take_relay_format_2()?;
+                report.took_relay_format_2 = true;
+                tracing::info!(
+                    target: integrity::ALERT_TARGET,
+                    object = %copy.id,
+                    "vault sync: a new device took the vault's format 2 from a relay copy that \
+                     opened; it refuses format-1 copies from now on"
+                );
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
 
-            // Shared objects: gate on M7 provenance before installing, when we
-            // can (vault unlocked + team known). A failed gate rejects the object.
-            if let WireObject::Shared(shared) = &object {
+    /// Open and install one copy a pull fetched ([`Self::pull`]).
+    fn pull_fetched(
+        &self,
+        vault: &mut Vault,
+        fetched: Fetched,
+        report: &mut SyncReport,
+    ) -> Result<()> {
+        let Fetched {
+            id,
+            floor,
+            version,
+            object,
+        } = fetched;
+        let served = match object {
+            WireObject::Personal(sealed) if !id.starts_with(HANDOVER_PREFIX) => {
+                let Some(pulled) =
+                    Self::open_remote_personal(vault, &id, version, &sealed, report)?
+                else {
+                    return Ok(());
+                };
+                Served::Opened(pulled)
+            }
+            WireObject::Shared(shared) => {
+                // Shared objects: gate on M7 provenance before installing, when
+                // we can (vault unlocked + team known). A failed gate rejects
+                // the object.
                 if vault.is_unlocked() {
-                    match Self::verify_shared(vault, shared) {
+                    match Self::verify_shared(vault, &shared) {
                         Ok(()) => {}
                         Err(SyncError::Vault(VaultError::ProvenanceVerification(_)))
                         | Err(SyncError::Vault(VaultError::MissingProvenance(_))) => {
                             // Reject: do NOT install an unverifiable shared version.
-                            if !report.rejected.contains(&id) {
-                                report.rejected.push(id.clone());
-                            }
-                            continue;
+                            note(&mut report.rejected, &id);
+                            return Ok(());
                         }
                         // Team unknown locally (cannot verify yet) or another
                         // vault error: install the opaque ciphertext but do not
@@ -945,61 +1340,86 @@ impl VaultSyncClient {
                         Err(e) => return Err(e),
                     }
                 }
+                Served::AsItCame(WireObject::Shared(shared))
             }
+            // A handover object: its outer layer is sealed to one device's
+            // key, not the vault's, and is installed as it came.
+            handover => Served::AsItCame(handover),
+        };
 
-            let decision = self.pull_decision(vault, &id, &object);
-            if decision == PullDecision::Refuse {
-                if !report.refused.contains(&id) {
-                    report.refused.push(id.clone());
-                }
-                continue;
-            }
-            if !self.install(vault, &object, floor, remote.version)? {
-                // Another pass of this vault recorded a newer acknowledgement
-                // of the object while this copy was fetched: the local copy is
-                // already newer than it.
-                if !report.unchanged.contains(&id) {
-                    report.unchanged.push(id.clone());
-                }
-                continue;
-            }
-            if let PullDecision::InstallThenSeal(merged) = decision {
-                vault.seal_personal_with_id(&id, &merged)?;
-                if !report.merged.contains(&id) {
-                    report.merged.push(id.clone());
-                }
-            }
-            if !report.pulled.contains(&id) {
-                report.pulled.push(id.clone());
-            }
+        let decision = match &served {
+            Served::Opened(pulled) => self.pull_decision(vault, &id, pulled.plaintext()),
+            Served::AsItCame(_) => PullDecision::Install,
+        };
+        if decision == PullDecision::Refuse {
+            note(&mut report.refused, &id);
+            return Ok(());
         }
+        if !self.install_served(vault, &served, floor, version)? {
+            // Another pass of this vault recorded a newer acknowledgement of
+            // the object while this copy was fetched: the local copy is
+            // already newer than it.
+            note(&mut report.unchanged, &id);
+            return Ok(());
+        }
+        if let PullDecision::InstallThenSeal(merged) = decision {
+            vault.seal_personal_with_id(&id, &merged)?;
+            note(&mut report.merged, &id);
+        }
+        note(&mut report.pulled, &id);
         Ok(())
     }
 
-    /// The installed merger's decision about a pulled personal object, or
-    /// [`PullDecision::Install`] when no merger handles it, the vault is
-    /// locked (nothing can be opened: the ciphertext is installed as it is),
-    /// or the remote copy does not open (it is installed, as without a
-    /// merger, and its reader reports it).
-    fn pull_decision(&self, vault: &mut Vault, id: &str, object: &WireObject) -> PullDecision {
-        let (Some(merger), WireObject::Personal(remote)) = (self.merger_for(id), object) else {
-            return PullDecision::Install;
-        };
-        if !vault.is_unlocked() {
-            return PullDecision::Install;
-        }
-        let Ok(remote_plain) = vault.open_sealed_object(remote) else {
+    /// The installed merger's decision about a pulled personal object that
+    /// opened under the relay's labels (`remote_plain`), or
+    /// [`PullDecision::Install`] when no merger handles it.
+    fn pull_decision(&self, vault: &mut Vault, id: &str, remote_plain: &[u8]) -> PullDecision {
+        let Some(merger) = self.merger_for(id) else {
             return PullDecision::Install;
         };
         let local_plain = match vault.read_object(id) {
             Ok(Some(LocalObject::Personal(local))) => vault.open_sealed_object(&local).ok(),
             _ => None,
         };
-        merger.on_pull(id, local_plain.as_deref(), &remote_plain)
+        merger.on_pull(id, local_plain.as_deref(), remote_plain)
     }
 
-    /// Install a wire object locally at the server-acknowledged version,
-    /// dispatching on kind so the right on-disk encoding + ledger epoch are used.
+    /// Install a copy the relay served at `version`, by how it was checked:
+    /// a personal copy that opened under the relay's labels with
+    /// [`Vault::install_pulled_object`] at the version it opened under, and
+    /// any other as it came ([`Self::install`]). In both, the version becomes
+    /// the floor under the floor store's lock, and nothing below the floor is
+    /// installed ([`Self::acknowledge`]). Returns whether it was installed.
+    fn install_served(
+        &self,
+        vault: &mut Vault,
+        served: &Served,
+        floor: Option<u64>,
+        version: i64,
+    ) -> Result<bool> {
+        let pulled = match served {
+            Served::AsItCame(object) => return self.install(vault, object, floor, version),
+            Served::Opened(pulled) => pulled,
+        };
+        let id = pulled.object_id();
+        Self::validate_object_id_for_sync(id)?;
+        let opened_at = i64::try_from(pulled.version()).map_err(|_| {
+            SyncError::Malformed(format!(
+                "{id}: version {} is out of range",
+                pulled.version()
+            ))
+        })?;
+        integrity::refuse(
+            integrity::presented_violation(id, floor, Some(opened_at)).into_iter().collect(),
+        )?;
+        self.acknowledge(vault, id, pulled.version(), |vault| {
+            Ok(vault.install_pulled_object(pulled)?)
+        })
+    }
+
+    /// Install a wire object as it came at the server-acknowledged version
+    /// (a shared object, a handover object), dispatching on kind so the
+    /// right on-disk encoding + ledger epoch are used.
     ///
     /// `floor` is the object's floor read before the relay served it. Every
     /// caller has already refused a copy below it, as an alert; this is the
@@ -1030,6 +1450,116 @@ impl VaultSyncClient {
         })
     }
 
+    /// This relay vault's floors read without writing the floor store, for a
+    /// preview or a reader ([`Self::dry_run`], [`Self::read_object`]); a token
+    /// that names another identity refuses it as it refuses a pass.
+    async fn peeked_floors(
+        &self,
+        vault: &Vault,
+        report: &mut SyncReport,
+    ) -> Result<BTreeMap<String, u64>> {
+        let presented = TokenIdentity::of(self.transport.bearer());
+        let peeked = floors::peek(vault, &self.relay, &presented)?;
+        self.opened(peeked.floors, peeked.fresh, peeked.changes, report).await
+    }
+
+    /// Read the personal object `object_id` from the relay for a reader that
+    /// shows or compares it and does not install it (an account list that
+    /// overlays the relay's copies, a staleness check), with the checks a
+    /// pull makes: a copy below this relay vault's floor of the object, or
+    /// none for an object the relay acknowledged, is refused
+    /// ([`crate::integrity`]), and the copy must open under the id asked for
+    /// and the version the relay answered ([`Vault::open_pulled_object`]).
+    /// Each refusal is recorded in `report` as a pull records it, and gives
+    /// `Ok(None)`, as do an object the relay does not hold, a shared object
+    /// (opened with its team's key, not here), a handover object, and a
+    /// locked vault ([`SyncReport::deferred`]).
+    ///
+    /// Nothing is installed and no floor is written: the floors are read as
+    /// [`Self::dry_run`] reads them, and a token that names another identity
+    /// refuses the read ([`SyncError::RelayIdentityChanged`]).
+    pub async fn read_object(
+        &self,
+        vault: &mut Vault,
+        object_id: &str,
+        report: &mut SyncReport,
+    ) -> Result<Option<PulledObject>> {
+        Self::validate_object_id_for_sync(object_id)?;
+        let floors = self.peeked_floors(vault, report).await?;
+        let floor = floors.get(object_id).copied();
+        let Some(remote) = self.transport.get_object(object_id).await? else {
+            integrity::record(
+                report,
+                integrity::presented_violation(object_id, floor, None),
+            );
+            return Ok(None);
+        };
+        let Some(object) = Self::checked_served(object_id, floor, None, &remote, report)? else {
+            return Ok(None);
+        };
+        Self::open_read_copy(vault, object_id, remote.version, object, report)
+    }
+
+    /// Read every personal object the relay lists that `wanted` selects (by
+    /// object id and listed version), as [`Self::read_object`] reads one, for
+    /// a reader that does not install them. The listing is checked against
+    /// this relay vault's floors as a pull checks it (an object listed below
+    /// its floor, or left out, is refused and recorded), and each fetch must
+    /// serve the version the listing named, under which the copy must open.
+    /// The copies that opened, in listing order.
+    pub async fn read_listed_objects(
+        &self,
+        vault: &mut Vault,
+        wanted: impl Fn(&str, u64) -> bool,
+        report: &mut SyncReport,
+    ) -> Result<Vec<PulledObject>> {
+        let floors = self.peeked_floors(vault, report).await?;
+        let listing = self.transport.list_objects().await?;
+        let refused = integrity::record_listing(report, &floors, &listing.objects);
+        let mut copies = Vec::new();
+        for summary in &listing.objects {
+            let id = summary.object_id.as_str();
+            Self::validate_object_id_for_sync(id)?;
+            let Some(listed) = u64::try_from(summary.version).ok().filter(|v| *v >= 1) else {
+                continue;
+            };
+            if refused.contains(id) || !wanted(id, listed) {
+                continue;
+            }
+            let floor = floors.get(id).copied();
+            let Some(remote) = self.transport.get_object(id).await? else {
+                integrity::record(report, integrity::presented_violation(id, floor, None));
+                continue;
+            };
+            let Some(object) =
+                Self::checked_served(id, floor, Some(summary.version), &remote, report)?
+            else {
+                continue;
+            };
+            if let Some(copy) = Self::open_read_copy(vault, id, remote.version, object, report)? {
+                copies.push(copy);
+            }
+        }
+        Ok(copies)
+    }
+
+    /// Open a copy a reader fetched ([`Self::read_object`]): only a personal
+    /// object other than a handover object opens here.
+    fn open_read_copy(
+        vault: &mut Vault,
+        id: &str,
+        version: i64,
+        object: WireObject,
+        report: &mut SyncReport,
+    ) -> Result<Option<PulledObject>> {
+        match object {
+            WireObject::Personal(sealed) if !id.starts_with(HANDOVER_PREFIX) => {
+                Self::open_remote_personal(vault, id, version, &sealed, report)
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Decrypt a wire object for conflict resolution. Personal objects open under
     /// the UMK; shared objects open under the team's Team Key only after their M7
     /// provenance verifies (so an unauthorized version cannot influence freshness
@@ -1056,5 +1586,36 @@ impl VaultSyncClient {
         let team: TeamState = vault.read_team(&object.team_id)?;
         let team_key: TeamKey = vault.unwrap_team_key_as_identity(&object.team_id)?;
         Ok(object.open_verified(&team, &team_key)?)
+    }
+}
+
+/// A copy the relay served, ready to install: a personal object that opened
+/// under the relay's labels, or an object installed as it came (a shared
+/// object, whose provenance gate is separate, or a handover object, whose
+/// outer layer is sealed to one device's key).
+enum Served {
+    /// A personal object that opened ([`VaultSyncClient::open_remote_personal`]).
+    Opened(PulledObject),
+    /// An object installed as it came ([`VaultSyncClient::install`]).
+    AsItCame(WireObject),
+}
+
+/// A copy a pull fetched and checked against the floors and the listing
+/// ([`VaultSyncClient::checked_served`]), not yet opened or installed.
+struct Fetched {
+    /// The object id the listing named.
+    id: String,
+    /// The object's floor, read before the fetch.
+    floor: Option<u64>,
+    /// The version the relay served (the one the listing named).
+    version: i64,
+    /// The copy, decoded.
+    object: WireObject,
+}
+
+/// Add `id` to one of a report's lists, once.
+fn note(list: &mut Vec<String>, id: &str) {
+    if !list.iter().any(|known| known == id) {
+        list.push(id.to_string());
     }
 }

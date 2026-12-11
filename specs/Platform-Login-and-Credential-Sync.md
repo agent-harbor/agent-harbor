@@ -553,7 +553,10 @@ never from the object it is served:
   named is refused, and so is a version 0, which no relay object has. A reader
   that fetches an object without a listing, to compare a copy and not to
   install it, takes the version of the fetch's answer, and refuses 0 and a
-  version below the one the ledger acknowledged. For an object in
+  version below the object's floor at that relay. A relay's versions count its
+  own writes, so a relay's version is compared only with what that relay
+  acknowledged (its floor), never with the ledger's version, which can follow
+  another relay's counter (control 8). For an object in
   `vault/objects/`, the version its file records; a file that records a
   version below the one the ledger acknowledged for the object is an older
   copy, and is refused;
@@ -780,14 +783,25 @@ therefore fixed:
 > (`vault_format::seal_format_marker` and `read_format_marker`, with the
 > verdicts above, given the markers file's entry as `MarkerRecord` and the
 > objects at rest as `ObjectAtRest`); and the `FORMAT` byte `0x02`
-> (`aead::WireFormat`). ☐ Not implemented:
-> [vault objects are still sealed, synced and opened in format 1](../issues/2026-12-10-vault-objects-are-sealed-and-synced-without-the-format-2-object-binding.org).
-> That covers `SealedObject` and `SharedObject` in `ah-vault`, the version
-> recorded in the object file, the vault id, the markers file, the migration
-> step and adoption; in the sync client the re-binding after a `409`,
-> installing a pulled object only once it opens, the pause of a device that has
-> not migrated, and the refusal of format-1 objects; and the readers of relay
-> objects in `ah-cli` (`overlay_relay`, `fetch_vault_copy`).
+> (`aead::WireFormat`). Personal objects are wired in `ah-vault` and
+> `ah-vault-sync-client`: a `SealedObject` file records the version it is bound
+> at (`bound_version`); the vault id is `personal:` and the vault fingerprint;
+> `vault/format-markers.json` holds the device's markers; the migration step is
+> `Vault::migrate_to_format_2`; a write binds the ledger's version + 1; a push,
+> also after a `409`, re-binds to the version it presents
+> (`Vault::personal_copy_for_push`, `Vault::record_pushed_object`); a pull
+> installs a copy only once it opened under the relay's labels
+> (`Vault::open_pulled_object`, `Vault::install_pulled_object`), refuses a
+> format-1 copy on a migrated vault as a downgrade, pauses a device that has
+> not migrated, and takes a new device's format from its first pass
+> (`Vault::take_relay_format_2`); and `VaultSyncClient::read_object` and
+> `read_listed_objects` read relay copies for a reader that does not install
+> them. ☐ Not implemented:
+> [the rest of the format-2 wiring](../issues/2026-12-10-vault-objects-are-sealed-and-synced-without-the-format-2-object-binding.org):
+> `SharedObject` (team vaults), handover objects and their inner layer,
+> adoption (`adopt_object`), and the readers of relay objects in `ah-cli`
+> (`overlay_relay`, `fetch_vault_copy`), which do not go through the client's
+> readers yet.
 
 ### Unlock Paths
 

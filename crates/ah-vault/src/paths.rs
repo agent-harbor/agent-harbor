@@ -40,6 +40,9 @@ pub struct VaultPaths {
 pub const UMK_FILE: &str = "umk.json";
 /// File name of the sync-state ledger.
 pub const SYNC_STATE_FILE: &str = "sync-state.toml";
+
+/// Filename of this device's format markers, by vault id (under `vault/`).
+pub const FORMAT_MARKERS_FILE: &str = "format-markers.json";
 /// Subdirectory holding sealed credential objects.
 pub const OBJECTS_DIR: &str = "objects";
 /// File name of the device roster (per-device public keys + wrapped UMK).
@@ -109,6 +112,14 @@ impl VaultPaths {
     /// The sync-state ledger path (`vault/sync-state.toml`).
     pub fn sync_state_file(&self) -> PathBuf {
         self.vault_dir().join(SYNC_STATE_FILE)
+    }
+
+    /// This device's format markers (`vault/format-markers.json`): one sealed
+    /// marker per vault id, recording how far this device migrated the vault
+    /// to format 2. Never synced
+    /// (`specs/Platform-Login-and-Credential-Sync.md` § "Object binding").
+    pub fn format_markers_file(&self) -> PathBuf {
+        self.vault_dir().join(FORMAT_MARKERS_FILE)
     }
 
     /// The device roster path (`vault/devices.json`): the set of enrolled

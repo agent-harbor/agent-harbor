@@ -22,13 +22,34 @@
 //! M4 can attach a last-sync cursor without a format change.
 
 use crate::error::{Result, VaultError};
-use ah_vault_crypto::SymmetricKey;
-use ah_vault_crypto::envelope::{generate_dek, open_secret, seal_secret, unwrap_dek, wrap_dek};
+use ah_vault_crypto::aead::{WireFormat, wire_format};
+use ah_vault_crypto::binding::ObjectBinding;
+use ah_vault_crypto::envelope::{
+    generate_dek, open_object, open_secret, rebind_object_dek, seal_object, seal_secret,
+    unwrap_dek, wrap_dek,
+};
+use ah_vault_crypto::{CryptoError, SymmetricKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use zeroize::Zeroizing;
 
-/// Current on-disk format version for [`SealedObject`].
-const SEALED_OBJECT_VERSION: u8 = 1;
+/// The on-disk `version` of a [`SealedObject`] in **format 1**: both blobs
+/// carry the constant associated data `AH/vault/dek-wrap/v1` and
+/// `AH/vault/secret/v1`, and bind neither the vault, the object id, the
+/// version nor the tombstone flag.
+pub const SEALED_OBJECT_FORMAT_1: u8 = 1;
+/// The on-disk `version` of a [`SealedObject`] in **format 2**: both blobs are
+/// bound to the vault id, object id, version and tombstone flag
+/// ([`ah_vault_crypto::binding::ObjectBinding`];
+/// `specs/Platform-Login-and-Credential-Sync.md` § "Object binding"), and the
+/// file records the version they are bound to
+/// ([`SealedObject::bound_version`]). A release without format 2 refuses the
+/// object as an unsupported version, which is the error it reports for any
+/// object it cannot open.
+pub const SEALED_OBJECT_FORMAT_2: u8 = 2;
+
+/// Current on-disk format version for [`SealedObject`] written in format 1.
+const SEALED_OBJECT_VERSION: u8 = SEALED_OBJECT_FORMAT_1;
 /// Current on-disk format version for the [`SyncState`] ledger.
 const SYNC_STATE_VERSION: u8 = 1;
 
@@ -263,7 +284,16 @@ pub struct SealedObject {
     /// On-disk format version.
     pub version: u8,
     /// The (sanitized) object id, mirrored here so an object is self-describing.
+    /// It is not authenticated: a reader binds the id it asked for, never this
+    /// field, and refuses an object whose field differs from it.
     pub id: String,
+    /// Format 2 only: the version both blobs are bound to. For an object at
+    /// rest it is the version the reader binds (`specs/Platform-Login-and-Credential-Sync.md`
+    /// § "Object binding", "Opening"); a reader of a relay copy binds the
+    /// version the relay labels it with instead, and the copy opens only when
+    /// the two agree. `None` in format 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_version: Option<u64>,
     /// The DEK wrapped under the UMK.
     #[serde(with = "crate::hex::vec")]
     pub wrapped_dek: Vec<u8>,
@@ -274,8 +304,10 @@ pub struct SealedObject {
 }
 
 impl SealedObject {
-    /// Seal `plaintext` into a new object under `umk`: fresh DEK seals the
-    /// secret, DEK wrapped under the UMK.
+    /// Seal `plaintext` into a new **format-1** object under `umk`: fresh DEK
+    /// seals the secret, DEK wrapped under the UMK. A device writes format 1
+    /// only to a vault it has not migrated
+    /// ([`crate::Vault::object_format_verdict`]).
     pub fn seal(id: String, umk: &SymmetricKey, plaintext: &[u8]) -> Result<Self> {
         validate_object_id(&id)?;
         let dek = generate_dek();
@@ -284,20 +316,231 @@ impl SealedObject {
         Ok(Self {
             version: SEALED_OBJECT_VERSION,
             id,
+            bound_version: None,
             wrapped_dek,
             sealed_secret,
         })
     }
 
-    /// Open this object under `umk`, returning the original plaintext bytes.
-    /// A wrong UMK or any tampered byte yields [`VaultError::Crypto`].
+    /// Seal `plaintext` into a new **format-2** object under `kek` (the UMK),
+    /// bound to `vault_id`, the object id, `version` and the payload's own
+    /// tombstone flag ([`payload_is_tombstone`]), under a fresh DEK. The file
+    /// records `version` as [`Self::bound_version`].
+    pub fn seal_bound(
+        id: String,
+        kek: &SymmetricKey,
+        plaintext: &[u8],
+        vault_id: &str,
+        version: u64,
+    ) -> Result<Self> {
+        validate_object_id(&id)?;
+        let binding = ObjectBinding::live(vault_id.as_bytes(), id.as_bytes(), version)
+            .with_tombstone(payload_is_tombstone(plaintext));
+        let envelope = seal_object(kek, plaintext, &binding)?;
+        Ok(Self {
+            version: SEALED_OBJECT_FORMAT_2,
+            id,
+            bound_version: Some(version),
+            wrapped_dek: envelope.wrapped_dek,
+            sealed_secret: envelope.sealed_secret,
+        })
+    }
+
+    /// The format this object's blobs are in, read from their `FORMAT` bytes
+    /// (not from the unauthenticated `version` field): authenticated only once
+    /// the object opens.
+    pub fn format(&self) -> ObjectFormat {
+        ObjectFormat::of(&self.wrapped_dek, &self.sealed_secret)
+    }
+
+    /// Open this **format-1** object under `umk`, returning the original
+    /// plaintext bytes. A wrong UMK or any tampered byte yields
+    /// [`VaultError::Crypto`]. A format-2 object never opens here: it opens
+    /// only under the binding its reader expects ([`Self::open_bound`]), and
+    /// this fails with [`VaultError::Crypto`] (`Decryption`) for it.
     pub fn open(&self, umk: &SymmetricKey) -> Result<Vec<u8>> {
-        if self.version != SEALED_OBJECT_VERSION {
+        if self.version != SEALED_OBJECT_FORMAT_1 && self.version != SEALED_OBJECT_FORMAT_2 {
             return Err(VaultError::Malformed("unsupported sealed-object version"));
+        }
+        if self.format() != ObjectFormat::Format1 {
+            return Err(CryptoError::Decryption.into());
         }
         let dek = unwrap_dek(umk, &self.wrapped_dek)?;
         Ok(open_secret(&dek, &self.sealed_secret)?)
     }
+
+    /// Open this **format-2** object under the binding its reader expects:
+    /// `vault_id`, `object_id` (the id it asked for, never [`Self::id`]) and
+    /// `version` (the version the relay listed it at, or the version its file
+    /// records for an object at rest). See [`open_bound_blobs`].
+    pub fn open_bound(
+        &self,
+        kek: &SymmetricKey,
+        vault_id: &str,
+        object_id: &str,
+        version: u64,
+    ) -> Result<Vec<u8>> {
+        open_bound_blobs(
+            kek,
+            &self.wrapped_dek,
+            &self.sealed_secret,
+            vault_id,
+            object_id,
+            version,
+        )
+    }
+
+    /// This **format-2** object re-bound from `(kek, its bound version)` to
+    /// `(new_kek, to_version)`, with its payload byte-for-byte unchanged
+    /// (`specs/Platform-Login-and-Credential-Sync.md` § "Object binding", "Which
+    /// version is bound"): a push presenting another version than the file
+    /// records, a retry after a `409`, or a UMK rotation. Needs the KEK, never
+    /// the plaintext. Fails with [`VaultError::Crypto`] (`Decryption`) when the
+    /// object does not open under its own recorded binding.
+    pub fn rebound(
+        &self,
+        kek: &SymmetricKey,
+        new_kek: &SymmetricKey,
+        vault_id: &str,
+        to_version: u64,
+    ) -> Result<Self> {
+        let Some(from_version) =
+            self.bound_version.filter(|_| self.format() == ObjectFormat::Format2)
+        else {
+            return Err(VaultError::Malformed(
+                "only a format-2 object that records its bound version is re-bound",
+            ));
+        };
+        let wrapped_dek = rebind_blobs(
+            kek,
+            new_kek,
+            &self.wrapped_dek,
+            &self.sealed_secret,
+            vault_id,
+            &self.id,
+            from_version,
+            to_version,
+        )?;
+        Ok(Self {
+            version: SEALED_OBJECT_FORMAT_2,
+            id: self.id.clone(),
+            bound_version: Some(to_version),
+            wrapped_dek,
+            sealed_secret: self.sealed_secret.clone(),
+        })
+    }
+}
+
+/// The format of a vault object's two blobs, from their `FORMAT` bytes
+/// (`specs/Platform-Login-and-Credential-Sync.md` § "Object binding"). The
+/// byte is authenticated only once the object opens, so a blob that says
+/// format 2 and does not open is no evidence of anything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectFormat {
+    /// Both blobs in format 1 (generic associated data): binds nothing.
+    Format1,
+    /// Both blobs in format 2: bound to vault, id, version and tombstone flag.
+    Format2,
+    /// The blobs are in two formats, or one is not a well-formed AEAD blob.
+    /// Never written; it opens in neither format.
+    Mixed,
+}
+
+impl ObjectFormat {
+    /// The format of the pair `(wrapped_dek, sealed_secret)`.
+    pub fn of(wrapped_dek: &[u8], sealed_secret: &[u8]) -> Self {
+        match (wire_format(wrapped_dek), wire_format(sealed_secret)) {
+            (Ok(WireFormat::Generic), Ok(WireFormat::Generic)) => Self::Format1,
+            (Ok(WireFormat::ObjectBound), Ok(WireFormat::ObjectBound)) => Self::Format2,
+            _ => Self::Mixed,
+        }
+    }
+}
+
+/// Whether `plaintext` is a deletion or holder tombstone: a JSON object whose
+/// top-level `tombstone` field is `true` (an `ah-registry-credential/v1`
+/// payload, `specs/Credential-Minting-and-Sync.md` § "Deleting an account
+/// across devices"). Anything else, including a payload that is not JSON, is
+/// live. Only the flag is read: the other fields are skipped, never copied.
+pub fn payload_is_tombstone(plaintext: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Probe {
+        #[serde(default)]
+        tombstone: bool,
+    }
+    serde_json::from_slice::<Probe>(plaintext).is_ok_and(|probe| probe.tombstone)
+}
+
+/// Open a format-2 pair under the binding its reader expects, built from the
+/// values the reader holds: `vault_id` (`personal:` and the vault fingerprint,
+/// or `team:` and the team id), the `object_id` it asked for, and `version`.
+/// The tombstone flag travels only inside the ciphertext, so the pair is opened
+/// as live first and then as a tombstone, and the payload's own `tombstone`
+/// field must agree with the flag it opened under
+/// (`specs/Platform-Login-and-Credential-Sync.md` § "Object binding",
+/// "Opening").
+///
+/// A relabelled version, a ciphertext moved from another id or vault, and a
+/// tombstone replayed at another version open under neither flag and fail as
+/// [`VaultError::Crypto`] (`Decryption`). A format-1 pair that opens with the
+/// format-1 associated data fails as [`VaultError::Crypto`]
+/// (`LegacyFormat`), which the vault turns into a format downgrade or a
+/// format-1 open according to its verdict. A version 0 is accepted only for an
+/// object that is never synced; a relay reader refuses it before calling this.
+pub fn open_bound_blobs(
+    kek: &SymmetricKey,
+    wrapped_dek: &[u8],
+    sealed_secret: &[u8],
+    vault_id: &str,
+    object_id: &str,
+    version: u64,
+) -> Result<Vec<u8>> {
+    let live = ObjectBinding::live(vault_id.as_bytes(), object_id.as_bytes(), version);
+    for binding in [live, live.with_tombstone(true)] {
+        match open_object(kek, wrapped_dek, sealed_secret, &binding) {
+            Ok(plaintext) => {
+                let plaintext = Zeroizing::new(plaintext);
+                if payload_is_tombstone(&plaintext) != binding.tombstone {
+                    return Err(VaultError::ObjectBinding(format!(
+                        "{object_id}: the payload's tombstone field disagrees with the flag \
+                         the object is sealed under"
+                    )));
+                }
+                return Ok(plaintext.to_vec());
+            }
+            Err(CryptoError::Decryption) => continue,
+            Err(other) => return Err(other.into()),
+        }
+    }
+    Err(CryptoError::Decryption.into())
+}
+
+/// Re-bind a format-2 pair's DEK wrap from `(kek, from_version)` to
+/// `(new_kek, to_version)`, for the same vault id, object id and tombstone
+/// flag, without opening the payload. The flag is not known without the
+/// plaintext, so the live binding is tried first and then the tombstone one:
+/// only the DEK wrap is opened, and only one flag opens it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rebind_blobs(
+    kek: &SymmetricKey,
+    new_kek: &SymmetricKey,
+    wrapped_dek: &[u8],
+    sealed_secret: &[u8],
+    vault_id: &str,
+    object_id: &str,
+    from_version: u64,
+    to_version: u64,
+) -> Result<Vec<u8>> {
+    let from = ObjectBinding::live(vault_id.as_bytes(), object_id.as_bytes(), from_version);
+    for from in [from, from.with_tombstone(true)] {
+        let to = from.at_version(to_version);
+        match rebind_object_dek(kek, new_kek, wrapped_dek, sealed_secret, &from, &to) {
+            Ok(wrapped) => return Ok(wrapped),
+            Err(CryptoError::Decryption) => continue,
+            Err(other) => return Err(other.into()),
+        }
+    }
+    Err(CryptoError::Decryption.into())
 }
 
 #[cfg(test)]
