@@ -64,8 +64,8 @@ Code Agent Harbor owns names a translatable message in either of two forms: a
 source-text form in the gettext manner (a `t!("…")` macro in Rust, a tagged template
 `` t`…` `` in TypeScript), or a typed message ID. Both take named parameters, plural
 selection by CLDR category and selection on other arguments (gender); the source-text
-form also takes an optional disambiguating context, since a typed ID is unique by
-construction. The source-text form produces an ID derived from its text and context.
+form also takes an optional disambiguating context (a typed ID is its own
+disambiguation). The source-text form produces an ID derived from its text and context.
 In each programming language both forms produce one message type, distinct from a plain
 string, so the compiler refuses a plain string where a message is required and checks
 every message's arguments.
