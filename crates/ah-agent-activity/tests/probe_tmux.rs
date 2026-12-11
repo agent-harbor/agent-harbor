@@ -441,3 +441,36 @@ fn a_marker_with_only_other_lines_is_not_a_turn_end() {
     .unwrap();
     assert!(marker.fired());
 }
+
+/// Each terminal runs on a tmux server of its own, named by its socket
+/// (`tmux -L <name>`): the server answers under that name while the terminal
+/// lives, and two terminals never share one.
+#[test]
+fn each_terminal_has_a_server_of_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = vec![(
+        "PATH".to_string(),
+        std::env::var("PATH").unwrap_or_default(),
+    )];
+    let start = || {
+        PrivateTmux::start(
+            dir.path(),
+            &env,
+            &["sh".into(), "-c".into(), "sleep 600".into()],
+        )
+        .expect("tmux starts")
+    };
+    let (first, second) = (start(), start());
+    assert!(!first.socket().is_empty(), "the server is named");
+    assert_ne!(first.socket(), second.socket());
+    let listed = std::process::Command::new("tmux")
+        .args(["-L", first.socket(), "list-sessions"])
+        .env_remove("TMUX")
+        .reliable_output()
+        .unwrap();
+    assert!(
+        listed.status.success(),
+        "the server answers under its socket's name: {}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+}
