@@ -1,0 +1,54 @@
+#+TITLE: The root snapshot daemon creates, chowns and writes FUSE paths a caller names, through the caller's symbolic links
+
+* Issue
+  :PROPERTIES:
+  :status: open (for the containment task, #349/#351/#361)
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor 64b9882ac1 (fleet-review-1, finding 4, of claude/ah-fs-snapshots-unconfirmed-leads-isro66); pre-existing, not introduced by that branch
+  :area: crates/ah-fs-snapshots-daemon/src/fuse_manager.rs (FuseRuntimePaths::prepare ~714-752 and its writers ~752-810; the RamDisk tmpfs-backstore chown ~334-350 via chown_path ~1644; ensure_mountpoint ~1660, called ~1009); macOS host start without a privilege drop (~1381-1405)
+  :severity: high (local privilege escalation: root follows a caller's symbolic link to chown, create or write files anywhere)
+  :END:
+
+* Observed
+
+  The daemon runs as root, and in each of these places it acts by path on a
+  directory that a caller owns or names. Every component of such a path
+  that the caller controls can become a symbolic link at any moment.
+
+  - ~FuseRuntimePaths::prepare~ makes the shared FUSE runtime directory,
+    chowns it to the requesting uid, and only then has root write into it
+    by path: ~fs-config.json~, ~agentharborfs-fuse-host.pid~, ~status.json~,
+    ~mountpoint~, and the host's log. Once the caller owns the directory, it
+    can replace any of those names with a link, and root then truncates and
+    writes the file the link names. The directory is shared, so the last
+    requester also owns every other user's runtime files.
+  - A RamDisk backstore's tmpfs (~<runtime>/tmpfs-backstore~) is chowned to
+    the requester by path, with ~chown_path~ (~chown(2)~, which follows
+    links), inside that caller-owned runtime directory.
+  - ~ensure_mountpoint~ runs ~create_dir_all(mount_point)~ and then
+    ~chown(mount_point, uid, gid)~ as root, on the caller's mount point and
+    following links. A mount point, or an ancestor of it, swapped for a link
+    has root create directories wherever the link points and give the
+    target (for example ~/etc~) to the caller.
+  - On macOS the FUSE host runs as root with no privilege drop, and it
+    mounts at the caller's path, so the kernel resolves the caller's links
+    as root. A caller can have AgentHarborFS, whose contents it controls,
+    mounted over a system directory.
+
+* Expected
+
+  Root acts on a caller-named path only through descriptors that were
+  opened without following a link the caller could plant (the approach of
+  ~anchored_path.rs~ and of the teardown on this branch), or only after
+  dropping to the caller's identity:
+
+  - the runtime directory and its files stay root's (or become per-host
+    files that the host creates as the caller);
+  - chown by descriptor (~fchown~), never by path;
+  - the mount point is created and checked by descriptor before the mount.
+
+* Notes
+
+  Out of scope for the unconfirmed-leads task, which changes teardown,
+  readiness and the ZFS clone root only. Recorded for the containment task
+  (task A), which owns the mount path.

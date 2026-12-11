@@ -1,0 +1,47 @@
+#+TITLE: A RunElevated decision token does not bind the environment, working directory or argv[0] its root child runs with
+
+* Issue
+  :PROPERTIES:
+  :status: open (owned by the containment task, #362)
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor agents ae97cc910 (tm-ah-sandbox unconfirmed lead "RunElevated: env, PATH, cwd and AH_RUN_ELEVATED_ARG0 are not bound to its token"); confirmed by a regression test, red at ae97cc910
+  :area: crates/ah-fs-snapshots-daemon/src/server.rs (RunElevated handling ~3856; child set-up ~3994-3999); the sudo broker that registers decision tokens
+  :severity: high (whoever presents a token for an approved command chooses LD_PRELOAD, PATH, BASH_ENV, the working directory and argv[0] of the child root starts)
+  :END:
+
+* Observed
+
+  A decision token is registered for a canonical command and a target
+  identity only. The RunElevated request that presents it also carries the
+  environment and the working directory the daemon starts the child with:
+  ~env_clear~, then the request's pairs (~AH_RUN_ELEVATED_ARG0~ among them,
+  which becomes argv[0]), and ~current_dir~ set to the request's workdir.
+  Nothing compares these with what the broker approved. So the holder of a
+  token for an approved command decides what that command actually runs
+  (~LD_PRELOAD~, ~PATH~, ~BASH_ENV~), what argv[0] it sees, and where its
+  relative arguments resolve.
+
+* Evidence
+
+  Commit 899f151d90 on ~claude/ah-fs-snapshots-unconfirmed-leads-isro66~
+  bound both to the token. ~DecisionTokenRegistration~ carried env and
+  workdir, and ~DecisionTokenTable::validate_and_consume~ compared them
+  exactly against the request as received, before ~AH_RUN_ELEVATED_ARG0~ was
+  stripped. Its regression test,
+  ~test_daemon_binds_environment_workdir_and_arg0_to_the_decision_token~,
+  was red at ae97cc910. 9a3f9fc68a reverted the commit, because the
+  containment task owns RunElevated (#362); ~git show 899f151d90~ still has
+  the fix and the test.
+
+* Expected
+
+  A token binds the exact environment (every pair, ~AH_RUN_ELEVATED_ARG0~
+  included), working directory and argv[0] the broker registered. Any
+  difference is refused before the child starts.
+
+* Ownership
+
+  The containment task (task A, ~claude/ah-fs-snapshots-daemon-security-k3p6zs~,
+  #362). This branch leaves RunElevated unchanged. The fix that lands there
+  should carry the test from 899f151d90, or an equivalent one, and show it
+  red on its base.
