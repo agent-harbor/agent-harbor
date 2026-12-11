@@ -1807,11 +1807,11 @@ fn cursor_cli_native() -> RecoveryCapability {
 /// SS-9). The classification's recipe, `cursor-agent --resume <id>`, proven
 /// by the native-id cell of the native resume history matrix once the mocked
 /// Cursor endpoint serves the conversation state Cursor's protocol carries
-/// (M2 P7, 2026-11-15). r1 (M2 P6) was the same entry, `Unproven` until the
-/// cell passed, and r2 (M2 P7) the same entry with the classification's
-/// stale `resume_launch.rs` source, removed on 2026-12-11 (r3). A launch
-/// that probed 2026.9.28 recorded r1 or r2, so each migrates to r3 by an
-/// explicit pair of its own.
+/// (M2 P7, 2026-11-15). r1 (M2 P6) was r2 still `Unproven`, before the cell
+/// passed; r2 (M2 P7) was r3 with the classification's stale
+/// `resume_launch.rs` source, which 2026-12-11 removed. A launch that probed
+/// 2026.9.28 recorded r1 or r2, so each migrates to r3 by an explicit pair
+/// of its own.
 fn cursor_cli_native_2026_9_28() -> RecoveryCapability {
     let mut entry = native_id_version_entry(
         cursor_cli_native(),

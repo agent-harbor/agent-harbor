@@ -154,8 +154,11 @@ const RESUME_OPTION_SOURCE_REMOVED: &str = "The entry no longer lists \"ah-cli \
 /// 1.3.5 entry's r1, unchanged since M2 P1, from c8c607caf6. The removal
 /// made the Cursor CLI entry r3 and each of the others r2. An entry it
 /// bumped that declares no tested range needs no pair: no probe ever
-/// selected one (SS-7), and recovery refuses a launch whose selection was
-/// refused, whatever this table lists (SS-8).
+/// selected one, and none can at recovery, whose fresh probe must select
+/// the current entry by SS-7's rules (SS-8), which refuse an entry without
+/// a tested range. Every record of one is refused with or without a pair;
+/// a pair would change only the refusal, from `revision_not_migrated` to
+/// `no_tested_version_range`.
 ///
 /// A pair is listed only when the two revisions agree on every field a
 /// resume reads (the resume argv, identity discovery, state authority,
