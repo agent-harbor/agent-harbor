@@ -528,12 +528,16 @@ relay stores is bound to the version that relay stores it at:
   floor it raised, is reported as pending, and goes on in the next pass, so
   the pass syncs its other objects. In format 1 a relay labels its copies as
   it likes and can push the ledger of an object far above any counter; that
-  object then stays pending pass after pass, but no pass runs unbounded. A push conflict whose remote copy is
-  below the acknowledged version is resolved on the content alone: a remote
-  copy that wins is taken as a local write (sealed afresh), and the result is
-  stored above the acknowledged version in the same way, so a remote copy's
-  version never becomes the device's. Shared objects keep the relay's version
-  (they are in format 1).
+  object then stays pending pass after pass, but no pass runs unbounded. A
+  push conflict whose remote copy is below the acknowledged version is
+  resolved on the content alone: a local copy that wins is stored above the
+  acknowledged version in the same way, and a personal remote copy that wins
+  is taken as a local write (sealed afresh) and stored above it too, so a
+  personal remote copy's version never becomes the device's. A shared remote
+  copy that wins is still installed as it came, at the relay's version, also
+  below the acknowledged one: shared objects are in format 1 and only the
+  team's refresher signs a copy, so the ledger of a shared object can still
+  go back. That stays open with the shared wiring.
 - A pull installs a copy at the version it opened under: the version the
   listing names (below).
 

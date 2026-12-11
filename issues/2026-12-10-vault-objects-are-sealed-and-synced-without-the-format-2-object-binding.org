@@ -124,7 +124,10 @@
     is unknown, =21e41f3bcb=). The refresher's provenance signs the
     ledger's version + 1, and nothing compares it with the version the relay
     serves the copy under: the shared wiring has to sign (or bind) the
-    relay's own version at the push, as the personal push re-binds.
+    relay's own version at the push, as the personal push re-binds. A
+    shared remote copy that wins a conflict below the acknowledged version
+    is still installed at the relay's version (=install= through
+    =mark_synced=), so a shared object's ledger can still go back.
     =team_sharing.rs= (from =claude/ah-vault-mutation-tests-pvz50c=, merged
     into the wiring branch) no longer pins the opposite: its version-7 test
     installed, on a vault outside the team, a copy signed at version 1 under

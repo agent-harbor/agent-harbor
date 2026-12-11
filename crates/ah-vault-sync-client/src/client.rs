@@ -102,20 +102,26 @@
 //!
 //! When a push is rejected as stale (409), another device advanced the object.
 //! The client fetches the remote copy, decrypts both candidates, and applies the
-//! freshness rules in [`crate::conflict`]. If the local copy is fresher it
-//! re-pushes at `remote_version + 1`; otherwise it installs the remote copy
-//! locally (last-writer-wins). A shared object decrypts via the team's Team Key
-//! after its M7 provenance verifies; a personal object decrypts under the UMK.
+//! freshness rules in [`crate::conflict`] (or the merger's decision, for a
+//! merged object). If the local copy is fresher it re-pushes at
+//! `remote_version + 1`; otherwise the remote copy wins (last-writer-wins). A
+//! remote copy refused by the checks below, or one that does not open under
+//! the relay's labels, never wins. A shared object decrypts via the team's
+//! Team Key after its M7 provenance verifies; a personal object decrypts under
+//! the UMK, only under the labels the relay presented. A locked vault resolves
+//! nothing and defers the object ([`SyncReport::deferred`]).
 //!
 //! ## Shared-object provenance gate
 //!
 //! On pull (and during conflict resolution) a shared object is **only** accepted
 //! when its authorized-refresher provenance verifies against the team's
 //! designated refresher ([`ah_vault::SharedObject::open_verified`], reused
-//! verbatim from M7). A tampered or unauthorized version is rejected and never
-//! installed. When the vault is locked or the team is unknown, the opaque
-//! ciphertext is still installed (it cannot be verified without the Team Key);
-//! a personal copy, by contrast, is installed only once it opened.
+//! verbatim from M7). A tampered or unauthorized version, or one for an id its
+//! team designated no refresher for, is rejected and never installed
+//! ([`SyncReport::rejected`]). Verifying reads the team's public roster and
+//! needs no unlock, so a locked vault gates a pulled shared copy too; a copy
+//! whose team this device does not know (yet) is deferred, not installed
+//! ([`SyncReport::deferred`]), and fetched again by a later pass.
 
 use ah_vault::{
     HANDOVER_PREFIX, LocalObject, PulledObject, SealedObject, SharedObject, TeamKey, TeamState,
@@ -204,7 +210,7 @@ pub struct SyncReport {
     /// format-2 copy whose push needs a re-bind under the vault's key.
     pub deferred: Vec<String>,
     /// Puts this pass spent walking relay counters up to the versions the
-    /// ledger acknowledged ([`VaultSyncClient::walk_counter`]). A pass stops
+    /// ledger acknowledged (`VaultSyncClient::walk_counter`). A pass stops
     /// walking at the client's budget ([`VaultSyncClient::with_walk_budget`]).
     pub walk_puts: u64,
     /// Objects whose relay counter this pass left below the version the
@@ -1168,13 +1174,19 @@ impl VaultSyncClient {
     }
 
     /// Resolve a push conflict for one object: fetch the remote copy, decrypt
-    /// both, pick the fresher, and either re-push the local winner at
-    /// `remote_version + 1` or install the remote winner locally. Works for both
-    /// personal and shared objects; a shared object decrypts via the Team Key
-    /// after its M7 provenance verifies, and a personal one only under the
-    /// labels the relay presented ([`Self::open_remote_personal`]: the id asked
-    /// for and the version of the answer). A re-push binds the local copy to
-    /// the version it presents ([`Self::copy_for_push`]).
+    /// both, pick the fresher (or let the merger decide, for a merged object),
+    /// and either re-push the local winner at `remote_version + 1` or install
+    /// the remote winner locally. Works for both personal and shared objects;
+    /// a shared object decrypts via the Team Key after its M7 provenance
+    /// verifies, and a personal one only under the labels the relay presented
+    /// ([`Self::open_remote_personal`]: the id asked for and the version of
+    /// the answer). A re-push binds the local copy to the version it presents
+    /// ([`Self::copy_for_push`]). A remote copy below the version the ledger
+    /// acknowledged is resolved on the content: a local winner is stored above
+    /// the acknowledged version ([`Self::store_above`]), and a personal remote
+    /// winner is taken as a local write of relay content and stored above it
+    /// ([`Self::take_content_above`]); a shared remote winner is installed at
+    /// the relay's version (format 1).
     ///
     /// `floor` is the object's floor read before the conflicting put: a remote
     /// copy below it, or none at all, is refused as a relay rollback or
@@ -1404,7 +1416,7 @@ impl VaultSyncClient {
     /// Pull remote objects into the local registry: for each remote object newer
     /// than (or absent) locally, fetch, verify, and install. A personal object
     /// is installed only once it opened under the labels the relay presented
-    /// ([`Self::open_remote_personal`]: the id asked for, the version the
+    /// (`open_remote_personal`: the id asked for, the version the
     /// listing named, the vault's id); shared objects must pass the M7
     /// authorized-refresher provenance gate before being accepted — a
     /// tampered/unauthorized shared version is rejected and not installed.
@@ -1420,11 +1432,11 @@ impl VaultSyncClient {
     /// than the listing named (a write that landed in between) is left to the
     /// next pass. The other objects are pulled as usual. A copy another pass
     /// of this vault already replaced with a newer acknowledged one while it
-    /// was fetched is dropped ([`Self::acknowledge`]), and reported unchanged.
+    /// was fetched is dropped (`acknowledge`), and reported unchanged.
     ///
     /// Every copy is fetched before any is installed, so that a new device's
     /// first pass takes the vault's format from the copies that open before it
-    /// installs one ([`Self::take_relay_format`]).
+    /// installs one (`take_relay_format`).
     pub async fn pull(&self, vault: &mut Vault, report: &mut SyncReport) -> Result<()> {
         if Self::paused(vault, report)? {
             return Ok(());
