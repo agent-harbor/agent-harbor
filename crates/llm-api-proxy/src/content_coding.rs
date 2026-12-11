@@ -3,7 +3,7 @@
 
 //! Bounded decoding of an HTTP message body from its `Content-Encoding`
 //! (<https://www.rfc-editor.org/rfc/rfc9110#section-8.4>), for the proxy's
-//! own reading of a provider answer.
+//! own reading of a provider answer or of an agent's request.
 //!
 //! The proxy forwards the agent's `Accept-Encoding` upstream on its
 //! pass-through paths (the MITM, `serve-remote`), so the provider may answer
@@ -19,6 +19,13 @@
 //! on to the agent stay the provider's own
 //! (`specs/Remote-LLM-Proxy-Account-Selection.md` § Fault bodies are read
 //! decoded, decision Q116).
+//!
+//! An agent may code its request bodies as well: Copilot CLI sends every
+//! model request of an interactive session as a `zstd` frame
+//! (<https://www.rfc-editor.org/rfc/rfc8878#section-7.2>). The MITM's
+//! outbound secret shielding and its capture read a request body through the
+//! same decoder (`specs/Outbound-Secret-Shielding.md` § Content-coded request
+//! bodies).
 
 use std::borrow::Cow;
 use std::io::Read as _;
@@ -88,6 +95,18 @@ pub fn decode_content_coding<'a>(
     (decoded.len() <= max_decoded).then_some(decoded)
 }
 
+/// Whether the `Content-Encoding` value `content_encoding` names any coding
+/// other than identity: `false` for no header, an empty value, or a list of
+/// only `identity` and empty members, which [`decode_content_coding`] passes
+/// through as they are.
+pub fn declares_content_coding(content_encoding: Option<&str>) -> bool {
+    content_encoding
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .any(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity"))
+}
+
 /// Everything `reader` yields, unless reading fails or it yields more than
 /// `max` bytes. `take` stops the decoder one byte past the bound, so a body
 /// that expands without limit costs at most that much output memory.
@@ -135,6 +154,29 @@ mod tests {
 
     fn zstd(body: &[u8]) -> Vec<u8> {
         zstd::stream::encode_all(body, 3).expect("zstd")
+    }
+
+    /// Only a value naming a coding other than identity declares one.
+    #[test]
+    fn declares_content_coding_ignores_identity_and_empty_members() {
+        for value in [
+            None,
+            Some(""),
+            Some("identity"),
+            Some(" Identity , "),
+            Some(","),
+        ] {
+            assert!(!declares_content_coding(value), "{value:?}");
+        }
+        for value in [
+            "zstd",
+            "gzip, identity",
+            "identity, br",
+            "x-custom",
+            "COMPRESS",
+        ] {
+            assert!(declares_content_coding(Some(value)), "{value}");
+        }
     }
 
     const REFUSAL: &[u8] = br#"{"type":"error","error":{"type":"permission_error","message":"OAuth authentication is currently not allowed for this organization."}}"#;
