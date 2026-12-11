@@ -5,13 +5,17 @@
 //! check and the sub-agent check (NI-M5) into the probe's observation (Live-Upgrades.md § Versions no declaration
 //! covers, "Unavailable per check"). The join is a pure function of what the
 //! checks showed, so it is tested on `ScreenObservation` values; the real agents
-//! run through it in `probe_lab_agents.rs`.
+//! run through it in `probe_lab_agents.rs`. The last test runs the driver's
+//! sub-agent check as far as it gets without a turn to judge, which starts no
+//! agent.
 
 #![cfg(unix)]
 
+use std::path::Path;
+
 use ah_agent_activity::{
-    ProbeCheck, ProbeOutcome, ProbeUnavailable, ScreenObservation, declaration_for, evaluate,
-    join_checks,
+    LabScreenDriver, ProbeCheck, ProbeOutcome, ProbeUnavailable, ScreenObservation,
+    declaration_for, evaluate, join_checks,
 };
 
 /// A scenario run in which every screen check passed and the hook fired.
@@ -265,5 +269,32 @@ fn the_history_check_unmade_is_unavailable_and_a_bad_resume_fails() {
         ProbeOutcome::Failed {
             check: ProbeCheck::ResumeRestoresHistory
         }
+    );
+}
+
+/// The sub-agent check (`LabScreenDriver::sub_agent_check`) gives a verdict
+/// only on a turn that ran through. Without one it gives the reason there is
+/// none, which the join makes an unavailable check; a verdict of `false`
+/// would fail the build instead (above). For an agent the lab drives no
+/// sub-agent for, the reason is the one these tests join (`no_sub_agent`).
+/// For Claude Code on a host whose scenario mock cannot start, it is a reason
+/// too. Neither case starts an agent.
+#[test]
+fn the_sub_agent_check_gives_a_reason_and_no_verdict_without_a_turn() {
+    let driver = LabScreenDriver::new("/nonexistent/llm-api-proxy");
+    let executable = Path::new("/nonexistent/agent");
+    for agent in ["codex", "grok", "opencode", "agy"] {
+        let declaration = declaration_for(agent).unwrap();
+        assert_eq!(
+            driver.sub_agent_check(executable, declaration, "1.0.0"),
+            no_sub_agent(),
+            "{agent}"
+        );
+    }
+    let claude = declaration_for("claude-code").unwrap();
+    let result = driver.sub_agent_check(executable, claude, "1.0.0");
+    assert!(
+        result.is_err(),
+        "a mock that cannot start gives no verdict: {result:?}"
     );
 }
