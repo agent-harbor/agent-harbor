@@ -214,3 +214,37 @@ fn test_the_model_is_the_chosen_entrys_own() {
         None
     );
 }
+
+/// An agent counts as installed exactly when the launcher's own binary resolution finds it
+/// (`agent_cli_is_installed` is "`crate::agent_binary::AgentBinary::from_agent_type` and
+/// nothing else ... including the `AH_CLAUDE_BINARY`-style overrides"): an `AH_CODEX_BINARY`
+/// naming an executable makes `codex` installed, and a cloud agent, which has no CLI for the
+/// launcher to resolve, never is.
+#[test]
+#[serial_test::serial(env)]
+fn an_agent_is_installed_exactly_when_the_launcher_resolves_its_binary() {
+    let _env = crate::test_env::EnvRestore::capture(&["AH_CODEX_BINARY"]);
+    let dir = tempfile::tempdir().expect("create a directory for the stand-in");
+    let stand_in = dir.path().join("codex");
+    std::fs::write(&stand_in, "#!/bin/sh\nexit 0\n").expect("write the stand-in");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755))
+            .expect("make the stand-in executable");
+    }
+    std::env::set_var("AH_CODEX_BINARY", &stand_in);
+    // The launcher resolves `codex` to the stand-in, whatever this host has on `PATH`.
+    assert_eq!(
+        crate::agent_binary::AgentBinary::from_agent_type(&AgentSoftware::Codex)
+            .map(|binary| binary.path),
+        Some(stand_in)
+    );
+    assert!(agent_cli_is_installed(AgentSoftware::Codex));
+    for agent in [AgentSoftware::CloudCodex, AgentSoftware::CloudJules] {
+        assert!(
+            !agent_cli_is_installed(agent),
+            "{agent:?} has no CLI to resolve"
+        );
+    }
+}
