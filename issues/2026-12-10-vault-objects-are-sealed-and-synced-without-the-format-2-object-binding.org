@@ -33,6 +33,56 @@
   marker =vault_format::{seal_format_marker, read_format_marker}= and the wire
   =FORMAT= byte =0x02=. No caller uses them yet.
 
+* Progress
+
+  Branch =claude/vault-format2-wiring-security-iff2tg= (=a0a77fbf7f=, after
+  the floor and AEAD branches, both merged into it) wires format 2 for
+  personal objects. The spec section "Object binding" now also says which
+  version is bound (the relay's own, decided at the push: a write binds the
+  ledger's version + 1 provisionally, a push re-binds the DEK wrap to the
+  floor + 1 it presents) and what a new device trusts on its first pass.
+
+  Done, in =ah-vault= and =ah-vault-sync-client=:
+  - =SealedObject= records =bound_version= and is written in format 2 on a
+    vault this device migrated (vault id =personal:= and the fingerprint),
+    format 1 otherwise; =vault/format-markers.json=; the migration step
+    =Vault::migrate_to_format_2= (with the payload-names-this-object check);
+    the UMK rotation re-binds format-2 objects and re-seals the marker.
+  - Opening at rest under the file's id and version, refusing a file below
+    the acknowledged version (=StaleObject=) and a format-1 file on a
+    migrated vault (=FormatDowngrade=).
+  - The pull opens each personal copy under the listed id and version before
+    installing it (=Vault::open_pulled_object=, =install_pulled_object=);
+    refuses a copy that does not open
+    (=RelayIntegrityViolation::Unauthenticated=) and a fetch that serves an
+    older version than listed (=ServedBelowListing=); reports format
+    downgrades; pauses a device that has not migrated
+    (=SyncReport::migration_required=, =vault/format-2-seen.json=); installs
+    nothing while locked (=SyncReport::deferred=); and a new device's first
+    pass takes the vault's format from the copies that open
+    (=Vault::take_relay_format_2=).
+  - The push and the =409= path re-bind to the version presented
+    (=Vault::personal_copy_for_push=, =record_pushed_object=).
+  - Checked readers for relay copies that are not installed:
+    =VaultSyncClient::read_object= and =read_listed_objects=.
+
+  Not done (this issue stays open):
+  - =SharedObject= (team vaults, =team:<id>=): still format 1; the sync
+    client still installs a shared object unverified when the vault is
+    locked or the team is unknown. The refresher's provenance signs the
+    ledger's version + 1, and nothing compares it with the version the relay
+    serves the copy under: the shared wiring has to sign (or bind) the
+    relay's own version at the push, as the personal push re-binds.
+    =team_sharing.rs= (from =claude/ah-vault-mutation-tests-pvz50c=, merged
+    into the wiring branch) no longer pins the opposite: its version-7 test
+    installed, on a vault outside the team, a copy signed at version 1 under
+    version 7; it now installs the copy signed at 7, verified by a member.
+  - Handover objects (inner binding) and projection envelopes; adoption
+    (=envelope::adopt_object=).
+  - The revocation path below: the rotation re-binds under the same vault
+    id, since =revoke_device_with_passphrase= keeps the identity keys.
+  - The two =ah-cli= readers: the FLEET half below.
+
 * Expected
 
   What the spec section "Object binding" describes:
@@ -147,16 +197,85 @@
       browser-profile object without a listing. They must bind the requested
       =browser_profile_object_id(profile_name)= and the version of the
       =get_object= answer, refusing an answer whose =object_id= differs, a
-      version below 1, and a version below the ledger's =synced_version= for
-      the object.
+      version below 1, and a version below the object's floor at that relay
+      (not the ledger's =synced_version=, which can follow another relay's
+      counter).
+
+* FLEET half: the =ah-cli= relay readers honour the floors and the binding
+
+  For a fleet host, once this branch has landed: =ah-cli= is not built in the
+  session that wired the vault half. The change is
+  [[file:2026-12-10-vault-objects-are-sealed-and-synced-without-the-format-2-object-binding.ah-cli.patch][the =ah-cli= patch]]
+  next to this file: a =git format-patch= whose =base-commit= is
+  =c7d7747802= (apply it with =git am=; formatted with =rustfmt=, not
+  compiled).
+
+  Both readers open the relay's copy with =Vault::open_sealed_object=, which
+  trusts the served object's own =id= and =bound_version= and checks no
+  floor: a relay can serve a copy below the version this device
+  acknowledged, an older copy relabelled at a higher version, or another
+  object's copy.
+
+  - =vault_accounts.rs=, =overlay_relay=: the loop over
+    =client.transport().list_objects()= / =get_object= /
+    =open_sealed_object=, which skipped every failure silently, becomes
+    =client.read_listed_objects(vault, newer, &mut report)=, where =newer= is
+    the old filter (an account entry, credential entry or status, listed
+    above the ledger's version). The listing is checked against the floors,
+    each fetch is held to the listed id and version, and each copy opens
+    under them. It returns the =SyncReport=; =publish= adds
+    =relay_read_warnings(..)= to =BridgeReport.warnings= (each alert about an
+    object of the account model, each format downgrade, a vault paused for
+    the migration step) and goes on with this device's copy, as when the
+    relay withholds an object. A served id that differs from the listing is
+    an =Err= (=SyncError::Malformed=, as in a sync pass): nothing is
+    published, as for a failed listing today. =overlay_relay= keeps using the
+    pass's own client (=PublishOptions::relay=, from =run_sync= and
+    =record_adopted=), so it checks the floors that sync keeps.
+  - =chat_history_staleness.rs=: =VaultAccess.relay= holds a
+    =VaultSyncClient::new(sync::sync_transport(..))= in place of the
+    transport; =fetch_vault_copy= calls =client.read_object(&mut
+    access.vault, &id, &mut report)= under the same =RELAY_TIMEOUT=. A copy
+    it refuses is an error naming the object and the versions (or the format
+    downgrade, or the migration step), with no fallback to the local copy; a
+    transport error or a timeout still falls back, with a note.
+    =open_relay_object= becomes =relay_profile_payload=, which also refuses a
+    payload whose =profile_name= maps to another object id (format 1 binds no
+    id).
+
+  Tests to add with it (the mock relay
+  =crates/ah-cli/tests/common/mock_vault_relay.rs= stages each case with
+  =replay_object= and =remove_object=); each checks that the reader warns,
+  naming the object, and that the device's copy and ledger stay:
+  - =vault_account_credentials_e2e.rs=:
+    =push_refuses_a_relabelled_older_account_copy= (vaults migrated first),
+    =push_refuses_an_account_copy_below_its_floor=,
+    =push_refuses_an_account_copy_served_under_another_id=;
+  - =chat_history_backfill_outcomes_e2e.rs=: the same three for a browser
+    profile copy, through the =staleness(..)= helper;
+  - unit tests of =relay_profile_payload= (another profile; not an envelope).
+
+  #+begin_src sh
+  timeout 90m just test-rust-package-focused ah-cli -E 'binary(=vault_account_credentials_e2e) & test(/refuses/)'
+  timeout 90m just test-rust-package-focused ah-cli -E 'binary(=chat_history_backfill_outcomes_e2e)'
+  timeout 60m just test-rust-package-focused ah-cli -E 'binary_id(=ah-cli) & test(/chat_history_staleness::tests::/)'
+  timeout 120m just test-rust-package ah-cli -E 'binary(=vault_account_credentials_e2e)'
+  #+end_src
+
+  Open points for the fleet: no =ah= command runs the migration step
+  (=Vault::migrate_to_format_2=) or =accept_relay_loss= yet; =print_report=
+  does not print a pass's own =relay_integrity=, and the claim's
+  =push_objects= (=vault_accounts.rs:1432=) drops its alerts; adoption's
+  =newer_on_relay= (=adoption.rs:389-410=) and =without_stored_handovers=
+  (=sync.rs:761=) read the listing without the floors.
 
 * Dependencies
 
   - On #130, =ahsec-vault-sync-rollback-deletion-floor= (branch
     =claude/vault-sync-rollback-detection-82g3ne=, not on =agents= when this
-    was updated), and its follow-up =3a225bfb0c=, which keys the relay floors
-    by the configured server origin and vault only, never by token claims or
-    headers. The binding makes a relay's version labels authentic but not
+    was updated; merged into the wiring branch, which lands after it), and
+    its follow-up =3a225bfb0c=, which keys the relay floors by the configured
+    server origin and vault only, never by token claims or headers. The binding makes a relay's version labels authentic but not
     fresh: the relay can still serve an older version under its own number,
     and only the floors bound how far back that reaches. A relay that could
     reset the floors through its identity would undo that bound, so the
@@ -181,6 +300,18 @@
      tries live, then tombstone) or travels in clear and is only
      authenticated.
 
+  Added by the wiring (=a0a77fbf7f=):
+
+  4. A relay can withhold every format-2 object from a new device's first
+     pass, which then starts in format 1 until it is served one and pauses.
+     Whether an enrollment grant should carry the approving device's marker,
+     which closes that.
+  5. Whether a shared object stays installed unverified while the vault is
+     locked or the team is unknown, or is deferred like a personal one.
+  6. Whether a reader that only reads (the =ah-cli= readers) records the
+     format-2 copy it met, which pauses the vault's next sync pass until the
+     migration step, as it does now.
+
   Proposed by the landing review (fleet-review-1, 2026-12-10) and adopted in
   this branch; for the operator to confirm: a device starts writing format 2
   only after an explicit per-vault migration step and records it in a format
@@ -196,3 +327,11 @@
   them through =Vault= (=ah-cli=, =ah-rest-server=, =ah-cloud-vm=), so the
   adoption is one change across those crates. That change cannot be built in
   the session that added the primitives, and goes to the fleet.
+
+  The wiring keeps those signatures: =SealedObject::seal= and =open= stay
+  format 1, the format-2 paths are new methods, =Vault::open_sealed_object=
+  opens both formats at rest, and the new =bound_version= field is optional
+  in JSON. At =a0a77fbf7f= no crate outside =ah-vault= and
+  =ah-vault-sync-client= builds a =SealedObject= literal or calls
+  =SealedObject::open= (=grep=), so the other crates should build unchanged
+  (not built in that session); only the two readers need the FLEET half.

@@ -1,0 +1,336 @@
+From 249192ab6b934004f3948e741f507a6ff2eee16d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 11 Dec 2026 21:03:25 +0000
+Subject: [PATCH] fix(ah-cli): hold the vault relay readers to the floors and
+ the format-2 binding
+
+overlay_relay (vault_accounts.rs) and fetch_vault_copy (chat_history_staleness.rs)
+opened the relay's copy with Vault::open_sealed_object, which trusts the
+served object's own id and bound version and checks no floor. A relay could
+serve a copy below the version this device acknowledged, an older copy
+relabelled at a higher version, or another object's copy; overlay_relay
+skipped every failure silently.
+
+overlay_relay now reads through VaultSyncClient::read_listed_objects, with
+its old filter (an account entry, credential entry or status, listed above
+the ledger's version): the listing is checked against the pass's floors,
+each fetch is held to the listed id and version, and each copy opens under
+them. publish adds relay_read_warnings(..) to the bridge report's warnings
+(an alert about an object of the account model, a format downgrade, a vault
+paused for the migration step) and goes on with this device's copy. A served
+id that differs from the listing is an error, as in a sync pass.
+
+fetch_vault_copy reads through VaultSyncClient::read_object. A copy it
+refuses is an error naming the object and the versions, with no fallback to
+the local copy; a transport error or a timeout still falls back, with a note.
+relay_profile_payload also refuses a payload whose profile_name maps to
+another object id.
+
+Security: vault FORMAT-2 wiring: resolve the versi
+---
+ crates/ah-cli/src/chat_history_staleness.rs   |  83 ++++++++------
+ .../ah-cli/src/credentials/vault_accounts.rs  | 102 +++++++++++-------
+ 2 files changed, 119 insertions(+), 66 deletions(-)
+
+diff --git a/crates/ah-cli/src/chat_history_staleness.rs b/crates/ah-cli/src/chat_history_staleness.rs
+index 70b5fd3b8c..4f5d56735b 100644
+--- a/crates/ah-cli/src/chat_history_staleness.rs
++++ b/crates/ah-cli/src/chat_history_staleness.rs
+@@ -30,7 +30,7 @@ use std::time::Duration;
+ 
+ use agent_browser_profiles::SourceBrowserProfile;
+ use ah_vault::Vault;
+-use ah_vault_sync_client::{VaultSyncTransport, WireObject, objectkind};
++use ah_vault_sync_client::{SyncReport, VaultSyncClient};
+ use browser_credentials_migration::{
+     Cookie, CookieReader, chromium::ChromiumCookieStore, firefox::FirefoxCookieStore,
+ };
+@@ -311,11 +311,11 @@ pub(crate) fn import_command(profile: &str, source: &SourceBrowserProfile) -> St
+     )
+ }
+ 
+-/// The unlocked vault and the relay transport, set up once per run.
++/// The unlocked vault and the relay client, set up once per run.
+ struct VaultAccess {
+     vault: Vault,
+-    /// `(server, transport)`, or why the relay cannot be used.
+-    relay: Result<(String, VaultSyncTransport), String>,
++    /// `(server, client)`, or why the relay cannot be used.
++    relay: Result<(String, VaultSyncClient), String>,
+ }
+ 
+ /// What the vault holds for one profile.
+@@ -425,8 +425,9 @@ impl Drop for VaultAccess {
+     }
+ }
+ 
+-/// Open and unlock this device's vault without prompting, and resolve the
+-/// relay transport the way `ah credentials push` does.
++/// Open and unlock this device's vault without prompting, and build the
++/// relay client the way `ah credentials push` does (`VaultSyncClient::new`
++/// over [`sync::sync_transport`]), so it checks the floors that sync keeps.
+ fn open_vault_access(
+     config: &ConfigResult,
+     vault_server: Option<&str>,
+@@ -447,36 +448,63 @@ fn open_vault_access(
+         }
+         Err(e) => return Err(format!("cannot unlock the vault: {e:#}")),
+     }
+-    let relay =
+-        sync::sync_transport(vault_server, config, &credentials_dir).map_err(|e| format!("{e:#}"));
++    let relay = sync::sync_transport(vault_server, config, &credentials_dir)
++        .map(|(server, transport)| (server, VaultSyncClient::new(transport)))
++        .map_err(|e| format!("{e:#}"));
+     Ok(VaultAccess { vault, relay })
+ }
+ 
+ /// The latest pushed copy of `profile_name` from the relay, or this device's
+-/// last synced copy when the relay cannot be reached.
++/// last synced copy when the relay cannot be reached. The relay's copy is
++/// read by [`VaultSyncClient::read_object`], held to the floors and opened
++/// under the id asked for and the version answered, never installed; a copy
++/// it refuses is an error naming the object and the versions (or the format
++/// downgrade, or the migration step the vault waits for).
+ async fn fetch_vault_copy(
+     access: &mut VaultAccess,
+     profile_name: &str,
+ ) -> Result<VaultProfileCopy, String> {
+     let id = vault_bridge::browser_profile_object_id(profile_name);
+     let relay_failure = match &access.relay {
+-        Ok((server, transport)) => {
+-            match tokio::time::timeout(RELAY_TIMEOUT, transport.get_object(&id)).await {
+-                Ok(Ok(Some(response))) => {
+-                    return open_relay_object(&mut access.vault, &response.ciphertext)
++        Ok((server, client)) => {
++            let mut report = SyncReport::default();
++            let answer = tokio::time::timeout(
++                RELAY_TIMEOUT,
++                client.read_object(&mut access.vault, &id, &mut report),
++            )
++            .await;
++            match answer {
++                Ok(Ok(Some(copy))) => {
++                    return relay_profile_payload(&id, copy.plaintext())
+                         .map(|payload| VaultProfileCopy {
+                             payload: Some(payload),
+                             note: None,
+                         })
+                         .map_err(|reason| format!("the copy on {server}: {reason}"));
+                 }
++                // Refused (the report says why), or not held.
+                 Ok(Ok(None)) => {
++                    if let Err(alert) = report.ensure_relay_integrity() {
++                        return Err(format!("the copy on {server} was refused: {alert}"));
++                    }
++                    if !report.format_downgrades.is_empty() {
++                        return Err(format!(
++                            "the copy on {server} was refused: it is in format 1, which this \
++                             vault no longer accepts (a format downgrade)"
++                        ));
++                    }
++                    if report.migration_required.is_some() {
++                        return Err(format!(
++                            "the copy on {server} is in format 2, which this device has not \
++                             migrated the vault to: run the vault's migration step"
++                        ));
++                    }
+                     return Ok(VaultProfileCopy {
+                         payload: None,
+                         note: None,
+                     });
+                 }
+-                Ok(Err(e)) => format!("cannot reach {server} ({e})"),
++                Ok(Err(e)) => format!("cannot read the copy on {server} ({e})"),
+                 Err(_) => format!(
+                     "{server} did not answer within {}s",
+                     RELAY_TIMEOUT.as_secs()
+@@ -496,23 +524,18 @@ async fn fetch_vault_copy(
+     }
+ }
+ 
+-/// Decode and open a relay object as a browser-profile payload.
+-fn open_relay_object(
+-    vault: &mut Vault,
+-    ciphertext: &str,
+-) -> Result<BrowserProfileVaultPayload, String> {
+-    match objectkind::decode(ciphertext).map_err(|e| e.to_string())? {
+-        WireObject::Personal(object) => {
+-            let plaintext = vault.open_sealed_object(&object).map_err(|e| {
+-                format!("cannot open it (is this device enrolled in the same vault?): {e}")
+-            })?;
+-            BrowserProfileVaultPayload::parse(&plaintext)
+-                .ok_or_else(|| "it is not a browser-profile envelope".to_string())
+-        }
+-        WireObject::Shared(_) => {
+-            Err("it is a team-shared object, not a personal profile".to_string())
+-        }
++/// A relay copy of the browser-profile object `id` as its payload; refused
++/// when it names a profile whose object is not `id` (format 1 binds no id).
++fn relay_profile_payload(id: &str, plaintext: &[u8]) -> Result<BrowserProfileVaultPayload, String> {
++    let payload = BrowserProfileVaultPayload::parse(plaintext)
++        .ok_or_else(|| "it is not a browser-profile envelope".to_string())?;
++    if vault_bridge::browser_profile_object_id(&payload.profile_name) != id {
++        return Err(format!(
++            "it holds profile '{}', whose vault object is not {id}",
++            payload.profile_name
++        ));
+     }
++    Ok(payload)
+ }
+ 
+ /// Compare with the source browser recorded in the profile's metadata, when
+diff --git a/crates/ah-cli/src/credentials/vault_accounts.rs b/crates/ah-cli/src/credentials/vault_accounts.rs
+index f779753bcb..3f372e693b 100644
+--- a/crates/ah-cli/src/credentials/vault_accounts.rs
++++ b/crates/ah-cli/src/credentials/vault_accounts.rs
+@@ -138,44 +138,32 @@ pub fn read_account_snapshot(
+ /// model's objects, read (never installed) through `client`: a publish then
+ /// writes over the vault's current state even when this device has not
+ /// pulled it yet, instead of starting a second generation of an account
+-/// another device already recorded. An object the relay serves that does
+-/// not open, or names another id, is ignored.
++/// another device already recorded. The copies are read as the sync pass
++/// pulls ([`ah_vault_sync_client::VaultSyncClient::read_listed_objects`]):
++/// held to `client`'s floors and opened under this vault, the listed id and
++/// the listed version. A copy it refuses is left out, as if withheld, and the
++/// returned report says why ([`relay_read_warnings`]); one that opens but
++/// names another id is ignored. A served object id that differs from the
++/// listing fails the read, as it fails a sync pass.
+ pub async fn overlay_relay(
+     client: &ah_vault_sync_client::VaultSyncClient,
+     vault: &mut Vault,
+     snapshot: &mut VaultSnapshot,
+-) -> Result<()> {
+-    let listed = client
+-        .transport()
+-        .list_objects()
+-        .await
+-        .context("list the vault objects on the relay")?;
++) -> Result<ah_vault_sync_client::SyncReport> {
+     let state = vault.read_sync_state()?;
+-    for summary in listed.objects {
+-        let id = summary.object_id;
+-        let wanted = id.starts_with("acct_")
+-            || id.starts_with(ah_vault::CREDENTIAL_PREFIX)
+-            || id.starts_with(ah_vault::CREDENTIAL_STATUS_PREFIX);
+-        let local_version = state.get(&id).map_or(0, |object| object.version);
+-        if !wanted || summary.version <= local_version as i64 {
+-            continue;
+-        }
+-        let Some(remote) = client.transport().get_object(&id).await? else {
+-            continue;
+-        };
+-        let Ok(ah_vault_sync_client::WireObject::Personal(object)) =
+-            ah_vault_sync_client::objectkind::decode(&remote.ciphertext)
+-        else {
+-            continue;
+-        };
+-        if object.id != id {
+-            continue;
+-        }
+-        let Ok(plaintext) = vault.open_sealed_object(&object) else {
+-            continue;
+-        };
++    let newer = |id: &str, listed: u64| {
++        is_entry_object(id) && listed > state.get(id).map_or(0, |object| object.version)
++    };
++    let mut report = ah_vault_sync_client::SyncReport::default();
++    let copies = client
++        .read_listed_objects(vault, newer, &mut report)
++        .await
++        .context("read the vault's account objects on the relay")?;
++    for copy in copies {
++        let id = copy.object_id();
++        let plaintext = copy.plaintext();
+         if id.starts_with("acct_") {
+-            if let Some(payload) = RegistryVaultPayload::parse(&plaintext).filter(|payload| {
++            if let Some(payload) = RegistryVaultPayload::parse(plaintext).filter(|payload| {
+                 vault_bridge::registry_object_id(&payload.account.name, &payload.account.agent)
+                     == id
+             }) {
+@@ -187,19 +175,56 @@ pub async fn overlay_relay(
+             }
+         } else if id.starts_with(ah_vault::CREDENTIAL_STATUS_PREFIX) {
+             if let Some(status) =
+-                CredentialStatus::parse(&plaintext).filter(|status| status.object_id() == id)
++                CredentialStatus::parse(plaintext).filter(|status| status.object_id() == id)
+             {
+                 snapshot.statuses.retain(|existing| existing.object_id() != id);
+                 snapshot.statuses.push(status);
+             }
+         } else if let Some(entry) =
+-            CredentialEntry::parse(&plaintext).filter(|entry| entry.object_id() == id)
++            CredentialEntry::parse(plaintext).filter(|entry| entry.object_id() == id)
+         {
+             snapshot.credentials.retain(|existing| existing.object_id() != id);
+             snapshot.credentials.push(entry);
+         }
+     }
+-    Ok(())
++    Ok(report)
++}
++
++/// The warnings a relay read ([`overlay_relay`]) leaves for the user: each
++/// relay integrity alert about an object of the two-level model (the listing
++/// check alerts for every object the relay contradicts; the sync pass reports
++/// the others), each format downgrade, and a vault whose sync is paused for
++/// the migration step. Each refused copy was left out, as if withheld.
++fn relay_read_warnings(report: &ah_vault_sync_client::SyncReport) -> Vec<String> {
++    let mut warnings: Vec<String> = report
++        .relay_integrity
++        .iter()
++        .filter(|alert| is_entry_object(alert.object_id()))
++        .map(|alert| {
++            format!("vault relay integrity alert: {alert}; this device's copy was used instead")
++        })
++        .collect();
++    warnings.extend(report.format_downgrades.iter().map(|id| {
++        format!(
++            "vault format downgrade: the relay holds {id} in format 1, which this vault no \
++             longer accepts; this device's copy was used instead"
++        )
++    }));
++    if let Some(id) = &report.migration_required {
++        warnings.push(format!(
++            "a device of the vault migrated it to format 2 ({id} opened in format 2): run the \
++             vault's migration step on this device; its sync is paused until then"
++        ));
++    }
++    warnings
++}
++
++/// Whether `id` is an object of the two-level model: an account entry, a
++/// credential entry or a credential status.
++fn is_entry_object(id: &str) -> bool {
++    id.starts_with("acct_")
++        || id.starts_with(ah_vault::CREDENTIAL_PREFIX)
++        || id.starts_with(ah_vault::CREDENTIAL_STATUS_PREFIX)
+ }
+ 
+ /// The plaintext of the personal object `id`, if it opens.
+@@ -387,7 +412,8 @@ pub async fn publish(
+     };
+     let mut snapshot = read_snapshot(vault)?;
+     if let Some(client) = options.relay {
+-        if let Err(error) = overlay_relay(client, vault, &mut snapshot).await {
++        let read = overlay_relay(client, vault, &mut snapshot).await;
++        if let Err(error) = &read {
+             // Without the relay's state, an account another device recorded
+             // could be recorded a second time here: publish nothing now.
+             report.warnings.push(format!(
+@@ -396,6 +422,10 @@ pub async fn publish(
+             ));
+             return Ok(report);
+         }
++        // A refused copy was left out, as when the relay withholds an object.
++        if let Ok(read) = &read {
++            report.warnings.extend(relay_read_warnings(read));
++        }
+     }
+     let mut registry = load_registry(config).await.context("load the credential registry")?;
+     let mut changed_registry = false;
+
+base-commit: c7d77478021b5357338edc4283ea0b83160122df
+-- 
+2.43.0
+
