@@ -1,0 +1,2419 @@
+From a67a57b31726bf51bd7918f99536f2343242edb9 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 11 Dec 2026 21:47:44 +0000
+Subject: [PATCH] fix(sandbox-core): run newuidmap, newgidmap and slirp4netns
+ from fixed root-controlled directories only
+
+The launcher ran newuidmap/newgidmap (write_child_mappings) and
+slirp4netns (spawn_slirp4netns_with_fd) by bare name, after the fork, on
+the host and outside any sandbox, with its whole environment. The first
+match on its PATH ran as the user (as root, for a root launch): a copy
+planted in node_modules/.bin, ~/.local/bin or a dev shell's /nix/store
+entry ran instead of the system's (audit #474, #722).
+
+All three are now resolved once, before the fork, by the new
+process::trusted_helpers module, and the launch fails closed when they
+cannot be resolved safely:
+
+- Fixed directories only, never PATH: newuidmap/newgidmap in
+  /run/wrappers/bin, /usr/bin, /usr/sbin, /bin, /sbin; slirp4netns in
+  /run/current-system/sw/bin, /usr/sbin, /usr/bin, /sbin, /bin.
+- Every entry on the way root's and writable by nobody else (a directory
+  group-writable only with the sticky bit). This is the walk of the
+  DNS-hardening unit (f0c999b21e), moved here unchanged so that both
+  units share one copy.
+- newuidmap/newgidmap must also be setuid root or carry file
+  capabilities. A copy with neither (NixOS's system profile, the store)
+  could map nothing and is passed over as absent.
+- Executed by the resolved absolute path, argv[0] their name, with only
+  PATH=<system directories> and LC_ALL=C in the environment.
+
+A launch whose newuidmap/newgidmap exist there only where something other
+than root controls them fails before forking, naming them. Without
+privileged copies it keeps the single-UID map, as before. A launch that
+asks for internet access without a root-controlled slirp4netns fails
+before forking.
+
+Tests:
+- process::id_map_hardening_tests: an unshare --user --map-root-user
+  --mount harness that hides the host's helpers and mounts setuid
+  stand-ins on a tmpfs over a fixed directory. Planted helpers first on
+  PATH, and root-controlled setuid copies on PATH, never run. Unprivileged
+  copies never run. Helpers in a world-writable fixed directory never run,
+  and the launch fails closed. Control: the setuid stand-ins run with the
+  subordinate ranges.
+- process::slirp4netns_launch_tests: slirp4netns runs by its resolved
+  path with the fixed environment, and never unresolved.
+- Unit tests for trusted_helpers and id_map_helpers.
+
+Not changed here: ip and nft (the DNS-hardening unit's), sandbox-net's
+own ip and slirp4netns (another crate), and preflight_network_helpers,
+which still checks that ip and slirp4netns exist on PATH (it runs
+nothing).
+
+Security: Security
+Audit: #474
+Audit: #722
+---
+ .../src/process/id_map_hardening_tests.rs     | 779 +++++++++++++++
+ .../src/process/id_map_helpers.rs             | 271 +++++
+ crates/sandbox-core/src/process/mod.rs        | 162 ++-
+ .../src/process/trusted_helpers.rs            | 939 ++++++++++++++++++
+ crates/sandbox-core/src/tests.rs              |   6 +-
+ specs/Sandboxing/Local-Sandboxing-on-Linux.md |   4 +-
+ 6 files changed, 2132 insertions(+), 29 deletions(-)
+ create mode 100644 crates/sandbox-core/src/process/id_map_hardening_tests.rs
+ create mode 100644 crates/sandbox-core/src/process/id_map_helpers.rs
+ create mode 100644 crates/sandbox-core/src/process/trusted_helpers.rs
+
+diff --git a/crates/sandbox-core/src/process/id_map_hardening_tests.rs b/crates/sandbox-core/src/process/id_map_hardening_tests.rs
+new file mode 100644
+index 0000000000..301a88c7f1
+--- /dev/null
++++ b/crates/sandbox-core/src/process/id_map_hardening_tests.rs
+@@ -0,0 +1,779 @@
++// Copyright 2026 Schelling Point Labs Inc
++// SPDX-License-Identifier: AGPL-3.0-only
++
++//! Regression tests for the user-namespace ID-map helpers, `newuidmap` and
++//! `newgidmap`, which the launcher ran by bare name (audit #474, #722).
++//!
++//! A launch that creates a user namespace without a map of its own maps it
++//! through these setuid helpers when the caller has subordinate ranges in
++//! `/etc/subuid` and `/etc/subgid` (`Sandbox::new`, `sbx-helper`, `ah agent
++//! fs`). The launcher used to run them by bare name, after the fork, on the
++//! host and outside any sandbox, with its whole environment. So the first
++//! `newuidmap` on the launcher's `PATH` ran as the user: one planted in a
++//! `PATH` directory the agent can fill (`node_modules/.bin`, `~/.local/bin`,
++//! a dev shell's `/nix/store` entry) ran instead of the system's. Now they
++//! are looked for in fixed system directories only, setuid root or with file
++//! capabilities (see `super::id_map_helpers`).
++//!
++//! # How they run
++//!
++//! Each test runs as two processes, like the DNS hardening tests.
++//!
++//! The outer one stands for the user's shell:
++//! - it plants (or not) fakes of both helpers in a directory the agent can
++//!   write, first on `PATH`;
++//! - it writes subordinate-range files;
++//! - it runs the inner one under `unshare --user --map-root-user --mount`,
++//!   with the `PATH` the scenario gives.
++//!
++//! The inner one is the launcher. In its own mount namespace it:
++//! - binds those files over `/etc/subuid` and `/etc/subgid`. A launch then
++//!   maps through the helpers whatever the host's files say;
++//! - hides the host's own `newuidmap` and `newgidmap`: it binds a recording
++//!   script over each, root's and executable but neither setuid nor with file
++//!   capabilities, so a correct launch passes over it. Every host then runs
++//!   the same scenario: NixOS's setuid wrappers, a distribution's `uidmap`
++//!   package, or none at all;
++//! - (optionally) mounts a tmpfs on a root-owned directory on `PATH` and puts
++//!   copies of the helpers there: root-controlled, like a dev shell's
++//!   `/nix/store` entries, which a launch must never run;
++//! - (optionally) mounts a tmpfs on one of the fixed directories (the first
++//!   of [`FIXED_DIR_CANDIDATES`] that holds neither `/bin/sh` nor `true`) and
++//!   puts stand-ins for the system's helpers there, setuid or not. As this
++//!   namespace's root it can set the setuid bit on its own files;
++//! - launches a sandbox with a user namespace and the default ID map: the
++//!   path under test.
++//!
++//! Inside the inner namespace, files of the outer user read as root's. So the
++//! planted directory is group-writable without the sticky bit (mode 0770),
++//! which the root-control rule refuses whatever its owner. On a host it would
++//! be the user's own directory, which the rule refuses for its owner. It sits
++//! in the test's state directory (mode 0700), so no other user can put
++//! anything in either. The outer process runs `unshare`, and the launch runs
++//! `true`, by the absolute path the outer process's own `PATH` gives, never
++//! through the `PATH` it builds.
++//!
++//! Every fake records its run in a marker file: its name, its path, its
++//! arguments, and whether it saw the launcher's environment. Then it exits 1.
++//! The launch falls back to the single-ID map it writes itself and runs to
++//! the end.
++//!
++//! The tests need `unshare` (util-linux), user and mount namespaces,
++//! `/etc/subuid` and `/etc/subgid` to bind over, a root-owned directory to
++//! mount on, and a fixed directory to mount on. A missing requirement is
++//! recorded as a skip (`ci_skip_tracker`) and in the test's log, as
++//! `SKIPPED`.
++
++use std::ffi::OsStr;
++use std::os::unix::fs::PermissionsExt as _;
++use std::path::{Path, PathBuf};
++use std::time::{Duration, Instant};
++
++use super::{ProcessConfig, ProcessManager};
++use crate::NamespaceConfig;
++use crate::tests::TestLog;
++
++/// Set, to the test's name, in the re-executed inner process.
++const INNER_ENV: &str = "AH_SANDBOX_CORE_ID_MAP_HARDENING_INNER";
++/// The outer process's state directory: the subordinate-range files, the
++/// markers the fakes append to, and the inner process's report.
++const STATE_ENV: &str = "AH_SANDBOX_CORE_ID_MAP_HARDENING_STATE";
++/// The root-owned directory on `PATH` the inner process mounts its
++/// root-controlled copies on, then a space and their [`Copies`]. Empty for a
++/// test without them.
++const PATH_COPIES_ENV: &str = "AH_SANDBOX_CORE_ID_MAP_HARDENING_PATH_COPIES";
++/// The fixed directory the inner process mounts its stand-ins on, then a
++/// space and their [`Copies`]. Empty for a test without them.
++const FIXED_ENV: &str = "AH_SANDBOX_CORE_ID_MAP_HARDENING_FIXED";
++/// The outer process's own `PATH`, without the directories the test adds:
++/// where the inner process finds the host's helpers to hide, and `true`.
++const HOST_PATH_ENV: &str = "AH_SANDBOX_CORE_ID_MAP_HARDENING_HOST_PATH";
++/// A variable of the launcher's environment. A helper run with the fixed
++/// environment does not see it.
++const CANARY_ENV: &str = "AH_SANDBOX_CORE_ID_MAP_HARDENING_CANARY";
++/// The canary's value.
++const CANARY: &str = "the-launchers-environment";
++/// The helpers under test.
++const HELPERS: [&str; 2] = ["newuidmap", "newgidmap"];
++/// The subordinate ranges the inner process's `/etc/subuid` and
++/// `/etc/subgid` give its uid and gid (0 in its namespace). The two differ,
++/// to tell which file fed which helper.
++const SUBUID_START: u32 = 100_000;
++/// See [`SUBUID_START`].
++const SUBGID_START: u32 = 200_000;
++/// Root-owned directories the inner process may mount its root-controlled
++/// `PATH` copies on, the first that exists. A directory under `/tmp` would
++/// not do: the rule refuses anything under a world-writable directory.
++const PATH_COPIES_DIR_CANDIDATES: [&str; 4] = ["/mnt", "/srv", "/opt", "/media"];
++/// Fixed directories of the setuid helpers' search the inner process may
++/// mount its stand-ins on: the first that exists, after symbolic links, and
++/// holds neither `/bin/sh` (the fakes' interpreter) nor `true`.
++const FIXED_DIR_CANDIDATES: [&str; 3] = ["/usr/sbin", "/sbin", "/run/wrappers/bin"];
++/// The setuid helpers' fixed directories, spelled out here rather than taken
++/// from the code under test: a refusal names the candidate in one of them.
++const SETUID_DIRS: [&str; 5] = [
++    "/run/wrappers/bin",
++    "/usr/bin",
++    "/usr/sbin",
++    "/bin",
++    "/sbin",
++];
++/// Where a host keeps these helpers: the setuid helpers' fixed directories
++/// and NixOS's system profile. The inner process hides the helpers it finds
++/// there and on the host's `PATH`.
++const HOST_HELPER_DIRS: [&str; 6] = [
++    "/run/wrappers/bin",
++    "/run/current-system/sw/bin",
++    "/usr/sbin",
++    "/usr/bin",
++    "/sbin",
++    "/bin",
++];
++/// How long the inner process may take, launch included.
++const INNER_DEADLINE: Duration = Duration::from_secs(120);
++
++/// The marker file the planted fakes append to.
++const PLANTED_MARKER: &str = "planted-ran";
++/// The marker file the root-controlled `PATH` copies append to.
++const PATH_COPIES_MARKER: &str = "path-copies-ran";
++/// The marker file the fixed-directory stand-ins append to.
++const FIXED_MARKER: &str = "fixed-ran";
++/// The marker file the scripts hiding the host's helpers append to.
++const HOST_MARKER: &str = "host-ran";
++/// The inner process's report of the launch: `Ok(())` or the error.
++const LAUNCH_FILE: &str = "launch";
++/// Why the inner process could not run the scenario, when it could not.
++const NOT_RUN_FILE: &str = "not-run";
++/// The host's helpers the inner process hid, one per line.
++const HIDDEN_FILE: &str = "hidden";
++
++// ---------------------------------------------------------------------------
++// The tests.
++// ---------------------------------------------------------------------------
++
++/// With fakes planted first on `PATH`, and root-controlled setuid copies
++/// next on it (a dev shell's store entries), the launch runs neither: only
++/// the setuid stand-ins in the fixed directory, with the fixed environment.
++#[test]
++fn newuidmap_planted_first_on_path_never_runs() {
++    const NAME: &str = "newuidmap_planted_first_on_path_never_runs";
++    if is_inner(NAME) {
++        run_inner();
++        return;
++    }
++    let scenario = Scenario {
++        planted: true,
++        path_copies: Some(Copies::Setuid),
++        fixed: Some(Copies::Setuid),
++        fixed_first_on_path: false,
++    };
++    let Some(outcome) = run_outer(NAME, scenario) else {
++        return;
++    };
++    outcome.assert_never_ran(PLANTED_MARKER, "planted first on PATH");
++    outcome.assert_never_ran(PATH_COPIES_MARKER, "root-controlled, on PATH");
++    outcome.assert_never_ran(HOST_MARKER, "of the host, hidden");
++    let fixed = outcome.runs(FIXED_MARKER);
++    outcome.assert_fixed_helpers_ran_with_the_mapping(&fixed);
++    for run in &fixed {
++        assert!(
++            run.contains("canary=unset"),
++            "a helper ran with the launcher's environment: {run}"
++        );
++    }
++}
++
++/// Copies without privilege never run, though root controls them: not on
++/// `PATH` (a dev shell's store entries), not in the fixed directories
++/// (NixOS's system profile). They could map nothing, so the launch uses the
++/// single-ID map it writes itself.
++#[test]
++fn newuidmap_unprivileged_helpers_never_run() {
++    const NAME: &str = "newuidmap_unprivileged_helpers_never_run";
++    if is_inner(NAME) {
++        run_inner();
++        return;
++    }
++    let scenario = Scenario {
++        planted: false,
++        path_copies: Some(Copies::Plain),
++        fixed: Some(Copies::Plain),
++        fixed_first_on_path: false,
++    };
++    let Some(outcome) = run_outer(NAME, scenario) else {
++        return;
++    };
++    outcome.assert_never_ran(PATH_COPIES_MARKER, "without privilege, on PATH");
++    outcome.assert_never_ran(FIXED_MARKER, "without privilege, in a fixed directory");
++    outcome.assert_never_ran(HOST_MARKER, "of the host, hidden");
++    let launch = outcome.launch.as_deref().unwrap_or_default();
++    assert!(
++        launch.starts_with("Ok"),
++        "without privileged helpers, the launch uses the single-ID map: {launch}"
++    );
++}
++
++/// The control: setuid stand-ins in the fixed directory run with the
++/// caller's subordinate ranges. With that directory first on `PATH`, this
++/// holds before and after the fix, and shows that the harness sees a helper
++/// run.
++#[test]
++fn newuidmap_control_privileged_helpers_run() {
++    const NAME: &str = "newuidmap_control_privileged_helpers_run";
++    if is_inner(NAME) {
++        run_inner();
++        return;
++    }
++    let scenario = Scenario {
++        planted: false,
++        path_copies: None,
++        fixed: Some(Copies::Setuid),
++        fixed_first_on_path: true,
++    };
++    let Some(outcome) = run_outer(NAME, scenario) else {
++        return;
++    };
++    outcome.assert_fixed_helpers_ran_with_the_mapping(&outcome.runs(FIXED_MARKER));
++}
++
++/// Setuid stand-ins in a fixed directory anyone can write never run: the
++/// launch fails before the sandbox forks, since nothing can map the
++/// subordinate ranges safely, and names them.
++#[test]
++fn newuidmap_where_root_does_not_control_never_runs_and_fails_closed() {
++    const NAME: &str = "newuidmap_where_root_does_not_control_never_runs_and_fails_closed";
++    if is_inner(NAME) {
++        run_inner();
++        return;
++    }
++    let scenario = Scenario {
++        planted: false,
++        path_copies: None,
++        fixed: Some(Copies::SetuidWorldWritable),
++        fixed_first_on_path: true,
++    };
++    let Some(outcome) = run_outer(NAME, scenario) else {
++        return;
++    };
++    outcome.assert_never_ran(FIXED_MARKER, "in a world-writable fixed directory");
++    outcome.assert_never_ran(HOST_MARKER, "of the host, hidden");
++    let launch = outcome.launch.as_deref().unwrap_or_default();
++    assert!(
++        launch.starts_with("Err"),
++        "with only helpers root does not control, the launch must refuse to map the \
++         subordinate ranges: {launch}"
++    );
++    for helper in HELPERS {
++        assert!(
++            outcome
++                .fixed_candidates(helper)
++                .iter()
++                .any(|candidate| launch.contains(&candidate.display().to_string())),
++            "the refusal names the refused {helper}: {launch}"
++        );
++    }
++}
++
++// ---------------------------------------------------------------------------
++// The outer process.
++// ---------------------------------------------------------------------------
++
++/// What a test sets up.
++#[derive(Clone, Copy)]
++struct Scenario {
++    /// Fakes planted first on `PATH`, in a directory the agent can write.
++    planted: bool,
++    /// Root-controlled copies on `PATH`, after the planted ones.
++    path_copies: Option<Copies>,
++    /// Stand-ins in a fixed directory.
++    fixed: Option<Copies>,
++    /// Whether the fixed directory comes first on `PATH`, so that a launch
++    /// that looks the helpers up there reaches the stand-ins too.
++    fixed_first_on_path: bool,
++}
++
++/// How a set of copies of the helpers is made.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum Copies {
++    /// Root's, mode 0755: no privilege.
++    Plain,
++    /// Root's, setuid (mode 04755), in a directory only root writes.
++    Setuid,
++    /// Root's, setuid (mode 04755), in a directory anyone writes.
++    SetuidWorldWritable,
++}
++
++impl Copies {
++    fn token(self) -> &'static str {
++        match self {
++            Copies::Plain => "plain",
++            Copies::Setuid => "setuid",
++            Copies::SetuidWorldWritable => "setuid-world-writable",
++        }
++    }
++
++    fn from_token(token: &str) -> Option<Self> {
++        [Copies::Plain, Copies::Setuid, Copies::SetuidWorldWritable]
++            .into_iter()
++            .find(|copies| copies.token() == token)
++    }
++
++    /// The mode of the files.
++    fn file_mode(self) -> u32 {
++        match self {
++            Copies::Plain => 0o755,
++            Copies::Setuid | Copies::SetuidWorldWritable => 0o4755,
++        }
++    }
++
++    /// The mode of the tmpfs they are on.
++    fn dir_mode(self) -> &'static str {
++        match self {
++            Copies::Plain | Copies::Setuid => "mode=0755",
++            Copies::SetuidWorldWritable => "mode=0777",
++        }
++    }
++}
++
++/// What the inner process and the fakes left behind.
++struct Outcome {
++    /// The state directory's markers, by name.
++    markers: Vec<(&'static str, Option<String>)>,
++    /// The inner process's report of the launch.
++    launch: Option<String>,
++    /// The fixed directory the stand-ins were in, after symbolic links.
++    fixed_dir: Option<PathBuf>,
++}
++
++impl Outcome {
++    /// One line per run of a fake that appends to `marker`.
++    fn runs(&self, marker: &str) -> Vec<String> {
++        self.markers
++            .iter()
++            .find(|(name, _)| *name == marker)
++            .and_then(|(_, ran)| ran.as_deref())
++            .unwrap_or_default()
++            .lines()
++            .map(str::to_string)
++            .collect()
++    }
++
++    fn assert_never_ran(&self, marker: &str, what: &str) {
++        let runs = self.runs(marker);
++        assert!(
++            runs.is_empty(),
++            "the launch ran a newuidmap/newgidmap {what}: {runs:?}"
++        );
++    }
++
++    /// Both stand-ins in the fixed directory ran, each with the subordinate
++    /// range of its own file: `<pid> 0 <start> 1 0 0 1` (namespace id 0 to
++    /// the range's first id, and the caller's id, 0 in the inner namespace,
++    /// to itself).
++    fn assert_fixed_helpers_ran_with_the_mapping(&self, runs: &[String]) {
++        let fixed = self.fixed_dir.as_deref().expect("a fixed directory");
++        for (helper, start) in [("newuidmap", SUBUID_START), ("newgidmap", SUBGID_START)] {
++            let prefix = format!("{helper} path={} ", fixed.join(helper).display());
++            let expected = format!(" 0 {start} 1 0 0 1");
++            assert!(
++                runs.iter().any(|run| run.starts_with(&prefix) && run.ends_with(&expected)),
++                "the fixed directory's {helper} did not run with `<pid>{expected}`: {runs:?}"
++            );
++        }
++    }
++
++    /// The paths a refusal may name for the stand-in `helper`: the fixed
++    /// directories that lead to the one it was in.
++    fn fixed_candidates(&self, helper: &str) -> Vec<PathBuf> {
++        let fixed = self.fixed_dir.as_deref().expect("a fixed directory");
++        SETUID_DIRS
++            .iter()
++            .filter(|dir| std::fs::canonicalize(dir).is_ok_and(|dir| dir == fixed))
++            .map(|dir| Path::new(dir).join(helper))
++            .collect()
++    }
++}
++
++fn is_inner(name: &str) -> bool {
++    std::env::var_os(INNER_ENV).is_some_and(|value| value == name)
++}
++
++/// The `unshare` arguments that give the inner process its own user and
++/// mount namespaces, as their root, up to `--`.
++const UNSHARE_ARGS: [&str; 4] = ["--user", "--map-root-user", "--mount", "--"];
++
++/// Set up `scenario`, run the inner process and collect what it left.
++/// `None` when the test cannot run here, which is recorded as a skip.
++fn run_outer(name: &str, scenario: Scenario) -> Option<Outcome> {
++    let mut log = TestLog::new(name);
++    let skip = |log: &mut TestLog, reason: &str| {
++        log.record(format_args!("SKIPPED: {reason}"));
++        ci_skip_tracker::record_skipped_test(name, reason);
++    };
++    let host_path = std::env::var_os("PATH").unwrap_or_default();
++    let Some(unshare) = find_in_path(&host_path, "unshare").filter(|unshare| can_unshare(unshare))
++    else {
++        skip(
++            &mut log,
++            "`unshare --user --map-root-user --mount` is unavailable (util-linux or user \
++             namespaces)",
++        );
++        return None;
++    };
++    let path_copies_dir = match scenario.path_copies {
++        Some(_) => match PATH_COPIES_DIR_CANDIDATES.iter().find(|dir| Path::new(dir).is_dir()) {
++            Some(dir) => Some(PathBuf::from(dir)),
++            None => {
++                skip(
++                    &mut log,
++                    "no root-owned directory to mount the PATH copies on",
++                );
++                return None;
++            }
++        },
++        None => None,
++    };
++    let fixed_dir = match scenario.fixed {
++        Some(_) => match fixed_stand_in_dir(&host_path) {
++            Some(dir) => Some(dir),
++            None => {
++                skip(
++                    &mut log,
++                    "no fixed directory without /bin/sh and `true` to mount the stand-ins on",
++                );
++                return None;
++            }
++        },
++        None => None,
++    };
++
++    let state = tempfile::tempdir().expect("the state directory");
++    // Private to the test's user. The inner namespace's root is that same
++    // user, so it and the fakes it runs can write here; nobody else can plant
++    // or link anything here.
++    std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o700))
++        .expect("chmod the state directory");
++    for (file, start) in [("subuid", SUBUID_START), ("subgid", SUBGID_START)] {
++        // The caller's id is 0 in the inner namespace; a numeric entry
++        // matches it whatever `$USER` says.
++        std::fs::write(state.path().join(file), format!("0:{start}:65536\n"))
++            .expect("write a subordinate-range file");
++    }
++    let planted = scenario.planted.then(|| plant(state.path()));
++
++    let mut path: Vec<PathBuf> = Vec::new();
++    if scenario.fixed_first_on_path {
++        path.extend(fixed_dir.clone());
++    }
++    path.extend(planted.iter().cloned());
++    path.extend(path_copies_dir.clone());
++    path.extend(std::env::split_paths(&host_path));
++    let path = std::env::join_paths(path).expect("join PATH");
++    log.record(format_args!("PATH: {}", path.to_string_lossy()));
++    log.record(format_args!("fixed directory: {fixed_dir:?}"));
++
++    let setting = |dir: &Option<PathBuf>, copies: Option<Copies>| match (dir, copies) {
++        (Some(dir), Some(copies)) => format!("{} {}", dir.display(), copies.token()),
++        _ => String::new(),
++    };
++    let exe = std::env::current_exe().expect("the test binary");
++    let module = module_path!().split_once("::").map_or(module_path!(), |(_, m)| m);
++    let stdout_path = state.path().join("inner-stdout");
++    let stderr_path = state.path().join("inner-stderr");
++    let mut command = std::process::Command::new(&unshare);
++    command
++        .args(UNSHARE_ARGS)
++        .arg(&exe)
++        .args(["--exact", &format!("{module}::{name}"), "--nocapture"])
++        .args(["--test-threads", "1"])
++        .env(INNER_ENV, name)
++        .env(STATE_ENV, state.path())
++        .env(
++            PATH_COPIES_ENV,
++            setting(&path_copies_dir, scenario.path_copies),
++        )
++        .env(FIXED_ENV, setting(&fixed_dir, scenario.fixed))
++        .env(HOST_PATH_ENV, &host_path)
++        .env(CANARY_ENV, CANARY)
++        .env("PATH", &path)
++        .stdin(std::process::Stdio::null())
++        .stdout(std::fs::File::create(&stdout_path).expect("the inner stdout file"))
++        .stderr(std::fs::File::create(&stderr_path).expect("the inner stderr file"));
++    let status = run_with_deadline(&mut command, INNER_DEADLINE);
++    let read = |file: &str| std::fs::read_to_string(state.path().join(file)).ok();
++    let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
++    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
++    log.record(format_args!("inner status: {status:?}"));
++    log.record(format_args!("inner stdout:\n{stdout}"));
++    log.record(format_args!("inner stderr:\n{stderr}"));
++
++    let outcome = Outcome {
++        markers: [
++            PLANTED_MARKER,
++            PATH_COPIES_MARKER,
++            FIXED_MARKER,
++            HOST_MARKER,
++        ]
++        .into_iter()
++        .map(|marker| (marker, read(marker)))
++        .collect(),
++        launch: read(LAUNCH_FILE),
++        fixed_dir,
++    };
++    for (marker, ran) in &outcome.markers {
++        log.record(format_args!("{marker}: {ran:?}"));
++    }
++    log.record(format_args!("launch: {:?}", outcome.launch));
++    if let Some(hidden) = read(HIDDEN_FILE) {
++        log.record(format_args!("host helpers hidden: {hidden:?}"));
++    }
++    if let Some(not_run) = read(NOT_RUN_FILE) {
++        skip(&mut log, &format!("NOT RUN: {not_run}"));
++        return None;
++    }
++    // Show the decisive lines of the inner run inline; the full output is in
++    // the log, whose path the log prints on failure.
++    let tail = |text: &str| {
++        let lines: Vec<&str> = text.lines().collect();
++        lines[lines.len().saturating_sub(25)..].join("\n")
++    };
++    assert!(
++        status.as_ref().is_ok_and(std::process::ExitStatus::success),
++        "the inner run failed ({status:?}):\n{}\n{}",
++        tail(&stdout),
++        tail(&stderr)
++    );
++    // `--exact` on a renamed test would run nothing and pass.
++    assert!(
++        stdout.contains("1 passed"),
++        "the inner run did not run the test"
++    );
++    assert!(outcome.launch.is_some(), "the inner run did not launch");
++    Some(outcome)
++}
++
++/// Run `command` to its end, or kill it at `deadline`. Its output goes to
++/// the files the caller set.
++fn run_with_deadline(
++    command: &mut std::process::Command,
++    deadline: Duration,
++) -> Result<std::process::ExitStatus, String> {
++    let mut child = command.spawn().map_err(|e| format!("spawn: {e}"))?;
++    let started = Instant::now();
++    loop {
++        match child.try_wait() {
++            Ok(Some(status)) => return Ok(status),
++            Ok(None) if started.elapsed() < deadline => {
++                std::thread::sleep(Duration::from_millis(50));
++            }
++            Ok(None) => {
++                let _ = child.kill();
++                let _ = child.wait();
++                return Err(format!("killed after {deadline:?}"));
++            }
++            Err(e) => return Err(format!("wait: {e}")),
++        }
++    }
++}
++
++/// Whether `unshare` can give this process new user and mount namespaces.
++fn can_unshare(unshare: &Path) -> bool {
++    std::process::Command::new(unshare)
++        .args(UNSHARE_ARGS)
++        .arg("true")
++        .stdin(std::process::Stdio::null())
++        .stdout(std::process::Stdio::null())
++        .stderr(std::process::Stdio::null())
++        .status()
++        .is_ok_and(|status| status.success())
++}
++
++/// The first executable regular file `name` in the absolute entries of
++/// `path`. The tests look programs up in the outer process's own `PATH`
++/// with this, never through the `PATH` they build, whose first entry is the
++/// planted directory.
++fn find_in_path(path: &OsStr, name: &str) -> Option<PathBuf> {
++    std::env::split_paths(path)
++        .filter(|dir| dir.is_absolute())
++        .map(|dir| dir.join(name))
++        .find(|file| {
++            std::fs::metadata(file)
++                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
++        })
++}
++
++/// The first of [`FIXED_DIR_CANDIDATES`] that exists, after symbolic links,
++/// and holds neither `/bin/sh` nor the `true` on `host_path`: mounting over
++/// it hides neither.
++fn fixed_stand_in_dir(host_path: &OsStr) -> Option<PathBuf> {
++    let needed: Vec<PathBuf> = [
++        Some(PathBuf::from("/bin/sh")),
++        find_in_path(host_path, "true"),
++    ]
++    .into_iter()
++    .flatten()
++    .filter_map(|program| std::fs::canonicalize(program).ok())
++    .filter_map(|program| program.parent().map(Path::to_path_buf))
++    .collect();
++    FIXED_DIR_CANDIDATES
++        .iter()
++        .filter_map(|dir| std::fs::canonicalize(dir).ok())
++        .find(|dir| dir.is_dir() && !needed.contains(dir))
++}
++
++/// The host's own `newuidmap` and `newgidmap`: those on `host_path` (the
++/// outer process's `PATH`) and in [`HOST_HELPER_DIRS`], whoever controls
++/// them, each once.
++fn host_helper_files(host_path: &OsStr) -> Vec<PathBuf> {
++    let mut files = Vec::new();
++    let dirs = std::env::split_paths(host_path)
++        .chain(HOST_HELPER_DIRS.iter().map(PathBuf::from))
++        .filter(|dir| dir.is_absolute());
++    for dir in dirs {
++        for helper in HELPERS {
++            let file = dir.join(helper);
++            if std::fs::metadata(&file).is_ok() && !files.contains(&file) {
++                files.push(file);
++            }
++        }
++    }
++    files
++}
++
++/// A fake helper's script: it appends one line to `marker` and fails, so
++/// the launch falls back to the map it writes itself. The marker's path is
++/// in the script, not in the environment, which a helper run with the fixed
++/// environment does not have.
++fn fake_helper_script(name: &str, marker: &Path) -> String {
++    format!(
++        "#!/bin/sh\necho \"{name} path=$0 canary=${{{CANARY_ENV}-unset}} args=$*\" >> '{}'\nexit 1\n",
++        marker.display()
++    )
++}
++
++/// Write fakes of both helpers into `dir`, with `mode`.
++fn write_fakes(dir: &Path, marker: &Path, mode: u32) {
++    for name in HELPERS {
++        let path = dir.join(name);
++        std::fs::write(&path, fake_helper_script(name, marker)).expect("write a fake helper");
++        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
++            .expect("chmod a fake helper");
++    }
++}
++
++/// The planted fakes, in a directory the agent can write: group-writable
++/// without the sticky bit, which the root-control rule refuses whatever its
++/// owner (see the module documentation). It sits in the private `state`
++/// directory, so no other user can put anything in it. Setuid, so that only
++/// where they are keeps them from running.
++fn plant(state: &Path) -> PathBuf {
++    let dir = state.join("planted");
++    std::fs::create_dir(&dir).expect("the planted directory");
++    write_fakes(&dir, &state.join(PLANTED_MARKER), 0o4755);
++    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770))
++        .expect("chmod the planted directory");
++    dir
++}
++
++// ---------------------------------------------------------------------------
++// The inner process: root of a new user and mount namespace.
++// ---------------------------------------------------------------------------
++
++/// A directory and how to fill it, from [`PATH_COPIES_ENV`] or
++/// [`FIXED_ENV`].
++fn setting(var: &str) -> Option<(PathBuf, Copies)> {
++    let value = std::env::var(var).ok().filter(|value| !value.is_empty())?;
++    let (dir, token) = value.rsplit_once(' ')?;
++    Some((PathBuf::from(dir), Copies::from_token(token)?))
++}
++
++/// Prepare the launcher's view (subordinate ranges, the host's helpers
++/// hidden, copies and stand-ins) and launch a sandbox with a user namespace
++/// and the default ID map. Writes the launch's result, or why it could not
++/// run, into the state directory.
++fn run_inner() {
++    let state = PathBuf::from(std::env::var_os(STATE_ENV).expect("the state directory"));
++    let host_path = std::env::var_os(HOST_PATH_ENV).expect("the host's PATH");
++    let not_run = |reason: String| {
++        std::fs::write(state.join(NOT_RUN_FILE), &reason).expect("write the not-run file");
++    };
++    for (file, target) in [("subuid", "/etc/subuid"), ("subgid", "/etc/subgid")] {
++        if !Path::new(target).is_file() {
++            return not_run(format!(
++                "{target} does not exist, so nothing can stand in for it"
++            ));
++        }
++        if let Err(e) = bind(&state.join(file), Path::new(target)) {
++            return not_run(format!("cannot bind a file over {target}: {e}"));
++        }
++    }
++    // The host's own helpers, hidden behind a recording script of root's
++    // without privilege: a correct launch passes over it.
++    let hidden = host_helper_files(&host_path);
++    let hider = state.join("hider");
++    std::fs::create_dir(&hider).expect("the hider directory");
++    write_fakes(&hider, &state.join(HOST_MARKER), 0o755);
++    for file in &hidden {
++        let name = file.file_name().and_then(OsStr::to_str).unwrap_or_default();
++        if let Err(e) = bind(&hider.join(name), file) {
++            return not_run(format!("cannot hide the host's {}: {e}", file.display()));
++        }
++    }
++    let hidden: Vec<String> = hidden.iter().map(|file| file.display().to_string()).collect();
++    std::fs::write(state.join(HIDDEN_FILE), hidden.join("\n")).expect("write the hidden file");
++    let Some(true_program) =
++        find_in_path(&host_path, "true").and_then(|program| program.to_str().map(str::to_string))
++    else {
++        return not_run("no `true` on the host's PATH".to_string());
++    };
++    for (var, marker) in [
++        (PATH_COPIES_ENV, PATH_COPIES_MARKER),
++        (FIXED_ENV, FIXED_MARKER),
++    ] {
++        let Some((dir, copies)) = setting(var) else {
++            continue;
++        };
++        if let Err(e) = mount_tmpfs(&dir, copies.dir_mode()) {
++            return not_run(format!("cannot mount a tmpfs on {}: {e}", dir.display()));
++        }
++        write_fakes(&dir, &state.join(marker), copies.file_mode());
++    }
++
++    // A full-sandbox launch would create Agent Harbor paths in the home;
++    // this one only creates a user namespace, but stays in a scratch home
++    // all the same.
++    let _user_env = crate::scratch_user_env::ScratchUserEnv::new();
++    let result = ProcessManager::with_config(ProcessConfig {
++        command: vec![true_program],
++        ..Default::default()
++    })
++    .with_namespace_config(NamespaceConfig {
++        user_ns: true,
++        ..NamespaceConfig::default()
++    })
++    .exec_as_pid1();
++    std::fs::write(state.join(LAUNCH_FILE), format!("{result:?}")).expect("write the launch file");
++}
++
++/// Bind `source` over `target`, in this process's own mount namespace.
++fn bind(source: &Path, target: &Path) -> nix::Result<()> {
++    nix::mount::mount(
++        Some(source),
++        target,
++        None::<&str>,
++        nix::mount::MsFlags::MS_BIND,
++        None::<&str>,
++    )
++}
++
++/// Mount an empty tmpfs on `dir` with `mode` (`mode=0755`), owned by this
++/// namespace's root.
++fn mount_tmpfs(dir: &Path, mode: &str) -> nix::Result<()> {
++    nix::mount::mount(
++        Some("tmpfs"),
++        dir,
++        Some("tmpfs"),
++        nix::mount::MsFlags::MS_NODEV,
++        Some(mode),
++    )
++}
+diff --git a/crates/sandbox-core/src/process/id_map_helpers.rs b/crates/sandbox-core/src/process/id_map_helpers.rs
+new file mode 100644
+index 0000000000..62acd0b4ab
+--- /dev/null
++++ b/crates/sandbox-core/src/process/id_map_helpers.rs
+@@ -0,0 +1,271 @@
++// Copyright 2026 Schelling Point Labs Inc
++// SPDX-License-Identifier: AGPL-3.0-only
++
++//! `newuidmap` and `newgidmap`: the setuid helpers through which the
++//! launcher maps a sandbox's user namespace onto the caller's subordinate
++//! ranges. They are found and executed by the rule of
++//! [`super::trusted_helpers`].
++//!
++//! # The hazard (audit #474, #722)
++//!
++//! A launch that creates a user namespace without a map of its own
++//! (`Sandbox::new`, `sbx-helper`, `ah agent fs`) maps it through these
++//! helpers when `/etc/subuid` and `/etc/subgid` give the caller a range. The
++//! launcher used to execute them by bare name, after the fork, on the host
++//! and outside any sandbox, with its whole environment. So the first
++//! `newuidmap` on its `PATH` ran as the user. One planted in a `PATH`
++//! directory the agent can fill (`node_modules/.bin`, `~/.local/bin`, a dev
++//! shell's `/nix/store` entry) ran instead of the system's.
++//!
++//! # The rule
++//!
++//! The launcher decides once, before the sandbox forks ([`plan`]):
++//! - With no subordinate range for the caller in either file, it runs no
++//!   helper. The parent writes the single-id identity map itself.
++//! - Otherwise it looks both helpers up in fixed system directories only,
++//!   never on `PATH`, and takes the first copy that root controls all the way
++//!   and that is setuid root or has file capabilities
++//!   ([`HelperSearch::setuid_helpers`]).
++//! - If both are found, the parent executes them by those absolute paths,
++//!   with `argv[0]` set to their name and the fixed environment
++//!   ([`super::trusted_helpers::helper_command`]).
++//! - If either has no such copy, the single-id map is used, as before.
++//!   Debian and Ubuntu ship the helpers (`uidmap`) apart from the ranges
++//!   `adduser` writes, so a range without the helpers is common. A copy
++//!   without privilege could map nothing, so it counts as none.
++//! - If either exists in a fixed directory only where something other than
++//!   root controls it, the launch fails before the fork and names it.
++//!   Nothing safe can map the ranges, and a planted helper deserves a
++//!   refusal the user sees.
++//!
++//! See <https://man7.org/linux/man-pages/man1/newuidmap.1.html> and
++//! <https://man7.org/linux/man-pages/man5/subuid.5.html>.
++
++use std::path::PathBuf;
++
++use tracing::debug;
++
++use super::SubordinateRange;
++use super::trusted_helpers::{Found, HelperSearch, display_paths, resolved_command};
++use crate::Result;
++use crate::error::Error;
++
++/// The helper that writes `/proc/<pid>/uid_map` (shadow-utils).
++const NEWUIDMAP: &str = "newuidmap";
++/// The helper that writes `/proc/<pid>/gid_map` (shadow-utils).
++const NEWGIDMAP: &str = "newgidmap";
++
++/// The caller's subordinate ranges and the helpers that map them, resolved
++/// before the fork.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) struct IdMapHelpers {
++    /// The caller's subordinate uid range (`/etc/subuid`).
++    pub(crate) subuid: SubordinateRange,
++    /// The caller's subordinate gid range (`/etc/subgid`).
++    pub(crate) subgid: SubordinateRange,
++    /// `newuidmap`'s absolute, symbolic-link free path.
++    newuidmap: PathBuf,
++    /// `newgidmap`'s absolute, symbolic-link free path.
++    newgidmap: PathBuf,
++}
++
++impl IdMapHelpers {
++    /// A command that executes the resolved `newuidmap` by its absolute path,
++    /// with the fixed environment (see [`resolved_command`]).
++    pub(crate) fn newuidmap(&self) -> Result<std::process::Command> {
++        resolved_command(Some(&self.newuidmap), NEWUIDMAP)
++    }
++
++    /// A command that executes the resolved `newgidmap` by its absolute path,
++    /// with the fixed environment (see [`resolved_command`]).
++    pub(crate) fn newgidmap(&self) -> Result<std::process::Command> {
++        resolved_command(Some(&self.newgidmap), NEWGIDMAP)
++    }
++}
++
++/// Decide, before the sandbox forks, how the parent maps the sandbox's user
++/// namespace when the launch names no map of its own (see the module
++/// documentation). `Some` maps the ranges through the resolved helpers;
++/// `None` writes the single-id identity map.
++///
++/// `subuid` and `subgid` are the caller's ranges, `None` when it has none.
++/// In a launch, `search` is [`HelperSearch::setuid_helpers`].
++///
++/// # Errors
++///
++/// When the caller has both ranges and a helper exists in the searched
++/// directories only where something other than root controls it. The error
++/// names every refused candidate.
++pub(crate) fn plan(
++    subuid: Option<SubordinateRange>,
++    subgid: Option<SubordinateRange>,
++    search: &HelperSearch,
++) -> Result<Option<IdMapHelpers>> {
++    let (Some(subuid), Some(subgid)) = (subuid, subgid) else {
++        debug!(
++            "No subordinate uid and gid ranges for the caller: single-id map, no \
++             newuidmap/newgidmap"
++        );
++        return Ok(None);
++    };
++    let mut refused = Vec::new();
++    let mut find = |name: &str| match search.find(name) {
++        Found::Helper(path) => Some(path),
++        Found::Absent => None,
++        Found::Refused(candidates) => {
++            refused.extend(candidates);
++            None
++        }
++    };
++    let (newuidmap, newgidmap) = (find(NEWUIDMAP), find(NEWGIDMAP));
++    if !refused.is_empty() {
++        return Err(Error::Execution(format!(
++            "cannot map the sandbox's user namespace onto your subordinate ranges \
++             (/etc/subuid, /etc/subgid): newuidmap/newgidmap exist only where something \
++             other than root controls them, or not as executable files ({}). Refusing to \
++             run them (audit #474, #722): they would run as you, on the host, outside the \
++             sandbox. They are looked for setuid root or with file capabilities, in {} \
++             only, never on PATH",
++            display_paths(&refused),
++            search.dirs()
++        )));
++    }
++    let (Some(newuidmap), Some(newgidmap)) = (newuidmap, newgidmap) else {
++        debug!(
++            "newuidmap/newgidmap are not installed setuid root or with file capabilities \
++             (looked in {}): single-id map",
++            search.dirs()
++        );
++        return Ok(None);
++    };
++    debug!(
++        ?newuidmap,
++        ?newgidmap,
++        "Resolved newuidmap/newgidmap in fixed, root-controlled directories"
++    );
++    Ok(Some(IdMapHelpers {
++        subuid,
++        subgid,
++        newuidmap,
++        newgidmap,
++    }))
++}
++
++#[cfg(test)]
++mod tests {
++    use std::ffi::OsStr;
++
++    use super::*;
++    use crate::process::trusted_helpers::HELPER_PATH;
++    use crate::process::trusted_helpers::tests::Tree;
++
++    fn range(start: u32) -> Option<SubordinateRange> {
++        Some(SubordinateRange {
++            start,
++            count: 65536,
++        })
++    }
++
++    /// Copies of both helpers, made with `file_mode`, in the tree's
++    /// directory `rel`, made with `dir_mode`.
++    fn install(tree: &Tree, rel: &str, dir_mode: u32, file_mode: u32) -> PathBuf {
++        let dir = tree.dir(rel, dir_mode);
++        for name in [NEWUIDMAP, NEWGIDMAP] {
++            tree.file(&format!("{rel}/{name}"), file_mode);
++        }
++        dir
++    }
++
++    /// Copies without privilege (NixOS's system profile, `/nix/store`) are
++    /// passed over for the setuid ones later in the list. Their commands run
++    /// them by absolute path with the fixed environment.
++    #[test]
++    fn newuidmap_plan_takes_the_privileged_root_controlled_helpers() {
++        let tree = Tree::new();
++        let profile = install(&tree, "profile/bin", 0o755, 0o755);
++        let wrappers = install(&tree, "wrappers/bin", 0o755, 0o4755);
++        let helpers = plan(
++            range(100_000),
++            range(200_000),
++            &tree.setuid_search(&[&profile, &wrappers]),
++        )
++        .expect("resolved")
++        .expect("both helpers");
++        assert_eq!(helpers.subuid, range(100_000).unwrap());
++        assert_eq!(helpers.subgid, range(200_000).unwrap());
++        for (command, name) in [
++            (helpers.newuidmap().unwrap(), NEWUIDMAP),
++            (helpers.newgidmap().unwrap(), NEWGIDMAP),
++        ] {
++            assert_eq!(command.get_program(), wrappers.join(name));
++            let envs: Vec<_> = command.get_envs().collect();
++            assert!(
++                envs.contains(&(OsStr::new("PATH"), Some(OsStr::new(HELPER_PATH)))),
++                "{envs:?}"
++            );
++            assert!(
++                envs.contains(&(OsStr::new("LC_ALL"), Some(OsStr::new("C")))),
++                "{envs:?}"
++            );
++        }
++    }
++
++    /// Helpers found only in a directory the agent can write fail the
++    /// launch, naming them, even setuid. So does one usable helper whose
++    /// partner exists only there.
++    #[test]
++    fn newuidmap_plan_refuses_helpers_where_root_does_not_control() {
++        let tree = Tree::new();
++        let planted = install(&tree, "agent-bin", 0o777, 0o4755);
++        let message = plan(range(1), range(1), &tree.setuid_search(&[&planted]))
++            .expect_err("refused")
++            .to_string();
++        for name in [NEWUIDMAP, NEWGIDMAP] {
++            assert!(
++                message.contains(&planted.join(name).display().to_string()),
++                "{message}"
++            );
++        }
++        assert!(message.contains("never on PATH"), "{message}");
++        let system = tree.dir("bin", 0o755);
++        tree.file(&format!("bin/{NEWUIDMAP}"), 0o4755);
++        let message = plan(
++            range(1),
++            range(1),
++            &tree.setuid_search(&[&planted, &system]),
++        )
++        .expect_err("refused")
++        .to_string();
++        assert!(
++            message.contains(&planted.join(NEWGIDMAP).display().to_string()),
++            "{message}"
++        );
++    }
++
++    /// No helper installed, or none with privilege: the single-id map, as
++    /// before. Only one of the two usable: the same, so the other is never
++    /// run alone.
++    #[test]
++    fn newuidmap_plan_falls_back_without_privileged_helpers() {
++        let tree = Tree::new();
++        let system = tree.dir("bin", 0o755);
++        let search = tree.setuid_search(&[&system]);
++        assert_eq!(plan(range(1), range(1), &search).unwrap(), None);
++        install(&tree, "bin", 0o755, 0o755);
++        assert_eq!(plan(range(1), range(1), &search).unwrap(), None);
++        tree.file(&format!("bin/{NEWUIDMAP}"), 0o4755);
++        assert_eq!(plan(range(1), range(1), &search).unwrap(), None);
++    }
++
++    /// Without both subordinate ranges no helper runs, so none is looked up,
++    /// and planted ones do not fail the launch.
++    #[test]
++    fn newuidmap_plan_needs_both_subordinate_ranges() {
++        let tree = Tree::new();
++        let planted = install(&tree, "agent-bin", 0o777, 0o4755);
++        let search = tree.setuid_search(&[&planted]);
++        assert_eq!(plan(None, range(1), &search).unwrap(), None);
++        assert_eq!(plan(range(1), None, &search).unwrap(), None);
++        assert_eq!(plan(None, None, &search).unwrap(), None);
++    }
++}
+diff --git a/crates/sandbox-core/src/process/mod.rs b/crates/sandbox-core/src/process/mod.rs
+index 2810b6e3b2..798cb41e2e 100644
+--- a/crates/sandbox-core/src/process/mod.rs
++++ b/crates/sandbox-core/src/process/mod.rs
+@@ -66,6 +66,14 @@ pub use nested_cgroup::NestedCgroupPlacement;
+ /// Hosts-only name resolution for offline sandboxes: a synthesized
+ /// `/etc/hosts` is the only name source the guest has.
+ pub mod hosts_only;
++/// Regression tests for `newuidmap`/`newgidmap`, which the launcher ran by
++/// bare name on its `PATH` (audit #474, #722).
++#[cfg(test)]
++mod id_map_hardening_tests;
++/// `newuidmap` and `newgidmap`, resolved before the fork in fixed,
++/// root-controlled directories and executed by absolute path with a fixed
++/// environment.
++mod id_map_helpers;
+ /// Writable directories pinned by descriptor at validation and mounted only
+ /// after their identity is verified in the sandbox (no swap window).
+ mod pinned;
+@@ -76,6 +84,11 @@ mod setup_helper;
+ mod setup_log;
+ /// Captured, asynchronously supervised execution: [`SandboxedChild`].
+ mod supervised;
++/// Host helpers the launcher runs outside the sandbox (`newuidmap`,
++/// `newgidmap`, `slirp4netns`): found in fixed, root-controlled directories
++/// only, never on `PATH`, and executed by absolute path with a fixed
++/// environment.
++mod trusted_helpers;
+ /// Trusted workload lifecycle observation before namespace teardown.
+ pub mod workload_observation;
+ 
+@@ -267,7 +280,7 @@ pub(crate) struct LaunchedSandbox {
+ ///
+ /// Format in those files: `username:start:count` or `uid:start:count`
+ /// Example: `alice:100000:65536` means user "alice" can use UIDs 100000-165535
+-#[derive(Debug, Clone)]
++#[derive(Debug, Clone, PartialEq, Eq)]
+ struct SubordinateRange {
+     /// Starting UID/GID in the subordinate range
+     start: u32,
+@@ -2007,6 +2020,46 @@ impl ProcessManager {
+             has_net_ns && self.config.allow_internet,
+             std::env::var_os("PATH").as_deref(),
+         )?;
++        // slirp4netns runs in the parent after the fork, on the host and
++        // outside the sandbox (as root, for a root launch). Resolved here,
++        // once, in fixed root-controlled directories and never on `PATH`,
++        // where the agent could have planted its own (#722). Without such a
++        // copy the launch fails here, closed (see [`trusted_helpers`]).
++        let slirp4netns = if has_net_ns && self.config.allow_internet {
++            Some(
++                trusted_helpers::HelperSearch::system_helpers()
++                    .require("sandbox internet access", "slirp4netns")?,
++            )
++        } else {
++            None
++        };
++
++        // Capture the caller's identity before forking (needed for the
++        // mappings in the parent and, inside the user namespace where
++        // getuid() reports the inside-ns id, for the children).
++        let host = HostIdentity::current();
++        let (uid, gid) = (host.uid, host.gid);
++        // A user namespace without a map of its own is mapped onto the
++        // caller's subordinate ranges through newuidmap/newgidmap, which the
++        // parent runs after the fork, on the host and outside the sandbox
++        // (audit #474, #722). Decided here, once: both helpers are looked up
++        // in fixed root-controlled directories only, setuid root or with file
++        // capabilities, and later executed by absolute path with a fixed
++        // environment, never looked up by name on a `PATH` the agent could
++        // have planted them on. A launch whose helpers exist there only where
++        // something else controls them fails here, closed
++        // (see [`id_map_helpers`]).
++        let id_map = match self.namespace_config.as_ref() {
++            Some(ns) if ns.user_ns && ns.uid_map.is_none() && ns.gid_map.is_none() => {
++                let username = host.user.as_deref().unwrap_or("nobody");
++                id_map_helpers::plan(
++                    parse_subordinate_ids("/etc/subuid", username, uid),
++                    parse_subordinate_ids("/etc/subgid", username, gid),
++                    &trusted_helpers::HelperSearch::setuid_helpers(),
++                )?
++            }
++            _ => None,
++        };
+ 
+         // Create pipes for parent-child synchronization
+         // child_to_parent: child signals when unshare() is complete
+@@ -2020,11 +2073,6 @@ impl ProcessManager {
+         let (parent_to_child_read, parent_to_child_write) = pipe2(OFlag::O_CLOEXEC)
+             .map_err(|e| Error::Execution(format!("Failed to create parent->child pipe: {}", e)))?;
+ 
+-        // Capture the caller's identity before forking (needed for the
+-        // mappings in the parent and, inside the user namespace where
+-        // getuid() reports the inside-ns id, for the children).
+-        let host = HostIdentity::current();
+-        let (uid, gid) = (host.uid, host.gid);
+         // Our own PID, for the parent-death race check in the first child.
+         let supervisor_pid = nix::unistd::getpid();
+         // The supervisor's working directory, by path, for a launch that
+@@ -2228,7 +2276,7 @@ impl ProcessManager {
+                             ns_config,
+                             uid,
+                             gid,
+-                            host.user.as_deref(),
++                            id_map.as_ref(),
+                         ) {
+                             Ok(has_uid_1) => has_uid_1,
+                             Err(e) => {
+@@ -2291,7 +2339,12 @@ impl ProcessManager {
+                 let mut slirp_child = None;
+                 if let Some((net_fd, user_fd)) = ns_fds {
+                     if net_fd >= 0 && user_fd >= 0 {
+-                        match self.spawn_slirp4netns_with_fd(child, net_fd, user_fd) {
++                        match self.spawn_slirp4netns_with_fd(
++                            slirp4netns.as_deref(),
++                            child,
++                            net_fd,
++                            user_fd,
++                        ) {
+                             Ok(mut proc) => {
+                                 info!(
+                                     "slirp4netns spawned for internet access (PID {})",
+@@ -2388,18 +2441,21 @@ impl ProcessManager {
+     ///
+     /// Returns `true` if 2+ UIDs were mapped (enabling privilege dropping to UID 1),
+     /// or `false` if only a single UID was mapped (privilege dropping not possible).
++    ///
++    /// `id_map` is the launcher's decision from before the fork (see
++    /// [`id_map_helpers::plan`]): the caller's subordinate ranges and the
++    /// `newuidmap`/`newgidmap` resolved in fixed, root-controlled
++    /// directories, or `None` for the single-UID identity map. This runs no
++    /// program it did not resolve there, and none by name.
+     fn write_child_mappings(
+         &self,
+         child_pid: Pid,
+         config: &NamespaceConfig,
+         parent_uid: u32,
+         parent_gid: u32,
+-        username: Option<&str>,
++        id_map: Option<&id_map_helpers::IdMapHelpers>,
+     ) -> Result<bool> {
+         let proc_path = format!("/proc/{}", child_pid);
+-        // Captured before forking: reading the environment here would hold
+-        // std's environment lock while sibling launches fork (see ChildEnv).
+-        let username = username.unwrap_or("nobody");
+ 
+         // Check if user-provided custom mappings are configured
+         if config.uid_map.is_some() || config.gid_map.is_some() {
+@@ -2444,10 +2500,15 @@ impl ProcessManager {
+         // works correctly because the UID matches entries in /etc/passwd.
+         //
+         // See: https://man7.org/linux/man-pages/man1/newuidmap.1.html
+-        let subuid_range = parse_subordinate_ids("/etc/subuid", username, parent_uid);
+-        let subgid_range = parse_subordinate_ids("/etc/subgid", username, parent_gid);
+-
+-        if let (Some(subuid), Some(subgid)) = (&subuid_range, &subgid_range) {
++        //
++        // The ranges and the helpers were resolved before the fork
++        // (`id_map_helpers::plan`). The helpers run here, on the host and
++        // outside the sandbox, so only by the absolute paths resolved in
++        // fixed root-controlled directories, with a fixed environment: never
++        // by name on the launcher's `PATH`, where the agent could have
++        // planted its own (audit #474, #722).
++        if let Some(helpers) = id_map {
++            let (subuid, subgid) = (&helpers.subuid, &helpers.subgid);
+             // We have subordinate ranges. Try newuidmap/newgidmap for devcontainer-like mapping:
+             // - namespace UID 0 → subordinate UID (for root operations)
+             // - namespace UID <parent_uid> → host UID <parent_uid> (real user identity)
+@@ -2460,7 +2521,8 @@ impl ProcessManager {
+             // We need two mappings:
+             // - 0 → subuid.start (1 UID) for root operations
+             // - parent_uid → parent_uid (1 UID) for real user identity
+-            let newuidmap_result = StdCommand::new("newuidmap")
++            let newuidmap_result = helpers
++                .newuidmap()?
+                 .arg(child_pid.to_string())
+                 .arg("0")
+                 .arg(subuid.start.to_string())
+@@ -2470,7 +2532,8 @@ impl ProcessManager {
+                 .arg("1")
+                 .reliable_output();
+ 
+-            let newgidmap_result = StdCommand::new("newgidmap")
++            let newgidmap_result = helpers
++                .newgidmap()?
+                 .arg(child_pid.to_string())
+                 .arg("0")
+                 .arg(subgid.start.to_string())
+@@ -2519,9 +2582,9 @@ impl ProcessManager {
+             }
+         } else {
+             debug!(
+-                "No subordinate UID/GID ranges found in /etc/subuid or /etc/subgid for user '{}' (uid {}). \
+-                 Using single-UID mapping.",
+-                username, parent_uid
++                "No subordinate UID/GID ranges, or no newuidmap/newgidmap, for uid {} (decided \
++                 before the fork). Using single-UID mapping.",
++                parent_uid
+             );
+         }
+ 
+@@ -2533,8 +2596,8 @@ impl ProcessManager {
+         // the caller as root while retaining the kernel's user-namespace
+         // isolation. Privilege dropping is unnecessary with this mapping.
+         debug!(
+-            "UID mapping preparation: username={} parent_uid={} (single UID mapping, privilege drop disabled)",
+-            username, parent_uid
++            "UID mapping preparation: parent_uid={} (single UID mapping, privilege drop disabled)",
++            parent_uid
+         );
+ 
+         // For direct writes, we must deny setgroups first (required since Linux 3.19)
+@@ -4440,8 +4503,14 @@ impl ProcessManager {
+     /// - Provide NAT-style internet access through the host
+     ///
+     /// Returns the spawned child process so the caller can manage its lifecycle.
++    ///
++    /// `slirp4netns` is the path resolved before the fork in fixed,
++    /// root-controlled directories (#722). It runs by that absolute path with
++    /// a fixed environment, never by name on the launcher's `PATH`; with none
++    /// resolved, nothing runs and this fails.
+     fn spawn_slirp4netns_with_fd(
+         &self,
++        slirp4netns: Option<&std::path::Path>,
+         target_pid: Pid,
+         netns_fd: std::os::unix::io::RawFd,
+         userns_fd: std::os::unix::io::RawFd,
+@@ -4493,7 +4562,7 @@ impl ProcessManager {
+ 
+         debug!("Starting slirp4netns with args: {:?}", args);
+ 
+-        let mut command = StdCommand::new("slirp4netns");
++        let mut command = trusted_helpers::resolved_command(slirp4netns, "slirp4netns")?;
+         command
+             .args(args)
+             .stdin(Stdio::null())
+@@ -5263,6 +5332,51 @@ mod network_preflight_tests {
+ /// Decision Q93 of `specs/Remote-LLM-Proxy.md`: an address admitted for one
+ /// service is narrowed to that service's ports, per address, in a chain of
+ /// its own that admits nothing else.
++/// slirp4netns runs by the path resolved before the fork (#722).
++#[cfg(test)]
++mod slirp4netns_launch_tests {
++    use super::*;
++    use std::os::unix::fs::PermissionsExt as _;
++
++    /// The parent spawns slirp4netns by the absolute path resolved before
++    /// the fork, with the fixed environment, never by name on `PATH`; with
++    /// nothing resolved it runs nothing.
++    #[test]
++    fn slirp4netns_runs_by_its_resolved_path() {
++        let dir = tempfile::tempdir().expect("tempdir");
++        let record = dir.path().join("record");
++        let stand_in = dir.path().join("slirp4netns-stand-in");
++        std::fs::write(
++            &stand_in,
++            format!(
++                "#!/bin/sh\necho \"ran=$0 path=$PATH args=$*\" > '{}'\n",
++                record.display()
++            ),
++        )
++        .unwrap();
++        std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
++        let manager = ProcessManager::new();
++        let null = std::fs::File::open("/dev/null").unwrap();
++        let fd = null.as_raw_fd();
++        assert!(manager.spawn_slirp4netns_with_fd(None, Pid::this(), fd, fd).is_err());
++        assert!(!record.exists());
++        let mut child = manager
++            .spawn_slirp4netns_with_fd(Some(&stand_in), Pid::this(), fd, fd)
++            .expect("spawn the resolved slirp4netns");
++        assert!(child.wait().expect("wait").success());
++        let line = std::fs::read_to_string(&record).expect("the resolved slirp4netns ran");
++        assert!(
++            line.starts_with(&format!("ran={} ", stand_in.display())),
++            "{line}"
++        );
++        assert!(
++            line.contains(&format!("path={} ", trusted_helpers::HELPER_PATH)),
++            "{line}"
++        );
++        assert!(line.contains("--disable-host-loopback"), "{line}");
++    }
++}
++
+ #[cfg(test)]
+ mod egress_port_restriction_tests {
+     use super::build_egress_port_restriction_nft_ruleset;
+diff --git a/crates/sandbox-core/src/process/trusted_helpers.rs b/crates/sandbox-core/src/process/trusted_helpers.rs
+new file mode 100644
+index 0000000000..3547ee3306
+--- /dev/null
++++ b/crates/sandbox-core/src/process/trusted_helpers.rs
+@@ -0,0 +1,939 @@
++// Copyright 2026 Schelling Point Labs Inc
++// SPDX-License-Identifier: AGPL-3.0-only
++
++//! Host programs the launcher runs outside the sandbox (`newuidmap`,
++//! `newgidmap`, `slirp4netns`), found only in fixed, root-controlled system
++//! directories and executed by absolute path with a fixed environment.
++//!
++//! # The hazard (audit #474, #722)
++//!
++//! The launcher used to execute these by bare name, on the host and outside
++//! any sandbox, with its whole environment: `execvp` took the first match on
++//! its `PATH`, which then ran as the user (as root, for a root launch). A
++//! `PATH` commonly lists directories that the sandboxed agent, or anyone who
++//! can get a directory onto it, can fill: `~/.local/bin`, a project's
++//! `node_modules/.bin` or `.envrc` directory, a dev shell's `/nix/store`
++//! entries (any user with nix-daemon access can put content in the store).
++//!
++//! # The rule
++//!
++//! - **Fixed directories only.** The launcher's `PATH` is never searched.
++//!   `newuidmap` and `newgidmap` are looked for in [`SETUID_HELPER_DIRS`]
++//!   (NixOS's setuid wrappers, then the standard system directories), other
++//!   helpers in [`SYSTEM_HELPER_DIRS`] (NixOS's system profile, then the
++//!   same).
++//! - **Root-controlled.** A candidate counts only when every entry on the way
++//!   to it is controlled by root ([`RootControl`]): each directory, each
++//!   symbolic link, and the file itself. Root must own the entry, and nobody
++//!   else may write it; a directory may be group-writable only with the
++//!   sticky bit. A candidate that fails is refused: the launch that needs it
++//!   fails before the sandbox forks, naming it.
++//! - **Privileged, for the setuid helpers.** `newuidmap` and `newgidmap` work
++//!   only setuid root or with file capabilities (Fedora). A copy with neither,
++//!   such as NixOS's system-profile one or any in `/nix/store` (the store
++//!   holds neither), can never map anything, so it is never run
++//!   ([`Privilege`]).
++//!
++//! The walk ([`RootControl`], [`entry_is_root_controlled`]) is the
++//! DNS-hardening unit's (f0c999b21e), moved here unchanged so that both units
++//! share one copy.
++//!
++//! Every helper is executed by its resolved, symbolic-link free path, with
++//! `argv[0]` set to its name and an environment of [`HELPER_PATH`] and
++//! `LC_ALL=C` only ([`helper_command`]): nothing from the launcher's
++//! environment (`LD_PRELOAD`, `LD_LIBRARY_PATH`, ...) changes what it loads.
++//!
++//! See <https://man7.org/linux/man-pages/man7/path_resolution.7.html>,
++//! <https://man7.org/linux/man-pages/man1/newuidmap.1.html> and
++//! <https://man7.org/linux/man-pages/man7/capabilities.7.html> ("File
++//! capabilities").
++
++use std::collections::VecDeque;
++use std::ffi::OsString;
++use std::os::unix::fs::MetadataExt as _;
++use std::os::unix::process::CommandExt as _;
++use std::path::{Component, Path, PathBuf};
++
++use tracing::debug;
++
++/// Where `newuidmap` and `newgidmap` are looked for, in this order: NixOS's
++/// setuid wrappers (its system profile's copies carry no privilege), then the
++/// standard system directories. `/usr/local` is left out: Debian makes it
++/// `root:staff 2775`, which the rule refuses anyway.
++pub(crate) const SETUID_HELPER_DIRS: [&str; 5] = [
++    "/run/wrappers/bin",
++    "/usr/bin",
++    "/usr/sbin",
++    "/bin",
++    "/sbin",
++];
++
++/// Where the other host helpers (`slirp4netns`) are looked for, in this
++/// order: the NixOS system profile, then the standard system directories.
++pub(crate) const SYSTEM_HELPER_DIRS: [&str; 5] = [
++    "/run/current-system/sw/bin",
++    "/usr/sbin",
++    "/usr/bin",
++    "/sbin",
++    "/bin",
++];
++
++/// The whole `PATH` a helper runs with: the system directories only. None of
++/// the helpers executes another program, so this is a safe default and not a
++/// search path that matters.
++pub(crate) const HELPER_PATH: &str = "/run/current-system/sw/bin:/usr/sbin:/usr/bin:/sbin:/bin";
++
++/// The most symbolic links one lookup follows, as the kernel's own limit for
++/// one path resolution (`path_resolution(7)`).
++const MAX_SYMLINK_HOPS: usize = 40;
++
++/// The extended attribute that holds a file's capabilities
++/// (`capabilities(7)`, "File capabilities"), NUL-terminated for the syscall.
++const CAPABILITY_XATTR: &[u8] = b"security.capability\0";
++
++/// A command for the helper at the absolute `path`, with `argv[0]` set to
++/// `name` and an environment of [`HELPER_PATH`] and `LC_ALL=C` only.
++///
++/// A path that is not absolute would be looked up again on a search path
++/// (std looks a bare name up on the `PATH` the command is given). It runs
++/// nothing here and returns `None`.
++pub(crate) fn helper_command(path: &Path, name: &str) -> Option<std::process::Command> {
++    if !path.is_absolute() {
++        return None;
++    }
++    let mut command = std::process::Command::new(path);
++    command.arg0(name).env_clear().env("PATH", HELPER_PATH).env("LC_ALL", "C");
++    Some(command)
++}
++
++/// A command for the helper `name` resolved before the fork at `resolved`
++/// (see [`helper_command`]).
++///
++/// # Errors
++///
++/// When nothing was resolved, or `resolved` is not absolute: the helper is
++/// then never run, and in particular never by name on a `PATH`.
++pub(crate) fn resolved_command(
++    resolved: Option<&Path>,
++    name: &str,
++) -> crate::Result<std::process::Command> {
++    let path = resolved.ok_or_else(|| {
++        crate::error::Error::Execution(format!(
++            "{name} was not resolved before the fork; refusing to run it by name \
++             (audit #474, #722)"
++        ))
++    })?;
++    helper_command(path, name).ok_or_else(|| {
++        crate::error::Error::Execution(format!(
++            "refusing to run {name} from {}: not an absolute path",
++            path.display()
++        ))
++    })
++}
++
++/// `paths`, for a message.
++pub(crate) fn display_paths(paths: &[PathBuf]) -> String {
++    paths
++        .iter()
++        .map(|path| path.display().to_string())
++        .collect::<Vec<_>>()
++        .join(", ")
++}
++
++/// Whether a helper must carry privilege to be run.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum Privilege {
++    /// Any root-controlled executable will do (`slirp4netns`).
++    NotRequired,
++    /// Setuid root, or file capabilities (`newuidmap`, `newgidmap`). One with
++    /// neither is skipped, as if absent: it is safe not to run, and could do
++    /// nothing if run.
++    SetuidRootOrCapabilities,
++}
++
++/// Whether the file at the symbolic-link free `path` carries privilege:
++/// setuid with `root_uid` as its owner, or file capabilities. The kernel
++/// decides at exec whether either takes effect (a setuid file whose owner
++/// this user namespace does not map, which reads as the overflow UID, does
++/// not); a file with neither never runs privileged.
++fn is_privileged(path: &Path, root_uid: u32) -> bool {
++    const SETUID: u32 = 0o4000;
++    let Ok(meta) = std::fs::symlink_metadata(path) else {
++        return false;
++    };
++    (meta.uid() == root_uid && meta.mode() & SETUID != 0) || has_file_capabilities(path)
++}
++
++/// Whether the file at `path` carries a `security.capability` attribute,
++/// which only a process with `CAP_SETFCAP` can set.
++fn has_file_capabilities(path: &Path) -> bool {
++    use std::os::unix::ffi::OsStrExt as _;
++    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
++        return false;
++    };
++    // SAFETY: both strings are NUL-terminated and outlive the call; a null
++    // buffer of size 0 asks only for the attribute's size, and writes nothing.
++    let size = unsafe {
++        nix::libc::lgetxattr(
++            c_path.as_ptr(),
++            CAPABILITY_XATTR.as_ptr().cast(),
++            std::ptr::null_mut(),
++            0,
++        )
++    };
++    size > 0
++}
++
++/// What a [`HelperSearch`] found for one helper.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) enum Found {
++    /// The first candidate that qualifies: its symbolic-link free path.
++    Helper(PathBuf),
++    /// No candidate qualifies, and none was refused: the helper is not
++    /// installed, or only without the privilege it needs.
++    Absent,
++    /// No candidate qualifies, and these exist but were refused: something
++    /// other than root controls the way to them, or they are not executable
++    /// regular files. They are never run, and the launch that needs the
++    /// helper fails, naming them.
++    Refused(Vec<PathBuf>),
++}
++
++/// Where and how one kind of host helper is looked for: fixed directories
++/// only, never the launcher's `PATH`.
++#[derive(Debug, Clone)]
++pub(crate) struct HelperSearch {
++    /// Searched in this order.
++    dirs: Vec<PathBuf>,
++    /// The rule every entry on the way to a candidate must pass.
++    control: RootControl,
++    /// Whether a candidate must carry privilege.
++    privilege: Privilege,
++    /// The owner a setuid candidate must have: root, but for tests.
++    root_uid: u32,
++}
++
++impl HelperSearch {
++    /// The search for `newuidmap` and `newgidmap`: [`SETUID_HELPER_DIRS`],
++    /// root-controlled, setuid root or with file capabilities.
++    pub(crate) fn setuid_helpers() -> Self {
++        Self {
++            dirs: SETUID_HELPER_DIRS.iter().map(PathBuf::from).collect(),
++            control: RootControl::of_this_process(),
++            privilege: Privilege::SetuidRootOrCapabilities,
++            root_uid: 0,
++        }
++    }
++
++    /// The search for the other host helpers (`slirp4netns`):
++    /// [`SYSTEM_HELPER_DIRS`], root-controlled.
++    pub(crate) fn system_helpers() -> Self {
++        Self {
++            dirs: SYSTEM_HELPER_DIRS.iter().map(PathBuf::from).collect(),
++            control: RootControl::of_this_process(),
++            privilege: Privilege::NotRequired,
++            root_uid: 0,
++        }
++    }
++
++    /// For tests: search `dirs` under `control`, with `root_uid` as the owner
++    /// a setuid candidate must have.
++    #[cfg(test)]
++    pub(crate) fn only(
++        dirs: &[&Path],
++        control: RootControl,
++        privilege: Privilege,
++        root_uid: u32,
++    ) -> Self {
++        Self {
++            dirs: dirs.iter().map(|dir| dir.to_path_buf()).collect(),
++            control,
++            privilege,
++            root_uid,
++        }
++    }
++
++    /// The directories searched, in order, for messages.
++    pub(crate) fn dirs(&self) -> String {
++        display_paths(&self.dirs)
++    }
++
++    /// The helper `name`, without which `purpose` cannot be honoured.
++    ///
++    /// # Errors
++    ///
++    /// When no candidate qualifies ([`Self::find`]). The error names the
++    /// refused candidates, or says the helper is not installed in the
++    /// searched directories, which are the only ones searched.
++    pub(crate) fn require(&self, purpose: &str, name: &str) -> crate::Result<PathBuf> {
++        let privileged = match self.privilege {
++            Privilege::NotRequired => "",
++            Privilege::SetuidRootOrCapabilities => " setuid root or with file capabilities",
++        };
++        match self.find(name) {
++            Found::Helper(path) => Ok(path),
++            Found::Absent => Err(crate::error::Error::Execution(format!(
++                "{purpose} needs {name}, which is not installed{privileged} in {} (the only \
++                 directories searched, never PATH: audit #722); refusing to run the command \
++                 without it",
++                self.dirs()
++            ))),
++            Found::Refused(candidates) => Err(crate::error::Error::Execution(format!(
++                "{purpose} needs {name}, which exists only where something other than root \
++                 controls it, or not as an executable file ({}). Refusing to run it (audit \
++                 #722): it would run on the host, outside the sandbox. It is looked for{privileged} \
++                 in {} only, never on PATH",
++                display_paths(&candidates),
++                self.dirs()
++            ))),
++        }
++    }
++
++    /// Look `name` up in the fixed directories, in order. The first
++    /// candidate whose whole path root controls (and, for the setuid helpers,
++    /// that carries privilege) is the helper. Candidates on a path something
++    /// else controls are refused, and named if nothing qualifies.
++    pub(crate) fn find(&self, name: &str) -> Found {
++        let mut refused = Vec::new();
++        for dir in &self.dirs {
++            let candidate = dir.join(name);
++            if std::fs::symlink_metadata(&candidate).is_err() {
++                continue;
++            }
++            match self.control.resolve_executable(&candidate) {
++                None => {
++                    if !refused.contains(&candidate) {
++                        refused.push(candidate);
++                    }
++                }
++                Some(path)
++                    if self.privilege == Privilege::SetuidRootOrCapabilities
++                        && !is_privileged(&path, self.root_uid) =>
++                {
++                    debug!(
++                        ?path,
++                        "{name} is neither setuid root nor has file capabilities: never run"
++                    );
++                }
++                Some(path) => return Found::Helper(path),
++            }
++        }
++        if refused.is_empty() {
++            Found::Absent
++        } else {
++            Found::Refused(refused)
++        }
++    }
++}
++
++/// What a directory entry is, for [`entry_is_root_controlled`].
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum EntryKind {
++    Directory,
++    Symlink,
++    File,
++    /// A device, socket or FIFO: never part of a helper's path.
++    Other,
++}
++
++impl EntryKind {
++    fn of(file_type: std::fs::FileType) -> Self {
++        if file_type.is_dir() {
++            Self::Directory
++        } else if file_type.is_symlink() {
++            Self::Symlink
++        } else if file_type.is_file() {
++            Self::File
++        } else {
++            Self::Other
++        }
++    }
++}
++
++/// Whether an entry owned by `uid` with `mode` is controlled by one of
++/// `owners`, so that nobody else can replace it or what it leads to:
++///
++/// - the owner must be one of `owners`;
++/// - a symbolic link's own mode means nothing; the directory holding it is
++///   checked as its own entry;
++/// - a file must not be writable by its group or others;
++/// - a directory must not be writable by others. It may be writable by its
++///   group only with the sticky bit set, which stops the group from renaming
++///   or removing an entry it does not own (`/nix/store` is `root:nixbld
++///   1775`). A world-writable sticky directory such as `/tmp` is refused: the
++///   sandbox gives the workload its own `/tmp`, so a path through it names
++///   something else, controlled by the workload, inside the sandbox.
++pub(crate) fn entry_is_root_controlled(
++    uid: u32,
++    mode: u32,
++    kind: EntryKind,
++    owners: &[u32],
++) -> bool {
++    const GROUP_WRITE: u32 = 0o020;
++    const OTHER_WRITE: u32 = 0o002;
++    const STICKY: u32 = 0o1000;
++    if !owners.contains(&uid) {
++        return false;
++    }
++    match kind {
++        EntryKind::Symlink => true,
++        EntryKind::File => mode & (GROUP_WRITE | OTHER_WRITE) == 0,
++        EntryKind::Directory => {
++            mode & OTHER_WRITE == 0 && (mode & GROUP_WRITE == 0 || mode & STICKY != 0)
++        }
++        EntryKind::Other => false,
++    }
++}
++
++/// Decides whether the entries on the way to a helper are controlled by root
++/// (see [`entry_is_root_controlled`]).
++#[derive(Debug, Clone)]
++pub(crate) struct RootControl {
++    /// The UIDs that may own such an entry: root, plus the overflow UID when
++    /// this process runs in a user namespace other than the initial one
++    /// (see [`RootControl::of_this_process`]).
++    owners: Vec<u32>,
++    /// For tests: this directory and its ancestors count as controlled
++    /// without a check. `None` checks every entry, `/` included.
++    vetted: Option<PathBuf>,
++}
++
++impl RootControl {
++    /// The rule for this process. Root (UID 0) always qualifies.
++    ///
++    /// In a user namespace other than the initial one, a file whose owner the
++    /// namespace does not map reads as owned by the overflow UID. Root's files
++    /// read that way inside an Agent Harbor sandbox, where a nested `ah
++    /// sandbox` (an opt-in) resolves its own helpers. So the overflow UID
++    /// qualifies there too. It is safe to trust: a process can only create
++    /// files as an ID its namespace maps, so nothing in the namespace can
++    /// create a file owned by the overflow UID. In the initial namespace the
++    /// overflow UID is a real account (`nobody`), whose files can be on an
++    /// NFS export, so it does not qualify there.
++    pub(crate) fn of_this_process() -> Self {
++        let mut owners = vec![0];
++        if !in_initial_user_namespace() {
++            if let Some(overflow) = overflow_uid().filter(|uid| *uid != 0) {
++                owners.push(overflow);
++            }
++        }
++        Self {
++            owners,
++            vetted: None,
++        }
++    }
++
++    /// For tests: entries owned by one of `owners` qualify, and `vetted` and
++    /// its ancestors are taken as controlled without a check. This lets a
++    /// test build its own trusted tree in a temporary directory, under a
++    /// world-writable `/tmp` and as an unprivileged user.
++    #[cfg(test)]
++    pub(crate) fn for_tests(owners: Vec<u32>, vetted: &Path) -> Self {
++        Self {
++            owners,
++            vetted: Some(vetted.to_path_buf()),
++        }
++    }
++
++    /// Whether the entry at `path`, with `meta` (from `lstat`), is
++    /// controlled.
++    fn controls(&self, path: &Path, meta: &std::fs::Metadata) -> bool {
++        if self.vetted.as_deref().is_some_and(|vetted| vetted.starts_with(path)) {
++            return true;
++        }
++        entry_is_root_controlled(
++            meta.uid(),
++            meta.mode(),
++            EntryKind::of(meta.file_type()),
++            &self.owners,
++        )
++    }
++
++    /// Follow the absolute `path` one entry at a time, like the kernel would
++    /// when executing it, and return the symbolic-link free path of the
++    /// executable it names. Return `None` if any entry on the way is not
++    /// controlled (see [`Self::controls`]), if an entry is missing, or if the
++    /// path does not end at a regular file with an execute bit.
++    ///
++    /// A symbolic link is checked as an entry (owner) and then followed. An
++    /// absolute target restarts the walk at `/`. A relative target continues
++    /// from the link's directory. `..` steps back one entry, which is sound
++    /// because the path walked so far contains no link.
++    pub(crate) fn resolve_executable(&self, path: &Path) -> Option<PathBuf> {
++        if !path.is_absolute() {
++            return None;
++        }
++        let root = Path::new("/");
++        if !self.controls(root, &std::fs::symlink_metadata(root).ok()?) {
++            return None;
++        }
++        let mut walked = PathBuf::from("/");
++        let mut pending = steps(path);
++        let mut hops = 0;
++        while let Some(step) = pending.pop_front() {
++            let name = match step {
++                Step::Parent => {
++                    walked.pop();
++                    continue;
++                }
++                Step::Name(name) => name,
++            };
++            let next = walked.join(&name);
++            let meta = std::fs::symlink_metadata(&next).ok()?;
++            if !self.controls(&next, &meta) {
++                return None;
++            }
++            if meta.file_type().is_symlink() {
++                hops += 1;
++                if hops > MAX_SYMLINK_HOPS {
++                    return None;
++                }
++                let target = std::fs::read_link(&next).ok()?;
++                if target.is_absolute() {
++                    walked = PathBuf::from("/");
++                }
++                let mut rest = steps(&target);
++                rest.extend(pending);
++                pending = rest;
++            } else {
++                // Anything further on must be inside a directory.
++                if !pending.is_empty() && !meta.is_dir() {
++                    return None;
++                }
++                walked = next;
++            }
++        }
++        let meta = std::fs::symlink_metadata(&walked).ok()?;
++        (meta.is_file() && meta.mode() & 0o111 != 0).then_some(walked)
++    }
++}
++
++/// One step of a path walk.
++#[derive(Debug)]
++enum Step {
++    Name(OsString),
++    Parent,
++}
++
++/// The steps of `path`, without its root and `.` entries.
++fn steps(path: &Path) -> VecDeque<Step> {
++    path.components()
++        .filter_map(|component| match component {
++            Component::Normal(name) => Some(Step::Name(name.to_os_string())),
++            Component::ParentDir => Some(Step::Parent),
++            Component::RootDir | Component::CurDir | Component::Prefix(_) => None,
++        })
++        .collect()
++}
++
++/// Whether this process is in the initial user namespace, which maps every
++/// ID onto itself (`/proc/self/uid_map` is the single line `0 0
++/// 4294967295`). If the map is unreadable, the answer is yes, so the overflow
++/// UID is not trusted.
++fn in_initial_user_namespace() -> bool {
++    std::fs::read_to_string("/proc/self/uid_map")
++        .map(|map| map.split_whitespace().eq(["0", "0", "4294967295"]))
++        .unwrap_or(true)
++}
++
++/// The UID that files with an owner unmapped in this user namespace read as
++/// (`/proc/sys/kernel/overflowuid`, 65534 by default).
++fn overflow_uid() -> Option<u32> {
++    std::fs::read_to_string("/proc/sys/kernel/overflowuid")
++        .ok()?
++        .trim()
++        .parse()
++        .ok()
++}
++
++#[cfg(test)]
++pub(crate) mod tests {
++    use super::*;
++    use std::os::unix::fs::{PermissionsExt as _, symlink};
++
++    /// A temporary tree that tests treat as root-controlled down to its own
++    /// directory, with entries owned by the user running the test. Shared
++    /// with the tests of `id_map_helpers`.
++    pub(crate) struct Tree {
++        pub(crate) dir: tempfile::TempDir,
++        pub(crate) control: RootControl,
++    }
++
++    impl Tree {
++        pub(crate) fn new() -> Self {
++            let dir = tempfile::tempdir().expect("tempdir");
++            let control = RootControl::for_tests(vec![nix::unistd::geteuid().as_raw()], dir.path());
++            Self { dir, control }
++        }
++
++        /// A directory at `rel` with `mode`; the directories above it in the
++        /// tree get `0o755` whatever the umask.
++        pub(crate) fn dir(&self, rel: &str, mode: u32) -> PathBuf {
++            let path = self.dir.path().join(rel);
++            std::fs::create_dir_all(&path).expect("mkdir");
++            for parent in path.ancestors().skip(1) {
++                if parent == self.dir.path() {
++                    break;
++                }
++                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755))
++                    .expect("chmod");
++            }
++            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
++            path
++        }
++
++        /// An executable file at `rel` with `mode`.
++        pub(crate) fn file(&self, rel: &str, mode: u32) -> PathBuf {
++            let path = self.dir.path().join(rel);
++            std::fs::write(&path, "#!/bin/sh\nexit 0\n").expect("write");
++            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
++            path
++        }
++
++        /// A search of `dirs` with no privilege required.
++        pub(crate) fn search(&self, dirs: &[&Path]) -> HelperSearch {
++            HelperSearch::only(dirs, self.control.clone(), Privilege::NotRequired, 0)
++        }
++
++        /// A search of `dirs` for setuid helpers, where the user running the
++        /// test stands for root.
++        pub(crate) fn setuid_search(&self, dirs: &[&Path]) -> HelperSearch {
++            HelperSearch::only(
++                dirs,
++                self.control.clone(),
++                Privilege::SetuidRootOrCapabilities,
++                nix::unistd::geteuid().as_raw(),
++            )
++        }
++    }
++
++    /// The ownership and mode rule, entry kind by entry kind.
++    #[test]
++    fn only_entries_root_controls_qualify() {
++        use EntryKind::*;
++        let root = [0];
++        // Owner: root qualifies, anyone else does not, whatever the mode.
++        assert!(entry_is_root_controlled(0, 0o755, Directory, &root));
++        assert!(!entry_is_root_controlled(1000, 0o755, Directory, &root));
++        assert!(!entry_is_root_controlled(1000, 0o755, File, &root));
++        assert!(!entry_is_root_controlled(1000, 0o777, Symlink, &root));
++        // Files: no group or other write.
++        assert!(entry_is_root_controlled(0, 0o555, File, &root));
++        assert!(entry_is_root_controlled(0, 0o4755, File, &root));
++        assert!(!entry_is_root_controlled(0, 0o775, File, &root));
++        assert!(!entry_is_root_controlled(0, 0o757, File, &root));
++        // Directories: group write only with the sticky bit (/nix/store),
++        // other write never (/tmp).
++        assert!(entry_is_root_controlled(0, 0o1775, Directory, &root));
++        assert!(!entry_is_root_controlled(0, 0o775, Directory, &root));
++        assert!(!entry_is_root_controlled(0, 0o1777, Directory, &root));
++        assert!(!entry_is_root_controlled(0, 0o757, Directory, &root));
++        // A link's own mode is meaningless.
++        assert!(entry_is_root_controlled(0, 0o777, Symlink, &root));
++        // Devices, sockets, FIFOs never.
++        assert!(!entry_is_root_controlled(0, 0o644, Other, &root));
++        // A second trusted owner (the overflow UID in a user namespace).
++        assert!(entry_is_root_controlled(65534, 0o555, File, &[0, 65534]));
++    }
++
++    /// A candidate in a directory something other than root can write is
++    /// refused, never run. A refused candidate earlier in the list does not
++    /// stop a controlled one later.
++    #[test]
++    fn a_helper_where_root_does_not_control_is_refused() {
++        let tree = Tree::new();
++        let writable = tree.dir("agent-bin", 0o777);
++        let planted = tree.file("agent-bin/slirp4netns", 0o755);
++        let system = tree.dir("sbin", 0o755);
++        assert_eq!(
++            tree.search(&[&writable, &system]).find("slirp4netns"),
++            Found::Refused(vec![planted.clone()])
++        );
++        let real = tree.file("sbin/slirp4netns", 0o755);
++        assert_eq!(
++            tree.search(&[&writable, &system]).find("slirp4netns"),
++            Found::Helper(real)
++        );
++        // Group write without the sticky bit is as bad as world write.
++        std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o775)).unwrap();
++        assert_eq!(
++            tree.search(&[&writable]).find("slirp4netns"),
++            Found::Refused(vec![planted])
++        );
++    }
++
++    /// A file itself writable by others is refused.
++    #[test]
++    fn a_helper_others_can_write_is_refused() {
++        let tree = Tree::new();
++        let dir = tree.dir("bin", 0o755);
++        let writable = tree.file("bin/slirp4netns", 0o777);
++        assert_eq!(
++            tree.search(&[&dir]).find("slirp4netns"),
++            Found::Refused(vec![writable])
++        );
++    }
++
++    /// A link the agent can replace is refused even when it points at a
++    /// controlled program: trust comes from the directory entries on the way,
++    /// not from the target's owner (the multi-user Nix store lets anyone add
++    /// root-owned files).
++    #[test]
++    fn a_link_in_an_agent_writable_directory_is_refused() {
++        let tree = Tree::new();
++        let store = tree.dir("store/pkg/bin", 0o755);
++        let real = tree.file("store/pkg/bin/slirp4netns", 0o755);
++        let planted = tree.dir("agent-bin", 0o777);
++        symlink(&real, planted.join("slirp4netns")).unwrap();
++        assert!(matches!(
++            tree.search(&[&planted]).find("slirp4netns"),
++            Found::Refused(_)
++        ));
++        // The same program found through controlled entries is used.
++        assert_eq!(
++            tree.search(&[&planted, &store]).find("slirp4netns"),
++            Found::Helper(real)
++        );
++    }
++
++    /// Controlled links are followed to the program they lead to, which is
++    /// what the launcher executes (the NixOS profile links into the store).
++    #[test]
++    fn controlled_links_resolve_to_the_program() {
++        let tree = Tree::new();
++        tree.dir("store/slirp/bin", 0o755);
++        let real = tree.file("store/slirp/bin/slirp4netns", 0o555);
++        let profile = tree.dir("profile/bin", 0o755);
++        // A relative link with `..`, then an absolute one, as a NixOS
++        // profile chains them into the store.
++        symlink(real.as_path(), tree.dir.path().join("store/slirp-link")).unwrap();
++        symlink("../../store/slirp-link", profile.join("slirp4netns")).unwrap();
++        let Found::Helper(found) = tree.search(&[&profile]).find("slirp4netns") else {
++            panic!("the controlled link chain is followed");
++        };
++        assert_eq!(found, real);
++        assert!(!found.components().any(|c| c == Component::ParentDir));
++    }
++
++    /// Not executable, not a regular file, or a link loop: never a helper.
++    #[test]
++    fn only_executable_regular_files_qualify() {
++        let tree = Tree::new();
++        let dir = tree.dir("bin", 0o755);
++        tree.file("bin/nft", 0o644);
++        tree.dir("bin/ip", 0o755);
++        symlink("slirp4netns", dir.join("slirp4netns")).unwrap();
++        let search = tree.search(&[&dir]);
++        for name in ["nft", "ip", "slirp4netns"] {
++            assert!(matches!(search.find(name), Found::Refused(_)), "{name}");
++        }
++        assert_eq!(search.find("absent"), Found::Absent);
++    }
++
++    /// Outside a test tree, the rule judges every entry from `/`: a directory
++    /// owned by another user is refused even though everything above it is
++    /// root's. Needs root to give the directory away.
++    #[test]
++    fn a_directory_another_user_owns_is_refused() {
++        if !nix::unistd::geteuid().is_root() {
++            ci_skip_tracker::skip_void!("needs root to chown a directory to another user");
++        }
++        let tree = Tree::new();
++        let dir = tree.dir("bin", 0o755);
++        tree.file("bin/nft", 0o755);
++        let root_only = RootControl::for_tests(vec![0], tree.dir.path());
++        assert!(root_only.resolve_executable(&dir.join("nft")).is_some());
++        std::os::unix::fs::chown(&dir, Some(4242), Some(4242)).expect("chown");
++        assert!(root_only.resolve_executable(&dir.join("nft")).is_none());
++    }
++
++    /// The production rule refuses anything under a world-writable `/tmp`.
++    #[test]
++    fn nothing_under_a_world_writable_tmp_qualifies() {
++        let dir = tempfile::tempdir().expect("tempdir");
++        let bin = dir.path().join("nft");
++        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
++        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
++        let world_writable_ancestor = bin.ancestors().any(|dir| {
++            std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && m.mode() & 0o002 != 0)
++        });
++        if !world_writable_ancestor {
++            ci_skip_tracker::skip_void!(
++                "the temporary directory is not under a world-writable one"
++            );
++        }
++        assert!(RootControl::of_this_process().resolve_executable(&bin).is_none());
++    }
++
++    /// The command runs the absolute path with `argv[0]` the helper's name
++    /// and nothing of the launcher's environment.
++    #[test]
++    fn a_helper_runs_with_a_fixed_environment_and_its_own_name() {
++        use ah_process_output::ReliableOutput as _;
++        let output = helper_command(Path::new("/bin/sh"), "slirp4netns")
++            .expect("an absolute path")
++            .args(["-c", "echo \"argv0=$0\"; env"])
++            .reliable_output()
++            .expect("run /bin/sh");
++        assert!(output.status.success());
++        let stdout = String::from_utf8_lossy(&output.stdout);
++        assert!(stdout.contains("argv0=slirp4netns\n"), "{stdout}");
++        assert!(
++            stdout.contains(&format!("PATH={HELPER_PATH}\n")),
++            "{stdout}"
++        );
++        assert!(stdout.contains("LC_ALL=C\n"), "{stdout}");
++        // The shell may add PWD, SHLVL and `_` itself; nothing else may appear.
++        for line in stdout.lines().skip(1) {
++            let key = line.split('=').next().unwrap_or_default();
++            assert!(
++                ["PATH", "LC_ALL", "PWD", "SHLVL", "_", "OLDPWD"].contains(&key),
++                "unexpected variable in a helper's environment: {line}"
++            );
++        }
++        assert!(helper_command(Path::new("slirp4netns"), "slirp4netns").is_none());
++    }
++
++    /// A required helper resolves to its path, or fails naming what was
++    /// refused, or saying it is not installed where the search looks.
++    #[test]
++    fn slirp4netns_is_required_from_the_fixed_directories() {
++        let tree = Tree::new();
++        let system = tree.dir("sbin", 0o755);
++        let search = tree.search(&[&system]);
++        let absent = search.require("sandbox internet access", "slirp4netns").unwrap_err();
++        let absent = absent.to_string();
++        assert!(absent.contains("not installed in"), "{absent}");
++        assert!(absent.contains(&system.display().to_string()), "{absent}");
++        assert!(absent.contains("never PATH"), "{absent}");
++        let writable = tree.dir("agent-bin", 0o777);
++        let planted = tree.file("agent-bin/slirp4netns", 0o755);
++        let refused = tree
++            .search(&[&writable, &system])
++            .require("sandbox internet access", "slirp4netns")
++            .unwrap_err()
++            .to_string();
++        assert!(
++            refused.contains(&planted.display().to_string()),
++            "{refused}"
++        );
++        assert!(refused.contains("never on PATH"), "{refused}");
++        let real = tree.file("sbin/slirp4netns", 0o755);
++        assert_eq!(
++            tree.search(&[&writable, &system])
++                .require("sandbox internet access", "slirp4netns")
++                .unwrap(),
++            real
++        );
++    }
++
++    /// Nothing resolved, or a relative path: nothing runs. Otherwise the
++    /// command runs the resolved path, with the fixed environment.
++    #[test]
++    fn slirp4netns_never_runs_unresolved() {
++        assert!(resolved_command(None, "slirp4netns").is_err());
++        assert!(resolved_command(Some(Path::new("slirp4netns")), "slirp4netns").is_err());
++        let command = resolved_command(Some(Path::new("/usr/bin/slirp4netns")), "slirp4netns")
++            .expect("an absolute path");
++        assert_eq!(command.get_program(), "/usr/bin/slirp4netns");
++        assert!(
++            command
++                .get_envs()
++                .any(|(key, value)| key == "PATH"
++                    && value == Some(std::ffi::OsStr::new(HELPER_PATH)))
++        );
++    }
++
++    /// The production searches: fixed directories only (no `PATH` reaches
++    /// them), judged by this process's root-control rule. The setuid
++    /// helpers' search starts at NixOS's setuid wrappers and never looks in
++    /// its system profile, whose copies carry no privilege.
++    #[test]
++    fn newuidmap_searches_fixed_directories_only() {
++        let setuid = HelperSearch::setuid_helpers();
++        let system = HelperSearch::system_helpers();
++        let fixed = |dirs: &[&str]| dirs.iter().map(PathBuf::from).collect::<Vec<_>>();
++        assert_eq!(setuid.dirs, fixed(&SETUID_HELPER_DIRS));
++        assert_eq!(system.dirs, fixed(&SYSTEM_HELPER_DIRS));
++        assert_eq!(setuid.dirs[0], PathBuf::from("/run/wrappers/bin"));
++        assert!(!setuid.dirs.contains(&PathBuf::from("/run/current-system/sw/bin")));
++        assert_eq!(setuid.privilege, Privilege::SetuidRootOrCapabilities);
++        assert_eq!(system.privilege, Privilege::NotRequired);
++        let this_process = RootControl::of_this_process();
++        for search in [&setuid, &system] {
++            assert_eq!(search.root_uid, 0);
++            assert_eq!(search.control.owners, this_process.owners);
++            assert_eq!(search.control.vetted, None);
++        }
++    }
++
++    /// A setuid helper counts only setuid with root as its owner. A copy
++    /// without privilege (NixOS's system profile, any `/nix/store` one) is
++    /// skipped as if absent, and a privileged one later in the list is used.
++    #[test]
++    fn newuidmap_needs_setuid_root_or_file_capabilities() {
++        let tree = Tree::new();
++        let profile = tree.dir("profile/bin", 0o755);
++        let plain = tree.file("profile/bin/newuidmap", 0o755);
++        assert_eq!(
++            tree.setuid_search(&[&profile]).find("newuidmap"),
++            Found::Absent
++        );
++        assert_eq!(
++            tree.search(&[&profile]).find("newuidmap"),
++            Found::Helper(plain.clone())
++        );
++        let wrappers = tree.dir("wrappers/bin", 0o755);
++        let setuid = tree.file("wrappers/bin/newuidmap", 0o4755);
++        assert_eq!(
++            tree.setuid_search(&[&profile, &wrappers]).find("newuidmap"),
++            Found::Helper(setuid.clone())
++        );
++        // Setuid, but owned by someone other than root: no privilege.
++        let other_root = HelperSearch::only(
++            &[&wrappers],
++            tree.control.clone(),
++            Privilege::SetuidRootOrCapabilities,
++            nix::unistd::geteuid().as_raw().wrapping_add(1),
++        );
++        assert_eq!(other_root.find("newuidmap"), Found::Absent);
++        assert!(!has_file_capabilities(&plain));
++    }
++
++    /// File capabilities count as privilege (Fedora's `newuidmap` carries
++    /// `cap_setuid`). Needs root to set them.
++    #[test]
++    fn newuidmap_with_file_capabilities_counts() {
++        if !nix::unistd::geteuid().is_root() {
++            ci_skip_tracker::skip_void!("needs root (CAP_SETFCAP) to set file capabilities");
++        }
++        let tree = Tree::new();
++        let dir = tree.dir("bin", 0o755);
++        let file = tree.file("bin/newuidmap", 0o755);
++        // `vfs_cap_data` revision 2, effective, permitted `cap_setuid` (7).
++        let value: Vec<u8> = [0x0200_0001_u32, 1 << 7, 0, 0, 0]
++            .iter()
++            .flat_map(|word| word.to_le_bytes())
++            .collect();
++        use std::os::unix::ffi::OsStrExt as _;
++        let c_path = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
++        // SAFETY: NUL-terminated strings and a buffer of `value.len()` bytes.
++        let set = unsafe {
++            nix::libc::lsetxattr(
++                c_path.as_ptr(),
++                CAPABILITY_XATTR.as_ptr().cast(),
++                value.as_ptr().cast(),
++                value.len(),
++                0,
++            )
++        };
++        if set != 0 {
++            ci_skip_tracker::skip_void!("this filesystem does not take file capabilities");
++        }
++        assert!(has_file_capabilities(&file));
++        assert_eq!(
++            tree.setuid_search(&[&dir]).find("newuidmap"),
++            Found::Helper(file)
++        );
++    }
++}
+diff --git a/crates/sandbox-core/src/tests.rs b/crates/sandbox-core/src/tests.rs
+index 81c0c8253e..d879ab7ade 100644
+--- a/crates/sandbox-core/src/tests.rs
++++ b/crates/sandbox-core/src/tests.rs
+@@ -32,13 +32,13 @@ use crate::scratch_user_env::ScratchUserEnv;
+ 
+ /// A test's own log under `target/test-logs/sandbox-core/`, as `AGENTS.md`
+ /// "Test writing guidelines" requires. Its path is printed only on failure.
+-struct TestLog {
++pub(crate) struct TestLog {
+     file: std::fs::File,
+     path: std::path::PathBuf,
+ }
+ 
+ impl TestLog {
+-    fn new(name: &str) -> Self {
++    pub(crate) fn new(name: &str) -> Self {
+         let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+             .join("../../target/test-logs/sandbox-core");
+         std::fs::create_dir_all(&directory).expect("create the test-log directory");
+@@ -54,7 +54,7 @@ impl TestLog {
+         log
+     }
+ 
+-    fn record(&mut self, message: impl std::fmt::Display) {
++    pub(crate) fn record(&mut self, message: impl std::fmt::Display) {
+         use std::io::Write as _;
+         writeln!(self.file, "{message}").expect("write the test log");
+     }
+diff --git a/specs/Sandboxing/Local-Sandboxing-on-Linux.md b/specs/Sandboxing/Local-Sandboxing-on-Linux.md
+index d1a7a70b15..158f4642dc 100644
+--- a/specs/Sandboxing/Local-Sandboxing-on-Linux.md
++++ b/specs/Sandboxing/Local-Sandboxing-on-Linux.md
+@@ -459,7 +459,7 @@ fails with `EROFS`, and passes after.
+ 
+ - **Default:** loopback only; **no egress** and **no inbound**.
+ 
+-- **Opt‑in egress:** provide NAT via **slirp4netns** (no‑sudo) or veth/bridge (privileged setup); still no inbound by default.
++- **Opt‑in egress:** provide NAT via **slirp4netns** (no‑sudo) or veth/bridge (privileged setup); still no inbound by default. slirp4netns runs on the host, outside the sandbox (as root, for a root launch), so the launcher resolves it before forking the same way, in `/run/current-system/sw/bin`, `/usr/sbin`, `/usr/bin`, `/sbin` and `/bin` only and never from `PATH` (#722), and runs it by that absolute path with the same fixed environment; a launch that asks for internet access without such a copy fails closed.
+ 
+ - **Egress is not the host's loopback.** slirp4netns forwards its host address (`10.0.2.2`) to the host's `127.0.0.1` unless told otherwise, and local services there — the Agent Harbor REST server among them, which serves every session of the user without authentication — are not the sandbox's to reach. slirp4netns therefore always runs with `--disable-host-loopback`. The one exception is explicit and narrow: a launch may name host loopback TCP ports (`Sandbox::with_host_loopback_ports`); slirp4netns then keeps the host loopback, and an nftables rule in the sandbox's network namespace drops every packet to `10.0.2.2` but those to the named ports (failing the launch closed if it cannot be installed). `ah agent start` names exactly the port of the agent's own LLM endpoint when that endpoint is `10.0.2.2` (a local LLM proxy on the host), resolved as for the egress allowlist. When the sandbox's egress is restricted (the deny-by-default allowlist chain, EX8 or EX8b), that chain admits `10.0.2.2` whole whenever ports are named, because every `output` base chain judges a packet and the narrowing rule alone cannot let it past the allowlist's `policy drop`; the narrowing rule still drops every other port of the address. Before this (found by Department SaaS Connectors M7d), a named port was unreachable from every restricted sandbox. _(Agent-proposed amendment from Department SaaS Connectors M7d; approved 2026-11-21 by operator, relayed by fm-mgr.)_ The only other ports a launch names this way are those of the session's necessary services (next item: its capture routes' upstreams and the daemon's token-only session listener), the SDS10 endpoint brokers, the capture wrapper's limit-ingest listener and the session's connector egress broker ([Department-SaaS-Connectors.md](../Department-SaaS-Connectors.md) § "Delivered by M2, and what is not", item 2).
+ - **Necessary services.** A session's upstream LLM and the Agent Harbor REST server are necessary services of the session: every sandboxed session can reach them, and the sandbox arranges it itself, with no per-launch opt-in. Each is reachable as exactly that service, never by opening the host's loopback in general:
+@@ -533,7 +533,7 @@ fails with `EROFS`, and passes after.
+ 
+ - **Capabilities:** drop to minimal or empty set for workloads after setup; clear ambient.
+ 
+-- **Devcontainer‑style user identity**: Prefer `newuidmap/newgidmap` with `/etc/subuid` + `/etc/subgid` to map namespace UID 0 → subordinate UID while mapping the **real UID/GID → themselves**. After mount setup, drop from UID 0 to the real UID/GID so `id -u`, `getpwuid(getuid())`, and tools that validate identity all see the host user. If subordinate ranges are unavailable or helper binaries are missing, fall back to single‑UID mapping (process may appear as UID 0 inside but maps to the unprivileged host user).
++- **Devcontainer‑style user identity**: Prefer `newuidmap/newgidmap` with `/etc/subuid` + `/etc/subgid` to map namespace UID 0 → subordinate UID while mapping the **real UID/GID → themselves**. After mount setup, drop from UID 0 to the real UID/GID so `id -u`, `getpwuid(getuid())`, and tools that validate identity all see the host user. If subordinate ranges are unavailable or helper binaries are missing, fall back to single‑UID mapping (process may appear as UID 0 inside but maps to the unprivileged host user). The helpers run on the host, outside the sandbox, so sandbox-core never runs them by bare name or from `PATH` (audit #474, #722). The launcher resolves both once, before the sandbox forks, in fixed directories only: `/run/wrappers/bin` (NixOS's setuid wrappers), `/usr/bin`, `/usr/sbin`, `/bin`, `/sbin`. A copy counts only when every directory entry on the way to it is root's and writable by nobody else (a directory may be group-writable only with the sticky bit), and when it is setuid root or carries file capabilities; a copy without either (NixOS's system profile, anything in `/nix/store`) could map nothing and is passed over as absent. They run by that absolute path, with `argv[0]` their name and an environment of `PATH` (the system directories) and `LC_ALL=C` only. A launch whose helpers exist there only where something other than root controls them fails closed before forking, naming them.
+ 
+ - **User identity plumbing**: Bind‑mount `/etc/passwd`, `/etc/group`, and `/etc/nsswitch.conf` read‑only into the sandbox so libc name lookups keep working with the mapped UID/GID. Propagate `USER`, `LOGNAME`, and `HOME` from the host; set `container=agent-harbor-sandbox` to signal the contained context. `SUDO_*` indirection is not required when the real UID is mapped directly.
+ 
+
+base-commit: 97396353189fd4ca7a40e47c3c37f91a85264305
+-- 
+2.43.0
+
