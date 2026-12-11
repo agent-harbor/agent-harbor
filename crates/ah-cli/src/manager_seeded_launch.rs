@@ -126,6 +126,7 @@ pub fn plan(
         pinned_executor: None,
         sandbox: seed.sandbox,
         account: seed.account.clone(),
+        model: seed.model.clone(),
     };
     let shared_config = launch_config.clone();
     let common = |args: &mut Vec<String>| {
@@ -150,6 +151,11 @@ pub fn plan(
         // only on one account (Manager-Agent.md).
         if let Some(account) = &seed.account {
             args.extend(["--account".to_string(), account.clone()]);
+        }
+        // One model for S and every fork: the workspace's `manager.model`
+        // (Manager-Agent.md § The seed script, "One model").
+        if let Some(model) = &seed.model {
+            args.extend(["--model".to_string(), model.clone()]);
         }
     };
 
@@ -295,6 +301,40 @@ fn this_build_ah(running: &Path) -> std::path::PathBuf {
     } else {
         running.to_path_buf()
     }
+}
+
+/// The workspace's `manager.model`, as the standard precedence chain
+/// resolves it from `workspace` (`AH_MANAGER_MODEL`, then the repo-user,
+/// repo, workspace, user and system `[manager] model`): the model S and every
+/// fork of it run (Manager-Agent.md § The seed script, "One model"). `None`
+/// when no layer sets it, and each process runs the agent's default.
+///
+/// # Errors
+///
+/// The configuration cannot be loaded, or a layer holds a value that is not a
+/// model name.
+pub fn workspace_manager_model(workspace: &Path) -> Result<Option<String>> {
+    let config = crate::config::load_config(Some(&workspace.to_string_lossy()), None, None)
+        .context("loading the workspace's configuration for manager.model")?;
+    let (_, model) =
+        crate::manager_session_agent::layered_manager_agent(None, None, &config.provenance)?;
+    Ok(model)
+}
+
+/// What `ah manager tui --print-seed` prints: the script, system prompt,
+/// allowed tools, watches, the names of the inherited variables (their
+/// values may be private), the sandbox and the model.
+pub fn printed_seed(seed: &SeedAssembly) -> serde_json::Value {
+    serde_json::json!({
+        "script": seed.script,
+        "systemPrompt": seed.system_prompt,
+        "allowedTools": seed.allowed_tools,
+        "watches": seed.watches,
+        "inheritedEnv": seed.env.keys().collect::<Vec<_>>(),
+        "operatorEnv": seed.operator_env.keys().collect::<Vec<_>>(),
+        "sandbox": seed.sandbox.as_str(),
+        "model": seed.model,
+    })
 }
 
 /// The body that registers S with the local server, so its Manager forks S

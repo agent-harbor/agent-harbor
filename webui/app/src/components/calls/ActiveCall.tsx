@@ -48,6 +48,8 @@ export interface ActiveCallProps {
   onPanelOpen?: ((open: boolean) => void) | undefined;
   /** Large-screen mode on this device (WCALL-AREQ9): the call alone, over the page. */
   largeScreen?: (() => boolean) | undefined;
+  /** In large-screen mode, a ring while the call shows: a banner in the call's flow. */
+  ring?: JSX.Element | undefined;
   /** The call's ViewModel, shared with the shell's pages; `undefined` once it is gone. */
   onCallVM?: ((vm: CallVM | undefined) => void) | undefined;
 }
@@ -210,7 +212,7 @@ export function ActiveCall(props: ActiveCallProps): JSX.Element {
         class="fixed inset-0 z-[60] overflow-auto bg-surface-page"
         data-testid="active-call-large"
       >
-        <LargeScreenCall vm={vm} microphone={microphone()} />
+        <LargeScreenCall vm={vm} microphone={microphone()} ring={props.ring} />
         <Show when={ended()}>
           <div class="flex justify-center pb-[5vh]" data-display="large">
             <button

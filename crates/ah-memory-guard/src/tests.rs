@@ -396,6 +396,76 @@ fn above_the_soft_limit_every_check_returns_freed_heap_to_the_system() {
     assert_eq!(trims.load(Ordering::SeqCst), 3, "below again: no trim");
 }
 
+/// The recorder registers its shedders after the guard started
+/// ([`add_shedder`], PMB-AREQ6 step 2): the guard of their component runs
+/// them when it sheds, a guard of another component does not, and a dropped
+/// handle removes one. The registry is process-wide and other tests' guards
+/// run in parallel, so these use components of their own.
+#[test]
+fn a_shedder_registered_after_the_guard_started_runs_when_its_guard_sheds() {
+    let component = "added-shedder-test";
+    let footprint = Arc::new(AtomicU64::new(1500));
+    let mut guard = MemoryGuard::new(
+        component,
+        1000,
+        Duration::from_millis(1),
+        Duration::from_secs(3600),
+        Box::new(Scripted(Arc::clone(&footprint))),
+    );
+    guard.trimmer = Box::new(|| {});
+    let mut other = MemoryGuard::new(
+        "added-shedder-test-other",
+        1000,
+        Duration::from_millis(1),
+        Duration::from_secs(3600),
+        Box::new(Scripted(Arc::new(AtomicU64::new(850)))),
+    );
+    other.trimmer = Box::new(|| {});
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (counter, freed) = (Arc::clone(&runs), Arc::clone(&footprint));
+    let handle = add_shedder(
+        component,
+        "frees",
+        Box::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            freed.store(400, Ordering::SeqCst);
+        }),
+    );
+    let stopped = Cell::new(false);
+    let stop = || {
+        stopped.set(true);
+        true
+    };
+    let exit = || panic!("must not exit");
+
+    assert!(!other.check(&stop, &exit));
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        0,
+        "another component's guard does not run it"
+    );
+    assert!(!guard.check(&stop, &exit));
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        1,
+        "its guard ran it at the cap"
+    );
+    assert!(
+        !stopped.get(),
+        "the shedder brought the process under the cap"
+    );
+
+    drop(handle);
+    footprint.store(1500, Ordering::SeqCst);
+    assert!(!guard.check(&stop, &exit));
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        1,
+        "a dropped handle removes it"
+    );
+    assert!(stopped.get(), "nothing freed: the guard stops the process");
+}
+
 /// Crossing the soft limit tells every warning listener, once per crossing,
 /// with what the guard measured; a listener whose handle is dropped is told
 /// nothing more. The registry is process-wide and other tests' guards run in

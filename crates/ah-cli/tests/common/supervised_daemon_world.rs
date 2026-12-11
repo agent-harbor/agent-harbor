@@ -13,9 +13,19 @@
 //! binary: the daemon, the launcher, the runner, the viewer and the user
 //! manager. Only the units a test starts are stopped, by their exact names.
 //!
+//! The daemon keeps its ledger in its SQLite file (`daemon.sqlite` of the
+//! namespace) by default. [`World::use_single_owner_postgres`] instead gives it
+//! one PostgreSQL database in the single-owner PostgreSQL mode, selected the
+//! one way a hub selects it (`AH_HUB_POSTGRES_URL` in the daemon's
+//! environment), so the same test can prove the same behaviour on both
+//! backends. The database is a fresh one, owned by an ordinary role of its
+//! own, on the real cluster `scripts/with-ephemeral-postgres.sh` starts for
+//! every `just test-*` run (`DATABASE_URL`); without it the selection fails
+//! the test rather than letting it pass on SQLite.
+//!
 //! The binary that includes this module must also include
-//! `common/failure_log.rs`, `common/private_daemon.rs` and
-//! `common/scratch_home.rs`.
+//! `common/failure_log.rs`, `common/history_db.rs`, `common/private_daemon.rs`
+//! and `common/scratch_home.rs`.
 
 #![allow(dead_code)] // each test binary uses the part it needs
 
@@ -56,8 +66,11 @@ impl Drop for Units {
 }
 
 pub struct World {
-    // Units first: they are stopped before the world's directories go.
+    // Units first: they are stopped before the world's directories go, and
+    // before the ledger's PostgreSQL database is dropped.
     pub units: Units,
+    /// Where the daemon keeps its ledger.
+    pub ledger: Ledger,
     pub world: ScratchWorld,
     pub repo: PathBuf,
     pub agent: PathBuf,
@@ -94,6 +107,7 @@ impl World {
         );
         let this = Self {
             units: Units(Vec::new()),
+            ledger: Ledger::Sqlite,
             daemon_unit: format!("ah-test-daemon-{}-{prefix}", std::process::id()),
             probe_value: format!("first line\nsecond line {token}"),
             world,
@@ -138,6 +152,11 @@ impl World {
             .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key")
             .env("AH_LOG_LEVEL", "info")
             .env(PROBE, &self.probe_value)
+            // The test run's cluster (`scripts/with-ephemeral-postgres.sh`)
+            // is not this world's database: nothing of the world may reach
+            // it by accident, so the only PostgreSQL the daemon can use is
+            // the one `Self::use_single_owner_postgres` selects.
+            .env_remove("DATABASE_URL")
             .current_dir(&self.repo)
             .stdin(Stdio::null());
         for (name, value) in &self.extra_env {
@@ -174,7 +193,17 @@ impl World {
     pub fn start_daemon(&mut self, log: &mut FailureLog) {
         let env_file = self.world.path().join("daemon.env");
         let _ = std::fs::remove_file(&env_file);
-        ah_proc_contain::runner_env::write_file(&env_file, &self.ah_environment())
+        let mut environment = self.ah_environment();
+        if let Ledger::SingleOwnerPostgres(database) = &self.ledger {
+            // Only the daemon is given the selection, as a hub's unit is
+            // (`hub.env`); the launcher and its runner reach the ledger
+            // through the daemon alone.
+            environment.push((
+                OsString::from("AH_HUB_POSTGRES_URL"),
+                OsString::from(&database.owner_url),
+            ));
+        }
+        ah_proc_contain::runner_env::write_file(&env_file, &environment)
             .expect("write the daemon's environment file");
         let out = self.world.path().join("daemon.out");
         let ah = Path::new(env!("CARGO_BIN_EXE_ah"));
@@ -307,8 +336,26 @@ impl World {
         self.world.ah_home().join("daemon.sqlite")
     }
 
-    /// Open the daemon's ledger, keyed when the daemon keyed it.
-    async fn open_ledger(&self) -> ah_local_db::Database {
+    /// Keep the daemon's ledger in a fresh PostgreSQL database, in the
+    /// single-owner PostgreSQL mode. Call before [`Self::start_daemon`].
+    pub fn use_single_owner_postgres(&mut self) {
+        self.ledger = Ledger::SingleOwnerPostgres(HubPostgres::create());
+    }
+
+    /// Open the daemon's ledger, wherever the daemon keeps it.
+    async fn open_ledger(&self) -> LedgerHandle {
+        match &self.ledger {
+            Ledger::Sqlite => LedgerHandle::Sqlite(self.open_sqlite_ledger().await),
+            // As the cluster superuser, so what is read is the table as the
+            // daemon wrote it, whatever any policy would show its role.
+            Ledger::SingleOwnerPostgres(database) => {
+                LedgerHandle::Postgres(any_pool(&database.admin_url).await)
+            }
+        }
+    }
+
+    /// Open the daemon's SQLite file, keyed when the daemon keyed it.
+    async fn open_sqlite_ledger(&self) -> ah_local_db::Database {
         let database = self.ledger_path();
         let keys = self.world.ah_home().join("test-keys");
         let config = ah_local_db::PoolConfig::default();
@@ -338,8 +385,10 @@ impl World {
             .expect("runtime");
         runtime.block_on(async {
             let db = self.open_ledger().await;
-            let mut query = sqlx::query(sql);
-            for _ in 0..sql.matches('?').count() {
+            let binds = sql.matches('?').count();
+            let sql = db.sql(sql);
+            let mut query = sqlx::query(&sql);
+            for _ in 0..binds {
                 query = query.bind(session);
             }
             match query.fetch_all(db.pool()).await {
@@ -370,15 +419,18 @@ impl World {
             .expect("runtime");
         runtime.block_on(async {
             let db = self.open_ledger().await;
-            let row = sqlx::query(
+            // A read that fails (no such table, no such database) fails the
+            // test: it never answers "no obligation".
+            let sql = db.sql(
                 "SELECT management_mode, desired_progress, observed_execution, start_phase, \
                  execution_epoch, process_id, process_birth_identity, launch_surface_id \
                  FROM session_obligations WHERE session_id = ?",
-            )
-            .bind(session)
-            .fetch_optional(db.pool())
-            .await
-            .expect("read the session's obligation");
+            );
+            let row = sqlx::query(&sql)
+                .bind(session)
+                .fetch_optional(db.pool())
+                .await
+                .expect("read the session's obligation");
             row.map(|row| {
                 use sqlx::Row as _;
                 ObligationRow {
@@ -397,6 +449,76 @@ impl World {
                 }
             })
         })
+    }
+
+    /// Every SQLite file under the world's directory (the daemon's
+    /// namespace, its home and the repository) whose `session_obligations`
+    /// holds a row for `session`, with the count; a file without the table
+    /// holds none. A file the test cannot read is returned with the error,
+    /// so it fails the caller's "none" rather than passing it. Also returns
+    /// every SQLite file it examined, for the log.
+    pub fn sqlite_files_with_obligation(
+        &self,
+        session: &str,
+    ) -> (Vec<PathBuf>, Vec<(PathBuf, String)>) {
+        let mut pending = vec![self.world.path().to_path_buf()];
+        let mut files = Vec::new();
+        while let Some(dir) = pending.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.filter_map(Result::ok) {
+                let path = entry.path();
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                if kind.is_dir() {
+                    pending.push(path);
+                } else if kind.is_file()
+                    && path.extension().is_some_and(|extension| extension == "sqlite")
+                {
+                    files.push(path);
+                }
+            }
+        }
+        let keys = self.sqlite_key_candidates();
+        let mut holding = Vec::new();
+        for file in &files {
+            match sqlite_obligation_count(file, &keys, session) {
+                Ok(0) => {}
+                Ok(count) => holding.push((file.clone(), count.to_string())),
+                Err(error) => holding.push((file.clone(), format!("<{error}>"))),
+            }
+        }
+        (files, holding)
+    }
+
+    /// The SQLCipher keys (hex) a SQLite file of the namespace may be keyed
+    /// with: the daemon key (`daemon.sqlite`, SDS3 step 4) and the key of
+    /// `history.sqlite`, derived from the chat-history master key (SDS2),
+    /// each as the namespace injects it into its keys directory.
+    fn sqlite_key_candidates(&self) -> Vec<String> {
+        use ah_local_db::chat_history_keys::injected_key_file_name;
+        let keys = self.world.ah_home().join("test-keys");
+        let mut candidates = Vec::new();
+        let daemon_key = [
+            self.ledger_path()
+                .with_file_name(ah_local_db::history::migration::DAEMON_DB_KEY_FILE_NAME),
+            keys.join(injected_key_file_name(
+                ah_local_db::history::migration::DAEMON_DB_KEYCHAIN_SERVICE,
+                ah_local_db::history::migration::DAEMON_DB_KEYCHAIN_ACCOUNT,
+            )),
+        ];
+        candidates
+            .extend(daemon_key.iter().filter_map(|file| key_file_bytes(file)).map(hex::encode));
+        let master = keys.join(injected_key_file_name(
+            ah_local_db::chat_history::CHAT_HISTORY_KEYCHAIN_SERVICE,
+            ah_local_db::chat_history::CHAT_HISTORY_KEYCHAIN_ACCOUNT,
+        ));
+        if let Some(master) = key_file_bytes(&master) {
+            candidates.push(crate::history_db::history_key_hex_of(master));
+        }
+        candidates
     }
 
     /// One column of the session's obligation, as text: `NULL` when the
@@ -453,6 +575,188 @@ impl World {
         }
         killed_at
     }
+}
+
+/// A 32-byte key from `file`, which holds it raw or in hex (as the key
+/// loaders read it); `None` when the file is missing or holds no such key.
+fn key_file_bytes(file: &Path) -> Option<[u8; 32]> {
+    let raw = std::fs::read(file).ok()?;
+    <[u8; 32]>::try_from(raw.as_slice())
+        .ok()
+        .or_else(|| hex::decode(String::from_utf8_lossy(&raw).trim()).ok()?.try_into().ok())
+}
+
+/// How many `session_obligations` rows of `file` name `session`, with the
+/// file opened read-only (so nothing creates or migrates it), keyed with the
+/// first of `keys` that opens it when it is not plaintext. A file without the
+/// table holds none; a file no key opens is an error.
+fn sqlite_obligation_count(file: &Path, keys: &[String], session: &str) -> Result<i64, String> {
+    let plaintext = ah_local_db::sqlite_file_is_plaintext(file).map_err(|e| e.to_string())?;
+    let attempts: Vec<Option<&String>> = if plaintext {
+        vec![None]
+    } else {
+        keys.iter().map(Some).collect()
+    };
+    let mut last_error = String::from("no key of the namespace to try");
+    for key in attempts {
+        let db = rusqlite::Connection::open_with_flags(
+            file,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| e.to_string())?;
+        if let Some(hex) = key {
+            // `PRAGMA key` answers a row, so it is run as a query.
+            let keyed = db
+                .prepare(&format!("PRAGMA key = \"x'{hex}'\""))
+                .and_then(|mut statement| statement.query([])?.next().map(|_| ()));
+            if let Err(error) = keyed {
+                last_error = error.to_string();
+                continue;
+            }
+        }
+        // A wrong key fails the first read of the schema.
+        if let Err(error) = db.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
+            row.get::<_, i64>(0)
+        }) {
+            last_error = error.to_string();
+            continue;
+        }
+        return match db.query_row(
+            "SELECT COUNT(*) FROM session_obligations WHERE session_id = ?1",
+            [session],
+            |row| row.get::<_, i64>(0),
+        ) {
+            Ok(count) => Ok(count),
+            Err(error) if error.to_string().contains("no such table") => Ok(0),
+            Err(error) => Err(error.to_string()),
+        };
+    }
+    Err(format!("no key of the namespace opens it: {last_error}"))
+}
+
+/// Where a world's daemon keeps its ledger.
+pub enum Ledger {
+    /// The daemon's SQLite file (`daemon.sqlite` of the namespace): the default.
+    Sqlite,
+    /// One PostgreSQL database, in the single-owner PostgreSQL mode.
+    SingleOwnerPostgres(HubPostgres),
+}
+
+/// An open ledger, for the test's own reads.
+enum LedgerHandle {
+    Sqlite(ah_local_db::Database),
+    Postgres(sqlx::AnyPool),
+}
+
+impl LedgerHandle {
+    fn pool(&self) -> &sqlx::AnyPool {
+        match self {
+            Self::Sqlite(database) => database.pool(),
+            Self::Postgres(pool) => pool,
+        }
+    }
+
+    /// `sql`, written with `?` placeholders, in the backend's own: the `Any`
+    /// driver passes a statement through unchanged, and PostgreSQL numbers
+    /// its placeholders (`$1`, `$2`, ...).
+    fn sql(&self, sql: &str) -> String {
+        match self {
+            Self::Sqlite(_) => sql.to_string(),
+            Self::Postgres(_) => {
+                let mut numbered = String::with_capacity(sql.len() + 8);
+                let mut next = 0;
+                for character in sql.chars() {
+                    if character == '?' {
+                        next += 1;
+                        numbered.push_str(&format!("${next}"));
+                    } else {
+                        numbered.push(character);
+                    }
+                }
+                numbered
+            }
+        }
+    }
+}
+
+/// A PostgreSQL database for one world's daemon, owned by a fresh ordinary
+/// (`NOSUPERUSER NOBYPASSRLS`) role of the same name, as a single-owner hub's
+/// database is. Dropped, with its role, when the world is.
+pub struct HubPostgres {
+    pub name: String,
+    /// The URL the daemon connects with, as the owner role.
+    pub owner_url: String,
+    /// The same database as the cluster superuser, for the test's reads.
+    pub admin_url: String,
+    /// The superuser URL of the cluster's own database.
+    cluster_url: String,
+}
+
+impl HubPostgres {
+    /// Create the database on the cluster `DATABASE_URL` names. Without a
+    /// cluster the test fails: it never passes on SQLite instead.
+    pub fn create() -> Self {
+        let cluster_url = std::env::var("DATABASE_URL").expect(
+            "DATABASE_URL must name a real PostgreSQL superuser URL \
+             (scripts/with-ephemeral-postgres.sh, which every `just test-*` recipe runs under); \
+             refusing to run the PostgreSQL ledger test without one",
+        );
+        // `postgres://postgres@127.0.0.1:<port>/<db>`: the authority, and the
+        // superuser, are kept; the database and the role are this world's.
+        let (scheme, rest) = cluster_url.split_once("://").expect("DATABASE_URL has a scheme");
+        let (superuser, rest) = rest.split_once('@').expect("DATABASE_URL names its user");
+        let authority = rest.split('/').next().expect("DATABASE_URL has a host");
+        let name = format!("supervision_{}", uuid::Uuid::new_v4().simple());
+        current_thread().block_on(async {
+            let admin = any_pool(&cluster_url).await;
+            sqlx::query(&format!("CREATE ROLE {name} LOGIN NOSUPERUSER NOBYPASSRLS"))
+                .execute(&admin)
+                .await
+                .expect("create the hub database's owner role");
+            sqlx::query(&format!("CREATE DATABASE {name} OWNER {name}"))
+                .execute(&admin)
+                .await
+                .expect("create the hub database");
+            admin.close().await;
+        });
+        Self {
+            owner_url: format!("{scheme}://{name}@{authority}/{name}"),
+            admin_url: format!("{scheme}://{superuser}@{authority}/{name}"),
+            cluster_url,
+            name,
+        }
+    }
+}
+
+impl Drop for HubPostgres {
+    fn drop(&mut self) {
+        let (cluster_url, name) = (self.cluster_url.clone(), self.name.clone());
+        current_thread().block_on(async move {
+            let admin = any_pool(&cluster_url).await;
+            let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
+                .execute(&admin)
+                .await;
+            let _ = sqlx::query(&format!("DROP ROLE IF EXISTS {name}")).execute(&admin).await;
+            admin.close().await;
+        });
+    }
+}
+
+fn current_thread() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+}
+
+async fn any_pool(url: &str) -> sqlx::AnyPool {
+    sqlx::any::install_default_drivers();
+    sqlx::any::AnyPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(20))
+        .connect(url)
+        .await
+        .unwrap_or_else(|error| panic!("connect to PostgreSQL ({url}): {error}"))
 }
 
 /// What the tests read of a session obligation (`session_obligations`).

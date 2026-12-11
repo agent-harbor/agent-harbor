@@ -40,4 +40,24 @@ describe('ActiveCall in large-screen mode (WCALL-AREQ9)', () => {
     expect(screen.queryByTestId('active-call-bar')).toBeNull();
     await waitFor(() => expect(screen.queryByTestId('active-call-large-close')).toBeNull());
   });
+
+  it("shows a ring as a banner in the call's flow", async () => {
+    const call = createStandInCall();
+    const answered: AnsweredCall = {
+      ring: STORY_URGENT_RING,
+      callId: 'call-7',
+      releaseMicrophone: vi.fn(),
+    };
+    render(() => (
+      <ActiveCall
+        answered={answered}
+        services={{ call: call.services }}
+        onDismiss={vi.fn()}
+        largeScreen={() => true}
+        ring={<p data-testid="a-ring-banner">A call request: The weekly review</p>}
+      />
+    ));
+    const large = await screen.findByTestId('large-call');
+    expect(large.contains(screen.getByTestId('a-ring-banner'))).toBe(true);
+  });
 });
