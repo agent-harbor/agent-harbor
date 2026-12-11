@@ -8,7 +8,7 @@
   :area: crates/ah-command-relay/src/server.rs, crates/ah-command-relay/src/protocol.rs, crates/ah-agents/src/command_trace_bridge/relay_takeover.rs, crates/ah-agents/src/pty_running_agent.rs, crates/ah-recorder/src/pty_utils.rs, crates/ah-tui/src/record.rs
   :kind: defect
   :severity: medium
-  :source: fleet-review-1 of claude/fd-cloexec-atomicity-5g5uua @ 792c8e7cc4 (the #666 descriptor-inheritance class), 2026-12-11
+  :source: fleet-review-1 of claude/fd-cloexec-atomicity-5g5uua @ 792c8e7cc4 (the SEC-666 descriptor-inheritance class), 2026-12-11
   :END:
 
 * Observed
@@ -19,7 +19,7 @@
   runs an accept thread and one reader thread per relay connection, beside the
   threads that spawn the agent and other processes. A descriptor that is
   inheritable for even one instruction there can be inherited by a child
-  another thread forks at that moment (#666).
+  another thread forks at that moment (SEC-666).
 
   *On macOS*, three kinds of descriptor the takeover server holds are made
   inheritable and marked close-on-exec by a second system call, because macOS
@@ -124,7 +124,7 @@
 
 * Related
 
-  - The #666 descriptor-inheritance class; =ah-command-relay= fixed in
+  - The SEC-666 descriptor-inheritance class; =ah-command-relay= fixed in
     =claude/fd-cloexec-atomicity-5g5uua= (792c8e7cc4 and the commit filing
     this record).
   - =crates/ah-cli/src/sandbox.rs:7344@792c8e7cc4= (macOS =launch_via_daemon=)

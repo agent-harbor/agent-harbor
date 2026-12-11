@@ -184,7 +184,7 @@ pub struct TakeoverServer {
 /// there is no `pipe2` (macOS), creating a pipe takes two system calls (make
 /// it, then mark it close-on-exec), and the recorder hosting this server
 /// spawns processes from other threads, any of which could fork between the
-/// two and leave the pipe to its child (#666). A timed poll needs no
+/// two and leave the pipe to its child (SEC-666). A timed poll needs no
 /// descriptor at all.
 const ACCEPT_WAIT_MS: libc::c_int = 100;
 
