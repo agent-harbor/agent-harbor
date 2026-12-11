@@ -10965,6 +10965,9 @@ impl TaskExecutor {
                             // Never returned: `recv_request` hands a probe's
                             // answer to the probe that asked.
                             | Ok(ExpectedEventRequest::OverloadProbeResult(_))
+                            // Applied to the session's activity by the
+                            // recorder (NI-AREQ3).
+                            | Ok(ExpectedEventRequest::LoginRejected(_))
                             // Folded into the episode it precedes by the
                             // client; never returned (Session-Analytics M7 D2).
                             | Ok(ExpectedEventRequest::RateLimitAbsorbedReason(_))

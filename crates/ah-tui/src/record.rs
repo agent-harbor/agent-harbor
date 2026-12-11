@@ -537,6 +537,7 @@ fn notification_reads_declaration(
         ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV,
         ah_core::expected_events_client::NOTIFICATION_OVERLOAD_HOLD_ENV,
         ah_core::expected_events_client::NOTIFICATION_HOLD_REASON_ENV,
+        ah_core::expected_events_client::NOTIFICATION_LOGIN_REJECTED_ENV,
     ]
     .into_iter()
     .map(|name| (name.to_string(), declared.clone()))
@@ -562,6 +563,10 @@ mod notification_reads_declaration_tests {
             ),
             (
                 ah_core::expected_events_client::NOTIFICATION_HOLD_REASON_ENV.to_string(),
+                endpoints.to_string(),
+            ),
+            (
+                ah_core::expected_events_client::NOTIFICATION_LOGIN_REJECTED_ENV.to_string(),
                 endpoints.to_string(),
             ),
         ]
@@ -981,6 +986,15 @@ async fn forward_captured_request(
             session_event_from_overload_hold(&data),
             "an overload hand-off",
         ),
+        // NI-AREQ3: the proxy passed the provider's refusal of the agent's
+        // login on; the state feed's next tick applies it to the activity.
+        Ok(Request::LoginRejected(data)) => {
+            let event = session_event_from_login_rejected(&data);
+            if let Some(at_ms) = login_rejected_at(&event) {
+                feed.note_login_rejected(at_ms);
+            }
+            (event, "a login refusal")
+        }
         // Expected tool events and the rest belong to the snapshot
         // machinery, which the passthrough recorder does not run.
         Ok(_) => return ControlFlow::Continue(()),
@@ -6133,7 +6147,11 @@ mod upgrade_stop;
 use self::upgrade_stop::*;
 mod terminal_status;
 pub use self::terminal_status::RecorderTerminalStatus;
+mod login_rejected;
 mod passthrough_events;
+use login_rejected::{login_rejected_at, session_event_from_login_rejected};
+#[cfg(test)]
+mod login_expired_tests;
 use self::passthrough_events::*;
 mod stop_signal_handover;
 pub use self::stop_signal_handover::StopSignalHandover;
@@ -9320,6 +9338,10 @@ struct PassthroughFeed {
     /// event through it, as `write_session_event_record` does on the
     /// foreground path.
     overload_resume: ah_recorder::overload_resume::OverloadResumeMonitor,
+    /// When the proxy passed provider login refusals on (NI-AREQ3), not yet
+    /// applied to the session's activity: the state feed's tick drains them
+    /// ([`Self::take_login_rejections`]). Shared by every clone.
+    login_rejections: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
 }
 
 impl PassthroughFeed {
@@ -9331,7 +9353,26 @@ impl PassthroughFeed {
             sender,
             telemetry,
             overload_resume: Default::default(),
+            login_rejections: Default::default(),
         }
+    }
+
+    /// Note a login refusal the proxy passed on at `at_ms` (NI-AREQ3).
+    fn note_login_rejected(&self, at_ms: u64) {
+        self.login_rejections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(at_ms);
+    }
+
+    /// The login refusals noted since the last call, as activity signals.
+    fn take_login_rejections(&self) -> Vec<ah_agent_activity::Signal> {
+        std::mem::take(
+            &mut *self.login_rejections.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+        .into_iter()
+        .map(|at_ms| ah_agent_activity::Signal::LoginRejected { at_ms })
+        .collect()
     }
 
     /// Run the feed's overload-resume rule under `config`
@@ -10132,8 +10173,11 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                         forward_state_feed_events(&hook_feed, hook_events.as_ref(), events).await;
                         break;
                     }
+                    // NI-AREQ3: the login refusals the proxy passed on since
+                    // the last tick, before the clock moves the state on.
+                    let rejections = hook_feed.take_login_rejections();
                     let mut events = apply_to_state_feed(hook_state_feed.as_deref(), &activity, |feed, now_ms| {
-                        feed.tick(now_ms).into_iter().collect()
+                        rejections.into_iter().chain(feed.tick(now_ms)).collect()
                     });
                     events.extend(hook_attribution.take_events());
                     forward_state_feed_events(&hook_feed, hook_events.as_ref(), events).await;
@@ -12631,6 +12675,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         // overload-resume episode when the turn then ends.
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::OverloadHold(data)) => {
                             let _ = llm_request_event_tx.send(session_event_from_overload_hold(&data));
+                        }
+                        // NI-AREQ3: the main loop records it and applies it
+                        // to the session's activity.
+                        Ok(ah_core::expected_events_client::ExpectedEventRequest::LoginRejected(data)) => {
+                            let _ = llm_request_event_tx.send(session_event_from_login_rejected(&data));
                         }
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::SpendSignal(data)) => {
                             if let Some(event) = session_event_from_spend_signal(&data)
@@ -15326,6 +15375,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 // Only requests count (see the post-exit drain).
                                 if matches!(event, SessionEvent::LlmRequest(_)) {
                                     llm_request_events_written = llm_request_events_written.saturating_add(1);
+                                }
+                            }
+                            // NI-AREQ3: a login refusal the proxy passed on
+                            // reaches the session's activity.
+                            if let Some(at_ms) = login_rejected_at(&event) {
+                                let signals = vec![ah_agent_activity::Signal::LoginRejected { at_ms }];
+                                match state_feed.as_mut() {
+                                    Some(feed) => {
+                                        let emitted = feed.step(&mut activity, |_, _| signals);
+                                        emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
+                                    }
+                                    None => signals.into_iter().for_each(|signal| activity.apply(signal)),
                                 }
                             }
                         }
@@ -21672,65 +21733,6 @@ mod activity_wiring_tests {
             ah_agent_activity::Observed::Known(Vec::new())
         );
         assert_eq!(observed(&feed.observe_followed(true)), 0, "only once");
-    }
-
-    /// NI-AREQ3 (`specs/Session-Activity-States.md` § An expired login): a
-    /// turn that ends on an expired login is parked at once, with the
-    /// `login_expired` refinement, and its published state names the reason;
-    /// an ordinary turn end keeps its `turn_ended` refinement.
-    #[test]
-    fn an_expired_login_parks_at_once_with_its_own_refinement() {
-        let refinements =
-            |events: &[SessionEvent]| -> Vec<ah_rest_api_contract::AwaitingInputKind> {
-                events
-                    .iter()
-                    .filter_map(|event| match event {
-                        SessionEvent::SessionAwaitingInputKind(kind) => Some(kind.kind),
-                        _ => None,
-                    })
-                    .collect()
-            };
-        let followed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let mut feed = SessionStateFeed::for_launch(Some("claude"), Some(followed), None)
-            .expect("Claude Code with a watcher has a feed");
-        let mut tracker = ah_agent_activity::ActivityTracker::new(
-            ah_agent_activity::ClaudeTaskLedger::observability(),
-        );
-        tracker.apply(ah_agent_activity::Signal::TurnStarted);
-        let _ = feed.publish(&tracker, 1_000);
-        tracker.apply(ah_agent_activity::Signal::ParkedAt {
-            kind: ah_agent_activity::ParkKind::LoginExpired,
-            at_ms: 2_000,
-        });
-        let events = feed.publish(&tracker, 2_000);
-        assert_eq!(
-            refinements(&events),
-            vec![ah_rest_api_contract::AwaitingInputKind::LoginExpired],
-            "parked at once, as an expired login"
-        );
-        assert!(events.iter().any(|event| matches!(event,
-            SessionEvent::SessionActivityObservation(observation)
-                if String::from_utf8_lossy(&observation.payload).contains(r#""reason":"login_expired""#))));
-
-        // A plain turn end waits for the quiet period, and is a turn end.
-        let followed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let mut feed = SessionStateFeed::for_launch(Some("claude"), Some(followed), None)
-            .expect("Claude Code with a watcher has a feed");
-        let mut tracker = ah_agent_activity::ActivityTracker::new(
-            ah_agent_activity::ClaudeTaskLedger::observability(),
-        );
-        tracker.apply(ah_agent_activity::Signal::TurnStarted);
-        let _ = feed.publish(&tracker, 1_000);
-        tracker.apply(ah_agent_activity::Signal::ParkedAt {
-            kind: ah_agent_activity::ParkKind::TurnEnded,
-            at_ms: 2_000,
-        });
-        assert!(refinements(&feed.publish(&tracker, 2_000)).is_empty());
-        let later = 2_000 + ah_agent_activity::QUIET_PERIOD_MS;
-        assert_eq!(
-            refinements(&feed.publish(&tracker, later)),
-            vec![ah_rest_api_contract::AwaitingInputKind::TurnEnded]
-        );
     }
 
     /// RA-M4: an idle recorder's flush runs every few seconds, so a step
