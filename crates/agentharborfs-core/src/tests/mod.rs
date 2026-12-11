@@ -98,8 +98,12 @@ mod windows_directory_times;
 #[cfg(windows)]
 mod windows_metadata;
 
+/// Every branch gives the same node its own inode (`path_classify`).
+mod branch_inodes;
 /// The defaults and names `config` hands the hosts that build an `FsConfig`.
 mod config_contract;
+/// A copy-up the backstore cannot clone is counted as a byte copy (`copy_up_stats`).
+mod copy_up_counters;
 /// The mode predicates of `platform`: what an `st_mode` says an object is.
 mod platform_modes;
 /// The conversions `types` promises at its edges (rename flags, link kinds,
