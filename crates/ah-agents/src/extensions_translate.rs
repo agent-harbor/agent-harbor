@@ -39,9 +39,18 @@
 //!
 //! ## Materialize / teardown
 //!
-//! [`materialize`] writes the native artifacts under a root directory
+//! [`materialize_in`] writes the native artifacts under a root directory
 //! (idempotently — a second call reproduces byte-identical output and no stale
-//! artifacts), and [`teardown`] removes exactly what was materialized. The
+//! artifacts) and returns a [`Materialization`], whose
+//! [`teardown`](Materialization::teardown) takes back exactly what was
+//! written, by its record: a file materialize created is removed, one it
+//! replaced is put back, and only its own servers come out of an MCP file it
+//! merged into. The root is a [`MaterializeRoot`]: a directory the caller
+//! trusts, opened by its path, and the names below it, each reached without
+//! following a symbolic link. A role's root lies in the task's tree, where an
+//! agent can leave a link, so it is materialized with [`materialize_role`]
+//! (audit #560; `materialization` module). [`materialize`] and [`teardown`]
+//! remain for a root the caller trusts whole, without a record. The
 //! non-file contributions (skill configs, MCP server configs, credential env
 //! mappings) fold into an [`AgentLaunchConfig`] via [`apply_to_launch_config`].
 //!
@@ -69,9 +78,13 @@ use ah_extensions::{
     Credential, CredentialKind, Extension, InjectTarget, McpServer, Plugin, interpolate_options,
 };
 
-use crate::agent_config::delivery::{Edit, PlantedLinks, Removal, confined};
-use crate::mcp_config::{McpServerConfig, McpTransportType, merge_mcp_servers};
+use crate::agent_config::delivery::PlantedLinks;
+use crate::mcp_config::{McpServerConfig, McpTransportType};
 use crate::traits::{AgentLaunchConfig, SkillConfig};
+
+mod materialization;
+
+pub use materialization::{Materialization, MaterializeRoot};
 
 /// The env-var value prefix used to stand in for a not-yet-resolved Extension
 /// credential during EX2 translation.
@@ -535,194 +548,117 @@ pub fn translate_with_options(
 }
 
 /// Materialize the native file artifacts of a [`TranslationOutcome`] under
-/// `root` (typically the agent's isolated HOME / project dir).
+/// `root` (typically the agent's isolated HOME / project dir), a root the
+/// caller trusts whole ([`MaterializeRoot::trusted`]): see [`materialize_in`].
 ///
-/// Idempotent: every artifact is fully rewritten, so a second call reproduces
-/// byte-identical files and the same returned artifact list. Non-file
-/// contributions (skill configs, MCP server configs, credential env mappings,
-/// Goose extension args) are applied to a launch config via
-/// [`apply_to_launch_config`], not written here.
-///
-/// The agent writes in `root` (the workspace, or its home), before this
-/// launch or, from another session, while it runs, and could have put a
-/// symbolic link where an artifact goes. So `root` is made by path when it is
-/// missing (above it nothing is the agent's), and below it each artifact is
-/// written as agent-config delivery writes a file
-/// (`agent_config::delivery::confined::update`): reached from `root` one
-/// component at a time without following a link, each missing directory made
-/// with `mkdirat` in the directory before it, and the file replaced by a new
-/// one renamed over its name, or created exclusively. A link on the way or
-/// at the name is refused: materialize returns an error naming it, and
-/// nothing is written through it. The MCP JSON file is merged into, keeping
-/// its other keys and servers ([`crate::mcp_config::merge_mcp_servers`]).
+/// This keeps no record for teardown: [`teardown`] then takes back only what
+/// materialize writes into an empty root. A caller that tears down uses
+/// [`materialize_in`] and [`Materialization::teardown`], and a role's root,
+/// which lies in the task's tree, must be materialized with
+/// [`materialize_role`]: here a link at `root` itself is followed.
 pub fn materialize(
     outcome: &TranslationOutcome,
     root: &Path,
 ) -> Result<Vec<MaterializedArtifact>, TranslationError> {
-    std::fs::create_dir_all(root).map_err(|e| TranslationError::Materialize {
-        path: root.to_path_buf(),
+    materialize_in(outcome, &MaterializeRoot::trusted(root)).map(Materialization::into_artifacts)
+}
+
+/// Materialize the native file artifacts of a [`TranslationOutcome`] under
+/// `root`, and return them with the record [`Materialization::teardown`] takes
+/// them back by.
+///
+/// Idempotent: every artifact is fully rewritten, so a second call reproduces
+/// byte-identical files and the same artifact list. Non-file contributions
+/// (skill configs, MCP server configs, credential env mappings, Goose
+/// extension args) are applied to a launch config via
+/// [`apply_to_launch_config`], not written here.
+///
+/// The agent writes below the root (the workspace, its home, a task's
+/// `.ah/roles`), before this launch or, from another session, while it runs,
+/// and could have put a symbolic link where an artifact goes, or where the
+/// root itself is. So only [`MaterializeRoot::base`] is opened by its path (and
+/// made, with its missing ancestors, when it is missing). Every name below it
+/// is reached as agent-config delivery reaches a file
+/// (`agent_config::delivery::confined::update`): one component at a time
+/// without following a link (`O_NOFOLLOW`), each missing directory made with
+/// `mkdirat` in the directory before it, and the file replaced by a new one
+/// renamed over its name, or created exclusively (`O_CREAT | O_EXCL |
+/// O_NOFOLLOW`). A link at the root, on the way, or at the name is refused:
+/// materialize returns an error naming it, nothing is written through it, and
+/// what this call wrote before the refusal is taken back. The MCP JSON file
+/// is merged into, keeping its other keys and servers
+/// ([`crate::mcp_config::merge_mcp_servers`]).
+pub fn materialize_in(
+    outcome: &TranslationOutcome,
+    root: &MaterializeRoot,
+) -> Result<Materialization, TranslationError> {
+    std::fs::create_dir_all(root.base()).map_err(|e| TranslationError::Materialize {
+        path: root.base().to_path_buf(),
         message: format!("failed to create directory: {e}"),
     })?;
     let mut links = PlantedLinks::default();
-    let written = write_artifacts(outcome, root, &mut links);
+    let mut materialization = Materialization::new(root.clone());
+    let written = materialization.write(outcome, &mut links);
     links.report();
-    written
-}
-
-/// [`materialize`]'s writes, each through `confined::update`; every
-/// symbolic link met goes into `links`.
-fn write_artifacts(
-    outcome: &TranslationOutcome,
-    root: &Path,
-    links: &mut PlantedLinks,
-) -> Result<Vec<MaterializedArtifact>, TranslationError> {
-    let mut artifacts = Vec::new();
-
-    // Skills → the agent's skill directory.
-    if let Some(skills_root) = skills_root_for(outcome.agent, root) {
-        for skill in &outcome.skills {
-            let path = skills_root.join(&skill.name).join("SKILL.md");
-            write_confined(root, &path, links, |_| {
-                Ok(Edit::Replace(skill.content.as_bytes().to_vec()))
-            })?;
-            artifacts.push(MaterializedArtifact {
-                path,
-                kind: ArtifactKind::Skill,
-            });
-        }
-    }
-
-    // MCP servers → the agent's native config file, unless the launch
-    // configuration delivers them (`McpDelivery::SessionLaunchConfig`).
-    if !outcome.mcp_servers.is_empty() && outcome.mcp_delivery == McpDelivery::NativeFile {
-        if let Some(mcp_target) = mcp_config_target(outcome.agent, root) {
-            let McpConfigTarget { path, format } = mcp_target;
-            match format {
-                McpConfigFormat::Json => write_confined(root, &path, links, |bytes| {
-                    merge_mcp_servers(bytes, &outcome.mcp_servers).map(Edit::Replace).map_err(
-                        |message| std::io::Error::new(std::io::ErrorKind::InvalidData, message),
-                    )
-                })?,
-                McpConfigFormat::CodexToml => {
-                    let toml = codex_config_toml(&outcome.mcp_servers);
-                    write_confined(root, &path, links, |_| {
-                        Ok(Edit::Replace(toml.as_bytes().to_vec()))
-                    })?;
-                }
+    match written {
+        Ok(()) => Ok(materialization),
+        Err(error) => {
+            // Fail closed and leave nothing behind for the caller to forget:
+            // what was written before the error is taken back.
+            if let Err(undo) = materialization.teardown() {
+                tracing::warn!(
+                    target: "ah::agent::extensions",
+                    error = %undo,
+                    "Extensions materialize failed, and taking back what it had written failed too"
+                );
             }
-            artifacts.push(MaterializedArtifact {
-                path,
-                kind: ArtifactKind::McpConfig,
-            });
+            Err(error)
         }
     }
-
-    Ok(artifacts)
 }
 
-/// Write the artifact `path` under `root` with what `edit` makes of its
-/// current bytes, without following a link (`confined::update`). The
-/// directories made on the way are not recorded: [`teardown`] removes the
-/// artifacts it recomputes from the outcome, and each skill's own directory.
-fn write_confined(
-    root: &Path,
-    path: &Path,
-    links: &mut PlantedLinks,
-    edit: impl FnMut(Option<&[u8]>) -> std::io::Result<Edit>,
-) -> Result<(), TranslationError> {
-    confined::update(root, path, links, &mut Vec::new(), edit).map_err(|error| {
-        TranslationError::Materialize {
-            path: path.to_path_buf(),
-            message: format!("failed to write file: {error}"),
-        }
-    })
+/// Materialize role `role`'s artifacts under its root in the task,
+/// `<task_root>/.ah/roles/<role>` ([`MaterializeRoot::role`]): `task_root` is
+/// opened by its path, and `.ah`, `roles`, `<role>` and every name below them
+/// are reached without following a link, so a link an earlier session's agent
+/// left at any of them is refused rather than written through.
+pub fn materialize_role(
+    outcome: &TranslationOutcome,
+    task_root: &Path,
+    role: &str,
+) -> Result<Materialization, TranslationError> {
+    materialize_in(outcome, &MaterializeRoot::role(task_root, role)?)
 }
 
-/// Remove exactly the artifacts [`materialize`] would write for this outcome,
-/// leaving a clean tree. Missing artifacts are ignored (teardown is safe to run
-/// without a preceding materialize, or twice). Returns the paths removed.
+/// Take back what [`materialize`] wrote under `root` for this outcome, given
+/// only the outcome: no record of what stood at each name before was kept.
+///
+/// So this removes a file only while it holds exactly what materialize writes
+/// into an empty root, takes only the outcome's own servers (each while it
+/// holds the value materialize gives it) out of an MCP JSON file, leaves a
+/// skill or Codex `config.toml` that differs from what materialize writes, and
+/// puts nothing back: a user's file materialize replaced or merged into is
+/// never removed whole. [`Materialization::teardown`] takes back exactly what
+/// one materialize wrote, by its record, and also puts back what it replaced.
+/// Missing artifacts are ignored (teardown is safe to run without a preceding
+/// materialize, or twice). Returns the paths taken back.
 ///
 /// Teardown runs after the agent, outside its sandbox, in a root the agent
-/// could write while it ran (the workspace, or its home). Each artifact is
-/// therefore removed as agent-config teardown removes what it delivered
-/// (`agent_config::delivery::confined::remove`): reached from `root` one
-/// component at a time without following a symbolic link, and removed with
-/// `unlinkat` in the directory that holds it (on Windows, with every
+/// could write while it ran. Each artifact is therefore reached from `root`
+/// one component at a time without following a symbolic link, read, and
+/// removed or rewritten in the directory that holds it
+/// (`agent_config::delivery::confined::update`; on Windows, with every
 /// directory on the way held open, so none can be swapped for a link: the
-/// held walk, `agent_config::held_walk`). A link at an artifact's own
-/// name is removed itself, never its target. A link on the way to one (say
+/// held walk, `agent_config::held_walk`). A link at an artifact's own name is
+/// removed itself, never its target. A link on the way to one (say
 /// `.claude/skills` replaced by a link to a directory of the user's) is
-/// reported and left, with whatever lies beyond it, and teardown then
-/// returns an error naming it, after removing the other artifacts.
+/// reported and left, with whatever lies beyond it, and teardown then returns
+/// an error naming it, after taking back the other artifacts.
 pub fn teardown(
     outcome: &TranslationOutcome,
     root: &Path,
 ) -> Result<Vec<PathBuf>, TranslationError> {
-    let mut removed = Vec::new();
-    let mut links = PlantedLinks::default();
-    let result = remove_artifacts(outcome, root, &mut removed, &mut links);
-    links.report();
-    result?;
-    if let Some(link) = links.left().next() {
-        return Err(TranslationError::Materialize {
-            path: link.to_path_buf(),
-            message: "a symbolic link stands on the way to a materialized artifact; teardown \
-                      did not follow it and left the artifact beyond it in place"
-                .to_string(),
-        });
-    }
-    Ok(removed)
-}
-
-/// [`teardown`]'s removals: each one removed goes into `removed`, and each
-/// symbolic link met into `links`.
-fn remove_artifacts(
-    outcome: &TranslationOutcome,
-    root: &Path,
-    removed: &mut Vec<PathBuf>,
-    links: &mut PlantedLinks,
-) -> Result<(), TranslationError> {
-    if let Some(skills_root) = skills_root_for(outcome.agent, root) {
-        for skill in &outcome.skills {
-            let skill_dir = skills_root.join(&skill.name);
-            let skill_file = skill_dir.join("SKILL.md");
-            if remove_confined(root, &skill_file, Removal::File, links)? {
-                removed.push(skill_file);
-            }
-            // Best-effort cleanup of the now-empty per-skill directory.
-            let _ = confined::remove(root, &skill_dir, Removal::EmptyDirectory, links);
-        }
-    }
-
-    // A session-delivered outcome wrote no MCP file, so the file at the native
-    // path, if any, is not ours to remove (a repository's tracked `.mcp.json`).
-    if !outcome.mcp_servers.is_empty() && outcome.mcp_delivery == McpDelivery::NativeFile {
-        if let Some(McpConfigTarget { path, .. }) = mcp_config_target(outcome.agent, root) {
-            if remove_confined(root, &path, Removal::File, links)? {
-                removed.push(path);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Remove the artifact `path` under `root` without following a link
-/// (`confined::remove`): `true` once it is gone, `false` when it was missing
-/// or a link on the way kept it.
-fn remove_confined(
-    root: &Path,
-    path: &Path,
-    removal: Removal,
-    links: &mut PlantedLinks,
-) -> Result<bool, TranslationError> {
-    match confined::remove(root, path, removal, links) {
-        Ok(removed) => Ok(removed),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(TranslationError::Materialize {
-            path: path.to_path_buf(),
-            message: format!("failed to remove file: {error}"),
-        }),
-    }
+    Materialization::presumed(outcome, MaterializeRoot::trusted(root)).teardown()
 }
 
 /// Fold a translation outcome's non-file contributions into an

@@ -1333,6 +1333,11 @@ pub(crate) mod confined {
             };
             let change = edit(current.as_ref().map(|(_, read)| read.bytes.as_slice()))?;
             super::race_point(RacePoint::Replace, path);
+            // A removal decided from the file's bytes (the Extensions
+            // teardown's) is about to remove it, as `remove` is.
+            if matches!(change, Edit::Remove) {
+                super::race_point(RacePoint::Unlink, path);
+            }
             let contents = match change {
                 Edit::Keep => return Ok(()),
                 Edit::Remove => None,

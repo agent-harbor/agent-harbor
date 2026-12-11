@@ -1246,6 +1246,26 @@ this is `TranslationOutcome::mcp_delivery` (`McpDelivery::SessionLaunchConfig`,
 chosen per agent by `launch_mcp_delivery`); `materialize` and `teardown` touch the
 native MCP file only for `McpDelivery::NativeFile`.
 
+**Materialization never follows a link the agent could have left, and teardown
+takes back only what materialization wrote.** A role's artifacts go under
+`<task root>/.ah/roles/<role>`, inside the task's tree, which an earlier
+session's agent writes. Only the task root is opened by its path; `.ah`,
+`roles`, the role's own directory and every name below them are reached one
+name at a time without following a symbolic link (`O_NOFOLLOW`), made with
+`mkdirat` when missing, and written by a new file created exclusively or
+renamed over the artifact's name. A link anywhere on that way refuses the
+materialization, and nothing is written through it. A role's name must be one
+plain directory name. Materialization records, for each file, what stood at
+its name before (nothing, or the bytes it replaced or merged into) and the
+bytes it wrote; teardown, reaching each file the same way, removes a file it
+created or puts back the one it replaced while the file still holds what it
+wrote, takes only its own servers (each while unchanged) out of an MCP file
+the agent changed since, putting back a user's server of the same name, leaves
+any other file changed since as it is, and removes the directories it made
+only while they are empty. A user's file is never removed whole (audit #560;
+in the translator, `MaterializeRoot`, `materialize_role` and
+`Materialization::teardown`).
+
 Beyond the four columns above (facets re-checked against the configuration
 survey of 2026-12-04, `docs/research/Agent-Configuration-Survey-2026-12/`, in
 Shared Agent Configuration milestone SAC-M0): Gemini CLI, Copilot CLI and Amp

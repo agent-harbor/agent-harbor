@@ -340,10 +340,10 @@ pub use traits::{
 
 // Re-export the Extras per-agent translation layer (EX2)
 pub use extensions_translate::{
-    ArtifactKind, ExtensionPayload, ExtensionPieceKind, MaterializedArtifact, McpDelivery,
-    PlannedCredential, PlannedPlugin, TranslationError, TranslationOutcome, UnsupportedPiece,
-    UnsupportedReason, apply_to_launch_config, launch_mcp_delivery, materialize, teardown,
-    translate,
+    ArtifactKind, ExtensionPayload, ExtensionPieceKind, Materialization, MaterializeRoot,
+    MaterializedArtifact, McpDelivery, PlannedCredential, PlannedPlugin, TranslationError,
+    TranslationOutcome, UnsupportedPiece, UnsupportedReason, apply_to_launch_config,
+    launch_mcp_delivery, materialize, materialize_in, materialize_role, teardown, translate,
 };
 
 // Re-export ACP session types

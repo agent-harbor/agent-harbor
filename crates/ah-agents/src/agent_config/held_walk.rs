@@ -244,6 +244,11 @@ pub(crate) fn update<V: Volume>(
         };
         let change = edit(current.as_ref().map(|(_, contents)| contents.bytes.as_slice()))?;
         race_point(RacePoint::Replace, &target);
+        // A removal decided from the file's bytes is about to remove it, as
+        // `remove` is.
+        if matches!(change, Edit::Remove) {
+            race_point(RacePoint::Unlink, &target);
+        }
         let replacement = match change {
             Edit::Keep => return Ok(()),
             Edit::Remove => None,
