@@ -1,0 +1,71 @@
+#+TITLE: The CLI README's subcommand index names =ah project=, =ah runtime= and =ah service=, which =ah= does not have, and omits many top-level commands it has
+# cspell:ignore backticked
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/CLI/README.md= § Subcommand Index, =specs/CLI.md= (duplicate index), =crates/ah-cli/src/lib.rs= (=Commands=)
+  :spec: =specs/CLI/README.md= § Subcommand Index, lines 96-153 @0abed1535a
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Against the clap tree (=Commands=, =crates/ah-cli/src/lib.rs:466-843@0abed1535a=):
+
+  - =ah project= (row "=ah repo= / =ah project=", README:112): =Commands::Repo=
+    (lib.rs:627) has no =project= alias, and =specs/CLI/repo.md= never names
+    =ah project=.
+  - =ah runtime= (README:113): no such variant; the spec it links
+    (=runtime.md=) names =ah remote …= instead, which does not exist either.
+  - =ah service= (row "=ah service= / =ah webui=", README:116): no such variant;
+    =specs/CLI/webui.md= documents only =ah webui=.
+
+  Rows whose commands are absent but which carry a planned marker or an
+  exemption are not counted here: =ah fleet= (fleet.md "☐ Proposed"), =ah db=
+  (db.md "None of it exists yet"), =ah agent ui= (milestone UI-Introspection M4
+  planned), =ah chat= / =ah cloud-agent= (listed in
+  =DOCUMENTED_BUT_UNIMPLEMENTED=, =crates/ah-cli/tests/cli_doc_flag_parity.rs:547ff=).
+
+  Top-level commands the binary has and the index never names (most are
+  documented somewhere else, but the index says it lists "the subcommands of
+  =ah="): =acp=, =scheduled-task=, =threads=, =exec=, =design=,
+  =show-sandbox-execution=, =health=, =accounts=, =policy=, =daemon=, =upgrade=,
+  =audit=, =breakage-reports=, =vcs-activity=, =autocomplete=, =feedback=,
+  =starting-points=, =servers=, =editor=, =editor-mux=, =messages=, =notify=,
+  =cloud= (only =cloud aws= is indexed), =session-file=, and the launchers
+  =grok=, =muse=, =zcode=, =minimax-code=, =amp=, =cursor-agent=, =cursor-gui=,
+  =antigravity=, =opencode=, =qwen=, =agy= (the =direct-launchers.md= row lists
+  six agents).
+
+* Expected
+
+  =specs/CLI/README.md:98@0abed1535a= § Subcommand Index: "The subcommands of
+  =ah= are detailed in dedicated specification documents:" followed by the
+  table. Each row should name a command the binary accepts, or be marked
+  planned (☐), as the =fleet=, =inbox= and =agent-config= rows are.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading: =git show origin/agents:crates/ah-cli/src/lib.rs | sed -n '466,843p'=;
+  =git grep -n 'alias *= *"project"' origin/agents -- crates/ah-cli/src= (no match);
+  =git grep -n -i "ah project\|ah service" origin/agents -- specs/CLI= (only the index rows).
+
+* Related
+
+  - =2026-12-10-ah-remote-agents-runtimes-and-executors-are-specified-but-ah-has-no-remote-command.org= (this audit).
+  - =specs/CLI.md= carries the same index with the same rows.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah project --help=, =ah runtime --help=, =ah service --help= each exit
+  non-zero with "unrecognized subcommand". A test could derive every
+  backticked =ah <word>= from the index's first column and run =ah <word> --help=.

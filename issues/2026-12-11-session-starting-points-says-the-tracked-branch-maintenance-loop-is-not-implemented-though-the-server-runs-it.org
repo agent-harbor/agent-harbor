@@ -1,0 +1,72 @@
+#+TITLE: Session-Starting-Points says the tracked-branch maintenance loop is not implemented, though the server runs it
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/server.rs (start_branch_maintenance_worker_from_state)
+  :spec: =specs/Session-Starting-Points.md= "Implementation Status" vs "Tracked Branch Maintenance"
+  :severity: low
+  :kind: contradiction
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  The server starts the loop when =[starting-point] tracked-refs= is
+  configured. =start_branch_maintenance_worker_from_state=
+  (=crates/ah-rest-server/src/server.rs:4893@421bab188b=) builds a
+  =BranchMaintenanceWorker= and spawns =worker.run_until_shutdown=. The
+  default service
+  (=default_branch_maintenance_service_with_database_path_for_tenant=,
+  =crates/ah-rest-server/src/state.rs:3520@421bab188b=) uses
+  =DbLayer4ArtifactCatalog= and =CommandBackedLayer4ArtifactBuilder=, which
+  builds devcontainer and local-VM Layer-4 images by running
+  =ah vm starting-point --json=
+  (=crates/ah-rest-server/src/branch_maintenance_command_builder.rs:22@421bab188b=).
+  REST exposes status, refresh and webhook routes
+  (=crates/ah-rest-server/src/server.rs:3607-3615@421bab188b=).
+  =milestones/Session-Starting-Points.plan.org= marks M61 "Tracked Branch
+  Maintenance Loop" =completed=.
+
+* Expected
+  The spec says two opposite things.
+
+  =specs/Session-Starting-Points.md:535-538@421bab188b= (§ Tracked Branch
+  Maintenance): "The loop builds image-backed Layer-4 artifacts only
+  (=devcontainer=/=oci-image= and =local-vm=/=local-vm-image=). Keeping a host
+  filesystem-snapshot clean build current for =local-sandbox= jobs is
+  planned".
+
+  =specs/Session-Starting-Points.md:1238-1241@421bab188b= (§ Implementation
+  Status): "The fully automated tracked-branch maintenance loop is not yet
+  implemented. Current VM/devcontainer Layer 4 images are materialized on
+  demand by explicit CLI/session paths, not continuously refreshed by the
+  server for a project-configured branch set."
+
+  The code matches the first. The status bullet is stale; only its last
+  sentences (the =local-sandbox= target is refused) still hold.
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading. =git grep -n start_branch_maintenance_worker_from_state
+  origin/agents -- crates/ah-rest-server/src/server.rs= shows the worker is
+  started at line 1054.
+
+* Related
+  - =milestones/Session-Starting-Points.plan.org= M61 (completed).
+  - The spec's "Planned Changes: Filesystem-Snapshot Maintenance for
+    =local-sandbox= Starting Points" (the part that is really missing).
+  - Searched =issues/= for =tracked-branch maintenance=,
+    =branch maintenance=; the audit claim ledger for =branch_maintenance=.
+
+* Confirmation
+  Not yet confirmed. Check: configure one
+  =[[starting-point.tracked-refs]]= entry with a =local-vm= environment and
+  start =ah serve=; =GET= the branch maintenance status route lists the key
+  and its last refresh. That shows the loop runs, so a doc check asserting
+  that § Implementation Status (:1238-1241) no longer says "is not yet
+  implemented" fails today. Control: a tracked ref with a =local-sandbox=
+  target is still refused, matching the status bullet's last sentences and
+  § Tracked Branch Maintenance (:535-538).

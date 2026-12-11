@@ -326,6 +326,11 @@ pub struct RequestRecorder {
     /// tasks (e.g. HTTP/2 streams) are appended whole, never interleaved. Shared
     /// across clones because it is an `Arc`.
     write_lock: Arc<Mutex<()>>,
+    /// Whether a trusted-local session's lines carry the request body
+    /// (`specs/LLM-Request-Capture.md` LRC-AREQ8: only when fixtures are asked
+    /// for). Without it every line is the metadata record a granted session
+    /// writes. `true` unless [`Self::without_bodies`] says otherwise.
+    bodies: bool,
 }
 
 impl RequestRecorder {
@@ -336,7 +341,16 @@ impl RequestRecorder {
             sink: sink.map(Into::into),
             minimize: false,
             write_lock: Arc::new(Mutex::new(())),
+            bodies: true,
         }
+    }
+
+    /// Write each request's metadata record instead of its body, in every
+    /// session (LRC-AREQ8: an ordinary session writes no request bodies).
+    #[must_use]
+    pub fn without_bodies(mut self) -> Self {
+        self.bodies = false;
+        self
     }
 
     /// Toggle compact serialisation.
@@ -406,7 +420,7 @@ impl RequestRecorder {
 
         let class = session_trust_class();
         match class {
-            SessionTrustClass::TrustedLocal(witness) => {
+            SessionTrustClass::TrustedLocal(witness) if self.bodies => {
                 let capability = RawBodyCaptureSink::for_trusted_local(witness, Path::new(sink));
                 RequestCaptureSink::raw_body(&capability).append_request_body(&json).map_err(
                     |refusal| Error::Scenario {
@@ -414,7 +428,9 @@ impl RequestRecorder {
                     },
                 )?;
             }
-            SessionTrustClass::ThirdPartyNoStore(_) => {
+            // A granted session, or one that did not ask for fixtures
+            // (LRC-AREQ8): the metadata record, which cannot hold a body.
+            SessionTrustClass::TrustedLocal(_) | SessionTrustClass::ThirdPartyNoStore(_) => {
                 let body = serde_json::to_vec(&captured.full_body).unwrap_or_else(|_| Vec::new());
                 let metadata = RequestMetadataRecord::of(
                     class,

@@ -1,0 +1,73 @@
+#+TITLE: =ah agent branch= stores names with an owner stamp, so =enter= and =delete= by name never match
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =crates/ah-cli/src/agent/branch.rs= (=create_branch=, =stamp_owner_in_name=, =resolve_branch=, =list_branches=), =crates/ah-cli/src/agent/agentharborfs_helpers.rs= (=fetch_branch_list=)
+  :spec: =specs/CLI/server.md= § ah agent branch create / enter / list / delete, lines 3916-4041 and § Stacking with ah sandbox line 4050 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =create_branch= (=crates/ah-cli/src/agent/branch.rs:431@0abed1535a=)
+  passes the AgentHarborFS daemon the name
+  =stamp_owner_in_name(&owner_id, args.name)=, i.e.
+  =ah-owner=branch-<uuid>;<user name>= (=branch.rs:231=). That stamped
+  string is what the daemon stores and what =BranchList= returns.
+
+  =fetch_branch_list= (=agentharborfs_helpers.rs=) copies the raw name into
+  =BranchInfo::name= without stripping the stamp, and =resolve_branch=
+  (=branch.rs:188=) matches a user argument with
+  =b.name.as_deref() == Some(arg)=. So for a branch created with
+  =--name my-feature= the stored name is =ah-owner=branch-…;my-feature=, the
+  comparison never succeeds, and =ah agent branch enter my-feature= and
+  =ah agent branch delete my-feature= fail with =Branch 'my-feature' not found=.
+
+  The same raw name is shown by =ah agent branch list= (text and the =name=
+  field of =--json=, =branch.rs:526=) and as the label in the fuzzy selector
+  (=branches_to_items=). Only the "Created branch:" line strips it
+  (=display_name_from_stamp=).
+
+* Expected
+
+  =specs/CLI/server.md:3955-3966@0abed1535a= (§ ah agent branch enter):
+  "BRANCH  Branch ID or name (opens fuzzy selector if omitted)", with the
+  example =ah agent branch enter my-feature -- bash -c "make test"= (line
+  3981) after =ah agent branch create --name my-feature= (line 3941). § ah
+  agent branch delete (line 4011) takes "Branch ID or name" and shows
+  =ah agent branch delete my-feature --force --yes=; § Stacking with ah
+  sandbox (line 4050) begins with =ah agent branch enter my-feature=.
+  =--name= is a "Human-readable name for the branch" (line 3927).
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run. Line references given
+  @0abed1535a are unchanged at 70a2eb2cae.
+
+  Inferred from code reading: =stamp_owner_in_name= formats
+  =ah-owner={owner_id};{name}=; =create_branch_via_transport= sends it as the
+  branch name; no code on the list/resolve path calls
+  =display_name_from_stamp= or =parse_owner_from_name=. The tests in
+  =crates/ah-cli/tests/agent_branch_cli.rs= only parse arguments; none enters
+  or deletes a branch by name.
+
+* Related
+
+  - =milestones/Task-Resource-Management.milestones.org= (R3.1 owner stamp
+    that introduced the name marker).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  With AgentHarborFS mounted and a snapshot present:
+  =ah agent branch create --no-enter --name my-feature=, then
+  =ah agent branch list --json= (name shows the =ah-owner== prefix) and
+  =ah agent branch enter my-feature -- true= (fails "not found"). A test
+  idea: create via the control transport mock, then call =resolve_branch=
+  with the user name.

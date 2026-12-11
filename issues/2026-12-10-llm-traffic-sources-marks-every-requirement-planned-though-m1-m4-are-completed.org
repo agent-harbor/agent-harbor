@@ -1,0 +1,47 @@
+#+TITLE: LLM-Traffic-Sources marks the spec and every requirement "☐ Planned" though milestones M1-M4 are completed and the code ships
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/LLM-Traffic-Sources.md= (Status, LTS-AREQ1-5), =milestones/2026-11-06-LLM-Traffic-Sources.milestones.org=
+  :severity: low
+  :classification: CONTRADICTS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  The availability report, proxy and tunnel records, gray button and redaction
+  are implemented (=crates/ah-llm-traffic/src/sources.rs=,
+  =crates/ah-rest-api-contract/src/llm_traffic_sources.rs=,
+  =crates/llm-api-proxy/src/remote/traffic_report.rs=,
+  =webui/app/src/pages/task-details/LlmTrafficTab.tsx=).
+  milestones/2026-11-06-LLM-Traffic-Sources.milestones.org:8 says
+  ":next_steps: M1-M4 are done". M1 (:31), M2 (:74) and M3 (:115) are
+  =:status: completed= and have verification lists.
+
+* Expected
+
+  The spec's own status says nothing is built:
+  specs/LLM-Traffic-Sources.md:9@0abed1535a "**Status:** ☐ Planned." and
+  "☐ Planned." under LTS-AREQ1 (:59), LTS-AREQ2 (:76), LTS-AREQ3 (:91),
+  LTS-AREQ4 (:104) and LTS-AREQ5 (:115). The milestones file records them as
+  delivered. The markers should be ✓ (or the project's implemented marker)
+  with the milestone references, so readers do not treat enforced behaviour as
+  unbuilt.
+
+* Evidence
+
+  Spec and milestone reading at 0abed1535a, re-checked at 455b516656, unchanged (code read, not run).
+
+* Related
+
+  - milestones/2026-11-06-LLM-Traffic-Sources.milestones.org (M1-M4 =completed=)
+
+* Confirmation
+
+  Not yet confirmed. By reading: the cited lines at 0abed1535a show "☐ Planned." on the spec
+  (:9) and on LTS-AREQ1 to LTS-AREQ5, while the milestones file records M1-M4 as done;
+  expected: the implemented marker with the milestone references. No test is needed for this
+  stale text.

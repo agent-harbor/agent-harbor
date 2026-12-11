@@ -193,36 +193,54 @@ with `reason: "login_expired"`, and when it knows the session's account
 and the inbox read it as `state_reason` (§ Where the state is computed and how
 it travels).
 
+_Approved 2026-12-10 by ZK (login_expired rotation)._ Relayed by fm-mgr.
+
 **Credential rotation.** The item is not answered with text. The inbox hands
 it to credential rotation, which tries these remedies in order:
 
-1. **Switch the account.** If the session's policy permits another account and
-   the session is not named to one account, the session is switched to it.
-   This is the switch an unhealthy account triggers
-   (`account_switched`, reason `account_unhealthy`).
-2. **Renew the login.** Otherwise the account is re-authenticated
-   (`ah credentials reauth <account>`,
-   [Credentials-Management.md](Credentials-Management.md#ah-credentials-reauth)).
-   Where this needs a person, it raises a `login_request`.
+1. **Switch the account.** If a remote proxy of the organization serves the
+   session, its policy permits another account and the session is not named
+   to one account, the session is switched to that account. Rotation asks for
+   the switch that the operator's `POST /api/v1/sessions/{id}/account-switch`
+   performs, with the `balanced` strategy, and the switch is recorded as
+   `SessionAccountSwitched` with the reason `auth_failure`.
+2. **Renew the login.** Otherwise (no remote proxy serves the session, as
+   for the agent's own login behind the host's local proxy, or the switch is
+   refused: `no_alternate`, `pinned`, …), rotation renews the login itself
+   by raising a login request bound to the session
+   ([Interactive-Login-Requests.md](Interactive-Login-Requests.md)), for the
+   agent's login provider (`claude`, `chatgpt`, `gemini`, …), without waiting
+   for anyone to ask for it (operator decision, 2026-12-10). The request is
+   the interactive part: a person completes the sign-in in its login
+   surface. The server runs nothing interactive itself.
 
-Once the session has a working login, rotation resumes it automatically
-(`SessionResumed`) with a continuation prompt, so the interrupted turn runs
-again. No one confirms the resume (operator decision, 2026-12-10).
+Once the session has a working login (the switch is done, or the login
+request is completed), rotation resumes it automatically with a
+continuation prompt, so the interrupted turn runs again. A completed
+rotation login request delivers that prompt in place of the generic
+login-completed message. No one confirms
+the resume (operator decision, 2026-12-10). The prompt is delivered as any
+prompt is (a direct session's through its origin), at most once per wait,
+and rotation then records `SessionResumed` (deliverer `system`), which
+releases the wait whatever the recorder publishes.
+
+Rotation runs on the server that holds the session's inbox item, once for
+each wait. It runs whoever manages the session, and the Manager's scheduler
+leaves `login_expired` items to it. The item carries what rotation did as
+its `rotation` block: `outcome` (`rotating`; `login_requested`, with the
+`loginRequestId`, once it raised the login request; `needs_operator` when it
+could neither switch nor raise one), the `reason` (the switch's refusal code,
+such as `holder_unreachable` or `no_alternate`) and the operator's `actions`
+([REST-Service/API.md](REST-Service/API.md), the inbox item). A switched
+and resumed session leaves the inbox.
 
 A Manager may run the whole rotation on a session it manages: the switch to a
-permitted alternate account, and `ah credentials reauth`. A reauth that needs
-a person raises its `login_request` to the operator, as it does for any other
-caller (operator decision, 2026-12-10).
+permitted alternate account, and the login request, which reaches the
+operator as any login request does (operator decision, 2026-12-10).
 
-When rotation cannot act, the item stays with the operator and offers the
-actions it has:
-
-- for an account that Agent Harbor does not hold, such as the agent's own
-  login in the operator's home, it offers to send `/login` to the session,
-  after which the agent's sign-in is an
-  [AQA-AREQ4](Agent-Question-Automation.md#aqa-areq4) prompt of kind `login`;
-- for an account that rotation tried to renew and failed, it offers to
-  re-authenticate that account.
+Besides completing the login request, the item offers `send_login`: it sends
+`/login` to the session, after which the agent's sign-in is an
+[AQA-AREQ4](Agent-Question-Automation.md#aqa-areq4) prompt of kind `login`.
 
 **Release.** The wait is released as a question's is: by a resume, by a
 published state other than `waiting_on_operator` and `ended`, or by

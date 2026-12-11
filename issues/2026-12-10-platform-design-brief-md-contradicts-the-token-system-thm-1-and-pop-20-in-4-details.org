@@ -1,0 +1,84 @@
+#+TITLE: Platform-Design-Brief.md contradicts the token system, THM-1 and POP-20 in 4 details (gray-800 borders, "yellow=open", a blurred modal backdrop, two themes on a dark page)
+# cspell:ignore neoncyan
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =specs/Design-System/Platform-Design-Brief.md=; =webui/shared/src/components/sign-in/SignInShell.tsx=; =webui/shared/src/components/common/Modal.tsx=; =webui/app/src/app.css= (=.modal-backdrop=)
+  :spec: =specs/Design-System/Platform-Design-Brief.md= (Product-Specific Patterns, Dual Theme Evaluation); =specs/Design-System/WebUI-Design-Brief.md= (Colour harmony, What to avoid); =specs/Design-System/Design-System.md= (status tokens); =specs/Design-System/Themes.md= THM-1; =specs/Design-System/WebUI/modals-and-popups.md= POP-20
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  The brief tells a visual reviewer what to expect on the platform pages.
+  Four of its lines contradict the specs it inherits from, and the code
+  follows those specs. Each item can be fixed on its own.
+
+  - [ ] *Table borders.* =Platform-Design-Brief.md:13=: "Data tables:
+    gray-800 borders". That is a hard-coded Tailwind palette colour where the
+    =--border-default= token exists.
+  - [ ] *Invoice status colours.* =:15=: "status badges (green=paid,
+    yellow=open, red=failed)". The status token map has no "open" state and
+    no yellow; it maps "paid" to =--status-success= and nothing else of
+    billing (=Design-System.md:183-193=).
+  - [ ] *Modal backdrop.* =:16=: "Modals: backdrop-blur overlay". POP-20
+    allows at most a 4 px blur, and the code has none: =.modal-backdrop= is
+    colour only (=webui/app/src/app.css:2868-2870=), and =Modal.tsx= has no
+    =backdrop-blur= or =backdrop-filter=.
+  - [ ] *Themes and page background.* =:11= "Auth pages: centered card on
+    dark page background" and =:33-35= "Both themes (Dark Neon Cyan and Light
+    Figma Clean) must pass". There are eleven themes, and the sign-in shell
+    uses the themed =bg-surface-page= (=SignInShell.tsx:37=), so the page is
+    light in the light themes.
+
+  Severity: low. A reviewer brief; a reviewer who follows it would flag
+  correct pages or ask for forbidden styling.
+
+* Expected
+
+  - =specs/Design-System/WebUI-Design-Brief.md:460-463= (Colour harmony): "no
+    hard-coded Tailwind palette colours (=text-cyan-300=, =bg-gray-700=,
+    =border-purple-400/30=) where a token exists"; and =:601-602= ("What to
+    avoid: hard-coded Tailwind colours such as =bg-gray-700= ...").
+  - =specs/Design-System/Design-System.md:183-193=: the status tokens, with
+    =--status-success= "Completed, paid, healthy (green)" and no "open".
+  - =specs/Design-System/WebUI/modals-and-popups.md:186-191= (POP-20
+    Backdrop): "with at most a 4 px blur (=backdrop-blur-sm=)".
+  - =specs/Design-System/Themes.md:25-39= (THM-1 The themes): eleven themes,
+    dark and light.
+
+  Proposed: the brief says "the =--border-default= hairline", names the
+  status token for an open invoice (or says "neutral"), quotes POP-20 for the
+  backdrop, says "the page background (=--surface-page=)", and asks for the
+  evaluation in every theme (or at least one dark and one light theme).
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git show origin/agents:specs/Design-System/Platform-Design-Brief.md | sed -n 9,35p=.
+  - =git grep -n 'backdrop-blur\|backdrop-filter' origin/agents -- webui/shared/src/components/common/Modal.tsx= finds nothing.
+  - =git show origin/agents:webui/shared/src/components/sign-in/SignInShell.tsx | sed -n 35,38p=.
+  - Not checked: the plan cards, billing badges, danger zone and admin pages
+    themselves, because the =platform= submodule is empty in the audited
+    checkout.
+  - Inferred from source, not measured.
+
+* Related
+
+  - =issues/2026-12-10-theme-dark-neoncyan-md-still-lists-the-pre-fix-token-values-and-glow-and-blur-effects-the-webui-does-not-use.org=
+    and
+    =issues/2026-12-10-theme-light-figma-md-still-lists-the-pre-fix-token-values-and-names-figma-as-the-light-themes-source-of-truth.org=
+    (the same =backdrop-blur-md= claim in the theme files).
+
+* Confirmation
+
+  Not yet confirmed. No program run can demonstrate this: two documents
+  disagree. It is confirmed by an independent reader re-checking the quotes
+  in * Observed and * Expected against both documents at the current tip, and
+  closed by the edit that makes them agree.

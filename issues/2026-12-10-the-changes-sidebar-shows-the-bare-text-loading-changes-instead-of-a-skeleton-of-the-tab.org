@@ -1,0 +1,75 @@
+#+TITLE: The changes sidebar shows the bare text "Loading changes…" instead of a skeleton of the tab
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/components/changes-sidebar/ChangesSidebar.tsx= (=ChangesSidebar=, the tab panel's =Show= fallback)
+  :spec: =specs/Design-System/WebUI/right-sidebar.md= RSB-50 (2.6 Whole-sidebar states)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  Until the first read of the changes service resolves, every tab except the
+  page's own Code view shows one line of muted text:
+
+  =webui/app/src/components/changes-sidebar/ChangesSidebar.tsx:451-453@70a2eb2cae=:
+  #+begin_src tsx
+  <Show
+    when={loaded() || (currentTab() === 'code' && props.renderCode !== undefined)}
+    fallback={<p class="p-2 text-xs text-muted">Loading changes…</p>}
+  #+end_src
+
+  There is no skeleton anywhere in =webui/app/src/components/changes-sidebar/=
+  (=git grep -n -i 'skeleton\|animate-pulse'= finds nothing in =ChangesSidebar.tsx=).
+  When the data arrives, three-card-high content replaces a 20 px line, so
+  everything below the filter box shifts.
+
+  The story =changes-sidebar--loading= exists (the stand-in's =pending=
+  option) and §9 marks it "Done", but it shows only this text.
+
+  Severity: medium. The brief names this exact text as an anti-pattern; the
+  panel jumps when the cards arrive.
+
+* Expected
+
+  =specs/Design-System/WebUI/right-sidebar.md:380-385@70a2eb2cae= (RSB-50,
+  "2.6 Whole-sidebar states"): "**Loading:** a skeleton in the shape of the
+  active tab's content (three card outlines for Requirements; a header bar
+  and code lines for Code), not the bare text "Loading changes…"; the tab bar
+  and filter are drawn at once, so nothing below them shifts when data
+  arrives."
+
+  The §8 anti-pattern list repeats it
+  (=right-sidebar.md:557@70a2eb2cae=): "'Loading changes…' as the only loading
+  state".
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Read of =ChangesSidebar.tsx:430-456@70a2eb2cae=.
+  - =git grep -n -i 'retry\|skeleton\|animate-pulse' origin/agents -- webui/app/src/components/changes-sidebar/ChangesSidebar.tsx=: no hits.
+  - Inferred from source, not measured.
+
+* Related
+
+  - =specs/Design-System/WebUI/spec-audit.md:646-650@70a2eb2cae= records that
+    no PRD-level spec states this state (a spec gap). It does not record this
+    implementation gap.
+  - The error banner of the same sidebar has no Retry:
+    =issues/2026-12-10-the-changes-sidebar-error-banner-has-no-retry-and-a-hidden-sidebar-never-recovers.org=.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: a component test with a =listAreqs= that never resolves. Assert
+  the tab panel holds card-outline skeleton nodes (three on Requirements) and
+  no text "Loading changes…". A play function on =changes-sidebar--loading=
+  can measure that the first card's top edge does not move when the read
+  resolves.

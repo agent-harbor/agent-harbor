@@ -71,7 +71,9 @@ export type VoiceRingEvent =
       ringId: string;
       outcome: VoiceRingOutcome;
       by?: VoiceSurface | undefined;
-    };
+    }
+  /** Show on… (WebUI-PRD.md WCALL-AREQ9): show call `callId` on surface `surface`. */
+  | { event: 'display'; callId: string; title: string; surface: string };
 
 /** What a response came to: won (with the call an answer opened), or lost to
  * an earlier response, whose outcome and surface the hub's `409` names. */
@@ -84,6 +86,7 @@ export const VOICE_RING_SSE_EVENTS = {
   started: 'ring_started',
   updated: 'ring_updated',
   ended: 'ring_ended',
+  display: 'display',
 } as const;
 
 const OUTCOMES: readonly string[] = ['answered', 'declined', 'later', 'text_me', 'unanswered'];
@@ -160,6 +163,12 @@ export function parseVoiceRingEvent(name: string, data: string): VoiceRingEvent 
     if (typeof ringId !== 'string' || !isOutcome(outcome)) return null;
     const by = readSurface(body['by']);
     return by ? { event: name, ringId, outcome, by } : { event: name, ringId, outcome };
+  }
+  if (name === VOICE_RING_SSE_EVENTS.display) {
+    const { callId, title, surface } = body;
+    return typeof callId === 'string' && typeof title === 'string' && typeof surface === 'string'
+      ? { event: name, callId, title, surface }
+      : null;
   }
   return null;
 }

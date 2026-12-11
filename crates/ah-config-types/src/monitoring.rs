@@ -287,6 +287,12 @@ impl std::error::Error for PlaintextWriterForbidden {}
 #[derive(Debug)]
 pub struct PlaintextArtifactDir {
     dir: PathBuf,
+    /// The cap on the bodies the writer keeps (`specs/LLM-Request-Capture.md`
+    /// LRC-AREQ8, `llm-proxy.capture-max-bytes`); `None` is uncapped.
+    max_bytes: Option<u64>,
+    /// Whether an exchange's files are removed once its events went to a
+    /// connected recorder (LRC-AREQ8); the capture wrapper turns it on.
+    remove_recorded: bool,
     /// Private, unit-valued: blocks struct-literal construction from any other
     /// module or crate.
     _sealed: (),
@@ -303,8 +309,36 @@ impl PlaintextArtifactDir {
     pub fn for_trusted_local(_witness: &TrustedLocalWitness, dir: impl Into<PathBuf>) -> Self {
         Self {
             dir: dir.into(),
+            max_bytes: None,
+            remove_recorded: false,
             _sealed: (),
         }
+    }
+
+    /// Cap the bodies the writer keeps at `max_bytes`: past it the oldest
+    /// exchanges are evicted first (LRC-AREQ8).
+    #[must_use]
+    pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_bytes = Some(max_bytes);
+        self
+    }
+
+    /// The cap [`Self::with_max_bytes`] set, if any.
+    pub fn max_bytes(&self) -> Option<u64> {
+        self.max_bytes
+    }
+
+    /// Remove an exchange's files once its events went to a connected
+    /// recorder, whose fallback is their only reader (LRC-AREQ8).
+    #[must_use]
+    pub fn removing_recorded_exchanges(mut self) -> Self {
+        self.remove_recorded = true;
+        self
+    }
+
+    /// Whether [`Self::removing_recorded_exchanges`] was asked for.
+    pub fn removes_recorded_exchanges(&self) -> bool {
+        self.remove_recorded
     }
 
     /// Decide whether the plaintext writer runs, from the session trust class and

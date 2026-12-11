@@ -3915,6 +3915,38 @@ pub struct InboxCallVerdict {
     pub title: String,
 }
 
+/// The credential rotation of an [`InboxItemKind::LoginExpired`] item
+/// (`specs/Session-Activity-States.md` § An expired login): what rotation did
+/// about the session's expired login, and what it leaves to the operator.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxLoginRotation {
+    /// `rotating` while rotation runs; `login_requested` once it could not
+    /// switch the account and raised a login request to renew the login
+    /// ([`InboxLoginRotation::login_request_id`]), whose completion resumes
+    /// the session; `needs_operator` when it could do neither. A rotation
+    /// that switched the account, or whose login request completed, resumes
+    /// the session, whose wait then leaves the inbox.
+    pub outcome: String,
+    /// Why rotation left the item to the operator: `holder_unreachable` (no
+    /// remote proxy of the organization serves the session, such as the
+    /// agent's own login behind this host's local proxy), `no_alternate`,
+    /// `pinned` (the session was launched with a named account), or the
+    /// switch's other failure codes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The login request rotation raised to renew the session's login
+    /// (`GET /api/v1/login-requests/{id}`), for `login_requested`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_request_id: Option<String>,
+    /// What the operator can do besides completing the login request:
+    /// `send_login` (send `/login` to the agent, whose sign-in then waits as
+    /// a `login` prompt).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<String>,
+}
+
 /// The command a [`InboxItemKind::InteractiveCommand`] item was handed over
 /// with (`specs/REST-Service/API.md` § Inbox, AAH-AREQ5).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -4178,6 +4210,14 @@ pub struct InboxItem {
     /// the daemon's own items. The pair (`server`, `id`) identifies an item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
+    /// The base URL of the connected server the item lives on, alongside
+    /// `server`: the catalog entry's `url` with any path prefix, and no
+    /// userinfo, query, fragment or trailing `/`. A client opens an item with
+    /// no `session` under it (an `unreviewed_note` at
+    /// `<serverOrigin>/notes?note=<id>`). Absent for the daemon's own items
+    /// (`specs/REST-Service/API.md` § Inbox; approved 2026-12-10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_origin: Option<String>,
     /// The request the agent parked under, when it named one: the feedback
     /// request an answer to the item resolves (not an LLM request id). A
     /// Manager's scheduler on another server reads it, and so this and the
@@ -4209,6 +4249,10 @@ pub struct InboxItem {
     /// The command of an [`InboxItemKind::InteractiveCommand`] item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<InboxInteractiveCommand>,
+    /// The credential rotation of an [`InboxItemKind::LoginExpired`] item
+    /// (`specs/Session-Activity-States.md` § An expired login).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<InboxLoginRotation>,
     /// The call of a [`InboxItemKind::CallVerdict`] item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<InboxCallVerdict>,
@@ -14195,6 +14239,11 @@ impl std::fmt::Display for FeedbackStatus {
     }
 }
 
+/// The refusal of a feedback request that names no session
+/// ([`CreateFeedbackRequest::validate_contract`]).
+pub const FEEDBACK_SESSION_REQUIRED: &str =
+    "sessionId is required: every feedback request names the session that asks it";
+
 /// Request body for creating a new feedback request.
 ///
 /// POST /api/v1/tasks/{id}/feedback
@@ -14232,12 +14281,22 @@ pub struct CreateFeedbackRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<serde_json::Value>,
 
-    /// Optional session ID that created this request
+    /// The session that asks. Every feedback request names its session, so an
+    /// async request is an inbox item of that session; a request without it
+    /// is refused with `400`.
+    //
+    // Required on the wire (`specs/REST-Service/API.md` § "Create a feedback
+    // request"), and enforced by `validate_contract`. It is an `Option` in
+    // Rust only so a request that omits it is read and then refused with a
+    // problem naming the field, rather than rejected by the JSON extractor
+    // with a generic deserialization error.
     #[serde(
         rename = "sessionId",
         alias = "session_id",
+        default,
         skip_serializing_if = "Option::is_none"
     )]
+    #[cfg_attr(feature = "utoipa", schema(required = true, value_type = String))]
     pub session_id: Option<String>,
 
     /// Path to directory containing HTML content (relative to .ah/feedback/)
@@ -14334,9 +14393,25 @@ impl CreateFeedbackRequest {
             .unwrap_or_default()
     }
 
-    /// Validate feedback-type-specific request fields that cannot be expressed
-    /// with field-level validators alone.
+    /// The session the request names, if it names a non-blank one.
+    #[must_use]
+    pub fn named_session(&self) -> Option<&str> {
+        self.session_id.as_deref().map(str::trim).filter(|session| !session.is_empty())
+    }
+
+    /// Validate the request as the wire contract requires it: the body
+    /// ([`Self::validate_body`]) and the `sessionId` every request names.
     pub fn validate_contract(&self) -> Result<(), String> {
+        if self.named_session().is_none() {
+            return Err(FEEDBACK_SESSION_REQUIRED.to_string());
+        }
+        self.validate_body()
+    }
+
+    /// Validate feedback-type-specific request fields that cannot be expressed
+    /// with field-level validators alone — everything [`Self::validate_contract`]
+    /// checks except the asking session.
+    pub fn validate_body(&self) -> Result<(), String> {
         if let Some(questions) = &self.questions {
             // Related options (specs/Agent-Feedback.md § "Related options"):
             // the questions replace `options`, and a request in which some

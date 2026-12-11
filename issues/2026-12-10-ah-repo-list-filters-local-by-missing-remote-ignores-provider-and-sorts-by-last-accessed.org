@@ -1,0 +1,56 @@
+#+TITLE: =ah repo list= treats =--local= as "has no remote", ignores =--provider=, and sorts by last access by default
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/repo.rs= (=ListArgs=, =list_repositories=)
+  :spec: =specs/CLI/repo.md= § "ah repo list", lines 21-24 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =list_repositories= (=crates/ah-cli/src/repo.rs:725-759@0abed1535a=):
+
+  - =--provider <NAME>= is parsed and then ignored: the filter is
+    =repos.retain(|_repo| true)= with a =TODO: Implement provider tracking=
+    (=repo.rs:736-743=). Any provider name, including a nonexistent one,
+    returns the whole catalog.
+  - =--local= keeps only repositories whose =remote_url= is =None=
+    (=repo.rs:746-748=). A repository found by =ah repo scan= that has an
+    =origin= is hidden, and nothing records which provider discovered a
+    repository.
+  - =ListArgs::sort= defaults to =last-accessed= (=repo.rs:106-108=).
+
+* Expected
+
+  =specs/CLI/repo.md:21-24@0abed1535a=:
+  "=--local= Only show repositories discovered via local filesystem
+  scanning", "=--provider <NAME>= Filter by provider name (e.g.,
+  'local')", "=--sort <FIELD>= Sort by: name, path, or last-accessed
+  (default: name)".
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading of =list_repositories= and =ListArgs= at
+  0abed1535a; =RepositoryInfo= carries no provider field (the TODO says so).
+
+* Related
+
+  =milestones/Multi-Repository-Support.status.md= Milestone 3.1 marks
+  "filtering (by provider, local-only ...)" done.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Scan a directory holding one repository with a remote and one without.
+  =ah repo list --local= shows only the one without a remote;
+  =ah repo list --provider no-such-provider= shows both; =ah repo list=
+  orders by last access, not by name.

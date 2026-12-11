@@ -30,17 +30,14 @@
 
 use std::time::Duration;
 
-/// The environment variable selecting the [`CoordinationMode`].
-pub const COORDINATION_MODE_ENV: &str = "AH_COORDINATION_MODE";
-/// The environment variable naming this replica.
-pub const NODE_ID_ENV: &str = "AH_NODE_ID";
-/// The environment variable naming the deployment the replicas form.
-pub const DEPLOYMENT_ID_ENV: &str = "AH_DEPLOYMENT_ID";
+// The variable names and the id resolution live in the lowest crate every
+// reader of the ids depends on (`ah_domain_types::replica_ids`, G7), so the
+// server's identity and each component's id follow one rule.
+pub use ah_domain_types::replica_ids::{
+    COORDINATION_MODE_ENV, DEFAULT_DEPLOYMENT_ID, DEPLOYMENT_ID_ENV, NODE_ID_ENV,
+};
 /// The environment variable overriding [`DEFAULT_NODE_LEASE_TTL`], in seconds.
 pub const NODE_LEASE_TTL_ENV: &str = "AH_NODE_LEASE_TTL_SECS";
-
-/// The deployment id of a single-node server that names none.
-pub const DEFAULT_DEPLOYMENT_ID: &str = "ah-local";
 
 /// How long a replica's node lease (and each singleton lease it holds) lives
 /// without renewal. A replica renews at a third of it, so one missed renewal
@@ -132,18 +129,13 @@ impl ReplicaIdentity {
                 _ => return Err(ReplicaIdentityError::BadLeaseTtl(raw)),
             },
         };
-        let (node_id, deployment_id) = if mode.is_multi_replica() {
-            (
-                set(NODE_ID_ENV).ok_or(ReplicaIdentityError::MissingIdentity(NODE_ID_ENV))?,
-                set(DEPLOYMENT_ID_ENV)
-                    .ok_or(ReplicaIdentityError::MissingIdentity(DEPLOYMENT_ID_ENV))?,
-            )
-        } else {
-            (
-                set(NODE_ID_ENV).unwrap_or_else(default_node_id),
-                set(DEPLOYMENT_ID_ENV).unwrap_or_else(|| DEFAULT_DEPLOYMENT_ID.to_string()),
-            )
+        let missing = |error: ah_domain_types::replica_ids::MissingReplicaId| {
+            ReplicaIdentityError::MissingIdentity(error.variable)
         };
+        let node_id =
+            ah_domain_types::replica_ids::node_id(&lookup, default_node_id).map_err(missing)?;
+        let deployment_id =
+            ah_domain_types::replica_ids::deployment_id(&lookup).map_err(missing)?;
         Ok(Self {
             mode,
             node_id,

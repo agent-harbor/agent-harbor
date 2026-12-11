@@ -1,0 +1,86 @@
+#+TITLE: dashboard.md misnames the status colour tokens, keeps fixed-defect notes and lists stories that do not exist
+# cspell:ignore featurecatalog herocard
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =specs/Design-System/WebUI/dashboard.md= (spec text); checked against =webui/app/src/app.css= (status tokens), =webui/shared/src/components/task-feed/session/TaskCard.tsx=, =SessionCardView.tsx=, =webui/app/src/components/task-feed/session/TaskFeedSessionsSection.tsx=, =webui/app/src/components/task-details/FeatureCatalog.stories.tsx=
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-6, DASH-12, DASH-13, DASH-17, DASH-27, DASH-55, DASH-56, DASH-57, DASH-66, § 9
+  :kind: stale
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  Each item can be corrected and ticked off on its own. All lines @70a2eb2cae.
+
+  Colour statements that contradict DASH-57 and the tokens:
+
+  - [ ] *DASH-13* (=dashboard.md:135-136=): "blue fill (=--status-active= is orange and cyan is
+    feedback; the PRD fixes blue)". DASH-57 (=:359-362=) says "running blue (=--status-active=)", and
+    the token is blue: =#38bdf8= dark, =#0891b2= light (=webui/app/src/app.css:312=, =:523=).
+  - [ ] *DASH-66* (=:395-398=): "amber blocked border uses =--status-warning= =#ca8a04=". DASH-57 and the
+    code use =--status-waiting= for blocked amber (=#b98000= light, =app.css:527=); =--status-warning=
+    is orange (=#ea580c=, =app.css:529=), DASH-57's "stalled orange".
+  - [ ] *DASH-17 / DASH-66 vs DASH-56*: DASH-17 (=:153-156=) asks a blocked card for an "amber border
+    (≥ 3:1 against the page)", while DASH-56 (=:351-358=) says "Card boundaries are the structural
+    hairline (=--border-default=, 1.2–1.7:1) … its bordered buttons stay the only strong edges inside
+    it", and WUI-HF-5a keeps one boundary per separation. The spec should say which carries
+    "blocked": the chip and glyph (as the code's pills do) or the border.
+
+  Stale "today … fails" notes:
+
+  - [ ] *DASH-6* (=:96-97=): "(today 7 px — fails)". The card no longer draws a repository glyph; it
+    shows the repository name as text (=webui/shared/src/components/task-feed/session/SessionCardView.tsx:549=).
+    DASH-6 should say whether a mark is still wanted.
+  - [ ] *DASH-12* (=:133-134=): "Today the Feature Catalog panel title and planning use amber —
+    fails." The panel title is =text-secondary= (=TaskCard.tsx:209=), and the phase icons avoid the
+    input-state colours (=TaskCard.tsx:105-114=).
+  - [ ] *DASH-27* (=:197-198=): "today =text-gray-900=, invisible in dark". The empty heading is
+    =text-sm font-semibold text-heading= (=webui/app/src/components/task-feed/session/TaskFeedSessionsSection.tsx:149=).
+  - [ ] *DASH-55* (=:348-350=): "the agent name (today =text-white/40= ≈ 3.2:1 — fails), the timestamp
+    (=zinc-400=), and =--text-muted= (dark =#475c85= is 2.6:1 …)". No =text-white/40= or =zinc-400= is
+    left in the sources, and dark =--text-muted= is =#8190b5= (=app.css:270=).
+
+  Story ids that do not exist:
+
+  - [ ] *§ 9* (=:463-464=) lists =task-details-featurecatalog--early-research=, =--prioritized= and
+    =--in-progress=. =webui/app/src/components/task-details/FeatureCatalog.stories.tsx= exports
+    =ReadOnly=, =Interactive=, =EditStates=, =Graph= and =Empty= (=:55-141=). =--interactive= and
+    =--empty= exist.
+
+  Severity: low. Spec text; a reader following DASH-13 or DASH-66 picks the
+  wrong token.
+
+* Expected
+
+  The brief names each colour by the token DASH-57 assigns, settles the blocked-border question
+  once, states only what must hold, and lists only stories that exist.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =grep -rn -E 'text-white/40|zinc-400|text-gray-900' webui/app/src webui/shared/src= (outside tests
+    and stories) finds nothing.
+  - =grep -n '^export const' webui/app/src/components/task-details/FeatureCatalog.stories.tsx=.
+  - Inferred from source, not measured.
+
+* Related
+
+  - =issues/2026-12-10-dashboard-md-still-specifies-the-removed-herocard-and-its-docked-variant.org=
+    (audit ah-ds-a: the HeroCard text and stories in § 9).
+  - =issues/2026-12-10-dash-15-colours-in-progress-features-cyan-which-dash-12-and-dash-57-reserve-for-feedback.org=
+    (audit ah-ds-a: another colour conflict in the same brief).
+  - =issues/2026-12-10-a-task-waiting-for-input-is-never-shown-blocked-or-sorted-first-on-the-dashboard.org=
+    (audit ah-ds-a: DASH-17's implementation gap).
+
+* Confirmation
+
+  Not yet confirmed. No program run can demonstrate this: it is documentation
+  text the code has moved past. It is confirmed by an independent reader
+  re-checking the quotes in * Observed against the cited code at the current
+  tip, and closed by the edit to the document.
