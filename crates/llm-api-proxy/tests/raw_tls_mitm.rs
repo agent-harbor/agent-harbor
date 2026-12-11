@@ -1330,8 +1330,9 @@ enum AgentTransport {
 ///    decoded body.
 ///
 /// Before the fix the frame went upstream as the agent sent it, secret
-/// included, and every reader of the body saw compressed bytes
-/// (`issues/2026-12-08-the-capture-reads-no-zstd-coded-request-body.org`).
+/// included, and every reader of the body saw compressed bytes (the issue
+/// of 2026-12-08, "The capture reads no zstd-coded request body", whose
+/// record the fix closed).
 ///
 /// @spec specs/Outbound-Secret-Shielding.md
 /// @spec specs/LLM-Request-Capture.md

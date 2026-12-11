@@ -1444,7 +1444,8 @@ mod tests {
     /// its decoded text and redacted like any other, not omitted as binary,
     /// and its linked `LlmApiCall` reads the model from the decoded text.
     ///
-    /// Regression: issues/2026-12-08-the-capture-reads-no-zstd-coded-request-body.org.
+    /// Regression for the issue of 2026-12-08, "The capture reads no
+    /// zstd-coded request body".
     /// @spec specs/LLM-Request-Capture.md#transparent-interposemitm-path
     #[test]
     fn a_zstd_request_is_stored_decoded_and_redacted() {
