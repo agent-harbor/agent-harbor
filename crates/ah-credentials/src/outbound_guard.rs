@@ -147,4 +147,108 @@ mod tests {
             "{chain}"
         );
     }
+
+    /// Names the value [`loopback_only_probe`] must observe; unset outside a
+    /// probe run, so the probe passes trivially in the ordinary test run.
+    const PROBE_EXPECT_ENV: &str = "AH_TEST_LOOPBACK_ONLY_PROBE_EXPECT";
+
+    /// Child half of [`the_switch_is_on_only_when_the_variable_is_1`]: reports
+    /// what [`loopback_only`] reads in this process.
+    #[test]
+    fn loopback_only_probe() {
+        let Ok(expected) = std::env::var(PROBE_EXPECT_ENV) else {
+            return;
+        };
+        assert_eq!(loopback_only().to_string(), expected);
+    }
+
+    /// The switch is on exactly when [`LOOPBACK_ONLY_ENV`] is `1` (surrounding
+    /// whitespace ignored), and off when it is unset or holds anything else.
+    ///
+    /// Each case runs [`loopback_only_probe`] in a child process of this test
+    /// binary with the variable set there, so this process's environment (read
+    /// by every concurrently running test that builds a client through
+    /// [`guard`]) never changes.
+    #[test]
+    fn the_switch_is_on_only_when_the_variable_is_1() {
+        use ah_process_output::ReliableOutput as _;
+        let log = crate::test_utils::TestLog::new("the_switch_is_on_only_when_the_variable_is_1");
+        let binary = std::env::current_exe().expect("test binary path");
+        for (value, expected) in [
+            (None, false),
+            (Some("1"), true),
+            (Some(" 1\n"), true),
+            (Some("0"), false),
+            (Some("true"), false),
+            (Some("11"), false),
+            (Some(""), false),
+        ] {
+            let mut command = std::process::Command::new(&binary);
+            command
+                .args(["--exact", "outbound_guard::tests::loopback_only_probe"])
+                .args(["--test-threads", "1"])
+                .env(PROBE_EXPECT_ENV, expected.to_string());
+            match value {
+                Some(value) => command.env(LOOPBACK_ONLY_ENV, value),
+                None => command.env_remove(LOOPBACK_ONLY_ENV),
+            };
+            let output = command.reliable_output().expect("run the probe");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            log.append(format!(
+                "value {value:?} expected {expected}: {}\n{stdout}{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            ));
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{LOOPBACK_ONLY_ENV}={value:?} must read as {expected}; log: {}",
+                log.path().display()
+            );
+        }
+    }
+
+    /// [`guard`] hands back the caller's builder with its configuration: a
+    /// default header set before guarding still reaches the server.
+    #[tokio::test]
+    async fn guard_keeps_the_callers_builder_configuration() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let log = crate::test_utils::TestLog::new("guard_keeps_the_callers_builder_configuration");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buffer = vec![0_u8; 8192];
+            let read = stream.read(&mut buffer).await.expect("read request");
+            let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n").await;
+            String::from_utf8_lossy(&buffer[..read]).into_owned()
+        });
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "x-ah-guard-probe",
+            reqwest::header::HeaderValue::from_static("kept"),
+        );
+        let client = guard(reqwest::Client::builder().no_proxy().default_headers(headers))
+            .build()
+            .expect("client");
+        let status = client
+            .get(format!("http://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .expect("request")
+            .status();
+        // Bounded, so a request that never reaches this listener fails the
+        // test instead of hanging it.
+        let request = tokio::time::timeout(std::time::Duration::from_secs(30), server)
+            .await
+            .expect("the listener saw the request")
+            .expect("server task")
+            .to_ascii_lowercase();
+        log.append(format!("status {status}\n{request}"));
+        assert_eq!(status.as_u16(), 204, "log: {}", log.path().display());
+        assert!(
+            request.contains("x-ah-guard-probe: kept"),
+            "the guarded client lost the builder's header; log: {}",
+            log.path().display()
+        );
+    }
 }
