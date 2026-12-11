@@ -461,4 +461,19 @@ mod tests {
             .expect("parse");
         assert_eq!(a.message.as_deref(), Some("use {braces} carefully"));
     }
+
+    /// A brace inside a quoted value is text even when it is unbalanced: a
+    /// lone `}` in the message neither ends the object nor truncates it.
+    #[test]
+    fn an_unbalanced_brace_inside_a_string_does_not_end_the_object() {
+        let a = ManagerAction::parse(
+            r#"Done. {"action":"continue","message":"close the } in main.rs, then the {"}"#,
+        )
+        .expect("parse");
+        assert_eq!(a.kind(), ManagerActionKind::Continue);
+        assert_eq!(
+            a.message.as_deref(),
+            Some("close the } in main.rs, then the {")
+        );
+    }
 }

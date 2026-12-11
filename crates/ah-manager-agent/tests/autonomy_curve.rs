@@ -224,3 +224,54 @@ async fn test_heartbeat_revisits_outstanding_decisions() {
         );
     }
 }
+
+/// A neutral context keeps the pre-M2 fixed behavior: it is anchored to its
+/// spec root and its curve is flat at 0.5, so however long a request waits,
+/// a heartbeat leaves the effective bias at 0.5.
+#[test]
+fn a_neutral_context_keeps_its_bias_however_long_a_request_waits() {
+    let mut ctx = DecisionContext::neutral("/repo/specs/Public");
+    assert_eq!(ctx.spec_root.as_deref(), Some("/repo/specs/Public"));
+    assert!(
+        (ctx.autonomy_bias - 0.5).abs() < 1e-9,
+        "a neutral context starts at 0.5, not {}",
+        ctx.autonomy_bias
+    );
+    let curve = ctx.autonomy_curve;
+    ctx.outstanding_requests.push(OutstandingRequest::opened(
+        "fr-1",
+        "Which storage engine?",
+        0,
+        0,
+        &curve,
+    ));
+    for now_ms in [0, HOUR_MS, 2 * HOUR_MS, 30 * 24 * HOUR_MS] {
+        let bias = ctx.recompute_bias(now_ms);
+        assert!(
+            (bias - 0.5).abs() < 1e-9,
+            "at {now_ms} ms the bias is {bias}"
+        );
+    }
+}
+
+/// A context built on a curve is anchored to the spec root it was given,
+/// keeps that curve and starts at its initial bias. The curve is not the
+/// default one, so keeping it is seen.
+#[test]
+fn a_context_on_a_curve_is_anchored_to_its_spec_root() {
+    let curve = AutonomyCurve {
+        initial: 0.3,
+        plateau: 0.8,
+        defer_for: Duration::from_secs(10 * 60),
+        ramp: Duration::from_secs(20 * 60),
+    };
+    assert_ne!(curve, AutonomyCurve::default_curve());
+    let ctx = DecisionContext::with_curve("/repo/specs/Public", curve);
+    assert_eq!(ctx.spec_root.as_deref(), Some("/repo/specs/Public"));
+    assert_eq!(ctx.autonomy_curve, curve);
+    assert!(
+        (ctx.autonomy_bias - 0.3).abs() < 1e-9,
+        "{}",
+        ctx.autonomy_bias
+    );
+}
