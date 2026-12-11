@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ah_local_db::RemoteState;
-use ah_repository_fetcher::RoundReport;
+use ah_repository_fetcher::{Exclusions, RoundReport};
 use common::{ORG, Remote, TestLog, base_environment, database, fetcher, git, script};
 use git_http_server::{BasicAuth, GitHttpServer, ServerOptions};
 
@@ -610,6 +610,286 @@ async fn a_password_in_a_remote_url_never_reaches_argv_the_mirror_or_the_store()
     assert!(
         !argv.contains(password),
         "a password on a command line:\n{argv}"
+    );
+    let leaked = files_containing(&state, password.as_bytes());
+    assert!(
+        leaked.is_empty(),
+        "the password reached the mirror or the database: {leaked:?}"
+    );
+}
+
+/// The credential references an organization's workspaces name for one
+/// remote are kept with it once each, in name order, whichever registration
+/// named them (§ "Credentials", "Per-tenant credentials": a multi-tenant
+/// round fetches with the first one the server serves); a registration that
+/// names none keeps them, and an empty reference is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn credential_references_are_kept_once_each_in_name_order() {
+    let mut log = TestLog::new("credential_references_are_kept_once_each_in_name_order");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let remote = Remote::new(dir.path(), "widget");
+    let db = database(dir.path()).await;
+    let fetcher = fetcher(
+        db,
+        dir.path(),
+        base_environment(&dir.path().join("home"), &[]),
+        None,
+    );
+    let url = remote.bare.display().to_string();
+    let admitted = Exclusions::default();
+    for (credential, expected) in [
+        (Some("deploy-b"), &["deploy-b"][..]),
+        (Some("deploy-a"), &["deploy-a", "deploy-b"][..]),
+        (Some("deploy-b"), &["deploy-a", "deploy-b"][..]),
+        (None, &["deploy-a", "deploy-b"][..]),
+    ] {
+        let spec = fetcher
+            .register_remote_url_with_credential(ORG, &url, credential, &admitted)
+            .await
+            .expect("registered")
+            .expect("not excluded");
+        log.record(format_args!("{credential:?}: {:?}", spec.credentials));
+        assert_eq!(spec.credentials, expected, "after {credential:?}");
+    }
+    let known = fetcher.known_remotes(ORG);
+    assert_eq!(known.len(), 1, "{known:?}");
+    assert_eq!(known[0].credentials, ["deploy-a", "deploy-b"]);
+    assert!(
+        fetcher
+            .register_remote_url_with_credential(ORG, &url, Some(""), &admitted)
+            .await
+            .is_err(),
+        "an empty reference is refused"
+    );
+}
+
+/// Only an SSH remote's refusal names the daemon's missing SSH agent
+/// (§ "Credentials", "The daemon's SSH agent"): an HTTP remote that demands
+/// a credential the environment lacks is `auth_required` with Git's reason
+/// alone, although this daemon has no agent either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_http_remotes_refusal_does_not_name_the_ssh_agent() {
+    let mut log = TestLog::new("an_http_remotes_refusal_does_not_name_the_ssh_agent");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let served = dir.path().join("served");
+    std::fs::create_dir_all(&served).expect("served");
+    Remote::new(&served, "private");
+    let server = GitHttpServer::start(
+        &served,
+        ServerOptions {
+            auth: Some(BasicAuth {
+                prefix: "/private.git/".into(),
+                user: "owner".into(),
+                expected: "Basic never-sent".into(),
+            }),
+            ..ServerOptions::default()
+        },
+    )
+    .expect("start the server");
+    let db = database(dir.path()).await;
+    // `base_environment` leaves `SSH_AUTH_SOCK` unset: the daemon has no agent.
+    let fetcher = fetcher(
+        db,
+        dir.path(),
+        base_environment(&dir.path().join("home"), &[]),
+        None,
+    );
+    let spec = fetcher
+        .register_remote_url(ORG, &server.url("private"), &Exclusions::default())
+        .await
+        .expect("registered")
+        .expect("not excluded");
+    let report = fetcher.run_round(ORG, &spec.remote_id).await.expect("round");
+    log.record(format_args!("round: {report:?}"));
+    let record = fetcher
+        .remote(ORG, &spec.remote_id)
+        .await
+        .expect("read the model")
+        .expect("a model row");
+    assert_eq!(record.state, RemoteState::AuthRequired, "{record:?}");
+    let error = record.last_error.unwrap_or_default();
+    assert!(
+        error.contains("could not read Username") || error.contains("terminal prompts disabled"),
+        "Git's reason: {error}"
+    );
+    assert!(
+        !error.contains("SSH agent") && !error.contains("SSH_AUTH_SOCK"),
+        "an HTTP refusal names the SSH agent: {error}"
+    );
+    assert!(
+        !server.take_requests().is_empty(),
+        "vacuity: the round reached the server"
+    );
+}
+
+/// The mirror's copy of a checkout's transport settings follows the
+/// checkout's configuration (§ "Credentials"): a round after the checkout
+/// changed a setting copies the new value in place of the old one, and a
+/// round after it removed the setting leaves none behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_changed_checkout_transport_setting_replaces_the_mirrors_copy() {
+    let mut log = TestLog::new("a_changed_checkout_transport_setting_replaces_the_mirrors_copy");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let remote = Remote::new(dir.path(), "widget");
+    let checkout = remote.clone_to(&dir.path().join("ws/widget"));
+    git(&checkout, &["config", "http.userAgent", "rsf-first"]);
+    let db = database(dir.path()).await;
+    let fetcher = fetcher(
+        db,
+        dir.path(),
+        base_environment(&dir.path().join("home"), &[]),
+        None,
+    );
+    let spec = fetcher
+        .register_checkout(ORG, &checkout, "origin", None, None)
+        .await
+        .expect("register");
+    fetcher.run_round(ORG, &spec.remote_id).await.expect("first round");
+    let mirror = fetcher.mirror(ORG, &spec.remote_id).expect("mirror").path;
+    let copied = |label: &str, log: &mut TestLog| {
+        let path = mirror.join("rsf-transport.config");
+        let text = if path.is_file() {
+            git(
+                &mirror,
+                &["config", "--file", "rsf-transport.config", "--list"],
+            )
+        } else {
+            String::new()
+        };
+        log.record(format_args!("{label}:\n{text}"));
+        text
+    };
+
+    let first = copied("first", &mut log);
+    assert!(first.contains("http.useragent=rsf-first"), "{first}");
+
+    git(&checkout, &["config", "http.userAgent", "rsf-second"]);
+    fetcher.run_round(ORG, &spec.remote_id).await.expect("second round");
+    let second = copied("second", &mut log);
+    assert!(second.contains("http.useragent=rsf-second"), "{second}");
+    assert!(!second.contains("rsf-first"), "{second}");
+
+    git(&checkout, &["config", "--unset", "http.userAgent"]);
+    fetcher.run_round(ORG, &spec.remote_id).await.expect("third round");
+    let third = copied("third", &mut log);
+    assert!(!third.contains("useragent"), "{third}");
+}
+
+/// A keep that completes a commit's closure from the upstream (the copy
+/// from a shallow checkout left it incomplete; `keeps` module, "The copy",
+/// 2) fetches with the password of the remote's URL, as a round does,
+/// although the mirror's configuration holds the URL without it
+/// (§ "Credentials").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_keep_completed_from_the_upstream_uses_the_urls_password() {
+    let mut log = TestLog::new("a_keep_completed_from_the_upstream_uses_the_urls_password");
+    let password = "rsf-pw-7f3a9c";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let served = dir.path().join("served");
+    std::fs::create_dir_all(&served).expect("served");
+    let remote = Remote::new(&served, "private");
+    // A pull request of two commits, on the upstream only under
+    // refs/pull/1/head: no round fetches it.
+    git(&remote.work, &["checkout", "-q", "-b", "pr1", "main"]);
+    remote.commit("pr1-a");
+    let head = remote.commit("pr1-b");
+    git(
+        &remote.work,
+        &[
+            "push",
+            "-q",
+            &remote.bare.display().to_string(),
+            "pr1:refs/pull/1/head",
+        ],
+    );
+    git(&remote.work, &["checkout", "-q", "main"]);
+    let server = GitHttpServer::start(
+        &served,
+        ServerOptions {
+            auth: Some(BasicAuth {
+                prefix: "/private.git/".into(),
+                user: "owner".into(),
+                // base64("owner:rsf-pw-7f3a9c")
+                expected: "Basic b3duZXI6cnNmLXB3LTdmM2E5Yw==".into(),
+            }),
+            ..ServerOptions::default()
+        },
+    )
+    .expect("start the server");
+    // A shallow checkout holding the pull request's head alone, whose
+    // origin is the served remote with the password in its URL.
+    let checkout = dir.path().join("ws/private");
+    std::fs::create_dir_all(checkout.parent().expect("parent")).expect("mkdir");
+    git(
+        dir.path(),
+        &[
+            "clone",
+            "-q",
+            "--depth=1",
+            &format!("file://{}", remote.bare.display()),
+            &checkout.display().to_string(),
+        ],
+    );
+    git(
+        &checkout,
+        &[
+            "fetch",
+            "-q",
+            "--depth=1",
+            "origin",
+            "+refs/pull/1/head:refs/heads/pr1",
+        ],
+    );
+    let url = format!("http://owner:{password}@{}/private.git", server.authority());
+    git(&checkout, &["remote", "set-url", "origin", &url]);
+
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).expect("state");
+    let db = database(&state).await;
+    let fetcher = fetcher(
+        db,
+        &state,
+        base_environment(&dir.path().join("home"), &[]),
+        None,
+    );
+    let spec = fetcher
+        .register_checkout(ORG, &checkout, "origin", None, None)
+        .await
+        .expect("register");
+    let report = fetcher.run_round(ORG, &spec.remote_id).await.expect("round");
+    log.record(format_args!("round: {report:?}"));
+    let RoundReport::Recorded { recorded, .. } = report else {
+        panic!("deferred");
+    };
+    assert_eq!(recorded.record.state, RemoteState::Ok, "{recorded:?}");
+    server.take_requests();
+
+    let kept = fetcher
+        .keep(
+            ORG,
+            &spec.remote_id,
+            "badges",
+            &head,
+            "pr-1",
+            Some(&checkout),
+        )
+        .await;
+    log.record(format_args!("keep: {kept:?}"));
+    assert_eq!(
+        kept.expect("keep"),
+        ah_repository_fetcher::KeepOutcome::CompletedFromUpstream
+    );
+    let requests = server.take_requests();
+    log.record(format_args!("keep requests: {requests:?}"));
+    assert!(
+        requests.iter().any(|(_, _, auth)| auth.is_some()),
+        "the keep's fetch sent the credential: {requests:?}"
+    );
+    let mirror = fetcher.mirror(ORG, &spec.remote_id).expect("mirror").path;
+    let pins = git(&mirror, &["for-each-ref", "--format=%(refname)"]);
+    assert!(
+        pins.lines().any(|line| line.ends_with(&format!("/keep/badges/{head}"))),
+        "{pins}"
     );
     let leaked = files_containing(&state, password.as_bytes());
     assert!(
