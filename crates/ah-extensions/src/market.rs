@@ -160,9 +160,10 @@ impl PublisherIdentity {
 }
 
 /// A **publisher designation**: the id permitted to publish, bound to its
-/// published Ed25519 public key. This is the trust anchor an installer verifies
-/// against — a signature from any other key fails, even if an artifact claims
-/// the right id.
+/// published Ed25519 public key. An installer verifies an artifact against the
+/// designation for its claimed id — a signature from any other key fails, even
+/// if an artifact claims the right id — and trusts it only when the configured
+/// [`TrustRoot`] holds that designation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublisherDesignation {
     /// The publisher's stable id.
@@ -240,11 +241,44 @@ impl PublisherDesignation {
 struct PublisherRegistry {
     #[serde(default)]
     publishers: Vec<PublisherDesignation>,
+    /// Which publisher owns each Extension name in this registry: the first
+    /// account (and key) to publish it. A later publish of the name by any
+    /// other account or key is refused, and [`Registry::verify`] refuses an
+    /// artifact under an owned name that another publisher signed. A registry
+    /// written before names were owned has no entries; the next publish of a
+    /// name records its owner from the versions already published.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    names: Vec<NameOwner>,
+}
+
+/// The owner of one Extension name in a registry (`[[names]]` in
+/// `publishers.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct NameOwner {
+    name: String,
+    publisher_id: String,
+    ed25519_public: String,
+}
+
+impl NameOwner {
+    /// Whether `publisher_id` signing with `ed25519_public` is this owner.
+    fn is(&self, publisher_id: &str, ed25519_public: &str) -> bool {
+        crate::update_policy::publisher_continues(
+            &self.publisher_id,
+            &self.ed25519_public,
+            publisher_id,
+            ed25519_public,
+        )
+    }
 }
 
 impl PublisherRegistry {
     fn get(&self, publisher_id: &str) -> Option<&PublisherDesignation> {
         self.publishers.iter().find(|p| p.publisher_id == publisher_id)
+    }
+
+    fn owner_of(&self, name: &str) -> Option<&NameOwner> {
+        self.names.iter().find(|owner| owner.name == name)
     }
 
     fn validate_designation(&self, designation: &PublisherDesignation) -> Result<()> {
@@ -576,6 +610,16 @@ impl Registry {
                 publisher.publisher_id
             );
         }
+        // Nor let two owners of one name turn ownership into first-match.
+        let mut names = std::collections::BTreeSet::new();
+        for owner in &registry.names {
+            ensure!(
+                names.insert(&owner.name),
+                "duplicate owner of Extension name '{}' in {}",
+                owner.name,
+                self.publishers_path().display()
+            );
+        }
         Ok(registry)
     }
 
@@ -604,21 +648,91 @@ impl Registry {
     }
 
     /// Record the publisher's key in the registry's own `publishers.toml` on its
-    /// first publish, or confirm it. Rejects a later publish that presents a
-    /// *different* key for an already-recorded id. The record only lets the
-    /// registry offer the key to installers; it confers no trust (an installer
-    /// trusts the configured [`TrustRoot`], see the module documentation).
-    fn register_publisher(&self, designation: &PublisherDesignation) -> Result<()> {
+    /// first publish, or confirm it, and bind `name` to that publisher on the
+    /// name's first publish, or confirm the binding. Rejects a later publish
+    /// that presents a *different* key for an already-recorded id, and a
+    /// publish of a name another account or key owns. This runs under the
+    /// registry's publisher lock, so of two publishers racing for a new name
+    /// only one can own it. The record only lets the registry offer the key to
+    /// installers; it confers no trust (an installer trusts the configured
+    /// [`TrustRoot`], see the module documentation).
+    fn register_publisher(&self, designation: &PublisherDesignation, name: &str) -> Result<()> {
         let _lock = crate::payload::publisher_lock(&open_root(&self.root)?)?;
         let mut registry = self.load_publishers()?;
         registry.validate_designation(designation)?;
-        match registry.get(&designation.publisher_id) {
-            Some(_) => Ok(()),
-            None => {
-                registry.publishers.push(designation.clone());
-                self.save_publishers(&registry)
-            }
+        let mut changed = false;
+        if registry.get(&designation.publisher_id).is_none() {
+            registry.publishers.push(designation.clone());
+            changed = true;
         }
+        if !self.check_name_owner(&registry, designation, name)? {
+            registry.names.push(NameOwner {
+                name: name.to_string(),
+                publisher_id: designation.publisher_id.clone(),
+                ed25519_public: designation.ed25519_public.clone(),
+            });
+            changed = true;
+        }
+        if changed {
+            self.save_publishers(&registry)?;
+        }
+        Ok(())
+    }
+
+    /// Refuse `designation` publishing `name` when another account or key owns
+    /// the name. Returns whether `registry` already records the owner (`false`:
+    /// the name is new, or the registry predates name owners and `designation`
+    /// published every version it holds, so the caller may bind it). In a
+    /// registry from before names were owned, the versions already published
+    /// name their publisher, and only that publisher may claim the name.
+    fn check_name_owner(
+        &self,
+        registry: &PublisherRegistry,
+        designation: &PublisherDesignation,
+        name: &str,
+    ) -> Result<bool> {
+        if let Some(owner) = registry.owner_of(name) {
+            ensure!(
+                owner.is(&designation.publisher_id, &designation.ed25519_public),
+                "Extension name '{name}' in registry {} belongs to publisher '{}' (key {}); \
+                 publisher '{}' (key {}) cannot publish it",
+                self.root.display(),
+                owner.publisher_id,
+                crate::trust_root::key_fingerprint(&owner.ed25519_public)?,
+                designation.publisher_id,
+                crate::trust_root::key_fingerprint(&designation.ed25519_public)?
+            );
+            return Ok(true);
+        }
+        for (version, publisher_id) in self.published_publishers(name)? {
+            ensure!(
+                publisher_id == designation.publisher_id,
+                "Extension name '{name}' in registry {} belongs to publisher '{publisher_id}', \
+                 which published version {version}; publisher '{}' cannot publish it",
+                self.root.display(),
+                designation.publisher_id
+            );
+        }
+        Ok(false)
+    }
+
+    /// The publisher each published version of `name` names in its sidecar.
+    fn published_publishers(&self, name: &str) -> Result<Vec<(String, String)>> {
+        let versions = self.versions(name);
+        if versions.is_empty() {
+            // Also the case of a registry that does not exist yet.
+            return Ok(Vec::new());
+        }
+        let root = open_root(&self.root)?;
+        let mut publishers = Vec::new();
+        for version in versions {
+            let artifact = child_dir(&child_dir(&root, name)?, &version)?;
+            let publisher_id = read_sidecar_publisher(&artifact).ok_or_else(|| {
+                anyhow::anyhow!("Extension '{name}@{version}' has no readable publisher sidecar")
+            })?;
+            publishers.push((version, publisher_id));
+        }
+        Ok(publishers)
     }
 
     /// Publish a validated Extension loaded from `src_dir`, signing it with
@@ -653,7 +767,13 @@ impl Registry {
         let identity = captured.version_identity();
         validate_registry_component(&identity.name)?;
         validate_registry_component(&identity.version)?;
-        self.load_publishers()?.validate_designation(&publisher.designation())?;
+        let offered = self.load_publishers()?;
+        offered.validate_designation(&publisher.designation())?;
+        // A name another publisher owns is refused before a version is
+        // reserved under it, so nobody can squat the owner's version numbers.
+        // The binding itself is made (and re-checked) under the publisher
+        // lock below.
+        self.check_name_owner(&offered, &publisher.designation(), &identity.name)?;
         std::fs::create_dir_all(&self.root)
             .with_context(|| format!("create Extension registry root {}", self.root.display()))?;
         let root = open_root(&self.root)?;
@@ -673,7 +793,7 @@ impl Registry {
             .create_dir(&identity.version)
             .context("immutable Extension version already exists or cannot be reserved")?;
         let destination = child_dir(&name_dir, &identity.version)?;
-        self.register_publisher(&publisher.designation())?;
+        self.register_publisher(&publisher.designation(), &identity.name)?;
         let artifact_dir = self.artifact_dir(&identity.name, &identity.version);
         snapshot.materialize(&destination)?;
         let sidecar = ArtifactSidecar {
@@ -703,7 +823,9 @@ impl Registry {
         })
     }
 
-    /// The versions available for `name`, sorted ascending (lexical).
+    /// The versions available for `name`, sorted ascending in release order
+    /// (SemVer precedence, [`crate::version_order::sort_versions`]): `10.0.0`
+    /// sorts after `9.0.0`, and the last is the highest release.
     pub fn versions(&self, name: &str) -> Vec<String> {
         let mut versions = Vec::new();
         if validate_registry_component(name).is_err() {
@@ -736,7 +858,7 @@ impl Registry {
                 }
             }
         }
-        versions.sort();
+        crate::version_order::sort_versions(&mut versions);
         versions
     }
 
@@ -799,7 +921,8 @@ impl Registry {
         self.list_published()
     }
 
-    /// Resolve `version` (or the highest available when `None`) for `name`.
+    /// Resolve `version` (or the highest release available when `None`, by
+    /// SemVer precedence) for `name`.
     pub fn resolve_version(&self, name: &str, version: Option<&str>) -> Result<String> {
         validate_registry_component(name)?;
         match version {
@@ -921,6 +1044,21 @@ impl Registry {
                     "account-signed artifact sidecar disagrees with captured identity"
                 );
             }
+        }
+
+        // Name ownership: an artifact under a name this registry gives to
+        // another account or key is refused even when its signature verifies.
+        if let Some(owner) = self.load_publishers()?.owner_of(name) {
+            ensure!(
+                owner.is(&sidecar.publisher_id, &designation.ed25519_public),
+                "artifact '{name}@{version}' is signed by publisher '{}' (key {}), but registry {} \
+                 gives the name '{name}' to publisher '{}' (key {})",
+                sidecar.publisher_id,
+                crate::trust_root::key_fingerprint(&designation.ed25519_public)?,
+                self.root.display(),
+                owner.publisher_id,
+                crate::trust_root::key_fingerprint(&owner.ed25519_public)?
+            );
         }
 
         // Refuse a revoked artifact even when its signature verifies: a

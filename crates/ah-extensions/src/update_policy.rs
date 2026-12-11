@@ -341,6 +341,21 @@ impl UpdateDecision {
     }
 }
 
+/// Publisher continuity: a release continues an installed Extension only when
+/// the same publisher account signed it with the same key. Any other pair is a
+/// publisher change, which no update policy, approval of an ordinary update,
+/// or reinstall may carry out silently (an install needs the person's explicit
+/// approval of the new key; an update is blocked with
+/// [`UpdateBlocker::PublisherChanged`]). Keys compare as hex, ignoring case.
+pub fn publisher_continues(
+    installed_publisher: &str,
+    installed_key: &str,
+    candidate_publisher: &str,
+    candidate_key: &str,
+) -> bool {
+    installed_publisher == candidate_publisher && installed_key.eq_ignore_ascii_case(candidate_key)
+}
+
 /// Evaluate a whole candidate with no installation, persistence, or process effects.
 ///
 /// All policies remain subject to publisher continuity and every hard check.
@@ -361,9 +376,12 @@ pub fn evaluate_update(
     if installed.identity.extra() != candidate.identity.extra() {
         decision.blockers.push(UpdateBlocker::ExtensionChanged);
     }
-    if installed.identity.publisher() != candidate.identity.publisher()
-        || installed.identity.publisher_key() != candidate.identity.publisher_key()
-    {
+    if !publisher_continues(
+        installed.identity.publisher(),
+        installed.identity.publisher_key(),
+        candidate.identity.publisher(),
+        candidate.identity.publisher_key(),
+    ) {
         decision.blockers.push(UpdateBlocker::PublisherChanged);
     }
     if installed.version == candidate.version && installed != candidate {

@@ -75,6 +75,7 @@ pub mod test_support;
 pub mod trust_root;
 pub mod update;
 pub mod update_policy;
+pub mod version_order;
 pub mod with_selection;
 
 pub use ah_org_context;

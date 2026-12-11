@@ -201,13 +201,17 @@ fn verify_existing_shared_publisher_seed_supports_distinct_account_designations(
             first.designation().ed25519_public,
             second.designation().ed25519_public
         );
-        for (version, publisher) in [("1.0.0", first), ("1.0.1", second)] {
+        // Each account publishes its own name: a name belongs to its first
+        // publisher, even when the second shares its key.
+        for (name, version, publisher) in
+            [("mixed", "1.0.0", first), ("mixed-second", "1.0.1", second)]
+        {
             fs::write(
                 source.join("extra.toml"),
-                MANIFEST.replace("1.0.0", version),
+                MANIFEST.replace("1.0.0", version).replace("'mixed'", &format!("'{name}'")),
             )?;
             let published = registry.publish(&load_extension(&source)?, &source, &publisher)?;
-            let verified = registry.verify("mixed", version)?;
+            let verified = registry.verify(name, version)?;
             assert_eq!(verified.identity(), &published.identity);
             assert_eq!(verified.publisher_id(), publisher.publisher_id());
             assert_eq!(
@@ -650,10 +654,12 @@ fn published_versions_never_overwrite_bytes_signature_or_publisher_anchor() {
             let error =
                 registry.publish(&load_extension(&source)?, &source, &replacement).unwrap_err();
             writeln!(log, "{variant}: {error:#}")?;
-            let expected = if variant == "key" {
-                "different key"
-            } else {
-                "immutable Extension version"
+            let expected = match variant {
+                "key" => "different key",
+                // The name belongs to its first publisher: another account is
+                // refused before a version could be reserved under it.
+                "account" => "belongs to publisher 'original'",
+                _ => "immutable Extension version",
             };
             assert!(error.to_string().contains(expected));
             assert_eq!(
@@ -800,9 +806,16 @@ fn concurrent_cross_generation_registration_never_rekeys_or_loses_publishers() {
                 let source = temporary.path().join(format!("source-{seed}"));
                 fixture(&source)?;
                 let version = format!("1.0.{seed}");
+                // Distinct accounts publish distinct names: a name belongs to
+                // its first publisher, so they could not all publish one.
+                let name = if same_account {
+                    "mixed".to_string()
+                } else {
+                    format!("mixed-{seed}")
+                };
                 fs::write(
                     source.join("extra.toml"),
-                    MANIFEST.replace("1.0.0", &version),
+                    MANIFEST.replace("1.0.0", &version).replace("'mixed'", &format!("'{name}'")),
                 )?;
                 let market = market.clone();
                 let barrier = barrier.clone();
@@ -816,6 +829,7 @@ fn concurrent_cross_generation_registration_never_rekeys_or_loses_publishers() {
                     let publisher = PublisherIdentity::from_seed(account, [seed; 32]);
                     barrier.wait();
                     (
+                        name,
                         version,
                         publisher.designation(),
                         Registry::new(market)
@@ -827,12 +841,12 @@ fn concurrent_cross_generation_registration_never_rekeys_or_loses_publishers() {
             let outcomes: Vec<_> =
                 threads.into_iter().map(|thread| thread.join().unwrap()).collect();
             let registry = Registry::new(&market);
-            let successes = outcomes.iter().filter(|(_, _, result)| result.is_ok()).count();
+            let successes = outcomes.iter().filter(|(_, _, _, result)| result.is_ok()).count();
             writeln!(log, "same_account={same_account}; successes={successes}")?;
             // The count can fail before the per-outcome assertions. Retain all
             // full errors first and expose bounded diagnostics in CI's panic.
             let mut failures = Vec::new();
-            for (version, _, result) in &outcomes {
+            for (_, version, _, result) in &outcomes {
                 if let Err(error) = result {
                     writeln!(log, "refused {version}: {error}")?;
                     failures.push(format!("version={version}; error={error:.512}"));
@@ -843,10 +857,10 @@ fn concurrent_cross_generation_registration_never_rekeys_or_loses_publishers() {
                 if same_account { 1 } else { 8 },
                 "same_account={same_account}; failed publications: {failures:?}"
             );
-            for (version, designation, result) in outcomes {
+            for (name, version, designation, result) in outcomes {
                 match result {
                     Ok(published) => {
-                        let verified = registry.verify("mixed", &version)?;
+                        let verified = registry.verify(&name, &version)?;
                         assert_eq!(verified.identity(), &published.identity);
                         assert_eq!(verified.publisher_key(), designation.ed25519_public);
                         assert_eq!(verified.publisher_id(), designation.publisher_id);
@@ -856,7 +870,7 @@ fn concurrent_cross_generation_registration_never_rekeys_or_loses_publishers() {
                             same_account && error.contains("different key"),
                             "same_account={same_account}; version={version}; unexpected publish error: {error:.512}"
                         );
-                        assert!(registry.resolve_version("mixed", Some(&version)).is_err());
+                        assert!(registry.resolve_version(&name, Some(&version)).is_err());
                     }
                 }
             }

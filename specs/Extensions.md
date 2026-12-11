@@ -675,6 +675,44 @@ cannot safely confine. These are hard blockers, not update-policy choices.
 Changing publisher identity always requires manual approval. Downgrades are
 manual unless an administrator invokes a separately audited rollback.
 
+#### Install continuity and release order
+
+An explicit install over an installed Extension is held to the same continuity
+as an update. `ah extensions install <name> --marketplace <dir>` replaces the
+installed copy only when the candidate continues it:
+
+- **Same publisher.** The candidate is signed by the account and the key the
+  installed copy's provenance records. Another account, the same account under
+  another key, and an installed copy that records no publisher (a local
+  `--from` install, or a record written before keys were recorded) are a
+  publisher change. The install is refused with a question for a person,
+  `NeedsPublisherChangeApproval { old_publisher, old_fingerprint,
+  new_publisher, new_fingerprint }`; the approval names the new key's
+  fingerprint exactly, and approves no other key.
+- **Not backwards.** Release order is SemVer 2.0.0 precedence
+  (<https://semver.org/#spec-item-11>): `10.0.0` follows `9.0.0`, a
+  pre-release precedes its release, and build metadata is ignored. A candidate
+  older than the installed version is refused with `NeedsDowngradeApproval {
+  installed, candidate }` unless the person asks for the downgrade
+  (`ah extensions install --allow-downgrade`, or the API's equivalent). So is
+  a candidate whose order cannot be established, because either version is not
+  SemVer. Reinstalling the installed version is not a downgrade.
+
+"The latest version" a registry offers is its highest SemVer release; versions
+that are not SemVer sort below every SemVer version, among themselves in byte
+order.
+
+**Name ownership.** In a registry, an Extension name belongs to the first
+publisher account and key to publish it, recorded as `[[names]]` in the
+registry's `publishers.toml`. A publish of an owned name by any other account
+or key is refused before a version is reserved, and the binding is made under
+the registry's publisher lock, so of two publishers racing for a new name only
+one owns it. A registry written before names were owned gives each name to the
+publisher of the versions already published there. `Registry::verify` refuses
+an artifact under an owned name that another publisher signed, however it got
+there. Ownership is the registry's bookkeeping; it is not trust, which comes
+only from the [publisher trust root](#publisher-trust-root).
+
 An Extension version remains one signed, content-addressed, atomic artifact; Agent
 Harbor never mixes plugin files from different versions. Therefore **all**
 affected policy subjects must permit the candidate before an automatic update

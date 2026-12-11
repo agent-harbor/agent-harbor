@@ -118,11 +118,17 @@ ah extensions install <NAME[@VERSION]> [OPTIONS]
 
 DESCRIPTION
   Fetch a signed Extension from the Marketplace registry, verify its signature against
-  configured trust anchors, and add it to the local cache.
+  the configured publisher trust root, and add it to the local cache. A key no trust
+  root pins, and a candidate from another publisher than the installed copy's, are
+  put to the person at the terminal with the key's fingerprint; without a terminal
+  they are refused. An older release than the installed one is refused unless
+  --allow-downgrade is given (Extensions.md, "Install continuity and release order").
 
 OPTIONS
   --from <PATH>                Install from a local source package or directory
   --force                      Re-download and build even if already present in cache
+  --allow-downgrade            Install a release older than the installed one, or one
+                               whose release order cannot be established
 ```
 
 ### ah extensions grants

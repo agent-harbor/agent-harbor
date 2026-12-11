@@ -27,7 +27,8 @@ use crate::provenance::{ExtensionProvenance, InstallSource};
 use crate::revocation::RevocationList;
 use crate::schema::VersionIdentity;
 use crate::store::{DirExtensionStore, extensions_store_root, extensions_store_roots, ref_name};
-use crate::trust_root::{NeedsTrustDecision, PublisherTrust, TrustRoot};
+use crate::trust_root::{NeedsTrustDecision, PublisherTrust, TrustRoot, key_fingerprint};
+use crate::update_policy::publisher_continues;
 use crate::{Extension, ExtensionRef, load_extension};
 
 /// The grant that gates an outward Marketplace publish
@@ -375,6 +376,161 @@ pub enum InstallApprovalNeeded {
         /// The publisher and the fingerprint of the offered key.
         decision: NeedsTrustDecision,
     },
+    /// The Extension is installed from another publisher account or key (or
+    /// from a source that recorded none: a local `--from` install, or a record
+    /// from before keys were recorded), and the candidate would replace it.
+    /// "Replace it with this publisher's key?": a yes is a retry with
+    /// [`InstallApprovals::publisher_change`] set to `new_fingerprint`.
+    #[error(
+        "refusing to install Extension '{name}': it would replace {} with publisher \
+         '{new_publisher}' (key {new_fingerprint}). Check the new key with the publisher, then \
+         approve this exact publisher change to proceed",
+        describe_installed_publisher(.old_publisher, .old_fingerprint)
+    )]
+    NeedsPublisherChangeApproval {
+        /// The Extension being installed.
+        name: String,
+        /// The installed Extension's publisher, if it recorded one.
+        old_publisher: Option<String>,
+        /// The fingerprint of the installed publisher's key, if recorded.
+        old_fingerprint: Option<String>,
+        /// The candidate's publisher.
+        new_publisher: String,
+        /// The fingerprint of the candidate's key: the value to approve.
+        new_fingerprint: String,
+    },
+    /// The candidate is older than the installed version, or their release
+    /// order cannot be established (a version that is not SemVer). A yes is a
+    /// retry with [`InstallApprovals::allow_downgrade`].
+    #[error(
+        "refusing to install Extension '{name}' {candidate}: {} and {candidate} is not a later \
+         release; approve the downgrade to proceed",
+        describe_installed_version(.installed)
+    )]
+    NeedsDowngradeApproval {
+        /// The Extension being installed.
+        name: String,
+        /// The installed version, if it can be read.
+        installed: Option<String>,
+        /// The candidate version.
+        candidate: String,
+    },
+}
+
+fn describe_installed_publisher(
+    publisher: &Option<String>,
+    fingerprint: &Option<String>,
+) -> String {
+    match (publisher, fingerprint) {
+        (Some(publisher), Some(fingerprint)) => {
+            format!("the installed copy from publisher '{publisher}' (key {fingerprint})")
+        }
+        (Some(publisher), None) => {
+            format!("the installed copy from publisher '{publisher}' (key not recorded)")
+        }
+        (None, _) => "the installed copy, which records no publisher".to_string(),
+    }
+}
+
+fn describe_installed_version(installed: &Option<String>) -> String {
+    match installed {
+        Some(installed) => format!("{installed} is installed"),
+        None => "the installed version cannot be read".to_string(),
+    }
+}
+
+/// A person's answers to the questions an install from a registry can raise.
+/// The default answers nothing: a publisher change and a downgrade are both
+/// refused, with the [`InstallApprovalNeeded`] that names what to approve.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstallApprovals {
+    /// The fingerprint (`SHA256:…`, [`key_fingerprint`]) of the new publisher
+    /// key the person approved replacing the installed Extension's publisher
+    /// with. It approves exactly that key: a candidate signed by any other key
+    /// still needs its own approval.
+    pub publisher_change: Option<String>,
+    /// Install a version older than the installed one, or one whose release
+    /// order relative to it cannot be established.
+    pub allow_downgrade: bool,
+}
+
+/// Refuse an install from a registry that would silently replace the
+/// installed `name` with another publisher's artifact or with an earlier
+/// release. A first install continues nothing and passes. Publisher
+/// continuity is the rule an update applies ([`publisher_continues`]): the
+/// same account signing with the same key, as the installed copy's
+/// provenance records it.
+fn check_install_continuity(
+    name: &str,
+    candidate_version: &str,
+    verified: &crate::market::VerifiedArtifact,
+    approvals: &InstallApprovals,
+) -> Result<()> {
+    let Some(dir) = store_dir_for(name) else {
+        return Ok(());
+    };
+    let prior = ExtensionProvenance::load_from_store_dir(&dir);
+
+    let new_fingerprint = key_fingerprint(verified.publisher_key())?;
+    let continues =
+        prior
+            .as_ref()
+            .is_some_and(|prior| match (&prior.publisher_id, &prior.publisher_key) {
+                (Some(publisher), Some(key)) => publisher_continues(
+                    publisher,
+                    key,
+                    verified.publisher_id(),
+                    verified.publisher_key(),
+                ),
+                _ => false,
+            });
+    if !continues && approvals.publisher_change.as_deref() != Some(new_fingerprint.as_str()) {
+        let old_fingerprint = prior
+            .as_ref()
+            .and_then(|prior| prior.publisher_key.as_deref())
+            .map(key_fingerprint)
+            .transpose()?;
+        return Err(InstallApprovalNeeded::NeedsPublisherChangeApproval {
+            name: name.to_string(),
+            old_publisher: prior.as_ref().and_then(|prior| prior.publisher_id.clone()),
+            old_fingerprint,
+            new_publisher: verified.publisher_id().to_string(),
+            new_fingerprint,
+        }
+        .into());
+    }
+
+    // The installed version: what verified at install, else the installed
+    // manifest's own.
+    let installed = prior
+        .as_ref()
+        .and_then(|prior| prior.version_identity.as_deref())
+        .and_then(|identity| version_of_identity(name, identity))
+        .or_else(|| {
+            load_extension(&dir).ok().map(|installed| installed.version_identity().version)
+        });
+    let forwards = installed.as_deref().is_some_and(|installed| {
+        installed == candidate_version
+            || matches!(
+                crate::version_order::compare(candidate_version, installed),
+                Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+            )
+    });
+    if !forwards && !approvals.allow_downgrade {
+        return Err(InstallApprovalNeeded::NeedsDowngradeApproval {
+            name: name.to_string(),
+            installed,
+            candidate: candidate_version.to_string(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// The version of a `name@version+blake3:hash` identity of `name`.
+fn version_of_identity(name: &str, identity: &str) -> Option<String> {
+    let (version, _) = identity.strip_prefix(name)?.strip_prefix('@')?.rsplit_once("+blake3:")?;
+    Some(version.to_string())
 }
 
 /// Compose the floor-clamped effective layered default from the resolved
@@ -707,6 +863,12 @@ pub fn remove_extra(
 ///    offers is an unpinned publisher, governed by `policy` like an unsigned
 ///    source. No separate download-and-apply code.
 /// 3. neither — an error explaining how to supply a source.
+///
+/// An install from a registry over an installed Extension must continue it:
+/// another publisher's account or key, or an earlier release, is refused with
+/// the [`InstallApprovalNeeded`] a caller puts to a person
+/// ([`install_extra_with`] carries the answers). The latest release is chosen
+/// by SemVer precedence ([`crate::version_order`]).
 pub fn install_extra(
     paths: &Paths,
     spec: &str,
@@ -714,6 +876,28 @@ pub fn install_extra(
     scope: ExtensionsScope,
     marketplace: Option<&Path>,
     policy: &TrustPolicy,
+) -> Result<MutationOutcome> {
+    install_extra_with(
+        paths,
+        spec,
+        from,
+        scope,
+        marketplace,
+        policy,
+        &InstallApprovals::default(),
+    )
+}
+
+/// [`install_extra`] with a person's answers to the questions it can raise: a
+/// publisher change and a downgrade ([`InstallApprovals`]).
+pub fn install_extra_with(
+    paths: &Paths,
+    spec: &str,
+    from: Option<&Path>,
+    scope: ExtensionsScope,
+    marketplace: Option<&Path>,
+    policy: &TrustPolicy,
+    approvals: &InstallApprovals,
 ) -> Result<MutationOutcome> {
     let reference = spec
         .parse::<ExtensionRef>()
@@ -756,6 +940,7 @@ pub fn install_extra(
             }
             PublisherTrust::Unpinned(decision) => policy.enforce_unpinned(&name, decision)?,
         };
+        check_install_continuity(&name, &version, &verified, approvals)?;
         let staged = add_from_file(&name, temp.path())?;
 
         // D3: record the publisher provenance — the account and key whose
