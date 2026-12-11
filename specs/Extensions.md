@@ -1987,7 +1987,19 @@ path = "/srv/agent-harbor/extensions"
 A missing file pins nothing. An unreadable or malformed file, an unknown key,
 a relative registry path, and an account pinned to two different keys (within
 or across the two files, or a pin that would re-key the first-party account)
-fail closed: no install from a registry proceeds until the file is fixed.
+fail closed: no install from a registry proceeds until the file is fixed. So
+does, on Unix, a file its group or others may write, or one owned by an
+account that is neither root nor the user reading it; `pin_publisher` writes
+the file writable by its owner only. Under a test run the system directory's
+file is not read, as the configuration loader withholds that directory's
+layers.
+
+The trust root is configuration a sandboxed agent must not write. The
+protected-configuration set covers `$XDG_CONFIG_HOME/agent-harbor` as a
+directory, but elsewhere (`$AH_HOME`, `user-config-location`, the macOS and
+Windows platform directories) only the `config.toml` file; adding each
+`extension-publishers.toml` beside a protected configuration file, and the
+Extension store, to the write-deny set on every platform is pending (#633).
 
 Verification takes the key from the trust root whenever the root trusts the
 claimed account, so a registry can neither re-key a pinned publisher nor
@@ -1998,20 +2010,38 @@ person, `NeedsTrustDecision { publisher, fingerprint }`; the fingerprint is
 `SHA256:` and the hex SHA-256 of the key's 32 raw bytes. The install-time
 trust policy treats an unpinned publisher like an unsigned source: `refuse`,
 and `require-signature = true`, refuse the install with that decision; `warn`
-installs it with a warning naming the fingerprint; `allow` installs it.
-Nothing pins a key on first use. A person who has checked the fingerprint with
+installs it with a warning naming the fingerprint; `allow` installs it. An
+Extension that requests privileged access (credentials, MCP servers, plugins,
+site packs, programs) from an unpinned publisher needs, under every policy, a
+pinned key or a person's yes for that exact key,
+`NeedsUnpinnedPublisherApproval { publisher, fingerprint }`, asked before
+anything is written; `warn` and `allow` let an unpinned key through unasked
+only for an Extension that requests nothing privileged (#634). A yes installs
+it as untrusted and pins nothing. Nothing pins a key on first use. A person who has checked the fingerprint with
 the publisher pins it in one scope's file (`pin_publisher`, which appends a
 `[[publishers]]` entry and keeps the file's comments), and the install is
 retried.
 
 The installed Extension's provenance sidecar records how its key was
 classified at install (`trust`: `first-party`, `pinned-publisher` or
-`unpinned-publisher`) and the key that verified. A `pinned-publisher` install
-stays trusted only while the trust root still pins that account to that key.
-An `unpinned-publisher` install, and one recorded under the retired
-`known-publisher` class (written before the trust root existed), is untrusted:
-the launcher runs it as third-party and asks a person first, and its site
-packs need a person's approval (SITE-AREQ3). Pinning a key later does not
+`unpinned-publisher`), the key that verified, and the publication signature
+with its scheme. The sidecar is a file in the store, and whoever can write the
+store can write any class, account, key and identity into it, so it is never
+believed as written (#633-a): a record that claims a first-party or pinned
+publisher counts only while its recorded signature verifies, under the key the
+trust root holds for the recorded account now, over the identity captured from
+the installed bytes (`ExtensionProvenance::verified_trust`; `load_verified`
+reads a record that fails as unsigned). A record rewritten, copied onto other
+bytes, or left beside a changed tree is therefore unsigned, and so is a record
+written before signatures were recorded: reinstall it to restore its trust. A
+`pinned-publisher` install stays trusted only while the trust root still pins
+that account to that key. An `unpinned-publisher` install, and one recorded
+under the retired `known-publisher` class (written before the trust root
+existed), is untrusted: the launcher runs it as third-party (for a privileged
+one the person said yes at install), and its site packs need a person's
+approval (SITE-AREQ3). The site-pack loader decides this from the verified
+record; the launcher's reading of it through `load_verified` is pending in
+`ah-cli` (until then nothing is first-party, as no built-in key is set). Pinning a key later does not
 upgrade an existing install; reinstalling it does. An update to a version from
 an unpinned publisher is blocked on its signature check.
 

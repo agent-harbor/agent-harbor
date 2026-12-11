@@ -376,6 +376,26 @@ pub enum InstallApprovalNeeded {
         /// The publisher and the fingerprint of the offered key.
         decision: NeedsTrustDecision,
     },
+    /// The Extension requests privileged access
+    /// ([`crate::ExtensionManifest::is_privileged`]: credentials, MCP servers,
+    /// plugins, site packs, programs) and is signed by a key no configured
+    /// trust root pins. Under every trust policy that needs a pinned publisher
+    /// or a person's yes for this exact key (#634). "Install it from this
+    /// key?": a yes is a retry with [`InstallApprovals::unpinned_publisher`]
+    /// set to the decision's fingerprint; "trust this key from now on" is
+    /// [`crate::trust_root::pin_publisher`], then a retry.
+    #[error(
+        "refusing to install Extension '{name}': it requests privileged access and {decision}. \
+         Check the fingerprint with the publisher, then approve installing from this exact key, \
+         or pin the key in the publisher trust root (`[[publishers]]` in \
+         extension-publishers.toml beside your configuration file)"
+    )]
+    NeedsUnpinnedPublisherApproval {
+        /// The Extension being installed.
+        name: String,
+        /// The publisher and the fingerprint of the offered key.
+        decision: NeedsTrustDecision,
+    },
     /// The Extension is installed from another publisher account or key (or
     /// from a source that recorded none: a local `--from` install, or a record
     /// from before keys were recorded), and the candidate would replace it.
@@ -452,6 +472,11 @@ pub struct InstallApprovals {
     /// Install a version older than the installed one, or one whose release
     /// order relative to it cannot be established.
     pub allow_downgrade: bool,
+    /// The fingerprint of a key no trust root pins that the person approved
+    /// installing a privileged Extension from, without pinning it (#634). It
+    /// approves exactly that key, for this install: the key stays unpinned,
+    /// so the Extension stays third-party and its site packs still ask.
+    pub unpinned_publisher: Option<String>,
 }
 
 /// Refuse an install from a registry that would silently replace the
@@ -938,7 +963,25 @@ pub fn install_extra_with(
             PublisherTrust::FirstParty | PublisherTrust::Pinned(_) => {
                 policy.enforce(true, &name)?
             }
-            PublisherTrust::Unpinned(decision) => policy.enforce_unpinned(&name, decision)?,
+            PublisherTrust::Unpinned(decision) => {
+                let warning = policy.enforce_unpinned(&name, decision)?;
+                // #634: privileged capabilities need a pinned publisher or a
+                // person's yes for this exact key, whatever the policy says.
+                // `warn` and `allow` let an unpinned key through unasked only
+                // for an Extension that requests nothing privileged. Asked
+                // here, before anything is written.
+                if verified.manifest().is_privileged()
+                    && approvals.unpinned_publisher.as_deref()
+                        != Some(decision.fingerprint.as_str())
+                {
+                    return Err(InstallApprovalNeeded::NeedsUnpinnedPublisherApproval {
+                        name: name.clone(),
+                        decision: decision.clone(),
+                    }
+                    .into());
+                }
+                warning
+            }
         };
         check_install_continuity(&name, &version, &verified, approvals)?;
         let staged = add_from_file(&name, temp.path())?;

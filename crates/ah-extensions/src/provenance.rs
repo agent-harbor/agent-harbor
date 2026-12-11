@@ -114,6 +114,17 @@ pub struct ExtensionProvenance {
     /// came from and grants nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_dir: Option<PathBuf>,
+    /// The publication signature that verified at install (hex), so a reader
+    /// can check the installed bytes against it instead of believing this
+    /// record ([`Self::verified_trust`]). Absent for an unsigned install and
+    /// for a sidecar an earlier version wrote: such a record vouches for
+    /// nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    /// The scheme [`Self::signature`] was made in (`AH/extra/publish/v1` or
+    /// `AH/extra/publish/v2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_scheme: Option<String>,
 }
 
 impl ExtensionProvenance {
@@ -133,6 +144,8 @@ impl ExtensionProvenance {
             publisher_key: None,
             version_identity: Some(version_identity.into()),
             source_dir: None,
+            signature: None,
+            signature_scheme: None,
         }
     }
 
@@ -155,6 +168,8 @@ impl ExtensionProvenance {
             publisher_key: Some(artifact.publisher_key().to_ascii_lowercase()),
             version_identity: Some(artifact.identity().to_string()),
             source_dir: None,
+            signature: Some(artifact.signature_hex()),
+            signature_scheme: Some(artifact.signature_scheme_label().to_string()),
         }
     }
 
@@ -168,6 +183,8 @@ impl ExtensionProvenance {
             publisher_key: None,
             version_identity: None,
             source_dir: None,
+            signature: None,
+            signature_scheme: None,
         }
     }
 
@@ -214,7 +231,10 @@ impl ExtensionProvenance {
         first_party: Option<&crate::market::PublisherDesignation>,
     ) -> bool {
         // The class alone is not enough: the recorded account and key must be
-        // the first-party designation's, so a sidecar cannot promote itself.
+        // the first-party designation's. This still reads only the record, and
+        // whoever can write the store can write the first-party account and
+        // its (public) key into it: a trust decision about installed bytes
+        // takes [`Self::verified_trust`], which checks the recorded signature.
         self.trust == TrustClass::FirstParty
             && first_party.is_some_and(|first_party| {
                 self.publisher_id.as_deref() == Some(first_party.publisher_id.as_str())
@@ -225,10 +245,12 @@ impl ExtensionProvenance {
             })
     }
 
-    /// Whether this install was signed by a key `root` trusts *now*: the
-    /// first-party key, or a pinned key `root` still pins for the recorded
-    /// account. Re-checked against the current root, so un-pinning a
-    /// publisher withdraws the trust its earlier installs carried.
+    /// Whether this RECORD names a key `root` trusts *now*: the first-party
+    /// key, or a pinned key `root` still pins for the recorded account.
+    /// Re-checked against the current root, so un-pinning a publisher
+    /// withdraws the trust its earlier installs carried. It believes the
+    /// record as written, so it is a precondition, never the decision: decide
+    /// with [`Self::verified_trust`].
     pub fn is_trusted_publisher_under(&self, root: &TrustRoot) -> bool {
         match self.trust {
             TrustClass::FirstParty => self.is_first_party_under(root),
@@ -244,6 +266,75 @@ impl ExtensionProvenance {
                 false
             }
         }
+    }
+
+    /// How `root` classifies the publisher of the installed tree whose
+    /// identity, captured from the tree's bytes, is `captured`: `Some` only
+    /// when this record claims a trusted publisher, `captured` is the identity
+    /// it recorded, `root` trusts the recorded account with the recorded key
+    /// now, and the recorded publication signature verifies under that key
+    /// over `captured`. The classification returned is the root's, never the
+    /// record's.
+    ///
+    /// The record is a file in the store. Whoever can write the store can
+    /// write any account, key, class and identity into it, and can change the
+    /// tree beside it; neither can produce a signature by a key they do not
+    /// hold over bytes the key's owner never published (#633-a).
+    pub fn verified_trust(
+        &self,
+        captured: &crate::schema::VersionIdentity,
+        root: &TrustRoot,
+    ) -> Option<PublisherTrust> {
+        if !matches!(
+            self.trust,
+            TrustClass::FirstParty | TrustClass::PinnedPublisher
+        ) {
+            return None;
+        }
+        if self.version_identity.as_deref() != Some(captured.to_string().as_str()) {
+            return None;
+        }
+        let (designation, trust) = root.designation_for(self.publisher_id.as_deref()?)?;
+        if !trust.is_trusted()
+            || !designation.ed25519_public.eq_ignore_ascii_case(self.publisher_key.as_deref()?)
+        {
+            return None;
+        }
+        crate::market::verify_recorded_signature(
+            designation,
+            self.signature_scheme.as_deref()?,
+            captured,
+            self.signature.as_deref()?,
+        )
+        .ok()?;
+        Some(trust)
+    }
+
+    /// [`Self::verified_trust`] for the tree at `store_dir`, captured now.
+    pub fn verified_trust_in(&self, store_dir: &Path, root: &TrustRoot) -> Option<PublisherTrust> {
+        let captured = crate::payload::PayloadSnapshot::capture(store_dir)
+            .ok()?
+            .extra()
+            .version_identity();
+        self.verified_trust(&captured, root)
+    }
+
+    /// The sidecar of `store_dir` as far as it can be believed: a record that
+    /// claims a first-party or pinned publisher, but whose installed bytes no
+    /// longer verify against `root` ([`Self::verified_trust_in`]), comes back
+    /// as [`TrustClass::Unsigned`]. The launcher and every other trust
+    /// decision read the record through this; [`Self::load_from_store_dir`]
+    /// returns it as written.
+    pub fn load_verified(store_dir: &Path, root: &TrustRoot) -> Option<Self> {
+        let mut record = Self::load_from_store_dir(store_dir)?;
+        if matches!(
+            record.trust,
+            TrustClass::FirstParty | TrustClass::PinnedPublisher
+        ) && record.verified_trust_in(store_dir, root).is_none()
+        {
+            record.trust = TrustClass::Unsigned;
+        }
+        Some(record)
     }
 
     /// Whether the install came from a publisher key no configured trust root
@@ -278,7 +369,8 @@ impl ExtensionProvenance {
     /// Load the provenance sidecar from a store Extension directory, or `None` when
     /// it is absent (a pre-existing / hand-placed Extension) or unreadable. Consumers
     /// treat `None` as **unknown** provenance and must not silently promote it to
-    /// a known-publisher classification.
+    /// a known-publisher classification. The record comes back AS WRITTEN: a
+    /// trust decision reads it through [`Self::load_verified`].
     pub fn load_from_store_dir(store_dir: &Path) -> Option<Self> {
         let text = std::fs::read_to_string(Self::sidecar_path(store_dir)).ok()?;
         toml::from_str(&text).ok()

@@ -306,6 +306,49 @@ enum ArtifactSignatureScheme {
     AccountV2,
 }
 
+impl ArtifactSignatureScheme {
+    /// The scheme's name: the domain its signatures are made in, as the
+    /// artifact sidecar and an install record spell it.
+    fn label(self) -> &'static str {
+        match self {
+            Self::LegacyV1 => "AH/extra/publish/v1",
+            Self::AccountV2 => "AH/extra/publish/v2",
+        }
+    }
+
+    /// The scheme named exactly `label`; any other name is unsupported.
+    fn from_label(label: &str) -> Option<Self> {
+        [Self::LegacyV1, Self::AccountV2]
+            .into_iter()
+            .find(|scheme| scheme.label() == label)
+    }
+}
+
+/// Verify a publication signature an install recorded: `signature_hex` under
+/// the scheme named `scheme`, by `designation`'s key, over `identity`. A reader
+/// of an installed tree calls this with the identity captured from the tree
+/// and the key the trust root holds for the recorded account, so a record that
+/// anyone able to write the store could have written is believed only when a
+/// key it trusts signed exactly those bytes.
+pub(crate) fn verify_recorded_signature(
+    designation: &PublisherDesignation,
+    scheme: &str,
+    identity: &VersionIdentity,
+    signature_hex: &str,
+) -> Result<()> {
+    let scheme = ArtifactSignatureScheme::from_label(scheme)
+        .ok_or_else(|| anyhow::anyhow!("unsupported signature scheme '{scheme}'"))?;
+    let bytes = hex::decode(signature_hex.trim()).context("the recorded signature is not hex")?;
+    let signature: [u8; 64] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("the recorded signature must be 64 bytes"))?;
+    match scheme {
+        ArtifactSignatureScheme::LegacyV1 => designation.verify(identity, &signature),
+        ArtifactSignatureScheme::AccountV2 => designation.verify_for_account(identity, &signature),
+    }
+}
+
 /// Sidecar identity fields are advisory, never the captured-byte authority.
 /// In v2 they must agree with that identity; v1 retains its historical lookup
 /// behavior. TOML rejects duplicate fields; unknown fields fail closed too.
@@ -334,6 +377,7 @@ pub struct VerifiedArtifact {
     identity: VersionIdentity,
     publisher: PublisherDesignation,
     signature_scheme: ArtifactSignatureScheme,
+    signature: [u8; 64],
     trust: PublisherTrust,
 }
 
@@ -363,6 +407,19 @@ impl VerifiedArtifact {
     /// consistent with the registry, nothing more.
     pub fn publisher_trust(&self) -> &PublisherTrust {
         &self.trust
+    }
+
+    /// The publication signature that verified, as hex. An install records it
+    /// with [`Self::signature_scheme_label`] so a later reader can re-verify
+    /// the installed bytes against the trust root instead of believing the
+    /// install record ([`crate::provenance::ExtensionProvenance::verified_trust`]).
+    pub fn signature_hex(&self) -> String {
+        hex::encode(self.signature)
+    }
+
+    /// The name of the scheme [`Self::signature_hex`] was made in.
+    pub fn signature_scheme_label(&self) -> &'static str {
+        self.signature_scheme.label()
     }
 
     /// Account authenticated by the v2 signature, or `None` for legacy v1.
@@ -1075,6 +1132,7 @@ impl Registry {
             identity,
             publisher: designation.clone(),
             signature_scheme: sidecar.signature_scheme,
+            signature,
             trust,
         })
     }

@@ -31,12 +31,14 @@ use std::sync::{Mutex, MutexGuard};
 
 use ah_extensions::builtin::InstalledWithBuiltins;
 use ah_extensions::manage::{
-    ExtensionsScope, TrustPolicy, UnsignedDisposition, add_extra, install_extra,
+    ExtensionsScope, InstallApprovalNeeded, InstallApprovals, TrustPolicy, UnsignedDisposition,
+    add_extra, install_extra, install_extra_with, store_dir_for,
 };
-use ah_extensions::provenance::ExtensionProvenance;
+use ah_extensions::provenance::{ExtensionProvenance, TrustClass};
 use ah_extensions::site_pack::{SitePackSource, find_site_pack};
 use ah_extensions::{
-    PublisherDesignation, PublisherIdentity, Registry, extensions_store_roots, load_extension,
+    PublisherDesignation, PublisherIdentity, Registry, TrustRoot, extensions_store_roots,
+    load_extension,
 };
 use config_core::paths::Paths;
 use sha2::Digest;
@@ -574,13 +576,16 @@ fn trust_root_unpinned_publishers_site_pack_needs_approval() {
         Registry::new(&market)
             .publish(&load_extension(&src).unwrap(), &src, publisher)
             .unwrap();
-        install_extra(
+        // A pack is privileged: from the unpinned key it installs only with a
+        // person's yes for that exact key (#634), which pins nothing.
+        install_extra_with(
             &cfg,
             name,
             None,
             ExtensionsScope::User,
             Some(&market),
             &TrustPolicy::default(),
+            &yes_to(&publisher.designation()),
         )
         .unwrap_or_else(|error| panic!("{name} installs under the default policy: {error:#}"));
     }
@@ -600,4 +605,269 @@ fn trust_root_unpinned_publishers_site_pack_needs_approval() {
         SitePackSource::Unsigned,
         "a pack signed by a key only the registry offers needs a person's approval"
     );
+}
+
+/// A person's yes for installing from `designation`'s key without pinning it.
+fn yes_to(designation: &PublisherDesignation) -> InstallApprovals {
+    InstallApprovals {
+        unpinned_publisher: Some(fingerprint(designation)),
+        ..InstallApprovals::default()
+    }
+}
+
+/// Publish the site-pack Extension `name` (privileged) signed by `publisher`.
+fn publish_pack(tmp: &Path, market: &Path, name: &str, site: &str, publisher: &PublisherIdentity) {
+    let src = tmp.join(format!("src-{name}"));
+    write_pack_extension(&src, name, site);
+    Registry::new(market)
+        .publish(&load_extension(&src).unwrap(), &src, publisher)
+        .unwrap();
+}
+
+/// #634: privileged capabilities need a pinned publisher or a person's yes for
+/// the exact key, whatever the trust policy. `warn` (the default) and `allow`
+/// let a key no trust root pins through unasked only for an Extension that
+/// requests nothing privileged. The question comes before anything is
+/// written; a yes for another key approves nothing, and the yes for this key
+/// installs it as untrusted and pins nothing.
+#[test]
+fn trust_root_privileged_unpinned_install_needs_explicit_approval() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let _home = isolated_home(&home);
+    let cfg = org_user_paths(&tmp.path().join("cfg"));
+    let market = tmp.path().join("market");
+    let drifter = PublisherIdentity::from_seed("drifter", [43; 32]);
+    publish_pack(tmp.path(), &market, "drift-tools", "drift", &drifter);
+    publish(tmp.path(), &market, "drift-notes", &drifter);
+    let expected = fingerprint(&drifter.designation());
+
+    let warn = TrustPolicy::default();
+    let allow = TrustPolicy::from_tokens(Some("allow"), None);
+    for policy in [&warn, &allow] {
+        let error = install_extra(
+            &cfg,
+            "drift-tools",
+            None,
+            ExtensionsScope::User,
+            Some(&market),
+            policy,
+        )
+        .expect_err("a privileged Extension from an unpinned key needs a yes");
+        match error.downcast_ref::<InstallApprovalNeeded>() {
+            Some(InstallApprovalNeeded::NeedsUnpinnedPublisherApproval { name, decision }) => {
+                assert_eq!(name, "drift-tools");
+                assert_eq!(decision.publisher, "drifter");
+                assert_eq!(decision.fingerprint, expected);
+            }
+            other => panic!("expected NeedsUnpinnedPublisherApproval, got {other:?}: {error:#}"),
+        }
+        assert!(
+            store_dir_for("drift-tools").is_none(),
+            "nothing is written before the yes ({policy:?})"
+        );
+    }
+
+    let stranger = PublisherIdentity::from_seed("stranger", [44; 32]);
+    install_extra_with(
+        &cfg,
+        "drift-tools",
+        None,
+        ExtensionsScope::User,
+        Some(&market),
+        &warn,
+        &yes_to(&stranger.designation()),
+    )
+    .expect_err("a yes names the exact key");
+    assert!(store_dir_for("drift-tools").is_none());
+
+    let outcome = install_extra_with(
+        &cfg,
+        "drift-tools",
+        None,
+        ExtensionsScope::User,
+        Some(&market),
+        &warn,
+        &yes_to(&drifter.designation()),
+    )
+    .expect("the yes for this key installs it");
+    assert!(
+        outcome.trust_warning.is_some(),
+        "it is installed as untrusted"
+    );
+    let record =
+        ExtensionProvenance::load_from_store_dir(&store_dir_for("drift-tools").unwrap()).unwrap();
+    assert_eq!(record.trust, TrustClass::UnpinnedPublisher);
+    assert!(
+        TrustRoot::load(&cfg).unwrap().designation_for("drifter").is_none(),
+        "a yes for one install pins nothing"
+    );
+
+    let outcome = install_extra(
+        &cfg,
+        "drift-notes",
+        None,
+        ExtensionsScope::User,
+        Some(&market),
+        &warn,
+    )
+    .expect("an Extension that requests nothing privileged needs no yes");
+    assert!(outcome.trust_warning.is_some());
+}
+
+/// #633-a: the install record (`.provenance.toml`) is a file in the store,
+/// and whoever can write the store can rewrite it and the tree beside it. A
+/// pack counts as signed only when the record's publication signature
+/// verifies, under the key the trust root holds for the recorded account,
+/// over the bytes installed now. Neither a local tree given a pinned
+/// publisher's real record, nor a pinned install whose bytes changed and
+/// whose record was rewritten to name them, is believed.
+#[test]
+fn trust_root_rewritten_install_record_is_not_believed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let _home = isolated_home(&home);
+    let mut cfg = org_user_paths(&tmp.path().join("cfg"));
+    cfg.user = home.join("config.toml");
+    let market = tmp.path().join("market");
+    let acme = PublisherIdentity::from_seed("acme", [45; 32]);
+    pin(&user_trust_root(&cfg), &[acme.designation()]);
+    publish_pack(tmp.path(), &market, "acme-tools", "acme", &acme);
+    install_extra(
+        &cfg,
+        "acme-tools",
+        None,
+        ExtensionsScope::User,
+        Some(&market),
+        &TrustPolicy::default(),
+    )
+    .unwrap();
+    let local = tmp.path().join("src-local-tools");
+    write_pack_extension(&local, "local-tools", "local");
+    install_extra(
+        &cfg,
+        "local-tools",
+        Some(&local),
+        ExtensionsScope::User,
+        None,
+        &TrustPolicy::default(),
+    )
+    .unwrap();
+
+    let source = |site: &str| {
+        let store = InstalledWithBuiltins::with_default_ah_lib(extensions_store_roots());
+        find_site_pack(&store, site).expect("the pack is installed").source
+    };
+    let identity_of = |dir: &Path| load_extension(dir).unwrap().version_identity().to_string();
+    let acme_dir = store_dir_for("acme-tools").unwrap();
+    let local_dir = store_dir_for("local-tools").unwrap();
+    let genuine = std::fs::read_to_string(ExtensionProvenance::sidecar_path(&acme_dir)).unwrap();
+    assert_eq!(
+        source("acme"),
+        SitePackSource::Marketplace {
+            publisher: "acme".to_string()
+        },
+        "the pinned publisher's own install is signed"
+    );
+
+    // The pinned publisher's real record (account, key, class, signature),
+    // given to the local tree under the local tree's identity.
+    let recorded = identity_of(&acme_dir);
+    std::fs::write(
+        ExtensionProvenance::sidecar_path(&local_dir),
+        genuine.replace(&recorded, &identity_of(&local_dir)),
+    )
+    .unwrap();
+    assert_eq!(
+        source("local"),
+        SitePackSource::Unsigned,
+        "a record copied onto other bytes is not believed"
+    );
+
+    // The pinned install's bytes changed after install, and its record
+    // rewritten to name the changed bytes.
+    std::fs::write(acme_dir.join("scripts/search.js"), "return 2;\n").unwrap();
+    std::fs::write(
+        ExtensionProvenance::sidecar_path(&acme_dir),
+        genuine.replace(&recorded, &identity_of(&acme_dir)),
+    )
+    .unwrap();
+    assert_eq!(
+        source("acme"),
+        SitePackSource::Unsigned,
+        "changed bytes are not the signed bytes, whatever the record says"
+    );
+}
+
+/// [`ExtensionProvenance::load_verified`]: a record whose claim of a trusted
+/// publisher the installed bytes do not bear out comes back unsigned, and a
+/// genuine one keeps the class the trust root gives it.
+#[test]
+fn trust_root_load_verified_reads_a_record_only_as_far_as_it_verifies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let _home = isolated_home(&home);
+    let cfg = org_user_paths(&tmp.path().join("cfg"));
+    let market = tmp.path().join("market");
+    let acme = PublisherIdentity::from_seed("acme", [47; 32]);
+    pin(&user_trust_root(&cfg), &[acme.designation()]);
+    publish(tmp.path(), &market, "acme-notes", &acme);
+    install_extra(
+        &cfg,
+        "acme-notes",
+        None,
+        ExtensionsScope::User,
+        Some(&market),
+        &TrustPolicy::default(),
+    )
+    .unwrap();
+    let dir = store_dir_for("acme-notes").unwrap();
+    let root = TrustRoot::load(&cfg).unwrap();
+    let genuine = ExtensionProvenance::load_verified(&dir, &root).unwrap();
+    assert_eq!(genuine.trust, TrustClass::PinnedPublisher);
+    assert!(genuine.signature.is_some() && genuine.signature_scheme.is_some());
+
+    let mut unsigned = genuine.clone();
+    unsigned.signature = None;
+    unsigned.write_to_store_dir(&dir).unwrap();
+    assert_eq!(
+        ExtensionProvenance::load_verified(&dir, &root).unwrap().trust,
+        TrustClass::Unsigned,
+        "a record without its signature vouches for nothing"
+    );
+    assert_eq!(
+        ExtensionProvenance::load_from_store_dir(&dir).unwrap().trust,
+        TrustClass::PinnedPublisher,
+        "the raw record is returned as written"
+    );
+
+    genuine.write_to_store_dir(&dir).unwrap();
+    assert_eq!(
+        ExtensionProvenance::load_verified(&dir, &TrustRoot::empty()).unwrap().trust,
+        TrustClass::Unsigned,
+        "un-pinning the publisher withdraws the trust"
+    );
+}
+
+/// A trust-root file its group or others may write vouches for nothing: the
+/// load fails closed rather than believing (or skipping) it.
+#[cfg(unix)]
+#[test]
+fn trust_root_file_writable_by_others_is_refused() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = org_user_paths(&tmp.path().join("cfg"));
+    let acme = PublisherIdentity::from_seed("acme", [48; 32]);
+    let file = user_trust_root(&cfg);
+    pin(&file, &[acme.designation()]);
+    for mode in [0o620, 0o602, 0o666] {
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        let error = TrustRoot::load(&cfg).expect_err("a file others can write is refused");
+        assert!(
+            format!("{error:#}").contains("writable by its group or by others"),
+            "mode {mode:o}: {error:#}"
+        );
+    }
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(TrustRoot::load(&cfg).unwrap().designation_for("acme").is_some());
 }

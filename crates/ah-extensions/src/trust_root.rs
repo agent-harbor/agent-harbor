@@ -316,6 +316,15 @@ impl TrustRoot {
             files.push((TrustRootScope::User, user));
         }
         for (scope, path) in files {
+            // Under a test run, this machine's real system directory is never
+            // a layer (`config_core::paths::host_layers_withheld`), exactly as
+            // the configuration loader withholds it: a developer host's
+            // organization pins must not change what a test trusts.
+            if scope == TrustRootScope::Org
+                && config_core::paths::host_layers_withheld(&paths.system)
+            {
+                continue;
+            }
             let Some(file) = read_trust_root_file(&path)? else {
                 continue;
             };
@@ -500,11 +509,46 @@ fn read_trust_root_file(path: &Path) -> Result<Option<TrustRootFile>> {
         "trust root {} is larger than {TRUST_ROOT_LIMIT} bytes",
         path.display()
     );
+    ensure_owner_only_writable(path, &metadata)?;
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read trust root {}", path.display()))?;
     let file: TrustRootFile = toml::from_str(&text)
         .with_context(|| format!("failed to parse trust root {}", path.display()))?;
     Ok(Some(file))
+}
+
+/// Refuse a trust-root file that anyone but its owner may change: one its
+/// group or others may write, or one owned by an account that is neither
+/// root nor this process's. Such a file vouches for nothing, so it fails the
+/// load rather than being skipped: a pin someone planted would otherwise be
+/// believed, and a pin someone removed would silently stop being enforced.
+/// (Who may write the *directory* is the host's and the sandbox's business:
+/// see the protected-configuration set in `specs/Extensions.md`.)
+#[cfg(unix)]
+fn ensure_owner_only_writable(path: &Path, metadata: &std::fs::Metadata) -> Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let mode = metadata.mode();
+    ensure!(
+        mode & 0o022 == 0,
+        "trust root {} is writable by its group or by others (mode {:o}); make it writable \
+         only by its owner (`chmod go-w`)",
+        path.display(),
+        mode & 0o7777
+    );
+    let owner = metadata.uid();
+    let me = nix::unistd::geteuid().as_raw();
+    ensure!(
+        owner == 0 || owner == me,
+        "trust root {} is owned by uid {owner}, which is neither root nor this user (uid {me})",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Windows has no mode bits to check here; the file's ACL is the host's.
+#[cfg(not(unix))]
+fn ensure_owner_only_writable(_path: &Path, _metadata: &std::fs::Metadata) -> Result<()> {
+    Ok(())
 }
 
 /// What [`pin_publisher`] did.
@@ -598,6 +642,21 @@ pub fn pin_publisher(
     };
     config_core::writer::edit_config_cas(&path, &edit, &config_core::writer::CasOptions::default())
         .with_context(|| format!("failed to pin publisher in {}", path.display()))?;
+    // A load refuses a trust root its group or others may write
+    // (`ensure_owner_only_writable`): keep the file this pin wrote loadable
+    // whatever the umask it was created under.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&path)
+            .with_context(|| format!("failed to inspect trust root {}", path.display()))?
+            .permissions()
+            .mode();
+        if mode & 0o022 != 0 {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode & 0o7755))
+                .with_context(|| format!("failed to restrict trust root {}", path.display()))?;
+        }
+    }
     Ok(outcome.get())
 }
 
