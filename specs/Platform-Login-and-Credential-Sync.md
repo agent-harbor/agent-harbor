@@ -523,7 +523,12 @@ relay stores is bound to the version that relay stores it at:
   Then it pushes as above, above the acknowledged version, or stops there when
   nothing was written since. Every copy the walk stores carries the current
   content, the ledger never records a version below the acknowledged one, and
-  the older copies end below the floor. A push conflict whose remote copy is
+  the older copies end below the floor. A pass spends at most a fixed number
+  of puts on walks (256 by default): a walk the budget cuts short keeps the
+  floor it raised, is reported as pending, and goes on in the next pass, so
+  the pass syncs its other objects. In format 1 a relay labels its copies as
+  it likes and can push the ledger of an object far above any counter; that
+  object then stays pending pass after pass, but no pass runs unbounded. A push conflict whose remote copy is
   below the acknowledged version is resolved on the content alone: a remote
   copy that wins is taken as a local write (sealed afresh), and the result is
   stored above the acknowledged version in the same way, so a remote copy's

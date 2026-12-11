@@ -62,7 +62,7 @@ pub mod sse;
 pub mod transport;
 pub mod wire;
 
-pub use client::{SyncDirection, SyncReport, VaultSyncClient};
+pub use client::{DEFAULT_WALK_PUTS_PER_PASS, SyncDirection, SyncReport, VaultSyncClient};
 pub use conflict::{Candidate, Winner, resolve};
 pub use error::{Result, SyncError};
 pub use floors::{IdentityChange, RelayIdentity};

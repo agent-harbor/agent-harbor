@@ -1125,3 +1125,62 @@ async fn a_relay_loss_never_lowers_the_ledger() {
     assert_eq!(report.relay_integrity, vec![rollback(4, 3)]);
     assert_eq!(device.local(&object()), ("fourth".to_string(), 4, Some(4)));
 }
+
+/// **The counter walk is bounded per pass.** After an accepted loss of an
+/// object the ledger acknowledged at 5, a client whose walk budget is 2 puts
+/// per pass walks the relay's counter two versions per pass, keeping the
+/// floor it raised and reporting the object as pending, while the same pass
+/// pushes the device's other write; the third pass reaches 5 and the object
+/// is uploaded with the ledger unchanged. A ledger a relay inflated (format 1
+/// binds no version) can therefore keep one object pending, never a pass
+/// running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_counter_walk_is_bounded_per_pass() {
+    let log = TestLog::new("a_counter_walk_is_bounded_per_pass");
+    let (url, relay) = start_relay().await;
+    let mut device = migrated_device(&url, "1");
+    device.client = client(&url).with_walk_budget(2);
+    ok(device.sync(SyncDirection::Push).await);
+    for token in ["2", "3", "4", "5"] {
+        device.seal(&object(), token);
+        ok(device.sync(SyncDirection::Push).await);
+    }
+    device.seal(&other_object(), "other");
+    ok(device.sync(SyncDirection::Push).await);
+    assert_eq!(device.local(&object()), ("5".to_string(), 5, Some(5)));
+
+    relay.remove(&object());
+    let report = alerted(device.sync(SyncDirection::Both).await);
+    assert_eq!(report.relay_integrity, vec![missing(5)]);
+    device
+        .client
+        .accept_relay_loss(&device.vault, &[object()])
+        .expect("accept the loss");
+    device.seal(&other_object(), "other-2");
+
+    let puts = relay.puts();
+    let report = ok(device.sync(SyncDirection::Both).await);
+    log.line(format!("first pass: {report:?}"));
+    assert_eq!(report.walk_puts, 2);
+    assert_eq!(report.walk_pending, vec![object()]);
+    assert_eq!(report.pushed, vec![other_object()], "the pass goes on");
+    assert_eq!(relay.puts(), puts + 3);
+    assert_eq!(device.floor(&object()), Some(2));
+    assert_eq!(device.local(&object()), ("5".to_string(), 5, Some(5)));
+
+    let report = ok(device.sync(SyncDirection::Both).await);
+    log.line(format!("second pass: {report:?}"));
+    assert_eq!(report.walk_puts, 2);
+    assert_eq!(report.walk_pending, vec![object()]);
+    assert_eq!(device.floor(&object()), Some(4));
+
+    let report = ok(device.sync(SyncDirection::Both).await);
+    log.line(format!("third pass: {report:?}"));
+    assert_eq!(report.walk_puts, 1);
+    assert!(report.walk_pending.is_empty(), "{report:?}");
+    assert_eq!(report.pushed, vec![object()]);
+    assert_eq!(device.floor(&object()), Some(5));
+    assert_eq!(device.local(&object()), ("5".to_string(), 5, Some(5)));
+    let (version, hex) = relay.get(&object()).expect("stored");
+    assert_eq!((version, relay_copy(&hex).bound_version), (5, Some(5)));
+}

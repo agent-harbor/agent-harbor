@@ -334,7 +334,7 @@
 
 * Dependencies
 
-  - On #130, =ahsec-vault-sync-rollback-deletion-floor= (branch
+  - On SEC-130, =ahsec-vault-sync-rollback-deletion-floor= (branch
     =claude/vault-sync-rollback-detection-82g3ne=, not on =agents= when this
     was updated; merged into the wiring branch, which lands after it), and
     its follow-up =3a225bfb0c=, which keys the relay floors by the configured
@@ -343,10 +343,10 @@
     and only the floors bound how far back that reaches. A relay that could
     reset the floors through its identity would undo that bound, so the
     binding is complete only once that follow-up lands. The floor reset is
-    #130's to fix, not this issue's.
-  - The other way: #130's floors compare the relay's version labels, which
+    SEC-130's to fix, not this issue's.
+  - The other way: SEC-130's floors compare the relay's version labels, which
     only format 2 authenticates. Until the call sites above use format 2, a
-    relay can present an old ciphertext at or above the floor, and #130's
+    relay can present an old ciphertext at or above the floor, and SEC-130's
     threat-model text ("Versions are not authenticated", task
     =1-ahsec-vault-aead-bind-id-version=) stays true. When both have landed,
     that open limit becomes "until format 2 is wired into =ah-vault=".
@@ -385,7 +385,14 @@
      the acknowledged version, once per object. The alternative the review
      named, a relay-generation id bound into each copy and changed by an
      accepted loss or a new relay vault, avoids the walk but changes the
-     binding's encoding. Which one the vault keeps.
+     binding's encoding. Which one the vault keeps. The walk is bounded per
+     pass (=DEFAULT_WALK_PUTS_PER_PASS=, 256 puts; =SyncReport::walk_pending=
+     names an object whose walk the budget cut short), so no pass runs
+     unbounded. But a relay that labelled a format-1 copy far above any
+     counter keeps that object pending for as many passes as the gap takes,
+     and on any relay vault. A way out is open: an explicit acceptance that
+     lets the ledger of such an object go back on a format-1 vault, where
+     versions bind nothing.
 
   Proposed by the landing review (fleet-review-1, 2026-12-10) and adopted in
   this branch; for the operator to confirm: a device starts writing format 2

@@ -203,6 +203,17 @@ pub struct SyncReport {
     /// pulled copy a locked vault cannot open (and so does not install), and a
     /// format-2 copy whose push needs a re-bind under the vault's key.
     pub deferred: Vec<String>,
+    /// Puts this pass spent walking relay counters up to the versions the
+    /// ledger acknowledged ([`VaultSyncClient::walk_counter`]). A pass stops
+    /// walking at the client's budget ([`VaultSyncClient::with_walk_budget`]).
+    pub walk_puts: u64,
+    /// Objects whose relay counter this pass left below the version the
+    /// ledger acknowledged because its walk budget ran out: nothing newer of
+    /// them was pushed, and a later pass goes on from the floor this one
+    /// raised. An object that stays here pass after pass sits far above its
+    /// relay's counter; in format 1, which binds no version, a relay could
+    /// have labelled a copy it served that high.
+    pub walk_pending: Vec<String>,
 }
 
 impl SyncReport {
@@ -240,7 +251,17 @@ pub struct VaultSyncClient {
     /// The relay vault whose floors this client checks and raises
     /// ([`crate::floors`]).
     relay: RelayIdentity,
+    /// The most puts one pass spends walking relay counters
+    /// ([`Self::with_walk_budget`]).
+    walk_budget: u64,
 }
+
+/// The most puts a pass spends walking relay counters up to the versions the
+/// ledger acknowledged ([`VaultSyncClient::with_walk_budget`]): enough for an
+/// object written a few hundred times to be uploaded again in one pass after
+/// an accepted relay loss, and few enough that a pass ends in bounded time
+/// whatever version the ledger holds.
+pub const DEFAULT_WALK_PUTS_PER_PASS: u64 = 256;
 
 impl VaultSyncClient {
     /// Build a client over a transport. Its floors belong to the relay vault
@@ -251,7 +272,19 @@ impl VaultSyncClient {
             transport,
             merger: None,
             relay,
+            walk_budget: DEFAULT_WALK_PUTS_PER_PASS,
         }
+    }
+
+    /// Spend at most `puts` puts per pass walking relay counters up to the
+    /// versions the ledger acknowledged (default
+    /// [`DEFAULT_WALK_PUTS_PER_PASS`]). A walk the budget cuts short keeps
+    /// the floor it raised, reports its object in
+    /// [`SyncReport::walk_pending`], and goes on in the next pass; the pass
+    /// syncs its other objects meanwhile.
+    pub fn with_walk_budget(mut self, puts: u64) -> Self {
+        self.walk_budget = puts;
+        self
     }
 
     /// Configure the vault this client syncs on its server, by the id the
@@ -969,8 +1002,9 @@ impl VaultSyncClient {
     /// [`Walk::Conflict`] when the relay refused a step (it holds another
     /// copy); [`Walk::Stopped`] when the relay acknowledged another version
     /// (recorded), another pass of this vault acknowledged a newer one
-    /// meanwhile, or the copy is not pushed ([`Self::copy_for_push`] reported
-    /// why).
+    /// meanwhile, the copy is not pushed ([`Self::copy_for_push`] reported
+    /// why), or the pass's walk budget ran out ([`SyncReport::walk_pending`]:
+    /// the floor keeps the progress, and a later pass goes on from it).
     async fn walk_counter(
         &self,
         vault: &mut Vault,
@@ -993,6 +1027,19 @@ impl VaultSyncClient {
              so the relay's counter does not start again below it"
         );
         for version in from..=to {
+            if report.walk_puts >= self.walk_budget {
+                tracing::warn!(
+                    target: integrity::ALERT_TARGET,
+                    object = id,
+                    floor = version - 1,
+                    acknowledged = to,
+                    relay = %self.relay,
+                    "vault sync: the pass's walk budget ran out below the version the ledger \
+                     acknowledged; a later pass goes on from the floor"
+                );
+                note(&mut report.walk_pending, id);
+                return Ok(Walk::Stopped);
+            }
             let requested = i64::try_from(version).map_err(|_| {
                 SyncError::Malformed(format!(
                     "{id}: version {version} is beyond the relay's version range"
@@ -1003,6 +1050,7 @@ impl VaultSyncClient {
                 return Ok(Walk::Stopped);
             };
             let ciphertext = objectkind::encode(&copy)?;
+            report.walk_puts += 1;
             match self
                 .transport
                 .put_object(id, ciphertext, requested, Some(requested - 1))

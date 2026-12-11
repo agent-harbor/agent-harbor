@@ -167,6 +167,10 @@ rotating it everywhere.
      wins only on its content, taken as a local write and stored above it. So
      the older genuine copies a relay kept or restored end below the new
      floor ([which version is bound](Platform-Login-and-Credential-Sync.md#object-binding)).
+     A pass spends a bounded number of puts on such walks; an object whose
+     walk the budget cuts short is reported as pending and goes on in the
+     next pass, so a ledger a format-1 relay inflated keeps one object from
+     uploading, never a pass from ending.
    - **The key is the configuration.** Floors are kept per **configured relay
      vault**: the server origin and the vault the client's local configuration
      names (by default the tenant the transport is configured to send). Token
