@@ -5430,6 +5430,71 @@ pub async fn issue_session_import_token(
     }
 }
 
+/// Answer an executor's [`ControlMessage::IssueChatHistoryImportToken`]
+/// (`specs/Hub-Synced-Session-Search.md` § "How a device obtains the import
+/// token").
+///
+/// `executor_id` and `org_id` are this connection's SVID-proven identity. The
+/// token lets the device send its chats to the hub's chat-history ingestion
+/// route, and nothing else; a multi-tenant server, which does not serve that
+/// route, refuses it
+/// ([`ah_rest_server::recording_upload_auth::issue_chat_history_import_token`]).
+/// Every refusal is answered identically and audited here. No token value is
+/// ever logged.
+pub async fn issue_chat_history_import_token(
+    database: Option<&Database>,
+    tokens: Option<&ah_rest_server::recording_upload_auth::RecordingUploadTokens>,
+    executor_id: &str,
+    org_id: &str,
+) -> ControlMessage {
+    use ah_connectivity::control_messages::RecordingUploadTokenIssued;
+    match ah_rest_server::recording_upload_auth::issue_chat_history_import_token(
+        database,
+        tokens,
+        executor_id,
+        org_id,
+    )
+    .await
+    {
+        Ok((token, expires_in_secs)) => {
+            info!(
+                target: "ah_audit",
+                event = "chat_history_import_token_issued",
+                executor_id = %executor_id,
+                org_id = %org_id,
+                expires_in_secs,
+                "issued an executor its chat-history import token"
+            );
+            ControlMessage::RecordingUploadTokenIssued(RecordingUploadTokenIssued {
+                token,
+                expires_in_secs,
+            })
+        }
+        Err(reason) => refuse_chat_history_import_token(executor_id, org_id, &reason.to_string()),
+    }
+}
+
+/// The audited refusal of a chat-history import token.
+fn refuse_chat_history_import_token(
+    executor_id: &str,
+    org_id: &str,
+    reason: &str,
+) -> ControlMessage {
+    warn!(
+        target: "ah_audit",
+        event = "chat_history_import_token_refused",
+        executor_id = %executor_id,
+        org_id = %org_id,
+        reason = %reason,
+        "refused an executor's chat-history import token"
+    );
+    ControlMessage::RecordingUploadTokenRefused(
+        ah_connectivity::control_messages::RecordingUploadTokenRefused {
+            code: RECORDING_UPLOAD_REFUSED_CODE.to_string(),
+        },
+    )
+}
+
 /// Handle a single executor QUIC connection.
 ///
 /// This function implements the executor enrollment protocol:
@@ -6040,7 +6105,8 @@ pub async fn handle_executor_connection(
                         if let Ok(
                             ControlMessage::RedeemCredentials(_)
                             | ControlMessage::IssueRecordingUploadToken(_)
-                            | ControlMessage::IssueSessionImportToken(_),
+                            | ControlMessage::IssueSessionImportToken(_)
+                            | ControlMessage::IssueChatHistoryImportToken(_),
                         ) = &message
                         {
                             if let Err(err) = recheck_live_identity(
@@ -6313,6 +6379,38 @@ pub async fn handle_executor_connection(
                                         executor_id = %executor_id,
                                         error = %err,
                                         "Failed to answer a session-import token request"
+                                    );
+                                }
+                            }
+                            // HSS6: the executor asks for a token to send this
+                            // device's chats to the hub's chat-history import,
+                            // bound to this connection's SVID-proven executor
+                            // and organization.
+                            Ok(ControlMessage::IssueChatHistoryImportToken(_)) => {
+                                // A per-session VM serves one placed agent
+                                // session (§3.1.1), and an agent session must
+                                // not write the owner's chat history.
+                                let answer = if bound_session.is_some() {
+                                    refuse_chat_history_import_token(
+                                        &executor_id,
+                                        &authoritative_tenant_id,
+                                        "a session-scoped identity sends no chats",
+                                    )
+                                } else {
+                                    issue_chat_history_import_token(
+                                        database.as_deref(),
+                                        recording_upload_tokens.as_ref(),
+                                        &executor_id,
+                                        &authoritative_tenant_id,
+                                    )
+                                    .await
+                                };
+                                if let Err(err) = send_control_message(&mut bi_send, &answer).await
+                                {
+                                    warn!(
+                                        executor_id = %executor_id,
+                                        error = %err,
+                                        "Failed to answer a chat-history import token request"
                                     );
                                 }
                             }
