@@ -59,6 +59,7 @@ pub mod part_requests;
 mod payload;
 pub mod proposal;
 pub mod provenance;
+pub mod replacement;
 pub mod resolver;
 mod revision;
 pub mod revocation;
@@ -112,6 +113,10 @@ pub use options::{WithSelector, parse_with_selector};
 pub use org::OrgContext;
 pub use part_requests::{PartRequests, derive_part_requests};
 pub use provenance::{ExtensionProvenance, InstallSource, TrustClass};
+pub use replacement::{
+    ContinuityBreak, InstallScope, InstallerRole, Replacement, ReplacementError,
+    ReplacementRequest, check_replacement,
+};
 pub use resolver::{EffectiveExtensionSet, ExtensionRef, resolve};
 pub use revocation::{Revocation, RevocationList};
 pub use role::{
@@ -137,7 +142,7 @@ pub use store::{DirExtensionStore, ExtensionStore, extensions_store_root, extens
 pub use update::{
     InstalledRecordError, PlannedUpdate, UpdateError, apply_update, installed_revision, plan_update,
 };
-pub use update_policy::{ExtensionRevision, UpdatePolicy};
+pub use update_policy::{ExtensionRevision, ReleaseRelation, UpdatePolicy};
 pub use with_selection::{
     MAX_WITH_SELECTIONS, WithSelectionError, describe_known_extensions, expand_connector_selection,
     expand_connector_selection_in,

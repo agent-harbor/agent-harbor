@@ -14,6 +14,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::capability::{CapabilityEnvelope, CapabilityError, CapabilitySubject, PartType};
+use crate::replacement::{
+    ContinuityBreak, InstallScope, InstallerRole, ReplacementError, ReplacementRequest,
+    check_replacement,
+};
 
 /// Durable automation delegation, not an install grant or enablement flag.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,6 +277,51 @@ pub enum ReleaseRelation {
     Unknown,
 }
 
+impl ReleaseRelation {
+    /// How `candidate` orders against `installed` under the dotted numeric
+    /// scheme Extension versions use (`1.0.0`, `1.10.2`).
+    ///
+    /// Segments compare as numbers, left to right, and a missing segment
+    /// counts as zero: `1.10.0` is newer than `1.9.0`, which a string
+    /// comparison gets backwards. Anything else is
+    /// [`ReleaseRelation::Unknown`], which no install or update proceeds over:
+    ///
+    /// - a version with a segment that is not one or more ASCII digits (a
+    ///   pre-release or build suffix, a sign, an empty segment);
+    /// - a segment that does not fit in 64 bits;
+    /// - two spellings of the same release (`1.0` and `1.0.0`, `1.01` and
+    ///   `1.1`), since neither is newer.
+    pub fn between(installed: &str, candidate: &str) -> Self {
+        match (dotted_release(installed), dotted_release(candidate)) {
+            (Some(installed), Some(candidate)) => match candidate.cmp(&installed) {
+                std::cmp::Ordering::Greater => Self::Upgrade,
+                std::cmp::Ordering::Less => Self::Downgrade,
+                std::cmp::Ordering::Equal => Self::Unknown,
+            },
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// The numeric segments of a dotted release with trailing zero segments
+/// removed, so two spellings of one release compare equal; `None` when any
+/// segment is not plain ASCII digits that fit in 64 bits.
+fn dotted_release(version: &str) -> Option<Vec<u64>> {
+    let mut segments = version
+        .split('.')
+        .map(|segment| {
+            if segment.is_empty() || !segment.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            segment.parse::<u64>().ok()
+        })
+        .collect::<Option<Vec<u64>>>()?;
+    while segments.len() > 1 && segments.last() == Some(&0) {
+        segments.pop();
+    }
+    Some(segments)
+}
+
 /// Effective policies resolved by the shared configuration fragment and pins.
 /// A caller must authenticate any `AutoUpdateAlways` delegation before supplying it.
 #[derive(Clone, Debug, Default)]
@@ -346,6 +395,13 @@ impl UpdateDecision {
 /// All policies remain subject to publisher continuity and every hard check.
 /// `AutoUpdateAlways` permits future grant extension only within those validated
 /// checks; the trusted grant writer must still perform that extension atomically.
+///
+/// The Extension identity, publisher continuity, immutable version and release
+/// order are [`check_replacement`]'s decision, the one every install path
+/// shares, reported here as [`UpdateBlocker`]s. This comparator judges one
+/// installation's own record, so it asks with the platform's authority; a
+/// caller acting for one tenant decides that tenant's authority with
+/// [`check_replacement`] itself before it plans an update.
 pub fn evaluate_update(
     installed: &ExtensionRevision,
     candidate: &ExtensionRevision,
@@ -358,19 +414,15 @@ pub fn evaluate_update(
         subjects: Vec::new(),
         already_installed: installed == candidate,
     };
-    if installed.identity.extra() != candidate.identity.extra() {
-        decision.blockers.push(UpdateBlocker::ExtensionChanged);
-    }
-    if installed.identity.publisher() != candidate.identity.publisher()
-        || installed.identity.publisher_key() != candidate.identity.publisher_key()
-    {
-        decision.blockers.push(UpdateBlocker::PublisherChanged);
-    }
-    if installed.version == candidate.version && installed != candidate {
-        decision.blockers.push(UpdateBlocker::ImmutableVersionChanged);
-    }
-    if !decision.already_installed && relation != ReleaseRelation::Upgrade {
-        decision.blockers.push(UpdateBlocker::ReleaseOrdering(relation));
+    let continuity = check_replacement(&ReplacementRequest {
+        role: InstallerRole::PlatformAdmin,
+        scope: InstallScope::Shared,
+        installed: Some(installed),
+        incoming: candidate,
+        release: relation,
+    });
+    if let Err(refusal) = continuity {
+        decision.blockers.extend(replacement_blockers(refusal));
     }
     for check in HardCheck::ALL {
         let status = checks.get(&check).copied().unwrap_or_default();
@@ -412,6 +464,34 @@ pub fn evaluate_update(
         decision.subjects.push(subject_decision(None, policies.package_default, true));
     }
     decision
+}
+
+/// The update blockers a refused replacement stands for, in the refusal's
+/// order.
+fn replacement_blockers(refusal: ReplacementError) -> Vec<UpdateBlocker> {
+    match refusal {
+        ReplacementError::Discontinuous { breaks, .. } => breaks
+            .into_iter()
+            .map(|broken| match broken {
+                ContinuityBreak::ExtensionChanged { .. } => UpdateBlocker::ExtensionChanged,
+                ContinuityBreak::PublisherChanged { .. } => UpdateBlocker::PublisherChanged,
+                ContinuityBreak::ImmutableVersionChanged { .. } => {
+                    UpdateBlocker::ImmutableVersionChanged
+                }
+                ContinuityBreak::ReleaseOrdering(relation) => {
+                    UpdateBlocker::ReleaseOrdering(relation)
+                }
+            })
+            .collect(),
+        // The platform's authority is never refused, so this arm is not
+        // reached today. Should that ever change, a refused authority still
+        // blocks the update, as the administrator ceiling would, rather than
+        // vanishing from the decision.
+        ReplacementError::Forbidden { .. } => vec![UpdateBlocker::HardCheck {
+            check: HardCheck::AdministratorCeiling,
+            status: CheckStatus::Blocked,
+        }],
+    }
 }
 
 fn subject_decision(
