@@ -1,0 +1,35 @@
+#+TITLE: DASH-21 titles a session card by its prompt where WSID-AREQ1 (amended 2026-11-30) titles it by its handle
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =specs/Design-System/WebUI/dashboard.md= (DASH-21)
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-21; =specs/WebUI-PRD.md= WSID-AREQ1
+  :severity: low -- two specs disagree; the code follows the PRD
+  :END:
+
+* Observed
+
+  =SessionCardView= renders ={props.nameTitle ?? props.truncatedPrompt}= (webui/shared/src/components/task-feed/session/SessionCardView.tsx:433-436@0abed1535a): a session
+  holding a handle is titled by it, the prompt goes to the tooltip.
+
+* Expected
+
+  specs/Design-System/WebUI/dashboard.md:171-172@0abed1535a (DASH-21): "Title is the prompt; else the `--description`; else the fleet server; else
+  "Agent on host"". specs/WebUI-PRD.md:3211-3213@0abed1535a (WSID-AREQ1, amended 2026-11-30): "A session holding
+  a handle is titled by it." Proposed: DASH-21 reads "Title is the session's handle when it holds one;
+  else the prompt; else ...".
+
+* Evidence
+
+  Reads named above. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  Spec-only change; the existing SH-AREQ6 WebUI tests cover the code.
+
+* Related
+
+  SH-AREQ6 (Session-Handles.md:148).

@@ -1,0 +1,54 @@
+#+TITLE: The capture's plaintext request heads record Authorization headers verbatim, so every captured session stores its agent's bearer token on disk
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 6b7148259ae5 (run on arch: SAC-M8's Antigravity CLI dry run against the stand-in)
+  :area: =specs/LLM-Request-Capture.md= (§ "Payload capture must be policy-controlled" and the redaction it asks for; § "The wrapper's own log": the credential-redacting writer); =crates/llm-api-proxy/src/mitm.rs= (=PlaintextRecorder::start=); =crates/ah-cli/src/agent_launchers.rs= (=--plaintext-artifacts= on every launch without a third-party grant)
+  :END:
+
+* Observed
+
+  A transparent-capture launch (=ah agy --non-interactive …= with a dummy
+  Google sign-in, against =llm-api-proxy test-server=) wrote 23
+  =capture/plaintext/NNNN.request.txt= files. Every one holds the request's
+  =Authorization: Bearer dummy-sacm8-google-access= header unchanged, over
+  HTTP/1.1 and HTTP/2. The capture's other records (=requests.jsonl=,
+  =captures.ndjson=, =ah.log=) carried no token.
+
+  =PlaintextRecorder::start= writes each header name and value as received.
+  =agent_launchers.rs= passes =--plaintext-artifacts= on every launch that
+  has no third-party grant, so this holds for every captured session
+  (Claude Code's OAuth bearer, Codex's, Gemini's, …), under
+  =/tmp/agent-harbor/request-capture/<agent>/<session>/= (owner-only, 0700)
+  and wherever those directories are offloaded. A token endpoint the capture
+  opens (=oauth2.googleapis.com= for agy) would also put a refresh token and
+  client secret in a request body and a fresh access token in a response
+  body, both written by the same recorder unredacted.
+
+* Expected
+
+  Credentials are not written at rest by the capture: the spec redacts
+  before long-lived records are written, its log writer is
+  credential-redacting, and its operator rule for real-login runs is that a
+  credential is never stored. Plaintext request heads should redact
+  =Authorization=, =Proxy-Authorization=, =x-api-key=, =x-goog-api-key=,
+  =Cookie=/=Set-Cookie= and similar header values (keep the name and a
+  marker), and token-endpoint bodies should be redacted or not written —
+  or the spec should state that plaintext artifacts hold credentials and say
+  who may read them and for how long.
+
+* Evidence
+
+  - =grep -c 'Bearer dummy-sacm8-google-access' capture/plaintext/*.request.txt=
+    in the dry run (23 of 23); the run's script and selected exchanges are
+    kept on arch under =agent-harbor/.result/sac-m8-real-login/= (dummy
+    values only).
+  - =crates/llm-api-proxy/src/mitm.rs=, =impl PlaintextRecorder=, =start=
+    (the header loop).
+  - Consequence for SAC-M8: the operator approved one Antigravity CLI run on
+    the operator's real Google login (2026-12-10, relayed by sac-mgr) on
+    condition that no credential is stored; through the capture it would have
+    stored the operator's bearer, so it was not made
+    (=milestones/2026-12-04-Shared-Agent-Configuration.milestones.org=,
+    SAC-M8).

@@ -1233,6 +1233,7 @@ pub(crate) async fn tui_inject_for_launch(
             agent_version,
             boundary: None,
             reason: Some(reason),
+            idle_backstop: None,
         })
     };
     if proxied {
@@ -1315,6 +1316,7 @@ pub(crate) async fn tui_inject_for_launch(
         agent_version: version,
         boundary: Some(boundary),
         reason: None,
+        idle_backstop: None,
     })
 }
 
@@ -4878,9 +4880,18 @@ const SANDBOX_RUNTIME_PARENT_ENV_VARS: &[&str] = &[
     // frames (`ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV`):
     // the capture inside the sandbox sends them only where it is declared.
     "AH_NOTIFICATION_USAGE_TIMING",
+    // The same for the capture's overload notices (HD-AREQ6,
+    // `ah_core::expected_events_client::NOTIFICATION_OVERLOAD_HOLD_ENV`).
+    "AH_NOTIFICATION_OVERLOAD_HOLD",
+    // Its cap on one turn's total overload hold, read by the capture
+    // (HD-AREQ7, `ah_domain_types::overload_timing::OVERLOAD_MAX_TURN_HOLD_ENV`).
+    "AH_OVERLOAD_MAX_TURN_HOLD_MS",
     // The same declaration for the capture's absorbed-hold reason frames
     // (`ah_core::expected_events_client::NOTIFICATION_HOLD_REASON_ENV`).
     "AH_NOTIFICATION_HOLD_REASON",
+    // The same declaration for the capture's login refusals (NI-AREQ3,
+    // `ah_core::expected_events_client::NOTIFICATION_LOGIN_REJECTED_ENV`).
+    "AH_NOTIFICATION_LOGIN_REJECTED",
     // The organization the session was bootstrapped for. Not a control-plane
     // secret — it names the session's own tenant — and the in-session readers
     // of the notification queue (`ah agent notifications`, the notification hook)
@@ -9104,6 +9115,12 @@ impl AgentStartArgs {
         tier: ah_agents::notification_capability::NotificationTier,
     ) -> anyhow::Result<()> {
         use super::notification_prompt::{SectionDelivery, deliver_section, load_section};
+        // A provider-session adapter's agent cannot reach Agent Harbor's
+        // notification readers: no section (Claude-Code-Web.md § "Prompts
+        // and the sandbox").
+        if self.provider_session_adapter() {
+            return Ok(());
+        }
         let Some(section) = load_section(&self.ah_lib, tier)? else {
             tracing::info!(
                 component = "ah-cli",
@@ -10643,6 +10660,13 @@ impl AgentStartArgs {
             config.notification_hook.as_ref().map(|hook| hook.agent_version.clone()),
         )
         .await;
+        self.attach_idle_backstop(
+            &mut tui_inject,
+            agent.as_ref(),
+            !one_shot,
+            config.uses_isolated_home(),
+        )
+        .await?;
         let tui_inject_armed =
             tui_inject.as_ref().is_some_and(|decision| decision.boundary.is_some());
         // The launch prompt typed as a user message of its own
@@ -22236,6 +22260,10 @@ mod launch_transcript;
 // A launch's Extensions, connector credentials and connector session.
 #[path = "start_launch_extras.rs"]
 mod launch_extras;
+
+// ANC-AREQ7's idle backstop (M16).
+#[path = "start_idle_backstop.rs"]
+mod idle_backstop;
 
 // The Extension selection a Direct API `agent start` delivers to its server.
 #[path = "start_direct_remote_extensions.rs"]

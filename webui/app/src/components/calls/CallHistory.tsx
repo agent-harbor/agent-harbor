@@ -17,7 +17,7 @@ import { For, Show, type JSX } from 'solid-js';
 
 import type { VoiceUrgentMark } from '@agent-harbor/rest-client';
 
-import type { History, HistoryRow } from '~/lib/voice/calls/history';
+import { VERDICT_LABEL, type History, type HistoryRow } from '~/lib/voice/calls/history';
 
 export interface CallHistoryProps {
   history: History;
@@ -41,11 +41,13 @@ function Row(props: {
   const facts = () =>
     [
       props.row.outcome,
-      props.row.duration,
+      props.row.duration ? `Duration ${props.row.duration}` : undefined,
       props.row.decisions > 0
         ? `${props.row.decisions} decision${props.row.decisions === 1 ? '' : 's'}`
         : undefined,
-      props.row.verdict ? `Verdict: ${props.row.verdict}` : undefined,
+      props.row.verdict && props.row.verdict !== VERDICT_LABEL['to_confirm']
+        ? `Verdict: ${props.row.verdict}`
+        : undefined,
     ]
       .filter(Boolean)
       .join(' · ');
@@ -68,6 +70,11 @@ function Row(props: {
       <p class="text-sm text-primary" data-testid="call-history-facts">
         {facts()}
       </p>
+      <Show when={props.row.verdict === VERDICT_LABEL['to_confirm']}>
+        <p class="text-sm font-semibold text-primary" data-testid="call-history-to-confirm">
+          <span aria-hidden="true">⚠</span> Verdict to confirm
+        </p>
+      </Show>
       <Show when={props.row.askMark}>
         <div
           role="group"
@@ -116,7 +123,7 @@ function Group(props: {
 }): JSX.Element {
   return (
     <section aria-label={props.title} class="space-y-2" data-testid={props.testId}>
-      <h2 class="text-base font-semibold text-primary">{props.title}</h2>
+      <h2 class="text-lg font-bold text-primary">{props.title}</h2>
       <Show
         when={props.rows.length > 0}
         fallback={<p class="text-sm text-secondary">{props.empty}</p>}
@@ -145,24 +152,33 @@ export function CallHistory(props: CallHistoryProps): JSX.Element {
       : at.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
   return (
     <div class="mx-auto w-full max-w-3xl space-y-6" data-testid="call-history">
-      <Group
-        title="Urgent calls"
-        empty="No urgent calls yet."
-        rows={props.history.urgent}
-        testId="call-history-urgent"
-        onMark={props.onMark}
-        marking={props.marking}
-        formatTime={formatTime}
-      />
-      <Group
-        title="Call requests"
-        empty="No call requests yet."
-        rows={props.history.requests}
-        testId="call-history-requests"
-        onMark={props.onMark}
-        marking={props.marking}
-        formatTime={formatTime}
-      />
+      <Show
+        when={props.history.urgent.length + props.history.requests.length > 0}
+        fallback={
+          <p class="text-sm text-secondary" data-testid="call-history-empty">
+            No calls yet.
+          </p>
+        }
+      >
+        <Group
+          title="Urgent calls"
+          empty="No urgent calls yet."
+          rows={props.history.urgent}
+          testId="call-history-urgent"
+          onMark={props.onMark}
+          marking={props.marking}
+          formatTime={formatTime}
+        />
+        <Group
+          title="Call requests"
+          empty="No call requests yet."
+          rows={props.history.requests}
+          testId="call-history-requests"
+          onMark={props.onMark}
+          marking={props.marking}
+          formatTime={formatTime}
+        />
+      </Show>
     </div>
   );
 }

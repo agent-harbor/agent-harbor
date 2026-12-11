@@ -15,7 +15,7 @@
 //! - `DELETE /api/v1/voice/notes/{noteId}`: delete a note and its audio.
 //!
 //! The notes of each organisation are kept apart (`voice_notes::NoteStore`),
-//! and each note keeps the user who captured it ([`note_user`]). A note's
+//! and each note keeps the user who captured it ([`note_caller`]). A note's
 //! audio is kept `[voice.notes] retention_days` (default 30), and its inbox
 //! item takes `[voice.notes] inbox_priority` (default `low`), both read from
 //! the hub's voice config (`AH_VOICE_REST_CONFIG`, the file its transcription
@@ -161,20 +161,54 @@ pub(crate) async fn notes_settings() -> VoiceNotesConfig {
     }
 }
 
-/// The user a note is kept for ([`crate::voice_notes::NoteRecord::user`]):
-/// the authenticated user on a hub with users, and `None` on a single-user
-/// hub, whose every caller is its one user. There the `X-User-Id` a request
-/// may carry is cooperative attribution, not identity, so a note never hangs
-/// on it: a phone that sends none and a browser that sends one see the same
-/// notes.
-pub(crate) fn note_user(
+/// Whose notes a caller reaches (`specs/Communication-Channels.md` § Rough
+/// Notes, "Ownership"): the notes kept with that user
+/// ([`crate::voice_notes::NoteRecord::user`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NoteCaller {
+    /// The one user of a single-user hub, whose notes are kept with no user.
+    /// There the `X-User-Id` a request may carry is cooperative attribution,
+    /// not identity, so a note never hangs on it: a phone that sends none and
+    /// a browser that sends one see the same notes.
+    HubOwner,
+    /// An authenticated user of a hub with users.
+    User(String),
+    /// A caller of a hub with users whose credential names no user (a service
+    /// or fleet token). It has no notes: not the ones kept with no user, which
+    /// on such a hub predate the hub keeping a user and belong to no one.
+    NoUser,
+}
+
+impl NoteCaller {
+    /// The `user` of this caller's notes, or `None` when it has no notes.
+    pub(crate) fn record_user(&self) -> Option<Option<&str>> {
+        match self {
+            Self::HubOwner => Some(None),
+            Self::User(user) => Some(Some(user)),
+            Self::NoUser => None,
+        }
+    }
+}
+
+/// The caller's [`NoteCaller`]: every caller of a single-user hub is its one
+/// user; on a hub with users, the authenticated principal's user id.
+pub(crate) fn note_caller(
     state: &AppState,
     principal: Option<&AuthenticatedTenantPrincipal>,
-) -> Option<String> {
+) -> NoteCaller {
     if matches!(state.config.deployment_mode, DeploymentMode::SingleUser) {
-        return None;
+        return NoteCaller::HubOwner;
     }
-    principal.and_then(|principal| principal.user_id.clone())
+    match principal.and_then(|principal| principal.user_id.clone()) {
+        Some(user) => NoteCaller::User(user),
+        None => NoteCaller::NoUser,
+    }
+}
+
+/// The note id answered `404` for a caller with no notes, as for a note the
+/// hub does not have.
+fn no_such_note(note_id: &str) -> ServerError {
+    store_error(NoteStoreError::NotFound(note_id.to_string()))
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -220,7 +254,14 @@ pub async fn upload_note(
     let context = header_str(&headers, "x-ah-note-context").map(str::to_string);
 
     let store = store_for(&tenant)?;
-    let user = note_user(&state, principal.as_deref());
+    let user = match note_caller(&state, principal.as_deref()).record_user() {
+        Some(user) => user.map(str::to_string),
+        None => {
+            return Err(ServerError::Forbidden(
+                "a credential that names no user cannot keep notes on a hub with users".to_string(),
+            ));
+        }
+    };
     let settings = notes_settings().await;
     // A repeat is answered from the store without transcribing again; so is
     // another user's upload with a held id, which the store refuses.
@@ -277,8 +318,13 @@ pub async fn upload_note(
         .into_response())
 }
 
+/// `GET /api/v1/voice/notes`: the caller's own notes ([`note_caller`]), the
+/// ones the caller's inbox lists as `unreviewed_note` items; on a
+/// single-user hub, every note; none for a caller with no user.
 pub async fn list_notes(
     Extension(tenant): Extension<TenantContext>,
+    principal: Option<Extension<AuthenticatedTenantPrincipal>>,
+    axum::extract::State(state): axum::extract::State<AppState>,
     Query(query): Query<NoteListQuery>,
 ) -> ServerResult<Json<NoteListResponse>> {
     let filter = match query.status.as_deref().unwrap_or("unreviewed") {
@@ -292,10 +338,14 @@ pub async fn list_notes(
         }
     };
     let store = store_for(&tenant)?;
+    let caller = note_caller(&state, principal.as_deref());
     let retention = notes_settings().await.retention_days;
     let notes = blocking(move || {
         store.purge_expired_audio(Utc::now(), retention)?;
-        store.list(filter)
+        match caller.record_user() {
+            Some(user) => store.list_of(filter, user),
+            None => Ok(Vec::new()),
+        }
     })
     .await?;
     Ok(Json(NoteListResponse {
@@ -303,12 +353,24 @@ pub async fn list_notes(
     }))
 }
 
+/// `GET /api/v1/voice/notes/{noteId}/audio`: the audio of one of the
+/// caller's notes; another user's note answers `404`.
 pub async fn get_note_audio(
     Extension(tenant): Extension<TenantContext>,
+    principal: Option<Extension<AuthenticatedTenantPrincipal>>,
+    axum::extract::State(state): axum::extract::State<AppState>,
     Path(note_id): Path<String>,
 ) -> ServerResult<Response> {
     let store = store_for(&tenant)?;
-    let bytes = blocking(move || store.audio(&note_id)).await?;
+    let caller = note_caller(&state, principal.as_deref());
+    if caller.record_user().is_none() {
+        return Err(no_such_note(&note_id));
+    }
+    let bytes = blocking(move || {
+        let user = caller.record_user().flatten();
+        store.audio_of(&note_id, user)
+    })
+    .await?;
     Ok((
         [
             (header::CONTENT_TYPE, "audio/wav"),
@@ -319,13 +381,24 @@ pub async fn get_note_audio(
         .into_response())
 }
 
+/// `DELETE /api/v1/voice/notes/{noteId}`: delete one of the caller's notes;
+/// another user's note answers `404` and stays.
 pub async fn delete_note(
     Extension(tenant): Extension<TenantContext>,
+    principal: Option<Extension<AuthenticatedTenantPrincipal>>,
     axum::extract::State(state): axum::extract::State<AppState>,
     Path(note_id): Path<String>,
 ) -> ServerResult<StatusCode> {
     let store = store_for(&tenant)?;
-    blocking(move || store.delete(&note_id)).await?;
+    let caller = note_caller(&state, principal.as_deref());
+    if caller.record_user().is_none() {
+        return Err(no_such_note(&note_id));
+    }
+    blocking(move || {
+        let user = caller.record_user().flatten();
+        store.delete_of(&note_id, user)
+    })
+    .await?;
     // A deleted note's item leaves its capturer's inbox.
     state.inbox.change_signal().notify_waiters();
     Ok(StatusCode::NO_CONTENT)
@@ -334,6 +407,17 @@ pub async fn delete_note(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_caller_with_no_user_has_no_notes() {
+        assert_eq!(NoteCaller::HubOwner.record_user(), Some(None));
+        assert_eq!(
+            NoteCaller::User("alice".into()).record_user(),
+            Some(Some("alice"))
+        );
+        // Not the notes kept with no user: those predate the hub keeping one.
+        assert_eq!(NoteCaller::NoUser.record_user(), None);
+    }
 
     const PIPELINE: &str = "[voice.pipeline]\ndefault_asr = \"fixture-asr\"\n\n[[voice.backends.asr]]\nid = \"fixture-asr\"\nkind = \"fixture\"\n";
 

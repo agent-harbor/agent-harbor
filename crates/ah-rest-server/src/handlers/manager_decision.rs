@@ -429,6 +429,7 @@ async fn checked_delivery(
             )
         }
         InboxItemKind::LoginRequest
+        | InboxItemKind::LoginExpired
         | InboxItemKind::ApprovalRequest
         | InboxItemKind::BudgetApprovalRequired
         | InboxItemKind::AsyncFeedback

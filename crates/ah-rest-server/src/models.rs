@@ -3049,6 +3049,9 @@ pub struct DatabaseSessionStore {
     /// [`Self::with_badge_deployment_mode`]). Single-user by default, the
     /// configuration's default.
     badge_deployment_mode: crate::DeploymentMode,
+    /// The hub replica recorded as the owner of every session this store
+    /// inserts ([`Self::with_owner_node`]); `None` on a single-node server.
+    owner_node: Option<String>,
     /// The repository state fetcher's finalization nudge, bound when the
     /// fetcher starts ([`SessionStore::bind_repository_nudge`]): a session's
     /// end nudges its repositories' remotes. Shared by this store's clones.
@@ -3374,6 +3377,7 @@ impl DatabaseSessionStore {
             server_workspace_inspection: true,
             wait_state_hook: Some(crate::wait_state::WaitStateHook::shared()),
             badge_deployment_mode: crate::DeploymentMode::default(),
+            owner_node: None,
             repository_nudge: Default::default(),
             inbound_messages: None,
             session_credentials: None,
@@ -3443,6 +3447,7 @@ impl DatabaseSessionStore {
             server_workspace_inspection: true,
             wait_state_hook: Some(crate::wait_state::WaitStateHook::shared()),
             badge_deployment_mode: crate::DeploymentMode::default(),
+            owner_node: None,
             repository_nudge: Default::default(),
             inbound_messages: None,
             session_credentials: None,
@@ -3489,6 +3494,7 @@ impl DatabaseSessionStore {
             server_workspace_inspection: self.server_workspace_inspection,
             wait_state_hook: self.wait_state_hook.clone(),
             badge_deployment_mode: self.badge_deployment_mode,
+            owner_node: self.owner_node.clone(),
             repository_nudge: self.repository_nudge.clone(),
             inbound_messages: self.inbound_messages.clone(),
             session_credentials: self.session_credentials.clone(),
@@ -3708,6 +3714,25 @@ impl DatabaseSessionStore {
         self
     }
 
+    /// Record `owner_node` as the owning hub replica of every session this
+    /// store inserts (FHA-M8 G1; `ah_local_db::SessionStore::with_owner_node`).
+    pub fn with_owner_node(mut self, owner_node: Option<String>) -> Self {
+        self.owner_node = owner_node;
+        self
+    }
+
+    /// Make this replica the owner of `session_id`, whoever owned it before
+    /// (FHA-M8 G1; `ah_local_db::SessionOwnerStore::take_on`): the replica
+    /// that relaunches a session runs it. Nothing on a single node.
+    pub async fn take_ownership(&self, session_id: &str) -> anyhow::Result<()> {
+        let Some(owner_node) = self.owner_node.as_deref() else {
+            return Ok(());
+        };
+        let mut conn = self.db.pool().acquire().await?;
+        ah_local_db::SessionOwnerStore::take_on(conn.as_mut(), session_id, owner_node).await?;
+        Ok(())
+    }
+
     /// Publish the agent notification channel's class-3 pointer events
     /// (`feedback.responded`, `manager.corrected`) through `publisher` when a
     /// delivery addressed to an agent is finalized
@@ -3766,6 +3791,7 @@ impl DatabaseSessionStore {
             SessionDatabaseAccess::Request => DbSessionStore::for_database(&self.db, tenant),
             SessionDatabaseAccess::BackgroundWorker => DbSessionStore::new(self.db.pool(), tenant),
         }
+        .with_owner_node(self.owner_node.clone())
     }
 
     fn db_task_store<'a>(&'a self, tenant: &'a TenantContext) -> DbTaskStore<'a> {
@@ -4393,10 +4419,8 @@ impl DatabaseSessionStore {
     pub async fn claim_queued_session(&self, session_id: &str) -> anyhow::Result<bool> {
         let cached = self.sessions.read().await.get(session_id).cloned();
         let tenant = self.tenant_context_for_session_record(session_id, cached.as_ref()).await?;
-        Ok(self
-            .db_session_store(&tenant)
-            .transition_status(session_id, "queued", "provisioning")
-            .await?)
+        // The claiming replica becomes the owner (FHA-M8 G1).
+        Ok(self.db_session_store(&tenant).claim_queued(session_id).await?)
     }
 
     /// `session_id`'s launch parameters as the DATABASE holds them — never the

@@ -38,7 +38,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ah_connectivity::control_messages::{
-    ControlMessage, IssueRecordingUploadToken, IssueSessionImportToken, RecordingUploadTokenIssued,
+    ControlMessage, IssueChatHistoryImportToken, IssueRecordingUploadToken,
+    IssueSessionImportToken, RecordingUploadTokenIssued,
 };
 use ah_executor_control_proto::guest::GuestRecordingToken;
 use ah_rest_client::{AuthMethod, CredentialRenewal};
@@ -430,7 +431,47 @@ async fn exchange_token_request(
 pub async fn request_session_import_token(
     live: &RwLock<Option<LiveConnection>>,
 ) -> Result<RecordingUploadTokenIssued, String> {
-    let message = ControlMessage::IssueSessionImportToken(IssueSessionImportToken::default());
+    request_unbound_token(
+        live,
+        &ControlMessage::IssueSessionImportToken(IssueSessionImportToken::default()),
+        "session-import",
+    )
+    .await
+}
+
+/// Ask the hub, over the enrollment's live connection `live`, for a
+/// recording-upload token with the `chat_history_import` scope
+/// ([`IssueChatHistoryImportToken`], `specs/Hub-Synced-Session-Search.md` §
+/// "How a device obtains the import token"), which `ah chat-history sync`
+/// obtains through the enrollment daemon's `chat-import-token` control
+/// request.
+///
+/// A transport failure (or no live connection yet) is tried
+/// [`TOKEN_REQUEST_ATTEMPTS`] times; the gateway's refusal is final.
+///
+/// # Errors
+///
+/// The refusal, or the last transport failure, as a message.
+pub async fn request_chat_history_import_token(
+    live: &RwLock<Option<LiveConnection>>,
+) -> Result<RecordingUploadTokenIssued, String> {
+    request_unbound_token(
+        live,
+        &ControlMessage::IssueChatHistoryImportToken(IssueChatHistoryImportToken::default()),
+        "chat-history import",
+    )
+    .await
+}
+
+/// Send `message`, a request for a token that names no session, over the
+/// enrollment's live connection `live`, trying a transport failure (or no
+/// live connection yet) [`TOKEN_REQUEST_ATTEMPTS`] times; the gateway's
+/// refusal is final. `what` names the token in the messages.
+async fn request_unbound_token(
+    live: &RwLock<Option<LiveConnection>>,
+    message: &ControlMessage,
+    what: &str,
+) -> Result<RecordingUploadTokenIssued, String> {
     let mut last_failure = String::new();
     for attempt in 1..=TOKEN_REQUEST_ATTEMPTS {
         let conn = live.read().await.as_ref().map(|live| live.conn.clone());
@@ -439,13 +480,13 @@ pub async fn request_session_import_token(
             Some(conn) => {
                 match tokio::time::timeout(
                     TOKEN_REQUEST_TIMEOUT,
-                    exchange_token_request(&conn, &message),
+                    exchange_token_request(&conn, message),
                 )
                 .await
                 {
                     Ok(Ok(Ok(issued))) => return Ok(issued),
                     Ok(Ok(Err(code))) => {
-                        return Err(format!("the hub refused a session-import token ({code})"));
+                        return Err(format!("the hub refused a {what} token ({code})"));
                     }
                     Ok(Err(transport)) => last_failure = transport,
                     Err(_) => {
@@ -459,7 +500,5 @@ pub async fn request_session_import_token(
             tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
         }
     }
-    Err(format!(
-        "could not obtain a session-import token: {last_failure}"
-    ))
+    Err(format!("could not obtain a {what} token: {last_failure}"))
 }

@@ -1,0 +1,41 @@
+#+TITLE: Claude-Code.md § Model Selection says Agent Harbor parses =/model= output to list models; =ah agent models= uses an ACP probe or the static catalog
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading in a spec-vs-implementation audit; not measured)
+  :area: crates/ah-cli/src/agent/models.rs (=AgentModelsArgs::list_models=)
+  :spec: specs/3rd-Party-Agents/Claude-Code.md § Model Selection, "Programmatic Model Discovery"
+  :severity: low -- documented mechanism differs; the command works
+  :END:
+
+* Observed
+
+  =AgentModelsArgs::list_models= (models.rs:63-120@0abed1535a) lists models
+  from an ACP probe of the agent's =acp_stdio_launch_command= (or
+  =--acp-agent-cmd=), else from =RemoteAgentCatalog::default_catalog()=. No
+  code parses Claude Code's =/model= screen for this command. The only =/model=
+  screen route is the account-limits collector
+  (crates/ah-cli/src/daemon/agent_screen_collector.rs:716@0abed1535a), which
+  is not model discovery. No code reads a =CLAUDE_MODEL= variable; the
+  launcher passes =--model= (claude.rs:1468-1471@0abed1535a).
+
+* Expected
+
+  specs/3rd-Party-Agents/Claude-Code.md:591-595@0abed1535a: "Agent Harbor uses
+  the following approaches: Parse =/model= command output when running
+  interactively; Use known model list from Anthropic documentation; ...". And
+  :587 lists "Environment variable: Set =CLAUDE_MODEL=" (Claude Code's
+  documented variable is =ANTHROPIC_MODEL=, which this repository's own tests
+  use in settings =env=, e.g. crates/ah-recorder/src/claude_code_settings.rs:1189).
+
+* Evidence
+
+  Code reading. Fix: describe the ACP probe and catalog fallback, and correct
+  or drop the =CLAUDE_MODEL= line after checking =claude --help= / the
+  settings reference of the pinned release.
+
+* Related
+
+  None found.

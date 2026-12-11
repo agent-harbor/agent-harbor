@@ -1,0 +1,82 @@
+#+TITLE: =agent-harbor://fs/...= imports require =host== and refuse the =/<path>= and =fs/task/<id>= forms, so the local-only permalink (Phase 1) does not exist
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/ah-rest-server/src/agentharborfs_snapshots.rs= (=parse_import_url=, =ensure_import_branch_id_available_locked=); =ide-plugins/vscode/src/uri-handler.ts= (=fs= route parsing)
+  :spec: =specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md= (§URL Scheme, Path forms and URL-handler behaviour; §Trust 3. Local-only; §Implementation Phases, Phase 1)
+  :kind: gap
+  :severity: medium
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =parse_import_url= (=agentharborfs_snapshots.rs:2942-3011@3ea0520f05=):
+  - accepts only =branch= and =snapshot= as the first segment, and refuses
+    anything else with "only agent-harbor://fs/branch/<id> and
+    agent-harbor://fs/snapshot/<id> imports are supported" (=2959-2967=). There is
+    no =fs/task/<task-id>=;
+  - refuses any segment after the id with "must identify exactly one branch or
+    snapshot id" (=2975-2979=), so =.../<bid>/src/lex/parser.rs= and =.../<bid>/dir/=
+    fail;
+  - requires =host=: "AgentHarborFS import URL is missing host query parameter"
+    (=2980-2987=).
+
+  An already-imported branch cannot be re-opened by its URL either. A second
+  import of the same single-user URL fails with "AgentHarborFS import branch '<id>'
+  already exists" (=1140-1152=, =2526=), and in multi-tenant mode it creates a second
+  copy (=1154-1164=).
+
+  The VS Code handler throws on any segment after the id
+  ("unsupported agent-harbor URI path") and on =fs/task=
+  (=ide-plugins/vscode/src/uri-handler.ts:56-112@3ea0520f05= =parseAgentHarborUri=:
+  the throw at line 80 and the final throw at line 112).
+
+  Severity: three documented URL forms fail with 400 on the import endpoint, and
+  the editor URI handler refuses them before that: no-host permalinks, links to
+  a file or directory inside a branch, and task links. The Phase 1 deliverable
+  is the part that is missing, although later phases are built.
+
+* Expected
+
+  - Spec lines 118-126: the forms =agent-harbor://fs/branch/<bid>[/<path>][?host=<host>]=,
+    =.../snapshot/<sid>[/<path>]...= and =.../task/<task-id>[/<path>]...=, where
+    "=<task-id>= — opaque task id; the daemon resolves it to the task's current head
+    branch".
+  - Line 128: "Omitted: assume the local daemon has the branch."
+  - Lines 172-174: no =<path>= opens the whole branch; a =<path>= ending in =/=
+    reveals that directory; a file path opens that file.
+  - Line 318: "The URL has no =host==; the receiver's daemon will only honour it if
+    it already has the manifest locally (i.e. the URL is essentially a permalink to
+    a local import)."
+  - Line 350 (Phase 1): "local-only URL handling (=agent-harbor://fs/branch/<bid>=
+    resolving to an already-imported local branch)".
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  - The M31 milestone calls its handling "local-only" but means loopback hosts
+    (=Editor-Support.milestones.org= M31), not the spec's no-host regime.
+  - Refusing a no-host URL also keeps the spec's security property ("The OS URL
+    handler refuses to perform a remote fetch"), so this is a functional gap, not a
+    security one.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  1. POST =/api/v1/agentharborfs/imports= with
+     =agent-harbor://fs/branch/<bid>/src/main.rs?host=http://127.0.0.1:P=. Today: 400.
+     Expected: the import plus a resolvable file path.
+  2. After a successful import, POST =agent-harbor://fs/branch/<bid>= with no host.
+     Today: 400 "missing host". Expected: the existing import's mount path.
+  3. POST =agent-harbor://fs/task/<task-id>?host=...=. Today: 400. Expected: the
+     task's head branch is imported.

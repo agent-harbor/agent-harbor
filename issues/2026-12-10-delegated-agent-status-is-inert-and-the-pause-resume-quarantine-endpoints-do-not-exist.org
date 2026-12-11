@@ -1,0 +1,53 @@
+#+TITLE: Delegated-agent =status= (Paused/Quarantined/Revoked) is inert, and the pause/resume/quarantine endpoints do not exist
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-rest-server/src/server.rs, crates/ah-rest-server/src/handlers/delegated_agent_inbound.rs, crates/ah-rest-server/src/handlers/delegated_agent_drafts.rs
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :class: security
+  :END:
+
+* Observed
+
+  =server.rs:3332-3449@3f2dea326c= registers no =pause=, =resume= or
+  =quarantine= route. Status can be PATCHed, but no handler or runtime
+  path reads =DelegatedAgentStatus=: =synthesize_inbound_for= and the
+  draft approve/send path never check it. A revoked or quarantined agent
+  still accepts inbounds and has drafts approved and sent.
+
+  Severity: medium (the emergency halt is missing).
+
+* Expected
+
+  =specs/Delegated-Agent-Layer.md= (:935-937@3f2dea326c):
+  =POST .../pause=, =.../resume=, =.../quarantine {reason}= "forces
+  immediate halt + retains audit"; status enum :201.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item DAL-7 of
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A test in =crates/ah-rest-server/tests= with a transport wired: create
+  an agent with a pending draft, =POST .../delegated-agents/{id}/quarantine=
+  with a reason, then approve the draft and post an inbound. Assert that
+  the quarantine call succeeds, that the approval is refused and nothing
+  is sent, and that the inbound is rejected with an audit row. It fails
+  today: the route answers 404, and after PATCHing =status=quarantined=
+  instead the draft is still sent. Repeat for =pause= and for a revoked
+  agent. Control: the same sequence on an =Active= agent sends the draft.

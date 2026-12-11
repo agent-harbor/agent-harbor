@@ -1,0 +1,72 @@
+#+TITLE: The FsLimits max_branches and max_snapshots limits are accepted from every configuration path and never enforced
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/agentharborfs-core/src/config.rs= (=FsLimits=); =crates/agentharborfs-core/src/vfs.rs= (branch and snapshot creation); =crates/agentharborfs-ffi/src/c_api.rs= (=af_fs_create=)
+  :spec: =specs/AgentHarborFS/AgentHarborFS-Core.md= (§ Configuration =FsLimits=; § Usage Sketch); =specs/AgentHarborFS/AgentHarborFS-Core-Testing.md= (Test Matrix, "many branches (limits)")
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - =FsLimits { max_open_handles, max_branches, max_snapshots }=
+    (=crates/agentharborfs-core/src/config.rs:38-42@3ea0520f05=). Only
+    =max_open_handles= is enforced, in =insert_handle= (=vfs.rs:1297-1303=,
+    =TooManyOpenFiles=).
+  - =max_branches= and =max_snapshots= are parsed and stored by every
+    configuration path: the FFI's JSON (defaults 256/4096,
+    =crates/agentharborfs-ffi/src/c_api.rs:170-171=), the FUSE hosts' JSON
+    =--config= (serde =FsConfig=; their =test_config_loading_from_file=
+    tests read the values back, =agentharborfs-fuse-host/src/main.rs:358-413=,
+    =agentharborfs-fuse/src/main.rs:330-385=) and =FsConfig::default=. A
+    =git grep= at the tip finds no read of either field outside those
+    literals and tests. =snapshot_create_inner=,
+    =branch_create_from_snapshot_within= and =branch_create_blank_with_policy=
+    (=vfs.rs:6154ff.=, =:7042ff.=, =:7272ff.=) never compare a count against
+    them.
+
+  Severity: a configured resource bound has no effect. Branch and snapshot
+  counts grow without bound whatever the host configured, and no test catches
+  it.
+
+* Expected
+
+  =specs/AgentHarborFS/AgentHarborFS-Core.md:251-255@3ea0520f05= defines
+  =FsLimits { max_open_handles: u32, max_branches: u32, max_snapshots: u32 }=
+  with no "advisory" or "planned" note. The Usage Sketch sets
+  =max_branches: 256, max_snapshots: 4096= (=:679=). Core-Testing's matrix
+  lists "many branches (limits)" (=AgentHarborFS-Core-Testing.md:252=). The
+  spec names no error for an exceeded limit. =TooManyOpenFiles=, =NoSpace=
+  or a new variant would need choosing.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  - Either enforce both (under the same locks that insert the branch or
+    snapshot, as =insert_handle= does for handles) or drop the fields from
+    the spec and the config.
+  - The memory side of the same configuration (disk spillover:
+    =MemoryPolicy.spill_directory=, =bytes_spilled= always 0, an in-memory
+    core failing writes with ENOSPC past =max_bytes_in_memory=) is already
+    recorded. See =milestones/AgentHarborFS/Adapter-Thinning.milestones.org:411=
+    (open deliverable) and
+    issues/2026-12-10-the-backing-storage-lifecycle-configuration-keys-are-read-by-nothing-and-its-resource-pool-and-archival-lifecycles-never-run.org.
+    It is not repeated here.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Core unit test: =FsConfig { limits: FsLimits { max_branches: 2, max_snapshots: 2, .. }, .. }=.
+  Create three snapshots and three branches. Expected: the third of each
+  is refused. Today all six succeed.

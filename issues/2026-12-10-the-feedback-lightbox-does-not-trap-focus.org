@@ -1,0 +1,33 @@
+#+TITLE: The feedback lightbox does not trap focus: Tab leaves the modal into the page behind it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/task-details/FeedbackFullScreen.tsx= (=FeedbackFullScreen=)
+  :spec: =specs/Design-System/WebUI/feedback.md= FB-51
+  :severity: medium -- an =aria-modal= dialog whose focus escapes
+  :END:
+
+* Observed
+
+  The dialog is =role="dialog" aria-modal="true"= and takes focus on mount; its capture-phase key handler
+  handles only Escape and ←/→ (webui/app/src/components/task-details/FeedbackFullScreen.tsx:140-161@0abed1535a). There is no Tab handling, no =inert= on the page and no
+  scroll lock.
+
+* Expected
+
+  specs/Design-System/WebUI/feedback.md:360-362@0abed1535a (FB-51): "focus is trapped inside; the page behind does not scroll".
+
+* Evidence
+
+  =grep -n "Tab\|inert\|trap" webui/app/src/components/task-details/FeedbackFullScreen.tsx= finds nothing. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  vitest: open the lightbox, press Tab past the last control, expect focus still inside =feedback-fullscreen=.
+
+* Related
+
+  Other modals use the shared Modal frame (POP-20).

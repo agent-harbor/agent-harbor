@@ -640,6 +640,157 @@ pub async fn run_login_command(
     Ok(())
 }
 
+/// The outcome of [`apple_mail_check`] (no link, no address).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppleMailCheckReport {
+    /// Whether a sign-in mail for the address was found and accepted.
+    pub found: bool,
+    /// The mail host it was found on.
+    pub host: Option<String>,
+    /// Its authenticated sender domain.
+    pub sender_domain: Option<String>,
+    /// Whether it carried a sign-in link of the sender's shape.
+    pub link_found: bool,
+    /// The hosts that were read.
+    pub hosts: Vec<String>,
+    /// How long the check waited, in seconds.
+    pub waited_seconds: u64,
+}
+
+/// Find the Claude sign-in mail of `account_email` received since `since`
+/// on `hosts`, through the Apple Mail reader with every rule a sign-in
+/// applies (DKIM, the signed `To:`, the window, the link shape), polling
+/// every 2 seconds for at most `wait`. The link is wiped unread: nothing is
+/// printed or opened, so the sign-in is not spent.
+pub async fn apple_mail_check(
+    account_email: &str,
+    hosts: Vec<Arc<dyn MailHost>>,
+    since: chrono::DateTime<chrono::Utc>,
+    wait: Duration,
+) -> Result<AppleMailCheckReport> {
+    let names: Vec<String> = hosts.iter().map(|h| h.name().to_string()).collect();
+    let authenticator =
+        ah_bot_manager::adapters::email::authentication::InboundMailAuthenticator::with_system_dns(
+        )
+        .map_err(|e| anyhow!("DNS for the DKIM check: {e}"))?;
+    let inbox =
+        AppleMailLoginLinkInbox::new("apple-mail-check", account_email, hosts, authenticator);
+    check_with_inbox(&inbox, names, since, wait).await
+}
+
+/// [`apple_mail_check`] over a built `inbox` (tests supply their own
+/// authenticator).
+pub async fn check_with_inbox(
+    inbox: &AppleMailLoginLinkInbox,
+    hosts: Vec<String>,
+    since: chrono::DateTime<chrono::Utc>,
+    wait: Duration,
+) -> Result<AppleMailCheckReport> {
+    use ah_credentials::LoginMailChannelError;
+    use ah_credentials::claude_email_login::CLAUDE_SENDER_PROFILE;
+    let started = std::time::Instant::now();
+    let expires_at = chrono::Utc::now()
+        + chrono::Duration::from_std(wait).unwrap_or_else(|_| chrono::Duration::minutes(15));
+    let pending = inbox
+        .open_window(
+            CLAUDE_SENDER_PROFILE,
+            since,
+            expires_at,
+            super::email_forwarding_apple_mail::Baseline::Skip,
+        )
+        .await
+        .map_err(|e| anyhow!("{e}"))?;
+    let mut report = AppleMailCheckReport {
+        found: false,
+        host: None,
+        sender_domain: None,
+        link_found: false,
+        hosts,
+        waited_seconds: 0,
+    };
+    loop {
+        match inbox.take(pending.nonce).await {
+            Ok(Some(mut resolved)) => {
+                report.found = true;
+                report.link_found = resolved.url.is_some();
+                report.sender_domain = Some(resolved.sender_domain.clone());
+                report.host = inbox.taken_from().await;
+                // The link is a bearer secret: wiped here, never shown.
+                if let Some(url) = resolved.url.as_mut() {
+                    zeroize::Zeroize::zeroize(url);
+                }
+                break;
+            }
+            Ok(None) | Err(LoginMailChannelError::Unavailable(_)) => {}
+            Err(LoginMailChannelError::Gone { .. }) => break,
+            Err(error) => bail!("{error}"),
+        }
+        if started.elapsed() >= wait {
+            let _ = inbox.close(pending.nonce).await;
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    report.waited_seconds = started.elapsed().as_secs();
+    Ok(report)
+}
+
+/// `ah credentials email-forwarding apple-mail-check`.
+pub async fn run_apple_mail_check(
+    account_email: &str,
+    mail_hosts: &[String],
+    since: Option<&str>,
+    wait_seconds: u64,
+    json: bool,
+) -> Result<()> {
+    if !(1..=900).contains(&wait_seconds) {
+        bail!("--wait-seconds must be between 1 and 900");
+    }
+    let now = chrono::Utc::now();
+    let since = match since {
+        Some(text) => chrono::DateTime::parse_from_rfc3339(text)
+            .map_err(|e| anyhow!("--since {text:?} is not an RFC 3339 time: {e}"))?
+            .with_timezone(&chrono::Utc),
+        None => now - chrono::Duration::minutes(10),
+    };
+    if since > now || now - since > chrono::Duration::hours(24) {
+        bail!("--since must be within the last 24 hours");
+    }
+    let hosts = apple_mail_hosts(mail_hosts).await?;
+    let report = apple_mail_check(
+        account_email,
+        hosts,
+        since,
+        Duration::from_secs(wait_seconds),
+    )
+    .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if report.found {
+        println!(
+            "Found the sign-in mail on {} (sender {}, link {}).",
+            report.host.as_deref().unwrap_or("?"),
+            report.sender_domain.as_deref().unwrap_or("?"),
+            if report.link_found {
+                "present"
+            } else {
+                "absent"
+            }
+        );
+    } else {
+        println!(
+            "No sign-in mail for the address on {} within {} s (no-login-mail).",
+            report.hosts.join(", "),
+            report.waited_seconds
+        );
+    }
+    if !report.found {
+        bail!("no sign-in mail found (no-login-mail)");
+    }
+    Ok(())
+}
+
 /// `--probe-trigger driver`: request the sign-in mail of `account_email` in
 /// a visible window over a throw-away profile (a mail request needs no
 /// session, and the web-mail window may hold the account's managed profile),

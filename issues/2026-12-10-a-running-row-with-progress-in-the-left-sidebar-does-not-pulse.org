@@ -1,0 +1,44 @@
+#+TITLE: A running row whose pie shows progress does not pulse, so LSB-13's non-colour running cue is missing on branches, campaigns and sessions with progress
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/sidebar/WorkspaceSidebar.tsx= (=ProgressPie=, =SessionRow=, =InitiativeBlock=, =CampaignRow=)
+  :spec: =specs/Design-System/WebUI/left-sidebar.md= LSB-13, LSB-48, § 2.3 Rows
+  :severity: medium -- running vs waiting/stuck is then told apart by hue alone on the rows that matter most (active branches)
+  :END:
+
+* Observed
+
+  Only the fallback dot of a session row without progress passes =pulse=
+  (WorkspaceSidebar.tsx:419-423@0abed1535a):
+
+  : <ProgressDot tone={progressDotTone(props.node.status)} pulse={progressDotTone(props.node.status) === 'running'} .../>
+
+  =ProgressPie= (WorkspaceSidebar.tsx:230-257@0abed1535a) renders =<ProgressDot tone fraction title testId />=
+  with no =pulse=; =ProgressDot= animates only =when={props.pulse}=
+  (webui/shared/src/components/task-details/ProgressDot.tsx:250-256@0abed1535a). So every initiative
+  (branch) row, every campaign row and every session row with progress is static while running.
+
+* Expected
+
+  left-sidebar.md:203-205@0abed1535a, LSB-13: "Its states are distinguishable for colour-blind viewers
+  by the tooltip and accessible name, and running is additionally marked by its slow animation
+  (2.8 s cycle)." LSB-48 (left-sidebar.md:394-396@0abed1535a) lists "the running pie's 2.8 s cycle".
+
+* Evidence
+
+  grep -n "pulse" webui/app/src/components/sidebar/WorkspaceSidebar.tsx: one =pulse== prop (line 421),
+  none in =ProgressPie=. Inferred from code reading.
+
+* Reproduction / test idea
+
+  Render =Components/WorkspaceSidebar Default= with a running branch whose plan has progress;
+  assert its =[data-testid=initiative-progress-dot] [data-testid=progress-dot-pulse]= exists. Fix:
+  =ProgressPie= passes =pulse={props.tone === 'running'}=.
+
+* Related
+
+  PLB-AREQ9 (idle-page animation budget) may limit how many rows pulse; Design-System.md § Motion.

@@ -1,0 +1,86 @@
+#+TITLE: Inside a Vim or Neovim terminal or an Emacs vterm, =ah task= picks an editor backend that never starts the agent, and reports the launch as successful
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux/src/neovim.rs, crates/ah-mux/src/vim.rs, crates/ah-mux/src/emacs.rs, crates/ah-tui-multiplexer/src/task_manager_init.rs (=determine_multiplexer_choice=)
+  :spec: =specs/Terminal-Multiplexers/Vim.md= § Programmatic Control Interfaces, § Launching Commands in Each Pane; =specs/Terminal-Multiplexers/Emacs.md= § Capabilities Summary, § Detection; =specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md= § High-Level AH Adapter
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  Auto-detection hands the launch to an editor backend:
+  - =detect_terminal_environments= puts the editors after the terminal emulators and before
+    the multiplexers (=crates/ah-mux/src/detection.rs:155-166@6f500b6726=), and
+    =determine_multiplexer_choice= walks that list in reverse, so =$NVIM=, =$VIMRUNTIME= or
+    =$INSIDE_EMACS= wins over kitty, WezTerm or iTerm2 outside the editor
+    (=crates/ah-tui-multiplexer/src/task_manager_init.rs:128-139@6f500b6726=). =ah task= uses that
+    choice (=crates/ah-cli/src/task.rs:2126@6f500b6726=), and =build_multiplexer= builds the editor
+    backend (=task_manager_init.rs:233-248=). =--multiplexer neovim|vim|emacs= and
+    =terminal-multiplexer= reach the same backends.
+  - The launcher passes the agent's command as =init_command= to =open_window=
+    (=crates/ah-tui-multiplexer/src/lib.rs:556,564@6f500b6726=). A backend whose =list_panes= is
+    =NotAvailable= is accepted (:578), and the session is registered and logged as
+    "Task launched successfully" (=crates/ah-tui-multiplexer/src/session_launcher.rs:548-590@6f500b6726=).
+
+  None of the three backends runs that command, or acts on any editor the user can see:
+  - Neovim: every call starts a new =nvim --headless -c 'lua ...' -c quit=
+    (=crates/ah-mux/src/neovim.rs:75-80@6f500b6726=). =open_window= runs =tabnew= and =file <title>=
+    in that throwaway process (:116-131) and ignores =init_command=, =env= and =cwd=. =split_pane=
+    ignores =initial_cmd= and returns the constant ="neovim:pane:1"= (:136-155). The editor
+    the user runs, whose RPC address is the =$NVIM= that detection keys on
+    (=detection.rs:305-315=), is never contacted.
+  - Vim: the same pattern with =nvim --headless -S <script> -c quit= or =vim -S <script> -c quit=
+    (=crates/ah-mux/src/vim.rs:105-126@6f500b6726=). =open_window= ignores =init_command= and =env=
+    (:167-192), and =split_pane= returns ="vim:pane:1"= (:213). Under detected Vim the backend
+    still drives =nvim= when it is installed (:29-33).
+  - Emacs: =open_window= runs =(make-frame ...)= and =(rename-buffer <title>)= through
+    =emacsclient -e= (=crates/ah-mux/src/emacs.rs:108-127@6f500b6726=). It ignores =init_command=,
+    =env= and =cwd=, and renames whatever buffer the new frame shows. =split_pane= ignores the
+    target, the command and the size, maps =SplitDirection::Auto= to =session-add-below= (no such
+    Elisp function), and returns ="emacs:pane:1"= (:129-147). =run_command= does
+    =(other-window 1)= instead of addressing the pane (:149-169). =list_windows= evaluates its
+    query and returns an empty list (:209-231). =is_available= checks only =emacs --version=,
+    neither vterm nor a running server (:30-48).
+
+  Impact: A user who runs =ah task= from an editor's terminal gets a task that is registered and
+  announced as launched, while its agent never runs anywhere.
+
+* Expected
+  - =specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md:301@6f500b6726=: the task window is
+    "one pane running the session TUI, placed by =open_window= or =split_pane=".
+  - =specs/Terminal-Multiplexers/Vim.md:46-47,58-61@6f500b6726=: commands start through
+    =:terminal {cmd}= or =termopen()=, and external control goes through
+    =nvim --server <addr> --remote-send= / msgpack-RPC, or Vim's =--servername=/=--remote=.
+  - =specs/Terminal-Multiplexers/Emacs.md:15,65,69@6f500b6726=: start each pane's command with
+    =(vterm)= and =vterm-send-string=; drive Emacs through the daemon (=emacsclient=); "Ensure
+    =vterm= package installed".
+  - A backend that cannot place the agent must fail the launch. It must not report success.
+    Until it can, detection should not choose it.
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  - =sed -n 150,170p crates/ah-mux/src/detection.rs=; =sed -n 91,140p crates/ah-tui-multiplexer/src/task_manager_init.rs=
+  - =sed -n 70,160p crates/ah-mux/src/neovim.rs=; =sed -n 100,215p crates/ah-mux/src/vim.rs=; =sed -n 28,235p crates/ah-mux/src/emacs.rs=
+  - =sed -n 545,585p crates/ah-tui-multiplexer/src/lib.rs=
+
+* Related
+  - =milestones/Terminal-Multiplexers/MUX.status.md= M9 (Neovim, "Ensure RPC interface is
+    robust": no RPC interface exists), M10 (Vim), M11 (Emacs): backend completion work, open.
+  - =issues/2026-12-10-editor-backends-splice-titles-commands-and-text-into-elisp-lua-and-vimscript-unescaped.org=
+  - The same "the new pane runs nothing" defect for kitty, iTerm2 and Windows Terminal is recorded
+    in this audit's per-backend issues (see =Measurements/2026-12-10-spec-impl-audit-ah-tmux.md=).
+
+* Confirmation
+  Not yet confirmed.
+
+  In a Neovim =:terminal= (=$NVIM= set) with no tmux, run =ah task --agent <mock> "x"=: it reports
+  the launch, =ah session list= shows the session, and no agent process ever starts. Unit test: give
+  =determine_multiplexer_choice= =[Emulator(Kitty), Emulator(Neovim)]= and assert that it does not
+  return an editor backend that cannot run =init_command=. With a fake =nvim= on =PATH= that logs
+  its argv, assert that =open_window= addresses =$NVIM= (=--server=), not =--headless=.

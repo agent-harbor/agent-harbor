@@ -1,0 +1,63 @@
+#+TITLE: The VoiceOver speech provider is auto-selected from macOS 13 while the specs reserve it for 14.5 and later
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: crates/ah-cli/src/use_cmd/desktop/speech.rs (=MACOS_PROVIDER_MIN_VERSION=, =resolve_macos_speech_backend=), specs/Computer-Use/Accessibility-Testing.md, specs/Computer-Use/Computer-Use.md
+  :spec: specs/Computer-Use/Accessibility-Testing.md § macOS: VoiceOver Custom Speech Provider, § Resolved Questions; specs/Computer-Use/Computer-Use.md capability matrix (Screen-reader assertions row)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =resolve_macos_speech_backend= picks the custom synthesis provider (=MacosSpeechBackend::Provider=)
+  for every =sw_vers -productVersion= of at least =MACOS_PROVIDER_MIN_VERSION = (13, 0)=. Only
+  below 13.0 does it pick the =kAXAnnouncementRequestedNotification= fallback, and an unreadable
+  version also picks the provider. The constant's doc comment gives the reason: the
+  =AVSpeechSynthesisProviderAudioUnit= API is =API_AVAILABLE(macos(13.0))=. On macOS 13.0-14.4 the
+  code therefore takes the provider path, which the specs place only on 14.5+.
+
+* Expected
+
+  Accessibility-Testing.md line 80: "Production path (macOS 14.5+): A custom speech synthesis
+  provider voice"; line 82: "Fallback path (older macOS): =NSAccessibilityAnnouncementRequestedNotification=";
+  § Resolved Questions: "Custom speech synthesis provider voice on macOS 14.5+, notification
+  fallback on older releases". Computer-Use.md's capability matrix: "custom voice on 14.5+ /
+  notification fallback older".
+
+  Either 14.5 is a real floor (for example, VoiceOver only honouring third-party provider voices
+  from 14.5, which the spec does not explain), in which case 13.0-14.4 hosts get a provider path
+  that may capture nothing, or 13.0 is right and both specs are wrong.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  At agents 3ea0520f:
+  - =specs/Computer-Use/Accessibility-Testing.md=: lines 80-82, 236.
+  - =specs/Computer-Use/Computer-Use.md=: line 1209.
+  - =crates/ah-cli/src/use_cmd/desktop/speech.rs=: lines 174-184 (constant and rationale), 201-221
+    (=resolve_macos_speech_backend=).
+
+* Suggested direction
+
+  Find out which floor is real on a 13.x or 14.0-14.4 image. If VoiceOver accepts the provider
+  voice there, change both specs to 13.0. If not, raise the constant to =(14, 5)= and record
+  why next to it.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A unit test that calls =resolve_macos_speech_backend(None, Some("14.0"))= and expects
+  =Notification= per the spec; today it returns =Provider=. Negative control: ="15.1"= returns
+  =Provider= under both. The behavioural half needs a macOS 14.0-14.4 executor: start capture with
+  the provider backend, have VoiceOver read a labelled button, and check whether any event arrives.

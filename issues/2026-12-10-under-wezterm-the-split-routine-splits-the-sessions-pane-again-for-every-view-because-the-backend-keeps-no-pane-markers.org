@@ -1,0 +1,70 @@
+#+TITLE: Under WezTerm the viewer's split routine splits the session's pane again for every view, because the backend keeps no pane markers
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux/src/wezterm.rs (no =tag_pane= / =find_tagged_panes=; default =can_split_a_chosen_pane=), crates/ah-tui-multiplexer/src/view_placement.rs (=split_beside_viewer=)
+  :spec: =specs/Clickable-Identifiers.md= § Split routine (Layout, Marking); =specs/TUI-PRD.md= § Task Window and Workspace Tools (TWT-AREQ2)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  - The WezTerm backend implements neither =tag_pane= nor =find_tagged_panes= and keeps the
+    default =can_split_a_chosen_pane() == true= (=crates/ah-mux-core/src/lib.rs:329-332,349-352,390-392@6f500b6726=;
+    =rg -n 'fn (tag_pane|find_tagged_panes|can_split_a_chosen_pane)' crates/ah-mux/src/= finds them
+    only for tmux, zellij and GNU screen). It can aim a split (=--pane-id=,
+    =crates/ah-mux/src/wezterm.rs:685-689@6f500b6726=) and names the pane it made (:742-748), so it
+    passes =outer_multiplexer_can_split= (=crates/ah-tui-multiplexer/src/view_placement.rs:133-135@6f500b6726=).
+  - The split routine finds its earlier panes with =find_tagged_panes(ah_side_split, <anchor>)=; on
+    =NotAvailable= the side split is taken as empty, so every request splits the anchor again
+    (=crates/ah-tui-multiplexer/src/view_placement.rs:185-200@6f500b6726=). The workspace tools use
+    the multiplexer the viewer runs in, WezTerm included (=crates/ah-tui/src/workspace_tools.rs:486-505,541-563@6f500b6726=).
+  - The tool's pane stays unmarked and =marking_failed= stays =false= for =NotAvailable=
+    (=crates/ah-tui-multiplexer/src/workspace_tool_placement.rs:174-198@6f500b6726=); the title
+    fallback of =find_marked_placement= looks for a tab titled after the tool, which a split does not
+    have (=crates/ah-tui-multiplexer/src/attach_placement.rs:149-156@6f500b6726=). Pressing the tool's
+    key again opens another split, and the status row says nothing, because =marking_failed= is
+    set only for errors other than =NotAvailable= (=ah session attach --split= does warn that
+    WezTerm cannot mark its pane, =crates/ah-cli/tests/session_attach_placement_m6.rs:1955-1961@6f500b6726=).
+
+  Impact: With =workspace-tools.placement = split= under WezTerm, each tool halves the session's
+  pane again (1/2, 1/4, 1/8 ...), and a tool opened in a split is never found again, so its key
+  opens another without telling the user.
+
+* Expected
+  - =specs/Clickable-Identifiers.md:705-710@6f500b6726=: the anchor "keeps half of the window and is
+    never split twice"; :716-718: "Panes the routine opens carry a marker ... under an outer
+    multiplexer the pane marker =ah_side_split=<anchor pane id>= (=tag_pane= and
+    =find_tagged_panes= ...)"; :690-693: a multiplexer that cannot do what the layout needs takes
+    the built-in path.
+  - =specs/TUI-PRD.md:81-84@6f500b6726= (TWT-AREQ2): pressing the key twice leaves one tool pane,
+    focused; a tool whose pane "cannot be marked, so that a later press cannot find it again, stays
+    open, and the viewer says so on the status row".
+  WezTerm pane ids are stable for a pane's life and =wezterm cli list= reports which are alive, so
+  the backend can keep markers outside WezTerm (=specs/Terminal-Multiplexers/WezTerm.md:290,513@6f500b6726=
+  already suggest saving pane ids to a state file); until it does, =can_split_a_chosen_pane= should
+  answer =false= so views go to the viewer's built-in split, as for GNU screen.
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  - =rg -n 'fn (tag_pane|find_tagged_panes|can_split_a_chosen_pane)' crates/ah-mux/src/=
+  - =sed -n 178,242p crates/ah-tui-multiplexer/src/view_placement.rs=
+  - =git show 6f500b6726:crates/ah-tui/src/workspace_tools.rs | sed -n 530,575p=
+
+* Related
+  - =issues/2026-12-10-under-kitty-iterm2-windows-terminal-and-tilix-the-split-routine-splits-the-sessions-pane-again-for-every-view.org=
+    (the same for kitty, iTerm2, Windows Terminal and Tilix; it left WezTerm to this part of the audit)
+
+* Confirmation
+  Not yet confirmed.
+
+  Against the private mux server of the WezTerm tests, with =WEZTERM_PANE= set to the first pane:
+  call =split_beside_viewer= three times and read the panes' sizes from =wezterm cli list --format
+  json=; today the first pane was split three times (it holds 1/8 of the tab). Expected: one split
+  of the anchor and the other two inside the side split, or no WezTerm split at all if
+  =can_split_a_chosen_pane= answers =false=.

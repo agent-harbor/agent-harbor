@@ -1,0 +1,49 @@
+#+TITLE: Delegated-agent monitor-scope sub-endpoints are absent although completed milestone F.7 lists them
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-rest-server/src/server.rs, milestones/Delegated-Agent-Layer.milestones.org
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  No routes for =/feeds=, =/mention-triggers=, =/follow-list= or
+  =PATCH /engagement-filter= under =/delegated-agents/:agent_id= at
+  3f2dea326c. F.7 (=:status: completed=) lists them as deliverables with
+  no deferral note.
+
+  Severity: low (a full PATCH works around it).
+
+* Expected
+
+  =specs/Delegated-Agent-Layer.md= (:956-964@3f2dea326c) lists these
+  sub-endpoints.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item DAL-8 of
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A test in =crates/ah-rest-server/tests=: create an agent, then
+  =POST /api/v1/delegated-agents/{id}/feeds= with a feed and assert 2xx
+  and that a following GET of the agent shows the feed; the same for
+  =/mention-triggers=, =/follow-list=, their DELETE forms, and
+  =PATCH .../engagement-filter=. It fails today: the requests answer 404
+  or 405. Control: =PATCH /api/v1/delegated-agents/{id}= with the full
+  record changes the same fields.

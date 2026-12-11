@@ -129,6 +129,11 @@ pub struct ManagerLaunchConfig {
     /// only on one account (`specs/Manager-Agent.md` § "The native fork
     /// works only on one account"). `None`: each launch chooses its own.
     pub account: Option<String>,
+    /// The model every process of the baseline runs (`model`), as the
+    /// direct launcher's `--model` takes it: the workspace's `manager.model`
+    /// (`specs/Manager-Agent.md` § "The seed script", "One model"). `None`:
+    /// the agent's own default.
+    pub model: Option<String>,
 }
 
 /// How every process of one baseline (S and each fork of it) is sandboxed
@@ -198,6 +203,7 @@ impl ManagerLaunchConfig {
                 "pinnedExecutor",
                 "sandbox",
                 "account",
+                "model",
             ]
             .contains(&key.as_str())
             {
@@ -261,6 +267,16 @@ impl ManagerLaunchConfig {
                     .to_string(),
             ),
         };
+        let model = match object.get("model") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .filter(|name| !name.trim().is_empty() && !name.contains('\0'))
+                    .ok_or(bad("model must be a non-empty string"))?
+                    .to_string(),
+            ),
+        };
         Ok(Self {
             workdir,
             env,
@@ -268,6 +284,7 @@ impl ManagerLaunchConfig {
             pinned_executor,
             sandbox,
             account,
+            model,
         })
     }
 
@@ -289,6 +306,9 @@ impl ManagerLaunchConfig {
         value["sandbox"] = Value::String(self.sandbox.as_str().to_string());
         if let Some(account) = &self.account {
             value["account"] = Value::String(account.clone());
+        }
+        if let Some(model) = &self.model {
+            value["model"] = Value::String(model.clone());
         }
         value
     }
@@ -511,6 +531,11 @@ impl ManagerFeedLaunch {
     /// if any.
     pub fn account(&self) -> Option<&str> {
         self.launch_config.as_ref()?.account.as_deref()
+    }
+
+    /// The model its launch configuration runs every process on, if any.
+    pub fn model(&self) -> Option<&str> {
+        self.launch_config.as_ref()?.model.as_deref()
     }
 
     /// The working directory its launch configuration names, if any.
@@ -992,6 +1017,44 @@ mod tests {
                 launch(serde_json::json!({ "workdir": "/w", "account": bad })),
                 Err(ManagerFeedLaunchError::InvalidLaunchConfig(
                     "account must be a non-empty string"
+                ))
+            );
+        }
+    }
+
+    /// A launch configuration may name the model every process of the
+    /// baseline runs (`model`, the workspace's `manager.model`), which
+    /// survives the round trip; an empty name is refused, and a configuration
+    /// without one names none.
+    #[test]
+    fn a_launch_configuration_may_name_one_model() {
+        let launch = |config: serde_json::Value| {
+            ManagerFeedLaunch::from_settings(&settings(serde_json::json!({
+                "conversation": ID, "launch": "fork", "stateDir": "/state",
+                "launchConfig": config,
+            })))
+        };
+        let named = launch(serde_json::json!({ "workdir": "/w", "model": "opus" }))
+            .unwrap()
+            .unwrap();
+        assert_eq!(named.model(), Some("opus"));
+        assert_eq!(named.to_setting()["launchConfig"]["model"], "opus");
+        assert_eq!(
+            ManagerFeedLaunch::from_settings(&settings(named.to_setting())),
+            Ok(Some(named.clone()))
+        );
+        let unnamed = launch(serde_json::json!({ "workdir": "/w" })).unwrap().unwrap();
+        assert_eq!(unnamed.model(), None);
+        assert!(unnamed.to_setting()["launchConfig"].get("model").is_none());
+        for bad in [
+            serde_json::json!(""),
+            serde_json::json!(" "),
+            serde_json::json!(7),
+        ] {
+            assert_eq!(
+                launch(serde_json::json!({ "workdir": "/w", "model": bad })),
+                Err(ManagerFeedLaunchError::InvalidLaunchConfig(
+                    "model must be a non-empty string"
                 ))
             );
         }

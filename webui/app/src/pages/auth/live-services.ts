@@ -14,6 +14,7 @@ import {
 import { submitDeviceDecision } from '@agent-harbor/platform-contract/viewmodel/device-verification-vm';
 
 import { apiClient } from '../../lib/api';
+import { lookUpInvitation } from './invitation-details';
 import type { AuthPageServices } from './services';
 
 export function createLiveAuthPageServices(): AuthPageServices {
@@ -21,6 +22,17 @@ export function createLiveAuthPageServices(): AuthPageServices {
     api: apiClient,
     verifyEmail: token => submitVerifyEmail(apiClient, token),
     acceptInvitation: token => submitAcceptInvitation(apiClient, token),
+    invitationDetails: token => lookUpInvitation(apiClient, token),
+    signedInEmail: () =>
+      apiClient.getMe().then(
+        me => (typeof me.email === 'string' && me.email !== '' ? me.email : null),
+        () => null,
+      ),
+    signOut: () =>
+      apiClient.signOutBrowser().then(
+        () => true,
+        () => false,
+      ),
     decideDevice: (decision, userCode) => submitDeviceDecision(decision, userCode),
   };
 }

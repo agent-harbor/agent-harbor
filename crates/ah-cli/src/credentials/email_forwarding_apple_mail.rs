@@ -1047,6 +1047,18 @@ struct InboxState {
     /// Hosts whose failed read was already reported in this login.
     reported_failures: HashSet<usize>,
     last_nudge: Option<Instant>,
+    /// The host the taken mail came from.
+    taken_from: Option<String>,
+}
+
+/// Whether a pending login notes the matches already indexed when it opens
+/// as its baseline (never its mail).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Baseline {
+    /// Note them: a login opened now, before its mail is requested.
+    Note,
+    /// Do not: a window that starts at an explicit, earlier request time.
+    Skip,
 }
 
 /// A [`LoginMailChannel`] over the Mail stores of one or more Macs for one
@@ -1184,6 +1196,102 @@ impl AppleMailLoginLinkInbox {
         }
     }
 
+    /// Open a pending login for mail received from `issued_at` (less the
+    /// clock skew) until `expires_at` ([`LoginMailChannel::open`] opens one
+    /// from now, noting the baseline; `apple-mail-check` one from the time
+    /// the operator requested the mail, without a baseline, since the
+    /// explicit start already excludes earlier mail).
+    pub async fn open_window(
+        &self,
+        profile: &str,
+        issued_at: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+        baseline_rule: Baseline,
+    ) -> Result<PendingLogin, LoginMailChannelError> {
+        if is_forwarding_confirmation_profile(profile) {
+            return Err(LoginMailChannelError::Rejected(format!(
+                "{profile} is a forwarding-confirmation profile; Apple Mail read opens login \
+                 senders only"
+            )));
+        }
+        let sender = self.profiles.get(profile).ok_or_else(|| {
+            LoginMailChannelError::Rejected(format!("unknown sender profile {profile:?}"))
+        })?;
+        if self.recipient.is_empty() {
+            return Err(LoginMailChannelError::Rejected(
+                "Apple Mail read needs the account's address".to_string(),
+            ));
+        }
+        if self.hosts.is_empty() {
+            return Err(LoginMailChannelError::Rejected(
+                "Apple Mail read has no mail host".to_string(),
+            ));
+        }
+        let request = PendingLinkRequest {
+            nonce: Uuid::now_v7(),
+            account: self.account.clone(),
+            allowed_sender_domains: sender.sender_domains.clone(),
+            subject_contains: sender.subject_contains.clone(),
+            recipient: Some(self.recipient.to_string()),
+            issued_at,
+            expires_at,
+        };
+        let mut live_hosts = Vec::new();
+        let mut baseline = HashSet::new();
+        let mut failures = Vec::new();
+        for (index, host) in self.hosts.iter().enumerate() {
+            let read = match host.check_readable().await {
+                Ok(()) => host.candidates(&self.query(&request)).await,
+                Err(error) => Err(error),
+            };
+            match read {
+                Ok(found) => {
+                    live_hosts.push(index);
+                    if baseline_rule == Baseline::Note {
+                        baseline.extend(found.into_iter().map(|m| (index, m.rowid)));
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        account = %self.account,
+                        host = host.name(),
+                        code = error.code(),
+                        "an Apple Mail host cannot be read: {error}"
+                    );
+                    failures.push(format!("{}: {error}", host.name()));
+                }
+            }
+        }
+        if live_hosts.is_empty() {
+            return Err(LoginMailChannelError::Rejected(failures.join("; ")));
+        }
+        let opened = PendingLogin {
+            nonce: request.nonce,
+            profile: profile.to_string(),
+            sender_domains: request.allowed_sender_domains.clone(),
+            expires_at: request.expires_at,
+        };
+        let mut state = self.state.lock().await;
+        state.baseline = baseline;
+        state.live_hosts = live_hosts;
+        state.reported_failures.clear();
+        state.pending = Some(request);
+        state.last_nudge = None;
+        state.taken_from = None;
+        tracing::info!(
+            account = %self.account,
+            hosts = state.live_hosts.len(),
+            baseline = state.baseline.len(),
+            "Apple Mail pending login opened"
+        );
+        Ok(opened)
+    }
+
+    /// The host the last taken mail came from (reports).
+    pub async fn taken_from(&self) -> Option<String> {
+        self.state.lock().await.taken_from.clone()
+    }
+
     /// One read of host `index` for `request`.
     async fn read_host(
         &self,
@@ -1233,83 +1341,11 @@ impl LoginMailChannel for AppleMailLoginLinkInbox {
         profile: &str,
         ttl: Option<Duration>,
     ) -> Result<PendingLogin, LoginMailChannelError> {
-        if is_forwarding_confirmation_profile(profile) {
-            return Err(LoginMailChannelError::Rejected(format!(
-                "{profile} is a forwarding-confirmation profile; Apple Mail read opens login \
-                 senders only"
-            )));
-        }
-        let sender = self.profiles.get(profile).ok_or_else(|| {
-            LoginMailChannelError::Rejected(format!("unknown sender profile {profile:?}"))
-        })?;
-        if self.recipient.is_empty() {
-            return Err(LoginMailChannelError::Rejected(
-                "Apple Mail read needs the account's address".to_string(),
-            ));
-        }
-        if self.hosts.is_empty() {
-            return Err(LoginMailChannelError::Rejected(
-                "Apple Mail read has no mail host".to_string(),
-            ));
-        }
         let now = Utc::now();
         let ttl = ttl.unwrap_or(MAX_PENDING_TTL).min(MAX_PENDING_TTL);
-        let request = PendingLinkRequest {
-            nonce: Uuid::now_v7(),
-            account: self.account.clone(),
-            allowed_sender_domains: sender.sender_domains.clone(),
-            subject_contains: sender.subject_contains.clone(),
-            recipient: Some(self.recipient.to_string()),
-            issued_at: now,
-            expires_at: now
-                + chrono::Duration::from_std(ttl).unwrap_or_else(|_| chrono::Duration::minutes(15)),
-        };
-        let mut live_hosts = Vec::new();
-        let mut baseline = HashSet::new();
-        let mut failures = Vec::new();
-        for (index, host) in self.hosts.iter().enumerate() {
-            let read = match host.check_readable().await {
-                Ok(()) => host.candidates(&self.query(&request)).await,
-                Err(error) => Err(error),
-            };
-            match read {
-                Ok(found) => {
-                    live_hosts.push(index);
-                    baseline.extend(found.into_iter().map(|m| (index, m.rowid)));
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        account = %self.account,
-                        host = host.name(),
-                        code = error.code(),
-                        "an Apple Mail host cannot be read: {error}"
-                    );
-                    failures.push(format!("{}: {error}", host.name()));
-                }
-            }
-        }
-        if live_hosts.is_empty() {
-            return Err(LoginMailChannelError::Rejected(failures.join("; ")));
-        }
-        let opened = PendingLogin {
-            nonce: request.nonce,
-            profile: profile.to_string(),
-            sender_domains: request.allowed_sender_domains.clone(),
-            expires_at: request.expires_at,
-        };
-        let mut state = self.state.lock().await;
-        state.baseline = baseline;
-        state.live_hosts = live_hosts;
-        state.reported_failures.clear();
-        state.pending = Some(request);
-        state.last_nudge = None;
-        tracing::info!(
-            account = %self.account,
-            hosts = state.live_hosts.len(),
-            baseline = state.baseline.len(),
-            "Apple Mail pending login opened"
-        );
-        Ok(opened)
+        let expires_at =
+            now + chrono::Duration::from_std(ttl).unwrap_or_else(|_| chrono::Duration::minutes(15));
+        self.open_window(profile, now, expires_at, Baseline::Note).await
     }
 
     /// One read of every live host for the pending login `nonce`. A host
@@ -1336,6 +1372,7 @@ impl LoginMailChannel for AppleMailLoginLinkInbox {
                 Ok(Some(resolved)) => {
                     // Single use: the login and the message are spent.
                     state.pending = None;
+                    state.taken_from = Some(self.hosts[index].name().to_string());
                     tracing::info!(
                         account = %self.account,
                         host = self.hosts[index].name(),

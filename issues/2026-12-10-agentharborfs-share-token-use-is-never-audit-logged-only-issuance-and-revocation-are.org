@@ -1,0 +1,55 @@
+#+TITLE: Uses of an AgentHarborFS share capability token are never audit-logged; only issuance and revocation are
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/ah-rest-server/src/agentharborfs_snapshots.rs= (=valid_share_record=, =authorize_share_manifest=, =authorize_share_blob=); =crates/ah-rest-server/src/handlers/agentharborfs.rs= (=read_blob=, =branch_manifest=, =snapshot_manifest=, =branch_ahr=, =snapshot_ahr=); =crates/ah-rest-server/src/middleware/tenant.rs= (share-bearer exemption)
+  :spec: =specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md= (§Risks, "Capability tokens leak via copied URLs")
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - Issuance and revocation emit =audit_event= records:
+    - =agentharborfs.share_token_issued= (=agentharborfs_snapshots.rs:2399-2407@3ea0520f05=);
+    - =agentharborfs.share_token_revoked=, on explicit revoke (=2443-2449=) and when
+      the resource is deleted (=1323-1329=).
+  - A use goes through =valid_share_record= (=1284-1305=) and
+    =authorize_share_manifest= / =authorize_share_blob= (=2456-2507=). None of them
+    logs the token id, scope, identifier, path or result. Expired, revoked or
+    out-of-scope attempts are not logged either.
+  - In multi-tenant mode the tenant middleware admits a =Bearer ahct_...= GET to those
+    routes without resolving a principal and without its usual =ah_audit=
+    =auth_success= event (=crates/ah-rest-server/src/middleware/tenant.rs:234-246@3ea0520f05=;
+    compare the audited path at =371-380=).
+
+  Severity: missing forensic trail for a credential the spec rates as likely to
+  leak. A leaked token's reads cannot be told apart, or even counted, after the
+  fact.
+
+* Expected
+
+  =specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md:367@3ea0520f05= (Risks,
+  mitigation): "Short default TTL (24 h). Token revocation list. Audit logging on every
+  share-token issuance and use."
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Issue a share, fetch its manifest and one blob with =Authorization: Bearer <token>=,
+  then try an out-of-scope blob. Capture the =ah_audit= / =audit_event= log. Today
+  there is one issuance line and nothing for the three uses. Expected: one event per
+  use with the token id (never the token), resource, outcome and client address.

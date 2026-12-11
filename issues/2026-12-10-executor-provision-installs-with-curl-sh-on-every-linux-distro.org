@@ -1,0 +1,66 @@
+#+TITLE: =ah executor provision= installs Agent Harbor with =curl | sh= on every Linux distribution, though the spec lists apt, dnf/yum, zypper and pacman installs
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/executor/provision.rs= (=install_agent_harbor=)
+  :spec: =specs/CLI/executor.md= § "ah executor provision", SUPPORTED PLATFORMS
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =install_agent_harbor= (crates/ah-cli/src/executor/provision.rs:730-766@0abed1535a)
+  does not branch on the detected =LinuxDistro=:
+
+  #+begin_src rust
+  RemoteOs::Linux { .. } | RemoteOs::MacOs { .. } => {
+      // Use the generic curl | sh installer for all Unix-like systems.
+      let install_cmd = format!("curl -fsSL {} | sh", INSTALL_SCRIPT_URL);
+  #+end_src
+
+  falling back to =wget -qO- … | sh=. Its doc comment says so ("Linux
+  (Debian/Ubuntu): Uses the generic curl | sh installer. Could be extended to
+  use apt repositories in the future", provision.rs:719-723). The distro
+  package managers are used only by =setup_zfs= / =setup_btrfs=
+  (provision.rs:837-920). The module doc (provision.rs:29-30) additionally
+  claims "Homebrew" for macOS, which the code does not use.
+
+* Expected
+
+  specs/CLI/executor.md:225-228@0abed1535a:
+
+  #+begin_quote
+  - **Linux**: Debian/Ubuntu (apt), Fedora/RHEL (dnf/yum), SUSE (zypper), Arch (pacman), or generic `curl | sh`
+  - **macOS**: `curl | sh` installer
+  #+end_quote
+
+  Either the installs use the package managers, or the spec says the Linux
+  install is =curl | sh= (with a =wget= fallback) on every distribution and
+  the package managers serve only =--setup-zfs= / =--setup-btrfs=.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading. =grep -n 'apt\|dnf\|zypper\|pacman' crates/ah-cli/src/executor/provision.rs=
+  matches only inside =setup_zfs=, =setup_btrfs=, =classify_linux_distro= and
+  comments.
+
+* Related
+
+  - milestones/Session-Starting-Points.plan.org M41 (=partially_completed=;
+    deliverable "Install AH via appropriate method (curl | sh, winget, etc.)"
+    unchecked).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =test_install_agent_harbor_linux= (provision.rs:1640) with a Fedora/Arch
+  =RemoteOs= asserts the executed command contains =curl=; a test expecting
+  =dnf= / =pacman= per the spec would fail.

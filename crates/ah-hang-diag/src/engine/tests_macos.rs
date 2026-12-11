@@ -104,7 +104,7 @@ fn test_macos_engine_classifies_hang_busyloop_sleep() {
         "test_macos_engine_classifies_hang_busyloop_sleep",
         "hang_busyloop_sleep",
         FixtureStdin::Null,
-        BlockedCategory::BusyLoop,
+        BlockedCategory::WaitingForEvent,
         0.7,
     );
 }

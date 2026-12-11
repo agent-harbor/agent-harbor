@@ -1,0 +1,35 @@
+#+TITLE: An overload-resume exhaustion line can be lost when the recorder exits
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-09
+  :observed_in: agent-harbor =overload-resume=, Halt-Discovery H7 D6 (review)
+  :area: =crates/ah-tui/src/record/overload_resume_notices.rs=, =crates/ah-recorder/src/overload_resume.rs= (exhaustion report), =crates/ah-notification-routing/src/agent_session_overload_resume.rs=
+  :END:
+
+* Observed
+
+  When a resume episode closes as =attempts_exhausted=, the recorder publishes
+  one Class 1 =overload.resume.exhausted= line from a task it spawns and does
+  not await. If the recorder exits right after the exhausting wake (the
+  session ends, or the process is stopped), the task can be dropped before the
+  line reaches the notification queue, and the exhaustion is never reported.
+
+  Exhaustion happens at a wake, while the session is still running, so the
+  window is small. The D6 review found it by reading the code; no run has
+  shown it.
+
+* Expected
+
+  [[file:../specs/Halt-Discovery.md][Halt-Discovery.md]] § "Resuming after an
+  overload the proxy could not absorb", Stop: an exhausted episode is
+  published as exactly one Class 1 line. A line that the recorder decided to
+  publish should not be lost because the process ended.
+
+* Notes
+
+  - The manager decided (2026-12-09) to record this and change nothing now.
+  - Likely fix: keep the publish task's handle and await (with a bound) the
+    pending exhaustion publishes during the recorder's shutdown, after the
+    queued notices are drained, as the =session_ended= close already is.

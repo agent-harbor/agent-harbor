@@ -52,6 +52,7 @@ import {
 import { getLiveClock } from '@agent-harbor/webui-shared/services/clock';
 import { apiClient } from '../lib/api';
 import {
+  followInboxHref,
   inboxItemHref,
   inboxNoteKeyOfPage,
   inboxPageHref,
@@ -361,7 +362,8 @@ export function InboxProvider(props: { children: JSX.Element }) {
     // empty on every press and aborted its list read. The place is still saved
     // so a page load (a refresh, a pasted link) can restore it.
     savePlace(navigator, key);
-    navigate(path);
+    // A connected server's note opens on its own hub, a document load.
+    followInboxHref(path, navigate);
   };
 
   onMount(() => {
