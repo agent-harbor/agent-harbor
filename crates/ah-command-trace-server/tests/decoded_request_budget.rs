@@ -142,23 +142,35 @@ async fn decoded_requests_are_held_only_as_far_as_the_budget_allows() {
         }
     };
 
+    // After its start, each connection sends a handshake. The server serves
+    // a connection's frames one at a time, so it answers that handshake at
+    // once after a start it refused, and after one it holds only once the
+    // start is let go. Each connection waits for its answer on a task of its
+    // own, to the end of the frame however long it takes, and counts it in
+    // `answered`: a slow answer is then waited for rather than taken for a
+    // held start, and no read stops part-way through a frame, which would
+    // leave the stream out of step. The task returns its stream, so every
+    // connection stays open until the end.
+    let answered = Arc::new(AtomicUsize::new(0));
     let mut clients = Vec::new();
     for pid in 0..CLIENTS {
         let mut stream = connect().await;
         assert!(handshake(&mut stream).await.success);
         send(&mut stream, &wide_start(1000 + pid as u32)).await;
-        clients.push(stream);
+        send(&mut stream, &handshake_request()).await;
+        let answered = Arc::clone(&answered);
+        clients.push(tokio::spawn(async move {
+            response(&mut stream).await;
+            answered.fetch_add(1, Ordering::SeqCst);
+            stream
+        }));
     }
     // Every start has been read once each connection's next frame is
-    // answered or its start is held.
+    // answered or its start is held. Neither count falls until the gate
+    // closes, so this waits for their sum to cover every connection, bounded
+    // only by the step as a whole rather than by a window per connection.
     let deadline = tokio::time::Instant::now() + STEP;
-    let mut in_step = 0;
-    for stream in &mut clients {
-        if answered_within(stream, Duration::from_millis(500)).await {
-            in_step += 1;
-        }
-    }
-    while holding.held.load(Ordering::SeqCst) + in_step < CLIENTS {
+    while holding.held.load(Ordering::SeqCst) + answered.load(Ordering::SeqCst) < CLIENTS {
         assert!(
             tokio::time::Instant::now() < deadline,
             "the starts were neither held nor refused"
@@ -174,7 +186,7 @@ async fn decoded_requests_are_held_only_as_far_as_the_budget_allows() {
     );
     assert!(peak >= 1, "no start was served at all");
     assert_eq!(
-        in_step,
+        answered.load(Ordering::SeqCst),
         CLIENTS - peak,
         "every connection whose start was refused should have stayed in step"
     );
@@ -205,6 +217,12 @@ async fn decoded_requests_are_held_only_as_far_as_the_budget_allows() {
         "the budget did not come back once the held requests were let go"
     );
 
+    // Nothing reads the connections again. A task whose start was held may
+    // not yet have read the answer the gate's closing let through, so every
+    // task is ended, and every connection closed with it.
+    for client in &clients {
+        client.abort();
+    }
     drop((clients, fresh));
     let _ = shutdown.send(());
     let _ = tokio::time::timeout(STEP, serving).await;
