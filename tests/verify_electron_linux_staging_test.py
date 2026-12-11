@@ -77,16 +77,18 @@ class StagedPackagesAreReadable(unittest.TestCase):
             "agent-harbor_1.2.3-1_amd64.deb",
             "agent-harbor-fs_1.2.3-1_amd64.deb",
             "agent-harbor-ai-tools_1.2.3-1_amd64.deb",
+            "agent-harbor-archive-keyring_1.2.3-1_all.deb",
         ]
-        self.assert_world_readable(self.stage("deb", names), 3)
+        self.assert_world_readable(self.stage("deb", names), 4)
 
     def test_rpm_directory_and_files_are_readable_by_other_users(self) -> None:
         names = [
             "agent-harbor-1.2.3-1.x86_64.rpm",
             "agent-harbor-fs-1.2.3-1.x86_64.rpm",
             "agent-harbor-ai-tools-1.2.3-1.x86_64.rpm",
+            "agent-harbor-archive-keyring-1.2.3-1.noarch.rpm",
         ]
-        self.assert_world_readable(self.stage("rpm", names), 3)
+        self.assert_world_readable(self.stage("rpm", names), 4)
 
 
 def shell_variable(name: str) -> str:
@@ -144,10 +146,10 @@ class GuestRefusesPackagesItCannotRead(unittest.TestCase):
     def test_an_unexpanded_glob_is_refused(self) -> None:
         for fmt in ("deb", "rpm"):
             with self.subTest(fmt=fmt):
-                self.assert_refused(self.run_guest(fmt, f"/pkg/*.{fmt}"), "three staged packages")
+                self.assert_refused(self.run_guest(fmt, f"/pkg/*.{fmt}"), "four staged packages")
 
     def test_no_packages_are_refused(self) -> None:
-        self.assert_refused(self.run_guest("deb"), "three staged packages")
+        self.assert_refused(self.run_guest("deb"), "four staged packages")
 
     def test_an_unreadable_package_is_refused(self) -> None:
         if os.geteuid() == 0:
@@ -155,8 +157,9 @@ class GuestRefusesPackagesItCannotRead(unittest.TestCase):
         source = Path(tempfile.mkdtemp(prefix="guest-pkg-"))
         self.addCleanup(subprocess.run, ["rm", "-rf", "--", str(source)])
         names = []
-        for name in ("agent-harbor", "agent-harbor-fs", "agent-harbor-ai-tools"):
-            path = source / f"{name}_1.2.3-1_amd64.deb"
+        for name in ("agent-harbor_1.2.3-1_amd64.deb", "agent-harbor-fs_1.2.3-1_amd64.deb",
+                     "agent-harbor-ai-tools_1.2.3-1_amd64.deb", "agent-harbor-archive-keyring_1.2.3-1_all.deb"):
+            path = source / name
             path.write_bytes(b"package\n")
             names.append(str(path))
         Path(names[0]).chmod(0o000)

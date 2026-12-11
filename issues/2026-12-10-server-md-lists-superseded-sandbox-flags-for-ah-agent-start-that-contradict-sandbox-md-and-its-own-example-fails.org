@@ -1,0 +1,93 @@
+#+TITLE: server.md lists superseded sandbox flags for =ah agent start= (=--sandbox <KIND>= as a separate word, =--allow-egress=) that contradict sandbox.md, and its own =--sandbox disabled= example fails
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =specs/CLI/server.md= § ah agent start; =crates/ah-cli/src/sandbox_selection.rs= (=SandboxSelectionArgs=, =SandboxOverrideArgs=)
+  :spec: =specs/CLI/server.md= § ah agent start, OPTIONS lines 2539-2544, BEHAVIOR line 2630, MCP Security line 2988, Examples line 3323 @0abed1535a; =specs/CLI/sandbox.md= § Sandbox Profile Selection and Shared Flags lines 78-119 @0abed1535a
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =ah agent start= takes the shared sandbox flags by =#[command(flatten)]=
+  of =SandboxSelectionArgs= and =SandboxOverrideArgs=
+  (=crates/ah-cli/src/agent/start.rs:4071-4078@0abed1535a=), as
+  =specs/CLI/sandbox.md= specifies:
+
+  - =--sandbox= is =num_args = 0..=1, require_equals = true,
+    default_missing_value = ""= (=crates/ah-cli/src/sandbox_selection.rs:121-128=):
+    the profile is given as =--sandbox=NAME=; =--sandbox disabled= is a bare
+    =--sandbox= followed by a stray word, which clap refuses because
+    =AgentStartArgs= has no positional argument.
+  - There is no =--allow-egress=; network egress is =--allow-network <BOOL>=
+    (=sandbox_selection.rs:161-162=).
+  - =--allow-network=, =--allow-containers= and =--allow-vms= are
+    =Option<bool>= with no default (=sandbox_selection.rs:150-170=, doc
+    comment: "none has a default, so an absent flag leaves the profile's (or
+    the configuration's) value in force").
+
+  The spec's example also names =--agent openhands=, which is no
+  =AgentSoftware= (no =openhands= entry in =crates/ah-domain-types/src/agent.rs=).
+
+* Expected
+
+  =specs/CLI/server.md:2539-2544@0abed1535a=:
+
+  #+begin_example
+  --sandbox <local|devcontainer|vm|disabled>
+                                 Sandbox profile to use (default: local)
+  --allow-egress <yes|no>       Allow network egress from sandbox (default: no)
+  --allow-containers <yes|no>   Permit nested containers (default: yes)
+  --allow-vms <yes|no>          Permit nested virtualization (default: yes)
+  #+end_example
+
+  =server.md:2630= ("optional egress via =--allow-egress="), =server.md:2988=
+  ("Consider sandbox =--allow-egress= settings") and the example at
+  =server.md:3323=:
+  =ah agent start --working-copy in-place --sandbox disabled --agent openhands --prompt "..."=.
+
+  =specs/CLI/sandbox.md:78-119@0abed1535a= (§ Sandbox Profile Selection and
+  Shared Flags), which covers =ah agent start= by name: =--sandbox[=<NAME>]=,
+  "=--sandbox= takes its value with === ... only =ah task= and =ah ssh=/=ah
+  winrm= ... also accept it as a separate word", =--no-sandbox=,
+  =--allow-network <BOOL>=, and override flags that leave the profile's
+  value in force when absent.
+
+  The two specs contradict each other; the code follows sandbox.md, so the
+  server.md option list, BEHAVIOR text and example should be brought to
+  =--sandbox=NAME= / =--sandbox-profile= / =--no-sandbox= and
+  =--allow-network=, and the example should use a real agent.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run. First seen at
+  0abed1535a; the cited paths are unchanged since.
+
+  Inferred from code reading of =SandboxSelectionArgs= and
+  =SandboxOverrideArgs= (=crates/ah-cli/src/sandbox_selection.rs:113-223=);
+  =git grep -n -e --allow-egress -- crates specs issues docs= finds the flag only in
+  =specs/CLI/server.md= (lines 2322, 2542, 2630, 2988); =allow_egress= in crates
+  is an internal container-runtime field, not a CLI flag, and
+  =specs/TUI-PRD.md:1107= has only a config key =allow-egress=.
+
+* Related
+
+  - =2026-12-10-server-mds-ah-sandbox-section-documents-flags-and-a-tui-launch-that-contradict-specs-cli-sandbox-md-and-the-cli.org= (same drift in server.md's =ah sandbox= section).
+  - =specs/CLI/direct-launchers.md:15= (the =local= default for =ah agent start=, which server.md's "default: local" agrees with).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  #+begin_src sh
+  ah agent start --working-copy in-place --sandbox disabled --agent claude --prompt x
+  # error: unexpected argument 'disabled' found (exit 2)
+  ah agent start --allow-egress yes --agent claude --prompt x
+  # error: unexpected argument '--allow-egress' found
+  ah agent start --no-sandbox --agent claude --print-sandbox-spec   # the working spelling
+  #+end_src

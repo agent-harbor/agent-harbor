@@ -1614,6 +1614,11 @@ impl Server {
                 "/voice/calls/:call_id/verdicts",
                 get(handlers::voice_engine_calls::list_verdicts),
             )
+            // Show on… (WCALL-AREQ9).
+            .route(
+                "/voice/calls/:call_id/display",
+                post(handlers::voice_engine_calls::show_call_on),
+            )
             .route(
                 "/voice/calls/:call_id/verdicts/:n",
                 post(handlers::voice_engine_calls::answer_verdict),
@@ -2499,6 +2504,12 @@ impl Server {
                 "/manager/conversations/:id/turns",
                 get(handlers::manager_conversations::list_turns)
                     .post(handlers::manager_conversations::post_turn),
+            )
+            // The conversation's fused stream (Manager-Agent.md § Manager
+            // Conversations, "A conversation is a session").
+            .route(
+                "/manager/conversations/:id/events",
+                get(handlers::manager_conversations::stream_conversation_events),
             )
             .route(
                 "/manager/conversations/:id/settle",
@@ -3592,8 +3603,6 @@ impl Server {
                 "/history/conversations/:id/thread",
                 get(handlers::history::get_thread),
             )
-            // Delta application (M46: cross-environment delta transfer)
-            .route("/delta/apply", post(handlers::delta::apply_delta_handler))
             // Starting points (M52: session starting point management)
             .route(
                 "/starting-points",
@@ -3994,7 +4003,21 @@ impl Server {
             // or a scripted source). Paths are
             // `ah_rest_api_contract::fleet_balance::FLEET_*_PATH`.
             .route("/fleet/balance", get(handlers::fleet_balance::get_balance))
-            .route("/fleet/events", get(handlers::fleet_balance::fleet_events));
+            .route("/fleet/events", get(handlers::fleet_balance::fleet_events))
+            // Fleet Balance remedies (Remedies.md § REST; FBAL-M4): the
+            // list, one record and its dismissal. Accept is FBAL-M5's.
+            .route(
+                "/fleet/remedies",
+                get(handlers::fleet_remedies::list_remedies),
+            )
+            .route(
+                "/fleet/remedies/:id",
+                get(handlers::fleet_remedies::get_remedy),
+            )
+            .route(
+                "/fleet/remedies/:id/dismiss",
+                post(handlers::fleet_remedies::dismiss_remedy),
+            );
 
         // Blind vault-object relay (Credential-Automation M21): the open
         // server is the target of `ah credentials sync`. Opaque ciphertext
@@ -4041,6 +4064,24 @@ impl Server {
                 // The cloud-session registry (CLD-AREQ1): open server only,
                 // like the account standings (`cloud_session_routes`).
                 .merge(cloud_session_routes())
+        } else {
+            api_routes
+        };
+
+        // Delta application (M46: cross-environment delta transfer). It writes
+        // a host path the caller names, so only a server that hosts its
+        // owner's checkouts serves it: never a multi-tenant or hosted one
+        // (`specs/REST-Service/API.md` § Workspace Delta Application). The
+        // data-auth layer requires the owner's REST credential
+        // (`data_auth::is_delta_apply_route`) and the handler confines the
+        // path and refuses a multi-tenant server again if it is ever mounted.
+        let api_routes = if hosted_cell.is_none()
+            && matches!(config.deployment_mode, crate::DeploymentMode::SingleUser)
+        {
+            api_routes.route(
+                crate::handlers::delta::DELTA_APPLY_ROUTE,
+                post(handlers::delta::apply_delta_handler),
+            )
         } else {
             api_routes
         };

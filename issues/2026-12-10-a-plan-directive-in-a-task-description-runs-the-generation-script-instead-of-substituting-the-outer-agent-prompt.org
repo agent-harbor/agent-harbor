@@ -1,0 +1,63 @@
+#+TITLE: A =/plan= directive in a task description runs the single-pass generation script instead of substituting the outer-agent prompt, and its =key=value= options are not parsed
+# cspell:ignore unrecognised
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =ah-lib/workflows/plan.ts= (=/plan= router), =crates/ah-workflows/src/plan_resolver.rs= (=resolve_plan=)
+  :severity: medium
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  The =/plan= workflow is ah-lib/workflows/plan.ts@0abed1535a, a commander-style router.
+  It declares =--iterations <val>= and the other CLI flags as =--= options (:27-46), and
+  an unrecognised first positional is taken as the goal (:70-78). For the =new= action
+  it emits a run script for =ah-lib/dist/loops/rigid/plan.js= (=emitRunScript=, :127-128),
+  which is the single-pass generation pipeline (the live path of =ah plan=). It does not
+  substitute =ah-lib/workflows/iterative-planning/outer-agent.md=. A
+  =/plan iterations=auto output=specs/X.milestones.org= line puts =iterations=auto= in the
+  goal slot; the options are not read.
+
+  The outer-agent substitution exists only in =resolve_plan=
+  (crates/ah-workflows/src/plan_resolver.rs:135-170@0abed1535a), whose only production
+  consumer is the TUI plan modal (crates/ah-tui/src/view_model/plan_modal.rs). It leaves
+  =OUTPUT_PATH= empty when no =output== option is given (:141:
+  =block.options.get("output").cloned().unwrap_or_default()=), and reads related specs
+  from a =related-specs= key, where the CLI flag is =--related-spec=.
+
+* Expected
+
+  specs/Iterative-Planning.md:145-182@0abed1535a (§ Workflow-command integration): the
+  workflow processor substitutes the =/plan= block "with the contents of
+  =ah-lib/workflows/iterative-planning/outer-agent.md=, with placeholders bound to:
+  =GOAL= ... =OUTPUT_PATH= ← inferred from the captured block + the =output=
+  workflow-command option ... =ITERATIONS= ← the =iterations= workflow-command option,
+  defaulting to =auto=". "The substituted text becomes the =prompt= field of the
+  resulting task ... No special REST mode is involved". Options are written
+  =/plan iterations=auto output=specs/X.milestones.org= (:177-180), and "The full option
+  set mirrors the CLI flags above" (:182).
+
+* Evidence
+
+  Code reading at 0abed1535a, re-checked at 61eecd26de, unchanged (code read, not run); the runtime
+  substitution of the workflow's output into the prompt was traced statically, not run.
+  Tests cover only the resolver (=plan_resolver.rs= unit tests,
+  crates/ah-tui/tests/ip_m11_plan_action_tests.rs).
+
+* Related
+
+  - 2026-12-10-ah-plan-runs-single-pass-generation-and-ignores-iterations-related-spec-no-final-review-and-auto-answer.org
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a test in =crates/ah-workflows/tests= (or
+  the REST task-creation tests) that creates a task whose description is
+  =/plan iterations=2= followed by =Add X.= and asserts the stored prompt contains the
+  outer-agent text with =ITERATIONS=2= and an inferred =OUTPUT_PATH=. It fails today: the
+  directive runs the single-pass =plan.js= script and =iterations=2= lands in the goal
+  slot. Control: the same block passed to =resolve_plan=, as the TUI plan modal does,
+  yields the outer-agent text.

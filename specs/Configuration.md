@@ -1645,6 +1645,8 @@ Examples:
 - `terminal-multiplexer`: string — terminal multiplexer (`tmux` etc.). On the TUI root also spelled `multiplexer` (+ `default-multiplexer`).
 - `terminal-local-echo`: `boolean` (default `true`) — **planned, not yet read by any surface.** WebUI live terminal: draw typed printable characters dim before the agent echoes them, over a link whose measured round trip is slow. Today local echo is on by default in every writable live panel, and each viewer toggles it in the panel (stored in that browser). This key is the later fleet-wide off switch an admin would set. Spec: [WebUI-PRD.md § Live Terminal: Predictive Local Echo](WebUI-PRD.md#live-terminal-predictive-local-echo-planned) (LECHO-AREQ2).
 - `editor`: string — editor command.
+- `locale`: string — the language of Agent Harbor's own interface (TUI, Slint launcher, Electron shell): a BCP 47 tag, or `auto` (the default), which takes the OS locale. Environment `AH_LOCALE`. Scope `invocation` ([Key scopes](#key-scopes-daemon-wide-and-task-scoped-keys)). Not the language agents answer in (`agent-config.agents.<agent>.language`). Negotiation and fallback: [Localization.md](Localization.md#locale-negotiation-and-fallback).
+- `l10n.dir`: string (path) — a directory of `<locale>/<namespace>.ftl` catalog files that the `files` localization provider reads when the TUI or the launcher starts; a changed value takes effect at the next start. Scope `invocation`, admitting only the built-in default (unset) and the system, managed and user files: never process input, the workspace file, a repository file or the repo-user file, so a repository cannot supply the text Agent Harbor's interface shows ([Localization.md § Catalog providers](Localization.md#catalog-providers-selected-at-build-time)). Ignored by a build without the `files` provider.
 - `log-level`: string — log level (see also the [Logging keys](#logging-keys)).
 - `service-base-url`: string — WebUI/REST fetch base URL (also `[sharing].share-base-url` fallback).
 - `default-split-mode`: enum — default split mode for TUI launches (`none`|`horizontal`|`vertical`|`auto`).
@@ -2309,6 +2311,17 @@ Flag / ENV / REST mapping:
 - **REST**: per-task `{ "manager": { "autoAnswer": ["questions", "permissions"] } }` on
   `CreateTaskRequest` (serde default — omitting it falls through to the engine-derived default).
 
+☐ Not built. _Approved 2026-12-10 by ZK (q7: Manager auto-answer of async feedback; user default set)._ (ah-manager-questions q7, amending the 2026-12-09 Manager claim kinds ruling; the operator, 2026-12-10: "Yes, when opted in", option (b)):
+`manager.default-auto-answer` (same category values; user layer only; when unset it is `questions`,
+`permissions`, `feedback` and `continue`, that is `all` without `product-decisions`, and
+`safety-prompts` keeps its own rule; the operator, 2026-12-10) is the
+user's **default auto-answer set** for requests that name no session, such as a human-response
+wait's feedback request. A local server reads it from the user's configuration file; a multi-user
+server keeps it as the user's `manager_default_auto_answer` preference
+([REST-Service/API.md → User Preferences](REST-Service/API.md#user-preferences)). It never applies
+to a session: a session's consent is its own resolved `auto-answer`, and that wins whenever there is
+a session.
+
 **Precedence**: the standard chain — CLI flag > `AH_AUTO_ANSWER` env > repo-user > repo > user
 
 > system.
@@ -2372,6 +2385,29 @@ model = "opus"     # default: that default-agents entry's model, else the agent'
   host, as `ah session new` resolves it.
 - `manager.model`: **Flag** `--manager-model`, **ENV** `AH_MANAGER_MODEL`. Default: the model of
   that same `default-agents` entry; when it names none, the agent's own default.
+- `manager.model-fallback`: **ENV** `AH_MANAGER_MODEL_FALLBACK`. Whether Claude Code may run a
+  Manager session on another model than the one it was given when that model is refused. It
+  governs every Manager session: the daemon's own (the evaluation scheduler's sessions and the
+  long-lived ACP host's) and a seeded Manager's S, operator's fork and event forks. Default:
+  `true`, and Claude Code's own model substitution applies: when the model is refused, the
+  session continues on an allowed model and the conversation does not say so. `false` sets
+  `CLAUDE_CODE_NO_MODEL_FALLBACK=1` on every Manager session process, so a refused model fails
+  the turn with Claude Code's "model substitution is disabled" error instead of changing model.
+  The daemon reads it from the host's layers, as it reads `manager.model`. `ah manager tui`
+  reads it from the workspace's layers, and the forks of a seeded Manager follow that value,
+  carried in its launch configuration's `env`
+  ([Manager-Agent.md → The seed script, "One model"](Manager-Agent.md#the-seed-script)). A value
+  that is not a boolean, in any layer, is an error naming its layer: the daemon logs it and
+  keeps the default; `ah manager tui` refuses to launch.
+
+  ```toml
+  [manager]
+  model = "opus"
+  model-fallback = false   # default true: Claude Code may substitute a model when opus is refused
+  ```
+
+  _Approved 2026-12-10 by ZK (manager.model-fallback), relayed by fm-mgr._
+
 - `manager.executor`: **Flag** `--manager-executor`, **ENV** `AH_MANAGER_EXECUTOR`. The executor
   (a name or id, as `ah task create --executor` names one) an unpinned Manager session runs on
   (operator decision, 2026-11-24: "The user can start by designating an executor and the system
@@ -2768,7 +2804,7 @@ checked: a misspelled one applies to no agent.
 
 ### `[supervision]` Section
 
-Agent Session Supervision's launch, runner and recovery keys
+Agent Session Supervision's launch, runner, recovery and key-retention keys
 ([Agent-Session-Supervision.md §3.2 and §3.3](Agent-Session-Supervision.md#33-runner-heartbeats-and-lifecycle-reports);
 operator decision 2026-11-26: every knob of §3.3 is a configuration key; the
 recovery keys are §4's supervisor cadence and SS-19's attempt limit and
@@ -2790,21 +2826,23 @@ recovery-max-attempts = 3
 recovery-backoff-initial = "5s"
 recovery-backoff-max = "5m"
 reconcile-interval = "30s"
+retain-one-off-keys = true        # hold a one-off provider key in the vault for recovery
 ```
 
-| Key                                    | Type, default             | Scope  | Flag                               | What it does                                                                                                                                                                                                                                                          |
-| -------------------------------------- | ------------------------- | ------ | ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `supervision.launch`                   | boolean, `false`          | `task` | `--supervised` (`ah <agent>`)      | Launch a direct launcher's session through the daemon's supervised launch (§3.2) and view it. Read from the launch's own resolution (its working directory's layers); Linux only until M4m and M4w, refused elsewhere.                                                |
-| `supervision.report-spool`             | boolean, `false`          | `host` | runner: `--report-spool`           | Whether a runner spools its reports to disk while no daemon takes them.                                                                                                                                                                                               |
-| `supervision.report-spool-max-bytes`   | integer, `65536`          | `host` | runner: `--report-spool-max-bytes` | The spool's cap, 4096 to 16777216 bytes. One report is always kept.                                                                                                                                                                                                   |
-| `supervision.report-spool-dir`         | absolute path, unset      | `host` | runner: `--report-spool-dir`       | Where spool files live; unset, beside the runner manifest. A relative path is refused.                                                                                                                                                                                |
-| `supervision.heartbeat-interval`       | duration, `5s`            | `host` | runner: `--heartbeat-interval`     | How often a runner sends a heartbeat, 1 s to 30 s, whole seconds.                                                                                                                                                                                                     |
-| `supervision.stale-after`              | duration, three intervals | `host` | none                               | When a runner with no stored heartbeat is stale: at least two intervals and under 120 s, inside the salvage window. Staleness never proves a runner gone.                                                                                                             |
-| `supervision.report-spool-retention`   | duration, `7d`            | `host` | none                               | How old an undelivered spool of a terminal session must be before rehydration removes it, 1 h to 365 d (manager decision 2026-11-26, not yet seen by the operator).                                                                                                   |
-| `supervision.recovery-max-attempts`    | integer, `3`              | `host` | none                               | How many automatic recovery attempts a session makes in a row before recovery is blocked with `automatic_attempts_exhausted` (Agent-Session-Supervision.md SS-19), 1 to 20 (bounds proposed by sup-recover; the operator approved the defaults on 2026-12-09).        |
-| `supervision.recovery-backoff-initial` | duration, `5s`            | `host` | none                               | The delay after the first failed recovery attempt, doubled after each further one, with full jitter (SS-19), 1 s to 5 min (bounds proposed by sup-recover; the operator approved the defaults on 2026-12-09).                                                         |
-| `supervision.recovery-backoff-max`     | duration, `5m`            | `host` | none                               | The cap on the recovery backoff delay, and how long a recovered execution stays live before its attempt count resets (SS-19), at least `recovery-backoff-initial` and at most 1 h (bounds proposed by sup-recover; the operator approved the defaults on 2026-12-09). |
-| `supervision.reconcile-interval`       | duration, `30s`           | `host` | none                               | How often the daemon runs a periodic supervisor pass, besides the pass on every stored `ended` runner report (Agent-Session-Supervision.md §4), 5 s to 10 min.                                                                                                        |
+| Key                                    | Type, default             | Scope  | Flag                               | What it does                                                                                                                                                                                                                                                                          |
+| -------------------------------------- | ------------------------- | ------ | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `supervision.launch`                   | boolean, `false`          | `task` | `--supervised` (`ah <agent>`)      | Launch a direct launcher's session through the daemon's supervised launch (§3.2) and view it. Read from the launch's own resolution (its working directory's layers); Linux only until M4m and M4w, refused elsewhere.                                                                |
+| `supervision.report-spool`             | boolean, `false`          | `host` | runner: `--report-spool`           | Whether a runner spools its reports to disk while no daemon takes them.                                                                                                                                                                                                               |
+| `supervision.report-spool-max-bytes`   | integer, `65536`          | `host` | runner: `--report-spool-max-bytes` | The spool's cap, 4096 to 16777216 bytes. One report is always kept.                                                                                                                                                                                                                   |
+| `supervision.report-spool-dir`         | absolute path, unset      | `host` | runner: `--report-spool-dir`       | Where spool files live; unset, beside the runner manifest. A relative path is refused.                                                                                                                                                                                                |
+| `supervision.heartbeat-interval`       | duration, `5s`            | `host` | runner: `--heartbeat-interval`     | How often a runner sends a heartbeat, 1 s to 30 s, whole seconds.                                                                                                                                                                                                                     |
+| `supervision.stale-after`              | duration, three intervals | `host` | none                               | When a runner with no stored heartbeat is stale: at least two intervals and under 120 s, inside the salvage window. Staleness never proves a runner gone.                                                                                                                             |
+| `supervision.report-spool-retention`   | duration, `7d`            | `host` | none                               | How old an undelivered spool of a terminal session must be before rehydration removes it, 1 h to 365 d (manager decision 2026-11-26, not yet seen by the operator).                                                                                                                   |
+| `supervision.recovery-max-attempts`    | integer, `3`              | `host` | none                               | How many automatic recovery attempts a session makes in a row before recovery is blocked with `automatic_attempts_exhausted` (Agent-Session-Supervision.md SS-19), 1 to 20 (bounds proposed by sup-recover; the operator approved the defaults on 2026-12-09).                        |
+| `supervision.recovery-backoff-initial` | duration, `5s`            | `host` | none                               | The delay after the first failed recovery attempt, doubled after each further one, with full jitter (SS-19), 1 s to 5 min (bounds proposed by sup-recover; the operator approved the defaults on 2026-12-09).                                                                         |
+| `supervision.recovery-backoff-max`     | duration, `5m`            | `host` | none                               | The cap on the recovery backoff delay, and how long a recovered execution stays live before its attempt count resets (SS-19), at least `recovery-backoff-initial` and at most 1 h (bounds proposed by sup-recover; the operator approved the defaults on 2026-12-09).                 |
+| `supervision.reconcile-interval`       | duration, `30s`           | `host` | none                               | How often the daemon runs a periodic supervisor pass, besides the pass on every stored `ended` runner report (Agent-Session-Supervision.md §4), 5 s to 10 min.                                                                                                                        |
+| `supervision.retain-one-off-keys`      | boolean, `true`           | `host` | none                               | The permit to hold a launch's one-off provider key in the vault for the session's recovery (Agent-Session-Supervision.md §3.1 rule 3; operator decision 2026-12-10). Off, or on a device with no vault, the launch keeps no key and warns that the session cannot recover unattended. |
 
 The `host` keys are read by the daemon, once, when it starts, from the host's
 own layers (system, managed and user files), never a workspace, repository or
@@ -2821,6 +2859,15 @@ resolved `recovery-backoff-initial` is out of bounds. The four recovery keys
 receives them. The execution epoch a runner reports is
 not a key: the daemon passes it as `ah agent record --execution-epoch`, from
 the launch fence it consumed.
+
+`supervision.retain-one-off-keys` is read by the daemon when it admits a
+launch that carries a one-off key. An administrator switches retention off
+for the host by pinning the key `false` in the system or managed file
+(`enforced = ["supervision.retain-one-off-keys"]`,
+[Non-overridable pins](#non-overridable-pins-generalized)); a user value
+cannot then turn it back on. _Operator decision 2026-12-10 (boolean, default
+on, admin-pinnable); the `host` scope, no flag and no environment variable
+follow this section's rule for `host` keys (pending the operator's review)._
 
 `supervision.launch` is `task`-scoped: a workspace may turn it on for its
 own launches. It changes how a launch is started, not what it may do: the
@@ -2848,6 +2895,7 @@ slow-threshold = "1h"                       # every command
 monitor-rearm-min-interval = "5m"           # never two re-arms of one session within this
 monitor-rearm-max = 200                     # re-arms per session
 idle-backstop = "10s"                       # type a channel event at an idle prompt after this
+idle-backstop-window = 16                   # events the idle backstop looks ahead for a message
 
 [notifications.slow-threshold-per-command]
 review = "2h"                               # a slow-by-design command raises its own
@@ -2868,6 +2916,14 @@ review = "2h"                               # a slow-by-design command raises it
   TUI-injection decision. A malformed value is reported against the layer
   that set it. `0` means no grace: the event is typed as soon as the session
   is idle at its prompt.
+- `notifications.idle-backstop-window`: a whole number of events, default 16,
+  at least 1. How far ahead of TUI injection's position the idle backstop
+  looks for a due `session.messaged` event; it types that message together
+  with the events before it, in one paste. Resolved like `idle-backstop`.
+  The default keeps a paste to about 10 KB at most. A larger window is the
+  operator's setting, and its paste may exceed what an agent's composer
+  takes whole: compare it with the paste limits measured for each agent in
+  its `3rd-Party-Agents/` file. _Approved 2026-12-11 by ZK (notif-routing q16)._
 
 Flag / ENV mapping:
 
@@ -4117,16 +4173,20 @@ The remote LLM API proxy agent launches route through
 `LlmProxyConfig`, `crates/ah-config-types/src/llm_proxy.rs`; `deny_unknown_fields`).
 Any configuration layer may set it.
 
-| Key                              | Type             | Purpose                                                                                                                                                                                                                                                         | Default                        |
-| -------------------------------- | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
-| `llm-proxy.url`                  | string           | The proxy's `https://` origin (`llm-api-proxy serve-remote`): scheme `https`, a host, an optional port, nothing else (no user info, path, query or fragment). Setting it turns remote mode on.                                                                  | none (remote mode off)         |
-| `llm-proxy.server`               | string           | The Agent Harbor server that issues this device's proxy token and reports the proxy's CA fingerprint: a `[servers.<name>]` catalog name or a server URL, resolved like `--server` on REST commands.                                                             | the server `ah login` resolves |
-| `llm-proxy.ca-sha256`            | string           | Optional pin: the 64 hex digits of the SHA-256 of the proxy CA's DER certificate (case-insensitive, stored lowercase). It must agree with the server's report; it never replaces it.                                                                            | none                           |
-| `llm-proxy.allow-plain-http`     | boolean          | Allow requesting a device or service proxy token from a server whose URL is plain `http://` to a non-loopback host. Only for a network that protects the traffic itself (an encrypted overlay): the issue response carries the token.                           | `false`                        |
-| `llm-proxy.persist-usage`        | boolean          | For a hub `ah server start` runs: the server key of the same name ([`[llm-proxy]` Section (server)](#llm-proxy-section-server)). A device's launches ignore it.                                                                                                 | `false`                        |
-| `llm-proxy.usage-retention-days` | integer (≥ 1)    | For a hub `ah server start` runs: the server key of the same name. A device's launches ignore it.                                                                                                                                                               | `30`                           |
-| `llm-proxy.direct-agents`        | array of strings | Agents (names as `--agent` takes them, e.g. `agy`, `cursor-cli`) that launch directly, with the device's own login, even when remote mode is on. Each such launch prints one line on stderr. An unknown name fails the configuration.                           | `[]`                           |
-| `llm-proxy.unserved-agents`      | string           | `"fail"` or `"direct"`: what a remote-mode launch without `--account` does when the proxy answers `remote_proxy_no_account` (the proxy host has no account for the agent). `"direct"` launches it directly, with a line on stderr; no other refusal falls back. | `"fail"`                       |
+| Key                                | Type                   | Purpose                                                                                                                                                                                                                                                                                                                                                                | Default                                                                                                                                      |
+| ---------------------------------- | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `llm-proxy.url`                    | string                 | The proxy's `https://` origin (`llm-api-proxy serve-remote`): scheme `https`, a host, an optional port, nothing else (no user info, path, query or fragment). Setting it turns remote mode on.                                                                                                                                                                         | none (remote mode off)                                                                                                                       |
+| `llm-proxy.server`                 | string                 | The Agent Harbor server that issues this device's proxy token and reports the proxy's CA fingerprint: a `[servers.<name>]` catalog name or a server URL, resolved like `--server` on REST commands.                                                                                                                                                                    | the server `ah login` resolves                                                                                                               |
+| `llm-proxy.ca-sha256`              | string                 | Optional pin: the 64 hex digits of the SHA-256 of the proxy CA's DER certificate (case-insensitive, stored lowercase). It must agree with the server's report; it never replaces it.                                                                                                                                                                                   | none                                                                                                                                         |
+| `llm-proxy.allow-plain-http`       | boolean                | Allow requesting a device or service proxy token from a server whose URL is plain `http://` to a non-loopback host. Only for a network that protects the traffic itself (an encrypted overlay): the issue response carries the token.                                                                                                                                  | `false`                                                                                                                                      |
+| `llm-proxy.persist-usage`          | boolean                | For a hub `ah server start` runs: the server key of the same name ([`[llm-proxy]` Section (server)](#llm-proxy-section-server)). A device's launches ignore it.                                                                                                                                                                                                        | `false`                                                                                                                                      |
+| `llm-proxy.usage-retention-days`   | integer (≥ 1)          | For a hub `ah server start` runs: the server key of the same name. A device's launches ignore it.                                                                                                                                                                                                                                                                      | `30`                                                                                                                                         |
+| `llm-proxy.capture-dir`            | string (absolute path) | The root of the local capture directories, one per session (`<root>/<agent>/<session>/`, [LLM-Request-Capture.md LRC-AREQ8](LLM-Request-Capture.md#lrc-areq8)). On disk, never a RAM-backed `/tmp`.                                                                                                                                                                    | `~/.cache/agent-harbor/request-capture` (`$XDG_CACHE_HOME`; `~/Library/Caches/…` on macOS, `%TEMP%\agent-harbor\request-capture` on Windows) |
+| `llm-proxy.capture-max-bytes`      | integer (≥ 1)          | The cap, in bytes, on the request and response bodies a session's capture directory keeps for the recorder's fallback; past it the oldest are evicted first, each logged in `body-evictions.ndjson`.                                                                                                                                                                   | `2147483648` (2 GiB)                                                                                                                         |
+| `llm-proxy.capture-retention-days` | integer (≥ 1)          | How many days a closed session's capture directory is kept after its last write; the next launch removes it. A live session's directory is never removed.                                                                                                                                                                                                              | `30`                                                                                                                                         |
+| `llm-proxy.request-fixtures`       | boolean                | Keep each request's whole body in the session's `requests.jsonl`, for `capture-agent-request-fixtures from-log` ([Agent-Request-Fixtures.md](Agent-Request-Fixtures.md)). It also turns the per-request `plaintext/` files on, which an ordinary session never writes. Off, each line is the request's metadata record and no body. Refused under a third-party grant. | `false`                                                                                                                                      |
+| `llm-proxy.direct-agents`          | array of strings       | Agents (names as `--agent` takes them, e.g. `agy`, `cursor-cli`) that launch directly, with the device's own login, even when remote mode is on. Each such launch prints one line on stderr. An unknown name fails the configuration.                                                                                                                                  | `[]`                                                                                                                                         |
+| `llm-proxy.unserved-agents`        | string                 | `"fail"` or `"direct"`: what a remote-mode launch without `--account` does when the proxy answers `remote_proxy_no_account` (the proxy host has no account for the agent). `"direct"` launches it directly, with a line on stderr; no other refusal falls back.                                                                                                        | `"fail"`                                                                                                                                     |
 
 ```toml
 [llm-proxy]
@@ -4167,6 +4227,17 @@ service-token mint` and launches, whether or not remote mode is on; setting only
   layer sets is ignored with a warning. In the environment they are
   `AH_LLM_PROXY_PERSIST_USAGE` and `AH_LLM_PROXY_USAGE_RETENTION_DAYS`
   ([Mapping Rules](#mapping-rules-flags--config--envjson)).
+- `llm-proxy.capture-dir`, `llm-proxy.capture-max-bytes`, `llm-proxy.capture-retention-days`
+  and `llm-proxy.request-fixtures` govern the **local** capture wrapper every launch with
+  transparent capture runs, remote mode or not
+  ([LLM-Request-Capture.md LRC-AREQ8](LLM-Request-Capture.md#lrc-areq8)). None turns remote mode
+  on. They are taken only from the layers `persist-usage` is taken from (system and user files,
+  environment, command line); a value another layer sets is ignored with a warning, so a
+  repository cannot move the directory, lift the cap or turn request bodies on. `ah` exports the
+  applied values at startup to `AH_REQUEST_CAPTURE_ROOT`, `AH_REQUEST_CAPTURE_MAX_BYTES`,
+  `AH_REQUEST_CAPTURE_RETENTION_DAYS` and `AH_REQUEST_FIXTURES` (each only when unset), so the
+  launcher, the recorder and the daemon it starts agree; setting one of them for a launch
+  (`AH_REQUEST_FIXTURES=1 ah claude`) overrides the configuration for that launch.
 - `llm-proxy.direct-agents` and `llm-proxy.unserved-agents` scope remote mode per agent
   (decision Q31,
   [Remote-LLM-Proxy-Launch.md § Which agents remote mode applies to](Remote-LLM-Proxy-Launch.md#which-agents-remote-mode-applies-to-decision-q31)).

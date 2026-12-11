@@ -1,0 +1,73 @@
+#+TITLE: Manager-Agent.md and Spec-Index-Agent.md give the Workspace Index two different formats and owners, and an =ah spec bootstrap-index= refresh overwrites whatever a Manager session maintained
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-cli/src/spec/bootstrap_index.rs (render_workspace_index, bootstrap_index)
+  :spec: =specs/Spec-Index-Agent.md= "Workspace Index", "ah spec bootstrap-index" vs =specs/Manager-Agent.md= "The Manager's Three-Part Context, the Seed, and the Zero-Compaction Rolling Restart" (FM-AREQ22, Group 1)
+  :severity: low
+  :kind: contradiction
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  =render_workspace_index= (crates/ah-cli/src/spec/bootstrap_index.rs:941-1005@56b0a9b1b7)
+  writes, per repository, the README title and first prose paragraph and a count
+  of specs, then one line per spec:
+  =- [`<path>`](<link>) — **<first heading>** — <first prose paragraph>=.
+  There are no cross-references, keywords, tech stack or active tracks.
+
+  =bootstrap_index= (:1117-1235) always renders the whole file from discovery and
+  renames it over the existing index (:1213, :1222-1225); only the standing
+  state is retained. Nothing reads the existing index first.
+
+* Expected
+  The two specs disagree; the code follows Spec-Index-Agent.md.
+
+  specs/Spec-Index-Agent.md:87-101@56b0a9b1b7: the output is "deterministic
+  UTF-8 Markdown ... describes each repository using its README title and first
+  prose paragraph ... Part 2 ... links every discovered specification once, and
+  summarizes it from its heading and first prose paragraph"; :108-109 the command
+  "Generate[s] or refresh[es] the workspace's deterministic Workspace Index".
+
+  specs/Manager-Agent.md:1674-1684@56b0a9b1b7 (Group 1 — The Workspace Index):
+  "Combines a concise overview of what each repository/project in the workspace is
+  about (purpose, architectural boundaries, tech stack, active tracks) with the
+  dense 1-line-per-spec discovery index (=<repo>/specs/<file>.md — summary;
+  Cross-refs; Keywords=) ... Maintained incrementally by a spawned Manager session
+  when commits touch =specs/**= or workspace manifests, using line-range edits".
+
+  Neither spec says what a refresh does to content a Manager session added, or
+  which format wins.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Reading only. Scenario per the two specs: a Manager session adds
+  =Cross-refs= and =Keywords= to entries of =.ah/workspace-index.md= and an
+  "active tracks" line to a repository; an operator then runs
+  =ah spec bootstrap-index=; the file is replaced by the generator's output and the
+  Manager's additions are gone, with "Workspace Index refreshed" as the only
+  report (spec.rs:936-945).
+
+* Related
+  - issues/2026-12-10-the-glossary-names-ah-spec-index-summary-as-the-workspace-index-generator-but-the-shipped-command-is-ah-spec-bootstrap-index.org
+    (command name in the Glossary; different defect).
+  - Searched the audit ledger and issues/ for "Cross-refs", "Keywords",
+    "workspace-index.md", "FM-AREQ22": no other record of this.
+
+* Confirmation
+  Not yet confirmed. A test in the =crates/ah-cli= suite for
+  =ah spec bootstrap-index=: generate =.ah/workspace-index.md= over a fixture
+  workspace, append =Cross-refs= and =Keywords= to one spec entry and an
+  "active tracks" line to its repository (the Manager-Agent.md format), run
+  the command again, and assert those additions survive (or that the command
+  refuses or reports what it drops). It fails today because =bootstrap_index=
+  re-renders and renames over the file. Control: the standing state that
+  =bootstrap_index= already retains survives the same refresh, and a refresh
+  of an unedited index is byte-identical. Because the specs disagree, the
+  assertion also needs the owner's choice of format; a doc check that
+  Manager-Agent.md and Spec-Index-Agent.md name the same entry format would
+  fail today in the same way.

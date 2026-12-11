@@ -1,6 +1,6 @@
 ---
 status: Approved
-last_updated: 2026-12-05
+last_updated: 2026-12-10
 ---
 
 <!-- cspell:ignore autonous resounable -- the operator's verbatim quotes keep their typos -->
@@ -16,6 +16,15 @@ last_updated: 2026-12-05
 > and (☐ amended, proposed 2026-11-24)
 > [FBAL-AREQ13](Fleet-Balance.md#fbal-areq13-an-operator-deficit-is-remedied-by-dreaming-and-an-interview-that-codifies-policy).
 > Part of the [Fleet Balance](Fleet-Balance.md) suite.
+>
+> ✓ Five amendments approved by the operator, 2026-12-10 (relayed by
+> agent-upgrades): the lifecycle's transitions (2026-11-30: ranked out,
+> declined, a cancelled or expired request), ranking out keeping the id
+> (2026-11-30), an action's own verification with its `inconclusive` end
+> (2026-12-05), condition 4 of `near_limit` counting any pool (2026-11-30),
+> and an action's default autonomy below its highest (2026-12-01). The
+> admission reserve (2026-11-30) is not among them: it waits for the rental
+> plan.
 
 ## Summary
 
@@ -173,7 +182,7 @@ span ([Fleet-Summary.md → The dialog](Fleet-Summary.md#the-dialog), the last
      by the workspace's cap ([§ Ranking principles](#ranking-principles))
      does not count. A remediable deficit in one pool (macOS work with no
      macOS executor) keeps the fleet at `remedies-left` however the operator
-     binds `any` (☐ Proposed 2026-11-30); and
+     binds `any` (✓ approved 2026-12-10); and
    - no steering-reduction remedy is unaddressed: no `operator.*` remedy
      (but `away_work`) is `proposed`, `offered` or snoozed by a dismissal.
      One that ended `done`, `verified`, `unverified` or under a standing
@@ -276,7 +285,7 @@ stateDiagram-v2
 - **Ranking out.** An offered remedy that falls out of the top offers while its
   condition holds goes back to `proposed`, keeping its id, and its
   notification is retracted; it is offered again under the same id when it
-  ranks back in (☐ Proposed 2026-11-30).
+  ranks back in (✓ approved 2026-12-10).
 - **Verification.** A remedy is `verified` when its artifact exists and the
   pool's supply has grown by at least half the chosen option's `effect_sessions`
   within `fleet.balance.verify-window` (default 2 hours, or 24 hours for
@@ -301,7 +310,7 @@ Each action in the catalogues declares the highest level it supports, and
 its default level when that is lower than the highest. The operator sets an
 action's level, up to its highest, with
 `fleet.balance.remedies.<action>.autonomy`; a level above the highest is
-refused. _Amended 2026-12-01 (☐ proposed): the default level._ An action runs
+refused. _Amended 2026-12-01 (✓ approved 2026-12-10): the default level._ An action runs
 at `execute` only when all of these hold:
 
 - it is free, or it costs money under a **remedy policy** (below);
@@ -393,6 +402,28 @@ Open remedies of all kinds are ranked by, in order:
 The top `fleet.balance.remedies.offer-count` (default 3) are `offered`. The
 popup shows two of them ([Fleet-Popup.md → Remedies](Fleet-Popup.md#remedies)).
 
+_Choices made in implementation, 2026-12-10 (decided by agent-upgrades for
+FBAL-M4; ☐ not yet approved by the operator):_
+
+- An action whose last remedy for the pool ended `unverified`
+  ([§ Lifecycle](#lifecycle)) ranks after the other remedies of its own cost
+  class only, so a free unverified action still ranks before a costing
+  verified one.
+- "Never holds back a costing remedy that the free ones do not cover" is
+  judged per pool and capacity kind, the same capacity, not across kinds.
+- Release remedies relieve no bottleneck, so they are ranked in a list of
+  their own; at most one is offered beside the top offers.
+- The baseline that verification compares the pool's supply against is taken
+  when the remedy is accepted.
+- "Open", for condition 4 of
+  [§ Near the practical limit](#near-the-practical-limit), means every status
+  that is not terminal, including `done` while verification is pending.
+- Rule 3 gains nothing in a pool with no deficit: such a remedy ranks by
+  rules 1, 2 and 4 only.
+- Rules 3 and 4 judge one option of a remedy, the one with the greatest
+  throughput gained, ties going to the quicker, so the two rules never mix
+  two options.
+
 ## Delivery
 
 - Each offered remedy is a level-triggered notification keyed `remedy:<id>`
@@ -421,7 +452,12 @@ popup shows two of them ([Fleet-Popup.md → Remedies](Fleet-Popup.md#remedies))
 | POST   | `/api/v1/fleet/remedies/{id}/accept`   | Accept an option (`{"option": 0}`); `spend.approve` if priced |
 | POST   | `/api/v1/fleet/remedies/{id}/dismiss`  | Dismiss (`{"snooze": "24h"}` or `{"rule": true}`)             |
 
-A `remedy` SSE event on the fleet event stream carries each state change. The CLI
+A `remedy` SSE event on the fleet event stream carries each state change.
+_Choice 2026-12-10 (decided by agent-upgrades for FBAL-M4; ☐ not yet approved
+by the operator):_ a subscriber whose requests are tagged as the tray's
+receives the popup's projection of the remedy, with no options, prices or
+evidence, since the tray never shows prices; other subscribers receive the full
+record. The CLI
 is [CLI/fleet.md → `ah fleet remedy`](../CLI/fleet.md#ah-fleet-remedy).
 
 ## Testing Strategy

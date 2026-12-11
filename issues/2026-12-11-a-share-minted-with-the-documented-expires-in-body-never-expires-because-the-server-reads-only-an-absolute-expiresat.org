@@ -1,0 +1,62 @@
+#+TITLE: A share minted with the documented expires_in body never expires, because the server reads only an absolute expiresAt
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-api-contract/src/sharing.rs (MintShareRequest)
+  :spec: =specs/Session-Sharing.md= "REST Surface"
+  :severity: low
+  :class: security
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  =POST /api/v1/sessions/{id}/shares= deserializes =MintShareRequest=, a
+  camelCase struct with =mode=, =scope=, =expiresAt= (absolute Unix seconds),
+  =maxDrivers= and =approvalPolicy=, and no =deny_unknown_fields=
+  (=crates/ah-rest-api-contract/src/sharing.rs:770-788@56b0a9b1b7=).
+  There is no relative expiry field. A body written as the specification
+  gives it, ={"mode":"drive","scope":"signed_in","expires_in":3600,"max_drivers":2}=,
+  is accepted with =expires_at=, =max_drivers= and =approval_policy= all
+  =None=: =mint_share= stores =expires_at: req.expires_at= and
+  =max_drivers: req.max_drivers= as given
+  (=crates/ah-rest-server/src/handlers/sharing.rs:420-432@56b0a9b1b7=).
+  The grant never expires and has no driver cap, and the caller is told
+  nothing (=201=).
+
+  The first-party clients send the code's shape: the WebUI sends
+  =expiresAt: nowSecs() + ...= (=webui/shared/src/components/task-details/ShareControl.tsx:396-401@56b0a9b1b7=)
+  and the CLI converts =--ttl= to an absolute =expires_at= (=parse_share_ttl=,
+  =crates/ah-cli/src/session_cmd.rs:5041-5052@56b0a9b1b7=).
+
+* Expected
+  =specs/Session-Sharing.md:796@56b0a9b1b7= ("REST Surface"): "=POST=
+  =/api/v1/sessions/{id}/shares= | Mint a share grant ={mode, scope,
+  expires_in?, max_drivers?, approval_policy?}=; returns the permalink +
+  token". The specification is the only document of this body; a client
+  that follows it should get the expiry it asked for, or a refusal.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  - Either the specification adopts the code's =expiresAt= / camelCase body,
+    or the server accepts =expiresIn= and refuses unknown fields; a silent
+    drop of an expiry is the part to remove.
+  - Searched =issues/= for =expires_in=, =expiresAt=, =MintShareRequest= and
+    the cross-session ledger; no record for this route.
+
+* Confirmation
+  Not yet confirmed. Test idea: =curl -X POST .../sessions/<id>/shares
+  -d '{"mode":"view","scope":"org_members","expires_in":60}'=, wait two
+  minutes, and open the returned permalink. Expected: refused as expired (or
+  the mint refused as malformed). Actual: the link still resolves, and
+  =GET .../shares= shows the grant with no =expiresAt=. Control: the same mint
+  with =expiresAt= set to now + 60 (the body the WebUI and CLI send) is
+  refused as expired after the wait, so expiry itself works and the test fails
+  only on the documented body.

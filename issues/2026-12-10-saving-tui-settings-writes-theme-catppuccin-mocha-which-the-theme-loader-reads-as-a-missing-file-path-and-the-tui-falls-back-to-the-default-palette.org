@@ -1,0 +1,91 @@
+#+TITLE: Saving TUI Settings writes =theme = "catppuccin-mocha"=, which the theme loader reads as a missing file path, so the TUI falls back to the default palette and loses the user's theme file and high contrast
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =crates/ah-tui/src/view_model/settings_dialog.rs= (=GeneralTabState::default=, =SettingsDialogState::load_from_settings=, =owned_edits=); =crates/ah-tui/src/view_model/agents_selector_model.rs= (opening the dialog); =crates/ah-tui/src/theme.rs= (=Theme::from_tui_config=); =crates/ah-tui/src/dashboard_loop.rs=, =inline_prompt.rs=, =record.rs= (fallbacks)
+  :spec: =specs/Configuration.md= ("=[general]= / TUI keys and =[keymap]="); =specs/Design-System/Themes.md= THM-8j (The TUI); =specs/TUI-Color-Theme.md= (Custom Color Themes)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  The Settings dialog treats =theme= as a theme *name*; the loader treats the
+  same key as a *file path*.
+
+  1. =GeneralTabState::default= sets =theme: "catppuccin-mocha".to_string()=
+     (=crates/ah-tui/src/view_model/settings_dialog.rs:257=). The General tab
+     shows it as "Theme  catppuccin-mocha  Visual theme for the TUI" (see the
+     =settings_dialog_general_tab= snapshots under
+     =crates/ah-tui/tests/dashboard_view_render/=).
+  2. The dialog never loads the configured value. =load_from_settings= says
+     theme, high contrast, card height and word wrap "do not yet have direct
+     representations in Settings" (=:814-817=). When the dashboard opens the
+     dialog it copies only word wrap and high contrast from the running
+     config (=agents_selector_model.rs:11628-11631=).
+  3. Every save writes the key: =owned_edits= starts with
+     =("general.theme".into(), V::String(self.general.theme.clone()))=
+     (=settings_dialog.rs:1605-1608=). So a user's =theme = "my.toml"= is
+     replaced by =theme = "catppuccin-mocha"=.
+  4. =[general].*= keys are hoisted to the root, where =TuiConfig::theme=
+     reads them (=specs/Configuration.md:4779=,
+     =crates/ah-tui/src/tui_config.rs:39=). On the next start
+     =Theme::from_tui_config= calls =merge_overrides_from_file("catppuccin-mocha")=
+     (=theme.rs:358-360=), whose =fs::read_to_string= fails (=:391-394=).
+  5. The callers then log and fall back to =Theme::default()=
+     (=dashboard_loop.rs:114-117= "Failed to load TUI theme from config",
+     =inline_prompt.rs:237-240=, =record.rs:11373-11376=). The fallback is the
+     plain default, so the =high-contrast = true= that the same save wrote is
+     dropped too (=from_tui_config= picks =Theme::high_contrast()= only on the
+     success path, =theme.rs:351-355=).
+
+  Severity: medium. A plain Settings save silently replaces a user's theme
+  file and turns high contrast off at the next start.
+
+* Expected
+
+  Not specified whether =theme= is a name or a path. The specs that describe
+  it describe a path: THM-8j (=Themes.md:382-385=) and
+  =specs/TUI-Color-Theme.md:17-24= ("a TOML override file", =tui-theme =
+  "path/to/my-theme.toml"=); THM-8j defers named palettes ("If the TUI gains
+  named palettes, a mapping ... is specified then").
+
+  Proposed:
+  - The dialog loads =theme= from the config and writes it back only when the
+    user changed it (or does not own the key at all until named palettes
+    exist).
+  - The loader treats the built-in default's name (or any value that is not an
+    existing file) as "the default palette", and still applies
+    =high-contrast=, instead of failing the whole theme.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git show origin/agents:crates/ah-tui/src/view_model/settings_dialog.rs | sed -n '257p;811,818p;1601,1608p'=.
+  - =git grep -n -A3 'from_tui_config' origin/agents -- crates/ah-tui/src=.
+  - Inferred from source, not measured.
+
+* Related
+
+  - =issues/2026-12-10-the-tui-reads-its-theme-file-from-the-key-theme-while-themes-md-and-tui-color-theme-md-name-it-tui-theme.org=
+  - =issues/2026-12-10-the-tuis-default-palette-is-not-the-catppuccin-mocha-that-tui-color-theme-md-and-themes-md-specify.org=
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Reproduction: set =high-contrast = true= (and optionally
+    =theme = "my.toml"=) in the user config, start =ah tui=, open Settings,
+    save without changes, restart. The palette is the normal default, and
+    the log shows "Failed to load TUI theme from config".
+
+  - Test idea: in =settings_dialog.rs= tests, seed a config with
+    =theme = "x.toml"=, run =save_to_scope=, and assert the file still says
+    =x.toml=; and in =crates/ah-tui/tests/theme_loader.rs=, assert
+    =Theme::from_tui_config= with =theme = "catppuccin-mocha"= and
+    =high_contrast = Some(true)= returns the high-contrast palette.

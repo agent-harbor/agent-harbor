@@ -1,0 +1,116 @@
+#+TITLE: just build-windows-vm builds a flake output no module defines, so no Windows test VM can be built from the tree
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b7b7b366b
+  :area: Justfile (=build-windows-vm=, =build-macos-ventura-vm=, =test-macos-ventura-vm-full=), nix/vm-recipes/default.nix, crates/ah-harness-vm/tests/windows_lifecycle.rs, specs/VM-Recipes-for-Multi-OS-Testing.md
+  :spec: specs/VM-Recipes-for-Multi-OS-Testing.md § Phase 3: Windows VM Builder, § Risk 2: Windows License Compliance
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  The only recipe that builds a Windows VM asks the flake for
+  =windows-11-vm= (=Justfile:6953-6963@b7b7b366b=):
+
+  #+begin_example
+  build-windows-vm:
+      @if [ -z "${WINDOWS_ISO_PATH:-}" ]; then \
+      ...
+      {{nix}} build .#windows-11-vm --arg windowsIsoPath "${WINDOWS_ISO_PATH}" -L
+  #+end_example
+
+  No module defines that attribute. =nix/vm-recipes/default.nix= exports
+  =run-windows-vm= (a launcher for a VM directory the caller already has)
+  and =virtio-win-drivers=, and nothing that installs Windows
+  (=default.nix:909-940@b7b7b366b=, the =packages= set). None of the other
+  modules the flake imports (=flake.nix:64-77@b7b7b366b=) defines it:
+  =git grep -n 'windows-11\|makeWindowsVM\|windowsIso' b7b7b366b -- '*.nix'=
+  finds nothing. The builder itself, =makeWindowsVM=, lives in nixos-modules
+  (=vmImages.windows=), and this repository never calls it. So
+  =just build-windows-vm= fails at evaluation, and the Windows harness
+  tests, which need a =WINDOWS_VM_DIR=, have nothing to point at. Their
+  documentation says to run =nix build .#windows-11-vm= first
+  (=crates/ah-harness-vm/tests/windows_lifecycle.rs:33-37@b7b7b366b=).
+
+  The macOS Ventura recipes fail the same way: =build-macos-ventura-vm=
+  and =test-macos-ventura-vm-full= build =.#macos-ventura-vm=
+  (=Justfile:6908-6922=). The tree has no Ventura package (see Related).
+
+  The ISO variable differs from the spec too. The recipe reads
+  =WINDOWS_ISO_PATH=. Nothing reads the spec's =AGENT_HARBOR_WIN11_ISO=
+  (=rg AGENT_HARBOR_WIN11_ISO= matches only the spec).
+
+  =milestones/VM-Recipes-for-Multi-OS-Testing.status.md@b7b7b366b= lists
+  "Nix package: =packages.x86_64-linux.windows-11-vm=" as an M9 deliverable
+  ("Implementation Complete, Manual Verification Pending"). It marks M10
+  ("Windows VM Boots from Cached Image": =nix build .#windows-11-vm=) and
+  M11 complete, and its file list says =default.nix= "Exposed
+  =run-windows-vm=" only.
+
+* Expected
+
+  =specs/VM-Recipes-for-Multi-OS-Testing.md:642-644@b7b7b366b=: "Phase 3:
+  Windows VM Builder [...] Goal: Automated Windows 11 VM with unattended
+  installation", delivered as the flake package =windows-11-follower=
+  (=:325=, =packages.x86_64-linux.windows-11-follower = self.lib.makeWindowsVM { edition = "11"; }=).
+  § 2026-05-31 Update keeps it: "What stays valid in this file: [...] the
+  Windows recipes" (=:23=).
+
+  =:1517-1519= (Risk 2): "Do not distribute Windows ISOs in binary cache — Require users to download from Microsoft directly
+  — Document =AGENT_HARBOR_WIN11_ISO= env var clearly".
+
+  Either the flake exports a Windows VM package that takes the
+  user-supplied ISO, under the name the recipe, the tests and the status
+  file use, or the recipe, the test documentation and the status file stop
+  offering one.
+
+* Evidence
+
+  Inferred from code at b7b7b366b, not measured.
+
+  - Read: =nix/vm-recipes/default.nix= (all of it), =flake.nix= (imports
+    and outputs), the Windows and macOS sections of the =Justfile=
+    (=:6880-6965=), =crates/ah-harness-vm/tests/windows_lifecycle.rs=
+    (header), and the status file's M7-M11 sections.
+  - Searches: =git grep -n -E 'windows-11-vm|macos-ventura-vm' b7b7b366b -- '*.nix'=
+    (no output); =rg -n 'AGENT_HARBOR_WIN11_ISO|WIN11_ISO|windows-11-vm'=
+    over the tree; =rg -il 'build-windows-vm|windows-11-vm' issues/= (only
+    the internal-docs record below, which treats the recipe as working).
+
+* Suggested direction
+
+  Export =windows-11-vm= from =nix/vm-recipes/default.nix= through
+  =vmImages.windows.makeWindowsVM=, taking the ISO from an impure input the
+  recipe can pass. A flake output takes no =--arg=, so read the ISO path
+  from the environment under =--impure= and fail with the download
+  instructions when it is unset. Use one variable name in the spec, the
+  recipe and the builder. If Windows VMs are not to be built here, delete
+  =build-windows-vm= and the Ventura recipes, and correct the status file.
+
+* Related
+
+  - issues/2026-12-10-the-macos-multi-version-spec-says-implemented-for-ventura-and-tahoe-but-the-tree-has-no-ventura-packages-and-a-placeholder-tahoe-hash.org
+    (the missing Ventura packages)
+  - issues/2026-12-10-the-internal-vm-docs-describe-a-fleets-repository-layout-and-future-windows-and-macos-phases-the-tree-has-moved-past.org
+    (cites =.#windows-11-vm= as if it shipped)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On an x86_64 Linux host: =WINDOWS_ISO_PATH=/any/file.iso just build-windows-vm=
+  fails with "flake ... does not provide attribute
+  'packages.x86_64-linux.windows-11-vm'". =nix eval .#packages.x86_64-linux --apply builtins.attrNames=
+  lists =run-windows-vm= and =virtio-win-drivers= and no Windows image. A
+  =nix flake check= step that evaluates every =nix build .#<name>= the
+  Justfile names would catch it, and the Ventura recipes with it.
+
+  Expected after the fix: =nix eval .#packages.x86_64-linux.windows-11-vm.drvPath --impure=
+  (with the ISO variable set) evaluates, or no recipe names the attribute.
+  Control: =nix eval .#packages.x86_64-linux.run-windows-vm.drvPath=
+  evaluates on the same host today, so the flake itself evaluates.

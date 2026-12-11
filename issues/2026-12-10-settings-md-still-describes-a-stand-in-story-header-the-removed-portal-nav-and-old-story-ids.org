@@ -1,0 +1,85 @@
+#+TITLE: settings.md still describes a stand-in story header, the removed 256 px portal nav, grey executor popup classes and old story ids
+# cspell:ignore extensionsdefaulteditors extrasdefaulteditors
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =specs/Design-System/WebUI/settings.md= (SET-1, SET-76, SET-100, §9 captures)
+  :spec: =specs/Design-System/WebUI/settings.md= SET-1, SET-76, SET-100, §9
+  :kind: stale
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  The code at =70a2eb2cae=, against each sentence quoted under Expected:
+
+  - [ ] *SET-1 stand-in header*: The stories render in =AppPageFrame=
+    (=webui/app/src/stories/SettingsPage.stories.tsx:26, 38=), as the
+    brief's own §9 note says (=settings.md:669-670=: "Every =Pages/Settings=
+    story renders in the shell's frame, =AppPageFrame=").
+  - [ ] *SET-76 grey classes*: =ExecutorSummary.tsx= has no =gray-= or
+    =white/= class; it uses =popup-surface=, =text-secondary=, =border-bdr=
+    (=:69-110=).
+  - [ ] *SET-100 portal nav*: The 256 px left nav was removed on 2026-11-24
+    (=portal-and-admin.md:64-70=, PORT-1/PORT-4 =:97-98=); Account limits
+    renders in =AppShell= with =SectionTabsPage=, so the content is the
+    full column minus gutters.
+  - [ ] *§9 story ids*: The stories are =Components/Settings/ExtensionsDefaultEditors=
+    (=Default=, =Empty=, =DisabledRemediation=;
+    =webui/app/src/stories/ExtensionsDefaultEditors.stories.tsx:33, 46-52=)
+    and =Pages/Settings= =Extensions= / =ExtensionsError=
+    (=SettingsPage.stories.tsx:72, 84=), so the ids are
+    =components-settings-extensionsdefaulteditors--*= and
+    =pages-settings--extensions=, =--extensions-error=. The capture script
+    keeps its own list (=webui/app/scripts/design-review-groups.ts=), so
+    only the brief is wrong.
+
+  Severity: low. Documentation; a reviewer following the brief fails captures
+  that are fine, or looks for stories that do not exist.
+
+* Expected
+
+  Each sentence below is stale at =70a2eb2cae=; the fix is to the brief.
+
+  - *SET-1 stand-in header* (=settings.md:58-62=): "the current
+    =Pages/Settings= stories use an inline stand-in header ("AH" tile +
+    "Agent Harbor") and a 9 px footer that the app does not have: the review
+    fails the capture".
+  - *SET-76 grey classes* (=settings.md:428-429=): "today
+    =text-gray-300=, =bg-gray-800/50=, =border-white/10= break in light".
+  - *SET-100 portal nav* (=settings.md:503-507=): "the portal nav is
+    hidden below =md= (768 px), so at 900 px it is visible and the content
+    is 900 − 256 = 644 px".
+  - *§9 story ids* (=settings.md:629, 644-646, 660-661=) name
+    =components-settings-extrasdefaulteditors--default=, =--empty=,
+    =--disabled-remediation=, and =pages-settings--extras=,
+    =--extras-error=.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git show origin/agents:specs/Design-System/WebUI/settings.md | sed -n 58,62p= (and the other line ranges above).
+  - =git grep -n "gray-\|white/" origin/agents -- webui/app/src/components/layout/ExecutorSummary.tsx= → nothing.
+
+* Related
+
+  - =specs/Design-System/WebUI/spec-audit.md= has its own stale Settings
+    evidence (eight tabs, "Extras"); filed as the spec-audit.md stale
+    issue of 2026-12-10.
+  - =portal-and-admin.md= PORT-90 repeats the 644 px figure; filed in the
+    portal-and-admin.md stale issue of 2026-12-10.
+  - The settings.md token values in SET-11/SET-20/SET-32/SET-121/SET-124
+    (=#475c85=, =#7c7c7c=, =#2881ff=, ...) are left to the theme-token
+    audit (G1), which owns the token tables.
+
+* Confirmation
+
+  Not yet confirmed. No program run can demonstrate this: it is documentation
+  text the code has moved past. It is confirmed by an independent reader
+  re-checking the quotes in * Observed against the cited code at the current
+  tip, and closed by the edit to the document.

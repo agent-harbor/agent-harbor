@@ -728,6 +728,25 @@ During development, different git worktrees may contain incompatible modificatio
 This ensures tests only interact with their worktree's daemon. Dev mode never
 resolves to the Linux system socket.
 
+**Passwordless start and stop for agents** (`just
+enable-agent-iteration-on-daemon`, `scripts/manage-agent-iteration-sudoers.sh`).
+The sudoers drop-in names only a root-owned wrapper,
+`/usr/local/libexec/agent-harbor/iteration-{workspace-id}/ah-iteration-daemon`,
+with exactly `start`, `stop` or `restart`; the wrapper runs root-owned copies
+of the lifecycle scripts and binaries with a fixed PATH and pinned paths.
+Run as root, those scripts keep their launch records in
+`/run/agentharborfsd-iteration/{workspace-id}/` (root:root 0755; deliberately
+not `/run/agent-harbor`, the enrollment daemon's), never read or write a
+record in the developer's runtime directory, do every step on a developer
+path as the developer, and signal only a root process running the installed
+daemon binary. This does **not** yet make the drop-in a security boundary:
+the root daemon it starts can still be driven, through its socket, to chown
+a directory the developer names (a FUSE mount point, or a FUSE runtime
+directory swapped for a symlink) to the developer. Until the daemon confines
+mount points and runtime directories in dev mode as well
+([issue](../../issues/2026-12-11-the-root-test-snapshots-daemon-writes-and-mounts-at-paths-in-the-developers-directories.org)),
+the drop-in gives every process running as the developer passwordless root.
+
 **The worktree's daemon is a test daemon, selected only by tests** (operator
 requirement of 2026-11-17,
 [issue](../../issues/2026-11-12-home-pc-snapshot-daemon-refuses-the-home-dataset.org)).

@@ -1,0 +1,84 @@
+#+TITLE: switch-os without a fence retires the source and never continues the session, while the CLI exits 0
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/handlers/switch_os.rs (switch_os_session); crates/ah-cli/src/agent/command.rs (capture_fence, SwitchOsArgs::run, HttpSwitchOsHandoff)
+  :spec: =specs/Session-Leadership-Migration.md= "Migration Flow"
+  :severity: medium
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  Server side, =crates/ah-rest-server/src/handlers/switch_os.rs@421bab188b=
+  (=switch_os_session=):
+  - Line 181 runs =orchestrator.handle_switch_os=. That passes the
+    confirmation point (=crates/ah-rest-server/src/switch_os.rs:730@421bab188b=),
+    sets the session =Dormant= (735), provisions the target, retires the
+    source lease (768) and records =SessionLeadershipMigrated= (777).
+  - Only afterwards, lines 197-211: =if let Some(fence) = fence.as_ref() {
+    ... continued = continue_on_target(...) } else { warn!("... the session
+    was not resumed there") }=. With no fence the answer is =200= with
+    =continued: false=. Nothing resumes the session anywhere.
+
+  Client side, =crates/ah-cli/src/agent/command.rs@421bab188b=:
+  - =capture_fence= (563-578) turns every failure into =None= with =.ok()?=:
+    =current_dir=, =VcsRepo::new=, =tip_commit("HEAD")= (fails on a repo with
+    no commit), and =compute_workspace_delta=. Line 687 then warns "the
+    working directory is not a VCS repository", whatever the cause was, and
+    still sends the request without a fence.
+  - =SwitchOsArgs::run= (585-627) prints "session NOT continued on the target
+    executor" and returns =Ok(())=, so the command exits 0.
+  - =HttpSwitchOsHandoff::request_handoff= (545) says "the session remains on
+    the current executor" for every non-2xx answer. A materialization or
+    continuation error happens after the confirmation, when the source lease
+    is already retired, so the message is false then.
+
+* Expected
+  =specs/Session-Leadership-Migration.md:22@421bab188b= (§ Summary): "There is
+  exactly one path: launch a fresh agent to continue the session on the target
+  executor."
+  Lines 201-203 (§ Migration Flow): "If any step before the local exit (1–3)
+  fails, the session stays on the current executor and the command reports the
+  failure; the agent continues unaffected. After the server confirms (step
+  3+), recovery is the server's responsibility via the standard
+  lease/continuation paths."
+  Non-goals (line 61) only exclude carrying non-VCS state; they do not allow
+  migrating without continuing.
+
+  A request the server cannot continue should be refused before the
+  confirmation point. A VCS error while computing the fence should fail the
+  command before the request. A failure after confirmation should not be
+  reported as "stays on the current executor".
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  - =milestones/Session-Leadership-Migration.milestones.org= § "Open gaps
+    found while wiring", gap 3 (the CLI sends an empty file list; it does not
+    cover the missing-fence path or the error swallowing).
+  - =issues/2026-11-29-switch-os-finalizes-the-recording-of-a-session-that-continues-under-the-same-id-so-the-server-refuses-every-event-after-the-handoff.org=
+    (another defect on the same command).
+  - Searched =issues/= for =switch-os=, =switch_os=, =fence=, =NOT continued=;
+    the audit claim ledger for =switch_os= and =command.rs=.
+
+* Confirmation
+  Not yet confirmed. Repro idea: in a session whose working directory
+  is a fresh =git init= with no commit (or any directory that is not a
+  repository), with switch-os wiring installed, run
+  =ah agent command switch-os linux=. Expected: refused before confirmation,
+  session still running locally. Actual by the code: the session is =Dormant=,
+  its source lease is retired, a =SessionLeadershipMigrated= event is
+  recorded, no agent is resumed, and the command prints "NOT continued" and
+  exits 0. Test idea for the server alone: POST
+  =/api/v1/sessions/{id}/switch-os= with no =fence= to a harness from
+  =RestHarness::start_with_switch_os= and assert the session status and
+  =continued=. Control: the same POST with a fence (as
+  =e2e_switch_os_rest_migrates_session_to_target= sends) answers
+  =continued: true= and the session is resumed today.

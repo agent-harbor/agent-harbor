@@ -1,0 +1,55 @@
+#+TITLE: =specs/CLI/repo.md= still marks the =ah health= check registry and =fix-accessibility=, =fix-screen-recording=, =fix-daemon= as proposed and not implemented
+# cspell:ignore HLTH
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/CLI/repo.md=; =crates/ah-cli/src/health/= (=checks.rs=, =grant_fix.rs=, =daemon_fix.rs=)
+  :spec: =specs/CLI/repo.md= § "Authoritative requirements for ah health" lines 600-641, § "Current behavior (investigated 2026-11-02)" lines 643-656, § "ah health fix-accessibility" line 1023, "fix-screen-recording" line 1103, "fix-daemon" line 1116 @0abed1535a
+  :kind: stale
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The binary has the registry and the three fix commands: =HealthCommand::{FixAccessibility, FixScreenRecording, FixDaemon}=
+  (=crates/ah-cli/src/health/mod.rs:194-211@0abed1535a=), =--checks=,
+  =--skip-desktop=, the =desktop_automation= and =issues= JSON keys
+  (=:482-486=) and =checks::CHECK_IDS= with seven checks
+  (=health/checks.rs:31-39=), added by 5f15daab5 (2026-11-04, "feat(health):
+  add check registry and grant fix actions"). The GA8 milestone records
+  them done (=milestones/2026-10-20-GuiAssert-Desktop-Substrate.milestones.org:1270-1271=).
+
+  The spec still says "Nothing below is implemented unless marked ✓"
+  (line 605), marks HLTH-AREQ1/2 "☐ Proposed", and each fix command
+  "☐ Proposed ...; not implemented" (lines 1023, 1103, 1116). The H table
+  says "=ah health= has no desktop-automation section" (H5, line 651).
+
+* Expected
+
+  Status markers that match the code: implemented parts marked (✓ or 🚧
+  where NEEDS-LIVE remains), the H table dated as history, and only what
+  is still missing (e.g. =health_daemon_grants.rs=, per the milestone) left
+  as proposed. Note: if HLTH-AREQ1/2 are still awaiting the developer's
+  confirmation, that status is separate from implementation status.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  =git log= of =crates/ah-cli/src/health/grant_fix.rs= and reading of the
+  clap definitions at 0abed1535a.
+
+* Related
+
+  =milestones/2026-10-20-GuiAssert-Desktop-Substrate.milestones.org= GA8.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah health fix-accessibility --help= succeeds; the spec says the command
+  does not exist.

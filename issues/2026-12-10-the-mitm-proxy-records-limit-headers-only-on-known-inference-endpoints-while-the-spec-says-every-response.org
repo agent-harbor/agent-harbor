@@ -1,0 +1,61 @@
+#+TITLE: The MITM proxy records limit headers only for known inference endpoints, but Account-Limits-Dashboard says every response
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Account-Limits-Dashboard.md, crates/llm-api-proxy/src/mitm.rs
+  :kind: divergence
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Account-Limits-Dashboard.md vs llm-api-proxy mitm
+  :END:
+
+* Observed
+  specs/Account-Limits-Dashboard.md § Rank 1: passive recording in the proxy, "Headers"
+  (line 1921-1926@0abed1535a): "On **every** response, successful or not, except one that refused
+  the credential (a `401` or `403`, AL-INVALID-FIX), the proxy runs
+  `ah_account_limits::headers::parse_limit_headers` ... in the MITM paths of `mitm.rs`
+  (`handle_http11_request` and `handle_h2_request`, where `response.headers()` is read, and the
+  WebSocket upgrade response)."
+
+  crates/llm-api-proxy/src/mitm.rs `record_account_limit_headers` (line 216-235@0abed1535a) returns
+  without recording unless `inference_endpoint` is true:
+  `context.account_cache.limits.as_ref().filter(|_| inference_endpoint)`. Its callers (mitm.rs:3775,
+  4255, 4554) pass `inference_endpoint = is_known_llm_inference_endpoint(origin_host, method, target)`
+  (mitm.rs:5786, 5877-). That function accepts only `POST /v1/messages`, `/v1/responses`,
+  `/v1/chat/completions` and similar inference paths. So a response from a provider host on any
+  other path is never recorded, whatever limit headers it carries: support and backend calls
+  (`is_known_llm_backend_support_endpoint`), the agents' usage calls, a token-count call. The doc
+  comment on `AccountCacheCapture::limits` (mitm.rs:147-149) gives the narrower rule: "every
+  inference response".
+
+  The base-URL path (crates/llm-api-proxy/src/proxy.rs `send_provider_request_recorded`,
+  line 4066-4092) only proxies inference requests, so it agrees with both readings.
+
+* Expected
+  Spec: every response from the provider except a 401/403 is parsed for limit headers. Either the
+  MITM drops the `inference_endpoint` filter for header recording, keeping the 401/403 rule, or the
+  spec says "every inference response" and names the paths.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read crates/llm-api-proxy/src/mitm.rs
+  (`record_account_limit_headers`, `is_known_llm_inference_endpoint`, the three call sites) and
+  crates/llm-api-proxy/src/account_limits.rs `response_refuses_credential`. Not checked: whether any
+  provider actually sends `anthropic-ratelimit-unified-*` or `x-codex-*` on a non-inference path.
+  If none does, the effect is nil and only the spec text needs to change.
+
+  Re-checked at f358c1fb7f: still present. At the tip ~record_account_limit_headers~ is still mitm.rs:216-235 with the ~inference_endpoint~ filter; its callers moved to mitm.rs:3968, 4449, 4749.
+
+* Suggested direction
+  The cheaper fix is in the spec: say "every inference response". This is because the
+  account-attribution ledger and the header recorder share the filter on purpose (mitm.rs:183, 223).
+
+* Related
+  None.
+
+* Confirmation
+  Not yet confirmed. Test idea, in the llm-api-proxy MITM tests beside the AL2 header-recording
+  tests: drive a captured `GET https://api.anthropic.com/api/oauth/usage` (a non-inference path)
+  whose response carries `anthropic-ratelimit-unified-5h-utilization: 0.4` through the MITM with a
+  recorder. The spec expects one `rolling_5h` observation with `source = proxy_header`; today there
+  is none. Exact comparison; Linux and macOS.
