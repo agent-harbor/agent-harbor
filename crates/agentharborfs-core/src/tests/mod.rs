@@ -87,10 +87,22 @@ mod directory_listing;
 /// through the handle that holds it.
 mod open_keeps_its_object;
 
+/// A read blockmap reports where the requested bytes of a file lie on the device.
+mod blockmap_read_extents;
+/// A Windows rename within one directory replaces only as NTFS would.
+mod branch_rename_in_one_directory;
+/// `fclonefileat` clones through directory handles and refuses file handles.
+mod fclonefileat_directory_handles;
+/// `ftruncate` extends a file with zero bytes and shortens it.
+mod ftruncate_resizes;
 /// Which component of a path that names nothing a lookup stopped at: the
 /// last one (a missing name) or one before it (a missing path), as Windows
 /// reports them (`ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND`).
 mod missing_component;
+/// A listing with attributes reports the permission bits a lookup reports.
+mod readdir_plus_permissions;
+/// `utimensat` sets a link target's times unless told not to follow the link.
+mod utimensat_follows_links;
 
 /// Object identities: the host's file index for lower objects and their
 /// copies, node ids for objects created in the branch (§ 5.8 "File identity").
