@@ -427,6 +427,18 @@ mod tests {
         }
     }
 
+    /// Any userinfo is refused, a user name or a password alone included: a
+    /// production base names a host and nothing to authenticate with.
+    #[test]
+    fn a_production_base_with_a_user_name_or_a_password_alone_is_refused() {
+        for bad in [
+            "https://user@api.stripe.com",
+            "https://:secret@api.stripe.com",
+        ] {
+            assert!(ApiBase::production(bad).is_err(), "{bad} must be refused");
+        }
+    }
+
     #[test]
     fn joined_paths_stay_under_the_base() {
         let base = ApiBase::production("https://api.example.com/v3").unwrap();

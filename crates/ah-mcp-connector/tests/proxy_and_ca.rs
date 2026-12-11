@@ -280,3 +280,91 @@ async fn the_replay_server_answers_fixtures_records_requests_and_redirects_are_n
         target.requests()
     );
 }
+
+/// A response body of exactly the documented 32 MiB is read whole, however
+/// many reads it arrives in; one byte more is refused as too large instead of
+/// being buffered (`SaasHttpClient::send_json`, whose limit
+/// [`ah_mcp_connector::http::MAX_RESPONSE_BYTES`] documents 32 MiB). The
+/// sizes are written out rather than taken from the crate, so that the test
+/// checks the documented value and not whatever the crate holds.
+#[tokio::test]
+async fn a_response_of_exactly_the_limit_is_read_and_a_larger_one_is_refused() {
+    use ah_mcp_connector::HttpError;
+
+    const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+    let mut log = TestLog::new(SUITE, "response_limit");
+    assert_eq!(
+        ah_mcp_connector::http::MAX_RESPONSE_BYTES,
+        MAX_RESPONSE_BYTES,
+        "the exported limit is the documented 32 MiB"
+    );
+    // A JSON string body is its length plus the two quotes on the wire.
+    let fixture = |path: &str, wire_bytes: usize| Fixture {
+        method: "GET".into(),
+        path: path.into(),
+        status: 200,
+        headers: vec![],
+        body: Value::String("a".repeat(wire_bytes - 2)),
+        request_body: None,
+    };
+    let api = ReplayServer::start(FixtureSet(vec![
+        fixture("/exact", MAX_RESPONSE_BYTES),
+        fixture("/over", MAX_RESPONSE_BYTES + 1),
+    ]))
+    .await
+    .expect("start the API");
+    let client = SaasHttpClient::new(
+        ApiBase::test_override(api.base_url()),
+        &HttpClientConfig::default(),
+    )
+    .expect("build the client");
+    let get = |path: &str| client.request(reqwest::Method::GET, path).expect("a request");
+
+    let exact = client.send_json(get("/exact")).await;
+    log.note(&format!(
+        "exact: {:?}",
+        exact.as_ref().map(|response| response.status)
+    ));
+    let exact = exact.expect("a body of exactly the limit is read");
+    assert_eq!(exact.status, 200);
+    assert_eq!(
+        exact.body.as_str().map(str::len),
+        Some(MAX_RESPONSE_BYTES - 2)
+    );
+
+    let over = client.send_json(get("/over")).await;
+    log.note(&format!(
+        "over: {:?}",
+        over.as_ref().map(|response| response.status)
+    ));
+    assert!(
+        matches!(over, Err(HttpError::ResponseTooLarge)),
+        "{:?}",
+        over.map(|response| response.status)
+    );
+}
+
+/// A transport failure's tool error says why: the client reports the whole
+/// cause chain (`http::describe`), so when the intercepting proxy presents a
+/// certificate the connector was not told to trust, the error names the
+/// certificate, not just "error sending request".
+#[tokio::test]
+async fn a_refused_certificate_is_named_in_the_tool_error() {
+    let mut log = TestLog::new(SUITE, "no_ca_reason");
+    let (proxy, _dir, _ca_path) = proxy_with_ca().await;
+    let proxy_url = proxy.proxy_url();
+    let mut connector = Connector::start(
+        &["fixture", "--mode", "read-only"],
+        &[("HTTPS_PROXY", &proxy_url)],
+    );
+    let answer = http_get(&mut connector, "/v1/probe?limit=2", &mut log).await;
+    connector.finish(&mut log).await;
+
+    assert_eq!(answer["result"]["isError"], true, "{answer}");
+    let error = answer["result"]["structuredContent"]["error"].as_str().unwrap_or_default();
+    assert!(error.starts_with("request failed: "), "{answer}");
+    assert!(
+        error.contains("certificate"),
+        "the TLS reason is named: {answer}"
+    );
+}
