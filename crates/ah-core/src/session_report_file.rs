@@ -261,4 +261,30 @@ mod tests {
         let _env = EnvGuard::set(&[("AH_RECORDINGS_DIR", Some(recordings.as_os_str()))]);
         assert_eq!(session_recordings_root(), recordings);
     }
+
+    /// The launcher and `ah session report` resolve a session's artifacts directory and report
+    /// file under the recordings root the environment names
+    /// (`<recordings_root>/<session_id>/artifacts`, `.../artifacts/report.md`), and resolve
+    /// neither for an id that is not one safe path component, "so an id can never name a
+    /// directory outside the recordings root".
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_env_resolved_artifacts_dir_and_report_file_sit_under_the_recordings_root() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("recordings");
+        let _env = EnvGuard::set(&[("AH_RECORDINGS_DIR", Some(root.as_os_str()))]);
+        for id in ["ses_1", "0b9c6c1e-5d3f-4b8e-9d1a-2f0e3c4b5a69"] {
+            let artifacts = root.join(id).join("artifacts");
+            assert_eq!(session_artifacts_dir(id), Some(artifacts.clone()), "{id}");
+            assert_eq!(
+                session_report_file(id),
+                Some(artifacts.join("report.md")),
+                "{id}"
+            );
+        }
+        for hostile in ["", ".", "..", "../x", "a/b"] {
+            assert_eq!(session_artifacts_dir(hostile), None, "{hostile:?}");
+            assert_eq!(session_report_file(hostile), None, "{hostile:?}");
+        }
+    }
 }
