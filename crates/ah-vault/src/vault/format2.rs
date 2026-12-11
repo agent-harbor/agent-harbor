@@ -711,12 +711,20 @@ impl Vault {
     ///   would ([`Self::record_format_2_seen`], naming
     ///   [`ENROLLMENT_GRANT_SIGHTING`]): its sync pauses until its user runs
     ///   the step, which certifies only the device's own content and leaves
-    ///   what a relay fed it for the relay's format-2 copies.
+    ///   what a relay fed it for the relay's format-2 copies. Held objects
+    ///   that came without their ledger (`ledger_held` false: a copied vault
+    ///   whose sync state stayed behind) cannot be told from what a relay fed
+    ///   the copy's source, so every one is recorded as relay content
+    ///   ([`Self::relay_content`]) and the step certifies none of them.
     /// - A device that already writes and accepts format 2 only (the step
     ///   running, or a marker missing beside a format-2 object) is left as it
     ///   is; a migrated one forgets a sighting left from before, which would
     ///   otherwise pause every pass of a vault whose step does not run again.
-    pub(super) fn start_migrated_from_grant(&self, umk: &SymmetricKey) -> Result<()> {
+    pub(super) fn start_migrated_from_grant(
+        &self,
+        umk: &SymmetricKey,
+        ledger_held: bool,
+    ) -> Result<()> {
         let vault_id = self.object_vault_id()?;
         let verdict = self.verdict_under(umk, &vault_id)?;
         match verdict {
@@ -734,6 +742,15 @@ impl Vault {
             }
         }
         if !self.holds_no_object()? {
+            if !ledger_held {
+                let _ledger = self.lock_ledger()?;
+                let mut objects = self.relay_content()?;
+                objects.extend(self.personal_objects_at_rest()?.into_iter().map(|(id, _)| id));
+                write_private(
+                    &self.paths.vault_dir().join(RELAY_CONTENT_FILE),
+                    &serde_json::to_vec_pretty(&RelayContent { objects })?,
+                )?;
+            }
             return self.record_format_2_seen(ENROLLMENT_GRANT_SIGHTING);
         }
         self.write_format_marker(umk, &vault_id, MigrationStep::Complete, verdict)?;
@@ -906,11 +923,13 @@ impl Vault {
                 report.left.push(id);
                 continue;
             }
+            // Recorded relay content is left whether or not the ledger holds
+            // it: a held copy that came without its ledger is recorded whole
+            // ([`Self::start_migrated_from_grant`]).
             if migrated_elsewhere
                 && object.format() == ObjectFormat::Format1
-                && state
-                    .get(&id)
-                    .is_some_and(|entry| !entry.changed_since_sync() || relay_content.contains(&id))
+                && (relay_content.contains(&id)
+                    || state.get(&id).is_some_and(|entry| !entry.changed_since_sync()))
             {
                 report.left_for_relay.push(id);
                 continue;

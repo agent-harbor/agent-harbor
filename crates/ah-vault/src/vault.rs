@@ -812,14 +812,15 @@ impl Vault {
             self.write_wrapped(&wrapped)?;
             // A copied vault keeps its ledger: its sealed objects stay, and a
             // fresh ledger would take every one of them for a new object.
-            if !self.paths.sync_state_file().is_file() {
+            let ledger_held = self.paths.sync_state_file().is_file();
+            if !ledger_held {
                 let _ledger = self.lock_ledger()?;
                 self.write_sync_state(&SyncState::default())?;
             }
             self.write_devices(&grant.roster)?;
             self.write_this_device(&this_device)?;
             if migrated {
-                self.start_migrated_from_grant(&umk)?;
+                self.start_migrated_from_grant(&umk, ledger_held)?;
             }
             Ok(())
         })();

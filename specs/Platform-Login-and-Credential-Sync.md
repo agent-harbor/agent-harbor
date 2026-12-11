@@ -802,8 +802,9 @@ therefore fixed:
   running, a marker missing beside a format-2 object, a markers file it cannot
   read, or a format-2 copy that opened, which a relay cannot make, count as
   migrated), under the UMK, with a domain, the vault id and the joining
-  device's id in the associated data. The relay that carries the grant can neither forge the
-  marker nor move it into another device's grant or a grant of another vault.
+  device's id in the associated data. The relay that carries the grant can
+  neither forge the marker nor move it into another device's grant or a grant
+  of another vault.
   The joining device opens it once it has unwrapped the UMK. On format 2 a
   device that holds nothing of the vault writes the vault's completed marker
   as it joins, so its first pass installs each format-2 object that opens and
@@ -812,7 +813,10 @@ therefore fixed:
   is not marked migrated, since its own unacknowledged writes are format 1 and
   only its step certifies them: it records the vault as migrated elsewhere, as
   a format-2 copy that opened would, and its sync pauses until its user runs
-  the step, under the rule for such a device below. A marker that does not
+  the step, under the rule for such a device below. Held objects that came
+  without their ledger (a vault copied without its sync state) cannot be told
+  from what a relay fed the copy's source: each is recorded as relay content,
+  and the step certifies none of them. A marker that does not
   open, or names no known format, refuses the grant. A grant without a marker
   (from an approving device of an earlier release, or one a relay stripped) is
   refused while `ENROLLMENT_FORMAT_MARKER_REQUIRED` is on. It is on by default,
@@ -845,10 +849,12 @@ therefore fixed:
   no relay acknowledged is not the device's own content. The vault records
   which objects hold relay content (`vault/relay-content.json`, beside the
   ledger, never synced): a pull's install, and a seal of content taken from
-  or merged with a relay's copy, enter an object; only a seal of other
-  content of the device's own removes it. Without a record that parses, every
-  object a relay ever confirmed counts. The step leaves each such object in
-  format 1, for the relay's format-2 copy, and certifies only the device's
+  or merged with a relay's copy, enter an object, and a host that enrolls
+  again over a held copy that came without its ledger enters every object it
+  holds; only a seal of other content of the device's own removes it. Without
+  a record that parses, every object a relay ever confirmed counts. The step
+  leaves each such object in format 1, whether or not the ledger holds it,
+  for the relay's format-2 copy, and certifies only the device's
   own content that no relay has acknowledged and the objects that never
   sync. Each pull fetches a left object again at any version from the one
   the relay acknowledged (also below an unacknowledged write of relay

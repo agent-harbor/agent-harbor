@@ -11,8 +11,8 @@
 //! and may alter.
 
 use ah_vault::{
-    ENROLLMENT_FORMAT_MARKER_REQUIRED, ENROLLMENT_GRANT_SIGHTING, EnrollmentGrant, Vault,
-    VaultError, generate_device, new_enrollment_request,
+    ENROLLMENT_FORMAT_MARKER_REQUIRED, ENROLLMENT_GRANT_SIGHTING, EnrollmentGrant, ObjectFormat,
+    Vault, VaultError, generate_device, new_enrollment_request,
 };
 use ah_vault_crypto::vault_format::MarkerVerdict;
 
@@ -215,4 +215,41 @@ fn a_host_enrolling_again_over_its_held_objects_pauses_for_the_step() {
         MarkerVerdict::Migrated
     );
     assert_eq!(b.format_2_seen().expect("sighting"), None);
+}
+
+/// **A held copy without its ledger certifies nothing.** The host enrolls
+/// again over a vault copied without its sync state: nothing tells its own
+/// writes from what a relay fed the copy's source, so every held object is
+/// recorded as relay content and the step leaves it for the relay's format-2
+/// copies, in format 1 at rest.
+#[test]
+fn a_held_copy_without_its_ledger_certifies_nothing() {
+    let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut a = approving_device(&dir_a, false);
+    let (generated, grant) = grant_for(&mut a, "device-b");
+    let mut b = Vault::open(dir_b.path().join("credentials"));
+    b.join_with_grant(generated, &grant, PASS_B).expect("join");
+    b.unlock(PASS_B).expect("unlock");
+    let held = b
+        .seal_registry_credential("home", "claude", br#"{"token":"held"}"#)
+        .expect("a held object");
+    let ledger = dir_b.path().join("credentials").join("vault").join("sync-state.toml");
+    std::fs::remove_file(&ledger).expect("the copy comes without its ledger");
+
+    a.migrate_to_format_2().expect("the step on the approving device");
+    let (generated, grant) = grant_for(&mut a, "device-b-again");
+    let mut b = Vault::open(dir_b.path().join("credentials"));
+    b.join_with_grant_moving_aside(generated, &grant, PASS_B).expect("enroll again");
+    b.unlock(PASS_B).expect("unlock");
+    assert_eq!(
+        b.format_2_seen().expect("sighting").as_deref(),
+        Some(ENROLLMENT_GRANT_SIGHTING)
+    );
+    assert!(b.relay_content().expect("record").contains(&held));
+
+    let step = b.migrate_to_format_2().expect("the step");
+    assert_eq!(step.left_for_relay, vec![held.clone()], "{step:?}");
+    assert!(!step.resealed.contains(&held), "{step:?}");
+    let at_rest = b.read_sealed_object(&held).expect("read").expect("held");
+    assert_eq!(at_rest.format(), ObjectFormat::Format1, "not certified");
 }

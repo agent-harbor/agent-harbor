@@ -136,6 +136,15 @@
     its own format-1 writes unreadable; a migrated joiner forgets a stale
     sighting; and a markerless grant's error says to upgrade the approver
     and enroll with a new request.
+  - After the review of =996b30424a=, in this branch: a host that enrolls
+    again over a held copy that came without its ledger (a vault copied
+    without =vault/sync-state.toml=) records every held object as relay
+    content, and the step leaves recorded relay content for the relay
+    whether or not the ledger holds it. Before, every ledger-less held
+    object was certified, including what a relay had fed the copy's
+    source. The cost: an object no relay holds (a session credential or a
+    payment method of the copy's source) stays in format 1 and is refused
+    after the step.
   - Adoption (=envelope::adopt_object=) has no vault or =ah= command. It is
     the only way out of the rollout race the spec now describes (a format-1
     copy acknowledged before a migrated device's step push lands), in which
@@ -366,6 +375,13 @@
   - Adoption's =newer_on_relay= (=adoption.rs:389-410=) and
     =without_stored_handovers= (=sync.rs:761=) read the listing without
     the floors.
+  - =finish_join= (=device_enrollment.rs:708-716=) wraps a grant refused
+    for a missing marker as "the request is kept: run =ah credentials device
+    enroll= again", which resumes the same request and polls the same
+    stored grant until it expires. For that error it should drop the
+    saved request (=transport.delete_enrollment= and
+    =vault.clear_pending_enrollment=), as it does for a grant of another
+    vault, or say to delete the saved request first. Not in the patch.
 
 * Dependencies
 
