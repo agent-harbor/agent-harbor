@@ -432,6 +432,170 @@ async fn a_format_1_copy_on_a_migrated_vault_is_a_downgrade() {
     assert_eq!(device.floor(&object()), Some(2));
 }
 
+/// **A format-1 copy is refused or migrated on every read path.** A device
+/// that never migrated writes the object in format 1; a device of the vault
+/// migrates it with the step (the copy at rest is re-sealed in format 2) and
+/// pushes it. The relay then serves the old format-1 copy relabelled above
+/// the floor. It is refused as a downgrade by the pull, by a single and a
+/// listed relay read, by a locked vault once unlocked, by a new device's
+/// first pass and by a push that meets it in a conflict; and a format-1 file
+/// at rest on the migrated vault does not open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_format_1_copy_is_refused_or_migrated_on_every_read_path() {
+    let log = TestLog::new("a_format_1_copy_is_refused_or_migrated_on_every_read_path");
+    let (url, relay) = start_relay().await;
+    let mut writer = Device::new(&url);
+    writer.seal(&object(), "first");
+    ok(writer.sync(SyncDirection::Push).await);
+    let (_, format_1) = relay.get(&object()).expect("stored at 1");
+    assert_eq!(relay_copy(&format_1).format(), ObjectFormat::Format1);
+    let format_1_at_rest =
+        std::fs::read(writer.vault.paths().object_file(&object())).expect("at rest");
+
+    // Migrated: the step re-seals the format-1 object at rest.
+    let mut device = writer.copy(&url);
+    let step = device.vault.migrate_to_format_2().expect("the step");
+    assert_eq!(step.resealed, vec![object()], "{step:?}");
+    device.seal(&other_object(), "other");
+    ok(device.sync(SyncDirection::Push).await);
+    let (version, format_2) = relay.get(&object()).expect("stored");
+    assert_eq!(version, 2);
+    assert_eq!(relay_copy(&format_2).format(), ObjectFormat::Format2);
+    relay.set(&object(), 3, &format_1);
+
+    // The pull.
+    let report = ok(device.sync(SyncDirection::Pull).await);
+    log.line(format!("pull: {report:?}"));
+    assert_eq!(report.format_downgrades, vec![object()]);
+    assert!(report.pulled.is_empty(), "{report:?}");
+    assert_eq!(device.local(&object()), ("first".to_string(), 2, Some(2)));
+    assert_eq!(device.floor(&object()), Some(2));
+
+    // The relay readers: a single read and a listed read.
+    let mut report = SyncReport::default();
+    let read = device
+        .client
+        .read_object(&mut device.vault, &object(), &mut report)
+        .await
+        .expect("read");
+    log.line(format!("single read: {read:?} {report:?}"));
+    assert!(read.is_none());
+    assert_eq!(report.format_downgrades, vec![object()]);
+    let mut report = SyncReport::default();
+    let listed = device
+        .client
+        .read_listed_objects(&mut device.vault, |id, _| id == object(), &mut report)
+        .await
+        .expect("listed read");
+    log.line(format!("listed read: {listed:?} {report:?}"));
+    assert!(listed.is_empty());
+    assert_eq!(report.format_downgrades, vec![object()]);
+
+    // A locked vault defers the copy, and refuses it once unlocked.
+    device.vault.lock();
+    let report = ok(device.sync(SyncDirection::Pull).await);
+    log.line(format!("locked pull: {report:?}"));
+    assert_eq!(report.deferred, vec![object()]);
+    assert!(report.pulled.is_empty(), "{report:?}");
+    device.vault.unlock(PASSPHRASE).expect("unlock");
+    let report = ok(device.sync(SyncDirection::Pull).await);
+    assert_eq!(report.format_downgrades, vec![object()]);
+    assert_eq!(device.local(&object()), ("first".to_string(), 2, Some(2)));
+
+    // A new device's first pass takes format 2 and refuses the copy.
+    let mut fresh = new_device_of(&device, &url);
+    let report = ok(fresh.sync(SyncDirection::Pull).await);
+    log.line(format!("new device: {report:?}"));
+    assert!(report.took_relay_format_2, "{report:?}");
+    assert_eq!(report.format_downgrades, vec![object()]);
+    assert!(fresh.vault.read_sealed_object(&object()).expect("read").is_none());
+    assert_eq!(fresh.floor(&object()), None);
+
+    // A push that meets the copy in a conflict refuses it.
+    device.seal(&object(), "second");
+    let report = ok(device.sync(SyncDirection::Push).await);
+    log.line(format!("push into the copy: {report:?}"));
+    assert_eq!(report.format_downgrades, vec![object()]);
+    assert_eq!(device.local(&object()).0, "second");
+    let at_rest = device.vault.read_sealed_object(&object()).expect("read").expect("held");
+    assert_eq!(at_rest.format(), ObjectFormat::Format2);
+
+    // A format-1 file at rest on the migrated vault does not open.
+    std::fs::write(
+        device.vault.paths().object_file(&object()),
+        &format_1_at_rest,
+    )
+    .expect("a format-1 file at rest");
+    let opened = device.vault.open_object(&object());
+    log.line(format!("at rest: {:?}", opened.as_ref().map(|_| "opened")));
+    assert!(
+        matches!(opened, Err(ah_vault::VaultError::FormatDowngrade(ref id)) if *id == object()),
+        "a format-1 object at rest does not open"
+    );
+}
+
+/// **Another object's copy served under this id is refused.** The relay
+/// serves another object's genuine format-2 copy under this object's id, at
+/// the version that copy is bound at and above this object's floor, with the
+/// copy's own `id` field rewritten to match. The binding names the other
+/// object, so the copy does not open under this id: refused, nothing
+/// installed, the floor stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_objects_copy_served_under_this_id_is_refused() {
+    let log = TestLog::new("another_objects_copy_served_under_this_id_is_refused");
+    let (url, relay) = start_relay().await;
+    let mut device = migrated_device(&url, "mine");
+    ok(device.sync(SyncDirection::Push).await);
+    device.seal(&other_object(), "other-1");
+    ok(device.sync(SyncDirection::Push).await);
+    device.seal(&other_object(), "other-2");
+    ok(device.sync(SyncDirection::Push).await);
+    let (version, other) = relay.get(&other_object()).expect("stored");
+    assert_eq!(version, 2);
+    let mut swapped = relay_copy(&other);
+    swapped.id = object();
+    let swapped = objectkind::encode(&WireObject::Personal(swapped)).expect("encode");
+    relay.set(&object(), 2, &swapped);
+
+    let report = alerted(device.sync(SyncDirection::Pull).await);
+    log.line(format!("swapped copy: {report:?}"));
+    assert_eq!(report.relay_integrity, vec![unauthenticated(2)]);
+    assert!(report.pulled.is_empty(), "{report:?}");
+    assert_eq!(device.local(&object()), ("mine".to_string(), 1, Some(1)));
+    assert_eq!(device.floor(&object()), Some(1));
+}
+
+/// **A tombstone replayed at a later version is refused.** The device
+/// deletes the object (a tombstone at version 2), then writes it again
+/// (version 3). The relay replays the genuine tombstone copy as version 4:
+/// it is bound at 2, so it does not open under 4; the object stays alive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tombstone_replayed_at_a_later_version_is_refused() {
+    let log = TestLog::new("a_tombstone_replayed_at_a_later_version_is_refused");
+    let (url, relay) = start_relay().await;
+    let mut device = migrated_device(&url, "alive");
+    ok(device.sync(SyncDirection::Push).await);
+    device
+        .vault
+        .seal_personal_with_id(&object(), br#"{"tombstone":true}"#)
+        .expect("a tombstone");
+    ok(device.sync(SyncDirection::Push).await);
+    let (version, tombstone) = relay.get(&object()).expect("stored");
+    assert_eq!(version, 2);
+    assert_eq!(relay_copy(&tombstone).bound_version, Some(2));
+    device.seal(&object(), "revived");
+    ok(device.sync(SyncDirection::Push).await);
+    assert_eq!(device.local(&object()), ("revived".to_string(), 3, Some(3)));
+
+    relay.set(&object(), 4, &tombstone);
+    let report = alerted(device.sync(SyncDirection::Pull).await);
+    log.line(format!("replayed tombstone: {report:?}"));
+    assert_eq!(report.relay_integrity, vec![unauthenticated(4)]);
+    assert!(report.pulled.is_empty(), "{report:?}");
+    assert_eq!(device.local(&object()), ("revived".to_string(), 3, Some(3)));
+    assert_eq!(device.floor(&object()), Some(3));
+}
+
 /// A locked vault opens nothing, so it installs no pulled personal copy; it
 /// pulls the copy once unlocked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
