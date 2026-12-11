@@ -10,6 +10,7 @@
 
 * Expected
 
+  Not specified. Proposed:
   =connection::tests::the_read_pool_answers_while_writers_hold_the_shared_pool=
   holds every connection of the shared pool with writers and expects the
   read pool to answer; it is expected to pass whatever the host's load.

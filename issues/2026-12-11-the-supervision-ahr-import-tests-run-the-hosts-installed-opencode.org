@@ -10,7 +10,7 @@
 
 * Expected
 
-  The AHR-import supervision tests
+  Not specified. Proposed: the AHR-import supervision tests
   (=test_session_supervision_ahr_continuation_checkpoint_round_trip=,
   =test_session_supervision_ahr_import_capability_registry=) prove the
   production import against a pinned agent version and pass on any
