@@ -561,7 +561,7 @@ impl HostFsStartingPointProvider {
 
     #[cfg(all(feature = "zfs", unix))]
     fn zfs_owner() -> String {
-        std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".to_string())
+        ah_domain_types::replica_ids::deployment_id_from_env()
     }
 
     #[cfg(all(feature = "zfs", unix))]

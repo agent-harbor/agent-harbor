@@ -1648,7 +1648,7 @@ fn abort_after_zfs_allocation_if_requested() {
 }
 
 fn zfs_deployment_id() -> String {
-    std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".to_string())
+    ah_domain_types::replica_ids::deployment_id_from_env()
 }
 
 #[cfg(test)]
