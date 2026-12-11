@@ -1175,9 +1175,6 @@ fn run_in_job_object_with_dlls_and_device_map(
 #[cfg(windows)]
 const JOB_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Non-Windows stub: matches the safety-net runner's prior behavior so
-/// the public callers compile on Linux/macOS while remaining a clear
-/// error.
 /// The `pfCreateProcessW` routine `DetourCreateProcessWithDllsW` creates a
 /// hidden-state workload with: `CreateProcessAsUserW` under the token the
 /// launching thread set. Detours calls it synchronously on that thread.
@@ -1218,7 +1215,14 @@ mod restricted_spawn {
     ) -> BOOL {
         let token = TOKEN.with(Cell::get);
         if token.is_null() {
-            // Never fall back to the launcher's own token.
+            // Never fall back to the launcher's own token; say why the
+            // creation failed.
+            // SAFETY: sets this thread's last-error value only.
+            unsafe {
+                windows_sys::Win32::Foundation::SetLastError(
+                    windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE,
+                )
+            };
             return 0;
         }
         // SAFETY: the arguments are Detours' pass-through of the caller's
@@ -1242,6 +1246,9 @@ mod restricted_spawn {
     }
 }
 
+/// Non-Windows stub: matches the safety-net runner's prior behavior so
+/// the public callers compile on Linux/macOS while remaining a clear
+/// error.
 #[cfg(not(windows))]
 fn run_in_job_object_with_dlls_and_device_map(
     _command: &[String],

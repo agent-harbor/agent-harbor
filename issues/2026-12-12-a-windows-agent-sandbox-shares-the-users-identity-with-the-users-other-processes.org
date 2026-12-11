@@ -1,0 +1,44 @@
+#+TITLE: A Windows agent sandbox shares the user's identity with the user's other processes
+
+* Issue
+  :PROPERTIES:
+  :status: open -- follow-up of SEC-699; the boundary is AppContainer mode or a separate account
+  :recorded: 2026-12-12
+  :observed_in: review of the Windows state hiding (branch ahsec-win/sec-windows-hide-set), 2026-12-12
+  :area: =crates/ah-sandbox-windows/src/state_hiding.rs= (restricted token), =crates/ah-cli/src/agent/start.rs= (Windows Job Object launch)
+  :spec: =specs/Sandboxing/Local-Sandboxing-on-Windows.md= § 5.3.1 ("Not covered"), § 2 and § 4.1 (AppContainer mode)
+  :END:
+
+* Observed
+
+  The Windows state hiding of SEC-699 keeps Agent Harbor's files out of a
+  workload's reach with a restricted token and access-control entries. The
+  token's restricting SIDs include the user's own SIDs, so that the workload
+  reaches the user's ordinary files (whose permissions name the user). The
+  same SIDs open every other object whose permissions name the user, among
+  them the processes and threads of the user's other programs (a shell, the
+  desktop shell, a browser, an IDE). Those processes are reachable to the
+  workload as they are to any program the user runs, together with what they
+  can reach.
+
+  Agent Harbor protects its own processes: the launcher and the daemon deny
+  the sandbox SID access to their process object and to each thread running
+  when they protect themselves, and a workload's processes keep other
+  sessions out through the token's default DACL. Threads those processes
+  create afterwards keep the default permissions.
+
+* Expected
+
+  A workload reaches the user's files and programs only through what the
+  launch grants it.
+
+* Direction
+
+  - AppContainer mode (§ 2, § 4.1): a per-session AppContainer token is
+    denied the user's processes and files unless granted, so the hiding no
+    longer depends on deny entries.
+  - Short of that: run the workload under a separate local account per user,
+    or at a lower integrity level with the workspace relabelled.
+  - For the residual threads: have the daemon set its own threads' DACL when
+    it creates them (its thread pools), or move key material into a process
+    that creates no threads after it protects itself.

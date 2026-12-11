@@ -3,7 +3,7 @@
 
 //! The Windows sandbox's hiding of Agent Harbor's sensitive state for an
 //! `ah agent start` launch (`specs/Sandboxing/Local-Sandboxing-on-Windows.md`
-//! § 5.3.1, audit #699): the shared hide set, each state root whole, denied
+//! § 5.3.1, audit SEC-699): the shared hide set, each state root whole, denied
 //! to the workload's restricted token by the kernel, with only the paths this
 //! launch hands its workload re-allowed. Kept out of `start.rs`, which is at
 //! the repository's file-size limit.
@@ -25,27 +25,35 @@ pub(crate) fn launch_grants(settings: &SandboxConfig, config: &AgentLaunchConfig
 }
 
 /// Put the hiding in place for a launch of `config` under `settings`, and
-/// return the restricted token to create the workload with.
+/// return the restricted token to create the workload with. The permission
+/// changes and the check run on a blocking thread: a first launch walks every
+/// hidden directory's contents.
 ///
 /// # Errors
 ///
 /// When the hiding cannot be put in place or is found unenforced: the launch
 /// is refused rather than run with the state reachable.
-pub(crate) fn prepare(
+pub(crate) async fn prepare(
     settings: &SandboxConfig,
     config: &AgentLaunchConfig,
 ) -> anyhow::Result<PreparedHiding> {
     let grants = launch_grants(settings, config);
-    let plan = state_hiding::host_plan(&grants, Some(&config.home_dir));
-    for (root, reason) in &plan.kept_entry_by_entry {
-        tracing::warn!(
-            target: "ah::sandbox::windows",
-            root = %root.display(),
-            reason,
-            "Windows sandbox: this Agent Harbor state root is hidden entry by entry, not whole"
-        );
-    }
-    state_hiding::prepare(&plan).map_err(|e| {
+    let home = config.home_dir.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        let plan = state_hiding::host_plan(&grants, Some(&home));
+        for (root, reason) in &plan.kept_entry_by_entry {
+            tracing::warn!(
+                target: "ah::sandbox::windows",
+                root = %root.display(),
+                reason,
+                "Windows sandbox: this Agent Harbor state root is hidden entry by entry, not whole"
+            );
+        }
+        state_hiding::prepare(&plan)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("the Windows sandbox's state hiding did not finish: {e}"))?;
+    prepared.map_err(|e| {
         anyhow::anyhow!(
             "the Windows sandbox could not hide Agent Harbor's sensitive state from the agent: \
              {e}\nRefusing to launch: the agent would be able to read it."

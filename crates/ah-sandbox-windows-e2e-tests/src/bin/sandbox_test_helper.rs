@@ -864,6 +864,13 @@ const PROBE_ERROR: i32 = 4;
 /// - `set-dacl`: open with `WRITE_DAC`, what rewriting the permissions needs.
 /// - `child-read`: run `probe read <path>` in a child process (which inherits
 ///   this process's token) and exit with its code.
+/// - `rename`: rename the path to `<path>.moved` (through its parent).
+/// - `delete`: delete the file, or the directory and its contents.
+/// - `mkdir`: create the directory.
+/// - `open-process`: open the process whose id is `<path>` to read its memory.
+/// - `has-privilege`: whether this process's token holds the privilege named
+///   `<path>` (denied when it does not).
+/// - `pid-sleep`: write this process's id to the file and sleep 30 seconds.
 fn cmd_probe(op: &str, path: &str) -> Result<(), String> {
     let outcome: std::io::Result<()> = match op {
         "read" => std::fs::read(path).map(|_| ()),
@@ -877,6 +884,19 @@ fn cmd_probe(op: &str, path: &str) -> Result<(), String> {
         }
         "list" => std::fs::read_dir(path).map(|_| ()),
         "set-dacl" => open_for_write_dac(path),
+        "rename" => std::fs::rename(path, format!("{path}.moved")),
+        "delete" => {
+            if std::path::Path::new(path).is_dir() {
+                std::fs::remove_dir_all(path)
+            } else {
+                std::fs::remove_file(path)
+            }
+        }
+        "mkdir" => std::fs::create_dir(path),
+        "open-process" => open_process_memory(path),
+        "has-privilege" => has_privilege(path),
+        "pid-sleep" => std::fs::write(path, std::process::id().to_string())
+            .map(|()| std::thread::sleep(std::time::Duration::from_secs(30))),
         "child-read" => {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let status = std::process::Command::new(exe)
@@ -934,6 +954,86 @@ fn open_for_write_dac(path: &str) -> std::io::Result<()> {
 #[cfg(not(windows))]
 fn open_for_write_dac(_path: &str) -> std::io::Result<()> {
     Err(std::io::Error::other("set-dacl is Windows-only"))
+}
+
+#[cfg(windows)]
+fn open_process_memory(pid: &str) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_VM_READ};
+    let pid: u32 = pid.parse().map_err(std::io::Error::other)?;
+    // SAFETY: opening a process by id; the handle is closed below.
+    let handle = unsafe { OpenProcess(PROCESS_VM_READ, 0, pid) };
+    if handle.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a handle this function opened.
+    unsafe { CloseHandle(handle) };
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn open_process_memory(_pid: &str) -> std::io::Result<()> {
+    Err(std::io::Error::other("open-process is Windows-only"))
+}
+
+/// `Ok` when this process's token holds the privilege `name`, a
+/// permission-denied error when it does not.
+#[cfg(windows)]
+fn has_privilege(name: &str) -> std::io::Result<()> {
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, LUID_AND_ATTRIBUTES, LookupPrivilegeNameW, TOKEN_PRIVILEGES,
+        TOKEN_QUERY, TokenPrivileges,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut token = std::ptr::null_mut();
+    // SAFETY: this process's own token, for querying.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut needed = 0u32;
+    // SAFETY: a size query.
+    unsafe { GetTokenInformation(token, TokenPrivileges, std::ptr::null_mut(), 0, &mut needed) };
+    let mut buffer = vec![0u64; (needed as usize).div_ceil(8).max(1)];
+    // SAFETY: `buffer` holds `needed` bytes.
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenPrivileges,
+            buffer.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the buffer holds a TOKEN_PRIVILEGES.
+    let privileges = unsafe { &*(buffer.as_ptr() as *const TOKEN_PRIVILEGES) };
+    // SAFETY: `PrivilegeCount` entries follow the header.
+    let list: &[LUID_AND_ATTRIBUTES] = unsafe {
+        std::slice::from_raw_parts(
+            privileges.Privileges.as_ptr(),
+            privileges.PrivilegeCount as usize,
+        )
+    };
+    for entry in list {
+        let mut text = [0u16; 128];
+        let mut len = text.len() as u32;
+        // SAFETY: `text` holds `len` characters.
+        if unsafe {
+            LookupPrivilegeNameW(std::ptr::null(), &entry.Luid, text.as_mut_ptr(), &mut len)
+        } != 0
+            && String::from_utf16_lossy(&text[..len as usize]) == name
+        {
+            return Ok(());
+        }
+    }
+    Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+}
+
+#[cfg(not(windows))]
+fn has_privilege(_name: &str) -> std::io::Result<()> {
+    Err(std::io::Error::other("has-privilege is Windows-only"))
 }
 
 // ── CPU and I/O test commands ────────────────────────────────────────────────

@@ -75,8 +75,8 @@ jobs:
     name: Windows sandbox | state hiding
     runs-on: [self-hosted, windows, x64]
     # Windows capacity is scarce; bound a hung run instead of holding a runner.
-    # The ah-cli type check is the long step (about an hour cold).
-    timeout-minutes: 150
+    # A cold build of the test crates takes about 30 minutes.
+    timeout-minutes: 90
     steps:
       - name: Generate token for internal submodules
         id: submodule-token
@@ -168,6 +168,14 @@ jobs:
 
       # One at a time: the tests point the process environment at their
       # scratch profile (they are #[serial] as well).
+      # `ah agent start` injects the interpose shim into the workload; one
+      # end-to-end test launches the same way (find_shim_dll_path).
+      - name: Build the interpose shim
+        shell: pwsh
+        run: |
+          cargo build --locked -p ah-sandbox-interpose-shim
+          if ($LASTEXITCODE -ne 0) { throw "shim build failed ($LASTEXITCODE)" }
+
       - name: The real sandbox hides each path (end to end)
         shell: pwsh
         run: |

@@ -3,7 +3,7 @@
 
 //! The Windows sandbox hides Agent Harbor's sensitive state from its
 //! workload (`specs/Sandboxing/Local-Sandboxing-on-Windows.md` § 5.3.1,
-//! audit #699), checked against the real Windows sandbox: the plan
+//! audit SEC-699), checked against the real Windows sandbox: the plan
 //! `ah agent start` computes (`state_hiding::host_plan`), put in place by
 //! `state_hiding::prepare`, and a workload started by the real launcher
 //! (`run_in_job_object_with_dlls_hiding_state`) that tries to reach each path.
@@ -14,7 +14,7 @@
 //! outside it, so no test changes the permissions of the runner's own
 //! profile. Tests share the process environment, so they run `#[serial]`.
 //!
-//! Red at base: at the base of #699 the launcher started the workload with
+//! Red at base: at the base of SEC-699 the launcher started the workload with
 //! the launcher's own token. The mutation `M0` below reproduces that (create
 //! the workload without the restricted token), and every `*_is_hidden` test
 //! then fails with the workload reading the path. The mechanism mutations:
@@ -39,7 +39,7 @@ mod windows_tests {
     use std::path::{Path, PathBuf};
 
     use ah_sandbox_windows::state_hiding::{self, PreparedHiding};
-    use ah_sandbox_windows_e2e_tests::find_helper_path;
+    use ah_sandbox_windows_e2e_tests::{find_helper_path, find_shim_dll_path};
     use serial_test::serial;
 
     const ALLOWED: i32 = 0;
@@ -122,7 +122,8 @@ mod windows_tests {
                 .iter()
                 .chain(&plan.read_only)
                 .chain(&plan.read_write)
-                .chain(plan.passages.iter().map(|(dir, _)| dir))
+                .chain(&plan.dirs_to_create)
+                .chain(&plan.guarded_ancestors)
             {
                 assert!(
                     path.starts_with(scratch),
@@ -137,6 +138,13 @@ mod windows_tests {
         /// Run `sandbox_test_helper probe <op> <path>` as a sandboxed
         /// workload under `hiding`, and return its exit code.
         fn probe(&self, hiding: &PreparedHiding, op: &str, path: &Path) -> i32 {
+            self.probe_with(hiding, op, &path.to_string_lossy(), &[])
+        }
+
+        /// [`Self::probe`] with a plain argument and the DLLs to inject (the
+        /// interpose shim, as `ah agent start` injects it).
+        fn probe_with(&self, hiding: &PreparedHiding, op: &str, arg: &str, dlls: &[&Path]) -> i32 {
+            let path = Path::new(arg);
             let helper = find_helper_path();
             let command = vec![
                 helper.to_string_lossy().into_owned(),
@@ -144,12 +152,19 @@ mod windows_tests {
                 op.to_string(),
                 path.to_string_lossy().into_owned(),
             ];
-            let env: Vec<(String, String)> = std::env::vars().collect();
+            let mut env: Vec<(String, String)> = std::env::vars().collect();
+            if !dlls.is_empty() {
+                // The shim's settings as `ah agent start` hands them: no
+                // filesystem redirection, the network allowed.
+                env.retain(|(k, _)| !k.to_ascii_uppercase().starts_with("AH_SANDBOX_"));
+                env.push(("AH_SANDBOX_OVERLAY_DRIVE".to_string(), String::new()));
+                env.push(("AH_SANDBOX_NET_POLICY".to_string(), "allow_all".to_string()));
+            }
             let code = ah_sandbox_windows::run_in_job_object_with_dlls_hiding_state(
                 &command,
                 &self.work(),
                 &env,
-                &[],
+                dlls,
                 hiding,
             )
             .expect("run the sandboxed probe");
@@ -388,5 +403,226 @@ mod windows_tests {
         assert_eq!(f.probe(&hiding, "write", &mine), ALLOWED);
         assert_eq!(f.probe(&hiding, "read", &neighbour), ALLOWED);
         assert_eq!(f.probe(&hiding, "list", &f.work()), ALLOWED);
+    }
+
+    /// A hidden root cannot be renamed away or deleted, nor can the directory
+    /// that holds it, and a hidden file cannot be deleted; the workload
+    /// still deletes its own files.
+    ///
+    /// Falsified by dropping the guard of the directories above hidden
+    /// paths: renaming `Roaming` (or the root through it) then succeeds.
+    #[test]
+    #[serial]
+    fn a_hidden_root_cannot_be_moved_away_or_deleted() {
+        let f = Fixture::new();
+        let db = f.put(&f.roaming_root().join("daemon.sqlite"), "SQLite format 3");
+        let mine = f.put(&f.work().join("scratch.txt"), "x");
+        let hiding = f.prepare(&[f.work()]);
+        assert_eq!(f.probe(&hiding, "rename", &f.roaming_root()), DENIED);
+        assert_eq!(f.probe(&hiding, "delete", &f.roaming_root()), DENIED);
+        assert_eq!(f.probe(&hiding, "delete", &db), DENIED);
+        assert_eq!(
+            f.probe(&hiding, "rename", &f.profile().join(r"AppData\Roaming")),
+            DENIED
+        );
+        assert!(db.exists() && f.roaming_root().exists());
+        assert_eq!(f.probe(&hiding, "delete", &mine), ALLOWED);
+    }
+
+    /// Agent Harbor's own entry directories outside the roots exist before
+    /// the workload starts and cannot be moved away; a missing hidden file
+    /// cannot be created first by the workload.
+    #[test]
+    #[serial]
+    fn an_entry_outside_the_roots_cannot_be_moved_away_or_created_first() {
+        let f = Fixture::new();
+        let keys_dir = f.profile().join("history-keys");
+        std::fs::create_dir_all(&keys_dir).expect("key dir");
+        let missing_key = keys_dir.join("master.key");
+        std::env::set_var("AH_CHAT_HISTORY_KEY_FILE", &missing_key);
+        let hiding = f.prepare(&[f.work()]);
+        let vault = f.profile().join(r".config\agent-harbor\credentials\vault");
+        assert!(
+            vault.is_dir(),
+            "the vault directory was not created before the launch"
+        );
+        assert_eq!(f.probe(&hiding, "rename", &vault), DENIED);
+        assert_eq!(
+            f.probe(&hiding, "write", &vault.join("planted.bin")),
+            DENIED
+        );
+        assert_eq!(f.probe(&hiding, "write", &missing_key), DENIED);
+        assert!(!missing_key.exists());
+    }
+
+    /// A hidden entry that is a junction hides its target and everything in
+    /// it.
+    #[test]
+    #[serial]
+    fn a_junctioned_entry_hides_its_target() {
+        let f = Fixture::new();
+        let target = f.profile().join("dotfiles-keys");
+        let secret = f.put(&target.join("hub.apikey"), "ahk_secret");
+        let config = f.profile().join(r".config\agent-harbor");
+        std::fs::create_dir_all(&config).expect("config dir");
+        let link = config.join("keys");
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .status()
+            .expect("run mklink");
+        assert!(status.success(), "mklink /J failed");
+        let hiding = f.prepare(&[f.work()]);
+        f.assert_hidden(&hiding, &link.join("hub.apikey"));
+        f.assert_hidden(&hiding, &secret);
+    }
+
+    /// A file moved into a hidden root keeps the permissions it had; the next
+    /// launch hides it.
+    #[test]
+    #[serial]
+    fn a_file_moved_in_with_its_own_permissions_is_hidden() {
+        let f = Fixture::new();
+        let _ = f.prepare(&[f.work()]);
+        let outside = f.put(
+            &f.profile().join(r"elsewhere\backup.sqlite"),
+            "SQLite format 3",
+        );
+        let moved = f.roaming_root().join("backup.sqlite");
+        std::fs::rename(&outside, &moved).expect("move into the hidden root");
+        let hiding = f.prepare(&[f.work()]);
+        f.assert_hidden(&hiding, &moved);
+    }
+
+    /// The workload cannot open the launcher's process to read its memory.
+    ///
+    /// Falsified by dropping `protect_current_process` from `prepare`.
+    #[test]
+    #[serial]
+    fn the_workload_cannot_open_the_launchers_process() {
+        let f = Fixture::new();
+        let hiding = f.prepare(&[f.work()]);
+        let me = std::process::id().to_string();
+        assert_eq!(f.probe_with(&hiding, "open-process", &me, &[]), DENIED);
+    }
+
+    /// One session's workload cannot open another session's processes; each
+    /// opens its own.
+    ///
+    /// Falsified by dropping the default DACL of the sandbox token.
+    #[test]
+    #[serial]
+    fn sessions_cannot_open_each_others_processes() {
+        let f = Fixture::new();
+        let pid_file = f.work().join("b.pid");
+        let hiding_b = f.prepare(&[f.work()]);
+        let pid_arg = pid_file.to_string_lossy().into_owned();
+        let work = f.work();
+        let helper = find_helper_path();
+        let b = std::thread::spawn(move || {
+            let env: Vec<(String, String)> = std::env::vars().collect();
+            let command = vec![
+                helper.to_string_lossy().into_owned(),
+                "probe".to_string(),
+                "pid-sleep".to_string(),
+                pid_arg,
+            ];
+            ah_sandbox_windows::run_in_job_object_with_dlls_hiding_state(
+                &command,
+                &work,
+                &env,
+                &[],
+                &hiding_b,
+            )
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let pid = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                if !text.is_empty() {
+                    break text;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "session B never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
+        let hiding_a = f.prepare(&[f.work()]);
+        assert_eq!(
+            f.probe_with(&hiding_a, "open-process", pid.trim(), &[]),
+            DENIED
+        );
+        assert_eq!(
+            b.join().expect("session B").expect("run session B"),
+            ALLOWED
+        );
+    }
+
+    /// The workload holds no privilege the launcher holds beyond bypassing
+    /// traverse checks (`DISABLE_MAX_PRIVILEGE`).
+    #[test]
+    #[serial]
+    fn the_workload_holds_no_privileges() {
+        let f = Fixture::new();
+        let hiding = f.prepare(&[f.work()]);
+        let held_by_launcher = |name: &str| {
+            std::process::Command::new(find_helper_path())
+                .args(["probe", "has-privilege", name])
+                .status()
+                .map(|s| s.code() == Some(ALLOWED))
+                .unwrap_or(false)
+        };
+        let mut checked = 0;
+        for name in [
+            "SeImpersonatePrivilege",
+            "SeCreateGlobalPrivilege",
+            "SeIncreaseWorkingSetPrivilege",
+            "SeShutdownPrivilege",
+            "SeTimeZonePrivilege",
+            "SeUndockPrivilege",
+            "SeBackupPrivilege",
+            "SeRestorePrivilege",
+            "SeDebugPrivilege",
+        ] {
+            if held_by_launcher(name) {
+                checked += 1;
+                assert_eq!(
+                    f.probe_with(&hiding, "has-privilege", name, &[]),
+                    DENIED,
+                    "the workload kept {name}"
+                );
+            }
+        }
+        assert!(
+            checked > 0,
+            "the launcher holds none of the checked privileges"
+        );
+        assert_eq!(
+            f.probe_with(&hiding, "has-privilege", "SeChangeNotifyPrivilege", &[]),
+            ALLOWED
+        );
+    }
+
+    /// The launch `ah agent start` makes, with the interpose shim injected
+    /// (Detours creates the workload through the restricted-token routine),
+    /// hides the same paths, in the workload and in its child.
+    #[test]
+    #[serial]
+    fn a_launch_with_the_interpose_shim_hides_too() {
+        let f = Fixture::new();
+        let db = f.put(&f.roaming_root().join("daemon.sqlite"), "SQLite format 3");
+        let mine = f.put(&f.work().join("readme.txt"), "hello");
+        let hiding = f.prepare(&[f.work()]);
+        let shim = find_shim_dll_path();
+        let dlls = [shim.as_path()];
+        let db_arg = db.to_string_lossy().into_owned();
+        assert_eq!(f.probe_with(&hiding, "read", &db_arg, &dlls), DENIED);
+        assert_eq!(f.probe_with(&hiding, "child-read", &db_arg, &dlls), DENIED);
+        assert_eq!(
+            f.probe_with(&hiding, "read", &mine.to_string_lossy(), &dlls),
+            ALLOWED
+        );
     }
 }

@@ -3,33 +3,38 @@
 
 //! Kernel-enforced hiding of Agent Harbor's sensitive state from a Windows
 //! sandbox (`specs/Sandboxing/Local-Sandboxing-on-Windows.md` § 5.3.1, audit
-//! #699).
+//! SEC-699).
 //!
 //! What is hidden is decided once for every platform
 //! ([`ah_domain_types::windows_state_hiding::WindowsHidePlan`]); this module
 //! enforces it with Windows access control, which the kernel applies to every
-//! process of the session whatever API it calls and whether or not the
+//! file the workload opens, whatever API it calls and whether or not the
 //! interpose shim is loaded into it:
 //!
-//! - The workload runs with a **restricted token**. Its restricting SIDs are
-//!   the launcher's own enabled SIDs (so the workload reaches what the user
-//!   reaches), plus the **sandbox SID** ([`hidden_sid`]) and one **carve-out
-//!   SID** per path the plan re-allows ([`carve_out_sid`]). A process created
-//!   with that token, and every process it creates, carries it.
+//! - The workload runs with a **restricted token** without privileges
+//!   (`DISABLE_MAX_PRIVILEGE`). Its restricting SIDs are the launcher's own
+//!   enabled SIDs (so the workload reaches what the user reaches), plus the
+//!   **sandbox SID** ([`hidden_sid`]), a **session SID** of its own, and one
+//!   **carve-out SID** per path the plan re-allows ([`carve_out_sid`]). Its
+//!   default DACL keeps other sandboxed sessions out of the processes it
+//!   creates. Every process it creates carries the token.
 //! - Each hidden path carries an explicit **deny** for the sandbox SID,
 //!   inherited by everything below it, so a file Agent Harbor creates there
 //!   later is hidden too, and an explicit `OWNER RIGHTS` allow that replaces
 //!   the owner's implicit right to rewrite the permissions (the workload runs
-//!   as the owner).
+//!   as the owner). The directories above it deny the sandbox moving or
+//!   deleting it ([`WindowsHidePlan::guarded_ancestors`]).
 //! - Each carve-out carries an explicit **allow** for its own SID, which a
 //!   Windows access check reads before the inherited deny; only a launch
 //!   that was handed the path holds that SID.
+//! - Agent Harbor's own unsandboxed processes deny the sandbox SID access to
+//!   their process and thread objects ([`protect_current_process`]).
 //!
-//! The entries are durable: they name SIDs no unsandboxed process holds, so
-//! they change nothing for the user, the daemon or any other program, and a
-//! launch adds only those still missing. Before the workload starts, the
+//! The entries are durable: they name SIDs no unsandboxed process holds, and
+//! a launch adds only those still missing. Before the workload starts, the
 //! launcher checks the plan against the real token with `AccessCheck` and
-//! refuses the launch if any hidden path is still reachable.
+//! refuses the launch if any of Agent Harbor's hidden paths is still
+//! reachable.
 
 use std::path::Path;
 
@@ -103,10 +108,19 @@ pub fn host_plan(
     use ah_domain_types::windows_state_hiding::{WindowsHideLaunch, windows_hide_plan};
     let env = |key: &str| std::env::var_os(key);
     let sensitive = agent_harbor_sensitive_paths_on_host(StatePlatform::Windows, &env);
+    let third_party: Vec<std::path::PathBuf> =
+        ah_domain_types::client_stores::communication_client_stores(StatePlatform::Windows, &env)
+            .into_iter()
+            .chain(ah_domain_types::browser_stores::browser_profile_stores(
+                StatePlatform::Windows,
+                &env,
+            ))
+            .collect();
     windows_hide_plan(
         &env,
         WindowsHideLaunch {
             sensitive_paths: &sensitive,
+            third_party_stores: &third_party,
             read_write_grants,
             workload_home,
         },
@@ -137,13 +151,24 @@ pub enum HidingError {
         /// What the token was found to have.
         verdict: &'static str,
     },
+    /// A hidden path is on a network volume, where the file server checks
+    /// access with the user's own identity and the sandbox's deny does not
+    /// apply.
+    #[error(
+        "{path} is on a network volume, where the sandbox cannot hide it (the file server does \
+         not see the sandbox's restricted token)"
+    )]
+    RemoteVolume {
+        /// The path.
+        path: String,
+    },
     /// Not available on this platform.
     #[error("the Windows sandbox's state hiding is available on Windows only")]
     Unsupported,
 }
 
 #[cfg(windows)]
-pub use windows_impl::{PreparedHiding, prepare};
+pub use windows_impl::{PreparedHiding, prepare, protect_current_process};
 
 /// Off Windows there is no prepared hiding: [`prepare`] always fails.
 #[cfg(not(windows))]
@@ -157,77 +182,118 @@ pub fn prepare(
     Err(HidingError::Unsupported)
 }
 
+/// Keep sandboxed workloads out of this process; nothing to do off Windows.
+#[cfg(not(windows))]
+pub fn protect_current_process() -> Result<(), HidingError> {
+    Ok(())
+}
+
 #[cfg(windows)]
 mod windows_impl {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt as _;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HANDLE, LocalFree};
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
-        DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE,
-        SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID,
-        TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+        DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, GetSecurityInfo,
+        NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SE_KERNEL_OBJECT, SetEntriesInAclW,
+        SetNamedSecurityInfoW, SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
     };
     use windows_sys::Win32::Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AccessCheck, AclSizeInformation,
-        CreateRestrictedToken, DACL_SECURITY_INFORMATION, DuplicateTokenEx, GENERIC_MAPPING,
-        GROUP_SECURITY_INFORMATION, GetAce, GetAclInformation, GetLengthSid, GetTokenInformation,
-        INHERIT_ONLY, INHERITED_ACE, NO_INHERITANCE, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET,
-        PSECURITY_DESCRIPTOR, PSID, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-        SecurityImpersonation, TOKEN_GROUPS, TOKEN_USER, TokenGroups, TokenImpersonation,
-        TokenUser,
+        AddAccessAllowedAce, AddAccessDeniedAce, CreateRestrictedToken, DACL_SECURITY_INFORMATION,
+        DISABLE_MAX_PRIVILEGE, DuplicateTokenEx, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION,
+        GetAce, GetAclInformation, GetLengthSid, GetSecurityDescriptorControl, GetTokenInformation,
+        InitializeAcl, InitializeSecurityDescriptor, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET,
+        PSECURITY_DESCRIPTOR, PSID, SECURITY_DESCRIPTOR, SID_AND_ATTRIBUTES, SecurityImpersonation,
+        SetFileSecurityW, SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
+        SetTokenInformation, TOKEN_DEFAULT_DACL, TOKEN_GROUPS, TOKEN_USER, TokenDefaultDacl,
+        TokenGroups, TokenImpersonation, TokenUser,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_TRAVERSE, FILE_WRITE_DATA, READ_CONTROL,
-        SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
+        DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS, FILE_DELETE_CHILD,
+        FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
+        FILE_READ_DATA, FILE_TRAVERSE, FILE_WRITE_DATA, GetDriveTypeW, GetVolumePathNameW,
+        READ_CONTROL, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
     };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateMutexW, GetCurrentProcess, GetCurrentProcessId, OpenProcessToken, OpenThread,
+        ReleaseMutex, WaitForSingleObject,
+    };
 
     use ah_domain_types::windows_state_hiding::{WindowsHidePlan, same_path, strictly_inside};
 
-    use super::{HidingError, carve_out_sid, hidden_sid, sid_string};
+    use super::{HidingError, carve_out_sid, derived_sid, hidden_sid, sid_string};
     use crate::token::OwnedHandle;
 
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
     const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+    const ACL_REVISION: u32 = 2;
     const SE_GROUP_ENABLED: u32 = 0x4;
     const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x10;
     const SE_GROUP_INTEGRITY: u32 = 0x20;
-    const TOKEN_QUERY: u32 = 0x0008;
-    const TOKEN_DUPLICATE: u32 = 0x0002;
     const TOKEN_ASSIGN_PRIMARY: u32 = 0x0001;
+    const TOKEN_DUPLICATE: u32 = 0x0002;
     const TOKEN_IMPERSONATE: u32 = 0x0004;
+    const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_ADJUST_DEFAULT: u32 = 0x0080;
     const TOKEN_ADJUST_SESSIONID: u32 = 0x0100;
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    /// `PROCESS_ALL_ACCESS` and `THREAD_ALL_ACCESS` without `SYNCHRONIZE`:
+    /// what a sandboxed workload is denied on Agent Harbor's own processes
+    /// and threads (it may still wait on them).
+    const PROCESS_DENY: u32 = 0x001F_FFFF & !SYNCHRONIZE;
+    const THREAD_DENY: u32 = 0x001F_FFFF & !SYNCHRONIZE;
+    const DRIVE_REMOTE: u32 = 4;
+    const SE_DACL_AUTO_INHERITED: u16 = 0x0400;
+    const SE_DACL_PROTECTED: u16 = 0x1000;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+
+    /// Inheritance flags of an ACE (`ACE_HEADER::AceFlags` and
+    /// `EXPLICIT_ACCESS_W::grfInheritance` share the low bits).
+    const OBJECT_INHERIT: u32 = 0x1;
+    const CONTAINER_INHERIT: u32 = 0x2;
+    const INHERIT_ONLY: u32 = 0x8;
+    const NO_INHERITANCE: u32 = 0;
+    const INHERITED: u8 = 0x10;
 
     /// `OWNER RIGHTS` (S-1-3-4): an ACE for it replaces the rights the
     /// owner of an object holds implicitly (`READ_CONTROL`, `WRITE_DAC`).
-    const OWNER_RIGHTS_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 3, 4, 0, 0, 0];
+    static OWNER_RIGHTS_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 3, 4, 0, 0, 0];
     /// `RESTRICTED` (S-1-5-12), which system objects grant restricted
     /// tokens.
-    const RESTRICTED_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 12, 0, 0, 0];
+    static RESTRICTED_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 12, 0, 0, 0];
+    /// `LocalSystem` (S-1-5-18).
+    static SYSTEM_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
 
-    /// What a hidden directory denies the sandbox on itself: everything but
-    /// reading its attributes and passing through it, so a carve-out below
-    /// it stays reachable by its path.
-    const HIDDEN_DIR_SELF_DENY: u32 =
+    /// What a hidden directory, and every directory below it, denies the
+    /// sandbox on itself: everything but reading its attributes and passing
+    /// through it, so a carve-out below it stays reachable by its path.
+    const HIDDEN_DIR_DENY: u32 =
         FILE_ALL_ACCESS & !(FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE);
-    /// What every hidden path denies the sandbox below it, and a hidden file
-    /// on itself.
-    const HIDDEN_DENY: u32 = FILE_ALL_ACCESS;
+    /// What every file in a hidden directory, and a hidden file, denies the
+    /// sandbox.
+    const HIDDEN_FILE_DENY: u32 = FILE_ALL_ACCESS;
     /// The owner's rights, held through an `OWNER RIGHTS` ACE instead of
     /// implicitly, so the sandbox deny before it applies to them.
     const OWNER_RIGHTS_ALLOW: u32 = READ_CONTROL | WRITE_DAC;
-    /// What a read-write carve-out allows its launch: everything but
-    /// changing its permissions or owner.
-    const READ_WRITE_ALLOW: u32 = FILE_ALL_ACCESS & !(WRITE_DAC | WRITE_OWNER);
+    /// What a read-write carve-out allows its launch: everything but taking
+    /// ownership.
+    const READ_WRITE_ALLOW: u32 = FILE_ALL_ACCESS & !WRITE_OWNER;
     /// What a read-only carve-out allows its launch.
     const READ_ONLY_ALLOW: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
-    /// What a directory between a hidden path and a carve-out allows the
-    /// carve-out's launch: its attributes and passing through.
-    const PASSAGE_ALLOW: u32 = FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE;
+    /// What a directory above a hidden path denies the sandbox: deleting or
+    /// renaming itself, deleting or renaming a child through it, and
+    /// changing its permissions or owner (which would undo the rest).
+    const GUARD_DENY: u32 = DELETE | FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER;
+    /// What the parent of a missing hidden entry also denies the sandbox:
+    /// creating the entry first.
+    const GUARD_CREATE_DENY: u32 = FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
 
     const FILE_MAPPING: GENERIC_MAPPING = GENERIC_MAPPING {
         GenericRead: FILE_GENERIC_READ,
@@ -247,6 +313,11 @@ mod windows_impl {
         (WRITE_OWNER, "take ownership"),
     ];
 
+    /// The name of the mutex that serializes preparations on this machine:
+    /// each one reads, changes and writes permissions, and two at once could
+    /// lose each other's entries.
+    const PREPARE_MUTEX: &str = "Local\\AgentHarbor.WindowsStateHiding";
+
     /// The hiding of one launch, ready: the restricted token its workload
     /// runs with. The access-control entries it relies on stay in place
     /// after the launch (see the module documentation).
@@ -258,6 +329,9 @@ mod windows_impl {
         /// entry was already in place, as on any launch after the first
         /// with the same plan).
         pub changed_paths: usize,
+        /// Other programs' stores the preparation could not hide, with why
+        /// (warned about; the launch goes ahead).
+        pub unenforced_third_party: Vec<(PathBuf, String)>,
     }
 
     impl PreparedHiding {
@@ -275,32 +349,47 @@ mod windows_impl {
         inheritance: u32,
     }
 
+    /// The marker of a directory whose inheritable entries reached
+    /// everything below it: a deny for a SID nobody holds, added without
+    /// propagation only after a propagation succeeded. A directory without
+    /// it is propagated again, so an interrupted first launch is finished by
+    /// the next one.
+    fn propagated_marker() -> Vec<u8> {
+        derived_sid("propagated-v1")
+    }
+
     /// Put `plan` in place, build the restricted token, and check the plan
     /// against it.
     ///
     /// # Errors
     ///
-    /// Any failure to create a state root, to change a path's permissions,
-    /// to build the token, or a check that finds the plan unenforced: the
-    /// launch must not start.
+    /// Any failure to create a state root or one of Agent Harbor's own
+    /// entry directories, to change the permissions of one of Agent Harbor's
+    /// paths or of a guarded parent, a hidden path on a network volume, a
+    /// failure to build the token, or a check that finds the plan
+    /// unenforced: the launch must not start. A failure on another program's
+    /// store is recorded in [`PreparedHiding::unenforced_third_party`] and
+    /// warned about instead.
     pub fn prepare(plan: &WindowsHidePlan) -> Result<PreparedHiding, HidingError> {
+        let _serial = PrepareLock::acquire()?;
         let hidden = hidden_sid();
         let started = std::time::Instant::now();
         let mut changed_paths = 0usize;
-        for root in &plan.hidden_roots {
-            if std::fs::symlink_metadata(root).is_err() {
-                std::fs::create_dir_all(root).map_err(|error| HidingError::Os {
-                    call: "create_dir_all",
-                    path: root.display().to_string(),
-                    error,
-                })?;
-            }
+        let mut unenforced_third_party: Vec<(PathBuf, String)> = Vec::new();
+
+        if let Err(e) = protect_current_process() {
+            tracing::warn!(
+                target: "ah::sandbox::windows",
+                error = %e,
+                "Windows sandbox: could not protect the launcher's process from the workload"
+            );
         }
-        for grant in &plan.read_write {
-            if std::fs::symlink_metadata(grant).is_err() {
-                std::fs::create_dir_all(grant).map_err(|error| HidingError::Os {
+
+        for dir in plan.hidden_roots.iter().chain(&plan.dirs_to_create).chain(&plan.read_write) {
+            if std::fs::symlink_metadata(dir).is_err() {
+                std::fs::create_dir_all(dir).map_err(|error| HidingError::Os {
                     call: "create_dir_all",
-                    path: grant.display().to_string(),
+                    path: dir.display().to_string(),
                     error,
                 })?;
             }
@@ -311,99 +400,118 @@ mod windows_impl {
         let mut hidden_paths: Vec<&PathBuf> = plan.hidden.iter().collect();
         hidden_paths.sort_by_key(|p| p.components().count());
         for path in hidden_paths {
-            let Ok(meta) = std::fs::symlink_metadata(path) else {
-                continue; // an entry that does not exist yet
-            };
-            let aces: Vec<Ace<'_>> = if meta.is_dir() {
-                vec![
-                    Ace {
-                        allow: false,
-                        sid: &hidden,
-                        mask: HIDDEN_DIR_SELF_DENY,
-                        inheritance: NO_INHERITANCE,
-                    },
-                    Ace {
-                        allow: false,
-                        sid: &hidden,
-                        mask: HIDDEN_DENY,
-                        inheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT | INHERIT_ONLY,
-                    },
-                    Ace {
-                        allow: true,
-                        sid: &OWNER_RIGHTS_SID,
-                        mask: OWNER_RIGHTS_ALLOW,
-                        inheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-                    },
-                ]
+            if std::fs::symlink_metadata(path).is_err() {
+                continue; // an entry that does not exist (its parent is guarded)
+            }
+            let result = check_local(path).and_then(|()| hide_path(path, &hidden));
+            match result {
+                Ok(changed) => changed_paths += usize::from(changed),
+                Err(e) if plan.is_third_party(path) => {
+                    tracing::warn!(
+                        target: "ah::sandbox::windows",
+                        path = %path.display(),
+                        error = %e,
+                        "Windows sandbox: could not hide another program's store from the workload"
+                    );
+                    unenforced_third_party.push((path.clone(), e.to_string()));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        for dir in &plan.guarded_ancestors {
+            if std::fs::metadata(dir).is_err() {
+                continue;
+            }
+            let parent_of_missing = plan.hidden.iter().any(|h| {
+                !plan.is_third_party(h)
+                    && std::fs::symlink_metadata(h).is_err()
+                    && h.parent().is_some_and(|p| same_path(p, dir))
+            });
+            let mask = if parent_of_missing {
+                GUARD_DENY | GUARD_CREATE_DENY
             } else {
-                vec![
-                    Ace {
-                        allow: false,
-                        sid: &hidden,
-                        mask: HIDDEN_DENY,
-                        inheritance: NO_INHERITANCE,
-                    },
-                    Ace {
-                        allow: true,
-                        sid: &OWNER_RIGHTS_SID,
-                        mask: OWNER_RIGHTS_ALLOW,
-                        inheritance: NO_INHERITANCE,
-                    },
-                ]
+                GUARD_DENY
             };
-            changed_paths += usize::from(ensure_aces(path, &aces)?);
+            let aces = [
+                Ace {
+                    allow: false,
+                    sid: &hidden,
+                    mask,
+                    inheritance: NO_INHERITANCE,
+                },
+                Ace {
+                    allow: true,
+                    sid: &OWNER_RIGHTS_SID,
+                    mask: OWNER_RIGHTS_ALLOW,
+                    inheritance: NO_INHERITANCE,
+                },
+            ];
+            let immediate_parent = plan
+                .hidden
+                .iter()
+                .any(|h| !plan.is_third_party(h) && h.parent().is_some_and(|p| same_path(p, dir)));
+            match ensure_aces_here(dir, &aces) {
+                Ok(changed) => changed_paths += usize::from(changed),
+                // The parent of one of Agent Harbor's paths must be guarded;
+                // a directory further up is guarded where the user may.
+                Err(e) if immediate_parent => return Err(e),
+                Err(e) => tracing::warn!(
+                    target: "ah::sandbox::windows",
+                    path = %dir.display(),
+                    error = %e,
+                    "Windows sandbox: could not guard a directory above a hidden path"
+                ),
+            }
         }
 
         let mut carve_sids: Vec<Vec<u8>> = Vec::new();
         for (path, read_write) in plan.carve_outs() {
             let sid = carve_out_sid(path, read_write);
-            let Ok(meta) = std::fs::symlink_metadata(path) else {
-                continue; // a configuration file that does not exist
-            };
-            let (mask, inheritance) = match (read_write, meta.is_dir()) {
-                (true, true) => (READ_WRITE_ALLOW, SUB_CONTAINERS_AND_OBJECTS_INHERIT),
-                (true, false) => (READ_WRITE_ALLOW, NO_INHERITANCE),
-                (false, true) => (READ_ONLY_ALLOW, SUB_CONTAINERS_AND_OBJECTS_INHERIT),
-                (false, false) => (READ_ONLY_ALLOW, NO_INHERITANCE),
-            };
-            changed_paths += usize::from(ensure_aces(
-                path,
-                &[Ace {
-                    allow: true,
-                    sid: &sid,
-                    mask,
-                    inheritance,
-                }],
-            )?);
-            for (dir, to) in &plan.passages {
-                if same_path(to, path) && std::fs::symlink_metadata(dir).is_ok() {
-                    changed_paths += usize::from(ensure_aces(
-                        dir,
-                        &[Ace {
-                            allow: true,
-                            sid: &sid,
-                            mask: PASSAGE_ALLOW,
-                            inheritance: NO_INHERITANCE,
-                        }],
-                    )?);
+            if let Ok(meta) = std::fs::metadata(path) {
+                let mask = if read_write {
+                    READ_WRITE_ALLOW
+                } else {
+                    READ_ONLY_ALLOW
+                };
+                if meta.is_dir() {
+                    let aces = [Ace {
+                        allow: true,
+                        sid: &sid,
+                        mask,
+                        inheritance: OBJECT_INHERIT | CONTAINER_INHERIT,
+                    }];
+                    changed_paths += usize::from(ensure_aces_propagated(path, &aces)?);
+                } else {
+                    let aces = [Ace {
+                        allow: true,
+                        sid: &sid,
+                        mask,
+                        inheritance: NO_INHERITANCE,
+                    }];
+                    changed_paths += usize::from(ensure_aces_here(path, &aces)?);
                 }
             }
             carve_sids.push(sid);
         }
 
-        let token = restricted_token(&hidden, &carve_sids)?;
+        let session = session_sid();
+        let token = restricted_token(&hidden, &session, &carve_sids)?;
         let prepared = PreparedHiding {
             token,
             plan: plan.clone(),
             changed_paths,
+            unenforced_third_party,
         };
-        verify(&prepared)?;
+        verify(&prepared, &hidden)?;
         tracing::info!(
             target: "ah::sandbox::windows",
             hidden = plan.hidden.len(),
             hidden_roots = plan.hidden_roots.len(),
             carve_outs = plan.read_only.len() + plan.read_write.len(),
-            changed_paths,
+            guarded = plan.guarded_ancestors.len(),
+            changed_paths = prepared.changed_paths,
+            unenforced_third_party = prepared.unenforced_third_party.len(),
             elapsed_ms = started.elapsed().as_millis() as u64,
             sandbox_sid = %sid_string(&hidden),
             "Windows sandbox: Agent Harbor state hidden from the workload"
@@ -411,39 +519,156 @@ mod windows_impl {
         Ok(prepared)
     }
 
-    /// Check `prepared`'s plan against its token: every existing hidden path,
-    /// and every existing direct child of a hidden root, denies the token
-    /// each of [`DENIED_RIGHTS`] (a carve-out and the directories leading to
-    /// one excepted); each read-write carve-out grants reading and writing,
-    /// each read-only one reading and not writing.
-    fn verify(prepared: &PreparedHiding) -> Result<(), HidingError> {
+    /// Hide `path`: on a directory (a junction or link to one included, whose
+    /// target the entries land on), a deny of everything but attributes and
+    /// traversal on itself and on every directory below it, a deny of
+    /// everything on every file below it, and the `OWNER RIGHTS` entry, all
+    /// carried to what exists below it; on a file, a deny of everything and
+    /// the `OWNER RIGHTS` entry. Returns whether anything changed.
+    fn hide_path(path: &Path, hidden: &[u8]) -> Result<bool, HidingError> {
+        let is_dir = std::fs::metadata(path)
+            .map_err(|error| HidingError::Os {
+                call: "metadata",
+                path: path.display().to_string(),
+                error,
+            })?
+            .is_dir();
+        if is_dir {
+            let aces = [
+                Ace {
+                    allow: false,
+                    sid: hidden,
+                    mask: HIDDEN_DIR_DENY,
+                    inheritance: NO_INHERITANCE,
+                },
+                Ace {
+                    allow: false,
+                    sid: hidden,
+                    mask: HIDDEN_DIR_DENY,
+                    inheritance: CONTAINER_INHERIT | INHERIT_ONLY,
+                },
+                Ace {
+                    allow: false,
+                    sid: hidden,
+                    mask: HIDDEN_FILE_DENY,
+                    inheritance: OBJECT_INHERIT | INHERIT_ONLY,
+                },
+                Ace {
+                    allow: true,
+                    sid: &OWNER_RIGHTS_SID,
+                    mask: OWNER_RIGHTS_ALLOW,
+                    inheritance: OBJECT_INHERIT | CONTAINER_INHERIT,
+                },
+            ];
+            ensure_aces_propagated(path, &aces)
+        } else {
+            let aces = [
+                Ace {
+                    allow: false,
+                    sid: hidden,
+                    mask: HIDDEN_FILE_DENY,
+                    inheritance: NO_INHERITANCE,
+                },
+                Ace {
+                    allow: true,
+                    sid: &OWNER_RIGHTS_SID,
+                    mask: OWNER_RIGHTS_ALLOW,
+                    inheritance: NO_INHERITANCE,
+                },
+            ];
+            ensure_aces_here(path, &aces)
+        }
+    }
+
+    /// Refuse `path` when it lies on a network volume: the file server checks
+    /// access with the user's network identity, never with the sandbox's
+    /// restricted token, so a deny for the sandbox SID would not apply there
+    /// while the local check reported it in place.
+    fn check_local(path: &Path) -> Result<(), HidingError> {
+        let text = path.to_string_lossy();
+        if text.starts_with(r"\\") && !text.starts_with(r"\\?\") && !text.starts_with(r"\\.\") {
+            return Err(HidingError::RemoteVolume {
+                path: path.display().to_string(),
+            });
+        }
+        let name = wide(path);
+        let mut volume = vec![0u16; 1024];
+        // SAFETY: `name` is NUL-terminated; `volume` holds its stated length.
+        let ok =
+            unsafe { GetVolumePathNameW(name.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) };
+        if ok == 0 {
+            return Err(HidingError::Os {
+                call: "GetVolumePathNameW",
+                path: path.display().to_string(),
+                error: std::io::Error::last_os_error(),
+            });
+        }
+        let volume_text =
+            String::from_utf16_lossy(&volume[..volume.iter().position(|&c| c == 0).unwrap_or(0)]);
+        // SAFETY: `volume` is the NUL-terminated volume path just returned.
+        let kind = unsafe { GetDriveTypeW(volume.as_ptr()) };
+        if kind == DRIVE_REMOTE
+            || (volume_text.starts_with(r"\\") && !volume_text.starts_with(r"\\?\"))
+        {
+            return Err(HidingError::RemoteVolume {
+                path: path.display().to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Check `prepared`'s plan against its token: every existing hidden path
+    /// of Agent Harbor's, and every existing direct child of such a hidden
+    /// directory, denies the token each of [`DENIED_RIGHTS`] (a carve-out and
+    /// what is inside one excepted); a child found reachable (a file moved in
+    /// with permissions of its own) is hidden on the spot and checked again.
+    /// Every guarded directory denies deleting a child through it. Each
+    /// read-write carve-out grants reading and writing, each read-only one
+    /// reading and not writing.
+    fn verify(prepared: &PreparedHiding, hidden: &[u8]) -> Result<(), HidingError> {
         let plan = &prepared.plan;
         let impersonation = impersonation_token(prepared.primary_token())?;
-        // A carve-out and what is inside it are reachable by design; every
-        // other path, the hidden roots and the passages included, must deny
-        // each right (a passage allows only attributes and traversal).
         let in_carve_out = |path: &Path| {
             plan.carve_outs().any(|(c, _)| same_path(c, path) || strictly_inside(path, c))
         };
+        let skipped = |path: &Path| {
+            prepared
+                .unenforced_third_party
+                .iter()
+                .any(|(p, _)| same_path(p, path) || strictly_inside(path, p))
+        };
 
-        let mut to_check: Vec<PathBuf> = plan.hidden.clone();
-        for root in &plan.hidden_roots {
-            if let Ok(children) = std::fs::read_dir(root) {
-                to_check.extend(children.flatten().map(|c| c.path()));
-            }
-        }
-        for path in &to_check {
-            if std::fs::symlink_metadata(path).is_err() || in_carve_out(path) {
+        for path in &plan.hidden {
+            if std::fs::symlink_metadata(path).is_err() || in_carve_out(path) || skipped(path) {
                 continue;
             }
-            for (right, name) in DENIED_RIGHTS {
-                if access_granted(&impersonation, path, *right)? {
-                    return Err(HidingError::Unenforced {
-                        path: path.display().to_string(),
-                        right: name,
-                        verdict: "still has",
-                    });
-                }
+            let result = check_hidden_dir(&impersonation, plan, path, hidden, &in_carve_out);
+            match result {
+                Ok(()) => {}
+                // Another program's store: warned about, the launch goes on.
+                Err(e) if plan.is_third_party(path) => tracing::warn!(
+                    target: "ah::sandbox::windows",
+                    path = %path.display(),
+                    error = %e,
+                    "Windows sandbox: another program's store is not fully hidden from the workload"
+                ),
+                Err(e) => return Err(e),
+            }
+        }
+        for dir in &plan.guarded_ancestors {
+            let required = plan
+                .hidden
+                .iter()
+                .any(|h| !plan.is_third_party(h) && h.parent().is_some_and(|p| same_path(p, dir)));
+            if required
+                && std::fs::metadata(dir).is_ok()
+                && access_granted(&impersonation, dir, FILE_DELETE_CHILD)?
+            {
+                return Err(HidingError::Unenforced {
+                    path: dir.display().to_string(),
+                    right: "delete a child",
+                    verdict: "still has",
+                });
             }
         }
         for (path, read_write) in plan.carve_outs() {
@@ -467,6 +692,156 @@ mod windows_impl {
             }
         }
         Ok(())
+    }
+
+    /// Check that `path` and, for a directory, each direct child (outside the
+    /// carve-outs) denies `token` every right; hide a reachable child on the
+    /// spot (a file moved in with permissions of its own) and check again.
+    fn check_hidden_dir(
+        token: &OwnedHandle,
+        plan: &WindowsHidePlan,
+        path: &Path,
+        hidden: &[u8],
+        in_carve_out: &dyn Fn(&Path) -> bool,
+    ) -> Result<(), HidingError> {
+        check_denied(token, path)?;
+        if !std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+            return Ok(());
+        }
+        let Ok(children) = std::fs::read_dir(path) else {
+            return Ok(());
+        };
+        for child in children.flatten().map(|c| c.path()) {
+            if in_carve_out(&child) || plan.carve_outs().any(|(c, _)| strictly_inside(c, &child)) {
+                continue;
+            }
+            if check_denied(token, &child).is_err() {
+                hide_path(&child, hidden)?;
+                check_denied(token, &child)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `Ok` when `token` has none of [`DENIED_RIGHTS`] on `path`.
+    fn check_denied(token: &OwnedHandle, path: &Path) -> Result<(), HidingError> {
+        for (right, name) in DENIED_RIGHTS {
+            if access_granted(token, path, *right)? {
+                return Err(HidingError::Unenforced {
+                    path: path.display().to_string(),
+                    right: name,
+                    verdict: "still has",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep sandboxed workloads out of this process: deny the sandbox SID
+    /// every access but waiting to this process object and to each of its
+    /// threads now running. Agent Harbor's own unsandboxed processes call it
+    /// (the launcher before it starts a workload, the daemon at start-up), so
+    /// a workload, which runs as the same user, cannot read their memory or
+    /// take over a thread. Threads the process creates later keep the
+    /// default permissions (the residual the spec names).
+    ///
+    /// # Errors
+    ///
+    /// When the process's own permissions cannot be read or changed; each
+    /// thread is best effort.
+    pub fn protect_current_process() -> Result<(), HidingError> {
+        let hidden = hidden_sid();
+        let deny_process = [Ace {
+            allow: false,
+            sid: &hidden,
+            mask: PROCESS_DENY,
+            inheritance: NO_INHERITANCE,
+        }];
+        // SAFETY: the pseudo-handle of this process is always valid.
+        ensure_object_aces(
+            unsafe { GetCurrentProcess() },
+            "this process",
+            &deny_process,
+        )?;
+
+        // SAFETY: a snapshot of every thread; closed below.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Ok(());
+        }
+        let snapshot = OwnedHandle::new(snapshot);
+        // SAFETY: no preconditions.
+        let me = unsafe { GetCurrentProcessId() };
+        let deny_thread = [Ace {
+            allow: false,
+            sid: &hidden,
+            mask: THREAD_DENY,
+            inheritance: NO_INHERITANCE,
+        }];
+        let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        // SAFETY: `entry.dwSize` is set as the API requires.
+        let mut more = unsafe { Thread32First(snapshot.raw(), &mut entry) } != 0;
+        while more {
+            if entry.th32OwnerProcessID == me {
+                // SAFETY: opening a thread of this process by id.
+                let thread = unsafe { OpenThread(READ_CONTROL | WRITE_DAC, 0, entry.th32ThreadID) };
+                if !thread.is_null() {
+                    let thread = OwnedHandle::new(thread);
+                    let _ =
+                        ensure_object_aces(thread.raw(), "a thread of this process", &deny_thread);
+                }
+            }
+            // SAFETY: as above.
+            more = unsafe { Thread32Next(snapshot.raw(), &mut entry) } != 0;
+        }
+        Ok(())
+    }
+
+    /// The machine-wide lock of [`prepare`], released on drop.
+    struct PrepareLock(OwnedHandle);
+
+    impl PrepareLock {
+        fn acquire() -> Result<Self, HidingError> {
+            let name: Vec<u16> = PREPARE_MUTEX.encode_utf16().chain(std::iter::once(0)).collect();
+            // SAFETY: `name` is NUL-terminated; the handle is closed on drop.
+            let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+            if handle.is_null() {
+                return Err(HidingError::Os {
+                    call: "CreateMutexW",
+                    path: PREPARE_MUTEX.to_string(),
+                    error: std::io::Error::last_os_error(),
+                });
+            }
+            let handle = OwnedHandle::new(handle);
+            // SAFETY: a mutex handle this function owns. An abandoned mutex
+            // (WAIT_ABANDONED) is owned as well: its previous holder exited,
+            // and every entry is checked again by this preparation.
+            unsafe { WaitForSingleObject(handle.raw(), INFINITE) };
+            Ok(Self(handle))
+        }
+    }
+
+    impl Drop for PrepareLock {
+        fn drop(&mut self) {
+            // SAFETY: this thread owns the mutex (acquired above).
+            unsafe { ReleaseMutex(self.0.raw()) };
+        }
+    }
+
+    /// A fresh session SID for one launch: a derived SID no other launch
+    /// holds, which the workload's default DACL lets in before it keeps
+    /// every other sandbox out.
+    fn session_sid() -> Vec<u8> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        // SAFETY: no preconditions.
+        let pid = unsafe { GetCurrentProcessId() };
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        derived_sid(&format!("session:{pid}:{now}:{n}"))
     }
 
     fn wide(path: &Path) -> Vec<u16> {
@@ -531,7 +906,7 @@ mod windows_impl {
             AclBytesInUse: 0,
             AclBytesFree: 0,
         };
-        // SAFETY: `dacl` is a valid ACL from `GetNamedSecurityInfoW`.
+        // SAFETY: `dacl` is a valid ACL from a security call.
         let ok = unsafe {
             GetAclInformation(
                 dacl,
@@ -548,18 +923,17 @@ mod windows_impl {
         } else {
             ACCESS_DENIED_ACE_TYPE
         };
-        let flag_bits = (SUB_CONTAINERS_AND_OBJECTS_INHERIT | INHERIT_ONLY) as u8;
+        let flag_bits = (OBJECT_INHERIT | CONTAINER_INHERIT | INHERIT_ONLY) as u8;
         for index in 0..info.AceCount {
             let mut raw: *mut c_void = std::ptr::null_mut();
             // SAFETY: `index` is below the ACL's ACE count.
             if unsafe { GetAce(dacl, index, &mut raw) } == 0 || raw.is_null() {
                 continue;
             }
-            // SAFETY: every ACE starts with an `ACE_HEADER`; allowed and
-            // denied ACEs share `ACCESS_ALLOWED_ACE`'s layout.
+            // SAFETY: every ACE starts with an `ACE_HEADER`.
             let header = unsafe { &*(raw as *const ACE_HEADER) };
             if header.AceType != want_type
-                || header.AceFlags & INHERITED_ACE as u8 != 0
+                || header.AceFlags & INHERITED != 0
                 || header.AceFlags & flag_bits != ace.inheritance as u8
             {
                 continue;
@@ -583,15 +957,13 @@ mod windows_impl {
         false
     }
 
-    /// Add to `path`'s DACL each of `aces` it does not hold yet, letting
-    /// Windows carry inheritable ones to what is below it. Returns whether
-    /// the DACL changed.
-    fn ensure_aces(path: &Path, aces: &[Ace<'_>]) -> Result<bool, HidingError> {
-        let (_sd, dacl) = security_of(path, DACL_SECURITY_INFORMATION)?;
-        let missing: Vec<&Ace<'_>> = aces.iter().filter(|a| !has_explicit_ace(dacl, a)).collect();
-        if missing.is_empty() {
-            return Ok(false);
-        }
+    /// `dacl` with each of `missing` added (canonical order), as a
+    /// `LocalAlloc`ed ACL.
+    fn merged_acl(
+        path: &str,
+        dacl: *const ACL,
+        missing: &[&Ace<'_>],
+    ) -> Result<LocalBox, HidingError> {
         let entries: Vec<EXPLICIT_ACCESS_W> = missing
             .iter()
             .map(|ace| EXPLICIT_ACCESS_W {
@@ -613,11 +985,38 @@ mod windows_impl {
         let rc =
             unsafe { SetEntriesInAclW(entries.len() as u32, entries.as_ptr(), dacl, &mut new_acl) };
         if rc != ERROR_SUCCESS {
-            return Err(os_error("SetEntriesInAclW", path, rc));
+            return Err(HidingError::Os {
+                call: "SetEntriesInAclW",
+                path: path.to_string(),
+                error: std::io::Error::from_raw_os_error(rc as i32),
+            });
         }
-        let _new = LocalBox(new_acl.cast());
+        Ok(LocalBox(new_acl.cast()))
+    }
+
+    /// Add to `path`'s DACL each of `aces` (inheritable ones among them) it
+    /// does not hold yet, and carry them to everything below `path`. A
+    /// directory whose entries are all there but whose last propagation never
+    /// finished (no [`propagated_marker`]) is propagated again. Returns
+    /// whether anything changed.
+    fn ensure_aces_propagated(path: &Path, aces: &[Ace<'_>]) -> Result<bool, HidingError> {
+        let marker = propagated_marker();
+        let marker_ace = Ace {
+            allow: false,
+            sid: &marker,
+            mask: FILE_READ_DATA,
+            inheritance: NO_INHERITANCE,
+        };
+        let (_sd, dacl) = security_of(path, DACL_SECURITY_INFORMATION)?;
+        let missing: Vec<&Ace<'_>> = aces.iter().filter(|a| !has_explicit_ace(dacl, a)).collect();
+        if missing.is_empty() && has_explicit_ace(dacl, &marker_ace) {
+            return Ok(false);
+        }
+        let new_acl = merged_acl(&path.display().to_string(), dacl, &missing)?;
         let name = wide(path);
-        // SAFETY: `name` is NUL-terminated and `new_acl` a valid ACL.
+        // SAFETY: `name` is NUL-terminated and the ACL valid. Windows carries
+        // the inheritable entries to every existing child (and records
+        // nothing if it stops part way, which the marker below detects).
         let rc = unsafe {
             SetNamedSecurityInfoW(
                 name.as_ptr(),
@@ -625,14 +1024,116 @@ mod windows_impl {
                 DACL_SECURITY_INFORMATION,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                new_acl,
+                new_acl.0 as *const ACL,
                 std::ptr::null(),
             )
         };
         if rc != ERROR_SUCCESS {
             return Err(os_error("SetNamedSecurityInfoW", path, rc));
         }
+        ensure_aces_here(path, &[marker_ace])?;
         Ok(true)
+    }
+
+    /// Add to `path`'s own DACL each of `aces` (none inheritable) it does
+    /// not hold yet, without touching anything below it (`SetFileSecurityW`
+    /// does not propagate). Returns whether anything changed.
+    fn ensure_aces_here(path: &Path, aces: &[Ace<'_>]) -> Result<bool, HidingError> {
+        let (sd, dacl) = security_of(path, DACL_SECURITY_INFORMATION)?;
+        let missing: Vec<&Ace<'_>> = aces.iter().filter(|a| !has_explicit_ace(dacl, a)).collect();
+        if missing.is_empty() {
+            return Ok(false);
+        }
+        let new_acl = merged_acl(&path.display().to_string(), dacl, &missing)?;
+        let mut control: u16 = 0;
+        let mut revision: u32 = 0;
+        // SAFETY: `sd` is the descriptor `security_of` returned.
+        unsafe { GetSecurityDescriptorControl(sd.0, &mut control, &mut revision) };
+        let mut absolute: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
+        let absolute_ptr = (&mut absolute as *mut SECURITY_DESCRIPTOR).cast::<c_void>();
+        // SAFETY: `absolute` is a zeroed descriptor of the right size; the
+        // ACL outlives the call below.
+        let ok = unsafe {
+            InitializeSecurityDescriptor(absolute_ptr, 1) != 0
+                && SetSecurityDescriptorDacl(absolute_ptr, 1, new_acl.0 as *const ACL, 0) != 0
+                && SetSecurityDescriptorControl(
+                    absolute_ptr,
+                    SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED,
+                    control & (SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED),
+                ) != 0
+        };
+        if !ok {
+            return Err(HidingError::Os {
+                call: "InitializeSecurityDescriptor",
+                path: path.display().to_string(),
+                error: std::io::Error::last_os_error(),
+            });
+        }
+        let name = wide(path);
+        // SAFETY: `name` is NUL-terminated and `absolute` a valid descriptor.
+        if unsafe { SetFileSecurityW(name.as_ptr(), DACL_SECURITY_INFORMATION, absolute_ptr) } == 0
+        {
+            return Err(HidingError::Os {
+                call: "SetFileSecurityW",
+                path: path.display().to_string(),
+                error: std::io::Error::last_os_error(),
+            });
+        }
+        Ok(true)
+    }
+
+    /// Add `aces` to the DACL of the kernel object `handle` (a process or a
+    /// thread) when missing.
+    fn ensure_object_aces(handle: HANDLE, what: &str, aces: &[Ace<'_>]) -> Result<(), HidingError> {
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: `handle` is valid with READ_CONTROL; the descriptor is
+        // freed by `LocalBox`.
+        let rc = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        let _sd = LocalBox(sd);
+        if rc != ERROR_SUCCESS {
+            return Err(HidingError::Os {
+                call: "GetSecurityInfo",
+                path: what.to_string(),
+                error: std::io::Error::from_raw_os_error(rc as i32),
+            });
+        }
+        let missing: Vec<&Ace<'_>> = aces.iter().filter(|a| !has_explicit_ace(dacl, a)).collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let new_acl = merged_acl(what, dacl, &missing)?;
+        // SAFETY: `handle` is valid with WRITE_DAC; the ACL is valid.
+        let rc = unsafe {
+            SetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                new_acl.0 as *const ACL,
+                std::ptr::null(),
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return Err(HidingError::Os {
+                call: "SetSecurityInfo",
+                path: what.to_string(),
+                error: std::io::Error::from_raw_os_error(rc as i32),
+            });
+        }
+        Ok(())
     }
 
     /// The token information of class `class`, in a buffer aligned for it.
@@ -661,12 +1162,19 @@ mod windows_impl {
         Ok(buffer)
     }
 
-    /// The restricted primary token of the workload: the launcher's token,
-    /// restricted to its user, its enabled groups, `RESTRICTED`, the sandbox
-    /// SID `hidden` and the carve-out SIDs `carve_sids`. Privileges and
-    /// groups are kept as they are, so the workload can do what the user can
-    /// except reach what the plan denies the sandbox SID.
-    fn restricted_token(hidden: &[u8], carve_sids: &[Vec<u8>]) -> Result<OwnedHandle, HidingError> {
+    /// The restricted primary token of the workload: the launcher's token
+    /// without its privileges (`DISABLE_MAX_PRIVILEGE` keeps only the
+    /// bypass-traverse privilege), restricted to its user, its enabled
+    /// groups, `RESTRICTED`, the sandbox SID `hidden`, the launch's
+    /// `session` SID and the carve-out SIDs `carve_sids`; with a default
+    /// DACL that lets the session in, keeps every other sandbox out, and
+    /// lets the user and SYSTEM in, for the processes and objects the
+    /// workload creates.
+    fn restricted_token(
+        hidden: &[u8],
+        session: &[u8],
+        carve_sids: &[Vec<u8>],
+    ) -> Result<OwnedHandle, HidingError> {
         let mut process_token: HANDLE = std::ptr::null_mut();
         // SAFETY: the pseudo-handle of the current process; the out-pointer
         // is valid.
@@ -692,15 +1200,15 @@ mod windows_impl {
 
         let user = token_information(process_token.raw(), TokenUser)?;
         let groups = token_information(process_token.raw(), TokenGroups)?;
-        let mut restrict: Vec<SID_AND_ATTRIBUTES> = Vec::new();
-        // SAFETY: the buffers hold a `TOKEN_USER` and a `TOKEN_GROUPS` as
-        // returned by `GetTokenInformation`, alive until the token is made.
+        // SAFETY: the buffer holds a `TOKEN_USER` as returned above.
+        let user_sid: PSID = unsafe { (*(user.as_ptr() as *const TOKEN_USER)).User.Sid };
+        let mut restrict: Vec<SID_AND_ATTRIBUTES> = vec![SID_AND_ATTRIBUTES {
+            Sid: user_sid,
+            Attributes: 0,
+        }];
+        // SAFETY: the buffer holds a `TOKEN_GROUPS` as returned by
+        // `GetTokenInformation`, alive until the token is made.
         unsafe {
-            let user = &*(user.as_ptr() as *const TOKEN_USER);
-            restrict.push(SID_AND_ATTRIBUTES {
-                Sid: user.User.Sid,
-                Attributes: 0,
-            });
             let groups = &*(groups.as_ptr() as *const TOKEN_GROUPS);
             let list =
                 std::slice::from_raw_parts(groups.Groups.as_ptr(), groups.GroupCount as usize);
@@ -716,7 +1224,8 @@ mod windows_impl {
                 }
             }
         }
-        let mut extra: Vec<Vec<u8>> = vec![RESTRICTED_SID.to_vec(), hidden.to_vec()];
+        let mut extra: Vec<Vec<u8>> =
+            vec![RESTRICTED_SID.to_vec(), hidden.to_vec(), session.to_vec()];
         extra.extend(carve_sids.iter().cloned());
         for sid in &mut extra {
             restrict.push(SID_AND_ATTRIBUTES {
@@ -731,7 +1240,7 @@ mod windows_impl {
         let ok = unsafe {
             CreateRestrictedToken(
                 process_token.raw(),
-                0,
+                DISABLE_MAX_PRIVILEGE,
                 0,
                 std::ptr::null(),
                 0,
@@ -748,7 +1257,46 @@ mod windows_impl {
                 error: std::io::Error::last_os_error(),
             });
         }
-        Ok(OwnedHandle::new(restricted))
+        let restricted = OwnedHandle::new(restricted);
+
+        // The default DACL, in this order (non-canonical on purpose): the
+        // session first, so the workload reaches its own processes; then a
+        // deny of every sandbox, so no other session does; then the user
+        // and SYSTEM, as a default DACL has them.
+        let mut acl_buf = vec![0u32; 256];
+        let acl = acl_buf.as_mut_ptr().cast::<ACL>();
+        // SAFETY: `acl_buf` is 1 KiB, aligned for an ACL, and outlives the
+        // `SetTokenInformation` call; every SID is valid for its call.
+        let built = unsafe {
+            InitializeAcl(acl, (acl_buf.len() * 4) as u32, ACL_REVISION) != 0
+                && AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_ALL, session.as_ptr() as PSID)
+                    != 0
+                && AddAccessDeniedAce(acl, ACL_REVISION, GENERIC_ALL, hidden.as_ptr() as PSID) != 0
+                && AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_ALL, user_sid) != 0
+                && AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_ALL, SYSTEM_SID.as_ptr() as PSID)
+                    != 0
+        };
+        let default_dacl = TOKEN_DEFAULT_DACL { DefaultDacl: acl };
+        // SAFETY: `default_dacl` points at the ACL built above.
+        let set = built
+            && unsafe {
+                SetTokenInformation(
+                    restricted.raw(),
+                    TokenDefaultDacl,
+                    (&default_dacl as *const TOKEN_DEFAULT_DACL).cast(),
+                    std::mem::size_of::<TOKEN_DEFAULT_DACL>() as u32,
+                )
+            } != 0;
+        if !set {
+            return Err(HidingError::Os {
+                call: "SetTokenInformation(TokenDefaultDacl)",
+                path: "the sandbox token".to_string(),
+                error: std::io::Error::last_os_error(),
+            });
+        }
+        drop(user);
+        drop(groups);
+        Ok(restricted)
     }
 
     /// An impersonation copy of `primary`, for `AccessCheck`.

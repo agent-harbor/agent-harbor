@@ -38,6 +38,7 @@ fn plan_for(
         &lookup,
         WindowsHideLaunch {
             sensitive_paths: &sensitive,
+            third_party_stores: &[],
             read_write_grants: grants,
             workload_home,
         },
@@ -54,7 +55,7 @@ fn p(text: &str) -> PathBuf {
 }
 
 /// The state Agent Harbor keeps on Windows without naming it in the entry
-/// list (audit #699: voice captures, database backups, the LLM proxy's
+/// list (audit SEC-699: voice captures, database backups, the LLM proxy's
 /// device token, the hub and server keys, other sessions' secrets) is hidden
 /// because each state root is hidden whole.
 ///
@@ -123,8 +124,8 @@ fn the_configuration_file_in_a_hidden_root_is_read_only() {
 }
 
 /// A session reaches only its own secret directory: the launch's grant is a
-/// read-write carve-out, with a passage through `session-secrets\`, and no
-/// other session's directory is.
+/// read-write carve-out, and no other session's directory is. (The directory
+/// is `session-secrets\<id>` in a state root, where the launch hands one.)
 ///
 /// Falsified by making every grant a carve-out whether or not it lies in a
 /// hidden path, or by listing the whole `session-secrets\` directory: then
@@ -139,22 +140,6 @@ fn a_session_reaches_only_its_own_secret_directory() {
         &plan,
         r"C:\Users\u\AppData\Roaming\agent-harbor\session-secrets\other"
     ));
-    assert!(
-        plan.passages.iter().any(|(dir, to)| same_path(
-            dir,
-            Path::new(r"C:\Users\u\AppData\Roaming\agent-harbor\session-secrets")
-        ) && same_path(to, &own)),
-        "{plan:?}"
-    );
-    // The hidden root itself is not a passage: the launcher leaves its own
-    // attributes readable.
-    assert!(
-        !plan
-            .passages
-            .iter()
-            .any(|(dir, _)| same_path(dir, Path::new(r"C:\Users\u\AppData\Roaming\agent-harbor"))),
-        "{plan:?}"
-    );
 }
 
 /// An agent's managed home under `AH_HOME` is carried into the hidden root,
@@ -175,10 +160,6 @@ fn an_agent_home_under_ah_home_is_carried() {
     assert_eq!(plan.read_write, vec![agent_home.clone()]);
     assert!(
         plan.read_only.iter().any(|f| same_path(f, Path::new(r"E:\ah\config.toml"))),
-        "{plan:?}"
-    );
-    assert!(
-        plan.passages.iter().any(|(dir, _)| same_path(dir, Path::new(r"E:\ah\agents"))),
         "{plan:?}"
     );
 }
@@ -217,4 +198,108 @@ fn paths_compare_the_windows_way() {
         vec![p(r"C:\"), p(r"C:\a"), p(r"C:\a\b")]
     );
     assert!(whole_root_blocker(Path::new(r"C:\"), &[], None, None).is_some());
+}
+
+/// Every directory above a hidden path, up to the user's profile, is guarded
+/// against moving or deleting what is below it; nothing above the profile,
+/// and nothing already hidden, is.
+///
+/// Falsified by stopping at the parent: `AppData` and the profile then lack
+/// the guard, and renaming `Roaming` would move a hidden root away.
+#[test]
+fn the_directories_above_a_hidden_path_are_guarded_up_to_the_profile() {
+    let plan = plan_for(&windows_env(&[]), &[], None);
+    let guarded = |path: &str| plan.guarded_ancestors.iter().any(|g| same_path(g, Path::new(path)));
+    for dir in [
+        r"C:\Users\u\AppData\Roaming",
+        r"C:\Users\u\AppData\Local",
+        r"C:\Users\u\AppData",
+        r"C:\Users\u",
+        r"C:\Users\u\.config\agent-harbor\credentials",
+        r"C:\Users\u\.local\state",
+    ] {
+        assert!(guarded(dir), "{dir} is not guarded: {plan:?}");
+    }
+    assert!(!guarded(r"C:\Users"), "{plan:?}");
+    assert!(!guarded(r"C:\"), "{plan:?}");
+    // Below a hidden root nothing needs a guard of its own.
+    assert!(
+        !plan
+            .guarded_ancestors
+            .iter()
+            .any(|g| strictly_inside(g, Path::new(r"C:\Users\u\AppData\Roaming\agent-harbor"))),
+        "{plan:?}"
+    );
+    // A hidden path outside the profile guards only its parent.
+    let plan = plan_for(&windows_env(&[("AH_HOME", r"E:\data\ah")]), &[], None);
+    assert!(
+        plan.guarded_ancestors.iter().any(|g| same_path(g, Path::new(r"E:\data"))),
+        "{plan:?}"
+    );
+    assert!(
+        !plan.guarded_ancestors.iter().any(|g| same_path(g, Path::new(r"E:\"))),
+        "{plan:?}"
+    );
+}
+
+/// Agent Harbor's own entry directories outside the hidden roots are created
+/// before the hiding, so a workload cannot create one first; those inside a
+/// hidden root are not (the root covers them).
+#[test]
+fn own_entry_directories_outside_the_roots_are_created() {
+    let plan = plan_for(&windows_env(&[]), &[], None);
+    let creates = |path: &str| plan.dirs_to_create.iter().any(|d| same_path(d, Path::new(path)));
+    for dir in [
+        r"C:\Users\u\.config\agent-harbor\credentials\vault",
+        r"C:\Users\u\.config\agent-harbor\credentials\keys",
+        r"C:\Users\u\.config\agent-harbor\credentials\temp",
+        r"C:\Users\u\.config\agent-harbor\keys",
+    ] {
+        assert!(creates(dir), "{dir} is not created: {plan:?}");
+    }
+    assert!(
+        !plan
+            .dirs_to_create
+            .iter()
+            .any(|d| strictly_inside(d, Path::new(r"C:\Users\u\AppData\Roaming\agent-harbor"))),
+        "{plan:?}"
+    );
+}
+
+/// The other programs' stores are marked so the launcher can treat a
+/// permission it cannot change there as a warning.
+#[test]
+fn third_party_stores_are_marked() {
+    let env = windows_env(&[]);
+    let lookup = |key: &str| env.get(key).cloned();
+    let store = p(r"C:\Users\u\AppData\Roaming\Thunderbird");
+    let plan = windows_hide_plan(
+        &lookup,
+        WindowsHideLaunch {
+            sensitive_paths: std::slice::from_ref(&store),
+            third_party_stores: std::slice::from_ref(&store),
+            read_write_grants: &[],
+            workload_home: None,
+        },
+    );
+    assert!(plan.is_third_party(&store), "{plan:?}");
+    assert!(!plan.is_third_party(Path::new(r"C:\Users\u\AppData\Roaming\agent-harbor")));
+}
+
+#[test]
+fn verbatim_and_unc_paths_compare_the_windows_way() {
+    assert!(same_path(
+        Path::new(r"\\?\C:\Users\u"),
+        Path::new(r"c:\users\U\")
+    ));
+    assert!(same_path(
+        Path::new(r"\\?\UNC\server\share\d"),
+        Path::new(r"\\server\share\d")
+    ));
+    assert!(strictly_inside(
+        Path::new(r"\\?\C:\a\.\b"),
+        Path::new(r"C:\a")
+    ));
+    assert!(whole_root_blocker(Path::new(r"\\server\share"), &[], None, None).is_some());
+    assert!(whole_root_blocker(Path::new(r"\\server\share\ah"), &[], None, None).is_none());
 }

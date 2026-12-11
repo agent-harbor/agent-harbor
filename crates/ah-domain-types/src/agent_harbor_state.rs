@@ -482,7 +482,7 @@ fn push_unique(out: &mut Vec<PathBuf>, path: PathBuf) {
 
 /// The `agent-harbor` directories under the XDG state base on `platform`,
 /// resolved through `env`: where `ah` keeps per-user state by the XDG rule on
-/// **every** OS, not only on Linux (audit #652).
+/// **every** OS, not only on Linux (audit SEC-652).
 ///
 /// `ah_cli::llm_proxy_client::default_state_dir` keeps the remote LLM
 /// proxy's cache there on every OS (`llm-proxy/<server key>/`, with the
@@ -493,8 +493,8 @@ fn push_unique(out: &mut Vec<PathBuf>, path: PathBuf) {
 /// macOS, `ah system check-macos-install`'s report. On macOS and Windows
 /// none of that lies in the platform state roots
 /// (`~/Library/Application Support/agent-harbor`, `%LOCALAPPDATA%` and
-/// `%APPDATA%`), so a sandbox that hid only those let a workload with the
-/// network allowed read the token and send it away.
+/// `%APPDATA%`), so a sandbox must name these directories as well to keep
+/// the token out of a workload's reach.
 ///
 /// On every platform: `$XDG_STATE_HOME/agent-harbor` when that is absolute,
 /// **and** `<home>/.local/state/agent-harbor` for `HOME` (on Windows also
@@ -503,7 +503,7 @@ fn push_unique(out: &mut Vec<PathBuf>, path: PathBuf) {
 /// the shell that stored a token and the one that launches (on macOS and
 /// Windows it is rarely set at all), and `check-macos-install.json` ignores
 /// it. On Linux the first is the CLI state root
-/// (`Database::default_base_dir`); before the review of #652 a Linux launch
+/// (`Database::default_base_dir`); before the review of SEC-652 a Linux launch
 /// with `XDG_STATE_HOME` set hid only that spelling.
 ///
 /// The test-only `_AH_TEST_HOME` (`ah_core::AH_TEST_HOME_ENV`), which

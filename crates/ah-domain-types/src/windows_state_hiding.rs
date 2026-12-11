@@ -3,7 +3,7 @@
 
 //! What the Windows local sandbox hides from its workload, and what it
 //! re-allows inside what it hides (`specs/Sandboxing/Local-Sandboxing-on-Windows.md`
-//! § 5.3.1, audit #699).
+//! § 5.3.1, audit SEC-699).
 //!
 //! The set is the one every platform hides ([`crate::agent_harbor_state`]):
 //! the sensitive entries of [`agent_harbor_sensitive_paths_on_host`] on
@@ -25,8 +25,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::agent_harbor_state::{
-    EnvLookup, StatePlatform, agent_harbor_protected_config, agent_harbor_state_roots,
-    xdg_state_roots,
+    EnvLookup, SENSITIVE_CONFIG_DIR_NAMES, SENSITIVE_CREDENTIAL_DIR_NAMES, StatePlatform,
+    agent_harbor_protected_config, agent_harbor_state_roots, xdg_state_roots,
 };
 
 /// The Windows sandbox's hiding plan for one launch.
@@ -35,26 +35,42 @@ pub struct WindowsHidePlan {
     /// Paths the workload may not reach, each with everything below it: the
     /// state roots hidden whole, then the sensitive entries. Each once, in
     /// that order. A path that does not exist is listed too; the launcher
-    /// creates the missing state roots and skips a missing entry.
+    /// creates the missing state roots and Agent Harbor's own missing entry
+    /// directories ([`Self::dirs_to_create`]) and skips another missing
+    /// entry.
     pub hidden: Vec<PathBuf>,
     /// The subset of [`Self::hidden`] that are state roots hidden whole (the
     /// launcher creates a missing one, so a file Agent Harbor writes there
     /// during the session inherits the deny).
     pub hidden_roots: Vec<PathBuf>,
+    /// The subset of [`Self::hidden`] that belong to other programs (the mail,
+    /// chat and browser stores of the shared set): hidden where the launcher
+    /// can change their permissions, and named in a warning where it cannot,
+    /// rather than refusing the launch.
+    pub third_party: Vec<PathBuf>,
+    /// Agent Harbor's own entry directories outside every hidden root (the
+    /// credential `vault\`, `keys\` and `temp\` and the server key store
+    /// `keys\` beside each user configuration directory): created, empty and
+    /// owner-only, when missing, so the hiding covers them before anything is
+    /// stored there and a workload cannot create one of its own first.
+    pub dirs_to_create: Vec<PathBuf>,
+    /// Directories above a hidden path that must not let the workload move or
+    /// delete what is below them: each hidden path's parent and, for a path in
+    /// the user's profile, every directory up to the profile itself. They are
+    /// not hidden; they deny only deleting themselves and deleting a child
+    /// through them, so a hidden path cannot be renamed away and replaced.
+    pub guarded_ancestors: Vec<PathBuf>,
     /// Paths strictly inside a hidden path the workload may read but not
     /// change: the user configuration files there
     /// ([`agent_harbor_protected_config`]'s `config_files`, such as
     /// `%APPDATA%\agent-harbor\config.toml` and `$AH_HOME\config.toml`).
     pub read_only: Vec<PathBuf>,
     /// Paths strictly inside a hidden path that this launch hands its
-    /// workload read-write (its working directory, its agent's home, the
-    /// session's own secret directory): reachable by this launch only.
+    /// workload read-write (its working directory, its agent's home, its
+    /// read-write grants such as the session's artifact directory, and the
+    /// session's secret directory when the launch hands one): reachable by
+    /// this launch only.
     pub read_write: Vec<PathBuf>,
-    /// Directories strictly between a hidden path and a carve-out inside it,
-    /// each with the carve-out it leads to: the workload may read their
-    /// attributes and pass through them, nothing else, so a tool that checks
-    /// each component of the carve-out's path still finds it.
-    pub passages: Vec<(PathBuf, PathBuf)>,
     /// State roots kept entry by entry rather than hidden whole, with why
     /// ([`whole_root_blocker`]).
     pub kept_entry_by_entry: Vec<(PathBuf, &'static str)>,
@@ -68,6 +84,12 @@ impl WindowsHidePlan {
             .map(|p| (p.as_path(), false))
             .chain(self.read_write.iter().map(|p| (p.as_path(), true)))
     }
+
+    /// Whether `path` is one of the other programs' stores
+    /// ([`Self::third_party`]).
+    pub fn is_third_party(&self, path: &Path) -> bool {
+        self.third_party.iter().any(|t| same_path(t, path))
+    }
 }
 
 /// The inputs of [`windows_hide_plan`] that come from the launch.
@@ -77,6 +99,10 @@ pub struct WindowsHideLaunch<'a> {
     /// `agent_harbor_sensitive_paths_on_host(StatePlatform::Windows, env)`
     /// (the caller resolves it, since it reads the filesystem).
     pub sensitive_paths: &'a [PathBuf],
+    /// The members of `sensitive_paths` that are other programs' stores
+    /// (`client_stores::communication_client_stores` and
+    /// `browser_stores::browser_profile_stores` on Windows).
+    pub third_party_stores: &'a [PathBuf],
     /// The paths this launch hands its workload read-write.
     pub read_write_grants: &'a [PathBuf],
     /// The `HOME` the workload runs with.
@@ -92,12 +118,9 @@ pub fn windows_hide_plan(env: EnvLookup<'_>, launch: WindowsHideLaunch<'_>) -> W
 
     let user_home = crate::agent_harbor_state::absolute_var(env, "USERPROFILE")
         .or_else(|| crate::agent_harbor_state::absolute_var(env, "HOME"));
+    let state = agent_harbor_state_roots(platform, env);
     let mut roots: Vec<PathBuf> = Vec::new();
-    for root in agent_harbor_state_roots(platform, env)
-        .state_roots
-        .into_iter()
-        .chain(xdg_state_roots(platform, env))
-    {
+    for root in state.state_roots.iter().cloned().chain(xdg_state_roots(platform, env)) {
         push_unique(&mut roots, root);
     }
     for root in roots {
@@ -117,6 +140,32 @@ pub fn windows_hide_plan(env: EnvLookup<'_>, launch: WindowsHideLaunch<'_>) -> W
     for path in launch.sensitive_paths {
         push_unique(&mut plan.hidden, path.clone());
     }
+    for path in launch.third_party_stores {
+        if plan.hidden.iter().any(|h| same_path(h, path)) {
+            push_unique(&mut plan.third_party, path.clone());
+        }
+    }
+
+    let inside_root = |path: &Path| {
+        plan.hidden_roots.iter().any(|r| same_path(r, path) || strictly_inside(path, r))
+    };
+    let mut dirs_to_create = Vec::new();
+    let own_dirs = state
+        .credential_dirs
+        .iter()
+        .flat_map(|d| SENSITIVE_CREDENTIAL_DIR_NAMES.iter().map(move |n| d.join(n)))
+        .chain(
+            state
+                .config_dirs
+                .iter()
+                .flat_map(|d| SENSITIVE_CONFIG_DIR_NAMES.iter().map(move |n| d.join(n))),
+        );
+    for dir in own_dirs {
+        if !inside_root(&dir) {
+            push_unique(&mut dirs_to_create, dir);
+        }
+    }
+    plan.dirs_to_create = dirs_to_create;
 
     let inside_hidden = |path: &Path| plan.hidden.iter().any(|h| strictly_inside(path, h));
     let mut read_only = Vec::new();
@@ -131,22 +180,30 @@ pub fn windows_hide_plan(env: EnvLookup<'_>, launch: WindowsHideLaunch<'_>) -> W
             push_unique(&mut read_write, grant.clone());
         }
     }
-    plan.read_only = read_only;
-    plan.read_write = read_write;
 
-    let mut passages = Vec::new();
-    for (carve_out, _) in plan.carve_outs() {
-        for ancestor in ancestors(carve_out) {
-            let below_hidden = plan.hidden.iter().any(|h| strictly_inside(&ancestor, h));
-            if below_hidden {
-                let entry = (ancestor, carve_out.to_path_buf());
-                if !passages.contains(&entry) {
-                    passages.push(entry);
-                }
+    // Every directory above a hidden path that is not itself hidden: its
+    // parent always, and up to the user's profile for a path inside it.
+    let mut guarded = Vec::new();
+    for hidden in &plan.hidden {
+        if inside_hidden(hidden) {
+            continue; // below another hidden path, which guards it whole
+        }
+        let in_profile = user_home.as_deref().filter(|home| strictly_inside(hidden, home));
+        for (index, ancestor) in ancestors(hidden).into_iter().rev().enumerate() {
+            let within_profile = in_profile
+                .is_some_and(|home| same_path(&ancestor, home) || strictly_inside(&ancestor, home));
+            if index > 0 && !within_profile {
+                break;
             }
+            if components(&ancestor).len() <= 1 || inside_hidden(&ancestor) {
+                break;
+            }
+            push_unique(&mut guarded, ancestor);
         }
     }
-    plan.passages = passages;
+    plan.guarded_ancestors = guarded;
+    plan.read_only = read_only;
+    plan.read_write = read_write;
     plan
 }
 
@@ -167,7 +224,8 @@ pub fn whole_root_blocker(
     user_home: Option<&Path>,
     workload_home: Option<&Path>,
 ) -> Option<&'static str> {
-    if components(root).len() <= 1 {
+    let unc = is_unc(root);
+    if components(root).len() <= if unc { 2 } else { 1 } {
         return Some("the root is a drive or share root");
     }
     if grants.iter().any(|grant| same_path(grant, root)) {
@@ -182,12 +240,34 @@ pub fn whole_root_blocker(
     None
 }
 
-/// The components of `path` the Windows way: split at either separator,
-/// empty components dropped, ASCII lower-cased.
+/// `path`'s text without a Win32 verbatim prefix: `\\?\UNC\server\share` is
+/// `\\server\share`, `\\?\C:\x` (or `\\.\`, `\??\`) is `C:\x`.
+fn without_verbatim_prefix(text: &str) -> String {
+    for unc in [r"\\?\UNC\", r"\\?\unc\", r"\??\UNC\"] {
+        if let Some(rest) = text.strip_prefix(unc) {
+            return format!(r"\\{rest}");
+        }
+    }
+    for prefix in [r"\\?\", r"\\.\", r"\??\"] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            return rest.to_string();
+        }
+    }
+    text.to_string()
+}
+
+/// Whether `path` is a UNC path (`\\server\share\...`, any prefix form).
+fn is_unc(path: &Path) -> bool {
+    let text = without_verbatim_prefix(&path.to_string_lossy());
+    text.starts_with(r"\\") || text.starts_with("//")
+}
+
+/// The components of `path` the Windows way: without a verbatim prefix, split
+/// at either separator, empty and `.` components dropped, ASCII lower-cased.
 fn components(path: &Path) -> Vec<String> {
-    path.to_string_lossy()
+    without_verbatim_prefix(&path.to_string_lossy())
         .split(['\\', '/'])
-        .filter(|c| !c.is_empty())
+        .filter(|c| !c.is_empty() && *c != ".")
         .map(str::to_ascii_lowercase)
         .collect()
 }
