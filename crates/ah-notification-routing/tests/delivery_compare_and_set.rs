@@ -246,6 +246,60 @@ async fn the_router_keeps_an_acknowledgement_made_during_a_failed_delivery(backe
     );
 }
 
+/// A notification that expects a response keeps waiting for it once
+/// acknowledged (`specs/Public/Notification-Routing.md` § "Notifications":
+/// "`/acknowledge` ... moves that delivery only"). When the acknowledgement was
+/// made during the delivery, the delivery stays `acknowledged`, and the
+/// response that follows through `/respond` (no sink hint) is recorded on it:
+/// it is the notification's only delivery.
+async fn a_response_after_an_acknowledgement_made_during_delivery_is_recorded(backend: Backend) {
+    let fixture = store_on(backend).await;
+    let sink = AcknowledgingSink::new(fixture.store.clone(), SinkAnswer::Delivered);
+    let router = router_with(&fixture, sink.clone());
+
+    let published = router.publish(notification(true)).await.expect("publish");
+    assert_eq!(
+        sink.acknowledged(),
+        Some((published.id, DeliveryState::Delivering)),
+        "{backend:?}: the acknowledgement was made while the router was delivering"
+    );
+    assert_eq!(
+        published.state,
+        NotificationState::AwaitingResponse,
+        "{backend:?}: an acknowledged notification that expects a response awaits it"
+    );
+
+    let response = ResponsePayload::Selection {
+        choice_id: "stop".to_string(),
+    };
+    let resolved = ah_notification_routing::record_response(
+        &fixture.store,
+        &SinkRegistry::new(),
+        ORG,
+        published.id,
+        response.clone(),
+        None,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{backend:?}: the response is refused: {error}"))
+    .expect("the notification is still open");
+
+    assert_eq!(resolved.responded_via_sink, WEBUI_INBOX_SINK_ID);
+    let deliveries = fixture.store.list_deliveries(published.id).await.expect("list");
+    assert_eq!(deliveries.len(), 1, "one sink, one delivery");
+    assert_eq!(
+        deliveries[0].state,
+        DeliveryState::Responded,
+        "{backend:?}: the acknowledged delivery takes the response"
+    );
+    assert_eq!(deliveries[0].response_payload, Some(response));
+    assert_eq!(
+        resolved.notification.state,
+        NotificationState::Completed,
+        "{backend:?}: the response completes the notification"
+    );
+}
+
 /// The payload a move to `state` records: a response for `responded`, nothing
 /// otherwise.
 fn response_for(state: DeliveryState) -> Option<ResponsePayload> {
@@ -491,6 +545,7 @@ macro_rules! on_both_backends {
 on_both_backends!(
     the_router_keeps_an_acknowledgement_made_during_delivery,
     the_router_keeps_an_acknowledgement_made_during_a_failed_delivery,
+    a_response_after_an_acknowledgement_made_during_delivery_is_recorded,
     the_routers_transitions_leave_a_terminal_delivery_as_it_is,
     an_acknowledgement_before_the_router_starts_delivering_is_kept,
     the_compare_and_set_reports_what_it_found,
