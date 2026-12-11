@@ -385,6 +385,73 @@ mod tests {
         assert!(!is_running(pid), "an exited, reaped child is gone");
     }
 
+    /// The one-field helpers answer what [`probe`] answers for a running
+    /// process (its start time, its parent: this process's own, as the kernel
+    /// reports it) and nothing for a process that has exited and been reaped.
+    #[test]
+    // It waits for a child of its own: not beside a test that reaps any child.
+    #[serial_test::parallel(process_state)]
+    fn the_field_helpers_answer_the_probe_and_nothing_once_it_is_gone() {
+        let own = std::process::id();
+        let found = probe(own).expect("this process is running");
+        assert_eq!(start_time(own), Some(found.start_time));
+        // SAFETY: getppid has no preconditions.
+        let parent = u32::try_from(unsafe { libc::getppid() }).expect("a parent pid");
+        assert_eq!(parent_pid(own), Some(parent));
+        assert_eq!(found.parent_pid, Some(parent));
+
+        let mut child = std::process::Command::new("true").spawn().expect("spawn true");
+        let pid = child.id();
+        child.wait().expect("reap");
+        assert_eq!(
+            start_time(pid),
+            None,
+            "an exited, reaped child has no start time"
+        );
+        assert_eq!(parent_pid(pid), None, "nor a parent");
+    }
+
+    /// A check opens a pidfd and closes it again: a long-lived process that
+    /// checks liveness on a timer must not leak a descriptor per check. Counted
+    /// over many checks, so the descriptors other tests open meanwhile cannot
+    /// pass for a leak.
+    #[test]
+    fn a_check_does_not_leak_its_pidfd() {
+        fn open_pidfds() -> usize {
+            std::fs::read_dir("/proc/self/fd")
+                .expect("list this process's descriptors")
+                .flatten()
+                .filter(|entry| {
+                    // `anon_inode:[pidfd]` (and `pidfd:` on pidfs kernels).
+                    std::fs::read_link(entry.path())
+                        .is_ok_and(|target| target.to_string_lossy().contains("pidfd"))
+                })
+                .count()
+        }
+        // Few enough that a leaking check stays far below the descriptor
+        // limit, so a leak fails this test and not the tests beside it.
+        const CHECKS: usize = 200;
+        let own = std::process::id();
+        // Vacuity guard: the count sees a pidfd this test holds itself.
+        // SAFETY: pidfd_open takes a pid and flags; the descriptor it returns
+        // is this test's and is closed below.
+        let held = unsafe { libc::syscall(libc::SYS_pidfd_open, own as libc::pid_t, 0) };
+        assert!(held >= 0, "pidfd_open: {}", std::io::Error::last_os_error());
+        assert!(open_pidfds() >= 1, "the count does not see an open pidfd");
+        // SAFETY: closing the descriptor opened above, once.
+        unsafe { libc::close(held as libc::c_int) };
+        let before = open_pidfds();
+        for _ in 0..CHECKS {
+            assert!(is_running(own));
+        }
+        let after = open_pidfds();
+        assert!(
+            after < before + CHECKS / 4,
+            "{CHECKS} checks left {} more pidfds open ({before} before, {after} after)",
+            after.saturating_sub(before)
+        );
+    }
+
     /// The reading RA-M6 records: CPU time per liveness check of this
     /// process on the running host, `sysinfo`'s per-pid refresh against
     /// [`probe`]. Ignored, because it measures the host; run it with
