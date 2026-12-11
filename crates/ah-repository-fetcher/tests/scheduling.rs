@@ -703,3 +703,176 @@ async fn nudges_wake_the_scheduler_and_are_coalesced() {
     assert_eq!(caught.generation, first.generation + 1);
     task.abort();
 }
+
+/// Nudge spacing is kept per remote: nudging another remote in between does
+/// not forget a remote's recent nudge, so its second nudge within
+/// `nudge-spacing` is still coalesced (§ "Nudges"). The scheduler is not
+/// spawned, so no pass starts a round and only the spacing can coalesce.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nudge_spacing_is_kept_per_remote() {
+    let mut log = TestLog::new("nudge_spacing_is_kept_per_remote");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let widget = Remote::new(dir.path(), "widget");
+    let gadget = Remote::new(dir.path(), "gadget");
+    let checkouts = [
+        widget.clone_to(&dir.path().join("ws/widget")),
+        gadget.clone_to(&dir.path().join("ws/gadget")),
+    ];
+    let config = FetcherConfig {
+        pass_interval: Duration::from_secs(3600),
+        nudge_spacing: Duration::from_secs(3600),
+        ..test_config()
+    };
+    let db = database(dir.path()).await;
+    let fetcher = configured_fetcher(
+        db,
+        dir.path(),
+        base_environment(&dir.path().join("home"), &[]),
+        None,
+        &config,
+        Duration::from_secs(86400),
+    );
+    let source = FixedSource::default();
+    *source.inputs.lock().expect("inputs") = SetInputs {
+        checkouts: checkouts
+            .iter()
+            .map(|checkout| checkout_candidate(ORG, checkout, Some(unix_now())))
+            .collect(),
+        ..SetInputs::default()
+    };
+    let service =
+        FetcherService::new(Arc::clone(&fetcher), Arc::new(source), config).expect("service");
+    let set = service.refresh_set().await.expect("the set");
+    let ids: Vec<String> = set.keys().map(|(_, id)| id.clone()).collect();
+    assert_eq!(ids.len(), 2, "{set:?}");
+
+    for (id, expected) in [
+        (&ids[0], NudgeOutcome::Scheduled),
+        (&ids[1], NudgeOutcome::Scheduled),
+        (&ids[0], NudgeOutcome::Coalesced),
+        (&ids[1], NudgeOutcome::Coalesced),
+    ] {
+        let outcome = service.request_refresh(ORG, id).await.expect("nudge");
+        log.record(format_args!("nudge {id}: {outcome:?}"));
+        assert_eq!(outcome, expected, "nudge of {id}");
+    }
+    assert!(service.is_idle(), "no round started");
+}
+
+/// An interest registered through the scheduler is withdrawn by
+/// [`FetcherService::release_interest`], which answers whether there was one
+/// to withdraw: yes once, then no (§ "Which repositories", "Interests").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn releasing_an_interest_answers_whether_it_was_held() {
+    let mut log = TestLog::new("releasing_an_interest_answers_whether_it_was_held");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let remote = Remote::new(dir.path(), "widget");
+    let checkout = remote.clone_to(&dir.path().join("ws/widget"));
+    let config = FetcherConfig {
+        pass_interval: Duration::from_secs(3600),
+        ..test_config()
+    };
+    let db = database(dir.path()).await;
+    let fetcher = configured_fetcher(
+        db,
+        dir.path(),
+        base_environment(&dir.path().join("home"), &[]),
+        None,
+        &config,
+        Duration::from_secs(86400),
+    );
+    let spec = fetcher
+        .register_checkout(ORG, &checkout, "origin", None, None)
+        .await
+        .expect("register the checkout");
+    let id = spec.remote_id;
+    let service = FetcherService::new(
+        Arc::clone(&fetcher),
+        Arc::new(FixedSource::default()),
+        config,
+    )
+    .expect("service");
+    let interest = service
+        .register_interest(ORG, &id, "badges", "pr-1", Duration::from_secs(600))
+        .await
+        .expect("register the interest");
+    log.record(format_args!("interest: {interest:?}"));
+    assert_eq!(
+        fetcher.live_interests_in(ORG).await.expect("interests").len(),
+        1
+    );
+    assert!(
+        service.release_interest(ORG, &id, "badges", "pr-1").await.expect("release"),
+        "the interest was held"
+    );
+    assert!(fetcher.live_interests_in(ORG).await.expect("interests").is_empty());
+    assert!(
+        !service
+            .release_interest(ORG, &id, "badges", "pr-1")
+            .await
+            .expect("release again"),
+        "nothing is left to release"
+    );
+}
+
+/// A round that could not even start (an internal error: here the mirror's
+/// lock file cannot be opened, a directory being in its place) keeps its
+/// remote out until its interval passes rather than retrying it every pass,
+/// although the remote is still due. The passes are run by hand, so what
+/// the second one starts does not depend on time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_round_that_could_not_start_is_not_retried_at_the_next_pass() {
+    let mut log = TestLog::new("a_round_that_could_not_start_is_not_retried_at_the_next_pass");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let remote = Remote::new(dir.path(), "widget");
+    let checkout = remote.clone_to(&dir.path().join("ws/widget"));
+    let config = FetcherConfig {
+        interval: Duration::from_secs(3600),
+        dormant_interval: Duration::from_secs(3600),
+        pass_interval: Duration::from_secs(3600),
+        ..test_config()
+    };
+    let db = database(dir.path()).await;
+    let fetcher = configured_fetcher(
+        db,
+        dir.path(),
+        base_environment(&dir.path().join("home"), &[]),
+        None,
+        &config,
+        Duration::from_secs(86400),
+    );
+    let source = FixedSource::default();
+    *source.inputs.lock().expect("inputs") = SetInputs {
+        checkouts: vec![checkout_candidate(ORG, &checkout, Some(unix_now()))],
+        ..SetInputs::default()
+    };
+    let service =
+        FetcherService::new(Arc::clone(&fetcher), Arc::new(source), config).expect("service");
+    let set = service.refresh_set().await.expect("the set");
+    let (_, id) = set.keys().next().cloned().expect("the checkout's remote");
+    let mut lock = fetcher.mirror(ORG, &id).expect("mirror").path.into_os_string();
+    lock.push(".rsf-lock");
+    std::fs::create_dir_all(&lock).expect("a directory in place of the lock file");
+
+    let started = service.pass().await.expect("first pass");
+    log.record(format_args!("first pass started {started}"));
+    assert_eq!(started, 1, "the due remote's round starts");
+    assert!(
+        service.settle(Duration::from_secs(30)).await,
+        "the round ended"
+    );
+    let model = record(&fetcher, &id).await;
+    log.record(format_args!("after the first pass: {model:?}"));
+    assert_eq!(
+        model.last_attempt_at, None,
+        "the round could not run: {model:?}"
+    );
+
+    let started = service.pass().await.expect("second pass");
+    log.record(format_args!("second pass started {started}"));
+    assert_eq!(
+        started, 0,
+        "the remote is kept out until its interval passes"
+    );
+    assert!(service.is_idle());
+}
