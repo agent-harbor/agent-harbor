@@ -6,11 +6,12 @@
 
 mod support;
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ah_plugin_host::{
-    ChildPhase, CircuitState, FaultKind, Knob, OutboundCall, RequestError, Telemetry,
+    ChildKey, ChildPhase, CircuitState, FaultKind, Knob, OutboundCall, RequestError, Telemetry,
 };
 use serde_json::json;
 use support::*;
@@ -324,6 +325,71 @@ fn rust_plugin_host_process_isolation_prevents_head_of_line_blocking() {
                 log,
                 sink.transitions(&noisy).is_empty() && sink.transitions(&quiet).is_empty(),
                 "transient crashes are telemetry only"
+            );
+            host.shutdown().await;
+        },
+    );
+}
+
+/// The host supervises exactly the children its plan names, one per
+/// `(plugin, isolation scope)` — so one plugin serving two scopes is two
+/// processes — and `children` lists their keys once each, in key order,
+/// whatever order the plan gave them in.
+#[test]
+fn the_host_lists_every_planned_child_once_in_key_order() {
+    run(
+        "the_host_lists_every_planned_child_once_in_key_order",
+        TEST_BUDGET,
+        |log| async move {
+            let package = package();
+            let sink = RecordingSink::new(&log);
+            // Planned out of key order on purpose.
+            let host = start(
+                plan(
+                    owner("daemon-ui", "listing"),
+                    policy(FAST),
+                    vec![
+                        spec(&package, "zeta", "shared", &[]),
+                        spec(&package, "alpha", "tenant:t2", &[]),
+                        spec(&package, "alpha", "tenant:t1", &[]),
+                    ],
+                ),
+                &sink,
+            );
+            let expected = [
+                key("alpha", "tenant:t1"),
+                key("alpha", "tenant:t2"),
+                key("zeta", "shared"),
+            ];
+            let listed: Vec<ChildKey> = host.children().cloned().collect();
+            log.line(format!("children: {listed:?}"));
+            check!(
+                log,
+                listed == expected,
+                "every planned child is listed once, in key order: {listed:?}"
+            );
+
+            let mut pids = BTreeSet::new();
+            for child in &listed {
+                ready(&host, child, &log).await;
+                let pid = host.status(child).and_then(|status| status.pid);
+                log.line(format!("{child:?}: pid {pid:?}"));
+                check!(
+                    log,
+                    pid.is_some(),
+                    "a ready child runs a process: {child:?}"
+                );
+                pids.insert(pid);
+            }
+            check!(
+                log,
+                pids.len() == expected.len(),
+                "one OS process per (plugin, isolation scope): {pids:?}"
+            );
+            check!(
+                log,
+                host.status(&key("alpha", "tenant:t3")).is_none(),
+                "a key the plan does not name has no child"
             );
             host.shutdown().await;
         },
