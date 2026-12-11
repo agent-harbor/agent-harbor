@@ -1,0 +1,75 @@
+#+TITLE: The screen capture's default exclusion of Agent Harbor windows misses the WebUI and the TUI
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 421bab188b (code reading, spec-implementation audit audit/ah-top-9-1210; not run)
+  :area: =crates/ah-screen-activity/src/exclusions.rs= (=ExclusionPolicy::new=, =AGENT_HARBOR_APPS=), =crates/ah-cli/src/use_cmd/desktop/capture_blocks.rs= (=configured_exclusion_policy=)
+  :spec: =specs/Screen-Activity-Archive.md= "SAA-AREQ9: The archive cannot launder Agent Harbor content past its controls", "Layer 2: the capture tool" (SAA-AREQ9)
+  :severity: medium
+  :class: security
+  :END:
+
+* Observed
+  The rule that excludes Agent Harbor's own windows works only for the
+  Electron GUI.
+
+  The WebUI. =ExclusionPolicy::new= starts with no WebUI origins
+  (=crates/ah-screen-activity/src/exclusions.rs:589@421bab188b=,
+  =agent_harbor_origins: Vec::new()=). Only
+  =ExclusionPolicy::with_agent_harbor_origins=
+  (=exclusions.rs:600@421bab188b=) fills them, and no production code calls
+  it; the unit tests in =exclusions.rs= are its only callers. The one
+  production policy builder, =configured_exclusion_policy=
+  (=crates/ah-cli/src/use_cmd/desktop/capture_blocks.rs:146@421bab188b=), returns
+  =ExclusionPolicy::new(resolved.paused, &resolved.deny_apps, &resolved.deny_urls)=
+  and nothing else. That policy is used by =ah desktop snapshot= and by
+  =ah desktop detect-windows= on a live display. So a browser tab showing
+  the WebUI is judged like any other site.
+
+  The TUI. =AGENT_HARBOR_APPS= (=exclusions.rs:472@421bab188b=) matches the
+  TUI by the application identity =ah=. The TUI draws in a terminal
+  emulator's window. The platform reports that window under the terminal's
+  identity (its =WM_CLASS= or app id, such as =gnome-terminal-server= or
+  =kitty=), never as =ah=. The =ah= process owns no window. The unit test
+  =agent_harbor_gui_and_tui_windows_are_excluded_by_default= passes because
+  it hands the identity ="ah"= to the policy directly.
+
+  The milestone marks this done.
+  =milestones/2026-10-16-Sensitive-Data-Sources.milestones.org:2822@421bab188b=
+  (SDS27, deliverable 5) reads "[x] ... AH's GUI/TUI windows are excluded by
+  application identity and the WebUI by the daemon's origin in the browser
+  URL, by default".
+
+* Expected
+  =specs/Screen-Activity-Archive.md:136@421bab188b= (SAA-AREQ9): "By default
+  the archive excludes those windows, exactly like a password field.
+  ... Observed: with default settings, a capture of the WebUI showing a chat
+  transcript contains no text or pixels of the transcript."
+
+  =specs/Screen-Activity-Archive.md:213@421bab188b= ("Layer 2: the capture
+  tool"): the exclusions include "Agent Harbor's own windows (SAA-AREQ9;
+  identified by process code identity and, for the WebUI, by the daemon's
+  origin in the browser's URL)". A terminal window that hosts the TUI needs
+  a process-level check (the terminal's child processes), not a match on the
+  window's application name.
+
+* Evidence
+  Inferred from code reading. Test idea, in a private GuiAssert session:
+  1. Start the daemon's WebUI. Open it in Chromium on a page that shows a
+     fixture chat transcript, and focus that window.
+  2. Run =ah desktop snapshot --json= with default configuration.
+  Expected: ={"status": "excluded", "reason": "agent-harbor-window"}=.
+  Actual (inferred): =status: captured=, with the transcript text in =text=.
+  Do the same with =ah tui= in a terminal emulator. Expected: excluded.
+  Actual (inferred): captured, because the window's identity is the
+  terminal's.
+
+* Related
+  The SDS27 deliverable 6 (source labels for the opt-in) is open and is a
+  different gap. No issue in =issues/= covers the default exclusion;
+  searched =issues/= for "SAA-AREQ9", "agent-harbor-window",
+  "with_agent_harbor_origins" and "WebUI origin". The capture loop that will
+  feed the archive (SDS16 "Live capture loop", still open) will build its
+  policy the same way unless this is fixed.
