@@ -7,8 +7,8 @@
 //! logged as a discrepancy and treated as running.
 
 use ah_agent_activity::{
-    ActivityTracker, Blocker, Draft, Observability, ParkKind, Signal, Ui, checkpoint_blockers,
-    is_safe_checkpoint,
+    ActivityTracker, Blocker, Draft, Observability, ParkKind, Signal, Turn, Ui,
+    checkpoint_blockers, is_safe_checkpoint,
 };
 
 fn started_turn() -> ActivityTracker {
@@ -194,5 +194,147 @@ fn the_draft_signal_sets_the_records_draft() {
     assert!(
         !json.contains("sentence"),
         "the draft is never serialized: {json}"
+    );
+}
+
+/// Evidence starts a turn only when it is newer than the last turn end
+/// (`specs/Session-Activity-States.md` § Turn starts): a line stamped with the
+/// turn end's own millisecond is not newer, so it leaves the turn ended, and
+/// the first later line starts the next turn.
+#[test]
+fn evidence_stamped_at_the_turn_end_does_not_restart_the_turn() {
+    let mut tracker = started_turn();
+    tracker.apply(Signal::ParkedAt {
+        kind: ParkKind::TurnEnded,
+        at_ms: 5_000,
+    });
+    tracker.apply(Signal::TurnEvidence { at_ms: 5_000 });
+    assert_eq!(tracker.record().turn, Turn::Ended);
+    assert!(is_safe_checkpoint(tracker.record()));
+
+    tracker.apply(Signal::TurnEvidence { at_ms: 5_001 });
+    assert_eq!(tracker.record().turn, Turn::Running);
+}
+
+/// While a question is drawn over the screen, the tracker keeps the screen it
+/// was drawn over: the one the screen shows again once the question closes
+/// (OD-19 (a)). A second report of the same question keeps that screen, not
+/// the question itself, and with no question on the screen there is none.
+#[test]
+fn a_question_keeps_the_screen_it_was_drawn_over() {
+    let mut tracker = started_turn();
+    assert_eq!(tracker.ui_before_question(), None, "no question yet");
+
+    tracker.apply(Signal::ParkedAt {
+        kind: ParkKind::QuestionPending,
+        at_ms: 1_000,
+    });
+    assert_eq!(tracker.record().ui, Ui::Question);
+    assert_eq!(tracker.ui_before_question(), Some(&Ui::IdlePrompt));
+
+    tracker.apply(Signal::ParkedAt {
+        kind: ParkKind::QuestionPending,
+        at_ms: 1_001,
+    });
+    assert_eq!(tracker.ui_before_question(), Some(&Ui::IdlePrompt));
+
+    tracker.apply(Signal::Screen(Ui::IdlePrompt));
+    assert_eq!(tracker.ui_before_question(), None, "the question closed");
+}
+
+/// The runner writes each discrepancy once: taking them returns those logged
+/// since the last take and forgets them (LU-M5).
+#[test]
+fn a_discrepancy_is_taken_once() {
+    let mut tracker = started_turn();
+    tracker.apply(Signal::BackgroundStarted {
+        pid: 3_349_414,
+        command: "cargo build".into(),
+        cwd: None,
+    });
+    tracker.apply(Signal::BackgroundReportedEnded { pid: 3_349_414 });
+
+    let taken = tracker.take_discrepancies();
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].field, "background");
+    assert!(tracker.discrepancies().is_empty(), "forgotten once taken");
+    assert!(tracker.take_discrepancies().is_empty(), "not taken twice");
+}
+
+/// Each item is recorded as the restart capture lists it (Live-Upgrades.md
+/// § The restart capture (LU-AREQ9)), so the resume summary can name what was
+/// running: where it was observed, and what it runs. A backgrounded shell is
+/// its relay keeper's process, a watcher is the agent's own child under the
+/// agent's name for it, and background work the agent reports is its report.
+#[test]
+fn each_item_names_its_source_and_what_it_runs() {
+    type Named<'a> = (
+        &'a str,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<u32>,
+        Option<&'a str>,
+    );
+    fn named(item: &ah_agent_activity::ActivityItem) -> Named<'_> {
+        (
+            item.source.as_str(),
+            item.command.as_deref(),
+            item.agent_kind.as_deref(),
+            item.pid,
+            item.cwd.as_deref(),
+        )
+    }
+
+    let mut tracker = started_turn();
+    tracker.apply(Signal::ToolStarted {
+        id: "toolu_1".into(),
+        command: "cargo test".into(),
+    });
+    tracker.apply(Signal::BackgroundStarted {
+        pid: 3_349_414,
+        command: "just test-rust-package-focused ah-cli".into(),
+        cwd: Some("~/work".into()),
+    });
+    tracker.apply(Signal::BackgroundTaskStarted {
+        id: "b1".into(),
+        command: "npm run dev".into(),
+        now_ms: 1_000,
+    });
+    tracker.apply(Signal::WatcherStarted {
+        id: "bv45hgcl7".into(),
+        kind: "Monitor".into(),
+        command: "until grep -q RC= out; do sleep 5; done".into(),
+    });
+
+    let record = tracker.record();
+    assert_eq!(
+        named(&record.tool_executions.items()[0]),
+        ("relay", Some("cargo test"), None, None, None)
+    );
+    let background = record.background.items();
+    assert_eq!(background.len(), 2);
+    assert_eq!(
+        named(&background[0]),
+        (
+            "relay-keeper",
+            Some("just test-rust-package-focused ah-cli"),
+            None,
+            Some(3_349_414),
+            Some("~/work"),
+        )
+    );
+    assert_eq!(
+        named(&background[1]),
+        ("agent-report", Some("npm run dev"), None, None, None)
+    );
+    assert_eq!(
+        named(&record.watchers.items()[0]),
+        (
+            "agent-child",
+            Some("until grep -q RC= out; do sleep 5; done"),
+            Some("Monitor"),
+            None,
+            None,
+        )
     );
 }
