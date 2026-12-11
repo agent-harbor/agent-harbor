@@ -16,6 +16,11 @@
 //!
 //! Linux only: `/proc/<pid>/fd` names a pipe `pipe:[<inode>]`
 //! (<https://man7.org/linux/man-pages/man5/proc_pid_fd.5.html>).
+//!
+//! A run holds several descriptors at a time on several threads, so a test
+//! that uses it takes the `descriptors` serial key
+//! (`#[serial_test::serial(descriptors)]`), which a test whose child needs a
+//! single-digit descriptor number takes too.
 
 use std::collections::BTreeSet;
 use std::os::fd::{AsFd, OwnedFd};

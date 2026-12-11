@@ -374,7 +374,12 @@ mod tests {
 
     /// A real child: it gets the pipe, can read it once, and its own child, spawned
     /// after, has the descriptor neither open nor named.
+    ///
+    /// `sh` (dash) takes `<&N` only for a single-digit `N`, so this runs apart
+    /// from the tests that hold many descriptors at once on other threads
+    /// (`serial(descriptors)`), which would push the pipe's number past 9.
     #[test]
+    #[serial_test::serial(descriptors)]
     fn a_child_reads_the_descriptor_once() {
         let read = open_descriptor(&both()).unwrap();
         let fd = read.as_raw_fd();
@@ -411,6 +416,7 @@ mod tests {
     /// end across its `exec`, and could read the secrets written into it next.
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::serial(descriptors)]
     fn a_child_another_thread_spawns_never_holds_the_secrets_pipe() {
         use crate::test_log::{ensure, logged};
         logged(

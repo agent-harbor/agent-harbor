@@ -161,6 +161,7 @@ fn the_wake_pipe_is_non_blocking_and_close_on_exec() {
 /// holds either end ([`crate::test_inheritance`]).
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::serial(descriptors)]
 fn a_child_another_thread_spawns_never_holds_the_wake_pipe() {
     use std::os::fd::{FromRawFd as _, OwnedFd};
     logged(

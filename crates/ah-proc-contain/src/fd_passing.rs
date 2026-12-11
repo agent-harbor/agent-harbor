@@ -293,6 +293,7 @@ mod tests {
     /// `MSG_CMSG_CLOEXEC`, it was inheritable for as long as it was held: a
     /// recorded launch's standard input, or a PTY slave, in any child.
     #[test]
+    #[serial_test::serial(descriptors)]
     fn a_child_another_thread_spawns_never_holds_a_received_descriptor() {
         logged(
             "a_child_another_thread_spawns_never_holds_a_received_descriptor",

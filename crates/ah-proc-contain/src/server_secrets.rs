@@ -1560,7 +1560,11 @@ mod tests {
     }
 
     /// A real child of a process holding the names: what it actually inherits.
+    /// `serial(env)`: the child inherits this process's environment, which the
+    /// tests under that key change for a moment (one sets
+    /// `HUB_HOST_ONLY_SETTING_7a3f=planted`, which this test would then see).
     #[test]
+    #[serial_test::serial(env)]
     fn a_child_inherits_no_secret_and_keeps_what_is_the_operators() {
         let output = std::process::Command::new(std::env::current_exe().expect("this test"))
             .args([
