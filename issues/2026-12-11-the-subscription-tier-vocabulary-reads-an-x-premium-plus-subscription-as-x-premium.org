@@ -1,0 +1,72 @@
+#+TITLE: The subscription tier vocabulary reads an X Premium+ subscription as X Premium
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-subscriptions/src/model.rs (KnownTier vocabulary, TierRef::from_names); crates/ah-subscriptions/src/classified.rs (Classified::from_candidates)
+  :spec: =specs/Subscription-Model.md= "Enumeration of currently valid families"; "Parsing and resilience rules" (rules 2 and 5)
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  - =KnownTier='s table (=crates/ah-subscriptions/src/model.rs:175-194@56b0a9b1b7=)
+    gives =x.premium= to =XPremium=:
+    =(Self::XPremium, &["x.premium", "SUBSCRIPTION_TIER_X_PREMIUM"])= (lines
+    182-184). =XPremiumPlus= has =x.premium_plus=,
+    =SUBSCRIPTION_TIER_X_PREMIUM_PLUS= and =X Premium+= (lines 185-191).
+  - =TierRef::from_names= (=model.rs:210-220@56b0a9b1b7=) keeps every name in
+    report order and classifies them with =Classified::from_candidates=.
+  - =Classified::from_candidates=
+    (=crates/ah-subscriptions/src/classified.rs:79-88@56b0a9b1b7=): "The first
+    candidate that matches a known label wins". It returns on the first match
+    and does not look at later names, so two names that match different known
+    tiers are not detected.
+  - Result: =TierRef::from_names(["x.premium", "SUBSCRIPTION_TIER_X_PREMIUM_PLUS"])=
+    is =Known(XPremium)=. The unit test
+    =tier_prefers_known_alias_even_when_display_name_is_unknown= (line 385)
+    covers only an unknown display name before the Premium+ enum.
+  - No adapter passes these names yet (milestone SM2, the Grok adapter, is not
+    built), so the defect is latent.
+
+* Expected
+  =specs/Subscription-Model.md:146@56b0a9b1b7= (§ Enumeration of currently
+  valid families), the observed row for X Premium+: identifiers
+  "=x.premium=, =SUBSCRIPTION_TIER_X_PREMIUM_PLUS=, =SURFACE_CURSOR: x.premium_plus=".
+  So =x.premium= is reported by a Premium+ subscription. The X Premium row
+  (line 147) is "to enumerate", UNVERIFIED.
+
+  Line 17: the model exists to "keep a provider API change from silently
+  misreporting an account". Rule 5 (lines 119-125): "Shape change gets a
+  clear message, never a silent misreport." Rule 2 (lines 112-113): unknown
+  vocabulary lands in =Unknown(raw)=.
+
+  A Premium+ reading must not become X Premium. When the names a provider
+  reports match two different known tiers, the model should prefer the
+  specific tier enum or flag the conflict, not take whichever came first.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  - Milestones SM2 and SM3 (=specs/Subscription-Model.md:228-229=) will feed
+    these names from =grok.com/rest/subscriptions=. No milestone file plans
+    them yet.
+  - None found. Searched =issues/= for =x.premium=, =KnownTier=, =TierRef=,
+    =ah-subscriptions=, =Subscription-Model=; deleted issues since 2026-09-01;
+    the audit claim ledger.
+
+* Confirmation
+  Not yet confirmed. Unit test idea in =model.rs=:
+  =TierRef::from_names(["x.premium", "SUBSCRIPTION_TIER_X_PREMIUM_PLUS"]).unwrap().tier=.
+  Expected =Known(KnownTier::XPremiumPlus)= (or a conflict). Actual
+  =Known(KnownTier::XPremium)=. The order is the order the spec lists the
+  observed identifiers in. Control: =from_names(["SUBSCRIPTION_TIER_X_PREMIUM_PLUS"])=
+  alone, and the existing
+  =tier_prefers_known_alias_even_when_display_name_is_unknown=, give
+  =XPremiumPlus= today.
