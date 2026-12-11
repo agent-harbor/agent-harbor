@@ -371,4 +371,37 @@ mod tests {
         let pidfd_err = PidFdError::from(io_err);
         assert!(matches!(pidfd_err, PidFdError::IoError(msg) if msg.contains("custom error")));
     }
+
+    /// An `std::io::Error` carrying an errno maps by the table
+    /// [`PidFdError::from_errno`] documents, every row of it: the permission
+    /// errors and EINVAL too, not only the errors a pidfd call returns most.
+    #[test]
+    fn an_io_error_maps_by_the_errno_table() {
+        let table = [
+            (libc::ENOSYS, PidFdError::NotSupported),
+            (libc::ESRCH, PidFdError::ProcessNotFound),
+            (libc::EPERM, PidFdError::PermissionDenied),
+            (libc::EACCES, PidFdError::PermissionDenied),
+            (libc::EINVAL, PidFdError::InvalidPid),
+        ];
+        for (errno, expected) in table {
+            assert_eq!(
+                PidFdError::from(std::io::Error::from_raw_os_error(errno)),
+                expected,
+                "errno {errno} through From<std::io::Error>"
+            );
+            assert_eq!(
+                PidFdError::from_errno(errno),
+                expected,
+                "errno {errno} through from_errno"
+            );
+        }
+        // Any other errno is an I/O error that keeps the system's message.
+        let other = PidFdError::from(std::io::Error::from_raw_os_error(libc::EBADF));
+        assert_eq!(
+            other,
+            PidFdError::IoError(std::io::Error::from_raw_os_error(libc::EBADF).to_string())
+        );
+        assert_eq!(PidFdError::from_errno(libc::EBADF), other);
+    }
 }
