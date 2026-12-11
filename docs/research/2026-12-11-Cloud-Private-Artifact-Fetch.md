@@ -182,6 +182,15 @@ secret, and use 4.1's per-service read-only tokens only as a stopgap until the g
 security milestones. The attached-repository proxy route stays the Claude Code fallback that works
 today, from the SessionStart hook.
 
+## 6a. The operator's answer
+
+On 2026-12-11 the operator answered CPAF-D1 differently from §6's recommendation: secrets may be
+embedded in setup scripts, private binaries go to GitHub release assets, and each setup script gets
+a token in the way most appropriate for its service; creating, uploading and accessing artifacts
+are orthogonal operations a workspace defines, with Agent Harbor shipping implementations; setup
+scripts are managed through each service's means, or browser automation. The spec records the
+answer as CPAF-AREQ2 and keeps §4.2's gateway as a later implementation of the access operation.
+
 ## 7. Sources
 
 - Claude Code: [Configure cloud environments](https://code.claude.com/docs/en/cloud-environments)

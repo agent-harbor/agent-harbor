@@ -75,18 +75,18 @@ because SessionStart stdout is added to Claude's context.
 
 ## Private artifacts
 
-A setup script cannot hold a credential: it runs before the environment's variables are set, and
-Anthropic's agent proxy attaches network secrets only to requests made after Claude Code starts.
-So:
+A setup script has no secret mechanism of its own: it runs before the environment's variables are
+set, and Anthropic's agent proxy attaches network secrets only to requests made after Claude Code
+starts, and never to GitHub. So:
 
-- Never put a token in the setup script or in the environment's variables. Everyone who uses the
-  environment can read both.
-- To restore a private bundle today, attach its repository (for the Reprobuild dev-shell bundle,
-  `metacraft-labs/devshell-bundles`) to the environment and restore it from the SessionStart hook or
-  as the session's first step; the session's GitHub proxy authenticates the download, and no token
-  enters the VM.
-- The design for every cloud service, and the decision it waits for, is in
-  [Cloud-Private-Artifact-Fetch.md](../specs/Cloud-Private-Artifact-Fetch.md).
+- A read-only token may be embedded in the setup script itself (operator decision of 2026-12-11).
+  Everyone who uses the environment can read it in the environment's settings, so give each
+  environment its own token, scoped to the artifact repository alone, and rotate it.
+- Never print the token or write it to a file: the setup snapshot keeps whatever the script wrote.
+- Attach the artifact repository to the environment as well; the session's GitHub proxy serves the
+  GitHub API only for attached repositories.
+- How the artifacts are created, where they are uploaded and how setup scripts reach them on every
+  cloud service is in [Cloud-Private-Artifact-Fetch.md](../specs/Cloud-Private-Artifact-Fetch.md).
 
 ## Fallback: registering the hook in the repository
 
