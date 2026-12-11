@@ -132,6 +132,7 @@ pub mod irc_inbound;
 pub mod launch_fence;
 pub mod linear_inbound;
 pub mod local_vm_image_launcher;
+pub mod login_rotation;
 pub mod manager_acp_host;
 pub mod manager_acp_launch;
 pub mod manager_acp_recorder;

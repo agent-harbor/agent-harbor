@@ -123,6 +123,7 @@ mod task_names {
     pub(super) const AREQ_LEDGER_REFRESHER: &str = "AREQ ledger refresher";
     pub(super) const CONVERSATION_SUMMARY_SWEEPER: &str = "conversation summary sweeper";
     pub(super) const BUDGET_PAUSE_COORDINATOR: &str = "budget-pause coordinator";
+    pub(super) const LOGIN_ROTATION: &str = "login rotation";
     pub(super) const PAUSED_PROCESS_RETIRER: &str = "paused-process retirer";
     pub(super) const TRIP_ESCALATOR: &str = "workspace breaker trip escalator";
     pub(super) const MANAGER_EVALUATION_SCHEDULER: &str = "manager evaluation scheduler";
@@ -154,6 +155,10 @@ fn start_budget_pause_workers(state: &AppState, dependency_tasks: &mut Dependenc
     dependency_tasks.push(task_names::PAUSED_PROCESS_RETIRER, retirer.abort_handle());
     let escalator = crate::workspace_breaker_escalation::start_trip_escalator(state);
     dependency_tasks.push(task_names::TRIP_ESCALATOR, escalator.abort_handle());
+    // Credential rotation of expired logins (NI-AREQ3) rides with the
+    // budget workers: like them it acts on what the inbox shows waiting.
+    let rotation = crate::login_rotation::start_login_rotation(state);
+    dependency_tasks.push(task_names::LOGIN_ROTATION, rotation.abort_handle());
 }
 
 /// Prefix used when announcing the server's listening port.
@@ -6752,6 +6757,7 @@ mod tests {
                 task_names::BUDGET_PAUSE_COORDINATOR,
                 task_names::PAUSED_PROCESS_RETIRER,
                 task_names::TRIP_ESCALATOR,
+                task_names::LOGIN_ROTATION,
                 task_names::AREQ_LEDGER_REFRESHER,
                 task_names::USAGE_BINDING_WRITER,
             ]),
@@ -6917,6 +6923,7 @@ mod tests {
                 task_names::BUDGET_PAUSE_COORDINATOR,
                 task_names::PAUSED_PROCESS_RETIRER,
                 task_names::TRIP_ESCALATOR,
+                task_names::LOGIN_ROTATION,
                 task_names::AREQ_LEDGER_REFRESHER,
                 task_names::USAGE_BINDING_WRITER,
             ]),

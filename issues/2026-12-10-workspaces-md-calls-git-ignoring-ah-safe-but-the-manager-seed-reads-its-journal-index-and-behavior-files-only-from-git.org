@@ -1,0 +1,147 @@
+#+TITLE: Workspaces.md calls git-ignoring .ah/ safe, but the Manager seed reads its journal, index and Behavior Files only from git
+
+* Issue
+  :PROPERTIES:
+  :status: provisional (awaiting decision)
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ e7c6710207
+  :area: specs/Workspaces.md, specs/Manager-Agent.md, crates/ah-manager-agent/src/seed_source.rs, crates/ah-cli/src/daemon/runtime.rs
+  :kind: contradiction
+  :severity: high
+  :source: review-ah-p3, spec deep review of Spec-Index-Agent.md and Agent-Memory.md, 2026-12-10
+  :spec: specs/Workspaces.md § State location, § Workspace Directory Structure; specs/Spec-Index-Agent.md § Workspace Index; specs/Manager-Agent.md FM-AREQ22, § The seed
+  :END:
+
+* Observed
+
+  Found by reading; nothing was run. Lines are at e7c6710207. The seed
+  reader and both launch paths below are shipped code.
+
+  Workspaces.md allows ignoring =.ah/= entirely: "It is safe to add =.ah/= to
+  =.gitignore=; AH never requires it to be version-controlled."
+  (Workspaces.md:328). The same spec puts the Manager's state there: "The
+  Manager Agent's external state lives within the workspace's =.ah/=
+  directory" (:255).
+
+  The Manager's context has defaults under =.ah/= and is read from git:
+  - "The committed workspace-root Workspace Index ... (default
+    =.ah/workspace-index.md=)" (Spec-Index-Agent.md:38-40).
+  - The Behavior Files include =.ah/manager/*.md= "in the workspace root
+    repository" (Manager-Agent.md:254). The Manager Journal defaults to
+    =.ah/manager-journal= "in the workspace root repository" (:258).
+  - The seed takes the journal from history: "Only committed work is in the
+    seed; the working tree's is in part 7" (Manager-Agent.md:2538-2539).
+    Part 7, uncommitted work, "is what =git status= lists, ignored files
+    excepted" (:2574-2575). That text is marked Proposed, for the
+    operator.
+  - The shipped reader does the same. It walks the first-parent history of
+    =HEAD=, and its uncommitted part "is what =git status= lists, ignored
+    files excepted" (crates/ah-manager-agent/src/seed_source.rs:11, 31-32).
+    It runs =git status --porcelain=v1 -z --untracked-files=all=, without
+    =--ignored= (:375-378).
+
+  What an ignored =.ah/= loses depends on the launch path:
+  - *Daemon fresh-spawn Manager* (=manager_spawn_from_env=, gated on
+    =AH_MANAGER_WORKSPACE_ROOT=, crates/ah-cli/src/daemon/runtime.rs:440-468):
+    it reads everything through =seed_source=. With =.ah/= ignored, the seed
+    has no Workspace Index, no journal entries and no =.ah/manager/*.md=
+    Behavior Files. It uses =ManagerContextConfig::default()= (:462), so the
+    workspace cannot move these paths out of =.ah/= on this path.
+  - *=ah manager tui --workspace=* (crates/ah-cli/src/manager.rs:190,
+    =manager_seed_assembly::assemble=): it reads the index and the Behavior
+    Files from disk, so those survive. The journal still goes through
+    =read_seed_source= and is lost.
+  - =standing-state.org= is read from disk on every path
+    (seed_source.rs:170-183) and survives.
+
+  Nothing reports the loss: =git add= refuses ignored paths without =-f=,
+  =ah spec bootstrap-index= writes the index without checking whether its
+  output path is ignored, and the seed is simply smaller.
+
+  Workspaces.md:328 is also at odds with two other texts. The repository's
+  own =.gitignore= keeps the VM recipes because they "MUST be checked in"
+  (.gitignore:249-250). Agent-Anti-Halting.md:2457 says =.ah/= "holds tracked repository
+  configuration".
+
+  An example of the configuration: agent-harbor's own =.gitignore= ignores
+  =.ah/*= (:251). Its only exceptions are the VM and devcontainer recipes
+  and the =ah-lib-overlay/= chain (:252-260). No evidence was found of a
+  Manager running with this repository as its workspace root.
+
+* Expected
+
+  Workspaces.md and Manager-Agent.md agree on which =.ah/= paths must be
+  version-controlled. Not specified which way. Proposed: Workspaces.md
+  separates runtime state that may be ignored (for example
+  =.ah/backstore/=, =.ah/semantic-index.db=) from the Manager context that
+  must be tracked (the Workspace Index, the Manager Journal and the
+  =.ah/manager/= Behavior Files). =ah spec bootstrap-index= and the seed
+  reader report a configured context path that git ignores, instead of
+  producing an empty seed part.
+
+* Evidence
+
+  Inferred from reading specs/Workspaces.md, specs/Spec-Index-Agent.md,
+  specs/Manager-Agent.md, crates/ah-manager-agent, crates/ah-cli and
+  =.gitignore= at 85225edc19. Nothing was run. Every quote was re-read at
+  e7c6710207. =runtime.rs= had changed there only below line 1439, so the
+  lines cited above are unchanged; nothing else cited had changed.
+
+  Checked by an independent reader (2026-12-10), which upheld the
+  finding and changed it as follows:
+  - narrowed from "every Manager seed": all three parts are lost only on the
+    daemon fresh-spawn path, and only the journal on =ah manager tui=;
+  - Manager-Agent.md:265-267 is the multi-repo rule, so the git-only
+    quotes are cited from § The seed (2538-2539, 2574-2575) instead;
+  - =.ah/autonomy.md= was dropped, since it is not a default Behavior Path
+    (crates/ah-config-types/src/manager.rs:24);
+  - agent-harbor's =.gitignore= is presented as an illustration only.
+
+  Severity =high=: unlike the other findings of this review, the code is
+  shipped. The daemon fresh-spawn path is how a server runs its Manager
+  (=AH_MANAGER_WORKSPACE_ROOT=; specs/CLI/manager.md,
+  specs/REST-Service/API.md). There, a workspace configured as
+  Workspaces.md:328 calls safe gets a Manager seed without its index,
+  journal or Behavior Files, and nothing reports it: incorrect results on
+  a path in use.
+
+* Related
+
+  - =issues/2026-12-10-the-glossary-names-ah-spec-index-summary-as-the-workspace-index-generator-but-the-shipped-command-is-ah-spec-bootstrap-index.org=:
+    the same Workspace Index, a different defect.
+  - =issues/2026-11-14-the-default-manager-behavior-paths-leave-out-the-autonomy-document-so-the-seed-never-holds-it.org=:
+    another file under =.ah/= that the seed does not hold, for a different
+    reason.
+
+* Confirmation
+
+  Not yet confirmed. The code exists, so a test can be written today, but
+  which statement governs is undecided (see =* Decision needed=). The test
+  below encodes the proposal under =* Expected= and says so in its header.
+
+  A test in crates/ah-manager-agent, on Linux:
+  1. Make a temporary git repository whose =.gitignore= contains =.ah/=.
+  2. Write =.ah/workspace-index.md=, one journal entry under
+     =.ah/manager-journal/2026/12/= and =.ah/manager/role.md=, and commit
+     with =git add -A=.
+  3. Call =read_seed_source= with =ManagerContextConfig::default()=.
+  4. Assert the result reports each of the three configured context paths
+     as ignored by git, naming the path, rather than returning a seed
+     without them.
+  Control: the same repository without the =.gitignore= line yields a seed
+  that carries the index, the entry and the Behavior File, and reports
+  nothing.
+
+* Decision needed
+
+  Must the Manager's context under =.ah/= be version-controlled?
+  - Yes: Workspaces.md:328 is narrowed to runtime state.
+    Supported by Spec-Index-Agent.md:38 ("committed"), Manager-Agent.md
+    FM-AREQ22 and § The seed.
+  - No: the defaults of =workspace-index-path=, =manager-journal-dir= and the
+    Behavior Paths move out of =.ah/=, and the daemon spawn path honours a
+    configured context.
+  The order of authority does not settle it: Workspaces.md:328 is unmarked
+  design text, and the git-only seed text is Proposed. The operator decides.
+  Either answer changes Workspaces.md or the =manager_agent.context=
+  defaults. =bootstrap-index= gains an ignored-path check either way.

@@ -1,0 +1,121 @@
+#+TITLE: Command Execution Tracing credits the blessing variable with eliding the shim's own reads, which needs ABI §3a, and nothing tracks §3a
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 85225edc
+  :area: specs/Command-Execution-Tracing.md, specs/Stackable-Hooks-Coordination-ABI.md, crates/stackable-hooks
+  :kind: gap
+  :severity: medium
+  :source: review-xc-rb-ah, cross-repo consistency review Reprobuild ↔ Agent Harbor, 2026-12-10
+  :spec: specs/Command-Execution-Tracing.md § Build-tool monitors beside the shim
+  :END:
+
+* Observed
+
+  CET presents the blessing variable as what makes a build-tool monitor
+  attribute the shim's own work. It does not mention the busy depth, which
+  is the only mechanism the monitor uses to stop counting the shim's
+  configuration reads and entropy as the action's inputs.
+
+  =specs/Command-Execution-Tracing.md= § "Build-tool monitors beside the shim"
+  (=[status:approved]=), at 85225edc:
+  - :378-383: "*A blessed endpoint.* The monitor still observes what the
+    shim does from inside its own hooks … This includes connecting to the
+    command-trace server and reading its configuration variables. The
+    monitor must therefore be told which daemon connection and which
+    libraries belong to Agent Harbor, so it can attribute those operations to
+    them instead of counting them as the command's own inputs or entropy."
+  - :508-510: "Nothing in Agent Harbor depends on the blessing. Without it
+    the shim's connection is counted as the command's own, which costs the
+    build tool a cache entry and nothing else."
+  - The section's tests (:512-545) check only the variable's value.
+
+  Reprobuild's monitor elides those operations only through the depth.
+  reprobuild-pm =spec/Monitor-Hook-Shim.md= § "Agent Harbor's shim and the
+  blessed daemon connection", at 56b9e70e:
+  - :765-771: "An operation io-mon observes while the depth is non-zero is
+    the participant's own. … This covers file probes, reads and writes,
+    environment, sysctl and clock reads, and entropy reads. With no blessed
+    daemon, or the depth at zero, nothing changes. A process with no
+    =__STACKABLE_BUSY= reads as depth zero."
+  - :538-540: "On Linux the shim's unattributed =getrandom= delays every
+    first publish by one run".
+  - Gate, :888-889: "Under the real Agent Harbor shim with the variable set,
+    a monitored action publishes on its first run and replays from the cache,
+    on macOS and Linux."
+
+  The obligation is written, but only in the ABI, and nothing schedules it:
+  - =specs/Stackable-Hooks-Coordination-ABI.md= § "3a. The participant-busy
+    depth (new)" (:224-381) requires every participant to export
+    =__STACKABLE_BUSY= (:240-241) and raise it around its own work. The header
+    (:16-19) says a *new* item is one "no build ships yet", and :638 expects
+    conformance check C12 to fail on today's crate.
+  - CET cites the ABI for the shared registry (:376-377, "Both hook through
+    one registry") and its § 3 for the monitor observing the shim's own
+    calls (:379). It never cites § 3a and never mentions the depth.
+  - No milestone or issue mentions §3a, the busy depth or C12
+    (=git grep -i -E 'STACKABLE_BUSY|participant-busy|busy depth' 85225edc -- milestones issues=
+    finds nothing).
+
+  So an implementer following CET treats the integration as complete once
+  the variable is set. With the variable alone, the shim's =AH_*= reads and
+  its =getrandom= stay the action's inputs, and Reprobuild's first-run gate
+  cannot pass on Linux.
+
+* Expected
+
+  Not specified in CET. Proposed:
+  - CET § "Build-tool monitors beside the shim" says that attributing the
+    clients' own reads and entropy needs each Agent Harbor preload to raise
+    its own ABI §3a depth, and that the variable alone covers only the
+    endpoint connect and the client image loads.
+  - §3a is tracked as work in =crates/stackable-hooks= and the shims, with
+    ABI conformance check C12 run against the real command-trace shim as its
+    gate.
+  - Until §3a lands, the :508-510 statement says what the build tool loses:
+    first-run publication on Linux, not only a cache entry.
+
+* Evidence
+
+  Inferred from reading; nothing was run. Read at agent-harbor 85225edc and
+  reprobuild-pm 56b9e70e. At 85225edc, =__STACKABLE_BUSY=
+  appears only in the ABI spec. The blessing itself is not on =agents= either
+  (=REPRO_MONITOR_BLESSED_DAEMON= and =monitor_blessing= appear only in specs
+  and issues). issues/2026-11-08-the-command-trace-shim-follows-a-process-started-without-the-session-environment.org
+  places the blessing on =rq-ahsbx/monitor-blessed-daemon-v2=, "pending
+  landing".
+
+  An independent reader re-read every cited text and upheld the finding
+  with one correction. The obligation does exist in an AH spec (ABI §3a),
+  so the gap is CET's integration contract and the absence of any tracking,
+  not a missing requirement. It also judged that the shim's per-session
+  =AH_*= reads, recorded as inputs, are likely (not measured) to keep
+  sessions from sharing records.
+
+* Related
+
+  - issues/2026-12-10-the-approved-build-tool-monitor-blessing-is-not-on-agents.org
+    (same day, spec-vs-implementation audit ah-top-2, on its branch): the
+    variable itself is not landed. This record is about what the variable
+    cannot do even once landed.
+  - reprobuild-pm =issues/2026-12-10-io-mon-reads-one-canonical-stackable-busy-through-rtld-default-but-the-approved-abi-has-one-instance-per-client.md=
+    (the monitor's side of §3a, and Reprobuild's stale "only after the
+    operator approves v1").
+  - reprobuild-pm =issues/2026-12-01-agent-harbors-command-trace-socket-is-a-monitor-loss-in-every-action-so-agent-builds-never-publish.md=.
+
+* Confirmation
+
+  Not yet confirmed. In =crates/ah-command-trace-e2e-tests=, on Linux, with
+  a pinned =repro= and its io-mon shim:
+  1. Run a monitored =repro build= of a one-action project inside a traced
+     launch with =REPRO_MONITOR_BLESSED_DAEMON= set.
+  2. Assert the action publishes on its first run, as the Reprobuild gate
+     (MHS :888-889) requires. Today I expect it not to publish: the action's
+     record lists the shim's =getrandom= and its =AH_*= reads as inputs.
+  3. Assert separately, with ABI conformance check C12 against the real
+     shim, that the shim's depth is non-zero during its constructor's
+     =getenv= and zero during the forwarded application =write=.
+  Negative control: the same build with the shim not loaded publishes on
+  its first run.

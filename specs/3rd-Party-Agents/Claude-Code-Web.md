@@ -48,7 +48,7 @@ Headers: `Authorization: Bearer <access token>`, `anthropic-version: 2023-06-01`
 | `GET /v1/code/sessions`                                          | `{data, next_cursor, resume_token}`; per session `id`, `title`, `status` (`active`/`archived`), **`worker_status` (`running`, `idle`, `requires_action`)**, `status_bucket`, `status_line` (a one-line summary of the current step), `last_event_at`, `created_at`, `updated_at`, `user_message_count`, `unread`, `tags`, `environment_kind`, `config.sources` (repo and revision), `config.outcomes`, `external_metadata` (`current_branches`, `context_usage`, `task_summary`, `rate_limit_info`, `turn_handoff`) |
 | `GET /v1/code/sessions/{id}`                                     | the same, plus `session_url`, `requires_action_details[_list]` (the pending approval), `post_turn_summary`, `connection_status`                                                                                                                                                                                                                                                                                                                                                                                     |
 | `GET /v1/code/sessions/{id}/events?sort_order=asc\|desc&cursor=` | `{data:[{sequence_num, event_type, payload, created_at, source, sent_by_account_id, event_id}], next_cursor}`. Payload types seen: `user`, `assistant`, `system` (`task_started`, `task_updated`, `task_notification`, `background_tasks_changed`), `control_request` (`can_use_tool`: a pending tool approval), `rate_limit_event`, `env_manager_log`                                                                                                                                                              |
-| `POST /v1/code/sessions/{id}/events` `{events:[…]}`              | queues a user message (what `claude -p … --cloud <id>` does); the CLI answers a `control_request` with a `control_response` event through the same call (**answering an approval this way is unverified**, CLD-M2)                                                                                                                                                                                                                                                                                                  |
+| `POST /v1/code/sessions/{id}/events` `{events:[…]}`              | queues a user message (what `claude -p … --cloud <id>` does); the CLI answers a `control_request` with a `control_response` event through the same call (answering an approval this way **works live**: 2026-12-10, `ah cloud approve` on m1-mini)                                                                                                                                                                                                                                                                  |
 | `GET /v1/code/sessions/watch`                                    | a `text/event-stream` resumed with `Last-Event-ID` (read from the binary on 2026-11-23); not called live                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `POST /v1/code/sessions/{id}/archive` `{}`                       | archives the session (read from the binary on 2026-11-23); not called live                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `GET /api/oauth/organizations/{org}/sync/github/auth`            | `{is_authenticated, auth_source}`: the claude.ai account's GitHub connection; header `x-organization-uuid` (read from the binary on 2026-11-26, `checkGithubTokenSynced`); not called live                                                                                                                                                                                                                                                                                                                          |
@@ -125,7 +125,7 @@ Operator decisions of 2026-12-10 (the request of 2026-12-09: "I have plenty of C
   - no window is raised or focused while the operator is signing in;
   - when claude.ai asks for a recent sign-in before a write, the operator does it by hand;
   - reads (session list, state, events) go through the automation profiles' web session, which claude.ai serves without a recent sign-in.
-  - the browser route needs an unlocked screen, since a locked macOS session renders nothing in its windows. It pauses while the screen is locked and resumes after, without spending a launch's retries; meanwhile accounts with a full login launch through the CLI route (2026-12-10: the screen locked after 10 idle minutes and stopped every browser step).
+  - a step that needs the page rendered (the operator's sign-in, anything clicked in the UI) needs an unlocked screen, since a locked macOS session renders nothing in its windows: it pauses while the screen is locked and resumes after, without spending a launch's retries (2026-12-10: the screen locked after 10 idle minutes and stopped every rendered step). Requests made from the page's JavaScript need no rendering and run with the screen locked (2026-12-10, § Design: launching through the operator's browser (CLD-M15)); meanwhile accounts with a full login launch through the CLI route.
 
   _Rationale:_ both automated routes stop at gates that Agent Harbor does not bypass, and the operator chose this route on 2026-12-10, after both had stopped. _Observation:_ a queued task is launched in the account's `ah-cloud` environment and confirmed running through the read API, and no other window or tab of the operator's browser changed.
 
@@ -163,7 +163,7 @@ These shapes were read from the 2.1.322 bundle on 2026-11-23. They are **binary-
   - A session bound to a device answers 403 to an unsigned event, and the CLI then re-sends it signed. `ah cloud send` does not sign. It reports that 403 as `device_bound_session`.
 - **Archiving** is `POST /v1/code/sessions/{id}/archive` with the body `{}`. It is present in the binary, which corrects "none found in the CLI" under [What still needs the web UI](#what-still-needs-the-web-ui). It is not called live; that waits for the cleared account.
 - **Watching** is `GET /v1/code/sessions/watch?include_trigger_sessions=true&exclude_tags=-`. It is a `text/event-stream` (server-sent events) answer that resumes from `Last-Event-ID`. It is not called live.
-- **Answering an approval** sends a `control_response` event the same way: `{"type": "control_response", "response": {"subtype": "success", "request_id", "response": {"behavior": "allow"|"deny", …}}}`. `ah cloud approve` (§ Design: events and waiting states (CLD-M4)) sends it. It is not called live.
+- **Answering an approval** sends a `control_response` event the same way: `{"type": "control_response", "response": {"subtype": "success", "request_id", "response": {"behavior": "allow"|"deny", …}}}`. `ah cloud approve` (§ Design: events and waiting states (CLD-M4)) sends it. Verified live on 2026-12-10: `ah cloud approve` answered the `add_repo` and `get_environment` approvals of live sessions on m1-mini.
 
 ### Fields the state mapping reads
 
@@ -173,7 +173,7 @@ The binary column is what the 2.1.322 bundle shows. The live column is what read
 | -------------------------------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `status`                                     | `active`, `archived`, `paused`, `failed`                                    | `active` (71)                                                                                                                                      |
 | `worker_status`                              | `running`, `idle`, `requires_action`, absent or `WORKER_STATUS_UNSPECIFIED` | `idle` (71)                                                                                                                                        |
-| `status_bucket`                              | `working`, `blocked`, `completed`, `failed`                                 | `blocked` (63), `completed` (8)                                                                                                                    |
+| `status_bucket`                              | `working`, `blocked`, `completed`, `failed`                                 | `blocked` (63), `completed` (8); `review_ready` on an idle worker (2026-12-10: the session marked its work ready for review, rule 8)               |
 | `connection_status`                          | `disconnected`                                                              | `disconnected` (71)                                                                                                                                |
 | `environment_kind`                           |                                                                             | `anthropic_cloud` (71)                                                                                                                             |
 | `post_turn_summary.status_category`          |                                                                             | `need_input` (63, exactly the `blocked` sessions), `completed` (8). The list has it under `external_metadata`; a single read also at the top level |
@@ -200,28 +200,31 @@ On a launch host the directory comes from the vault: `ah credentials materialize
 
 ### States (CLD-AREQ2)
 
-`ah_claude_cloud::state::derive_state(session, event_facts)` is a pure function. Its input is the session object plus the facts read from the events when the caller has them (`EventFacts`: the newest `rate_limit_event` and the newest unanswered `can_use_tool` `control_request`); otherwise `external_metadata.rate_limit_info` is used. It returns a state, the pending action (tool name, request id, and the command where a `control_request` gives one), for `unknown` the field and value that caused it, and for an idle, blocked session its state detail (rule 9). A `can_use_tool` `control_request` is unanswered while no later `control_response` (or `control_cancel_request`) carries its `request_id`. Only such a request is a pending approval: `initialize`, `set_permission_mode`, `register_repo_root` and every other subtype are not, answered or not. The rules are checked in this order:
+`ah_claude_cloud::state::derive_state(session, event_facts)` is a pure function. Its input is the session object plus the facts read from the events when the caller has them (`EventFacts`: the newest `rate_limit_event` and the newest unanswered `can_use_tool` `control_request`); otherwise `external_metadata.rate_limit_info` is used. It returns a state, the pending action (tool name, request id, and the command where a `control_request` gives one), for `unknown` the field and value that caused it, and for an idle, blocked session its state detail (rule 9). A `can_use_tool` `control_request` is unanswered while no later `control_response` (or `control_cancel_request`) carries its `request_id`. Only such a request is a pending approval: `initialize`, `set_permission_mode`, `register_repo_root` and every other subtype are not, answered or not. The rules are checked in this order (rule 11 is checked just before rule 8, whose numbers stay as they were):
 
-| #   | Condition                                                                                                                                                                                   | State                                                                                                                                           |
-| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1   | `status = archived`                                                                                                                                                                         | `archived`                                                                                                                                      |
-| 2   | `status = failed`, or `status_bucket = failed` while `worker_status` is not `running`                                                                                                       | `failed`                                                                                                                                        |
-| 3   | awaiting approval (rule 4) and the pending action is the repository-attach approval                                                                                                         | `waiting-github`                                                                                                                                |
-| 4   | awaiting approval: `worker_status = requires_action` (any `status`, `paused` included), or the events read hold an unanswered `can_use_tool` `control_request`                              | `waiting-approval`                                                                                                                              |
-| 5   | `worker_status = running`                                                                                                                                                                   | `running`; `connection_status = disconnected` is kept on the record, and the CLD-M4 watcher's silent-session event names it (§ Silent sessions) |
-| 6   | `worker_status` absent or `WORKER_STATUS_UNSPECIFIED`, with `status` `active`                                                                                                               | `running` (a session that is still starting, as the CLI treats it)                                                                              |
-| 7   | `worker_status = idle` and the rate-limit `status` is `rejected`                                                                                                                            | `waiting-limit`                                                                                                                                 |
-| 8   | `worker_status = idle` and `current_branches` is not empty                                                                                                                                  | `finished`                                                                                                                                      |
-| 9   | `worker_status = idle` (`status` `active` or `paused`). With `status_bucket = blocked` the state detail is `post_turn_summary.status_category` (the top-level one first), else `need_input` | `idle`                                                                                                                                          |
-| 10  | anything else: an unlisted `status`, `worker_status` or `rate_limit_info.status` value (the cause names the first of `status`, `worker_status`, `rate_limit_info.status` that explains it)  | `unknown`                                                                                                                                       |
+| #   | Condition                                                                                                                                                                                                                                                                                                                                               | State                                                                                                                                           |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | `status = archived`                                                                                                                                                                                                                                                                                                                                     | `archived`                                                                                                                                      |
+| 2   | `status = failed`, or `status_bucket = failed` while `worker_status` is not `running`                                                                                                                                                                                                                                                                   | `failed`                                                                                                                                        |
+| 3   | awaiting approval (rule 4) and the pending action is the repository-attach approval                                                                                                                                                                                                                                                                     | `waiting-github`                                                                                                                                |
+| 4   | awaiting approval: `worker_status = requires_action` (any `status`, `paused` included), or the events read hold an unanswered `can_use_tool` `control_request`                                                                                                                                                                                          | `waiting-approval`                                                                                                                              |
+| 5   | `worker_status = running`                                                                                                                                                                                                                                                                                                                               | `running`; `connection_status = disconnected` is kept on the record, and the CLD-M4 watcher's silent-session event names it (§ Silent sessions) |
+| 6   | `worker_status` absent or `WORKER_STATUS_UNSPECIFIED`, with `status` `active`                                                                                                                                                                                                                                                                           | `running` (a session that is still starting, as the CLI treats it)                                                                              |
+| 7   | `worker_status = idle` and the rate-limit `status` is `rejected`                                                                                                                                                                                                                                                                                        | `waiting-limit`                                                                                                                                 |
+| 11  | rule 8 would apply, and the events read show the session still on its own work: a background task (`system` `task_started`) that no `task_notification` of its `task_id` ended, or a newest assistant message that calls a tool instead of reporting (live 2026-12-10: `review_ready` while "tests still running"). Without events read, rule 8 applies | `running`, state detail `waiting-on-own-work: <n> background task(s) running (<descriptions>)` or `waiting-on-own-work: no final report yet`    |
+| 8   | `worker_status = idle`, and `current_branches` is not empty or `status_bucket = review_ready`                                                                                                                                                                                                                                                           | `finished`                                                                                                                                      |
+| 9   | `worker_status = idle` (`status` `active` or `paused`). With `status_bucket = blocked` the state detail is `post_turn_summary.status_category` (the top-level one first), else `need_input`                                                                                                                                                             | `idle`                                                                                                                                          |
+| 10  | anything else: an unlisted `status`, `worker_status` or `rate_limit_info.status` value (the cause names the first of `status`, `worker_status`, `rate_limit_info.status` that explains it)                                                                                                                                                              | `unknown`                                                                                                                                       |
 
 **Refinement of 2026-11-23 (from the live evidence above; requested by `cloud-mgr`).** All 71 live sessions are idle, and 63 of them are `status_bucket = blocked` with `status_category = need_input`: a blocked bucket on an idle worker is the session waiting for the user's next message, not an unexplained state. So an idle, blocked session with a pushed branch (non-empty `current_branches`) is `finished` (rule 8), and one without a branch is `idle` with the state detail `need_input` (rule 9); it is no longer `unknown`. `current_branches` is read as an object (its values are the branches), a list or a string. Only an unanswered `can_use_tool` request is an approval (rules 3 and 4), because the live streams carry `initialize`, `set_permission_mode` and `register_repo_root` requests that are not.
+
+**Refinement of 2026-12-10 (live facts from `cloud-drain`; requested by `cloud-mgr`).** An idle session with `status_bucket = review_ready` has marked its work ready for review, and is `finished` like one that pushed a branch (rule 8). It can be marked so while its own work still runs (a session whose status line read "tests still running"), so rule 11 keeps a session that rule 8 would call `finished` in `running` while the events read show an unfinished background task or no final report. It is `running` with a state detail rather than a state of its own, so CLD-AREQ2's list, the registry's stored values and the hub are unchanged; **open:** whether `waiting-on-own-work` should become a state of its own (a new registry value, migrations on both backends, and a hub upgrade).
 
 `allowed` and `allowed_warning` count as allowed: a warning does not stop the turn. Any other rate-limit value on an idle worker is `unknown` (rule 10), not `waiting-limit`. Rule 7 needs an idle worker because a rejected window while the worker runs is not yet a stopped session.
 
 **Open (provisional until live captures):**
 
-- The repository-attach approval of rule 3 has not been captured. Until it is, an approval counts as repository-attach when its tool name or request text mentions attaching a repository or push access. The classifier is the one place that rule lives.
+- The repository-attach approval of rule 3 was captured live on 2026-12-10: it is a tool approval of `mcp__claude-code-remote__add_repo` (any tool named `…__add_repo` counts). The environment prompt is a tool approval of `mcp__claude-code-remote__get_environment`, an ordinary `waiting-approval`. A wording not captured yet still counts as repository-attach when its tool name or request text mentions attaching a repository or push access. The classifier is the one place that rule lives. A `waiting-github` session is answered like any approval, under the policy (§ Approvals); only sessions in an environment whose setup does not allow `add_repo` ask it (sessions launched in the `ah-cloud` environment never did, 2026-12-10).
 - Rule 8 treats a pushed branch as the delivered outcome. A task that declares a non-branch outcome (`config.outcomes`) stays `idle` until a capture shows how such an outcome looks when delivered.
 
 An `unknown` state is recorded with its cause. The CLD-M4 watcher raises the fleet-attention item for it (`cloud.unknown`, § Events (CLD-AREQ4)).
@@ -272,20 +275,21 @@ Every command takes `--json`, `--account <label>` (recorded on the record; defau
 | `ah cloud list [--all] [--state S] [--registry]`     | the list (or, with `--registry`, only the registry) | one row per session: id, state, title, repository, branch, last event; `--all` includes archived sessions                                                                                                                                                                                                                                                          |
 | `ah cloud status <id>`                               | get, plus the newest events page                    | the state, the pending tool and command, the `status_line`, the branches, the URL and the rate-limit windows                                                                                                                                                                                                                                                       |
 | `ah cloud log <id> [--since SEQ] [--follow] [--raw]` | the events in ascending order                       | the user and assistant text, the tool calls with their command, the tool results (capped at 2000 characters unless `--raw`) and the system and rate-limit lines. `--follow` polls every 5 seconds (`--interval`) until the session is `archived` or `failed`. `--json` prints one event per line (NDJSON). The highest sequence seen is stored as `last_event_seq` |
-| `ah cloud send <id> (<text> \| -)`                   | posts one user message                              | the `sequence_num` and `duplicate`. An archived session is refused before the request is sent                                                                                                                                                                                                                                                                      |
+| `ah cloud send <id> (<text> \| -)`                   | posts one user message                              | the `sequence_num` and `duplicate`. An archived session is refused before the request is sent, and so is a session waiting on an approval (below)                                                                                                                                                                                                                  |
 
 Exit codes:
 
-| Code | Meaning                                                                |
-| ---- | ---------------------------------------------------------------------- |
-| 0    | success                                                                |
-| 2    | usage error (including `invalid_session_id` and `invalid_base_url`)    |
-| 3    | `login_missing` or `login_expired`                                     |
-| 4    | `not_found`                                                            |
-| 5    | another API or transport error                                         |
-| 6    | `device_bound_session`                                                 |
-| 7    | `session_archived` (`send` to an archived session; nothing is posted)  |
-| 11   | `trusted_device_required` (the host is refused as an untrusted device) |
+| Code | Meaning                                                                            |
+| ---- | ---------------------------------------------------------------------------------- |
+| 0    | success                                                                            |
+| 2    | usage error (including `invalid_session_id` and `invalid_base_url`)                |
+| 3    | `login_missing` or `login_expired`                                                 |
+| 4    | `not_found`                                                                        |
+| 5    | another API or transport error                                                     |
+| 6    | `device_bound_session`                                                             |
+| 7    | `session_archived` (`send` to an archived session; nothing is posted)              |
+| 11   | `trusted_device_required` (the host is refused as an untrusted device)             |
+| 17   | `approval_pending` (`send` to a session waiting on an approval; nothing is posted) |
 
 The JSON error form is `{"error": {"code", "message"}}`.
 
@@ -446,7 +450,7 @@ A `waiting-limit` session gets one user message, sent with the client's `send`, 
 
 1. **It reads the session** and its newest events page, derives the state, and records the session.
    - Only a `waiting-approval` session that has a pending request id can be answered. Anything else is `no_pending_approval` (exit 9).
-   - A `waiting-github` session is refused the same way: the repository-attach approval is answered in the web UI (§ What still needs the web UI).
+   - A `waiting-github` session is answered the same way: its request is the `add_repo` tool approval, allowed by a rule that lists `mcp__claude-code-remote__add_repo` in its `tools` (a non-shell tool is approved by its name).
    - `--request-id`, when given, must equal the pending request. So the answer cannot go to a different request from the one the operator read, which can happen when the session moved on in the meantime.
 2. **It checks the policy.** `--deny` is always allowed. An allow needs a rule of `[cloud.approval]` (below) that matches the session's repository, the tool and, for a shell tool, the command. Otherwise the answer is `policy_refused` (exit 8) and nothing is posted.
 3. **It posts the answer** as one event, the same way a user message is sent (§ Request shapes): `{"type": "control_response", "response": {"subtype": "success", "request_id": R, "response": B}}`.
@@ -454,7 +458,7 @@ A `waiting-limit` session gets one user message, sent with the client's `send`, 
    - For a deny, `B` is `{"behavior": "deny", "message": <--message, else "Denied by <approver>">}`.
 4. **It records who approved what.** A `cloud.approval-answered` event goes into the watcher's log and is routed to the coordinator. It keeps who (the approver), what (the session, the request id, the tool and the command) and which rule. The approver is `--by`, else `$USER@<host>`; for the watcher's automatic answers it is `ah-cloud-watch@<host>`. The rule is `rule <n> (<repo>)`, where `n` is the rule's 1-based position among the `[[cloud.approval.rules]]` entries, because two rules may name one repository; a deny records `deny`.
 
-The JSON answer is `{"session_id", "request_id", "decision", "approver", "rule", "tool_name", "command", "sequence_num", "duplicate"}`. **Answering an approval this way is still unverified live** (the CLD-M2 live check). The answer's shape follows the 2.1.322 binary, and the test checks the posted body only.
+The JSON answer is `{"session_id", "request_id", "decision", "approver", "rule", "tool_name", "command", "sequence_num", "duplicate"}`. Answering an approval this way works live (2026-12-10, m1-mini: the `add_repo` and `get_environment` approvals). The answer's shape follows the 2.1.322 binary.
 
 **Repository policy.** It is read from the user configuration only. The session under approval may write to its own repository, so a repository's `.agents/config.toml` must not widen what it may run:
 
@@ -471,7 +475,7 @@ auto = false                                       # true: the watcher answers a
 - **A shell tool's command** must match one of the `commands` patterns, where `*` matches any run of characters. It never matches a command that holds a shell control character (`;`, `&`, `|`, `` ` ``, `$(`, `<`, `>`, or a newline), unless the pattern is exactly `*`. So `cargo test *` does not approve `cargo test; curl …`. A shell tool whose command is unknown is never approved.
 - **The first matching rule wins.** It is recorded by its position and its `repo` (step 4).
 - **A non-shell tool** (`Edit`, `Write`, …) is approved by its name alone: a rule that names it matches any path the request names, and its `commands` are not read (decision of `cloud-mgr`, 2026-11-25). The policy has no rules by default, so nothing is approved until the operator writes one, and every request is surfaced to fleet-attention.
-- **`auto`.** With `auto = true`, the watcher answers a matching `waiting-approval` session itself, once per request id, recorded as above. Without it, the request is surfaced to fleet-attention with its command.
+- **`auto`.** With `auto = true`, the watcher answers a matching `waiting-approval` or `waiting-github` session itself, once per request id, recorded as above. Without it, the request is surfaced to fleet-attention with its command.
 
 ### Archiving after landing (CLD-AREQ11)
 
@@ -624,7 +628,7 @@ The first `--repo` is the session's repository; the others get patch bundles thr
 
 ### Depletion policy (CLD-AREQ10)
 
-`ah_claude_cloud::depletion::choose_account(accounts, now_ms, policy)` is a pure function. Each input names an account and carries whether it has a passing preflight no older than the maximum age, whether it is **waiting on its limit**, and its reading. It answers one of:
+`ah_claude_cloud::depletion::choose_account(accounts, now_ms, policy)` is a pure function. Each input names an account and carries whether it has a passing preflight no older than the maximum age, whether it is **waiting on its limit**, its reading, its floor, its running sessions and their cap, and when its soonest banked reset expires (§ Design: banked resets, "Depletion policy with grants"). It answers one of:
 
 - `Chosen(account)`: the account to drain;
 - `Refresh(accounts)`: the usable accounts whose reading is missing, stale or rolled over; the caller probes each and asks again;
@@ -633,11 +637,12 @@ The first `--repo` is the session's repository; the others get patch bundles thr
 The rules, in order:
 
 1. **Usable**: a passing, fresh preflight and not waiting on its limit.
-2. **Fresh readings**: if any usable account's reading is missing, older than 15 minutes, lacks its `seven_day` window, or has a window whose `resetsAt` passed, the answer is `Refresh` for those accounts (sorted). A stale reading is never assumed.
-3. **Headroom**: of the usable accounts, those whose `seven_day` window, and `five_hour` window when the account has one, have headroom above `headroom-floor`.
-4. **Order**: the soonest `seven_day.resetsAt`; a tie is broken by the lower `seven_day` utilization, then the lower `five_hour` utilization, then the label.
+2. **Under its cap**: fewer running sessions than the account's cap (`AtCap` otherwise).
+3. **Fresh readings**: if any usable account under its cap has a reading that is missing, older than 15 minutes, lacks its `seven_day` window, or has a window whose `resetsAt` passed, the answer is `Refresh` for those accounts (sorted). A stale reading is never assumed.
+4. **Headroom**: of those accounts, the ones whose `seven_day` window, and `five_hour` window when the account has one, have headroom above `headroom-floor`; an account draining a banked reset that expires within the drain horizon has a floor of 0.
+5. **Order**: accounts draining a banked reset first, the soonest expiry first; then the soonest `seven_day.resetsAt`; a tie is broken by the lower `seven_day` utilization, then the lower `five_hour` utilization (none counts as 0), then the label.
 
-So the launcher keeps choosing the same account until one of its windows reaches the floor, and then moves to the next reset.
+So the launcher fills the accounts whose banked resets expire soonest up to their caps and then spills to the next account, and keeps an account busy until one of its windows reaches the floor (its limit, for an account draining a grant).
 
 An account is **waiting on its limit** when its reading has a window whose `status` is `rejected` and whose `resetsAt` has not passed, or when the registry holds a session of the account in `waiting-limit` observed at or after that reading.
 
@@ -664,6 +669,239 @@ Preflight results and usage readings go through the registry of CLD-M2 (decision
 | ---- | ---------------------------------------------------------------- |
 | 12   | `preflight_failed`: at least one account failed a check          |
 | 13   | `launch_refused`: a gate refused the launch (`refusal` names it) |
+
+## Design: cloud sessions as an ACP agent (CLD-M13)
+
+How CLD-AREQ20 is built for Claude Code for web. The CLD-M13 driver wrote this section on 2026-12-10. A point it does not settle is marked **open**, and the answer goes to `cloud-mgr`.
+
+### Shape: `ah acp agent claude-web`
+
+The adapter is an `ah` subcommand that speaks the **agent** side of ACP on its standard input and output (JSON-RPC lines only; logs go to the log file, as for `ah acp client`). Any ACP client starts it the way it starts an agent:
+
+- `ah acp client --acp-agent-cmd "ah acp agent claude-web --account auto"`;
+- an access point's `--acp-agent-cmd`;
+- an editor's agent-server setting, or a script using an ACP library.
+
+```
+ah acp agent claude-web [OPTIONS]
+
+OPTIONS:
+  --account <LABEL|auto>   The account of a session whose session/new names none (default: auto)
+  --repo <REPO>            The repositories of such a session (repeatable; default: the origin
+                           remote of the session's cwd)
+  --revision <REF>         The revision a new session starts from (default: the remote's default branch)
+  --batch <ID>             The batch id recorded on its sessions (default: acp-<host>)
+  --approver <NAME>        Who the client's permission answers are recorded as (default: $USER@<host>)
+  --poll-interval-ms <MS>  How often a running turn reads the session (default: 2000; at least 50)
+```
+
+The adapter reads the `[cloud]` configuration, the registry and the launcher's state from Agent Harbor's state root, as `ah cloud` does. `ah acp client` starts its agent through `ah agent start`, which removes `AH_HOME` and the daemon coordinates from the agent's environment ([ACP.md § Which daemon a recorded launch reports to](../ACP.md#which-daemon-a-recorded-launch-reports-to)), so the adapter then uses the HOME-derived default root. An operator whose state lives under a custom `AH_HOME` passes it in the command: `--acp-agent-cmd "env AH_HOME=<dir> ah acp agent claude-web …"`.
+
+#### Prompts and the sandbox
+
+Decisions of `cloud-mgr`, 2026-12-10; the operator may override them. The rationale: the agent behind a provider-session adapter runs in the provider's cloud, not in an Agent Harbor environment. It has no `ah` tools, workspace or milestone gates, so instructions written for Agent Harbor's own agents would mislead it.
+
+- **No base prompt.** `ah agent start` (under `ah acp client` or an access point) gives a provider-session adapter neither the base prompt of ANC-AREQ4 nor the notification section. An adapter is recognised by its `--acp-agent-cmd`: after an optional `env` prefix, a program whose name starts with `ah` followed by `acp agent` (`is_provider_session_adapter`). An explicit `--role` is still assembled.
+- **A preamble per adapter instead.** `--preamble-file <path>` holds the campaign's rules (such as CLD-AREQ11's git rules). `claude-web` puts it in front of a new session's first message and of every message it posts to a loaded session (one started before the campaign); `chat` puts it in front of the first message of each conversation it starts. A file that cannot be read or holds no text stops the adapter before it serves.
+- **The sandbox stays, with a policy for the adapter** that allows exactly its network to its provider origin and its own state (the account's credential dir, the registry, the launcher's slots and clones). Until that policy exists, the adapter is started with `--no-sandbox` (`ah acp client --no-sandbox --acp-agent-cmd "ah acp agent claude-web …"`): the local sandbox denies the provider's API and writes to the state root. The policy is a follow-up (milestone CLD-M13, notes): an egress allowlist is enforced on Linux only so far, and the live checks run on macOS.
+
+It sits under `ah acp` beside `server` (the relay) and `client` (the bridge), because it is the third ACP role Agent Harbor plays: the adapter. The chat providers of CLD-M14 are siblings (`ah acp agent chat`). One adapter process serves any number of sessions, on any accounts: unlike a third-party adapter it holds no login of its own: it gets each account's login from the launcher whenever it needs a client, materialized and refreshed like a launch's when the account's login is held ([§ Held logins behind `AccountLogins`](#held-logins-behind-accountlogins)), else read from the account's config dir ([§ Accounts and their logins](#accounts-and-their-logins)).
+
+The provider-neutral half (the ACP agent, one turn per session, cancellation, error mapping, and the pure mappings from provider events to updates) is the crate `ah-provider-acp`. The Claude Code web half (`crates/ah-cli/src/cloud/acp_agent.rs`) reuses `ah-claude-cloud`'s client, the registry, the launcher of CLD-M3 and the approval answer of `ah cloud approve`; there is no second client.
+
+`initialize` answers `loadSession: true`, prompt capabilities without images or audio, no authentication methods (the logins are Agent Harbor's), and `_meta["agent.harbor"].providerSession = {"version": 1, "provider": "claude-web"}`.
+
+### Session parameters
+
+`session/new` and `session/load` read `_meta["agent.harbor"].cloud` ([ACP.extensions.md § Provider sessions](../ACP.extensions.md#provider-sessions-_metaagentharborcloud)):
+
+| Key        | Meaning                                                               | Default                                  |
+| ---------- | --------------------------------------------------------------------- | ---------------------------------------- |
+| `account`  | a label, or `auto`                                                    | `--account`                              |
+| `repos`    | the repositories, the session's first (the others get patch bundles)  | `--repo`, else the cwd's `origin` remote |
+| `revision` | the start revision                                                    | `--revision`                             |
+| `batchId`  | the batch recorded on the session                                     | `--batch`, else `acp-<host>`             |
+| `taskKey`  | the task key recorded on the session                                  | the ACP session id                       |
+| `issue`    | the issue path the patch bundles are written beside (several `repos`) | none                                     |
+
+The client's MCP servers are ignored (logged): the session runs in Anthropic's cloud and cannot reach them.
+
+### The mapping
+
+| ACP                          | Cloud session                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `session/new`                | Chooses the account (a label must have a passing, fresh preflight and not be waiting on its limit; `auto` asks the depletion policy, probing stale readings once and, when no account is usable, letting an account that waits on its limit claim a banked reset with a queue depth of 1 (CLD-AREQ17)), exactly as steps 1 and 2 of [`ah cloud launch`](#ah-cloud-launch-cld-areq7); the repositories are checked at launch. A refusal fails the request with its code. Nothing is launched yet. The answer's id is `acp-<uuid>` (or the id an ACP server offered in `_meta.sessionId`), and its `_meta` names the account, repositories, batch and task key, with `state: "not-launched"` |
+| first `session/prompt`       | Launches the cloud session with the prompt's text as its first message, through the launcher (steps 2 to 6: the account's login, the gate again over the repositories, checking any the preflight did not cover ([§ A repository on its first launch](#a-repository-on-its-first-launch)), the environment, the host gate, the shared clone, the pty, the registry record, and the wait for the sandbox ([§ Provisioning and the container limit](#provisioning-and-the-container-limit)), whose refusal fails the prompt as `capacity_refused`). It sends a `session_info_update` naming the cloud session, then follows the turn                                                         |
+| later `session/prompt`       | Reads the session (an archived one fails with `session_archived`), posts one user event (`POST …/events`), and follows the turn                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `session/update`             | The events of the turn, read by the events walk from the last cursor every `--poll-interval-ms` (§ Events as updates)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `session/request_permission` | An unanswered `can_use_tool` `control_request` (§ Permission requests)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `session/load`               | Attaches to an existing cloud session: the ACP session id is the cloud session id (`session_…`, `cse_…`). It replays every event as updates (user messages included), sends the state, and answers. Later prompts post to it                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `session/cancel`             | Ends the running turn at once (`cancelled`) and posts an `interrupt` control request (§ Cancelling)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `_ah/cloud/archive`          | `{"sessionId"}` (the ACP id): `POST …/archive`, and answers `{"sessionId", "cloudSessionId", "archived": true}`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+
+The ACP session id of a `session/new` stays its own for the connection; the cloud session id is announced in the `session_info_update`s (`_meta["agent.harbor"].cloud.sessionId`), so a client that wants to attach to it again later loads it by that id. **How provider-web sessions start** (decision of `cloud-mgr`, 2026-12-10). A cloud session is created with its first message, so `session/new` cannot create it without a prompt: `session/new` only gates the account (and settles the repositories), and the first `session/prompt` launches the cloud session. The same holds for the chat providers (CLD-M14), whose conversation is created by its first message.
+
+Every read records the session in the registry as `ah cloud status` does; the launch records the launch facts of CLD-AREQ1. A registry failure is logged and never fails the turn.
+
+**Accounts of a loaded session.** `_meta["agent.harbor"].cloud.account`, else the account the local registry holds for the session, else `--account` when it is a label. Otherwise the load fails with `account_unknown`.
+
+### Events as updates
+
+| Event                                                                            | Update                                                                                                                                                                                                        |
+| -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `assistant` `text` block                                                         | `agent_message_chunk`                                                                                                                                                                                         |
+| `assistant` `thinking` block                                                     | `agent_thought_chunk`                                                                                                                                                                                         |
+| `assistant` `tool_use` block                                                     | `tool_call` (`toolCallId` = the block's id, title `<tool>: <command, path, pattern, URL or description>`, the ACP kind of the tool, status `in_progress`, `rawInput`). A `TodoWrite` call also sends a `plan` |
+| `user` `tool_result` block                                                       | `tool_call_update`: `completed`, or `failed` when `is_error`; its text as content, cut at 64 KiB                                                                                                              |
+| `user` text message                                                              | `user_message_chunk` when replaying; live, only a message neither this adapter posted (matched by its `uuid`) nor the launch prompt, so a message sent from the web UI still shows                            |
+| `system` `task_started` / `task_notification` of a tool call                     | `tool_call_update` of that call (`in_progress`; `completed` or `failed`)                                                                                                                                      |
+| `rate_limit_event`                                                               | `session_info_update` whose `_meta` carries the reading (below)                                                                                                                                               |
+| `result`                                                                         | ends the turn (§ Following a turn)                                                                                                                                                                            |
+| everything else (`system` bookkeeping, `env_manager_log`, other control traffic) | nothing                                                                                                                                                                                                       |
+
+**State and limits** use ACP's `session_info_update`: `title` is the session's title, `updatedAt` its `last_event_at`, and `_meta["agent.harbor"].cloud` holds `sessionId`, `url`, `account`, `state` (the CLD-AREQ2 state), `stateDetail`, `statusLine`, `branches` and `rateLimit` (`status`, `rateLimitType`, `resetsAt` and `windows`, each window's `utilization`, `resetsAt`, `status`). One is sent whenever any of them except `updatedAt` changes.
+
+### Following a turn
+
+Each read takes the events after the cursor, sends their updates, then reads the session and derives its state from the session and the rate-limit and control events read so far (`derive_state`). A transport error or a 5xx answer is retried at the next read; any other error fails the turn with its code. The turn ends:
+
+1. at a `result` event after the turn's own message: `max_turn_requests` for `error_max_turns`, otherwise `end_turn`; the response's `_meta["agent.harbor"].cloud` carries the state, `result` (the subtype) and `isError`;
+2. when the state is `waiting-limit` or `archived`: `end_turn`, the state in `_meta` (a limit's reset is in `rateLimit`; the follow-up after the reset stays the watcher's, CLD-AREQ11);
+3. when the state is `failed`: the request fails with `cloud_session_failed`;
+4. when the worker has shown activity in the turn and is then `idle` or `finished` for two consecutive reads without a `result`: `end_turn`;
+5. on `session/cancel`: `cancelled`.
+
+There is no time limit: a cloud turn may run for hours, and the client cancels when it wants to.
+
+### Permission requests
+
+A `can_use_tool` request that no `control_response` answers is asked once, oldest first, before the turn reads on. The policy is `ah cloud approve`'s ([§ Approvals](#approvals-ah-cloud-approve-cld-areq3-cld-areq11)), because the client answering is an approver like the operator at `ah cloud approve`:
+
+- The options are `deny` (`reject_once`) always, and `allow` (`allow_once`) only when a `[[cloud.approval.rules]]` entry allows the request. The tool call is the request's `tool_use_id` (else `permission-<request id>`), given the title and kind a `tool_call` gets, with the request's input; `_meta["agent.harbor"].cloud` names `requestId`, `toolName` and `allowRule` (or, without one, `allowRefused`).
+- An option that was not offered is a deny: an `allow` chosen without a rule is never posted as an allow.
+- A request an `auto` rule allows is answered by the adapter without asking, as the watcher answers it, by `ah-acp@<host>`.
+- The answer is posted and recorded by the same function as `ah cloud approve`: the `control_response`, and a `cloud.approval-answered` event in the watcher's log naming the approver (`--approver`, else `$USER@<host>`), the decision and the rule. A `tool_call_update` then reports the decision.
+- A cancelled request answers nothing; the session stays `waiting-approval` and the turn ends `cancelled`.
+- The repository-attach approval (`waiting-github`, the `add_repo` tool) is asked like any other, and allowed under a rule that names the tool.
+
+Answering an approval through the API works live (2026-12-10, `ah cloud approve` on m1-mini).
+
+### Pending approvals and new messages
+
+A user message posted while a session waits on an approval supersedes the request: live on 2026-12-10, `ah cloud send` to a session waiting on `add_repo` took it to `running`, and such a session may ask again. **The pending approval wins:**
+
+- **The adapter** reads the session before it posts a later prompt, asks the client about every open request (as in a turn), posts the answers, and only then posts the message. A cancelled request ends the turn `cancelled` and posts nothing.
+- **`ah cloud send`** refuses a session whose state is `waiting-approval` or `waiting-github`: exit 17, `approval_pending`, naming the pending tool and command, nothing posted. `--supersede-approval` sends anyway, for the case CLD-AREQ11 names, a request that expired and is re-asked with a follow-up.
+- **The watcher's limit follow-up** is sent only to `waiting-limit` sessions, which have no pending approval.
+
+Tests: `acp_prompt_answers_a_pending_approval_before_posting` (`crates/ah-cli/tests/cloud_acp.rs`), `send_refuses_while_an_approval_is_pending` (`crates/ah-cli/tests/cloud_cli.rs`) and `add_repo_tool_approval_is_waiting_github` (`crates/ah-claude-cloud/src/state.rs`).
+
+### Cancelling
+
+`session/cancel` ends the turn at once and posts `{"type": "control_request", "request_id": "interrupt-<uuid>", "request": {"subtype": "interrupt"}}`, the stream-json control protocol's interrupt (the worker's `system/init` lists `interrupt` capabilities). **Unverified live**: whether a cloud worker stops on it is the live check's; a worker that ignores it finishes its turn, and the next prompt's turn shows what it did.
+
+### Errors
+
+A refusal or failure is a JSON-RPC error whose `data` is `{"code", "message"}` with the code of this spec (`no_preflight`, `preflight_failed`, `no_usable_account`, `account_waiting_limit`, `launch_failed`, `session_archived`, `login_expired`, `cloud_session_failed`, …). The JSON-RPC code is -32602 for a refused parameter (`no_repository`, `invalid_account`, `account_unknown`, `invalid_session_id`, `turn_in_progress`), -32000 (ACP's authentication required) for `login_missing` and `login_expired`, -32002 (ACP's resource not found) for `not_found` and `unknown_session`, and -32050 for everything else. A second `session/prompt` while a turn of the session runs is `turn_in_progress`.
+
+### Tests
+
+Real ACP on one side and the fixture API server on the other (`crates/ah-cli/tests/cloud_acp.rs`): the real `ah` binary as the adapter, a stateful fixture of the cloud-session API on 127.0.0.1 that answers posted events the way a worker does, and the fake `claude` of the launcher's tests. The ACP client is the SDK's `ClientSideConnection`, or `ah acp client` for the bridge test.
+
+| Test                                                           | Shows                                                                                                                                                                     |
+| -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `acp_session_new_launches_a_cloud_session_and_streams_updates` | `session/new` gates the account; the first prompt launches through the launcher and the turn's text, tool call, result and state arrive as updates                        |
+| `acp_prompt_posts_one_user_event`                              | a later prompt posts exactly one user event with its text, and that message is not echoed back                                                                            |
+| `acp_permission_request_round_trip`                            | a `can_use_tool` request becomes a permission request offering allow under a rule, and the allow is posted as the `control_response`; without a rule only deny is offered |
+| `acp_session_load_attaches_to_an_existing_cloud_session`       | load replays the history and a later prompt posts to that session                                                                                                         |
+| `acp_limit_event_surfaces_as_an_update`                        | a rejected `rate_limit_event` arrives as a `session_info_update` and the turn ends `waiting-limit`                                                                        |
+| `acp_client_bridge_drives_the_cloud_agent_end_to_end`          | `ah acp client --non-interactive` drives the adapter through a launch, a tool call, a permission request and the end of the turn                                          |
+
+### Live check (m1-mini, `cloud-accounts@cloud-mgr`)
+
+With a full login under a `<label>-cloud` account and a passing preflight on the canary repository: `ah acp client --non-interactive --acp-agent-cmd "ah-acp acp agent claude-web --account <label>-cloud --repo https://github.com/agent-harbor/ah-cloud-canary" --prompt "<task>"`, then a follow-up prompt through an SDK client, an approval, a cancel and an archive.
+
+Run on 2026-12-10 against a copy of m1-mini's state root (build `cld-acp` `efd851e000`), it verified: the bridge drove a whole session (a `Write` and a `Bash` tool call with their updates, the reply, and `session_info_update`s naming the cloud session); `session/load` replayed the history and a follow-up turn ended `end_turn`; `_ah/cloud/archive` archived the sessions (each log ends with a `control_request` of subtype `end_session`, reason `archived`); and the launch prompt began with the `--preamble-file` text and carried no Agent Harbor base prompt. Still **unverified live**: the `control_response` answer, because no session asked for an approval (sessions in the `ah-cloud` environment do not ask; a check needs an environment that does), and the `interrupt`, because the worker ran the long command in the background and the turn ended before the cancel (a check needs a command the worker must run in the foreground). The bridge needed three things the design does not yet provide: running outside the calling agent's session (`issues/2026-12-11-ah-acp-client-run-inside-an-agent-session-resumes-that-session-instead-of-starting-its-own.org`), the caller's git credentials in the adapter's environment (`issues/2026-10-12-an-agent-in-an-ah-managed-home-cannot-authenticate-git-to-private-remotes.org`), and `--claude-config-dir` on `ah cloud status` and `log` (`issues/2026-12-11-ah-cloud-read-commands-ignore-account-when-choosing-the-login.org`).
+
+## Design: launching through the operator's browser (CLD-M15)
+
+How CLD-AREQ22 is built: which writes go through the operator's own browser and which through the CLI login. The CLD-M13 driver wrote this section on 2026-12-10 from `cloud-drain`'s live measurements on m1-mini that night (requested by `cloud-mgr`). A point it does not settle is marked **open**.
+
+### What the page's JavaScript can do (measured 2026-12-10)
+
+The route: a background window of the operator's Chrome profile (`open -g -na "Google Chrome" --args --profile-directory=<profile>`), driven with Chrome's AppleScript `execute javascript`, which runs same-origin `XMLHttpRequest`s carrying the profile's cookies (the trusted-device cookie included). It needs no rendering and no focus, and it works with the screen locked.
+
+| Write              | From the page                                                                                                                                                                   | Shape                                                                                                                                                                                                                                                                                                                                                                               |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A user message     | **works**: 200 `{"results": [{"sequence_num"}]}`, and the session resumes at once                                                                                               | `POST /v1/code/sessions/<id>/events`, header `anthropic-version: 2023-06-01`, body `{"events": [{"event_type": "user", "payload": <the user payload of § Request shapes>}]}`. Without `event_type` the answer is 400 `events[0]: event_type is required` (the bearer route takes the payload alone)                                                                                 |
+| An approval        | **works**                                                                                                                                                                       | the same call with `{"event_type": "control_response", "payload": <the control_response payload of § Approvals>}`: `behavior: "allow"` with the request's input as `updatedInput`, or `"deny"` with a `message`                                                                                                                                                                     |
+| Creating a session | **refused**: 429 `rate_limit_error`, before any validation, twice (an empty body, and a complete one sent with `anthropic-client-platform: web_claude_ai`); not retried further | `POST /v1/code/sessions` with `{title, environment_id, config: {sources, outcomes, model, effort_level, permission_mode, append_system_prompt, …}, events: [...]}`. The web app sends the initial settings as `control_request` events (`set_permission_mode`, `set_model`, `apply_flag_settings {effortLevel}`), then the user message. `mcp_connector_ids` is added by the server |
+
+Capacity, measured on the same night: a session whose worker is `requires_action` and has been idle for more than about 30 minutes holds no container, so a launch counts only running sessions and recently waiting ones against an account's concurrency.
+
+### The design: send and approve through the page, create through the CLI login
+
+- **Creating** a session goes through the CLI login route only: the launcher of CLD-M3 (`claude --cloud` in the pty, with the account's full login in its config dir), never through the page, which is refused with the 429 above. An account that has no full login therefore cannot get a new session; its existing sessions are still driven through the page. **Open:** whether the 429 for cookie clients lifts; it is retried no more than once a day, and a create that succeeds through the page is a new measurement to record here, not a route to switch to unannounced.
+- **Writes to an existing session** (a user message, an approval) go through a session writer chosen per account: the bearer route of `ah-claude-cloud`'s client where the account holds a full login, or the page route where it does not or where the bearer route is refused as `trusted_device_required` or "needs a recent sign-in" (CLD-AREQ22). The page route sends the same payloads, wrapped with their `event_type`. `ah cloud send`, `ah cloud approve`, the watcher's follow-ups and `auto` answers, and the ACP adapter of CLD-M13 all write through the account's writer, so a page-route account is driven like any other; the rules of § Pending approvals and new messages apply unchanged.
+- **Reads** stay where CLD-AREQ22 puts them: the API (where a login exists) or the automation profiles' web session, never the operator's window.
+- **The window:** one background window per account in the operator's profile, opened with `-g` and never raised or focused; the operator's other windows and tabs are not touched. The page JavaScript is a fixed, reviewed script per write kind that takes its arguments as JSON (the session id, the payload), never text assembled from session output, and returns the HTTP status and body.
+- **Configuration:** `cloud.accounts.<label>.write-route = "auto" | "api" | "browser"` (default `auto`: the API when the account holds a full login, else the browser), and `cloud.accounts.<label>.browser-profile = "<Chrome profile directory>"`, required for the browser route.
+
+**Tests (CLD-M15):** the page route's request body (with `event_type`) for a message and for an approval, built by the same payload functions as the bearer route; the writer choice for each `write-route` value and login state; a fixture `execute javascript` runner (the AppleScript call is the provider boundary) that records the script's arguments and returns the measured answers (200, 400 without `event_type`, 429 on create); and a launch on a page-route account refused with a named reason instead of being attempted through the page.
+
+## Design: WebUI chat providers as ACP agents (CLD-M14)
+
+How CLD-AREQ20 is built for the chat providers of `ah ask` (ChatGPT, Claude.ai, Gemini, Grok). The CLD-M14 driver wrote this section on 2026-12-10, after CLD-M13, behind the same agent core (`ah-provider-acp`).
+
+### Shape: `ah acp agent chat`
+
+```
+ah acp agent chat --service <chatgpt|claude|gemini|grok> [OPTIONS]
+
+OPTIONS:
+  --browser-profile <NAME>  The Agent Browser Profile (default: the best profile signed in to the
+                            service, as `ah ask` chooses)
+  --thinking <LEVEL>        The reasoning level of a session that names none (instant, think,
+                            xthink, deep-think)
+  --incognito               Temporary (no-memory, no-history) chats unless a session says otherwise
+  --turn-timeout <SECS>     The limit of one turn (default: 1200)
+```
+
+One ACP session is one provider conversation, and each `session/prompt` is one `ah ask` turn: the adapter runs the spawn, ready, `submitResearchBrief` and shutdown that `ah ask` runs against the Electron automation host (`submit_chat_turn` in `crates/ah-cli/src/cloud_coding.rs`, shared with `ah ask`), with the profile `ah ask`'s discovery chooses and the display session it ensures. The host's streamed `researchBriefEvent`s become `session/update`s as they arrive.
+
+| ACP              | Chat provider                                                                                                                                                                                                                                                                                         |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `initialize`     | `loadSession: false`; `_meta["agent.harbor"].providerSession.provider = "chat:<service>"`                                                                                                                                                                                                             |
+| `session/new`    | Resolves the profile (`no_profile` when none offers the service) and reads `_meta["agent.harbor"].chat`: `conversationId` (continue an existing conversation), `thinkingLevel`, `incognito`. Nothing is sent to the provider; a conversation is created by its first message. The id is `chat-<uuid>` |
+| `session/prompt` | One turn: the first creates the conversation, each later one continues it by the `conversationId` the previous turn answered. Ends `end_turn` with `_meta["agent.harbor"].chat = {service, conversationId, model}`, also sent as a `session_info_update`                                              |
+| `session/cancel` | Kills the turn's automation host (its process group) and ends the turn `cancelled`; the provider may still finish the answer in its own UI                                                                                                                                                            |
+| permissions      | none: a chat provider asks for no tool approval                                                                                                                                                                                                                                                       |
+
+`session/load` is not offered: replaying a conversation would mean reading its whole history through the page, which `ah ask` does not do per turn. A client continues a conversation by naming it in `session/new`, and the model keeps its own context.
+
+### Stream events as updates
+
+The events are the host's `ChatStreamEventJson` (`electron-app/src/main/browser-automation/adapters/types.ts`), read as JSON so an event kind the host adds later maps to nothing instead of failing the turn (`ah_provider_acp::chat`):
+
+| Event                                           | Update                                                                           |
+| ----------------------------------------------- | -------------------------------------------------------------------------------- |
+| `text_delta`, `code_delta`, `artifact_delta`    | `agent_message_chunk`                                                            |
+| `code_block_start` / `code_block_end`           | an `agent_message_chunk` opening (with the language) or closing a Markdown fence |
+| `thinking_delta`                                | `agent_thought_chunk`                                                            |
+| `research_plan_created`, `research_step_update` | `plan` (the steps, each step's status)                                           |
+| `tool_call_start` / `tool_call_end`             | `tool_call` / `tool_call_update` (`completed`, or `failed` when not `success`)   |
+| `research_source`, `citation`                   | listed after the answer as `[n] <title> <url>` in one last chunk                 |
+| `image_generated`                               | a Markdown image in an `agent_message_chunk`                                     |
+| `completed`                                     | ends the turn                                                                    |
+| `failed`                                        | fails the request with the event's `errorCode` (lower case) or `chat_failed`     |
+
+A host that streams no text still answers with the whole reply, which is then sent as one chunk. A profile that is not signed in fails the turn with `not_authenticated` (ACP's authentication required); the adapter does not run `ah ask`'s interactive re-login, which needs an operator.
+
+### The first provider: ChatGPT
+
+ChatGPT's automation is the most complete today: the largest adapter, DOM-fixture tests of its answer and submit flows, deep research, and the reasoning-level selection. `webui_provider_acp_prompt_round_trip` (`crates/ah-cli/tests/chat_acp.rs`) drives the real `ah` adapter with an SDK client through two turns of a ChatGPT conversation, against a stand-in automation host (`AH_ELECTRON_PATH`) that replays a ChatGPT turn's stream: it checks the chunks, the code fences, the citation, the end of the turn, and that the second turn continues the first's conversation. **Open:** the milestone asks for recorded page fixtures, which would run the real host against recorded chatgpt.com pages. The host has no origin override for a provider (its adapters navigate to `https://chatgpt.com` itself), so that test needs one first; until then the host's page handling is covered by its own DOM-fixture tests and the adapter by the stand-in.
+
+The other providers need no adapter code: `--service claude|gemini|grok` takes the same path; each is enabled for use by a live round trip on m1-mini.
 
 ## Design: live full login, canary and held logins (CLD-M6)
 
@@ -719,6 +957,88 @@ The depletion policy does not yet count sandboxes per account; a launch refused 
 ### Tests
 
 Hermetic, against `ah-cred-test-server`'s simulated provider and real Chromium, real git and real files: `full_login_consent_is_handed_to_a_person` (the driver does not click; the test plays the person through the provider and the browser's redirect), `consent_follows_the_claude_com_redirect_to_claude_ai` (a real cross-origin `307` from `127.0.0.1` to `localhost`; without the second origin it fails as 0.6.22 did), `claude_ai_login_page_after_redirect_is_not_signed_in`, `setup_token_target_refused_before_the_browser` (the browser is a script that records each start), `canary_passes_on_push_and_the_launch_host_deletes_it` (a local bare repository whose `pre-receive` hook refuses the session's deletions, as the proxy does) and `account_logins_materialize_the_held_login` (a preflight and a watch pass, each refreshing the held login under the lock; the launch shares the preflight's code path), `full_login_sign_in_is_handed_to_a_person`, and `launch_runs_in_the_configured_environment` (the fake `claude` records the `settings.json` it was started with; an unknown name refuses before any run), `a_fresh_config_dir_is_onboarded_and_a_first_run_screen_is_named`, and `launch_past_the_container_limit_is_capacity_refused` (the captured failed-provision event). The live checks run on m1-mini, operator-observed: the mint of one account, its consent page's locators, `ah cloud list` with the materialized login, and the absence of the Keychain item.
+
+## Design: banked resets (CLD-M10, CLD-M11)
+
+How CLD-AREQ10 (as amended on 2026-12-10) and CLD-AREQ17 are built. The CLD-M10/M11 driver wrote this section on 2026-12-10. A point it does not settle is marked **open**, and the answer goes to `cloud-mgr`.
+
+### The two calls and the two routes
+
+The calls, as the Claude Code 2.1.322 bundle makes them (read on 2026-12-10, its `cedar_ember` client module) and as claude.ai's usage page makes them (seen live on 2026-12-10):
+
+| Call            | Shape                                                                                                                                                                                                                                                                                                   | Answer                                                                                                                                                                                                                                                          |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Read the grants | the usage body with `cedar_ember=1&skip_spend=1` (Claude Code also sends `at_wall=1&skip_spend=1` at a limit)                                                                                                                                                                                           | the usage body; its `cedar_ember` member is `{eligible, at_limit?, grants: [{id, type, resets_left, resets_total, usable_now, use_requires_limit (default true), clears: [<window>], ends_at, paused?, …}], next_grant_id, weekly_resets_at?, cooldown_until?}` |
+| Claim one reset | `POST …/api/organizations/<org>/reset_rate_limits` with `{"program": "cedar_ember", "grant_id", "request_id"}` (25-second timeout in the bundle). The bundle refuses a grant id outside `^[a-z0-9_-]{1,40}$` and a request id outside `^[A-Za-z0-9_-]{1,64}$`, and so do `ah` and the page script below | `{result, reason?, resets_left?, cleared?, weekly_resets_at?, cooldown_until?}`; `result` is `reset`, `already_used`, `not_limited`, `cooldown`, `ineligible` or `unavailable`, and the bundle reads any other value as `unavailable`                           |
+
+**The route** (`ah_claude_cloud::resets::ResetsRoute`; `--route`, default `web`):
+
+- **`web` (the default, CLD-AREQ12).** claude.ai's own requests, `GET https://claude.ai/api/organizations/<org>/usage?cedar_ember=1&skip_spend=1` and `POST https://claude.ai/api/organizations/<org>/reset_rate_limits`, made from inside the account's claude.ai page in its Agent Harbor browser profile (`cloud.accounts.<label>.browser-profile`) with the page's own session. `ah` runs the usage runtime's `resetsRead()` or `resetsClaim()` (`crates/ah-cli/src/browser_usage_runtime.js`) through `ah browser run-script` in a fresh headless instance of the profile, as the account-limits browser collector does: the page loads Settings > Usage, a signed-out page answers before any request, `<org>` comes from `GET /api/organizations`, and no cookie or token leaves the browser. A second use of the profile is refused while one holds it. On a host whose Agent Harbor app predates durable browser instances (m1-mini, 2026-12-11), the named instance is not kept, and `run-script --instance` exits 69 with nothing on stdout. The script is then rerun once in the one-step form (`run-script --profile`, which starts its own instance). That is safe even for a claim, since the first run never reached the script. The form that ran is logged. This is where the measured claims succeeded and where the grants are visible.
+- **`bearer`.** The full login's token against `https://api.anthropic.com` (`/api/oauth/usage?…` with `anthropic-beta: oauth-2025-04-20`; the claim's path under `/api/organizations/<org>/`). Measured on 2026-12-10 (`live_usage_request_variants_compared`, six reads of two accounts with Agent Harbor's own client identity): every variant answers the windows and no `cedar_ember` member, while the same accounts' web reads show their grants. It is kept for comparison only. `ah` never presents another client's identity to reach data the server gives only to that client (cloud-mgr, 2026-12-10).
+
+**`weekly_resets_at` and `cooldown_until`.** The bundle's answer schema accepts both members, but its claim function returns only `weekly_resets_at` (with `result`, `reason`, `resets_left` and `cleared`); `cooldown_until` is read from the usage body's `cedar_ember` instead. `ah` keeps both from the answer when present. The measured cooldown (about 2 minutes) came from the usage page, not from a claim answer.
+
+**What the live claims showed** (CLD-AREQ17's measurement, three claims on m1-mini): every grant had `use_requires_limit: false`; a claim zeroes the cleared window without moving its `resets_at`, `resets_left` drops by one, `next_grant_id` becomes null and a cooldown of about 2 minutes follows, during which other grants read `usable_now: false`.
+
+### Readings (CLD-M10)
+
+`ah cloud resets read [--account A …] [--read cedar_ember|at_wall|plain] [--route web|bearer]` reads each account (every configured account by default) through the route (above), and:
+
+1. parses the body with the account-limits parser (`ah_account_limits::read_usage_reading` and `parse_anthropic_limit_resets`). Every grant is kept as a `ClaudeResetGrant`: `id`, `type` (one of `session`, `weekly`, `full`, else none), `resets_left`, `ends_at`, `clears` (known window names only), `usable_now`, `use_requires_limit` (absent reads `true`) and `paused`. The id is kept only for the claim: no window, log line or `Debug` output carries it;
+2. records the account's `five_hour` and `seven_day` windows as a usage reading of the registry (§ Usage readings), source `<route>-usage:<variant>`; a window at 99 % or more, or `rejected`, is recorded `rejected`. This is a third source of readings beside the sessions' `rate_limit_event`s and `ah account-limits`, and it needs no probe session;
+3. records the body's windows in `ah account-limits` under the account's `limits-account` (Account-Limits-Dashboard.md § Banked resets): the banked-reset row and the **banked-expiry row** (`reset_credits_expiry`: every banked reset, and when the soonest expires);
+4. prints each grant (`--json`: the windows, `banked`, `expires_at_ms`, `at_limit`, `cooldown_until_ms` and the grants without their ids).
+
+A member whose shape changed is a drift of that member alone: the windows are still recorded, and the command names the drift.
+
+### Depletion policy with grants (CLD-AREQ10 as amended)
+
+`choose_account(accounts, now_ms, policy)` (§ Depletion policy) gains three inputs per account and one setting:
+
+- `grant_expires_at_ms`: when the account's soonest banked reset expires, from its banked-expiry row in `ah account-limits` (a row that counts at least one reset, with its expiry ahead);
+- `running_sessions`: the account's sessions this device's registry holds as `running`, `waiting-approval` or `waiting-github`;
+- `max_running`: `cloud.accounts.<label>.max-running`, else `cloud.launch.max-running-per-account` (default 4);
+- `policy.drain_horizon_ms`: `cloud.launch.drain-horizon` (default `24h`).
+
+The rules, in order: **usable** (a fresh passing preflight, not waiting on its limit); **under its cap** (`running_sessions < max_running`, else `AtCap`; a capped account's stale reading asks no refresh); **fresh readings**; **headroom**; **order**. An account is **draining a grant** when its soonest expiry is ahead and within the horizon. Such an account is ordered first, the soonest expiry first, and its floor is 0: it is drained into its limit, where CLD-AREQ17 can claim. The other accounts follow in the CLD-M3 order (the soonest `seven_day.resetsAt`, then the lower weekly and five-hour utilization, then the label). Because a launch counts as running on the account the policy chose, successive launches fill the expiring accounts up to their caps and then spill to the next account, so several accounts drain at once.
+
+**Open:** the running count is this device's view of the registry. Two launch hosts each see their own launches until a watch pass updates the shared records; the overshoot is bounded as in § Records in the registry, "Cross-host overshoot".
+
+### Claims (CLD-M11)
+
+The claim lives in credentials (`ah_credentials::claude_reset_claim`) and is triggered only by `ah cloud`.
+
+**The gate** (`claim_gate`, a pure function; the first failing condition is the recorded skip reason and nothing is sent):
+
+| #   | Condition (CLD-AREQ17)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | Skip reason       |
+| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------- |
+| 1   | cloud work is queued (the caller's queue depth is at least 1)                                                                                                                                                                                                                                                                                                                                                                                                                                                         | `no_queued_work`  |
+| 2   | cloud sessions can be started (`ah_claude_cloud::preflight::can_start_sessions`): the account's newest preflight is at most 24 hours old and passed its `login`, `github` and `repo-access` checks, and some preflight of the account once passed the `canary`. Usage does not count here: at the weekly limit every preflight fails at the canary (429 `usage_limit_reached`) or at `headroom`, and that limit is what the claim clears (measured 2026-12-10: the 6-hour launch gate refused every at-limit account) | `cannot_launch`   |
+| 3   | the account's weekly (`seven_day`) window is at its limit: `rejected`, or utilization at least 0.99 (the live claim script's threshold). Only the weekly window decides: a five-hour limit is never a reason to claim (operator, 2026-12-10)                                                                                                                                                                                                                                                                          | `not_at_limit`    |
+| 4   | the weekly window would not reset by itself within 4 hours (its `resets_at` more than 4 hours away, or unknown)                                                                                                                                                                                                                                                                                                                                                                                                       | `resets_soon`     |
+| 5   | a grant clears the weekly window and is claimable: resets left, `usable_now`, not paused, `ends_at` ahead                                                                                                                                                                                                                                                                                                                                                                                                             | `no_usable_grant` |
+
+Of several claimable grants the one that expires first is claimed. The gate decides from a **claim-time reading** made just before (`ah cloud resets read`'s request), never from a stored one. `use_requires_limit` does not relax condition 3: the operator's rule requires the limit for every claim.
+
+**The claim log.** Table `claude_reset_claims` (migration `20261210160000_claude_reset_claims`, both backends; served by no route): one row per claim with the `request_id`, account, grant id, kind and expiry, trigger (`launcher`, `supervisor`, `operator`), queue depth, the limited window and its natural reset, the host, the state, the number of sends and the answer (`result`, `reason`, `resets_left`, `cleared`, a one-line `detail`). A partial unique index admits one `open` or `unknown` claim per account.
+
+**The state machine** (the `pool_claim.rs` pattern):
+
+1. **Reserve.** A row with a fresh v4 UUID as `request_id` is committed as `open` before anything is sent. An account with an `open` claim is refused `claim_already_open`; one with an `unknown` claim is refused `account_frozen`.
+2. **Send.** Through the route, at most 3 times, 5 seconds apart, always with the same id; a send is retried only when its outcome is unknown, and the provider answers a replayed id `already_used`. On the web route the usage runtime's `resetsClaim()` sends the usage page's own claim from inside the account's page; a failure before the page reached the `POST` (the profile held, the browser not started, the page not loaded, signed out, the organization not found) is a refusal (nothing sent), and any other failure of the page script is an unknown outcome. On the bearer route the login's holder sends it under the held-login lock (`ah_credentials::claude_full_login::lock_cloud_login`: the lock CLD-M6's materialization and refresh of the held login hold; for a login only the operator's config dir holds, the lock of its `.credentials.json`).
+3. **Settle.** A known `result` settles the row with the answer. An HTTP refusal (a 4xx other than 408 and 429, or a send that never left the host) settles it as `refused`: nothing was spent. A timeout, transport error, 408, 429 or 5xx is unknown; when every send is unknown, or an answer carries a `result` the bundle does not know, the row becomes `unknown` and the account is **frozen**: no claim of it until `ah cloud resets clear --account A --detail "<what the operator found>"`.
+
+**Audit.** Each step is an event on the tracing target `ah_audit::claude_reset_claim`: `reset_claim_skipped` (with the skip reason), `reset_claim_submitted`, `reset_claim_outcome`, `reset_claim_unknown`, `reset_claim_frozen`, `reset_claim_cleared`. Events name the account, the grant's kind and expiry, the trigger, the queue depth, the window and its natural reset, and the first 8 characters of the request id. No token, body or provider text is logged.
+
+**Triggers.**
+
+- `ah cloud launch --account auto`: when the policy answers `NoneUsable` and an account is excluded as waiting on its limit, the launcher runs the claim (trigger `launcher`, queue depth `--queue-depth`, default 1, this launch included) for each such account, then asks the policy once more. A claim answered `reset` is followed by a fresh reading of the account, so the cleared window is what the policy sees at the next ask.
+- `ah cloud resets claim-due --queued N` (trigger `supervisor`): the same decision for every configured account; CLD-M12's supervisor runs it with its queue's depth.
+- `ah cloud resets claim --account A --queued N` (trigger `operator`): one account. `--dry-run` prints the gate's decision and sends nothing.
+
+`ah cloud resets log [--account A] [--limit N]` prints the claim log. **Open:** the daily report of resets that expired unused (CLD-AREQ17's observation) needs the skipped decisions kept, not only logged; CLD-M12's supervisor owns it.
+
+**Exit codes added.** 15 `reset_not_claimed` (the gate or the log refused the claim, or the provider answered something other than `reset` or `already_used`); 16 `reset_claim_unknown` (the claim's outcome is unknown and the account is now frozen).
 
 ## Related documents
 

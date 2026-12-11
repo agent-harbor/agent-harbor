@@ -87,6 +87,8 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 # Default values
 INPUT_DIR="dist/packages"
 OUTPUT_DIR="dist/yum-repo"
@@ -220,6 +222,29 @@ for rpm_file in "${RPM_FILES[@]}"; do
   cp "${rpm_file}" "${OUTPUT_DIR}/packages/"
 done
 
+# Sign each package, then refuse the build unless every one verifies against
+# the public key this repository publishes (specs/Packaging.md § "RPM package
+# signatures"). This runs before createrepo_c, so the checksums in
+# primary.xml are those of the signed files. SHA-256, because RHEL 9 rejects
+# SHA-1 signatures. rpmsign asks gpg-agent for the passphrase, which the
+# release job presets (GPG_PASSPHRASE) as it does for reprepro.
+if [[ "${SKIP_SIGNING}" == "false" ]]; then
+  log_info "Exporting public GPG key to ${OUTPUT_DIR}/gpg-key.asc"
+  gpg --armor --export "${GPG_KEY_ID}" >"${OUTPUT_DIR}/gpg-key.asc"
+
+  log_info "Signing packages with ${GPG_KEY_ID}..."
+  for rpm_file in "${OUTPUT_DIR}"/packages/*.rpm; do
+    log_info "  Signing: $(basename "${rpm_file}")"
+    rpmsign --addsign \
+      --define "_gpg_name ${GPG_KEY_ID}" \
+      --define "_gpg_digest_algo sha256" \
+      "${rpm_file}"
+  done
+
+  log_info "Verifying package signatures against ${OUTPUT_DIR}/gpg-key.asc..."
+  "${SCRIPT_DIR}/check-rpm-signatures.sh" "${OUTPUT_DIR}/gpg-key.asc" "${OUTPUT_DIR}"/packages/*.rpm
+fi
+
 # Generate repository metadata with createrepo_c
 # Options explained:
 #   --database: Generate SQLite database for faster queries
@@ -247,10 +272,14 @@ if [[ "${SKIP_SIGNING}" == "false" ]]; then
     "${OUTPUT_DIR}/repodata/repomd.xml"
 
   log_info "Repository metadata signed successfully"
+fi
 
-  # Export the public GPG key
-  log_info "Exporting public GPG key to ${OUTPUT_DIR}/gpg-key.asc"
-  gpg --armor --export "${GPG_KEY_ID}" >"${OUTPUT_DIR}/gpg-key.asc"
+# A signed repository checks both its metadata and each package; an unsigned
+# local test repository (--skip-signing) can pass neither check.
+if [[ "${SKIP_SIGNING}" == "false" ]]; then
+  GPG_CHECK=1
+else
+  GPG_CHECK=0
 fi
 
 # Create a .repo file for easy repository configuration
@@ -266,15 +295,12 @@ cat >"${OUTPUT_DIR}/${REPO_NAME}.repo" <<EOF
 name=Agent Harbor Repository
 baseurl=${REPO_BASEURL}
 enabled=1
-# gpgcheck verifies individual RPM package signatures. Set to 0 because
-# packages are not individually signed — integrity is guaranteed by the
-# signed repository metadata (repomd.xml.asc) and checksum verification.
-gpgcheck=0
-# repo_gpgcheck verifies the repository metadata signature (repomd.xml.asc).
-# Set to 0 because DNF does not reliably import GPG keys for repo-level
-# verification via the gpgkey= directive alone. The repomd.xml.asc file
-# is still distributed for manual verification if desired.
-repo_gpgcheck=0
+# gpgcheck verifies each package's own signature, repo_gpgcheck the signature
+# of the repository metadata (repodata/repomd.xml.asc). Both are made with the
+# key at gpgkey=; import it first with
+#   sudo rpm --import ${REPO_BASEURL}/gpg-key.asc
+gpgcheck=${GPG_CHECK}
+repo_gpgcheck=${GPG_CHECK}
 gpgkey=${REPO_BASEURL}/gpg-key.asc
 metadata_expire=1h
 type=rpm-md
@@ -335,8 +361,8 @@ cat <<REPO | sudo tee /etc/yum.repos.d/agent-harbor.repo
 name=Agent Harbor Repository
 baseurl=https://yum.agent-harbor.com
 enabled=1
-gpgcheck=0
-repo_gpgcheck=0
+gpgcheck=1
+repo_gpgcheck=1
 gpgkey=https://yum.agent-harbor.com/gpg-key.asc
 REPO
 

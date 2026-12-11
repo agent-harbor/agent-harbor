@@ -1,0 +1,54 @@
+#+TITLE: Delegated agents have no VM-class sandbox default and no executor placement
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-delegated-agent-session/src/manager.rs, crates/ah-delegated-agent-session/src/sandbox.rs
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :class: security
+  :END:
+
+* Observed
+
+  =allow_lower_tier_sandbox= and =allow_wildcard_egress= are stored only.
+  =SessionManager= records a fixed =executor_id= and runs native Linux
+  sandboxes, with no placement call, =required_features=,
+  =NoMatchingExecutor= or =DelegatedAgentStuck=.
+
+* Expected
+
+  =specs/Delegated-Agent-Layer.md= :619-623@3f2dea326c item 1 (VM-class
+  by default; lower tiers need =allow_lower_tier_sandbox = true=),
+  § Executor placement :632-650, point 37. The spec's own ⚠ notes
+  (:613-615, :677-683) cover profile resolution and items 2-3, not item 1
+  or placement; no milestone tracks them.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. =git grep allow_lower_tier_sandbox= finds only store, types
+  and execution-profile plumbing (=crates/ah-execution-profiles=), no
+  reader in =crates/ah-delegated-agent-session=. Audit item DAL-13 of
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A test in =crates/ah-delegated-agent-session/tests=: an agent with
+  =outbound_policy = DraftForApproval= and
+  =allow_lower_tier_sandbox = false=; spawn a session on a host offering only the native Linux tier.
+  Assert that the spawn is refused (=NoMatchingExecutor=) rather than run
+  in a lower tier, and that the placement request carries the VM-class
+  =required_features=. It fails today: the session runs in the native
+  sandbox. Control: the same agent with =allow_lower_tier_sandbox = true=
+  is placed on the native tier.

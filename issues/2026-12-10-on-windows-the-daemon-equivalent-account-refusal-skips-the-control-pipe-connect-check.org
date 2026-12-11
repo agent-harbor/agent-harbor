@@ -1,0 +1,54 @@
+#+TITLE: On Windows the daemon-equivalent-account refusal skips the control-pipe connect check
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-cli/src/server/session_identity.rs, crates/ah-cli/src/server/executor_workspace.rs
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :class: security
+  :END:
+
+* Observed
+
+  =refuse_daemon_equivalent_account=
+  (=crates/ah-cli/src/server/session_identity.rs:350@3f2dea326c=): the
+  Windows branch tests
+  =secret.access == DaemonSecretAccess::Read && readable_as_user(...)=, so
+  the =Connect= secret registered for the control pipe
+  (=crates/ah-cli/src/server/executor_workspace.rs:610=) is never checked.
+  The Unix branch checks it (mode =0o2=).
+
+  Severity: low. Security hardening; the pipe's DACL was not checked.
+
+* Expected
+
+  =specs/Executor-Enrollment.md= §2.3.3 (:415-421@3f2dea326c): refuse "an
+  account that can read an enrollment's identity key ... or connect to the
+  control socket (asked of the operating system: mode bits on Unix, an
+  impersonated open on Windows)".
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only.
+
+* Related
+
+  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding EE-2.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A Windows-only unit test beside =refuse_daemon_equivalent_account= in
+  =crates/ah-cli/src/server/session_identity.rs=: register a =Connect=
+  secret for a named pipe whose DACL grants the test user, then call the
+  refusal for that user. Expected: =DaemonEquivalentIdentityRefused=
+  naming the control socket. Today: Ok. Control: a pipe whose DACL does
+  not grant the user is accepted; the existing Unix case (mode =0o2=) is
+  refused.
