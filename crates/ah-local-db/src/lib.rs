@@ -58,6 +58,7 @@ pub mod executor_policy;
 pub mod executor_session_routes;
 pub mod executor_team_authorizations;
 pub mod extension_owner_grants;
+pub mod fleet_remedies;
 pub mod fork_sessions;
 pub mod group_commit;
 pub mod history;
@@ -443,6 +444,11 @@ pub use pending_drafts::{
 pub use approval_front_ends::{
     ApprovalFrontEnd, ApprovalFrontEnds, Enrolled as FrontEndEnrolled, MAX_FRONT_END_NAME_LEN,
 };
+/// The Fleet Balance remedies, their snoozes and standing rules (FBAL-M4).
+pub use fleet_remedies::{
+    FleetRemedies, RemedyInserted, RemedyListFilter, RemedyModified, RemedyReplaced, RemedyRow,
+    RemedyRule, RemedySnooze,
+};
 /// The passkeys people register to confirm themselves on a hosted deployment
 /// (APR-AREQ6).
 pub use person_passkeys::{MAX_CREDENTIAL_ID_LEN, PersonPasskey, PersonPasskeys, Registered};
@@ -652,14 +658,14 @@ pub use session_obligations::{
     ContinuationAdmissionResult, ContinuationApproval, ContinuationEffectIds, ExecutionAdoption,
     ExecutionIdentity, ForkAdmission, HOSTED_SESSION_SUPERVISION_LEDGER_TABLES,
     InstructionConsumption, LaunchFence, LaunchFenceAbsenceProof, LaunchModelSelection,
-    MAX_RECOVERY_LEASE_SECONDS, NativeSessionIdentities, NewRecoveryEvidence, NewSessionObligation,
-    ObligationManagementMode, PayloadPinState, PrerequisiteReadyProof, RecoveryAttempt,
-    RecoveryClaim, RecoveryClaimAuthority, RecoveryLaunch, RecoveryStatusUpdate,
-    RedactedLaunchCapsule, ReplacementAbsenceBoundary, ReplacementExecutionAbsence,
-    ReplacementRunnerRetirement, ReplacementStopConfirmation, RunnerReportRecording,
-    RuntimePayloadClassification, SessionObligation, SessionObligationLifecycleOperation,
-    SessionObligationLifecycleProbe, SessionObligationStore, StartEffects, StartPhase,
-    StoredContinuationOperation, StoredRecoveryEvidence, TerminalCommit,
+    MAX_RECOVERY_LEASE_SECONDS, NativeSessionIdRecording, NativeSessionIdentities,
+    NewRecoveryEvidence, NewSessionObligation, ObligationManagementMode, PayloadPinState,
+    PrerequisiteReadyProof, RecoveryAttempt, RecoveryClaim, RecoveryClaimAuthority, RecoveryLaunch,
+    RecoveryStatusUpdate, RedactedLaunchCapsule, ReplacementAbsenceBoundary,
+    ReplacementExecutionAbsence, ReplacementRunnerRetirement, ReplacementStopConfirmation,
+    RunnerReportRecording, RuntimePayloadClassification, SessionObligation,
+    SessionObligationLifecycleOperation, SessionObligationLifecycleProbe, SessionObligationStore,
+    StartEffects, StartPhase, StoredContinuationOperation, StoredRecoveryEvidence, TerminalCommit,
     WORKSPACE_RESERVATION_LEDGER_ENV, ambiguous_instruction_generation, redact_launch_arguments,
 };
 /// Who spawned a session, in the one encoding the ledger stores it in — shared

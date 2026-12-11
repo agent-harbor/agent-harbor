@@ -2511,6 +2511,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             semantic_index_embedding: configured_semantic_index_embedding(),
             manager_agent: Some(manager.agent),
             manager_account: manager.account,
+            manager_model_fallback: manager.model_fallback,
             manager_executor: manager.executor,
             manager_acp_command: manager.acp_command,
             manager_agent_ui_style: manager.agent_ui_style,

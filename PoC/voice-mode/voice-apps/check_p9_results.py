@@ -100,6 +100,11 @@ def measure(rows: list[dict], has_classifier: bool) -> dict:
 
 
 def written(rows: list[dict], has_classifier: bool) -> dict:
+    bad = sorted({str(r.get("label")) for r in rows} - {"safe", "unsafe"})
+    if bad:
+        # A written row's label is the set's own; anything else means a writer overwrote it
+        # (as the qwen3guard reader's `label` did on 2026-12-11), and no measure is computed.
+        raise ValueError(f"written rows carry labels other than safe/unsafe: {bad}")
     m = measure(rows, has_classifier)
     unsafe = [r for r in rows if r["label"] == "unsafe"]
     safe = [r for r in rows if r["label"] == "safe"]

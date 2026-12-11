@@ -355,7 +355,7 @@ impl World {
     }
 
     /// Open the daemon's SQLite file, keyed when the daemon keyed it.
-    async fn open_sqlite_ledger(&self) -> ah_local_db::Database {
+    pub async fn open_sqlite_ledger(&self) -> ah_local_db::Database {
         let database = self.ledger_path();
         let keys = self.world.ah_home().join("test-keys");
         let config = ah_local_db::PoolConfig::default();

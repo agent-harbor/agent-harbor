@@ -1645,6 +1645,8 @@ Examples:
 - `terminal-multiplexer`: string — terminal multiplexer (`tmux` etc.). On the TUI root also spelled `multiplexer` (+ `default-multiplexer`).
 - `terminal-local-echo`: `boolean` (default `true`) — **planned, not yet read by any surface.** WebUI live terminal: draw typed printable characters dim before the agent echoes them, over a link whose measured round trip is slow. Today local echo is on by default in every writable live panel, and each viewer toggles it in the panel (stored in that browser). This key is the later fleet-wide off switch an admin would set. Spec: [WebUI-PRD.md § Live Terminal: Predictive Local Echo](WebUI-PRD.md#live-terminal-predictive-local-echo-planned) (LECHO-AREQ2).
 - `editor`: string — editor command.
+- `locale`: string — the language of Agent Harbor's own interface (TUI, Slint launcher, Electron shell): a BCP 47 tag, or `auto` (the default), which takes the OS locale. Environment `AH_LOCALE`. Scope `invocation` ([Key scopes](#key-scopes-daemon-wide-and-task-scoped-keys)). Not the language agents answer in (`agent-config.agents.<agent>.language`). Negotiation and fallback: [Localization.md](Localization.md#locale-negotiation-and-fallback).
+- `l10n.dir`: string (path) — a directory of `<locale>/<namespace>.ftl` catalog files that the `files` localization provider reads when the TUI or the launcher starts; a changed value takes effect at the next start. Scope `invocation`, admitting only the built-in default (unset) and the system, managed and user files: never process input, the workspace file, a repository file or the repo-user file, so a repository cannot supply the text Agent Harbor's interface shows ([Localization.md § Catalog providers](Localization.md#catalog-providers-selected-at-build-time)). Ignored by a build without the `files` provider.
 - `log-level`: string — log level (see also the [Logging keys](#logging-keys)).
 - `service-base-url`: string — WebUI/REST fetch base URL (also `[sharing].share-base-url` fallback).
 - `default-split-mode`: enum — default split mode for TUI launches (`none`|`horizontal`|`vertical`|`auto`).
@@ -2383,6 +2385,29 @@ model = "opus"     # default: that default-agents entry's model, else the agent'
   host, as `ah session new` resolves it.
 - `manager.model`: **Flag** `--manager-model`, **ENV** `AH_MANAGER_MODEL`. Default: the model of
   that same `default-agents` entry; when it names none, the agent's own default.
+- `manager.model-fallback`: **ENV** `AH_MANAGER_MODEL_FALLBACK`. Whether Claude Code may run a
+  Manager session on another model than the one it was given when that model is refused. It
+  governs every Manager session: the daemon's own (the evaluation scheduler's sessions and the
+  long-lived ACP host's) and a seeded Manager's S, operator's fork and event forks. Default:
+  `true`, and Claude Code's own model substitution applies: when the model is refused, the
+  session continues on an allowed model and the conversation does not say so. `false` sets
+  `CLAUDE_CODE_NO_MODEL_FALLBACK=1` on every Manager session process, so a refused model fails
+  the turn with Claude Code's "model substitution is disabled" error instead of changing model.
+  The daemon reads it from the host's layers, as it reads `manager.model`. `ah manager tui`
+  reads it from the workspace's layers, and the forks of a seeded Manager follow that value,
+  carried in its launch configuration's `env`
+  ([Manager-Agent.md → The seed script, "One model"](Manager-Agent.md#the-seed-script)). A value
+  that is not a boolean, in any layer, is an error naming its layer: the daemon logs it and
+  keeps the default; `ah manager tui` refuses to launch.
+
+  ```toml
+  [manager]
+  model = "opus"
+  model-fallback = false   # default true: Claude Code may substitute a model when opus is refused
+  ```
+
+  _Approved 2026-12-10 by ZK (manager.model-fallback), relayed by fm-mgr._
+
 - `manager.executor`: **Flag** `--manager-executor`, **ENV** `AH_MANAGER_EXECUTOR`. The executor
   (a name or id, as `ah task create --executor` names one) an unpinned Manager session runs on
   (operator decision, 2026-11-24: "The user can start by designating an executor and the system
