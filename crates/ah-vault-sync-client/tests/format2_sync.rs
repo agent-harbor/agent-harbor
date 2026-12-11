@@ -616,6 +616,52 @@ fn shared_body(id: &str, team: &str) -> String {
     objectkind::encode(&WireObject::Shared(shared)).expect("encode")
 }
 
+/// **A shared copy no refresher can vouch for is rejected, not fatal.** The
+/// relay serves a signed-looking shared copy naming a team the device knows,
+/// which designated no refresher for the id and no default one. The copy is
+/// rejected like an unsigned one; the pass goes on and pulls the device's
+/// other objects. Before, the verification error ended the pull pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shared_copy_no_refresher_vouches_for_is_rejected() {
+    let log = TestLog::new("a_shared_copy_no_refresher_vouches_for_is_rejected");
+    let (url, relay) = start_relay().await;
+    let mut writer = Device::new(&url);
+    writer.seal(&object(), "first");
+    ok(writer.sync(SyncDirection::Push).await);
+    let mut device = writer.copy(&url);
+    let members = vec![(
+        "me".to_string(),
+        device.vault.identity_x25519_public().expect("key"),
+    )];
+    device.vault.create_team("eng", &members).expect("a team without a refresher");
+    writer.seal(&object(), "second");
+    ok(writer.sync(SyncDirection::Push).await);
+    let signed: ah_vault::SharedObject = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "id": other_object(),
+        "team_id": "eng",
+        "team_key_epoch": 1,
+        "wrapped_dek": "00",
+        "sealed_secret": "00",
+        "provenance": {
+            "signer_id": "me",
+            "version": 1,
+            "timestamp": 1,
+            "signature": "00".repeat(64),
+        },
+    }))
+    .expect("a signed shared object");
+    let body = objectkind::encode(&WireObject::Shared(signed)).expect("encode");
+    relay.set(&other_object(), 1, &body);
+
+    let report = ok(device.sync(SyncDirection::Pull).await);
+    log.line(format!("the pass: {report:?}"));
+    assert_eq!(report.rejected, vec![other_object()]);
+    assert_eq!(report.pulled, vec![object()], "the pass goes on");
+    assert!(device.vault.read_object(&other_object()).expect("read").is_none());
+    assert_eq!(device.floor(&other_object()), None);
+}
+
 /// **The relay's tag never changes an object's kind.** The relay serves a
 /// personal object's id as a shared object (`{"kind":"shared"}`) naming a
 /// team the device does not know. It is refused as a copy that does not open

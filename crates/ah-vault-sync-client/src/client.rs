@@ -1213,8 +1213,10 @@ impl VaultSyncClient {
             remote_object => match self.open_for_conflict(vault, &remote_object) {
                 Ok(plain) => (plain, Served::AsItCame(remote_object)),
                 Err(SyncError::Vault(VaultError::ProvenanceVerification(_)))
-                | Err(SyncError::Vault(VaultError::MissingProvenance(_))) => {
-                    // A tampered/unauthorized remote shared version cannot win a
+                | Err(SyncError::Vault(VaultError::MissingProvenance(_)))
+                | Err(SyncError::Vault(VaultError::NoRefresher(_))) => {
+                    // A tampered/unauthorized remote shared version, or one no
+                    // designated refresher can vouch for, cannot win a
                     // conflict: keep the local copy authoritative by re-pushing it.
                     report.rejected.push(id.to_string());
                     if below {
@@ -1555,8 +1557,12 @@ impl VaultSyncClient {
                 // no floor is recorded, and a later pass fetches it again.
                 match Self::verify_shared(vault, &shared) {
                     Ok(()) => {}
+                    // A team that designated no refresher for the id has
+                    // nobody to vouch for any copy of it: rejected like an
+                    // unsigned copy, not an error that ends the pass.
                     Err(SyncError::Vault(VaultError::ProvenanceVerification(_)))
-                    | Err(SyncError::Vault(VaultError::MissingProvenance(_))) => {
+                    | Err(SyncError::Vault(VaultError::MissingProvenance(_)))
+                    | Err(SyncError::Vault(VaultError::NoRefresher(_))) => {
                         note(&mut report.rejected, &id);
                         return Ok(());
                     }
