@@ -145,6 +145,23 @@
 //!   controls the launcher's own process, by debugging it or by loading code
 //!   into it: the type guarantees of this module hold for the launcher's code
 //!   paths, not against such a process.
+//! - **Untrusted, though unsandboxed:** a process that acts for an untrusted
+//!   party. Agent Harbor's own desktop automation (`ah desktop`, and the
+//!   daemon's desktop input, `specs/Computer-Use/Computer-Use.md`) drives the
+//!   person's own desktop for a sandboxed agent session in `current_user`
+//!   mode. Its input is the agent's, so a Confirm from it must never count as
+//!   the person's. Where the platform marks that input (XTEST, a posted
+//!   `CGEvent`, `SendInput`), the confirm view refuses it; an accessibility
+//!   action (AT-SPI, `AXPress`, UI Automation) is no input event, so the view
+//!   never attests one. Where nothing marks it (the wlroots virtual keyboard
+//!   and pointer protocols that `wtype` and `wlrctl` use under Wayland, or a
+//!   `uinput` device), neither the gate nor the confirm surface can tell it
+//!   from the person's input. Its click on the confirm view would attest as
+//!   [`PlatformInputReport::WaylandUnreported`], and its click on a
+//!   notification as an unsandboxed peer's activation. So while such
+//!   automation drives this desktop, the fleet must attest no input and no
+//!   relayed activation as a person's. This gap is open, recorded as a Medium
+//!   finding of the #138 review.
 //!
 //! So an on-device confirm is a person's ([`InputOrigin::Person`]) only when
 //! the gate's own [`OnDeviceConfirmSurface`] attests it from one of these
@@ -492,7 +509,10 @@ pub enum PlatformInputReport {
     /// The view is a native Wayland client. Wayland tells a client nothing
     /// about where input came from, and the compositor delivers to it only
     /// the person's input and the input of clients that it grants an input
-    /// protocol. A person's input ([`PersonInputSource::WaylandConfirmView`]).
+    /// protocol. A person's input ([`PersonInputSource::WaylandConfirmView`]),
+    /// except while a client that acts for an untrusted party, such as Agent
+    /// Harbor's own desktop automation, drives this desktop through such a
+    /// protocol (see the [threat model](crate::ambient_commit#threat-model)).
     WaylandUnreported,
     /// The platform reports nothing about the event's origin, and a sandboxed
     /// process could have delivered it: an X11 event whose source device or
