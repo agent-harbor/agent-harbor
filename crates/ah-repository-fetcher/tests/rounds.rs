@@ -205,3 +205,75 @@ async fn fetcher_probe_skips_fetch_when_nothing_changed() {
     let model = fetcher.branches(ORG, &id).await.expect("branches");
     assert_eq!(model.get("main"), Some(&remote.tip("main")));
 }
+
+/// An organization's view of the model ([`RepositoryFetcher::state`],
+/// `specs/Repository-State-Fetcher.md` § "Reading and subscribing") answers
+/// what the rounds published for that organization: the remote's model, its
+/// branches and their tips, and the remote a checkout's named remote maps
+/// to; another organization's view answers none of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_organizations_view_reads_the_published_model() {
+    let mut log = TestLog::new("an_organizations_view_reads_the_published_model");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let remote = Remote::new(dir.path(), "widget");
+    common::git(&remote.work, &["checkout", "-q", "-b", "feature"]);
+    let feature = remote.commit("feature");
+    remote.push("feature");
+    common::git(&remote.work, &["checkout", "-q", "main"]);
+    let main = remote.tip("main");
+    let checkout = remote.clone_to(&dir.path().join("ws/widget"));
+    let db = database(dir.path()).await;
+    let environment = base_environment(&dir.path().join("home"), &[]);
+    let fetcher = fetcher(db, dir.path(), environment, None);
+    let spec = fetcher
+        .register_checkout(ORG, &checkout, "origin", Some(&dir.path().join("ws")), None)
+        .await
+        .expect("register the checkout");
+    let id = spec.remote_id.clone();
+    let (_, round) = recorded(fetcher.run_round(ORG, &id).await.expect("round"));
+    log.record(format_args!("round: {round:?}"));
+
+    let state = fetcher.state(ORG);
+    assert_eq!(state.org_id(), ORG);
+    let branches = state.branches(&id).await.expect("branches");
+    log.record(format_args!("branches: {branches:?}"));
+    assert_eq!(
+        branches,
+        std::collections::BTreeMap::from([
+            ("feature".to_string(), feature),
+            ("main".to_string(), main.clone()),
+        ])
+    );
+    assert_eq!(
+        branches,
+        fetcher.branches(ORG, &id).await.expect("the fetcher's branches")
+    );
+    let remotes = state.remotes().await.expect("remotes");
+    assert_eq!(
+        remotes.iter().map(|record| record.remote_id.as_str()).collect::<Vec<_>>(),
+        [id.as_str()]
+    );
+    let record = state.remote(&id).await.expect("remote").expect("a model row");
+    assert_eq!(record.default_tip.as_deref(), Some(main.as_str()));
+    assert_eq!(record.generation, round.record.generation);
+    let mapped = state
+        .remote_for_checkout(&checkout, "origin")
+        .await
+        .expect("mapping")
+        .expect("the checkout's remote");
+    assert_eq!(mapped.remote_id, id);
+    assert!(
+        state
+            .remote_for_checkout(&checkout, "upstream")
+            .await
+            .expect("mapping")
+            .is_none(),
+        "a remote name the checkout does not have maps to nothing"
+    );
+
+    let other = fetcher.state("org-b");
+    assert!(other.remotes().await.expect("remotes").is_empty());
+    assert!(other.remote(&id).await.expect("remote").is_none());
+    assert!(other.branches(&id).await.expect("branches").is_empty());
+    assert!(other.remote_for_checkout(&checkout, "origin").await.expect("mapping").is_none());
+}
