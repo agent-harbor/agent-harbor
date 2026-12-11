@@ -103,3 +103,40 @@ fn every_agent_can_fall_back_to_fresh_spawn() {
         assert_eq!(agent.declared().last(), Some(&FreshSpawn), "{agent}");
     }
 }
+
+/// Each mechanism is shown under the name `specs/Manager-Agent.md` § How a
+/// Manager Session Is Made gives it, and each agent under its row's name in
+/// the per-agent table: what a log line or a refusal names to the operator.
+#[test]
+fn mechanisms_and_agents_are_shown_by_the_specs_names() {
+    let mechanisms = [
+        (Mechanism::FreshSpawn, "fresh spawn"),
+        (Mechanism::NativeFork, "native fork"),
+        (Mechanism::SessionFileSeeding, "session-file seeding"),
+        (
+            Mechanism::AgyInProcessFork,
+            "agy in-process fork with prefix normalization",
+        ),
+        (Mechanism::AgyRewind, "agy rewind"),
+        (Mechanism::ProxyFedBaseline, "proxy-fed baseline"),
+    ];
+    for (mechanism, name) in mechanisms {
+        assert_eq!(mechanism.name(), name, "{mechanism:?}");
+        assert_eq!(mechanism.to_string(), name, "{mechanism:?}");
+    }
+    let agents = [
+        (ManagerAgent::ClaudeCode, "Claude Code"),
+        (ManagerAgent::ClaudeCodeAcp, "claude-code-acp"),
+        (ManagerAgent::Codex, "Codex"),
+        (ManagerAgent::Agy, "agy"),
+        (ManagerAgent::Goose, "goose"),
+        (ManagerAgent::Opencode, "opencode"),
+        (
+            ManagerAgent::Other(AgentSoftware::Qwen),
+            &AgentSoftware::Qwen.to_string(),
+        ),
+    ];
+    for (agent, name) in agents {
+        assert_eq!(agent.to_string(), name, "{agent:?}");
+    }
+}
