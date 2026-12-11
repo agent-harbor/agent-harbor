@@ -18,8 +18,8 @@
   account. With an account region it sets =MAVIS_REGION= (=en= or =cn=) on
   every =mcode= run and =--region= on =mcode login= / =mcode acp login=
   (=prepare_login=, which nothing calls yet; M18 will). Without one it keeps
-  a launch-level =MAVIS_REGION=, then an inherited one, and with neither it
-  fails closed: no =MAVIS_REGION= and no =--region=, so =mcode= keeps its
+  a launch-level =MAVIS_REGION=, then an inherited one (refusing the launch
+  for a value other than =en= or =cn=), and with neither it fails closed: no =MAVIS_REGION= and no =--region=, so =mcode= keeps its
   China default.
 
   Nothing sets =AH_MINIMAX_REGION=. The account's region lives in its sealed

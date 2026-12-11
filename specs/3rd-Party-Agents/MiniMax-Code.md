@@ -669,11 +669,13 @@ model configuration "minimax_api/MiniMax-M3" is unavailable`, so the
   they nor the operator's environment choose another region, and refuses a
   launch whose region is neither `global` nor `cn`. Until every launch path
   names its account's region, a launch that names none keeps a launch-level
-  `MAVIS_REGION`, then an inherited one, and with neither it fails closed:
-  no `MAVIS_REGION` and no `--region`, so `mcode` keeps its China default
-  rather than sending a China account's key to the international services.
-  `MinimaxCodeAgent::prepare_login` builds the two login commands with
-  `--region`; the region-explicit login (M18) does not call it yet.
+  `MAVIS_REGION`, then an inherited one (refusing the launch for a value
+  other than `en` or `cn`, which `mcode` does not know), and with neither it
+  fails closed: no `MAVIS_REGION` and no `--region`, so `mcode` keeps its
+  China default rather than sending a China account's key to the
+  international services. `MinimaxCodeAgent::prepare_login` builds the two
+  login commands with `--region`; the region-explicit login (M18) does not
+  call it yet.
 - Headless runs fail (interaction error) on a pending `ask_user` or permission
   request instead of waiting; AH automation must answer through the TUI or ACP.
 - A run's outcome comes from its lifecycle events, not its exit status,
