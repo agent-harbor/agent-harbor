@@ -1263,6 +1263,7 @@ version = "0.6.19"
 dependencies = [
  "ah-core",
  "ah-domain-types",
+ "ah-l10n",
  "ah-macos-install-check",
  "ah-mux",
  "ah-mux-core",
