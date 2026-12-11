@@ -664,6 +664,14 @@ async fn run() -> Result<()> {
         }
     }
 
+    // LRC-AREQ8 (`specs/LLM-Request-Capture.md`): the local capture keys of
+    // `[llm-proxy]`, exported so every process this one starts (the capture
+    // wrapper's launcher, the recorder, the daemon) finds a session's capture
+    // directory in the same place and applies the same cap, retention and
+    // body policy. A variable already set for this launch wins.
+    // Safety: single-threaded startup, before any agent/proxy launch.
+    unsafe { ah_cli::llm_proxy_client::export_local_capture_settings(&config_result) };
+
     // Determine if this is a command that should log to file
     let should_log_to_file = match &cli.command {
         None => true,
