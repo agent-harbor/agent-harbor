@@ -6,7 +6,7 @@
   :recorded: 2026-12-10
   :updated: 2026-12-11
   :observed_in: agent-harbor agents ae97cc910 (tm-ah-sandbox unconfirmed lead "FUSE teardown and readiness timeouts"); reproduced as root in tests
-  :area: crates/ah-fs-snapshots-daemon/src/fuse_manager.rs (wait_for_control ~1617/1634, try_unmount ~1726-1745, lazy_unmount_and_remove); server.rs and operations.rs (UnmountAgentHarborFsFuse, UnmountAgentHarborFsInterpose)
+  :area: crates/ah-fs-snapshots-daemon/src/fuse_manager.rs (wait_for_control ~1617/1634, try_unmount ~1726-1745, lazy_unmount_and_remove), fuse_manager/macos_teardown.rs, anchored_path.rs; server.rs and operations.rs (UnmountAgentHarborFsFuse, UnmountAgentHarborFsInterpose)
   :severity: high (a caller of the root daemon can have it unmount mounts it does not own)
   :END:
 
@@ -122,11 +122,64 @@
     unmount). The module type-checks and passes clippy with warnings denied
     for ~aarch64-apple-darwin~; no test of it has run on macOS.
 
+* Observed later (review of 64b9882ac1, #549, medium)
+
+  The macOS teardown opened the mount point's parent with ~open(2)~, which
+  follows symbolic links (~macos_teardown.rs~ 89-110 at 64b9882ac1). The
+  teardown authority checks the mount point the caller names against the
+  daemon's records, so a caller names its own. It can then replace a
+  directory it owns on the way there with a link to the directory holding
+  another user's mount point, and root unmounts that user's AgentHarborFS
+  mount.
+
+* Fix and test (#549)
+
+  - ~anchored_path::open_parent_without_untrusted_links~ opens the parent
+    by walking from ~/~, one component at a time, with
+    ~openat(O_NOFOLLOW | O_DIRECTORY)~ and a device and inode check after
+    each open. It follows a symbolic link only when root alone could have
+    made it: the link is root's, in a root-owned directory that group and
+    others may not write. That keeps ~/tmp~, ~/var~ and ~/etc~ (links to
+    ~/private/...~ on macOS) working, and refuses any link a user planted.
+    It refuses ~..~ and stops after 32 links. The teardown then works
+    through that descriptor, as before.
+  - The mount found there must also be owned (~getfsstat~ ~f_owner~) by
+    the daemon's own uid: the macOS daemon runs its FUSE hosts as itself,
+    so a mount a user made, whatever it calls itself, is refused with "uid
+    N mounted the AgentHarborFS there, not one of this daemon's hosts".
+    The review asked to compare the owner with the requesting user. On
+    macOS every host the daemon starts runs as root, so ~f_owner~ is 0 for
+    every user's mount and cannot tell users apart; which user may stop a
+    host stays with the daemon's records (~TeardownAuthority~), which the
+    walk now cannot be steered around.
+  - Tests:
+    - ~anchored_path::tests::a_link_the_caller_planted_on_the_way_to_its_mount_point_is_refused~
+      (runs on Linux too): as root, the caller's directory and the link in
+      it are handed to uid 4242; the walk must refuse with "refusing to
+      follow". Control: the caller's own path opens the right directory; a
+      missing path is nothing; relative paths and ~..~ are refused.
+    - ~anchored_path::tests::only_a_link_root_alone_could_have_made_is_followed~
+      (root): a root link in a root 0755 directory is followed to its
+      target; a root link in a 1777 directory is refused.
+    - macOS only, not run here:
+      ~macos_teardown::tests::a_link_on_the_way_to_the_mount_point_is_never_followed~
+      and ~only_a_mount_the_daemons_host_made_is_unmounted~.
+    - Red at 64b9882ac1: with that commit's parent open (~open(2)~ of the
+      parent path) put in the walker's place, both walker tests fail ("a
+      link the caller planted must be refused: Some(AnchoredParent …)",
+      "a link in a world-writable directory is refused: Some(…)").
+    - Mutation: the walker trusting every link fails both again.
+  - The review's test also asks that nothing be unmounted and that the
+    user's own mount still tear down. That needs a real FUSE mount on a
+    Mac, and is not run here.
+
 * What remains
 
   - Run ~cargo test -p ah-fs-snapshots-daemon --lib macos_teardown~ and a
     FUSE mount/unmount on a Mac (macFUSE, and FUSE-T, whose mount source
-    this check has not seen), then close this record.
+    this check has not seen), including a mount point reached through a
+    planted link (refused, nothing unmounted) and the user's own (torn
+    down), then close this record.
   - Not changed: the status requests (~StatusAgentHarborFsFuse~,
     ~StatusAgentHarborFsInterpose~) still answer for any user's host or
     session, which discloses its paths and pid but stops nothing.

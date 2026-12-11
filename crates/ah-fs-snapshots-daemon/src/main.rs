@@ -44,6 +44,9 @@ mod root_only_tests;
 mod server;
 #[cfg(unix)]
 mod supervisor_process;
+// The macOS teardown walks mount points with it; Linux runs its tests.
+#[cfg(any(target_os = "macos", test))]
+mod anchored_path;
 #[cfg(unix)]
 mod teardown_authority;
 #[cfg(unix)]

@@ -12,15 +12,25 @@
 //! Darwin has no `/proc/self/fd` to anchor a path to a descriptor, so the
 //! teardown here:
 //!
-//! 1. opens the mount point's parent directory once; every later step goes
-//!    through that descriptor, so renaming or replacing any ancestor after
-//!    that cannot redirect it;
+//! 1. reaches the mount point's parent directory from `/`, one component at
+//!    a time, without following any symbolic link that someone other than
+//!    root could have planted (`crate::anchored_path`): a caller who swaps a
+//!    directory it owns on the way for a link to another user's directory
+//!    is refused, and does not get that user's mount unmounted (#549). Every
+//!    later step goes through that descriptor, so renaming or replacing any
+//!    ancestor after that cannot redirect it;
 //! 2. inspects the last component with `fstatat(…, AT_SYMLINK_NOFOLLOW)`: a
 //!    symbolic link is refused; a directory on the parent's own device has
 //!    nothing mounted on it; otherwise the mount table (`getfsstat(2)` with
 //!    `MNT_NOWAIT`, which asks no file system, so a wedged host cannot block
-//!    it) names the file system whose id is that device, and anything but
-//!    AgentHarborFS is refused;
+//!    it) names the file system whose id is that device. Only an
+//!    AgentHarborFS mount that one of this daemon's hosts made is unmounted:
+//!    its owner (`f_owner`, the uid that mounted it) must be the daemon's
+//!    own uid, because on macOS the hosts run as the daemon (root) without a
+//!    privilege drop. A look-alike that a user mounted is refused, as is any
+//!    other file system. Which user may stop which host is the daemon's own
+//!    record (`crate::teardown_authority`), not the mount table: every host's
+//!    mount has the same owner, root;
 //! 3. unmounts in a short-lived child whose working directory is the parent
 //!    descriptor (`fchdir(2)`), calling `unmount(2)` on the single component.
 //!    No ancestor is resolved again, and a directory a mount covers cannot be
@@ -37,10 +47,10 @@
 //! (<https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/getfsstat.2.html>,
 //! <https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/unmount.2.html>).
 
-use std::ffi::{CString, OsStr};
+use crate::anchored_path::{fstat, fstatat_nofollow, open_parent_without_untrusted_links};
+use std::ffi::CString;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::process::Stdio;
 
@@ -51,8 +61,12 @@ pub(crate) enum MountOnName {
     Nothing,
     /// The last component is a symbolic link: never unmounted through.
     SymbolicLink,
-    /// An AgentHarborFS FUSE mount, whose file system id is `dev`.
+    /// An AgentHarborFS FUSE mount one of this daemon's hosts made, whose
+    /// file system id is `dev`.
     AgentHarborFs { dev: libc::dev_t },
+    /// An AgentHarborFS-looking mount that uid `owner`, not one of this
+    /// daemon's hosts, mounted.
+    NotTheDaemons { owner: libc::uid_t },
     /// Another file system, which the daemon did not mount there.
     Foreign { fstype: String, source: String },
 }
@@ -65,49 +79,17 @@ pub(crate) struct AnchoredMountPoint {
 }
 
 impl AnchoredMountPoint {
-    /// Open `mount_point`'s parent directory. `Ok(None)` when the parent does
-    /// not exist, so nothing can be mounted at `mount_point`.
+    /// Reach `mount_point`'s parent directory without following a link a
+    /// non-root user could have planted (see the module documentation).
+    /// `Ok(None)` when the parent does not exist, so nothing can be mounted
+    /// at `mount_point`.
     pub(crate) fn open(mount_point: &Path) -> io::Result<Option<Self>> {
-        if !mount_point.is_absolute() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the mount point is not an absolute path",
-            ));
-        }
-        let (Some(parent), Some(name)) = (mount_point.parent(), mount_point.file_name()) else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the mount point has no parent directory or no last component",
-            ));
-        };
-        if name == OsStr::new("..") {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the mount point ends in `..`",
-            ));
-        }
-        let parent_c = CString::new(parent.as_os_str().as_bytes())?;
-        let name = CString::new(name.as_bytes())?;
-        // SAFETY: `parent_c` is a valid NUL-terminated C string that outlives
-        // the call. The parent path may follow symbolic links (`/tmp`,
-        // `/var`); everything after this goes through the descriptor.
-        let fd = unsafe {
-            libc::open(
-                parent_c.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::ENOENT) {
-                return Ok(None);
-            }
-            return Err(error);
-        }
-        // SAFETY: `fd` was just returned by `open` and is owned by nothing
-        // else.
-        let parent = unsafe { OwnedFd::from_raw_fd(fd) };
-        Ok(Some(Self { parent, name }))
+        Ok(
+            open_parent_without_untrusted_links(mount_point)?.map(|anchored| Self {
+                parent: anchored.directory,
+                name: anchored.name,
+            }),
+        )
     }
 
     /// What is mounted on the last component, inside the parent directory.
@@ -126,10 +108,8 @@ impl AnchoredMountPoint {
         }
         // The last component is the root of another file system.
         match mounted_file_system(entry.st_dev)? {
-            Some((fstype, source)) if is_agentharborfs(&fstype, &source) => {
-                Ok(MountOnName::AgentHarborFs { dev: entry.st_dev })
-            }
-            Some((fstype, source)) => Ok(MountOnName::Foreign { fstype, source }),
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            Some(found) => Ok(classify(found, entry.st_dev, unsafe { libc::geteuid() })),
             None => Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "the mount table has no entry for the file system on the mount point",
@@ -216,6 +196,11 @@ pub(crate) async fn unmount_agentharborfs_anchored(mount_point: &Path) -> Result
             "refusing to unmount {}: the mount there is {fstype} from {source}, not AgentHarborFS",
             mount_point.display()
         )),
+        Ok(MountOnName::NotTheDaemons { owner }) => Err(format!(
+            "refusing to unmount {}: uid {owner} mounted the AgentHarborFS there, not one of \
+             this daemon's hosts",
+            mount_point.display()
+        )),
         Ok(MountOnName::AgentHarborFs { dev }) => anchored.unmount(dev).await.map_err(|error| {
             format!(
                 "failed to unmount AgentHarborFS at {}: {error}",
@@ -229,6 +214,33 @@ pub(crate) async fn unmount_agentharborfs_anchored(mount_point: &Path) -> Result
     }
 }
 
+/// A mount-table entry, as far as the teardown is concerned.
+#[derive(Debug)]
+pub(crate) struct MountedFileSystem {
+    /// `f_fstypename`.
+    fstype: String,
+    /// `f_mntfromname`.
+    source: String,
+    /// `f_owner`: the uid that mounted it.
+    owner: libc::uid_t,
+}
+
+/// What the file system `found`, mounted on the mount point with id `dev`,
+/// is to a daemon whose hosts mount as `host_uid`: only an AgentHarborFS
+/// mount that uid made is the daemon's to unmount.
+fn classify(found: MountedFileSystem, dev: libc::dev_t, host_uid: libc::uid_t) -> MountOnName {
+    if !is_agentharborfs(&found.fstype, &found.source) {
+        return MountOnName::Foreign {
+            fstype: found.fstype,
+            source: found.source,
+        };
+    }
+    if found.owner != host_uid {
+        return MountOnName::NotTheDaemons { owner: found.owner };
+    }
+    MountOnName::AgentHarborFs { dev }
+}
+
 /// Whether a mount-table entry is an AgentHarborFS FUSE mount: a FUSE file
 /// system (`macfuse`, `osxfuse`) whose source is the host's `fsname`
 /// (`agentharborfs-fuse-host` mounts with `FSName("agentharborfs")`). The same
@@ -237,35 +249,9 @@ fn is_agentharborfs(fstype: &str, source: &str) -> bool {
     fstype.to_ascii_lowercase().contains("fuse") && source.starts_with("agentharborfs")
 }
 
-fn fstat(fd: RawFd) -> io::Result<libc::stat> {
-    // SAFETY: `fd` is open for the duration of the call and `entry` is a
-    // correctly sized output buffer.
-    let mut entry: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(fd, &mut entry) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(entry)
-}
-
-/// `fstatat(dir, name, AT_SYMLINK_NOFOLLOW)`; `Ok(None)` when nothing is
-/// there.
-fn fstatat_nofollow(dir: RawFd, name: &CString) -> io::Result<Option<libc::stat>> {
-    // SAFETY: `dir` is open for the duration of the call, `name` is a valid
-    // NUL-terminated C string, and `entry` is a correctly sized output buffer.
-    let mut entry: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstatat(dir, name.as_ptr(), &mut entry, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ENOENT) {
-            return Ok(None);
-        }
-        return Err(error);
-    }
-    Ok(Some(entry))
-}
-
-/// The type and source of the mounted file system whose id is `dev` (the
-/// `st_dev` of its root), from the kernel's cached mount table.
-fn mounted_file_system(dev: libc::dev_t) -> io::Result<Option<(String, String)>> {
+/// The mount-table entry of the file system whose id is `dev` (the `st_dev`
+/// of its root), from the kernel's cached mount table.
+fn mounted_file_system(dev: libc::dev_t) -> io::Result<Option<MountedFileSystem>> {
     // SAFETY: a null buffer asks only for the number of mounted file systems.
     let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
     if count < 0 {
@@ -291,7 +277,11 @@ fn mounted_file_system(dev: libc::dev_t) -> io::Result<Option<(String, String)>>
         // `st_dev`.
         // SAFETY: both types are 8 bytes of plain integers.
         let fsid = unsafe { std::mem::transmute::<libc::fsid_t, [i32; 2]>(entry.f_fsid) };
-        (fsid[0] == dev).then(|| (c_chars(&entry.f_fstypename), c_chars(&entry.f_mntfromname)))
+        (fsid[0] == dev).then(|| MountedFileSystem {
+            fstype: c_chars(&entry.f_fstypename),
+            source: c_chars(&entry.f_mntfromname),
+            owner: entry.f_owner,
+        })
     }))
 }
 
@@ -303,7 +293,7 @@ fn c_chars(field: &[libc::c_char]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{AnchoredMountPoint, MountOnName, is_agentharborfs};
+    use super::{AnchoredMountPoint, MountOnName, MountedFileSystem, classify, is_agentharborfs};
 
     #[test]
     fn only_an_agentharborfs_fuse_mount_is_recognised() {
@@ -311,6 +301,60 @@ mod tests {
         assert!(is_agentharborfs("osxfuse", "agentharborfs"));
         assert!(!is_agentharborfs("apfs", "agentharborfs"));
         assert!(!is_agentharborfs("macfuse", "sshfs"));
+    }
+
+    /// Only an AgentHarborFS mount the daemon's hosts made (owned by the
+    /// daemon's uid, as they run as the daemon) is the daemon's to unmount;
+    /// one a user mounted is refused, whatever it calls itself (#549).
+    #[test]
+    fn only_a_mount_the_daemons_host_made_is_unmounted() {
+        let found = |fstype: &str, owner| MountedFileSystem {
+            fstype: fstype.to_string(),
+            source: "agentharborfs".to_string(),
+            owner,
+        };
+        assert_eq!(
+            classify(found("macfuse", 0), 7, 0),
+            MountOnName::AgentHarborFs { dev: 7 }
+        );
+        assert_eq!(
+            classify(found("macfuse", 501), 7, 0),
+            MountOnName::NotTheDaemons { owner: 501 }
+        );
+        assert!(matches!(
+            classify(found("apfs", 0), 7, 0),
+            MountOnName::Foreign { .. }
+        ));
+    }
+
+    /// SECURITY regression (#549): a caller who swaps a directory it owns on
+    /// the way to its mount point for a link to another user's directory is
+    /// refused before anything is unmounted. As root the test hands the
+    /// directory and the link to another uid, as they would be the caller's.
+    #[tokio::test]
+    async fn a_link_on_the_way_to_the_mount_point_is_never_followed() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let base = temp.path().canonicalize().expect("canonical tempdir");
+        let victim = base.join("victim");
+        std::fs::create_dir_all(victim.join("mnt")).expect("create the other user's mount point");
+        let caller = base.join("caller");
+        std::fs::create_dir(&caller).expect("create the caller's directory");
+        let link = caller.join("x");
+        std::os::unix::fs::symlink(&victim, &link).expect("plant the link");
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            for path in [&caller, &link] {
+                let path_c = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("path");
+                // SAFETY: `path_c` is NUL-terminated.
+                assert_eq!(unsafe { libc::lchown(path_c.as_ptr(), 4242, 4242) }, 0);
+            }
+        }
+        let refusal = super::unmount_agentharborfs_anchored(&link.join("mnt"))
+            .await
+            .expect_err("a link the caller planted must be refused");
+        assert!(refusal.contains("refusing to follow"), "{refusal}");
     }
 
     /// A mount point the caller replaced with a symbolic link is refused, an
