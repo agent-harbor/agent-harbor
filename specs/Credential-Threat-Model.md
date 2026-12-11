@@ -182,18 +182,27 @@ rotating it everywhere.
      the configuration returns to them.
    - **Switching back.** A put asks for the version after the one this relay
      vault last acknowledged, with that version as its base, never the local
-     ledger version, which another relay's counter may have set. After the
+     ledger version, which counts local writes and which another relay's
+     counter may have set. After the
      vault synced with another relay, a push back on the first one whose base
      is older than what that relay holds now is refused as stale (`409`) and
      goes through conflict resolution, so it never overwrites another device's
-     newer copy.
+     newer copy. In format 2 the copy a put sends is bound to the version it
+     asks for: a copy whose file records another version is re-bound to it
+     first, without its plaintext
+     ([which version is bound](Platform-Login-and-Credential-Sync.md#object-binding)).
    - **Open limits.**
      - _Per device, trust on first use._ Floors and the recorded token identity
        are kept per device and start empty: on a new device, on a device that
        lost its floor store, and for a newly configured relay vault, the first
-       pass trusts what the relay holds then. No device compares its floors
-       with another device's; consistency across devices is an open design
-       decision for the operator.
+       pass trusts which objects the relay holds then, and at which versions.
+       In format 2 it never trusts their labels, and a new device takes the
+       vault's format from the objects that open, never from its missing
+       marker
+       ([a new device's first pass](Platform-Login-and-Credential-Sync.md#object-binding)).
+       No device compares its floors with another device's; consistency
+       across devices, and an enrollment that hands the joining device the
+       approving device's marker, are open design decisions for the operator.
      - _Versions are not authenticated in format 1._ Until format 2 is wired
        into `ah-vault`, the AEAD of a sealed object binds neither its object id
        nor its version, so a relay can present an old ciphertext under a

@@ -481,18 +481,63 @@ opens next to it, at any version.
 says the vault is not migrated (below), and format 2 otherwise, including while
 it fails closed. It seals a new object, or new content of an object, under a
 fresh DEK: first the payload, then the DEK
-wrap, bound to the payload's digest and to the version it writes the object at:
-the ledger's version of the object + 1, or 1 for an object the ledger has never
-held. A write that changes the version or the KEK but not the content re-wraps
-the DEK from the old binding to the new one and keeps the payload. The client
-records only a version it bound: a store response that acknowledges a write at
-another version is refused, as a relay integrity alert. A format-2 object file in
+wrap, bound to the payload's digest and to a version (next paragraph). A write
+that changes the version or the KEK but not the content re-wraps the DEK from
+the old binding to the new one and keeps the payload. The client records only a
+version it bound: a store response that acknowledges a write at another version
+is refused, as a relay integrity alert. A format-2 object file in
 `vault/objects/` records, next to its two blobs, the version they are bound to.
 The file is written whole before the ledger, so a write interrupted between
 the two leaves a file whose version the ledger does not hold yet, and the vault
 takes the version from the file. The tombstone flag travels only inside the
 ciphertext, so the relay can tell a tombstone from a credential only by its
 length (payloads are not padded).
+
+**Which version is bound: the relay's, decided at the push.** Every copy a
+relay stores is bound to the version that relay stores it at:
+
+- A local write binds the object at the ledger's version of the object + 1, or
+  1 for an object the ledger has never held (0 for an object that is never
+  synced). That version is provisional: the file records it until a relay
+  acknowledges a copy.
+- A push presents the version after the object's floor at the relay vault it
+  pushes to (the version that relay last acknowledged to this device,
+  [Credential-Threat-Model.md](Credential-Threat-Model.md) control 8), over the
+  floor as its base, and the copy it sends is bound to exactly that version.
+  When the file records another version, the client re-binds the DEK wrap to
+  the version it presents before the put and keeps the payload, as it does for
+  a retry at the stored version + 1 after a `409`. Once the relay acknowledges
+  the put at that version, the client writes the re-bound object to its file,
+  then records the version in the ledger and as the floor. The file's version
+  can thus drop to the presented one (the device wrote the object twice since
+  the last acknowledgement), never below the acknowledged one.
+- A pull installs a copy at the version it opened under: the version the
+  listing names (below).
+
+So the version bound into a copy a relay holds is that relay's own label for
+it, and a reader that binds the version the listing names opens it. Neither of
+the two other readings works:
+
+- _The ledger's version + 1 as the push's version._ The ledger's version counts
+  the device's local writes (each adds 1) and, after a pass with another relay,
+  follows that relay's counter. A relay stores a write only at its stored
+  version + 1, so such a push is refused whenever the device wrote the object
+  twice between two passes. And a base taken from the ledger can equal the
+  version of a newer copy that another device stored on this relay while this
+  device synced elsewhere, which the put would then overwrite without a
+  conflict (control 8, "Switching back").
+- _The floor + 1 as the version a write binds._ The vault writes an object with
+  no relay in view: floors belong to the sync client, per configured relay
+  vault, and a vault syncs with one relay, several or none. The version must be
+  fixed before the DEK wrap is sealed, and the provisional one is right in the
+  common case (one relay, one write between passes), where no re-bind runs.
+
+A re-bind costs one unwrap and one wrap under the KEK, never the plaintext, and
+binds nothing the copy did not carry: its payload, digest, object id, vault id
+and tombstone flag stay. It needs the KEK (the UMK, or the Team Key of a shared
+object), so a locked vault pushes only the copies already bound at the version
+the push presents, and leaves the others to a pass of the unlocked vault. A
+format-1 object binds no version, and is pushed as it is.
 
 **Opening.** A reader builds the binding it expects from values it holds,
 never from the object it is served:
@@ -684,6 +729,46 @@ offer a copy below the object's version floor.
   writes from the migrated devices, until they are upgraded and run the step
   themselves. This is why the step is explicit and asks first.
 - The vault converges once every device runs format 2 and has run the step.
+
+**A new device's first pass.** A device that joins a vault holds nothing of it:
+no object at rest, no ledger entry, no floor and no format marker (markers are
+never synced, and an enrollment grant carries none). By the verdicts above it
+is not migrated, so a relay could serve it the format-1 copies it kept from
+before the vault's step. They bind no label, so the relay would choose their
+versions and ids again, could bring a deleted secret back, and the device's own
+step would later certify them. What a new device trusts on its first pass is
+therefore fixed:
+
+- **Taken on first use: which objects the relay holds, and at which versions.**
+  Nothing the device holds can contradict them. The version of each object it
+  installs becomes its floor at that relay vault, and every later pass is
+  checked against it (control 8). On this pass only, the relay can withhold an
+  object or serve an older version under that version's own number.
+- **Never taken on first use: the labels.** A format-2 object is installed only
+  once it opens under the vault id, the object id the listing names and the
+  version it names, as on every pass. The relay cannot relabel a copy, move it
+  to another id or replay a tombstone at another version, on the first pass
+  either. An object that does not open is refused and gets no floor.
+- **The vault's format: from the objects that open, never from the missing
+  marker.** A pull on a device whose verdict is _not migrated_ and that holds no
+  object at rest and no ledger entry (a new device, or one whose vault
+  directory lost its objects and its marker) fetches every object the listing
+  names before it installs any. If one of them is in format 2 and opens under
+  its labels, a device of the vault has run the step. The new device holds
+  nothing a step could certify, so it writes the vault's completed marker at
+  once, without asking, and installs the pass as a migrated device: each
+  format-2 object that opens, and no format-1 object (each is refused as a
+  format downgrade, and its user can adopt it). If none does, it installs the
+  pass as a device that has not migrated the vault (format 1 opens). A device
+  that holds objects of the vault at rest keeps the rule above: on a format-2
+  object it pauses and asks its user to run the step.
+- **Open.** A relay that withholds every format-2 object of a migrated vault
+  from a new device's first pass keeps the device in format 1, which binds
+  nothing, until it serves one; the device's step would then certify what it
+  installed meanwhile. Closing that needs the approving device to seal its
+  marker into the enrollment grant, bound to the joining device, and is an open
+  decision for the operator. No device compares its floors with another
+  device's.
 
 > **Implementation status:** the format-2 primitives are implemented in
 > `ah-vault-crypto`: `binding::ObjectBinding` and `binding::payload_digest` (the
