@@ -335,6 +335,14 @@
       - FM2, =workspace_root= and =discover= skip =check_launch_directory=:
         both trusted the link's target, from =sub= and from =sub/deeper=
         (28 s).
+    - Lint: =timeout 1800 cargo clippy -p ah-core --all-targets --no-deps -- -D warnings=
+      at 62e6792b55 exited 101 (97 s) on four lints, none in
+      =repository_isolation.rs=. All four are in files the patch does not
+      touch and the base already has (=agent_catalog.rs=, =autocomplete.rs=,
+      =local_repositories_enumerator.rs=, =session.rs=), raised by this
+      container's clippy 1.97.0. Without =--no-deps=, clippy stopped earlier
+      (exit 101, 105 s), on =clippy::question_mark= in =ah-account-limits=,
+      which is also untouched.
   - Not run here: the repository's pre-commit and pre-push hooks (prek;
     neither =repro= nor =prek= is in this container, and the clone has no
     hooks installed), a build of =ah-cli=, and any platform other than
