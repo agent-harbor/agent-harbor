@@ -389,15 +389,19 @@ async fn migrate_on_first_open(
             "chat history: migrated daemon.sqlite's history into history.sqlite"
         );
         // No DROP and no VACUUM here: record that the copy is complete.
-        if let Err(error) =
-            tokio::fs::write(migrated_marker_path(history), b"sds3 copy complete\n").await
-        {
-            tracing::warn!(
+        match tokio::fs::write(migrated_marker_path(history), b"sds3 copy complete\n").await {
+            // Only a recorded copy removes the backup: without the marker the
+            // next open migrates again, and with the backup gone it would copy
+            // the whole of `daemon.sqlite` into a new one, on every open until
+            // the marker lands.
+            Ok(()) => remove_backup_once_verified(sync, target, daemon).await,
+            Err(error) => tracing::warn!(
                 error = %error,
-                "chat history: could not record the completed migration; the next open copies again"
-            );
+                backup = %backup.display(),
+                "chat history: could not record the completed migration; the next open copies \
+                 again, and the pre-migration backup is kept until then"
+            ),
         }
-        remove_backup_once_verified(sync, target, daemon).await;
         Ok(())
     }
     .await;

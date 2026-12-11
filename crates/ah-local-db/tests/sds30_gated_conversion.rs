@@ -492,6 +492,39 @@ async fn the_gated_conversion_removes_the_plaintext_pre_sds3_backup() {
     );
 }
 
+/// A conversion whose `--backup` names the SDS3 migration's backup of the
+/// database (free once the migration removed it) would write its verified
+/// backup there and then remove it with the plaintext copies. It is refused
+/// before anything is written, the database byte-identical, in any spelling
+/// of the name that reaches the same file.
+#[tokio::test]
+async fn the_gated_conversion_refuses_a_backup_path_it_would_remove() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let data = root.path().join("data");
+    std::fs::create_dir_all(&data).expect("create the data directory");
+    let path = plaintext_fixture(&data).await;
+    let escrow = escrow_in(&root.path().join("escrow"), DAEMON_KEY);
+    let before = snapshot(&path);
+    let pre_sds3 = ah_local_db::history::migration::backup_path_for(&path);
+    let mut wal = pre_sds3.as_os_str().to_os_string();
+    wal.push("-wal");
+    for backup in [
+        pre_sds3.clone(),
+        data.join("..").join("data").join("daemon.sqlite.PRE-SDS3.BAK"),
+        PathBuf::from(wal),
+    ] {
+        let (refused, reports) = convert(&path, &backup, &escrow, &key()).await;
+        assert!(
+            matches!(refused, Err(ConversionError::BackupWouldBeRemoved(_))),
+            "{}: {refused:?}",
+            backup.display()
+        );
+        assert!(reports.is_empty(), "nothing started: {reports:?}");
+        assert!(!backup.exists(), "nothing written at {}", backup.display());
+        assert_eq!(snapshot(&path), before, "the database is unchanged");
+    }
+}
+
 /// A descriptor that still names the replaced plaintext inode reads only a
 /// marker that is not a database: no plaintext remains behind it.
 #[cfg(unix)]

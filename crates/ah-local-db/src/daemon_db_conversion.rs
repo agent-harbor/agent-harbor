@@ -281,6 +281,16 @@ pub enum ConversionError {
     /// The backup path exists; a backup is always written to a new path.
     #[error("{} exists; the backup is written to a new path", .0.display())]
     BackupExists(PathBuf),
+    /// The backup path names one of the files the conversion removes once the
+    /// database is converted (the SDS3 migration's `*.pre-sds3.bak` of the
+    /// database, or a sidecar of it), so the verified backup would be removed
+    /// with them.
+    #[error(
+        "{} names the SDS3 migration's plaintext backup of the database, which the conversion \
+         removes; write the backup to another path",
+        .0.display()
+    )]
+    BackupWouldBeRemoved(PathBuf),
     /// Another connection has the database open, or its readers cannot be
     /// seen (decision 3b).
     #[error(
@@ -347,6 +357,28 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(suffix);
     PathBuf::from(name)
+}
+
+/// Whether `backup` names one of the files a completed conversion of
+/// `database` removes: the SDS3 migration's `*.pre-sds3.bak` of it and its
+/// sidecars ([`crate::history::migration::backup_files_for`]). The
+/// directories are compared resolved (so `.`, `..` and symbolic links name the
+/// same one) and the file names without regard to ASCII case (so a
+/// case-insensitive file system's other spelling of the same file counts).
+fn names_a_removed_backup(database: &Path, backup: &Path) -> bool {
+    let Some(name) = backup.file_name() else {
+        return false;
+    };
+    let directory_of = |path: &Path| {
+        let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty());
+        let parent = parent.map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        std::fs::canonicalize(&parent).unwrap_or(parent)
+    };
+    directory_of(backup) == directory_of(database)
+        && crate::history::migration::backup_files_for(database)
+            .iter()
+            .filter_map(|file| file.file_name())
+            .any(|removed| removed.eq_ignore_ascii_case(name))
 }
 
 /// The first line of an age file (<https://age-encryption.org/v1>).
@@ -912,6 +944,11 @@ pub async fn convert_database(
     check_escrow(path, request.key_escrow, request.key)?;
     if std::fs::symlink_metadata(request.backup).is_ok() {
         return Err(ConversionError::BackupExists(request.backup.to_path_buf()));
+    }
+    if names_a_removed_backup(path, request.backup) {
+        return Err(ConversionError::BackupWouldBeRemoved(
+            request.backup.to_path_buf(),
+        ));
     }
     if !sqlite_file_is_in_wal_mode(path)
         .map_err(|error| failed("read the database header", error))?

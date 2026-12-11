@@ -556,7 +556,9 @@ pub async fn drop_legacy_history_tables(store: &EncryptedChatHistoryStore) -> Hi
 /// backup ([`remove_pre_migration_backup`]).
 ///
 /// Returns a report of what was copied. Safe to call repeatedly: a second call
-/// finds the legacy tables empty (recreated empty on open) and is a no-op.
+/// finds the legacy tables empty (recreated empty on open) and changes no
+/// record; it still backs the file up again (the first backup is gone),
+/// vacuums, and removes that new backup.
 ///
 /// # Errors
 ///
