@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: fixed
+  :status: open (fixed on branch =claude/agent-config-security-writes-ngzelc=, not landed; Left open lists what remains)
   :recorded: 2026-12-10
   :observed_in: agent-harbor =agents= @ 1fc91cf349 (reproduced by tests; see Confirmation)
   :area: =DeliveredAgentConfig::teardown= in =crates/ah-agents/src/agent_config/delivery.rs= (=remove_file=, =remove_dir=, =remove_dir_all= on the joined path)
@@ -93,6 +93,45 @@
     predictable name: the path plus the process id. That write follows a
     link planted at that name. A directory swapped for a link after the
     check carried the write beyond it. This arm had never been compiled.
+
+  A review of e92f52e5dd, the head of that branch (fleet-review-1,
+  2026-12-10), found more writes that check a path and then act through it,
+  and a mode that should not carry over:
+
+  - Delivery appended the session's block to =info/exclude=
+    (=add_exclude_block=) by path. It read the file with =std::fs::read=,
+    made =info/= with =create_dir=, and appended with
+    =OpenOptions::append(true).create(true)=. All three follow a link. The
+    agent can write the workspace's =.git=, so a link planted at
+    =.git/info/exclude=, or swapped in before the append, took the block to
+    the link's target.
+  - The planner checks a rule 1 to 3 location by path (=check_new_file=).
+    Delivery then made the missing directories by path (=create_dirs=) and
+    the file with =OpenOptions::create_new(true)= by path. =O_EXCL= refuses a
+    link only at the last name. A directory on the way that was linked after
+    the planner looked (by another session's agent in the shared managed
+    home) carried the file, and the directories made, beyond the link.
+  - The rewrite gave the new file the old one's whole =st_mode=
+    (=read_regular=, then =fchmod=), set-user-ID and set-group-ID included.
+    The agent can set those bits on a file it owns. The new file belongs to
+    the process that rewrites it, which need not be the agent's user.
+  - The Extensions translator's =materialize= made its directories with
+    =create_dir_all= and wrote with =std::fs::write= (=SKILL.md=, Codex's
+    =config.toml=) or =merge_and_write_mcp_config=, which reads and writes by
+    path. All of them follow a link. The MCP merge also kept only
+    =mcpServers= and dropped the file's other keys. A file it could not parse
+    was replaced.
+
+  Two regressions of e92f52e5dd were found while fixing these:
+
+  - =KeyedFile::deliver= no longer made a managed home that did not exist
+    yet. The walk opened the missing home and failed with =NotFound=. The
+    base made every missing directory up from the file, the home included.
+  - =exclude_root= took the workspace as the root of =info/exclude= whenever
+    the path started with it. For a workspace below the repository's top
+    level, git names the file =../.git/info/exclude=. The walk refuses a
+    =..= below its root, so teardown could not take the session's block out,
+    and a confined append would have failed the delivery.
 
 * Expected
 
@@ -186,6 +225,41 @@
       and the identity check would take the link for the file.
     - Temporary names are unpredictable here too.
 
+  The review's findings (the same branch, after e92f52e5dd):
+
+  - Delivery creates each rule 1 to 3 file through =confined::update= when
+    it writes it (=create_planned=). The delivery root and its missing
+    ancestors are made by path first: above the root nothing is the
+    agent's. Below it the walk makes each missing directory with =mkdirat=,
+    and the file is created with =O_CREAT | O_EXCL | O_NOFOLLOW=. A link on
+    the way or at the name is refused, and so is a file found at a planned
+    name since the planner looked. Either way delivery fails, and removes
+    what it already wrote.
+  - The =info/exclude= block goes through =confined::update= as well: the
+    file is read, and the file with the block appended is renamed over it,
+    or created when it is missing. The block, and whether the file was
+    created, come from the read the new file replaced. The root is the one
+    teardown uses. =exclude_root= now takes the workspace only when the file
+    lies below it by plain names, and the git directory that holds =info/=
+    otherwise (a worktree's common directory, or =../.git=). The planner
+    checks the path to =info/exclude= below that root, and a link there (the
+    user's linked =.git= too) rules rule 3 out (=location-unsafe=), rather
+    than failing the delivery.
+  - A replacement gets only the permission bits of the file it replaces
+    (=mode & 0o777=), never its set-user-ID, set-group-ID or sticky bit.
+  - =KeyedFile::deliver= makes a missing managed home again, by path, with
+    its missing ancestors. Each one is recorded, and teardown removes it
+    once it is empty.
+  - =materialize= makes its root by path when it is missing (a role's
+    =.ah/roles/<role>=). Below the root it writes each artifact through
+    =confined::update=, so a link on the way or at the name is refused and
+    nothing is written through it. The MCP JSON file is merged by
+    =mcp_config::merge_mcp_servers=, which keeps the file's other keys and
+    servers. It refuses a file that is not a JSON object, and does not
+    replace it. =merge_and_write_mcp_config= uses the same merge.
+  - On platforms that are neither Unix nor Windows, =confined= refuses every
+    call. A walk by path would follow a link.
+
   The spec says this now, in README § Delivery.
 
 * Left open
@@ -194,19 +268,63 @@
     inode) between delivery and teardown. A link put in place of the managed
     home or the workspace in between would therefore be followed. The agent
     can plant one there only if it can write the root's parent.
-  - A =.git= that is itself a link, set up by the user, is refused when
-    =info/exclude= is restored: the session's block then stays in the file.
-    The files it names are already gone by then.
-  - A second implementation of the same =openat= walk is on an unlanded
-    branch (=managed_home_files::sys=). Whichever lands second should fold
-    its walk into the other's.
-  - Delivery's own file writes for rules 1 to 3 (=create_dirs=,
-    =create_new=) still resolve paths and are checked before they act. In a
-    managed home that another running session of the same agent shares,
-    they race that session. Only the settings merge goes through
-    =confined::update= now.
-  - The Extensions translator's =materialize= creates its directories and
-    writes its files by path (=create_dir_all=, =write_file=).
+  - A link on the way to =info/exclude= below its root rules rule 3 out
+    when the launch is planned, whoever put it there. One put there after
+    planning makes the delivery fail. One put there after delivery leaves
+    the session's block in the file at teardown. The files the block names
+    are gone by then.
+  - Concurrent deliveries that share an =info/exclude= (git worktrees of one
+    repository) can lose one session's block. Adding a block is now a read
+    and a rename. The identity check reads again when another session's
+    rename came before it, but not in the moment between the check and its
+    own rename. The old =O_APPEND= write lost nothing. Teardown's removal of
+    a block had this window already. A lost block un-ignores that session's
+    rule 3 files in =git status= until its teardown.
+  - The Extensions translator, beyond what this branch fixed:
+    - Its =teardown= removes the whole MCP file, the user's keys and servers
+      with it. It does so even when =materialize= merged into a file that
+      was there before. Teardown recomputes the paths from the outcome and
+      keeps no record of the file as it was. Follow-up: record the file
+      before the merge, as =KeyedFile= does, or remove only the outcome's
+      servers (=crates/ah-agents/src/extensions_translate.rs=,
+      =remove_artifacts=). The integration test
+      =tests/extensions_translation.rs= asserts the removal now.
+    - Codex's =config.toml= is replaced whole by =materialize= and removed
+      whole by =teardown=.
+    - =materialize= makes a missing root by path. ah-cli passes a role's
+      root, =<task root>/.ah/roles/<role>=, inside the task's root, where the
+      agent works (=crates/ah-cli/src/agent/extensions_launch.rs=,
+      =materialize_role_extensions=). A link at =.ah= or =.ah/roles= is
+      followed when the root is made, and the walk then starts beyond it.
+      Follow-up: ah-cli passes the task root as the root and the role's
+      directory as part of the path.
+    - =merge_and_write_mcp_config= still reads and writes by path for its
+      launcher callers: =cursor.rs= (twice, =<working dir>/.cursor/mcp.json=)
+      and =antigravity_gui.rs= (=<home>/.gemini/config/mcp_config.json=).
+      Those are launcher writes, the scope of branch
+      =claude/ah-agents-config-security-t123jq=. The merge itself keeps the
+      file's other keys now, and refuses a file that is not a JSON object
+      rather than replacing it.
+  - Two walks remain. One is this branch's =delivery::confined=, with the
+    held walk on Windows. The other is =managed_home_files::sys= on the
+    unlanded branch =claude/ah-agents-config-security-t123jq= (b9dd7ca3c2),
+    which the launchers' writes use.
+    - It cannot be folded here. The module is not in this tree, and its
+      callers (twelve launchers) are that branch's change.
+    - Its Unix =sys= is the same =openat= walk. Its non-Unix arm checks by
+      path, then writes by path, which a link swapped in after the check
+      gets past, as the base's Windows arm did.
+    - Folding it needs three things =confined= lacks, because this branch's
+      callers do not use them:
+      - modes for what it creates: directories =0700= and files =0600=, or
+        a mode forced on the file (=write_with_mode=);
+      - =touch=: =O_CREAT | O_NOFOLLOW= without =O_TRUNC=, then =futimens=;
+      - making directories alone (=create_dir=).
+    - With those, its six functions become wrappers over =confined::update=
+      and its =sys= modules go.
+    - Whichever branch lands second does the fold, keeping =confined=: it has
+      the held walk on Windows, =mkdirat= creation, the walk again before
+      acting, and the read file held open.
   - The held walk has never run on Windows. It was type-checked for
     =x86_64-pc-windows-msvc= in a scratch crate (see Confirmation), and its
     decisions run on Linux against the emulation. Untested, because only
@@ -215,7 +333,23 @@
     - =MoveFileExW= replacing a link at the name;
     - junctions;
     - reparse points that keep a file's data elsewhere (cloud placeholders),
-      which the walk reads through the filter that owns them.
+      which the walk reads through the filter that owns them;
+    - a read-only file. =MoveFileExW= refuses to replace a read-only file,
+      and =std::fs::rename='s fallback (=FileRenameInfoEx= with POSIX
+      semantics) was not checked against one. So a read-only settings file
+      likely fails the rewrite, as =std::fs::write= did before. The new file
+      gets the read-only attribute before the rename. Whether that alone
+      stops the rename was not checked either.
+  - =ah-agents= has never been type-checked as a crate for Windows.
+    =cargo check -p ah-agents --target x86_64-pc-windows-msvc= cannot run in
+    this container: =ring='s build script needs the MSVC toolchain. The
+    scratch crate covered =held_walk.rs=, =delivery.rs='s Windows arm of
+    =confined=, and the helpers they call (=Edit=, =Removal=,
+    =PlantedLinks=, =anchor=, =temporary_name=, =ATTEMPTS=, =kept_changing=,
+    =through_a_link=, =plain_relative=). The rest of =delivery.rs= was
+    stubbed, and every caller was left out: =keyed_files.rs=,
+    =extensions_translate.rs=, the delivery itself. The arm for platforms
+    that are neither Unix nor Windows was not compiled at all.
   - The identity check needs a file index that is unique on its volume.
     NTFS's index carries a sequence number. On ReFS the 64-bit index from
     =GetFileInformationByHandle= is not guaranteed unique (=FILE_ID_INFO=
@@ -224,7 +358,8 @@
     nothing through a link.
   - A replaced file is a new file:
     - On Unix it belongs to the user who runs delivery. Only its permission
-      bits carry over: not its owner, ACLs or extended attributes.
+      bits (=0o777=) carry over: not its owner, its set-user-ID, set-group-ID
+      or sticky bit, its ACLs or its extended attributes.
     - On Windows it gets its security descriptor from its directory. Only
       the read-only attribute carries over.
     - A hard link to the old file keeps the old contents.
@@ -372,6 +507,73 @@
     found no =lib.exe= (cc-rs). The crate's Windows dependencies build C code
     (=ring=, =zstd-sys=, bundled SQLite, OpenSSL), which needs the MSVC
     toolchain and the Windows SDK. Nothing ran on Windows.
+
+  The review's findings (the same branch, after e92f52e5dd). Unless a run
+  says otherwise, it used =cargo test -p ah-agents --lib -- agent_config
+  extensions_translate mcp_config=, on the same local tree as above. The
+  new tests are in =agent_config::confined_write_race_tests=.
+
+  - Red at scratch commit 4cc8408750 (not pushed): exit 101 after 84 s, 142
+    passed and 12 failed.
+    - That commit is e92f52e5dd plus the test file of e66c5a2de7 and
+      [[file:2026-12-10-agent-config-teardown-follows-a-symbolic-link-the-agent-planted-and-deletes-outside-the-delivery-root-security.rework-red-at-base.patch]].
+    - The patch adds three test-only race points where e92f52e5dd checks and
+      then writes: before delivery creates a planned file, before it appends
+      to =info/exclude=, and before =materialize= writes a skill file.
+    - The 12 failures are exactly the 12 new tests.
+    - In seven, files outside the root changed:
+      - A planned file was created beyond a directory planted as a link
+        after planning, and beyond one swapped for a link at the write.
+      - The =info/exclude= block was appended to a canary through a link
+        swapped in at the file, and through one planted there.
+      - =materialize= wrote =SKILL.md= beyond a planted skills link, and
+        beyond a swapped one. It merged =.mcp.json= through a link planted at
+        the file, overwriting the canary.
+    - The rewritten settings file kept mode =0o6755=.
+    - Delivery into a managed home not made yet failed with =NotFound=.
+    - For a workspace below the top level, teardown left the session's block
+      in =info/exclude=.
+    - The planner placed a rule 3 file while =.git/info= was a link.
+    - The MCP merge dropped the file's =keep= key.
+  - Green at e66c5a2de7 (the fix): exit 0 after 82 s, 154 passed. The
+    acceptance command, =cargo test -p ah-agents --lib confined=, exited 0
+    after 1 s with 26 passed.
+  - Eight falsifying mutations were each run once on e66c5a2de7 with
+    =cargo test -p ah-agents --lib -- confined_write_race=, and reverted.
+    Each exited 101, and only the tests it targets failed:
+    - M8: delivery creates the planned file by path again. 2 failed, because
+      outside changed: the planted directory link and the swapped one.
+    - M9: the =info/exclude= block is appended by path again. 2 failed,
+      because outside changed: the swapped file link and the planted one.
+    - M10: the replacement gets the whole mode again. The set-user-ID test
+      failed.
+    - M11: =materialize= writes by path again. 2 failed, because outside
+      changed: the planted skills link and the swapped one.
+    - M12: the MCP merge keeps only =mcpServers= again. The merge test
+      failed.
+    - M13: =exclude_root= takes the workspace for any path starting with
+      it. The workspace-below-the-top-level test failed.
+    - M14: keyed delivery no longer makes a missing managed home. Its test
+      failed.
+    - M15: the planner ignores a link on the way to =info/exclude=. Its test
+      failed.
+  - clippy at e66c5a2de7, with this container's rustup Rust 1.97.0:
+    - =cargo clippy -p ah-agents --no-deps -- -D warnings= exited 101 after
+      134 s.
+    - The same over the library's unit tests (=--lib --profile test=)
+      exited 101 after 158 s.
+    - Both reported only the five lints listed above, in files this change
+      does not touch.
+    - With those five allowed, both exit 0 (136 s and 151 s).
+  - Windows. The scratch crate was generated again from the files of
+    e66c5a2de7. It now also holds the arm for platforms that are neither
+    Unix nor Windows, and the crate's root allows dead code.
+    - For =x86_64-pc-windows-msvc=: =cargo check= and =cargo clippy -- -D
+      warnings= both exit 0.
+    - For =wasm32-wasip1= (neither Unix nor Windows): =cargo check= and
+      =cargo clippy -- -D warnings= both exit 0.
+    - =held_walk.rs= and the Windows arm are unchanged since 0ec55d8fdb.
+    - Nothing ran on Windows.
 
   These runs used the same local tree as the runs above: the =llm-api-proxy=
   dev-dependency of =ah-agents= was dropped, because it pulls in =ah-server=

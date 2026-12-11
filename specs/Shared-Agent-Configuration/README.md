@@ -360,15 +360,30 @@ anywhere in it. A link standing where delivery created a directory stays,
 because only an empty directory goes. A file rewritten rather than removed is
 reached the same way and read without following a link: the settings file the
 session's values are merged into (at delivery, and again at teardown, which
-puts the user's values back) and `info/exclude`. Its new contents go into a
-new file at an unpredictable name, created exclusively next to it and renamed
-over its name, so nothing is written through a link, and a crash leaves either
-the old file or the new one. Just before the rename, the name must still hold
-the file that was read, or the file is read again. A missing settings file is
-created exclusively at its name, after the missing directories on the way,
-each made in the directory before it. A link on the path is reported, and
-that write is refused. The Extensions translator's teardown removes the skill
-files and the MCP file it materialized the same way.
+puts the user's values back) and `info/exclude` (at delivery, which adds the
+session's block, and at teardown, which takes it out). Its new contents go
+into a new file at an unpredictable name, created exclusively next to it and
+renamed over its name, so nothing is written through a link, and a crash
+leaves either the old file or the new one. The new file gets the permission
+bits of the one it replaces, never its set-user-ID, set-group-ID or sticky
+bit. Just before the rename, the name must still hold the file that was read,
+or the file is read again. A missing file is created exclusively at its name,
+after the missing directories on the way, each made in the directory before
+it.
+
+Delivery creates its own files the same way, when it writes them rather than
+when it plans them: the planner's checks are by path, and the agent of
+another session sharing the managed home runs in between. A link on the path
+is reported and that write refused, and so is a file found at a planned name
+since the planner looked: delivery fails, and removes what it already wrote.
+A delivery root that does not exist yet (a managed home not made yet) is
+made, with its missing ancestors, by path, since above the root nothing is
+the agent's; teardown removes it again when it is empty.
+
+The Extensions translator's materialize writes its skill files and MCP file
+the same way, merging into an MCP JSON file that is already there and keeping
+its other keys and servers. Its teardown removes the skill files, and the
+whole MCP file, the same way.
 
 Windows has no `openat`. There the walk opens each directory on the way with
 `FILE_FLAG_OPEN_REPARSE_POINT` and holds it open without `FILE_SHARE_DELETE`,
