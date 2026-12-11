@@ -1,0 +1,64 @@
+#+TITLE: The notification-routing PostgreSQL migrations (=pg-migrations/=) are outside every migration gate, and their runner tracks position only
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-notification-routing/pg-migrations, crates/ah-notification-routing/src/postgres_routes.rs, scripts/hooks/check-migrations-append-only.py, crates/ah-local-db/tests/migration_policy.rs
+  :kind: gap
+  :severity: medium
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =crates/ah-notification-routing/pg-migrations/0001-0004= (embedded by
+  =build.rs:28=, =NOTIFICATION_POSTGRES_EMBEDDED_SET=; added a353fc54e,
+  2026-11-18) migrate hosted PostgreSQL databases. The root is in none of:
+  =ROOTS= (=scripts/hooks/check-migrations-append-only.py:129@3f2dea326c=,
+  which lists only the two =ah-local-db= roots and
+  =ah-notification-routing/migrations=), =PINNED_MIGRATION_ROOTS=
+  (=crates/ah-local-db/tests/migration_policy.rs:75=), or
+  =crates/ah-local-db/tests/fixtures/migration_checksums.sha384=. Its
+  runner (=crates/ah-notification-routing/src/postgres_routes.rs:171=
+  =migrate=) versions a file by its array index + 1, with no checksum, so
+  editing, reordering or inserting an applied file silently diverges
+  already-migrated hubs.
+
+  Severity: medium. Silent schema divergence on hosted hubs.
+
+* Expected
+
+  Not specified. Proposed: =specs/Database-Promotion-Gates.md= Rule 4 and
+  § The flatten Scope (:94-98, :281-288@3f2dea326c) enumerate the governed
+  roots; they should include this one, and the gate, pin test and manifest
+  should cover it, as § Hosted rollback requires for hosted stores.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only:
+  =git grep -c pg-migrations 3f2dea326c -- crates/ah-local-db/tests/fixtures/migration_checksums.sha384 crates/ah-local-db/tests/migration_policy.rs scripts/hooks/check-migrations-append-only.py=
+  finds nothing. Audit
+  item DPG-2 in =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  - =issues/2026-12-10-the-release-tag-migration-check-is-silent-when-a-push-renames-or-deletes-the-genesis-migration.org=
+    (DPG-1: the same hook's release-tag check).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test, in =scripts/test_check_migrations_append_only.py=: on a branch
+  whose target has =crates/ah-notification-routing/pg-migrations/0001_notification_routes.sql=,
+  append =DROP TABLE ...= to that file and assert that
+  =check-migrations-append-only.py --range= refuses the edit. It passes
+  silently today. Control: the same edit to a file under
+  =crates/ah-notification-routing/migrations= is refused today. A second
+  test, beside the crate's PostgreSQL tests: migrate a database, edit the
+  applied =0001= in the embedded set, migrate again, and assert =migrate=
+  refuses the changed file (today it is skipped by position).

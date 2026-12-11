@@ -1,0 +1,28 @@
+#+TITLE: The hand-over REST routes reach only a recorder on the server's own host, so a person can't answer a command running on another machine
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 84784f626da0 (ICH1, ask-user lane)
+  :area: =crates/ah-rest-server/src/handlers/session_commands.rs=; =specs/REST-Service/API.md= (Commands Handed to a Person); =specs/Agent-Anti-Halting.md= (AAH-AREQ5 Gap)
+  :END:
+
+* Observed
+
+  =POST /api/v1/sessions/{id}/commands/{commandId}/keys=, =…/kill=, =…/hand-back= and
+  =GET …/pty= find the session's recorder through its background control socket on
+  the REST server's own host. A session recorded on another machine (an executor, a
+  fleet host) answers =503 recorder_unreachable= with "no recorder of session … answered
+  on this host". AAH-AREQ5's Gap records this.
+
+* Expected
+
+  A person can answer, kill, hand back and watch a command wherever its session
+  is recorded: the server relays the control operations and the terminal stream
+  to the recorder's host (for example over the executor link the session already
+  uses), with the same refusals and the same secrecy for typed keys.
+
+* Evidence
+
+  - =grep -n 'on this host' crates/ah-rest-server/src/handlers/session_commands.rs=
+  - AAH-AREQ5 Gap sentence in =specs/Agent-Anti-Halting.md=.

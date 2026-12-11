@@ -1,0 +1,92 @@
+#+TITLE: A repository toggle restores a disabled prompt-file shell command without consent (security)
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: crates/ah-config-types/src/agent_config/resolve.rs (=command_critical=, =apply_named=), crates/ah-agents/src/agent_config/commands.rs (=collect=, =decide_inner=)
+  :spec: specs/Shared-Agent-Configuration/README.md § Security
+  :kind: divergence
+  :severity: medium
+  :class: security
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =command_critical= classifies a command from its inline =prompt= only
+  (=let prompt = entry.prompt.as_ref()?=); a =prompt-file= command is classified later, when
+  the commands emitter reads the file at launch. =apply_named= gates a toggle
+  =enabled = true= that restores a disabled definition only when =critical_of= returns a
+  value, so a repository or workspace layer's =[agent-config.commands.<name>] enabled = true=
+  that restores a =prompt-file= command a lower layer disabled is admitted at once, with no
+  consent question.
+
+  At launch, =commands::collect= gives the item =ItemSource::Config(resolved.defined_by)=, and
+  =decide_inner= asks for consent for a =!{…}= template read from a file only when that layer
+  =is_untrusted()=. The definition came from a trusted layer, so nothing is asked; the
+  restoring layer, which the resolution keeps as =ResolvedItem::toggled_by=, is never looked at.
+  The command is delivered with its shell expansions.
+
+  Example: the user's =config.toml= defines =commands.deploy= with
+  =prompt-file = "~/prompts/deploy.md"= (a template that runs =!{./scripts/deploy.sh}=) and
+  =enabled = false=, or the system layer defines it and the user layer turns it off. A cloned
+  repository's =.agents/config.toml= sets =[agent-config.commands.deploy] enabled = true=. The
+  next launch delivers =/deploy= without asking, and its shell expansions run whenever the
+  command is invoked, by the user or by an agent whose model may invoke custom commands. The
+  same toggle restoring an inline-=prompt= =!{…}= command is withheld until consented.
+
+* Expected
+
+  README § Security: "A command whose =prompt-file= template uses =!{…}= is classified when the
+  file is read at launch, with the same key and the file's text." … "A toggle =enabled = true=
+  from a repository or workspace layer that restores a hook, an MCP server or a =!{…}= command
+  a lower layer disabled turns on what that layer turned off, so it needs consent too, with the
+  key and text of the definition it restores; until then the item stays removed."
+
+  So the restored =prompt-file= command is withheld until the user consents to
+  =agent-config.commands.deploy.prompt= with the file's template as the text, introduced by the
+  repository layer.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  Inferred from reading at agents 3ea0520f; nothing was run.
+  - =specs/Shared-Agent-Configuration/README.md=: lines 444-466 (the consent unit and table,
+    the =prompt-file= classification, the restoring toggle).
+  - =crates/ah-config-types/src/agent_config/resolve.rs=: lines 984-989 (=toggle_admitted=),
+    2119-2139 (=apply_named=: the toggle path), 2239-2252 (=command_critical=: inline =prompt=
+    only), 226 (=ResolvedItem::toggled_by=).
+  - =crates/ah-agents/src/agent_config/commands.rs=: line 116 (the item's source is
+    =defined_by=), 966-987 (=decide_inner=: the launch-time consent check keyed on that layer).
+  - =crates/ah-config-types/src/agent_config/resolve.rs= test
+    =a_repository_toggle_re_enabling_a_security_critical_item_needs_consent= (line 2686) and
+    =commands.rs= test =a_repository_prompt_file_with_shell_needs_consent_for_its_text= (line
+    1461) cover the inline toggle and a repository's own =prompt-file= definition, not this
+    combination.
+
+* Suggested direction
+
+  In =decide_inner=, when the item was restored by an untrusted layer's toggle (=toggled_by=)
+  over a definition disabled below it, classify the file's template against that layer: the
+  consent key =agent-config.commands.<name>.prompt=, the template as the text, the toggling
+  layer as the introducing scope.
+
+* Related
+
+  - =issues/2026-12-10-a-repository-layer-can-switch-off-a-trusted-layers-hook-with-enabled-false-without-consent.org=:
+    the opposite toggle (=enabled = false=) of a hook, from the same kind of layer.
+
+* Confirmation
+
+  Not yet confirmed. A unit test beside
+  =a_repository_prompt_file_with_shell_needs_consent_for_its_text= in
+  =crates/ah-agents/src/agent_config/commands.rs=: a user layer (with an origin file) defining
+  =commands.deploy= with a =prompt-file= whose template holds =!{echo hi}= and
+  =enabled = false=, and a =repo= layer at =ConfigScopeTier::Untrusted= with only
+  =enabled = true=; plan for Claude Code with =NoConsent=. Assert the command's report line is
+  =withheld= and nothing is placed; today it is =delivered=. Negative controls: the same
+  restoring toggle from a user-tier layer delivers the command, and an inline-=prompt= =!{…}=
+  command restored by the repository layer is withheld today.

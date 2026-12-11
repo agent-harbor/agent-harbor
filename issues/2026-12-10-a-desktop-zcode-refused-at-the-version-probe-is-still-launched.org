@@ -1,10 +1,13 @@
 #+TITLE: A zcode on PATH that the version probe refuses as the desktop app is still launched
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
+  :observed_in: agent-harbor agents @ 0abed1535a29 (spec-vs-implementation audit, code reading; not run)
   :area: =specs/3rd-Party-Agents/Zai-ZCode.md= (§ Overview, provenance amendment; the "Never probe ZCode with --help" note); =probe_agent_version= in =crates/ah-cli/src/agent/start.rs=; =ZcodeAgent::prepare_launch= in =crates/ah-agents/src/zcode.rs=
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-3p-c, spec-vs-implementation audit, 2026-12-10
   :END:
 
 * Observed
@@ -31,12 +34,10 @@
 
 * Evidence
 
+  Inferred from reading at 0abed1535a29 (re-checked at 70a2eb2caeb7); nothing was run.
+
   - =grep -n -A28 'pub(crate) async fn probe_agent_version' crates/ah-cli/src/agent/start.rs=
   - =grep -n 'app.asar\|AH_ZCODE_BINARY' crates/ah-agents/src/zcode_probe.rs=
-  - Test idea: a fake =zcode= with =resources/app.asar= beside it first on
-    =PATH=; =ah zcode --non-interactive --prompt x= must fail before
-    spawning it (assert via a marker file the fake writes when run without
-    =--version=).
 
   Severity: medium.
 
@@ -45,4 +46,13 @@
   - The health-probe =provenance: unverified= reporting is planned in M15 of
     =milestones/2026-11-23-Zai-ZCode-Integration.milestones.org=; this is the
     launch path.
-  - Audit ledger =Measurements/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+  - Audit ledger =docs/audits/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: a fake =zcode= with =resources/app.asar= beside it first on
+  =PATH=; =ah zcode --non-interactive --prompt x= must fail before
+  spawning it (assert via a marker file the fake writes when run without
+  =--version=).

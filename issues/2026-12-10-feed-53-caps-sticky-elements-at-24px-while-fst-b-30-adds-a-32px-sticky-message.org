@@ -1,0 +1,37 @@
+#+TITLE: FEED-53 caps any style's sticky row at 24 px and does not list it, while FST-B-30 (and the code) add a 32 px sticky human message
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =specs/Design-System/WebUI/activity-feed.md= (FEED-53) vs =specs/Design-System/WebUI/activity-feed-gui.md= (FST-B-30)
+  :spec: =specs/Design-System/WebUI/activity-feed.md= FEED-53, § 2.7 Sticky elements
+  :severity: low -- spec contradiction; the code follows FST-B-30
+  :END:
+
+* Observed
+
+  =StickyMessage.tsx:5-12@0abed1535a= sticks the latest human message to the
+  top, "32 px in all"; =sticky-message.css:32@0abed1535a= =height: 32px=.
+
+* Expected
+
+  =activity-feed.md:463-467@0abed1535a= (FEED-53): "At most these are sticky in
+  the column: the question rows at the top …, Jump to latest …, and the
+  instruction card below the column. No row header, author label or date
+  divider is sticky unless a style documents it and it is ≤ 24 px."
+  =activity-feed-gui.md:478-484@0abed1535a= (FST-B-30): "… shown stuck to the
+  top of the feed's scroll area in a collapsed form … ≤ 32 px high."
+
+* Evidence
+
+  Spec reading; code as cited.
+
+* Reproduction / test idea
+
+  n/a (spec edit).
+
+* Related
+
+  —

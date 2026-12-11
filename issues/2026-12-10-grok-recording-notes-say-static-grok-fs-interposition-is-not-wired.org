@@ -1,0 +1,40 @@
+#+TITLE: Grok-Recording-Notes says in-process AgentHarborFS interposition for static grok is not wired; the hybrid H5 path is wired and the default path refuses the launch
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit ah-3p-b, code reading)
+  :area: =crates/ah-cli/src/agent/start.rs= (AgentHarborFS static-binary leak guard, SBI-M4b sibling)
+  :spec: =specs/3rd-Party-Agents/Grok-Recording-Notes.md= § Known Limitations
+  :severity: low -- stale limitation text; it also omits that the default launch is refused
+  :classification: DIFFERS
+  :END:
+
+* Observed
+  When =--fs-snapshots agentharborfs-interpose= is requested and the agent binary is LD_PRELOAD-immune
+  (grok), =start.rs= (:10330-10392@0abed1535a) does not inject the no-op preload. Under
+  =AH_STATIC_SYSCALL_INTERCEPTION_METHOD=hybrid= it sets =AH_H5_FS_INTERPOSE_SOCKET= /
+  =AH_H5_FS_INTERPOSE_PREFIX= so "the in-tracee H5 policy" routes file mutations ("AgentHarborFS
+  interpose: static agent — routing file mutations to the in-tracee H5 policy (hybrid)"). Otherwise it
+  bails: "AgentHarborFS file-interposition ... was requested for a static / LD_PRELOAD-immune agent ...
+  Re-run with `--static-syscall-interception-method hybrid`". The hybrid launcher
+  (crates/ah-cli/src/agent/static_hybrid.rs, =ah agent static-hybrid=) injects a shim into the agent.
+
+* Expected
+  Grok-Recording-Notes.md:46-53@0abed1535a: "grok does **not** get **in-process AgentHarborFS
+  file-syscall interposition** ... Providing those would require injecting the static shim into grok
+  (the SBI-M1..M3 substrate exists but is not wired for this)".
+
+* Evidence
+  Inferred from code reading, not executed.
+  - =rg -n 'AH_H5_FS_INTERPOSE_SOCKET|static-hybrid' crates/ah-cli/src=
+  - =sed -n 10320,10395p crates/ah-cli/src/agent/start.rs=
+
+* Reproduction / test idea
+  Doc fix: describe the hybrid opt-in and the default refusal. A test in crates/ah-cli (start_tests.rs)
+  that a static fixture agent with =agentharborfs-interpose= and no hybrid is refused with the quoted
+  message, if one does not already exist.
+
+* Related
+  specs/Static-Binary-Command-Interception.md (SBI-M4b, SBI-H4/H5).

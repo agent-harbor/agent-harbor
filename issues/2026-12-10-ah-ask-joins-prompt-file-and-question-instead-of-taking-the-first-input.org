@@ -1,0 +1,69 @@
+#+TITLE: =ah ask= sends =--prompt-file= and the positional QUESTION together, where the spec says the first input source wins
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/ask.rs= (=AskArgs::resolve_question=)
+  :spec: =specs/CLI/ai-workflow.md= "ah ask", DESCRIPTION "Question input (precedence order, first match wins)"
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =AskArgs::resolve_question= (crates/ah-cli/src/ask.rs:564-597@0abed1535a)
+  collects every source it finds and joins them:
+
+  #+begin_src rust
+  for path in &self.files { ... sections.push(content); }          // -f/--file
+  if let Some(ref path) = self.prompt_file { ... sections.push(content); }
+  if let Some(ref q) = self.question { if !q.trim().is_empty() { sections.push(q.clone()); } }
+  if !sections.is_empty() {
+      return Ok(sections.join("\n\n---\n\n"));
+  }
+  #+end_src
+
+  So =ah ask --prompt-file brief.md "Summarize"= sends the file's text, a
+  =---= separator, then "Summarize" — the file first, the positional last.
+  The flag's own help says so (ask.rs:88-89: "When combined with a positional
+  =QUESTION=, the file content is prepended before =QUESTION=."). The
+  =-f/--file= / =--attach-file= option (ask.rs:93-100) that feeds this is not
+  in the spec's OPTIONS block at all.
+
+* Expected
+
+  specs/CLI/ai-workflow.md:102-105@0abed1535a ("ah ask", DESCRIPTION):
+
+  #+begin_example
+  Question input (precedence order, first match wins):
+    1. Positional argument: ah ask "What is Rust?"
+    2. --prompt-file <FILE>: for longer prepared questions
+    3. Stdin (piped): auto-detected when stdin is not a TTY
+  #+end_example
+
+  Under that text the positional wins and the prompt file is ignored.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading, not measured. The behaviour looks deliberate
+  (documented in the clap help), so the fix is probably on the spec side:
+  document concatenation and =-f/--file=, or make the code first-match.
+
+* Related
+
+  - specs/CLI/ai-workflow.md "ah ask" OPTIONS block (does not list
+    =-f/--file=, =--browser=, =--incognito=, =--session=,
+    =--continue-session=, =--non-interactive=, all accepted by the binary).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Unit test on =resolve_question=: with =question = Some("Q")= and
+  =prompt_file= pointing at a file containing "F", the spec requires the
+  result to be "Q"; today it is "F\n\n---\n\nQ".

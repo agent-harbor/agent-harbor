@@ -1480,9 +1480,9 @@ async fn raise_works_on_a_backup_from_before_the_barrier_table() -> Result<()> {
         // Migrate fully (any command opens the database migrated).
         let (code, stderr) = restore_barrier(&cluster, &home, &["status"])?;
         ensure!(code == 0, "status on a fresh hub: {code} {stderr}");
-        // Stand for a backup from before migration 20261210100600.
+        // Stand for a backup from before migration 20261211100600.
         sqlx::query("DROP TABLE restore_barriers").execute(&pool).await?;
-        sqlx::query("DELETE FROM ah_schema_migrations WHERE version = 20261210100600")
+        sqlx::query("DELETE FROM ah_schema_migrations WHERE version = 20261211100600")
             .execute(&pool)
             .await?;
 

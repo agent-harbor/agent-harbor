@@ -1,0 +1,61 @@
+#+TITLE: Review-bench makes any lambda change a new methodology version, but lets score --lambda --publish set lambda per snapshot
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: specs only
+  :spec: specs/Review-Bench/Methodology-Write-Up.md; specs/Review-Bench/Scoring.md § The value score and lambda; specs/CLI/review-bench.md (=score=); specs/Review-Bench/Results-Store.md
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-rb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Methodology-Write-Up.md:46-49: "A change that affects scores (decision
+  vocabulary, formula, λ, threshold or supervisor checks) is a new methodology
+  version, published before or with the first snapshot computed under it."
+
+  The other pages treat λ as a per-snapshot parameter:
+  - Scoring.md:112-114: λ "is configurable (=[review.bench] lambda=) … Every
+    snapshot records the λ it used".
+  - Scoring.md:130-131: only "The default changes only by a new methodology
+    version".
+  - CLI/review-bench.md:50: =score [--board …] [--window …] [--lambda <X>]
+    [--publish]=.
+  - Results-Store.md:39-41: recompute under another λ.
+
+* Expected
+
+  As written, =score --lambda 3 --publish= publishes a snapshot whose
+  =methodology_version= names a write-up that states λ = 2, or else must mint a
+  new methodology version on the spot. One rule is needed. Either the
+  methodology version fixes the default only, and a snapshot's own =scoring.lambda=
+  is authoritative (Methodology-Write-Up changes "λ" to "the default λ"), or a
+  non-default λ cannot be published.
+
+* Evidence
+
+  Found by reading the specifications at 3ea0520f05; nothing was run.
+  Review-bench is planned and not implemented.
+
+  At agents 3ea0520f05:
+  - specs/Review-Bench/Methodology-Write-Up.md:44-50.
+  - specs/Review-Bench/Scoring.md:108-132.
+  - specs/CLI/review-bench.md:50-51.
+  - specs/Review-Bench/Results-Store.md:36-42.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Spec check: the two pages agree on whether =[review.bench] lambda= or
+  =--lambda= creates a methodology version. Once implemented, =score --lambda 3
+  --publish= must either be refused or record a methodology version that states
+  λ = 3.

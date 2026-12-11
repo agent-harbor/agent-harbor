@@ -1,0 +1,47 @@
+#+TITLE: Two Docs-Site-PRD persona target paths point to pages that do not exist
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: specs/Docs-Site-PRD.md, apps/docs.agent-harbor.com
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =specs/Docs-Site-PRD.md:25@3f2dea326c= (P3 -> =/cli/commands/fleet=) and
+  :28 (P6 -> =/guides/workflows/chat-ops=): neither page exists and
+  =next.config.mjs= has no redirect. The PRD's own §4 (:132) names
+  "Delegated Tasking & Chat Ops", served at =workflows/delegated-tasking=.
+
+* Expected
+
+  The persona paths name served pages.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only: =git ls-tree= of =apps/docs.agent-harbor.com/app/=. Audit
+  item DOCS-2 in =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  - =issues/2026-12-10-the-docs-site-documents-ah-session-branch-flags-that-do-not-exist.org=
+    (DOCS-1: the same PRD's command-accuracy requirement).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test: a check over the PRD that takes every site path in the persona
+  table's target column and asserts each resolves to
+  =apps/docs.agent-harbor.com/app/<path>/page.mdx= or to a redirect in
+  =next.config.mjs=. It fails today on =/cli/commands/fleet= and
+  =/guides/workflows/chat-ops=, and passes once the PRD or the site is
+  changed. Control: =/guides/agent-supervision= in the P7 row resolves
+  today.

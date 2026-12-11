@@ -71,6 +71,8 @@
 
 * Confirmation
 
+  Not yet confirmed.
+
   Setup: user scope with =[anti_halting] enabled = true= and
   =[anti_halting.proxy_silence] enabled = true, on_silence = "investigate"=.
   A repository scope with =[anti_halting.proxy_silence] enabled = false=.

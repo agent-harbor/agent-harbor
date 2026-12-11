@@ -23,6 +23,11 @@ pub enum ParkKind {
     TurnEnded,
     /// The agent is blocked on a question or permission prompt.
     QuestionPending,
+    /// The turn ended because the provider no longer accepts the agent's
+    /// login (`specs/Session-Activity-States.md` § An expired login). The
+    /// turn has ended, and the session waits on the operator whatever else
+    /// runs, until a new turn starts.
+    LoginExpired,
     /// No kind was recorded. Never read as a turn end.
     Unknown,
 }
@@ -132,6 +137,14 @@ pub enum Signal {
     },
     /// The agent process exited: none of its tasks survives it (T6).
     AgentExited,
+    /// The provider refused the agent's login at `at_ms`: a provider `401`
+    /// the LLM proxy passed on to the agent
+    /// (`specs/Session-Activity-States.md` § An expired login). A turn that
+    /// ends after it, with no output of the agent's own in between (which
+    /// would show its next request succeeded), ends on an expired login.
+    LoginRejected {
+        at_ms: u64,
+    },
     /// The runner now observes these classes: each one that was unobservable
     /// becomes known and empty, and one already known keeps its items. A
     /// class named as not observed is left as it is. The recorder sends it
@@ -231,6 +244,11 @@ pub struct ActivityTracker {
     ui_before_question: Option<Ui>,
     /// The agent process exited.
     exited: bool,
+    /// The last turn ended on an expired login, and no turn started since.
+    login_expired: bool,
+    /// When the provider last refused the agent's login in the running
+    /// turn, if the agent has written nothing of its own since.
+    login_rejected_at_ms: Option<u64>,
     /// The classes [`Signal::ClassesWithdrawn`] has withdrawn: unobservable
     /// for good, whatever signal reads them later.
     withdrawn: Observability,
@@ -263,6 +281,8 @@ impl ActivityTracker {
             turn_ended_at_ms: None,
             ui_before_question: None,
             exited: false,
+            login_expired: false,
+            login_rejected_at_ms: None,
             withdrawn: Observability::none(),
         }
     }
@@ -281,6 +301,12 @@ impl ActivityTracker {
     /// Whether the agent process has exited.
     pub fn exited(&self) -> bool {
         self.exited
+    }
+
+    /// Whether the last turn ended on an expired login and no turn has
+    /// started since (`specs/Session-Activity-States.md` § An expired login).
+    pub fn login_expired(&self) -> bool {
+        self.login_expired
     }
 
     /// While a question parked the turn (`ParkKind::QuestionPending`), what
@@ -325,6 +351,8 @@ impl ActivityTracker {
             Signal::TurnStarted => {
                 self.record.turn = Turn::Running;
                 self.had_turn = true;
+                self.login_expired = false;
+                self.login_rejected_at_ms = None;
             }
             Signal::Parked(park) => self.park(park, self.now_ms),
             Signal::ParkedAt { kind, at_ms } => self.park(kind, at_ms),
@@ -438,7 +466,17 @@ impl ActivityTracker {
                 if self.record.turn != Turn::Running && newer {
                     self.record.turn = Turn::Running;
                     self.had_turn = true;
+                    self.login_expired = false;
                 }
+                // The agent wrote after the provider refused its login: its
+                // next request was accepted, so the refusal did not end the turn.
+                if self.login_rejected_at_ms.is_some_and(|rejected| at_ms > rejected) {
+                    self.login_rejected_at_ms = None;
+                }
+            }
+            Signal::LoginRejected { at_ms } => {
+                self.login_rejected_at_ms =
+                    Some(self.login_rejected_at_ms.map_or(at_ms, |seen| seen.max(at_ms)));
             }
             Signal::Tick { now_ms } => {
                 self.now_ms = self.now_ms.max(now_ms);
@@ -625,7 +663,15 @@ impl ActivityTracker {
 
     fn park(&mut self, park: ParkKind, at_ms: u64) {
         match park {
-            ParkKind::TurnEnded => {
+            ParkKind::TurnEnded | ParkKind::LoginExpired => {
+                // A turn ends on an expired login when the agent says so, or
+                // when the provider refused its login in this turn and the
+                // agent wrote nothing of its own after that.
+                let rejected =
+                    self.login_rejected_at_ms.take().is_some_and(|rejected| rejected <= at_ms);
+                if park == ParkKind::LoginExpired || rejected {
+                    self.login_expired = true;
+                }
                 self.record.turn = Turn::Ended;
                 self.turn_ended_at_ms = Some(at_ms);
                 // Input still queued at a turn end is taken by the next turn

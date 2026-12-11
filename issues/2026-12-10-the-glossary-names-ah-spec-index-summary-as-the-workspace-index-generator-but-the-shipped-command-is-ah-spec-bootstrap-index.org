@@ -52,6 +52,8 @@
 
 * Confirmation
 
+  Not yet confirmed.
+
   =ah spec index-summary --help= fails with an unknown-subcommand error and
   =ah spec bootstrap-index --help= prints its usage (negative control). After
   the fix, =rg index-summary specs= is empty.
