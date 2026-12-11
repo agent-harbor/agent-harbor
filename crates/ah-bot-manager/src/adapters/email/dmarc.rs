@@ -402,4 +402,55 @@ mod tests_unit {
         assert_eq!(DmarcOverride::from_str("off").unwrap(), DmarcOverride::Off);
         assert_eq!(DmarcOverride::from_str("").unwrap(), DmarcOverride::Enforce);
     }
+
+    /// `pct=0` applies the domain's policy to 0% of failing mail
+    /// ([RFC 7489 §6.3](https://www.rfc-editor.org/rfc/rfc7489#section-6.3)),
+    /// so a DKIM failure under `p=reject; pct=0` or `p=quarantine; pct=0`
+    /// always passes, whatever the sampling draw.
+    #[test]
+    fn evaluate_pass_when_policy_pct_is_zero() {
+        for record in ["v=DMARC1; p=reject; pct=0", "v=DMARC1; p=quarantine; pct=0"] {
+            let policy = parse_dmarc_record(record).expect("parses");
+            assert_eq!(policy.pct, 0, "{record}");
+            assert_eq!(
+                evaluate_dmarc_verdict(false, &policy, DmarcOverride::Enforce),
+                DmarcVerdict::Pass,
+                "{record}: pct=0 never applies the policy"
+            );
+        }
+    }
+
+    /// `lookup_dmarc_record` queries `_dmarc.<domain>` (a trailing root dot
+    /// on the domain is ignored), skips TXT records that are not DMARC,
+    /// and returns the single valid record; several valid records are an
+    /// ambiguous set that counts as no record
+    /// ([RFC 7489 §6.6.3](https://www.rfc-editor.org/rfc/rfc7489#section-6.6.3)),
+    /// and a lookup that fails transiently is a `TempError`.
+    #[tokio::test]
+    async fn lookup_dmarc_record_returns_the_single_valid_record() {
+        let resolver = crate::StaticDkimResolver::new()
+            .with_record(
+                "_dmarc.example.org",
+                vec!["v=spf1 -all".to_string(), "v=DMARC1; p=reject".to_string()],
+            )
+            .with_record(
+                "_dmarc.twice.example",
+                vec![
+                    "v=DMARC1; p=reject".to_string(),
+                    "v=DMARC1; p=none".to_string(),
+                ],
+            );
+        assert_eq!(
+            lookup_dmarc_record("example.org.", &resolver).await,
+            DmarcLookup::Found(DmarcPolicy::new(DmarcAction::Reject, 100))
+        );
+        assert_eq!(
+            lookup_dmarc_record("twice.example", &resolver).await,
+            DmarcLookup::NotFound
+        );
+        assert!(matches!(
+            lookup_dmarc_record("unpublished.example", &resolver).await,
+            DmarcLookup::TempError(_)
+        ));
+    }
 }
