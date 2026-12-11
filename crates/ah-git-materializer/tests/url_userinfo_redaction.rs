@@ -499,6 +499,34 @@ fn adapter_operations_never_report_the_url_userinfo() {
         Some(REDACTED),
     );
 
+    // plan: [`URL`] written where the request names a project or a
+    // repository, which the refusal quotes.
+    let valid = serde_json::to_value(snapshot_data("https://host/app", &commit))
+        .expect("snapshot data serializes");
+    for (path, projects, repositories, code) in [
+        (
+            "plan: a URL stands where a project belongs",
+            vec![URL.to_string()],
+            None,
+            ErrorCode::UnknownProject,
+        ),
+        (
+            "plan: a URL stands where a repository belongs",
+            vec!["web".to_string()],
+            Some(vec![URL.to_string()]),
+            ErrorCode::UnknownRepository,
+        ),
+    ] {
+        let params = PlanParams {
+            snapshot: snapshot(valid.clone(), &commit),
+            projects,
+            repositories,
+            paths: None,
+        };
+        let error = adapter.plan(&config, params).expect_err(path);
+        check_refusal(&mut log, path, error, code, Some(REDACTED));
+    }
+
     // materialize: a planned repository's URL names no repository.
     let destination = root.join("destination");
     std::fs::create_dir_all(&destination).expect("destination");

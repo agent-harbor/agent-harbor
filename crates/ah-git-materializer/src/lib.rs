@@ -116,16 +116,9 @@ pub struct SnapshotData {
 #[derive(Clone, Debug, Default)]
 pub struct GitMaterializer;
 
-// A serde error quotes a mistyped value, which may be a repository URL with
-// user information (#664): `config_of` and `data_of` pass it through
-// `git::redact_userinfo`.
 fn config_of(config: &Value) -> Result<GitMaterializerConfig, ProtocolError> {
-    serde_json::from_value(config.clone()).map_err(|e| {
-        ProtocolError::new(
-            ErrorCode::InvalidConfiguration,
-            git::redact_userinfo(&e.to_string(), &[]),
-        )
-    })
+    serde_json::from_value(config.clone())
+        .map_err(|e| ProtocolError::new(ErrorCode::InvalidConfiguration, e.to_string()))
 }
 
 fn data_of(snapshot: &ResolutionSnapshot) -> Result<SnapshotData, ProtocolError> {
@@ -138,12 +131,8 @@ fn data_of(snapshot: &ResolutionSnapshot) -> Result<SnapshotData, ProtocolError>
             ),
         ));
     }
-    serde_json::from_value(snapshot.data.clone()).map_err(|e| {
-        ProtocolError::new(
-            ErrorCode::InvalidRequest,
-            git::redact_userinfo(&format!("snapshot data: {e}"), &[]),
-        )
-    })
+    serde_json::from_value(snapshot.data.clone())
+        .map_err(|e| ProtocolError::new(ErrorCode::InvalidRequest, format!("snapshot data: {e}")))
 }
 
 /// The cache bare repository for `url` under `cache_dir`, in the sub-directory
@@ -154,8 +143,51 @@ pub fn cache_repo(cache_dir: &Path, kind: &str, url: &str) -> PathBuf {
     cache_dir.join(kind).join(format!("{}.git", &digest["sha256:".len()..][..32]))
 }
 
+/// Every protocol error of the adapter leaves through here. What an error
+/// quotes from the configuration, the request or the snapshot may be a
+/// repository URL, or a URL written where a project, repository or path
+/// belongs: none reaches the preparer with its user information (#664). The
+/// library functions (`git`, `membership`) redact at their source as well,
+/// for their other callers.
 impl ProjectMaterializerAdapter for GitMaterializer {
     fn describe(
+        &self,
+        config: &Value,
+        params: DescribeParams,
+    ) -> Result<DescribeResult, ProtocolError> {
+        self.describe_unredacted(config, params).map_err(redacted)
+    }
+
+    fn resolve(
+        &self,
+        config: &Value,
+        params: ResolveParams,
+    ) -> Result<ResolveResult, ProtocolError> {
+        self.resolve_unredacted(config, params).map_err(redacted)
+    }
+
+    fn plan(&self, config: &Value, params: PlanParams) -> Result<Plan, ProtocolError> {
+        self.plan_unredacted(config, params).map_err(redacted)
+    }
+
+    fn materialize(
+        &self,
+        config: &Value,
+        params: MaterializeParams,
+    ) -> Result<MaterializeResult, ProtocolError> {
+        self.materialize_unredacted(config, params).map_err(redacted)
+    }
+}
+
+/// `error` with the user information of every URL its message quotes
+/// removed ([`git::redact_userinfo`]).
+fn redacted(mut error: ProtocolError) -> ProtocolError {
+    error.message = git::redact_userinfo(&error.message, &[]);
+    error
+}
+
+impl GitMaterializer {
+    fn describe_unredacted(
         &self,
         config: &Value,
         _params: DescribeParams,
@@ -179,7 +211,7 @@ impl ProjectMaterializerAdapter for GitMaterializer {
         })
     }
 
-    fn resolve(
+    fn resolve_unredacted(
         &self,
         config: &Value,
         params: ResolveParams,
@@ -252,7 +284,7 @@ impl ProjectMaterializerAdapter for GitMaterializer {
         })
     }
 
-    fn plan(&self, config: &Value, params: PlanParams) -> Result<Plan, ProtocolError> {
+    fn plan_unredacted(&self, config: &Value, params: PlanParams) -> Result<Plan, ProtocolError> {
         config_of(config)?;
         let data = data_of(&params.snapshot)?;
         plan_from(
@@ -264,7 +296,7 @@ impl ProjectMaterializerAdapter for GitMaterializer {
         )
     }
 
-    fn materialize(
+    fn materialize_unredacted(
         &self,
         config: &Value,
         params: MaterializeParams,
