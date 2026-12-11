@@ -689,11 +689,19 @@ mod tests {
         );
 
         // Burn CPU until the kernel has charged this process for some, so a
-        // sampler that read CPU time could not report zero.
+        // sampler that read CPU time could not report zero. One clock tick of
+        // CPU (10 ms at the usual 100 Hz) is enough; if none is charged within
+        // 10 s, CPU accounting is broken and the test fails rather than spin
+        // forever.
         let pid = std::process::id();
         let cpu = CpuSampler::new();
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut spin = 0_u64;
         while cpu.sample(pid).expect("read our own CPU time").total_us == 0 {
+            assert!(
+                std::time::Instant::now() < give_up,
+                "no CPU time was charged to this process after 10 s of spinning"
+            );
             for i in 0..100_000_u64 {
                 spin = std::hint::black_box(spin.wrapping_add(i));
             }
