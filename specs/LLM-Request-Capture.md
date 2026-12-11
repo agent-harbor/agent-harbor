@@ -234,6 +234,7 @@ The production-grade path is transparent capture:
    `requests.jsonl` records it with a `null` body and its coding as
    `content_encoding`, and the AHR traffic capture omits its body and names
    the coding. Capture alone never blocks a request.
+   _Approved 2026-12-11 by ZK (content-coded request bodies)._
 5. Known LLM inference requests may be routed to a local custom backend during
    tests.
 6. Unknown and non-LLM provider requests are forwarded to the original upstream

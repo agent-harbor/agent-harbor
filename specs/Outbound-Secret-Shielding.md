@@ -284,6 +284,8 @@ cannot decode is blocked (§ Content-coded request bodies).
 
 ## Content-coded request bodies
 
+_Approved 2026-12-11 by ZK (content-coded request bodies)._
+
 An agent may send a request body with a `Content-Encoding`
 ([RFC 9110 § 8.4](https://www.rfc-editor.org/rfc/rfc9110#section-8.4)). The
 scan always reads the plaintext: an inference request body that declares a
