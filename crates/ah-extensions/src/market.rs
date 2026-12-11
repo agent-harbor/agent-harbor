@@ -114,27 +114,36 @@ impl PublisherIdentity {
     ///
     /// The seed is the publisher's private signing key. A new seed is written
     /// readable and writable by its owner only (0600 on Unix), and an existing
-    /// seed its group or others can access is refused: anyone who can read it
-    /// can publish as this publisher, and anyone who can write it can swap the
-    /// key the host signs with.
+    /// seed is read only when it is a regular file this user owns that its
+    /// group and others cannot access: anyone who can read it can publish as
+    /// this publisher, and anyone who can write it (or plant a link in its
+    /// place) can swap the key the host signs with. A link is refused, not
+    /// followed, whether it resolves or dangles.
     pub fn load_or_create(dir: &Path, publisher_id: impl Into<String>) -> Result<Self> {
         let publisher_id = publisher_id.into();
         let seed_path = dir.join("publisher.seed");
-        if seed_path.is_file() {
-            ensure_private_seed(&seed_path)?;
-            let bytes = std::fs::read(&seed_path)
-                .with_context(|| format!("failed to read {}", seed_path.display()))?;
-            let seed: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
-                anyhow::anyhow!("publisher seed at {} is malformed", seed_path.display())
-            })?;
-            Ok(Self::from_seed(publisher_id, seed))
-        } else {
-            let identity = Self::generate(publisher_id);
-            std::fs::create_dir_all(dir)
-                .with_context(|| format!("failed to create {}", dir.display()))?;
-            write_private_seed(&seed_path, &identity.seed())
-                .with_context(|| format!("failed to write {}", seed_path.display()))?;
-            Ok(identity)
+        // `symlink_metadata` does not follow a link, so a link (even a
+        // dangling one) counts as an existing seed and is refused when read,
+        // rather than replaced or written through.
+        match std::fs::symlink_metadata(&seed_path) {
+            Ok(_) => {
+                let bytes = read_private_seed(&seed_path)?;
+                let seed: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+                    anyhow::anyhow!("publisher seed at {} is malformed", seed_path.display())
+                })?;
+                Ok(Self::from_seed(publisher_id, seed))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let identity = Self::generate(publisher_id);
+                std::fs::create_dir_all(dir)
+                    .with_context(|| format!("failed to create {}", dir.display()))?;
+                write_private_seed(&seed_path, &identity.seed())
+                    .with_context(|| format!("failed to write {}", seed_path.display()))?;
+                Ok(identity)
+            }
+            Err(error) => {
+                Err(error).with_context(|| format!("failed to inspect {}", seed_path.display()))
+            }
         }
     }
 
@@ -302,15 +311,35 @@ impl PublisherRegistry {
     }
 }
 
-/// Refuse a publisher seed its group or others can access (Unix mode bits
-/// `0o077`): a signing key must be private to its owner.
+/// Read a publisher seed that is private to this user: opened without
+/// following a link (`O_NOFOLLOW`; `O_NONBLOCK` so a FIFO planted in its place
+/// cannot stall the open), then checked on the opened file itself, so nothing
+/// can swap the path between the check and the read. The file must be a
+/// regular file this process's effective user owns, and its group and others
+/// must have no access (Unix mode bits `0o077`).
 #[cfg(unix)]
-fn ensure_private_seed(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let mode = std::fs::metadata(path)
-        .with_context(|| format!("failed to inspect {}", path.display()))?
-        .permissions()
-        .mode();
+fn read_private_seed(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| {
+            format!(
+                "failed to open publisher seed {} (a link in its place is refused, not followed)",
+                path.display()
+            )
+        })?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("failed to inspect {}", path.display()))?;
+    ensure!(
+        metadata.is_file(),
+        "publisher seed {} is not a regular file",
+        path.display()
+    );
+    let mode = metadata.mode();
     ensure!(
         mode & 0o077 == 0,
         "publisher seed {} is accessible to its group or others (mode {:o}); a signing key \
@@ -319,13 +348,35 @@ fn ensure_private_seed(path: &Path) -> Result<()> {
         mode & 0o7777,
         path.display()
     );
-    Ok(())
+    let euid = nix::unistd::geteuid().as_raw();
+    ensure!(
+        metadata.uid() == euid,
+        "publisher seed {} is owned by uid {}, not by this user (uid {euid}); a signing key \
+         another account controls is not this publisher's",
+        path.display(),
+        metadata.uid()
+    );
+    // A seed is 32 bytes; reading one more is enough to call a longer file
+    // malformed without reading an arbitrarily large one.
+    let mut bytes = Vec::with_capacity(33);
+    file.take(33)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    Ok(bytes)
 }
 
-/// Windows has no mode bits to check here; the file's ACL is the host's.
+/// Windows has no mode bits or `O_NOFOLLOW` here (the file's ACL is the
+/// host's); a link in the seed's place is still refused rather than followed.
 #[cfg(not(unix))]
-fn ensure_private_seed(_path: &Path) -> Result<()> {
-    Ok(())
+fn read_private_seed(path: &Path) -> Result<Vec<u8>> {
+    let metadata = std::fs::symlink_metadata(path)
+        .with_context(|| format!("failed to inspect {}", path.display()))?;
+    ensure!(
+        metadata.is_file(),
+        "publisher seed {} is not a regular file (a link in its place is refused, not followed)",
+        path.display()
+    );
+    std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))
 }
 
 /// Write a new publisher seed readable and writable by its owner only. The
