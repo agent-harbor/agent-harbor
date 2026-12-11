@@ -1,0 +1,88 @@
+#+TITLE: Voice-Activation marks everything outside its naming sections ☐ Planned, though hold-to-talk, the always-on handoff, =background.always-on-voice= and the call panel's activation modes are built
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b7b7b366b
+  :area: specs/Voice-Activation.md (the status note, § Activation Modes, § Desktop Global Audio Entry, § Configuration)
+  :spec: specs/Voice-Activation.md
+  :kind: stale
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  The spec's status note (=specs/Voice-Activation.md:11-13@b7b7b366b=):
+
+  #+begin_example
+  > **Status:** The Manager name, wake detection and voice enrollment sections are carried over
+  > with their approvals of 2026-11-03 and 2026-11-15 and their implementation status unchanged;
+  > the rest is ☐ Planned.
+  #+end_example
+
+  "The rest" includes sections whose behaviour is built and in use:
+
+  - § Desktop Global Audio Entry (=:99-161=): the hold-to-talk shortcut and the
+    always-on leader keyword are the Tier-1 background process's
+    (=spawn_hold_to_talk_capture_with_capture=, =audio.rs:615=;
+    =spawn_always_on_listener_with_capture=, =audio.rs:721@b7b7b366b=). Both
+    hand the audio to the shared CLI path the section requires: =ah task create
+    --voice-prompt-file … [--voice-required-leader …]= (=audio.rs:252-311=).
+    Always-on is off by default (=audio.rs:63=), shown in the tray while it
+    runs (=TrayAudioState::ListeningEnabled=), bound by the silence timeout and
+    the maximum capture (=audio.rs:40-41=), and deletes what was not addressed
+    to it (=audio.rs:784-788=).
+  - § Configuration (=:740-741=): =background.always-on-voice= is the resident
+    mode key the background process reads (=ALWAYS_ON_VOICE_KEY=,
+    =crates/ah-background/src/always_on.rs:22=; =ResidentMode::AlwaysOnVoice=,
+    =crates/ah-core/src/resident/mod.rs:95=).
+  - § Activation Modes (=:48-60=): the WebUI call panel offers open microphone,
+    click-to-talk and hold-to-talk "as Voice-Activation.md § Activation Modes
+    defines them" (=webui/app/src/lib/voice/calls/activation.ts=, VCP-M1d of
+    =milestones/2026-11-27-Voice-Calls-In-Product.milestones.org=).
+
+  What is not built is narrower: the presence-dependent routing of § Always-On
+  Listening, the read-back before sending, the single capture interface of
+  2026-12-07, and everything of the naming, wake-stage and enrollment
+  sections.
+
+* Expected
+
+  A status that says which parts are built, so that a reader does not take
+  the desktop entry for unbuilt work or plan it twice. Proposed: the note names
+  the built parts (the hold-to-talk and always-on entry through =ah task
+  --voice-prompt-file=, =background.always-on-voice=, the call panel's three
+  modes) and keeps ☐ Planned for the rest, item by item.
+
+* Evidence
+
+  Found by reading code and specs at b7b7b366b; nothing was built or run.
+
+  - Code read: =crates/ah-background/src/audio.rs:36-120=, =240-330=, =610-800=;
+    =crates/ah-background/src/always_on.rs:1-60=;
+    =webui/app/src/lib/voice/calls/activation.ts:1-30=.
+  - =issues/2026-12-10-the-launcher-hands-an-always-on-wake-to-a-cli-path-that-creates-a-task-with-no-read-back.org=
+    records the always-on handoff as built ("The always-on handoff is built in
+    the desktop launcher's background process").
+  - Inferred from reading, not measured.
+
+* Related
+
+  - issues/2026-12-10-the-launcher-hands-an-always-on-wake-to-a-cli-path-that-creates-a-task-with-no-read-back.org
+  - issues/2026-11-03-voice-channel-names-voice-desktop-always-on-keys-the-background-process-never-reads-and-the-leader-is-never-read-from-config.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A documentation finding, confirmed by reading. Check: for each item the
+  record lists as built, the cited entry point exists at the tip and a
+  product path reaches it (the launcher starts
+  =spawn_hold_to_talk_capture_with_capture= and
+  =spawn_always_on_listener_with_capture=, the background process reads
+  =background.always-on-voice=, the call panel offers its three modes);
+  expected, the status note names each of them as built. Control: an item
+  the note rightly keeps planned, such as the read-back before sending or
+  the Manager name's =NoManagerName=, has no code at the tip.

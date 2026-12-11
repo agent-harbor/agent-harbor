@@ -1,0 +1,55 @@
+#+TITLE: LRC-AREQ5's Observed text says a refused capture-session request leaves the agent the original 403, where decision Q118 and the cited test pass on the proxy's refusal
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/LLM-Request-Capture.md= (LRC-AREQ5), =crates/llm-api-proxy/src/remote/relay.rs= (=reopen_after=)
+  :severity: low
+  :classification: CONTRADICTS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =RelayInner::reopen_after= (crates/llm-api-proxy/src/remote/relay.rs:955-987@0abed1535a)
+  returns =Reopened::Refused= when the proxy refuses the relay's capture-session
+  request, and the tunnels are answered with that refusal. The test
+  =device_relay_passes_the_refusal_on_when_no_new_capture_session_opens=
+  (crates/llm-api-proxy/tests/device_relay.rs:1363-1424@455b516656) asserts
+  that both tunnels are logged with =remote_proxy_account_not_found= (the
+  refusal of the relay's request) and that none is logged with
+  =remote_proxy_capture_session_expired= (the closed session's refusal).
+
+* Expected
+
+  The spec contradicts itself in LRC-AREQ5:
+  - specs/LLM-Request-Capture.md:2222-2230@0abed1535a ("The cause the agent is
+    told", decision Q118): "When the proxy refuses the request itself ... the
+    agent's tunnel is answered with that refusal ..., so the agent learns why
+    no session opens rather than that its old one closed."
+  - :2296-2298@0abed1535a (Observed): "=device_relay_passes_the_refusal_on_when_no_new_capture_session_opens=:
+    a request the proxy refuses leaves the agent the original =403=". That is
+    the pre-Q118 behaviour, which :2232-2234 itself records as replaced.
+  The Observed sentence should say the agent gets the proxy's refusal of the
+  relay's request.
+
+* Evidence
+
+  Code reading at 0abed1535a; the lines are unchanged when re-checked at 455b516656 (code
+  read, not run; the spec's only change since is at :2574). The code and the test agree with
+  Q118; only the Observed sentence is stale.
+
+* Related
+
+  [[file:2026-11-08-a-session-bound-to-a-removed-account-is-refused-until-its-agent-is-relaunched.org]]
+  (the report that led to Q118).
+
+* Confirmation
+
+  Not yet confirmed. By reading: the cited lines at 0abed1535a show :2296-2298 saying a
+  refused request "leaves the agent the original =403=", while :2222-2230 (Q118) and the named
+  test say the agent gets the proxy's refusal; expected: the Observed sentence describes the
+  proxy's refusal. The code side is already covered by
+  =device_relay_passes_the_refusal_on_when_no_new_capture_session_opens=, so no new test is
+  needed; only the text is stale.

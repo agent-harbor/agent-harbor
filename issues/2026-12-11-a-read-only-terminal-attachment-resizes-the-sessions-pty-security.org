@@ -1,0 +1,148 @@
+#+TITLE: A read-only terminal attachment resizes the session's PTY: the binary terminal WebSocket forwards an observer's resize to the recorder
+# cspell:ignore resiz
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b7b7b366b
+  :area: crates/ah-rest-server/src/handlers/sessions.rs (=relay_terminal_ws_binary=), crates/ah-server/src/direct_upstream.rs (the origin's relay of a direct session), crates/ah-cli/src/session_attach_terminal.rs (=spawn_resize_forwarder=)
+  :spec: specs/WebUI-Terminal-Size.md TSIZE-AREQ2, TSIZE-AREQ4; specs/CLI/session.md § ah session attach (=--read-only=); specs/Session-Sharing.md § read-only sharing
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :class: security
+  :END:
+
+* Observed
+
+  SECURITY. Found by reading code; nothing was run.
+
+  The terminal WebSocket (=GET /api/v1/sessions/{id}/terminal=) admits a
+  caller who may only watch as an observer (=mode=observer=, or =mode=auto=
+  without =executor.attach_terminal=): =can_inject= is false
+  (=crates/ah-rest-server/src/handlers/sessions.rs:16053@b7b7b366b=). The
+  handler's own contract is "A connection that opts into observer mode
+  (=?mode=observer=) is *output-only*: its input frames are dropped and never
+  reach the agent" (=:15989-15992=), and "Fleet-Connect M10: watching is not
+  controlling" (=:16045=).
+
+  For a session this server runs itself, the binary framing
+  (=framing=binary=) is pumped by =relay_terminal_ws_binary=. Its inbound loop
+  drops an observer's keystrokes but forwards its resize
+  (=sessions.rs:16383-16395@b7b7b366b=):
+
+  #+begin_example
+  TaskManagerMessage::InjectInput(input) => {
+      if !can_inject {
+          continue;
+      }
+      let _ = controller.inject_bytes(&inbound_session, &input).await;
+  }
+  // A resize describes the viewer's own window, so a read-only
+  // attachment may send one: refusing would show it a truncated
+  // screen while changing nothing for anyone else.
+  TaskManagerMessage::PtyResize((cols, rows)) => {
+      let _ = controller.inject_resize(&inbound_session, cols, rows).await;
+  }
+  #+end_example
+
+  The comment's premise does not hold: =inject_resize= sends a =PtyResize= to
+  the session's recorder (=crates/ah-rest-server/src/executor.rs:5744-5756=),
+  which resizes the agent's one PTY (=crates/ah-tui/src/record.rs:15192-15197@b7b7b366b=,
+  =pty_control.resize=; =crates/ah-recorder/src/pty.rs:683-697=). The agent
+  gets =SIGWINCH= and every viewer's grid changes. Nothing bounds the size
+  either; see Related for what a very large one does to the recorder.
+
+  The other paths drop an observer's resize: the JSON framing
+  (=handle_terminal_ws_text=, =sessions.rs:17305-17333=, returns before the
+  resize when =!can_inject=) and the relays to a remote or direct session
+  (=upstream_step=, =sessions.rs:17028-17043=, skips every message of a
+  read-only viewer). The machine that runs a direct session repeats the check
+  for keystrokes only: "Read-only is enforced here, on the machine running the
+  session, whatever the server let through", and the next arm forwards any
+  =PtyResize= (=crates/ah-server/src/direct_upstream.rs:4347-4354@b7b7b366b=).
+
+  The read-only CLI viewer sends such frames in normal use: =ah session attach
+  --read-only= starts =spawn_resize_forwarder= whether or not it is read-only
+  (=crates/ah-cli/src/session_attach_terminal.rs:1239-1246=), sends its
+  viewport on every connection (=:1596-1599=) and again on each =SIGWINCH=
+  (=:1667-1692=). So any watch-only attachment of a server-resident session
+  sets the agent's PTY to its own window, whatever the read-write viewers use.
+
+* Expected
+
+  =specs/WebUI-Terminal-Size.md:87-91@b7b7b366b= (TSIZE-AREQ4): "The
+  effective grid is the smallest columns and the smallest rows, taken
+  separately, over the active read-write viewers' own grids; when no
+  read-write viewer is active, over the active read-only viewers'; when no
+  viewer is active, it stays as it is. It is never below 20 × 5."
+
+  =specs/WebUI-Terminal-Size.md:68-69@b7b7b366b= (TSIZE-AREQ2): "A report is
+  all a viewer sends about size: no viewer resizes the PTY directly." (The
+  interim of TSIZE-AREQ6, =:118-122=, lets =ah session attach= resize
+  directly until M3b; it says nothing of a read-only one.)
+
+  =specs/CLI/session.md:429-430@b7b7b366b=: "=--read-only= Watch without
+  typing. Enforced on the machine running the session, not merely in this
+  client."
+
+  =specs/Session-Sharing.md:15-18@b7b7b366b=: "Read-only sharing — a viewer
+  watches a session [...] The viewer sees the activity timeline, file diffs,
+  and outputs but cannot influence the run."
+
+  An observer's resize reaches no PTY: the binary relay drops it like its
+  keystrokes (it may count as a viewer report once TSIZE-AREQ6's M3b lands),
+  and the origin of a direct session refuses it when the attachment is
+  read-only.
+
+* Evidence
+
+  Inferred from code at b7b7b366b, not measured.
+
+  - Read: =stream_session_terminal= (=sessions.rs:15993-16209=),
+    =relay_terminal_ws_binary= (=:16292-16407=), =handle_terminal_ws_text=,
+    =upstream_step=, =TaskExecutor::inject_resize= and
+    =deliver_terminal_control= (=executor.rs:5439-5488=), the recorder's
+    control-link route (=crates/ah-tui/src/recorder_control_link.rs:897-902@b7b7b366b=)
+    and its resize branch (=record.rs:15192-15197@b7b7b366b=).
+  - Searches: =rg -n 'PtyResize' crates/ah-rest-server/src/handlers/sessions.rs=;
+    =rg -n 'inject_resize' crates/ah-rest-server/src crates/ah-server/src=;
+    =rg -il 'observer|read-only' issues/ | xargs rg -il resiz= (no record of
+    this).
+  - Who can reach it: a principal whose role grants =ReadSessionLogs= but not
+    =AttachTerminal= (=attach_grants_for_role=, =sessions.rs:16544-16557=),
+    against a session the serving server runs itself (not a remote or direct
+    one, whose relays drop it at the edge).
+
+* Suggested direction
+
+  Treat a resize like input in =relay_terminal_ws_binary=: skip it when
+  =!can_inject=, or turn it into a read-only viewer report for the server's
+  viewer registry (=crate::terminal_viewers=), which already counts read-only
+  viewers only when no writer is active. Gate the =PtyResize= arm in
+  =direct_upstream.rs= on =read_write= too. Fix the comment, which states the
+  wrong premise.
+
+* Related
+
+  - issues/2026-12-11-an-explicit-or-follower-terminal-resize-has-no-upper-bound-so-a-huge-grid-reaches-the-recorders-terminal-models-security.org
+    (no size bound: with it, a watch-only attachment can stop the session's
+    recorder)
+  - specs/WebUI-Terminal-Size.md TSIZE-AREQ6 (M3b, planned: the recorder
+    decides over all viewers)
+  - crates/ah-rest-server/src/terminal_viewers.rs (the per-server rule that
+    already treats read-only viewers correctly)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: in =crates/ah-rest-server/tests/terminal_ws.rs=, beside
+  =test_webui_terminal_viewers_size_the_pty_to_the_smallest_active=, attach a
+  read-write JSON viewer at 120x40 and an observer with =framing=binary=, send
+  a binary =PtyResize((40, 10))= frame on the observer, and assert that the
+  controller receives no =inject_resize= and the PTY stays 120x40. Today the
+  test controller records =inject_resize(40, 10)=. The same with =ah session
+  attach --read-only= against a local daemon session: the agent's =stty size=
+  follows the read-only terminal's window. Platform independent.

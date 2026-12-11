@@ -1,0 +1,43 @@
+#+TITLE: A default rule listed before a matching "when" rule is applied too
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-scenario-format/src/model.rs (evaluate_rules)
+  :spec: =specs/Scenario-Format.md= "Merging Behavior"
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =evaluate_rules= walks the rules in order and applies a default rule when
+  "no previous rules matched" (=crates/ah-scenario-format/src/model.rs:3202-3222@421bab188b=):
+  =else if rule.default.unwrap_or(false) && !has_matches { true }=. A default
+  listed first is applied before any =when= is tried. A later matching =when=
+  then merges over it, so keys only the default sets stay in the result.
+
+* Expected
+  specs/Scenario-Format.md:102@421bab188b: "Default rule: Applied only when no
+  =when= conditions match." The position of the default rule is not part of
+  that rule.
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading. A fix evaluates every =when= first and
+  applies defaults only when none matched.
+
+* Related
+  None found. Searched issues/ for "default rule".
+
+* Confirmation
+  Not yet confirmed. A unit test of =evaluate_rules= in
+  =crates/ah-scenario-format=: Rules =[{default: true, config: {a: 1, b: 1}},
+  {when: '$x', config: {a: 2}}]= with =x= defined. Expected: ={a: 2}=.
+  Actual (inferred): ={a: 2, b: 1}=. Control: the same two rules with the
+  default listed after the =when= rule give ={a: 2}= today, and with =x=
+  undefined the default's ={a: 1, b: 1}= is applied in either order, so the
+  failure comes from rule order and not from condition evaluation.

@@ -1,0 +1,72 @@
+#+TITLE: CI never checks that the static command-trace shim has zero =DT_NEEDED=, though the static-binary spec says it is CI-verified
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: .github/workflows/ci.yml (Rust tests job), Justfile (check-static-shim, ci-test), scripts/check-static-shim-invariants.sh
+  :spec: =specs/Static-Binary-Command-Interception.md= "Constraints & risks", "Acceptance"
+  :severity: medium
+  :kind: gap
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  - =scripts/check-static-shim-invariants.sh@56b0a9b1b7= builds
+    =ah-command-trace-shim-static= and fails on any =DT_NEEDED= entry (lines
+    62-70) or undefined dynamic symbol (lines 72-80). The =Justfile= runs it
+    from =check-static-shim= (line 1002-1003).
+  - The only recipe that calls =check-static-shim= is =ci-test= (=Justfile:588-595=),
+    commented "Reproduce the Rust test job from CI".
+  - The CI job it claims to reproduce does not run it.
+    =.github/workflows/ci.yml@56b0a9b1b7= goes from "Check compilation" (=just
+    check=, line 869) to the account-affinity probe and then "Build sandbox
+    helper binary (Linux)" (line 894). No workflow file mentions
+    =check-static-shim=, =check-static-shim-invariants=,
+    =ah-command-trace-shim-static= or =ah-static-inject=.
+  - =just check= (=Justfile:926-934=) is =cargo check --workspace= plus
+    alignment checks; it does not link the cdylib or read its dynamic section.
+  - The CI test step is =just test-rust-unit-shard= (=ci.yml:939=), which runs
+    =cargo nextest run ... --lib= (=Justfile:2657-2658=). The zero-=DT_NEEDED=
+    assertions that exist live in integration tests
+    (=crates/ah-static-inject/tests/inject_static_shim.rs:145-155=,
+    =tests/hybrid_h5_interpose.rs:138-142=), which =--lib= does not run.
+  - The SBI-M1 commit =5c1ecb7264= (2026-07-09) added the =Justfile= recipe
+    and no workflow change.
+
+* Expected
+  =specs/Static-Binary-Command-Interception.md:299-300@56b0a9b1b7= (Constraints
+  & risks): "**No-libc discipline:** the static shim variant must be verified
+  =0 DT_NEEDED=, =0= undefined dynsyms, in CI (the single most error-prone
+  constraint)."
+
+  =specs/Static-Binary-Command-Interception.md:317-318@56b0a9b1b7=
+  (Acceptance): "The static shim variant is CI-verified =0 DT_NEEDED=."
+
+  =milestones/Static-Binary-Command-Interception.milestones.org= M1
+  (completed) lists "CI =just check-static-shim=".
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from reading the workflow and recipes. Fix idea: add a "Verify static shim
+  invariants (Linux)" step running =just check-static-shim= next to "Check
+  compilation", or call =just ci-test= from the job.
+
+* Related
+  - =issues/2026-11-08-a-nostdlib-pie-program-segfaults-at-startup-under-the-command-trace-shim.org=
+    (the dynamic shim's =DT_NEEDED libc.so.6=; a different library).
+  - Searched =issues/= for "check-static-shim", "DT_NEEDED", "shim-static"; and
+    the audit ledger. None found.
+
+* Confirmation
+  Not yet confirmed. Check:
+  =git show origin/agents:.github/workflows/ci.yml | grep -n 'static-shim\|ci-test'=
+  prints nothing. Test idea: add =-lc= (or any =extern= libc symbol) to
+  =crates/ah-command-trace-shim-static=, push a branch, and watch the CI Rust
+  job pass; =just check-static-shim= locally fails with
+  "1 DT_NEEDED entries (must be 0)". Control: the same grep over the
+  =Justfile= finds =check-static-shim= under =ci-test=, and
+  =just check-static-shim= passes on the unmodified tree, so the probe and the
+  check both work and only the workflow lacks the step.

@@ -1,0 +1,107 @@
+#+TITLE: A TUI theme file that uses the role names TUI-Color-Theme.md lists changes nothing: the loader reads only kebab-case keys, drops unknown keys silently, and has no syntax or terminal roles
+# cspell:ignore syntect colouring
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 56b0a9b1b
+  :area: crates/ah-tui/src/theme.rs (=ThemeOverrides=, =Theme=, =get_color=), specs/TUI-Color-Theme.md
+  :spec: specs/TUI-Color-Theme.md § Custom Color Themes, § Color Palette (Catppuccin Mocha)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  =ThemeOverrides= (=crates/ah-tui/src/theme.rs:674-709@56b0a9b1b=) is the shape
+  a theme file is parsed into:
+
+  #+begin_example
+  #[derive(Debug, Deserialize)]
+  #[serde(rename_all = "kebab-case")]
+  struct ThemeOverrides {
+      base: Option<ColorValue>,
+      ...
+      border_focused: Option<ColorValue>,
+      dim_text: Option<ColorValue>,
+      ...
+      gutter_stderr_bg: Option<ColorValue>,
+  #+end_example
+
+  - The keys are kebab-case (=border-focused=, =dim-text=, =code-bg=,
+    =code-header-bg=, =command-bg=, =output-bg=, =tooltip-bg=, =dim-border=,
+    =dim-error=, =gutter-stderr-bg=, =gutter-stderr-fg=), and the struct has no
+    =deny_unknown_fields=, so a key in the spec's spelling (=border_focused=,
+    =code_bg=, =gutter:stderr:background=) is accepted and ignored without a
+    message.
+  - There is no key, =Theme= field (=theme.rs:128-192=) or =get_color= role
+    (=theme.rs:542-584=) for any of the spec's =syntax:*= roles (keyword,
+    string, function, type, variable, constant, comment) or =terminal:*= roles
+    (stdout, stderr, command, success, failure, warning, info). A theme cannot
+    set them, and nothing draws them.
+  - The spinner side does accept both spellings: =get_color= maps =dim_text=
+    and =dim-text= alike, so in one file =color = "dim_text"= in
+    =[spinners.definitions]= works while =dim_text = "#5A5F6E"= at the top level
+    does nothing.
+  - The loader adds roles the spec does not list: =success= (the spec's
+    success colour is =accent=), =tooltip-text=, =shadow=, =diff-add-bg=,
+    =diff-remove-bg=, =diff-add-hl=, =diff-remove-hl=.
+
+* Expected
+
+  =specs/TUI-Color-Theme.md:17-26@56b0a9b1b= (§ Custom Color Themes): "Color
+  themes can be distributed as TOML files. [...] The TOML file should define
+  the RGB values for each semantic role." The roles are the table at
+  =:32-67=, spelled =base=, =surface=, ..., =border_focused=,
+  =syntax:keyword= ... =syntax:comment=, =code_bg=, =tooltip_bg=, =dim_border=,
+  =dim_text=, =dim_error=, =code_header_bg=, =command_bg=, =output_bg=,
+  =gutter:stderr:background=, =gutter:stderr:foreground= and =terminal:stdout=
+  ... =terminal:info=.
+
+* Evidence
+
+  Found by reading code at 56b0a9b1b; nothing was run. Inferred from code, not
+  measured.
+
+  - Read =ThemeOverrides=, =apply_overrides= (=theme.rs:403-539=), =Theme= and
+    =get_color=.
+  - =rg -n 'syntect|SyntaxSet|syntax:keyword|terminal:stderr' crates/ah-tui/src=
+    finds nothing; the only syntax colouring is
+    =highlight_command_syntax= for shell commands
+    (=crates/ah-tui/src/view/agent_session_view.rs:635=), which uses the
+    existing roles.
+  - Not part of this record: the configuration key that names the theme file
+    (=theme= in code, =tui-theme= in the spec) and the default palette values
+    are recorded separately by the claims named under Related.
+
+* Suggested direction
+
+  Pick one spelling for role keys and use it in both the spec and
+  =ThemeOverrides= (accepting the other as an alias is cheap with
+  =#[serde(alias)]=), add =deny_unknown_fields= or a warning that names an
+  unknown key, and either implement the =syntax:*= and =terminal:*= roles or
+  remove them from the palette table.
+
+* Related
+
+  - The configuration key that names the theme file, and the default palette's
+    values, are claimed by another audit (ah-ds-b, 2026-12-10); its records have
+    not landed.
+  - issues/2026-12-11-tui-spinners-are-drawn-as-the-raw-text-of-their-first-frame.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  What would demonstrate it: a unit test in =crates/ah-tui/src/theme.rs= (beside
+  the existing override tests) that writes a theme file holding
+  =border_focused = "#010203"= and =code_bg = "#040506"=, loads it with
+  =Theme::default().merge_overrides_from_file=, and asserts that
+  =border_focused= and =code_bg= are those colours; today the load succeeds
+  and both keep their defaults. A second assertion loads a file with
+  ="syntax:keyword" = "#CBA6F7"= and expects =get_color("syntax:keyword")= to
+  return it; today it returns =None=. Control: the same file in the loader's
+  kebab-case spelling (=border-focused=, =code-bg=) does change both colours, so
+  only the spec's spelling is ignored. Platform independent.

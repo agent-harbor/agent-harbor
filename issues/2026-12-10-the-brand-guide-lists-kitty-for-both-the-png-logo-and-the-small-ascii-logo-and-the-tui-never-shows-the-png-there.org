@@ -1,0 +1,52 @@
+#+TITLE: The brand guide lists Kitty for both the PNG logo and the small ASCII logo; the TUI never shows the PNG in Kitty
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Brand-Style-Guide.md, crates/ah-tui/src/view/header.rs
+  :kind: contradiction
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Brand-Style-Guide.md vs crates/ah-tui/src/view/header.rs
+  :END:
+
+* Observed
+  specs/Brand-Style-Guide.md § Logo Variants (lines 102-107@0abed1535a):
+
+  - "PNG image | Terminals with modern image protocols (Kitty, iTerm2, Sixel)";
+  - "ASCII (small) | Kitty terminal | Uses ● (U+25CF) — Kitty's font renders ⬤
+    too wide".
+
+  So the table assigns Kitty both variants.
+
+  crates/ah-tui/src/view/header.rs =is_in_non_graphics_multiplexer=
+  (lines 16-31@0abed1535a) returns true when =TERM= contains =kitty= or =KITTY=
+  is set ("while they support graphics, stdio querying doesn't work in TUI
+  mode"), and =initialize_logo_rendering= (line 38) then forces ASCII. Kitty
+  therefore always gets the small ASCII logo (the ● glyph, lines 200-201), never
+  the PNG. (Side note: the same function tests =term.contains("zelij")=, a
+  misspelling of zellij, and =term.contains("TILIX_ID")=; both are covered by
+  the =ZELLIJ= and =TILIX_ID= environment checks.)
+
+* Expected
+  The table names Kitty in one row: the ASCII (small) row, which is what the
+  TUI does and why.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Unchanged at
+  origin/agents e7c6710207.
+
+* Suggested direction
+  Remove Kitty from the PNG row (list the terminals that do get it, with the
+  multiplexer exclusions), or, if Kitty should get the PNG, fix the detection;
+  the spec should then say why ● is still needed.
+
+* Related
+  None.
+
+* Confirmation
+  Not yet confirmed. Test idea: a unit test in crates/ah-tui for
+  =initialize_logo_rendering= with =TERM=xterm-kitty= (env set in the test
+  process with a guard) asserting it returns =(None, None)= (ASCII), and a
+  check that the brand guide's PNG row does not name Kitty. Exact; Linux and
+  macOS.

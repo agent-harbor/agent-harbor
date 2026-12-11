@@ -2640,6 +2640,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - =specs/CLI/manager.md=: =ah manager tui=, =ah manager journal=.
     - One account for S, the operator's fork and every event fork; sandboxed host-home launches choose, take =--account= and project like unsandboxed ones. _Approved 2026-12-07 by ZK (sandboxed host-home accounts, v2)._ (relayed by fm-mgr). Changed: =specs/Credentials-Management.md= § Stored accounts with the host HOME (the sandboxed host-home exception removed; carriers in and out of the sandbox, cleanup by the launcher, the hardened interposer option not taken), =specs/CLI/direct-launchers.md= (=--home-isolation host=), =specs/Manager-Agent.md= (=launchConfig.account=; § The seed script, "One account"), =specs/CLI/manager.md= (=ah manager tui --account/--accounts-strategy=). Cause (m4 step-0 smoke 6, 2026-12-07): S and the operator's fork ran sandboxed in the host home without =--account=, so =host_home_keeps_its_own_login= kept Claude Code's expired OAuth login although m4 held five stored accounts.
     - One model for S, the operator's fork and every event fork: the workspace's =manager.model=. Operator ruling 2026-12-10 ("Pin Opus only"), relayed by fm-mgr. Changed: =specs/Manager-Agent.md= (=launchConfig.model=; § The seed script, "One model"; the =manager.model= bullet), =specs/CLI/manager.md= (=--print-seed= shows =model=). Cause (found by bridge-behaviour, 2026-12-10): =ah manager tui= ignored =manager.model=; the key was read only by the daemon's own Manager.
+    - =manager.model-fallback=: whether Claude Code may substitute another model when a Manager session's model is refused; default =true=; =false= sets =CLAUDE_CODE_NO_MODEL_FALLBACK=1= on every Manager session, seeded or not. _Approved 2026-12-10 by ZK (manager.model-fallback)._ (relayed by fm-mgr). Changed: =specs/Configuration.md= (=[manager]= Section), =specs/Manager-Agent.md= (the =manager.model= bullets; § The seed script, "When the model is refused"). Background: Implementation Notes, "Model fallback".
 
 *** Deliverables
     - [X] The format, agreed with FM20 (=specs/Manager-Agent.md= § The seed script). Its type, =ah_domain_types::manager_seed::SeedScript=, lands with FM20's branch.
@@ -2651,6 +2652,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - [X] One account: =launchConfig.account= (=ManagerLaunchConfig::account=), =--account= on S and the operator's fork, =agents[].settings.account= on every event fork's task request (=manager_task_request=); =ah manager tui --account/--accounts-strategy=; without =--account=, local mode chooses one account by the selection policy before S starts (=launch_credentials::choose_seeded_launch_account=), remote mode leaves it to the fleet proxy (Q119).
     - [X] Sandboxed host-home accounts: a sandboxed host-home launch selects and projects as an unsandboxed one (=host_home_keeps_its_own_login=, =project_host_home_account=); a directory carrier's own projection home is the one the sandbox exposes, writable, under the hidden projection root (=host_home_projection::sandbox_projection_exposure=; Linux binds, macOS Seatbelt re-open); the macOS stand-in releases the projection before =process::exit=.
     - [X] One model: =ah manager tui= resolves =manager.model= from the workspace's precedence chain (=manager_seeded_launch::workspace_manager_model=), passes =--model= to S and the operator's fork, and registers =launchConfig.model= (=ManagerLaunchConfig::model=); an event fork's task request takes it as =agents[].model=, ahead of the host's own =manager.model= (=manager_task_request=); =--print-seed= shows =model=.
+    - [X] Model fallback: =manager.model-fallback= (=layered_model_fallback=, a TOML boolean through =LayeredSetting::effective_flag=). The seeded launch reads it from the workspace and, when =false=, adds =CLAUDE_CODE_NO_MODEL_FALLBACK=1= to the environment S and every fork share (=launchConfig.env=); =--print-seed= shows =modelFallback=. The daemon reads it from the host's layers: an unseeded Manager session's task request carries =settings.modelFallback = false=, which the executor turns into the variable on the Manager's own launches only (=manager_model_fallback_env=), and the ACP host's starter gets it.
 
 *** Verification
     - test_name: seeded_launch_fork_runs_a_tool_on_the_launch_path
@@ -2714,6 +2716,29 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       file: crates/ah-domain-types/src/manager_feed_launch.rs
       description: launchConfig.model round-trips; an empty or non-string model is refused.
       status: passing
+    - test_name: test_manager_model_fallback_is_a_switch_defaulting_to_true
+      file: crates/ah-cli/src/manager_session_agent.rs
+      description: manager.model-fallback reads a TOML boolean from a file and its text from AH_MANAGER_MODEL_FALLBACK, defaults to true, and refuses a non-boolean naming its layer.
+      status: passing
+    - test_name: a_seeded_manager_without_model_fallback_holds_every_process_to_its_model
+      file: crates/ah-cli/src/manager_seeded_launch_tests.rs
+      description: With model-fallback false, S, the operator's fork and the registered launchConfig.env carry CLAUDE_CODE_NO_MODEL_FALLBACK=1 and --print-seed shows modelFallback; with the default none does.
+      status: passing
+    - test_name: the_launch_reads_the_workspaces_model_fallback
+      file: crates/ah-cli/src/manager_seeded_launch_tests.rs
+      description: The seeded launch reads [manager] model-fallback from the workspace, true when unset, and refuses a non-boolean naming its layer.
+      status: passing
+    - test_name: an_unseeded_manager_session_without_model_fallback_asks_for_none
+      file: crates/ah-rest-server/src/manager_fresh_spawn.rs
+      description: With model-fallback false, an unseeded Manager session's task request carries settings.modelFallback false; a seeded fork's does not; the default adds nothing.
+      status: passing
+    - test_name: task_executor_manager_model_fallback_setting_becomes_the_claude_switch
+      file: crates/ah-rest-server/src/executor/tests/mod.rs
+      description: settings.modelFallback false becomes CLAUDE_CODE_NO_MODEL_FALLBACK=1 on the Manager's own launch, is refused on any other, and true, none or a non-boolean behave as specified.
+      status: passing
+
+*** Implementation Notes
+    - Model fallback (2026-12-10). m4's step-0 smoke 8 ran the operator's fork on Sonnet although it asked for Opus: Claude Code's start-up check of claude-opus-5-5 (a 1-token request) got a 429 rate_limit_error with no anthropic-ratelimit-unified-* headers, and the whole session then ran on claude-sonnet-5-5 with nothing in the conversation saying so. Claude Code 2.1.322's substitution checks the model alone, not whether =--model= or its settings named it; =CLAUDE_CODE_NO_MODEL_FALLBACK= turns it off. Against a local stub returning that 429, =--model opus= and settings ="opus"= behaved alike, with =-p= and interactively. The operator's ruling, 2026-12-10: "I guess we can have an option for this. I don't think falling back is all that bad", so the fallback stays the default and =manager.model-fallback = false= is the opt-in.
 
 ** FM22: The Manager on Any Server, Placed Like Any Session (Bridge Manager BRM1)
    :PROPERTIES:
@@ -4380,48 +4405,67 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - spec: specs/Manager-Agent.md
       sections: FM-AREQ45; Manager Conversations (A conversation is a session; The main conversation; The conversation model is a context-management strategy; The turn router)
       summary: A conversation is a session whose event stream fuses its operator turns with the events of the sessions that served it, joined by lineage. Each Manager has one main conversation, which is pinned, never settled and reached by external channels. The model is the journal context-management strategy, and the Manager is one configuration of it. One turn router decides between the sticky session and a fresh fork, and starts the distillation session. A Manager-started conversation shows in the sidebar and reaches the inbox only by the ordinary ended-turn rule.
-      commits:
-      approval: pending
+      commits: 63113447de 6b68ebe131 and the approval follow-up
+      approval: approved 2026-12-11 by ZK (relayed by fm-mgr)
     - spec: specs/REST-Service/API.md
       sections: Manager Conversations (ConversationSummary.sessionId; GET /manager/conversations/{id}/events; POST /manager/conversations/{id}/turns)
       summary: The fused stream's SSE route, with its turn, lineage and session frames and a resumable id. The same stream is served at the conversation's sessionId. The poll contract is replaced by the stream.
-      commits:
-      approval: pending
+      commits: 63113447de 6b68ebe131 and the approval follow-up
+      approval: approved 2026-12-11 by ZK (relayed by fm-mgr)
     - spec: specs/ACP.md
-      sections: The Manager's conversations as ACP sessions
+      sections: The Manager's conversations as ACP sessions (all but its Version paragraph)
       summary: The conversations of every journal-mode agent, the Manager among them, are top-level ACP v2 sessions on the daemon's host. The main conversation announces a Manager-started conversation as a subagent child and with a resource_link. Distillation sessions are subagent children.
-      commits:
-      approval: pending
+      commits: 63113447de 6389f8d0b9 and the approval follow-up
+      approval: approved 2026-12-11 by ZK (relayed by fm-mgr)
+    - spec: specs/ACP.md
+      sections: The Manager's conversations as ACP sessions (Version)
+      summary: ah manager acp speaks ACP v1 with the subagents client capability, at the pinned schema. Clients without the capability get text plus an https link, and v2 is not served. The core is protocol-neutral, with a thin v1 adapter.
+      commits: the approval follow-up
+      approval: approved 2026-12-11 by ZK (relayed by fm-mgr)
     - spec: specs/ACP.extensions.md
       sections: Manager conversation replies
       summary: Replies go through the main conversation's /reply command or _meta conversationId.
-      commits:
-      approval: pending
+      commits: 63113447de and the approval follow-up
+      approval: approved 2026-12-11 by ZK (relayed by fm-mgr)
     - spec: specs/CLI/manager.md
       sections: ah manager tui
       summary: The command opens conversations as chats through the turn router. The operator's fork goes away.
-      commits:
-      approval: pending
+      commits: 63113447de and the approval follow-up
+      approval: approved 2026-12-11 by ZK (relayed by fm-mgr)
     - spec: specs/External-Conversation-Routing.md
       sections: CKR-AREQ1
       summary: The router's manager destination starts a new Manager conversation, never the main one.
-      commits:
-      approval: pending
+      commits: 6b68ebe131 and the approval follow-up
+      approval: approved 2026-12-11 by ZK (relayed by fm-mgr)
     - spec: specs/WebUI-Task-Details-Page.md
       sections: TDP-AREQ17
       summary: The conversation page reads the fused stream as any session's events.
-      commits:
-      approval: pending
+      commits: 63113447de and the approval follow-up
+      approval: approved 2026-12-11 by ZK (relayed by fm-mgr)
+
+*** Implementation Notes
+    The operator's words behind the FM27 spec text, kept here rather than in the specs (present-tense rule; approved 2026-12-11 by ZK, relayed by fm-mgr):
+    - Direction (2026-12-10): "Something that would be interesting is whether our manager forking mechanism can be hidden behind an ACP facade. Since the manager UI is still a chat, this should be possible. [...] Even if it's not ACP, the abstraction of the manager sessions like a regular chat session (a regular AHR event source) sounds valuable to me." The study is =manager-acp-facade-study.md= (fm-mgr's notes).
+    - A new conversation as a sub-agent (2026-12-10): "A new conversation is a bit like a sub-agent perhaps." This was evaluated in the study and in slice 0. ACP forbids prompting a child, hence =/reply=.
+    - Forking stays underneath (2026-12-10): "even though the manager appears as a regular conversation, the underlying mechanism still perform fork on incoming messages. It automatically decides when to start a new session." Hence one turn router, and lineage frames as the only trace.
+    - The operator's own conversations (2026-12-10): "And I can still start a new conversation myself. This is expressed as a separate ACP conversation."
+    - The main conversation (2026-12-10): "There is one main conversation though. It's the one being hit when I talk to the manager over any external communication channel and the one sitting at top of the sidebar."
+    - The strategy (2026-12-10): "the underlying journal-based, fork to answer, sticky conversation model is just a context management strategy that is now expressible as an ACP agent and bindable to external communication sources. I can define additional managers/voice apps using the same strategy." The ruling of 2026-11-27 (Voice-Apps.md, Operating modes) already says so.
+    - Manager-started conversations (2026-12-10): they show up in the sidebar. "When one waits for the user's input, it appears in the inbox naturally", so they get no special inbox item.
+    - The router's Manager destination starts a new conversation, and each thread of a thread-style channel is its own conversation (2026-12-10).
+    - ACP version (2026-12-11, after the v1/v2 comparison): v1 with the =subagents= capability now, as the default =ah manager acp=; v2 later. The facade core stays protocol-neutral.
+    - Slice 1 (a238ba4d41) landed in 822e98e290 before the operator had read the text. That was a sequencing error on the driver's side, and fm-mgr ruled to leave it. The approval follow-up records the approval.
 
 *** Deliverables
     - [x] Slice 0 (=notes/fm27-slice0-acp-client-probe.md=): a read-only probe of what Zed shows for an ACP v2 =subagent_update=, a =resource_link= and an available command. Also how far our ACP 0.4 fork is from v2.
     - [x] Slice 1: the fused stream (=GET /manager/conversations/{id}/events=). It covers turns, lineage frames and each serving session's events without the server's prompts, and is resumable by frame id.
     - [ ] Slice 2: the turn router. One function decides sticky or fresh fork and starts the distillation session. The REST turn route calls it. The sticky path is built.
     - [ ] Slice 3: the WebUI conversation page and the TUI chat read the fused stream (FM18, FM19). The conversation gets its sessionId, served at =/sessions/{id}/events=.
-    - [ ] Slice 4: the ACP facade on the daemon's ACP host, on the pinned v2 schema (list, load, resume, prompt, cancel, permissions, close, set_title).
+    - [ ] Slice 4: the ACP facade on the daemon's ACP host, as =ah manager acp=. It speaks ACP v1 with the =subagents= client capability on the pinned schema 1.24.0, with a protocol-neutral core and a thin v1 adapter (list, load, resume, prompt, cancel, permissions, close, set_title). It starts with the SDK rebase, from our 0.4.7 fork to upstream.
+    - [ ] Later (after slice 7, once a client we care about speaks v2): a v2 adapter, negotiated per connection or chosen with =--protocol v2=.
     - [ ] Slice 5: the main conversation (one per Manager, pinned and never settled, the default target of external channel bindings). It announces conversations (=subagent_update=, =resource_link=) and accepts =/reply= and =_meta= conversationId.
     - [ ] Slice 6: =ah manager tui= without the operator's fork (FM21). Its remaining mentions in Manager-Agent.md § The seed script are amended then.
-    - [ ] Slice 7: re-assess the subagent-prompt RFD on v2 and report it to fm-mgr. It is not filed upstream (operator, 2026-12-10).
+    - [ ] Slice 7: re-assess the subagent-prompt RFD once the facade runs, and report it to fm-mgr. It is not filed upstream (operator, 2026-12-10).
 
 *** Verification
     - test_name: a_conversation_stream_fuses_two_forks_into_one_conversation

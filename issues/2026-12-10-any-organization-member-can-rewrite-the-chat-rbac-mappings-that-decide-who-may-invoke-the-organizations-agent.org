@@ -1,0 +1,123 @@
+#+TITLE: Any organization member can rewrite the chat RBAC mappings that decide who may invoke the organization's agent
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ f358c1fb7f
+  :area: crates/ah-rest-server/src/handlers/chat_rbac.rs (create_mapping, delete_mapping), crates/ah-rest-server/src/chat_rbac.rs (ChatRbacPolicy::decide)
+  :kind: divergence
+  :severity: medium
+  :class: security
+  :source: tm-ah-rest, threat-model audit, 2026-12-10
+  :actor: an authenticated member of the organization with any organization role (=viewer= included) and any team, on a hosted deployment
+  :END:
+
+* Observed
+
+  =create_mapping=
+  (=crates/ah-rest-server/src/handlers/chat_rbac.rs:133@f358c1fb7f=)
+  checks only that the body's =org_id= equals the caller's tenant
+  (=if org_id != authed_tenant_id=, =:140=), that the strings are non-empty
+  and that =ah_workspace_role= is one of =admin|operator|viewer|deny=; it
+  then inserts the row. =workspace_id= is not checked (=null= makes a
+  tenant-wide row). =delete_mapping= (=:178-200=) checks only that the row is
+  in the caller's tenant (=get_by_id_for_tenant=) and deletes it. Neither
+  handler extracts =AuthenticatedTenantPrincipal=, and no layer on the route
+  checks a role. The routes are in the unconditional =api_routes= chain
+  (=src/server.rs:3943-3954@f358c1fb7f=); on hosted the policy reads the
+  mappings through the background store (=src/dependencies.rs:6113=) for
+  every inbound group message (=src/channel_inbound.rs:1351-1381=).
+
+  The mappings are the whole chat access policy.
+  =ChatRbacPolicy::decide= (=src/chat_rbac.rs:204-206@f358c1fb7f=):
+
+  #+begin_src rust
+  if mappings.is_empty() {
+      // Default policy.
+      return RbacDecision::Allow("operator".to_string());
+  }
+  #+end_src
+
+  and an =admin= decision frames the sender as =ParticipantTrust::Trusted=
+  (=:268=). So any member can:
+
+  - delete the organization's opt-in or =deny= rows, after which every member
+    of every bound chat room, including people outside the organization,
+    invokes the agent at =operator=;
+  - map a common platform role to =admin=, so every sender is delivered as
+    Trusted;
+  - add a tenant-wide =deny= row and switch chat off for everyone.
+
+  The crate already has the check these handlers omit:
+  =AuthenticatedTenantPrincipal::can_access_org_level_resources=
+  (=src/middleware/tenant.rs:108-110=, owner or operator), used by
+  =require_org_authority= in =handlers/bindings.rs:37-48= for comparable chat
+  settings. The comment on the principal type (=tenant.rs:90-92=) says
+  "handlers for privileged organization actions additionally require the
+  authoritative membership role carried here."
+
+  Severity: medium. The actor is a member of the same organization with the
+  lowest role; they can remove the organization's chat access policy or make
+  every chat sender an operator or a trusted admin.
+
+* Expected
+
+  Not specified for this table explicitly. Proposed: writing the mappings is
+  a privileged organization action and needs an organization owner or
+  operator (or, for a workspace-scoped row, an admin of the team that owns the
+  workspace), as for chat bindings. The specs that bound it:
+
+  - =specs/External-Conversation-Routing.md= § RBAC role-mapping framework
+    (:804-830@f358c1fb7f): the table is the tenant's policy ("Tenants opt into
+    tighter policies by populating the table"); a policy a viewer can delete
+    is not one.
+  - =specs/Organizations-and-Teams.md= § Entity Model (:96-101): the
+    organization owns "organization-level settings" and its roles are
+    =owner / billing_admin / operator / viewer=; § Membership and Access
+    (:171-174): team membership "never widens org-context authority".
+  - =specs/REST-Service/API.md= § Security and Tenancy (:824): "AuthZ (RBAC):
+    Roles =admin=, =operator=, =viewer=".
+
+* Evidence
+
+  Found by reading code at f358c1fb7f; nothing was run. This is finding TR-2
+  of the tm-ah-rest threat-model audit; a second, independent reader
+  confirmed it. The cited files are unchanged at the current origin/agents
+  (=handlers/chat_rbac.rs= =create_mapping= and =delete_mapping=,
+  =chat_rbac.rs= =decide=).
+
+* Suggested direction
+
+  Extract =AuthenticatedTenantPrincipal= in =create_mapping= and
+  =delete_mapping= and call the same =require_org_authority= as the binding
+  handlers; for a row with a =workspace_id=, also require that the workspace
+  is in the caller's organization and team. Record the actor in the
+  organization's audit log. A list of who may read the mappings (today any
+  member) is a separate decision.
+
+* Related
+
+  - Deferred in the same audit: the =viewer= tier resolved by
+    =ChatRbacPolicy::decide= is never enforced by the dispatcher
+    (=channel_inbound.rs:1369= refuses only =Deny=), so a =viewer= mapping
+    launches tasks like =operator=.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A REST handler test in =crates/ah-rest-server/tests= on a multi-tenant
+  server: one organization with an opt-in mapping and a bound group, and a
+  member whose organization role is =viewer=. The test asserts the expected
+  behaviour, so it fails today and passes once fixed:
+
+  - the viewer's delete of the mapping is refused with =403=, and the row is
+    still listed afterwards (today it returns =204=, and
+    =ChatRbacPolicy::decide= then returns =Allow("operator")= for any sender
+    in the group);
+  - the viewer's create of a mapping (tenant-wide, to =admin= and to =deny=)
+    is refused with =403=, and the table is unchanged.
+
+  Control: an organization owner or operator creates and deletes the same
+  mappings, and the policy follows them on the next inbound message.

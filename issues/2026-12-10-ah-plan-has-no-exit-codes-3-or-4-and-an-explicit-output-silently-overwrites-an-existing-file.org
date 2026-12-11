@@ -1,0 +1,49 @@
+#+TITLE: =ah plan= never exits 3 or 4, and an explicit =--output= naming an existing file is overwritten without =--force=
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =ah-lib/loops/rigid/plan.ts= (=resolveOutputPath=, =writePlan=), =ah-lib/loops/utils.ts= (=runLoop=)
+  :severity: medium
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =resolveOutputPath= returns an explicit =--output= as given
+  (ah-lib/loops/rigid/plan.ts:115-116@0abed1535a) without checking whether it exists,
+  and =writePlan= (:192-204) writes it with =fs.writeFileSync=. =--force= has no effect
+  when =--output= is given. Every failure of the loop body goes through =runLoop=
+  (ah-lib/loops/utils.ts:772-776@0abed1535a), which calls =process.exit(1)=; plan.ts
+  has no other exit. An unreachable provider therefore exits 1, and no path exits 3
+  or 4.
+
+* Expected
+
+  specs/Iterative-Planning.md@0abed1535a, § Exit codes (:234-246): "=3= — agent
+  dispatch failure (LLM provider unreachable, daemon rejected the task request)";
+  "=4= — output-path conflict the user did not resolve (a file exists at the target
+  path and =--force= was not given)". § Behaviour notes, :254-258: "If the file already
+  exists, the command aborts with exit code 4 unless =--force= is passed (which moves
+  the existing file to =<output>.bak= before writing)."
+
+* Evidence
+
+  Code reading at 0abed1535a, re-checked at 61eecd26de, unchanged (code read, not run). No test covers
+  exit codes. Exit =5= is planned separately (IP-M16).
+
+* Related
+
+  - 2026-12-10-iterative-planning-says-both-that-an-inferred-path-collision-is-suffixed-and-that-it-aborts-with-exit-4.org
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: tests in =crates/ah-cli/tests= (beside
+  =ip_m13_plan_dry_run.rs=) asserting that =ah plan --output existing.milestones.org "x"=
+  exits 4 and leaves the file untouched; that the same with =--force= leaves
+  =existing.milestones.org.bak=; and that a run whose provider is unreachable exits 3.
+  They fail today: the explicit output is overwritten and every failure exits 1.
+  Control: =ah plan --output new.milestones.org "x"= against a scripted provider writes
+  the new file and exits 0.

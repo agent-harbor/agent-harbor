@@ -1,0 +1,55 @@
+#+TITLE: The SC15 "done" command run.sh --base-family=… all fails because all is not a scenario, and the no-argument run executes lib.sh as a scenario
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =tests/sc15-incus/run.sh= (=main=, =run_scenario=, =list_scenarios=, =run_all_scenarios=)
+  :severity: medium
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  - =main= (tests/sc15-incus/run.sh:325-377@0abed1535a) runs every scenario only when no
+    argument is left after the flags (:373-374); otherwise it calls =run_scenario "$1"= (:376).
+    =run_scenario all= looks for =scenarios/all.sh= and calls =fail "scenario 'all' not found"=
+    (:263-268), after the cluster has already been brought up.
+  - =list_scenarios= (:61-63) lists every file in =scenarios/= with =.sh= stripped, including
+    the helper =lib.sh= ("Sourced by every … scenarios/*.sh script"), so =run_all_scenarios=
+    (:296-313) runs =lib= as a scenario and =--list= shows it.
+  - =scenarios/= holds =devcontainer-direct=, =k8s-real-k3s=, =kubevirt-real=, =nomad-real= and
+    =lib=. =run_all_scenarios= also runs =kubevirt-real= whenever =/dev/kvm= exists (:300-307).
+    No run yields "6/6".
+
+* Expected
+
+  specs/Linux-Build-Host-Required-Work.md@0abed1535a, § SC15 Incus matrix:
+  - :118-123 "What \"done\" looks like for the full matrix (single command):
+    `./tests/sc15-incus/run.sh --base-family=nixos all   # → exit 0; 6/6 PASS`" (same for ubuntu);
+  - :106-116: the matrix is three scenarios (=k8s-real-k3s=, =nomad-real=, =devcontainer-direct=)
+    × two families, and "`kubevirt-real` is intentionally out of the matrix".
+
+  The acceptance gate must be runnable: either =run.sh= accepts =all= and runs exactly the
+  three matrix scenarios (3/3 per family), or the spec gives the no-argument form and the real
+  count; =list_scenarios= must skip =lib.sh=.
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged at 61eecd26de; re-checked at 61eecd26de, code
+  read, not run. Not run (needs Incus).
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: =bash tests/sc15-incus/run.sh --list=
+  should list exactly the matrix scenarios and not =lib=; today it prints =lib= among the
+  scenarios (this part needs no Incus). On an Incus host,
+  =AH_BIN=ah bash tests/sc15-incus/run.sh --base-family=nixos all= should run the three
+  matrix scenarios and exit 0; today it ends in "scenario 'all' not found". Run both
+  families, nixos and ubuntu. Control: =run.sh --base-family=nixos k8s-real-k3s= (a named
+  scenario) is accepted today.

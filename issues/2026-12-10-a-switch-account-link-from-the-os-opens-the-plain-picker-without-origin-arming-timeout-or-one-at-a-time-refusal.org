@@ -1,0 +1,59 @@
+#+TITLE: A Switch Account link from the OS opens the ordinary account picker: it names no origin, has no 500 ms arming or 60 s timeout, and a second link replaces it instead of being refused
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/open.rs= (=Intent::AccountSwitch= arm), =crates/ah-core/src/dashboard_wire.rs= (=ViewerIntent::SwitchAccount=), =crates/ah-tui/src/switchable.rs= (viewer-intent handler), =crates/ah-tui/src/view_model/account_switch.rs= (=AccountSwitchFlow::open_to=)
+  :severity: medium
+  :class: security
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =ah open= delivers an =agent-harbor://= account-switch link (origin =os=) as
+  =ViewerIntent::SwitchAccount { to }= (crates/ah-cli/src/open.rs:249-258@0abed1535a).
+  The variant carries no origin (crates/ah-core/src/dashboard_wire.rs:279-284@0abed1535a).
+  The TUI handles it by opening the account popup and =open_account_switch_to=
+  (crates/ah-tui/src/switchable.rs:1448-1451@0abed1535a), i.e. =AccountSwitchFlow::open_to=
+  (crates/ah-tui/src/view_model/account_switch.rs:188@0abed1535a), the same picker the user
+  opens by hand. It does not open =link_gate= (=OsConfirmationGate=): only
+  =ViewerIntent::AskFirst= does (:1433-1440). So the picker does not say "A link from a
+  browser or another app", its confirm takes input at once, it does not cancel at 60 s,
+  and because =link_confirmation_open()= is false a second =os= switch link replaces the
+  open picker instead of being refused (:1422-1431).
+
+* Expected
+
+  specs/Intents.md@0abed1535a:
+  - § Deciding, table :187: Switch a session's account from =os= "asks, with the Switch
+    Account confirmation".
+  - § Deciding, "Asking", :191-201: the confirmation "names the origin ("A link from a
+    browser or another app") ... The confirm button takes no input for the first 500 ms
+    the dialog is shown ... A confirmation not answered in 60 seconds is cancelled.
+    While one confirmation from =os= is open, a further intent from =os= is refused and
+    logged, so a page cannot stack dialogs."
+  - § Switch a session's account, :456-457: "From =os=. Opens the same Switch Account
+    confirmation in Agent Harbor's UI, naming the link as its origin."
+
+* Evidence
+
+  Code reading at 0abed1535a, re-checked at 61eecd26de, unchanged (code read, not run).
+  crates/ah-tui/tests/link_confirmation_m9i.rs covers only the popup =AskFirst=
+  confirmation.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a test beside
+  =crates/ah-tui/tests/link_confirmation_m9i.rs= that delivers =ViewerIntent::SwitchAccount=
+  as =ah open= does and asserts the dialog names the link as its origin, ignores Confirm for
+  499 ms, cancels at 60 s, and that a second delivery while it is open is refused. It fails
+  today because the plain account picker opens with none of these. Control: the same
+  harness delivering =ViewerIntent::AskFirst= opens the =link_gate= confirmation, which
+  the existing tests show meets them.

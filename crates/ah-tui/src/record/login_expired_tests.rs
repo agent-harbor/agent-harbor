@@ -128,3 +128,40 @@ fn an_expired_login_parks_at_once_with_its_own_refinement() {
         vec![ah_rest_api_contract::AwaitingInputKind::TurnEnded]
     );
 }
+
+/// NI-AREQ3 in remote mode: a remote proxy's request batch, as the device
+/// relay forwards it (`specs/LLM-Traffic-Sources.md`), carries the refusals
+/// the proxy passed on in its records marked `login_rejected`; the others,
+/// and any other event, carry none.
+#[test]
+fn a_remote_proxy_batch_carries_its_login_refusals() {
+    use ah_rest_api_contract::llm_traffic_sources::{
+        ProxyRequestRecord, ProxyRequestsBatch, TrafficSourceEvent,
+    };
+    let record = |seq: u64, status: u16, login_rejected: bool| ProxyRequestRecord {
+        seq,
+        at: format!("2026-12-08T17:44:1{seq}.000Z"),
+        status,
+        login_rejected,
+        ..ProxyRequestRecord::default()
+    };
+    let batch = TrafficSourceEvent::ProxyRequests(ProxyRequestsBatch {
+        capture_session_id: "cs-1".to_string(),
+        records: vec![
+            record(1, 200, false),
+            record(2, 401, true),
+            record(3, 401, false),
+        ],
+        is_final: false,
+    })
+    .to_event(Some("s-1"), 7);
+    assert_eq!(login_rejections_of(&batch), vec![1_796_751_852_000]);
+    assert!(
+        login_rejections_of(&SessionEvent::session_activity_observation(
+            ah_agent_activity::STATE_EVENT,
+            r#"{"at_ms":5000}"#,
+            5_000
+        ))
+        .is_empty()
+    );
+}

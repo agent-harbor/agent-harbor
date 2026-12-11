@@ -1,0 +1,51 @@
+#+TITLE: The Account-Limits-Dashboard "Current state" section still describes surfaces and readers that AL2, AL9, AL34 and AL43 replaced
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Account-Limits-Dashboard.md
+  :kind: stale
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Account-Limits-Dashboard.md vs llm-api-proxy, ah-cli, ah-tui
+  :END:
+
+* Observed
+  specs/Account-Limits-Dashboard.md § Current state, line 475@0abed1535a: "What exists today, verified on `agents` @
+  `c7326da697`:". The section was partly updated in place ("AL9 fixed this", "AL12b removed it", "AL7 replaced it"),
+  so it reads as current, but several statements are now false:
+  - line 531-535: header parsing "only on faults ... Its only caller is the proxy's error path ... When a 429 has no
+    reset time, it falls back to `cached_rate_limits`, which reads `accounts.toml`." — the proxy records limit headers
+    on every response (AL2, ~crates/llm-api-proxy/src/account_limits.rs~), and ~cached_rate_limits~
+    (crates/llm-api-proxy/src/proxy.rs:4101@0abed1535a) reads the store through
+    ~AccountLimitWindows::exhausted_window~ (crates/llm-api-proxy/src/account_limits.rs:1269@0abed1535a, ~LimitSnapshotSource~).
+  - line 537-540: "`score_account` ... feeds the same `RateLimitInfo` to `weekly_pressure_score` ..." — AL9 reads
+    per-window values through ~LimitSnapshotSource~ (crates/ah-credentials/src/account_limits/snapshot.rs; tests
+    ~test_al9_rewritten_fixtures_keep_their_scores~, crates/ah-credentials/src/selection.rs:2825@0abed1535a).
+  - line 568: "No CLI command lists usage for all accounts." — ~ah account-limits~ (crates/ah-cli/src/lib.rs:574@0abed1535a,
+    ~Commands::AccountLimits~) and ~ah credentials status~ (AL4) do.
+  - line 569: "The TUI shows only per-session context-token usage." — the TUI has the limits page
+    (~pub mod account_limits~, crates/ah-tui/src/lib.rs:9@0abed1535a; AL43).
+  - line 557-558: "`GET /api/v1/credentials` ... carries no usage fields" — AL7 added ~limits_summary~ (the sentence's
+    tail notes only the provider replacement).
+
+* Expected
+  Either a dated snapshot that says so ("as of c7326da697, before AL1; see Implementation Status for what changed"),
+  with no in-place updates, or a section that is current. As written, an implementer reading "today" is told the proxy
+  ignores successful responses' headers and that no CLI/TUI surface exists.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read the spec lines cited, and the code locations cited.
+
+  Re-checked at f358c1fb7f: still present. At the tip ~cached_rate_limits~ is crates/llm-api-proxy/src/proxy.rs:4333 (still reads the store via ~exhausted_window~); spec lines unchanged.
+
+* Suggested direction
+  Retitle it "State before this initiative (c7326da697)" and drop the in-place "AL9 fixed this"-style amendments
+  (they belong in Implementation Status), or rewrite the stale bullets.
+
+* Related
+  specs/Account-Limits-Dashboard.md § Implementation Status (its AL9 row is claimed separately in this audit as stale:
+  issues/2026-12-10-account-limits-dashboard-status-table-lists-the-implemented-al9-as-planned.org).
+
+* Confirmation
+  Not yet confirmed. Documentation defect; confirm by reading the cited lines against the cited code. No test applies.

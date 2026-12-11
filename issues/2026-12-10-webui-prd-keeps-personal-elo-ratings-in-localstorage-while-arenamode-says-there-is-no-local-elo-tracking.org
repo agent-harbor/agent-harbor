@@ -1,0 +1,46 @@
+#+TITLE: WebUI-PRD keeps personal ELO ratings in localStorage, while ArenaMode says there is no local ELO tracking and only the platform keeps ratings
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/WebUI-PRD.md, specs/ArenaMode.md
+  :kind: contradiction
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/ArenaMode.md vs specs/WebUI-PRD.md
+  :END:
+
+* Observed
+  - specs/ArenaMode.md@0abed1535a § ELO Rating System, line 82: "*Storage*: All ELO ratings are tracked server-side by
+    the platform. Full AHR sessions are submitted for fraud analysis before scoring." § API Endpoints, lines 157-160:
+    "All arena and leaderboard APIs are *platform-only*. There is no local ELO tracking — full AHR ... sessions are
+    submitted to the platform server for analysis (including fraud detection), and only the platform server tracks ELO
+    ratings and maintains leaderboards."
+  - specs/WebUI-PRD.md@0abed1535a § ELO Rating System, line 4576: "*Storage*: localStorage for personal ratings;
+    server-side aggregation for platform-wide leaderboards".
+
+  Both are the normative sources that specs/Design-System/WebUI/arena-leaderboard.md cites for the same feature. The
+  code follows neither yet: nothing in webui/app/src/pages/arena, webui/app/src/pages/leaderboard,
+  webui/shared/src/viewmodel/arena-vm.ts or leaderboard-vm.ts uses localStorage (`rg -n -i localStorage` finds
+  nothing), and the live arena services return placeholder reveals.
+
+* Expected
+  One storage rule. ArenaMode.md's platform-only rule has a stated reason: fraud analysis before scoring, so ratings a
+  client computes are not trusted. With that rule, WebUI-PRD's "localStorage for personal ratings" either goes, or is
+  redefined as a cache of platform data that is never a source of ratings.
+
+* Evidence
+  Inferred from reading both specs at 0abed1535a; nothing was run. Searched `rg -n -i localStorage` in the arena and
+  leaderboard page and viewmodel files named above. Both spec texts are the same at the GitHub tip f358c1fb7f.
+
+* Suggested direction
+  Change WebUI-PRD.md line 4576 to ArenaMode's rule. ArenaMode.md is the more specific spec and states why.
+
+* Related
+  - milestones/2026-11-30-WebUI-Brief-Gaps.milestones.org (arena battle states; nothing on rating storage).
+  - 2026-12-10-arenamode-and-webui-prd-route-the-arena-and-leaderboards-to-pages-the-webui-does-not-serve.org.
+
+* Confirmation
+  Not yet confirmed. This is a spec-only contradiction. Once one rule is chosen, a WebUI unit test can assert that
+  voting (`createArenaPageVM` → `vote`) writes nothing to localStorage under the platform-only rule (spy on
+  `Storage.prototype.setItem`). Exact; any platform.

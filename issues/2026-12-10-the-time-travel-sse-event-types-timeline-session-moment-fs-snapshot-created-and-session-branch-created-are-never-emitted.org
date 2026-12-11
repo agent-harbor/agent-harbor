@@ -1,0 +1,55 @@
+#+TITLE: The time-travel SSE event types timeline.sessionMoment, timeline.fsSnapshot.created and timeline.sessionBranch.created are never emitted
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Time-Travel.md, crates/ah-rest-api-contract/src/types.rs, crates/ah-rest-server/src
+  :kind: divergence
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Time-Travel.md vs ah-rest-server events
+  :END:
+
+* Observed
+  - =specs/Agent-Time-Travel.md= § "REST API Extensions", lines 219-220@0abed1535a: "SSE additions on
+    =/sessions/{id}/events= — New event types: =timeline.sessionMoment=, =timeline.fsSnapshot.created=,
+    =timeline.sessionBranch.created=." § "Observability", line 138: "Emit timeline events:
+    =timeline.sessionBranch.created= with the method and any checkpoint IDs." § "Restarting the agent
+    ... Checkpoint restore" reads checkpoint ids from "=timeline.sessionMoment= with
+    =agentCheckpointId=".
+  - Code: =rg -n 'timeline\.sessionMoment|timeline\.fsSnapshot\.created|timeline\.sessionBranch\.created'
+    crates --type rust= finds nothing; the =SessionEvent= union in
+    =crates/ah-rest-api-contract/src/types.rs= has no moment, snapshot-created or branch-created
+    variant (=rg -n '^\s+(Snapshot\w*|Moment\w*|\w*Branch\w*)\('= matches only
+    =SessionPullRequestBaseBranch=). Moments and snapshots are served only by polling
+    =GET /sessions/:id/timeline= and =GET /sessions/:id/fs-snapshots=
+    (=crates/ah-rest-server/src/server.rs= lines 2605-2613@0abed1535a; =SessionTimelineResponse= at
+    types.rs line 17780). The branch's replay restore is recorded as an =Orchestration= event of kind
+    =context_reconstruction= (=crates/ah-rest-server/src/resume_machinery.rs= line 229), not as
+    =timeline.sessionBranch.created=. specs/REST-Service/API.md defines none of the three.
+
+* Expected
+  Either the three event types on the session's SSE stream (so a player learns of new moments,
+  snapshots and branches without polling), or a spec that drops them and points at the timeline
+  endpoint and the =context_reconstruction= event.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read: Agent-Time-Travel § REST API
+  Extensions and § Observability; the =SessionEvent= enum; =server.rs= routes;
+  =resume_machinery.rs=. No milestone plans them (=rg -n 'sessionMoment|fsSnapshot\.created'
+  milestones= finds only MVP.status.md and devcontainer notes about moments, not these events).
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Probably fix the spec (the WebUI's time-travel e2e, =webui/e2e-tests/tests/complete-rest-m12-time-travel-and-branch.spec.ts=,
+  works from the timeline endpoint), unless live players need push notification.
+
+* Related
+  specs/REST-Service/API.md (session events); milestones/MVP.status.md (SessionMoments).
+
+* Confirmation
+  Not yet confirmed. Test idea (=crates/ah-rest-server/tests=): subscribe to
+  =/api/v1/sessions/{id}/events=, call =POST /api/v1/sessions/{id}/fs-snapshots= and
+  =POST .../session-branch=; the spec expects a =timeline.fsSnapshot.created= and a
+  =timeline.sessionBranch.created= event within 5 s; today neither arrives. Exact event-type match;
+  Linux with an AgentHarborFS/ZFS provider.

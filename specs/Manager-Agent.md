@@ -1035,10 +1035,7 @@ turn is an inbox item"), like any session waiting for input. The conversation
 carries no `manager` consent block, so the Manager never drafts or answers in
 its own conversation. Starting a conversation is an ordinary action of the
 Manager, recorded in a journal entry, and needs no approval. It is announced in
-the [main conversation](#the-main-conversation) with a message that links it. _☐ Proposed
-2026-12-10 (operator ruling relayed by fm-mgr: "they show up in the sidebar …
-when one waits for the user's input, it appears in the inbox naturally"),
-approval pending._
+the [main conversation](#the-main-conversation) with a message that links it. _Approved 2026-12-11 by ZK (FM27 Manager conversations)._
 
 ### FM-AREQ46: Conversations can be settled, and settled ones sink and hide
 
@@ -2217,6 +2214,18 @@ rather than on the host's own Manager model. `ah manager tui --print-seed` shows
 it (`model`). With `manager.model` unset, no process names a model and each runs
 the agent's default.
 
+**When the model is refused.** Claude Code substitutes an allowed model when the one it was
+given is refused. It checks the model alone, whether `--model` or its settings named it, and
+the conversation does not say so. The Manager keeps that behaviour by default. With
+`manager.model-fallback = false` in the workspace, the launcher adds
+`CLAUDE_CODE_NO_MODEL_FALLBACK=1` to the environment S and every fork share (the launch
+configuration's `env`), so S, the operator's fork and every event fork fail the turn rather
+than change model. `ah manager tui --print-seed` shows the setting (`modelFallback`). The
+daemon's own Manager sessions follow the host's value of the same key
+([Configuration.md → `[manager]` Section](Configuration.md#manager-section)).
+
+_Approved 2026-12-10 by ZK (manager.model-fallback), relayed by fm-mgr._
+
 <a id="the-seeded-launch-sandbox"></a>
 
 **The sandbox** (operator ruling, 2026-12-04: "The default in agent harbor should
@@ -3044,8 +3053,7 @@ and the WebUI and TUI list the active conversations at the top of the left tree
 
 <a id="a-conversation-is-a-session"></a>
 
-**A conversation is a session.** _☐ Proposed 2026-12-10 (operator ruling relayed
-by fm-mgr, adopting the Manager ACP facade direction), approval pending._
+**A conversation is a session.** _Approved 2026-12-11 by ZK (FM27 Manager conversations)._
 
 - **Identity.** Each conversation has a session id (`sessionId` on its summary).
   Every surface shows it as one session with one event stream: the session list,
@@ -3067,18 +3075,13 @@ by fm-mgr, adopting the Manager ACP facade direction), approval pending._
 
 - **The client does not choose.** Mechanically, the turn router below forks on
   incoming messages. The client never chooses a fork and never sees the choice,
-  except as lineage in the stream (the operator, 2026-12-10: "even though the
-  manager appears as a regular conversation, the underlying mechanism still
-  perform fork on incoming messages. It automatically decides when to start a
-  new session").
+  except as lineage in the stream.
 - **Resuming.** A frame's id resumes the stream after it. A reconnect gets every
   frame not yet delivered, and none twice.
 
 <a id="the-main-conversation"></a>
 
-**The main conversation.** _☐ Proposed 2026-12-10 (operator, relayed by fm-mgr: "There is one
-main conversation though. It's the one being hit when I talk to the manager over any external
-communication channel and the one sitting at top of the sidebar"), approval pending._
+**The main conversation.** _Approved 2026-12-11 by ZK (FM27 Manager conversations)._
 
 - **One per Manager.** Each Manager has exactly one main conversation. It is made with the
   Manager, titled with the Manager's name, and pinned at the top of the sidebar, above the
@@ -3097,20 +3100,17 @@ communication channel and the one sitting at top of the sidebar"), approval pend
 - **The operator's own conversations are separate.** A conversation the operator starts, from the
   WebUI, the TUI, an ACP client's `session/new`, or a message the conversation router sends to the
   Manager ([External-Conversation-Routing.md → CKR-AREQ1](External-Conversation-Routing.md#ckr-areq1-one-routing-call-sends-a-new-conversation-to-the-manager-or-to-web-chat)),
-  is a separate conversation (the operator:
-  "And I can still start a new conversation myself. This is expressed as a separate ACP
-  conversation").
+  is a separate conversation.
 - **Routing still applies.** The main conversation's turns go through the turn router like any
   conversation's.
 
 <a id="the-conversation-model-is-a-context-management-strategy"></a>
 
-**The conversation model is a context-management strategy, not the Manager.** _☐ Proposed
-2026-12-10, approval pending._
+**The conversation model is a context-management strategy, not the Manager.** _Approved 2026-12-11 by ZK (FM27 Manager conversations)._
 
 - **What the strategy is.** The way the Manager is operated is a context-management strategy that
-  any agent session can be operated by, not a role (operator's ruling of 2026-11-27;
-  [Voice-Apps.md → Operating modes](Voice-Apps.md#operating-modes), `journal`;
+  any agent session can be operated by, not a role
+  ([Voice-Apps.md → Operating modes](Voice-Apps.md#operating-modes), `journal`;
   [Persistent-Agents.md → Two Ways to Hold Context](Persistent-Agents.md#two-ways-to-hold-context),
   "Three-Group Rolling"). It is made of:
   - a seed with a journal;
@@ -3120,10 +3120,7 @@ communication channel and the one sitting at top of the sidebar"), approval pend
   conversation and the ACP facade
   ([ACP.md → Journal-mode agents as ACP sessions](ACP.md#the-managers-conversations-as-acp-sessions))
   belong to that strategy. Every agent operated in `journal` mode has them, each with its own main
-  conversation and its own channel bindings. The operator: "the underlying journal-based, fork to
-  answer, sticky conversation model is just a context management strategy that is now
-  expressible as an ACP agent and bindable to external communication sources. I can define
-  additional managers/voice apps using the same strategy".
+  conversation and its own channel bindings.
 - **What stays Manager-only.** The Manager is one configuration of the strategy. Only the Manager
   has:
   - the Manager claim and token (FM-AREQ52);
@@ -3134,7 +3131,7 @@ communication channel and the one sitting at top of the sidebar"), approval pend
 
 <a id="the-turn-router"></a>
 
-**The turn router.** _☐ Proposed 2026-12-10, approval pending._ One function of
+**The turn router.** _Approved 2026-12-11 by ZK (FM27 Manager conversations)._ One function of
 the server decides where every operator turn goes. Every entry point calls it:
 the REST turn route, the ACP facade and the TUI.
 
@@ -4273,6 +4270,12 @@ was given, and so it does not schedule evaluations.
     scheduled; the server logs why. The proposed `[fleet_manager] agent` and
     `model` keys are these two keys: the fleet manager is the Manager session
     the scheduler uses when one runs.
+  - `manager.model-fallback` (`AH_MANAGER_MODEL_FALLBACK`): whether Claude Code may
+    substitute another model when a Manager session's model is refused. Default `true`.
+    `false` holds every Manager session, seeded or not, to its model: each process runs with
+    `CLAUDE_CODE_NO_MODEL_FALLBACK=1`, and a refused model fails the turn
+    ([Configuration.md → `[manager]` Section](Configuration.md#manager-section)).
+    _Approved 2026-12-10 by ZK (manager.model-fallback), relayed by fm-mgr._
   - **`manager.agent` names an agent that is not installed** (operator
     decision, 2026-11-12). It is the case above: there is no Manager and
     nothing is scheduled. The server neither refuses to start nor falls back
