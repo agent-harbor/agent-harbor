@@ -60,6 +60,38 @@
     attached to each child as the vacuity guard: its identity must appear in
     every report.
 
+* Accepted residual: the moment the secrets FIFO has a name
+
+  =cloexec::fifo_pipe= gives the FIFO a name in a fresh, random, owner-only
+  directory, opens both ends and unlinks it at once. Until then, a process of
+  the same user that guesses the directory could open it. The manager accepted
+  this as a documented residual on 2026-12-11. It is the same exposure as the
+  crate's existing socket handover on macOS (=launch_secrets::serve_once=).
+
+* Not run: the macOS concurrent-spawn test
+
+  The manager wants it run before landing. It is not yet written, because it
+  could not be run in the session that fixed the secrets pipe. Design:
+
+  - Enable =launch_secrets::tests::a_child_another_thread_spawns_never_holds_the_secrets_pipe=
+    and =test_inheritance= on =target_os = "macos"=, with a macOS
+    =spawn_children=.
+  - Each child is =/bin/sh -c 'exec /usr/bin/stat -L -f %i /dev/fd/*'=, so it
+    reports its own descriptors after its =exec=.
+  - Its standard output is an unnamed temporary file, not a pipe: XNU reuses
+    freed pipe structures, and an anonymous pipe's inode is a hash of its
+    structure, so the child's own stdout pipe could match a pipe the makers
+    freed.
+  - Its standard input is one FIFO from =cloexec::fifo_pipe=. That is the
+    vacuity guard: its inode must appear in every report.
+  - Compare inodes only: =fstat= gives a FIFO's APFS object id, and gives an
+    anonymous pipe the hash of that end's structure, as =stat= of
+    =/dev/fd/N= does.
+  - Expected: green as is; red when the fallback =secret_pipe= returns
+    =pipe(0)=.
+  - Command, on a macOS host:
+    =just test-rust-package-focused ah-proc-contain a_child_another_thread_spawns_never_holds_the_secrets_pipe=
+
 * Related
 
   - #666; =issues/2026-12-11-ah-agent-start-reads-the-launch-prompt-token-around-the-server-secrets-snapshot.org=
