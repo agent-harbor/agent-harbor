@@ -463,8 +463,12 @@ impl AhBrowserRunner {
         }
     }
 
-    /// `script` through `ah browser run-script --profile` alone, in the
-    /// instance that command starts and ends for itself.
+    /// `script` through `ah browser run-script --profile` alone. On a host
+    /// that predates durable instances that command leaves the instance it
+    /// started running, holding the profile (m1-mini, 2026-12-11), so the
+    /// instance the envelope names is killed afterwards when this run created
+    /// it (`instance_created`); one it reused belongs to someone else and is
+    /// left alone.
     async fn run_script_one_step(
         &self,
         profile: &str,
@@ -489,6 +493,9 @@ impl AhBrowserRunner {
         if output.status.code() == Some(EXIT_PROFILE_HELD) {
             return Err(BrowserRunError::ProfileLocked);
         }
+        if let Some(id) = created_instance(&output.stdout) {
+            self.kill_instance(&id).await;
+        }
         payload_of_envelope(&output.stdout)
     }
 }
@@ -496,6 +503,20 @@ impl AhBrowserRunner {
 /// The script's result from `ah browser run-script --json`'s envelope, or
 /// the fixed code of its error. The envelope's messages and events (which
 /// can quote the page) are never read.
+/// The instance a `run-script` envelope says that run created
+/// (`instance_created: true`, `instance_id`), when its id is one plain name.
+fn created_instance(stdout: &[u8]) -> Option<String> {
+    let envelope: Value = serde_json::from_slice(stdout).ok()?;
+    if envelope.get("instance_created").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let id = envelope.get("instance_id").and_then(Value::as_str)?;
+    (!id.is_empty()
+        && id.len() <= 64
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    .then(|| id.to_owned())
+}
+
 fn payload_of_envelope(stdout: &[u8]) -> Result<Value, BrowserRunError> {
     let envelope: Value =
         serde_json::from_slice(stdout).map_err(|_| BrowserRunError::Failed("envelope"))?;
@@ -869,10 +890,14 @@ mod tests {
         let ah = dir.join("ah");
         let envelope =
             r#"{"status":"ok","result":{"payload":{"outcome":"json","org":"o"}},"error":null}"#;
+        let created = if mode == "reused" { "false" } else { "true" };
+        let one_step = format!(
+            r#"{{"instance_id":"b-one","instance_created":{created},"status":"ok","result":{{"payload":{{"outcome":"json","org":"o"}}}},"error":null}}"#
+        );
         std::fs::write(
             &ah,
             format!(
-                "#!/bin/sh\necho \"$*\" >> '{calls}'\ncase \"$*\" in\n  *'instance new'*) echo '{{}}'; exit 0;;\n  *'instance kill'*) exit 0;;\n  *run-script*--instance*) cat >/dev/null; if [ '{mode}' = gone ]; then echo 'Browser instance not found' >&2; exit 69; fi; echo '{envelope}'; exit 0;;\n  *run-script*) cat >/dev/null; echo '{envelope}'; exit 0;;\nesac\nexit 2\n",
+                "#!/bin/sh\necho \"$*\" >> '{calls}'\ncase \"$*\" in\n  *'instance new'*) echo '{{}}'; exit 0;;\n  *'instance kill'*) exit 0;;\n  *run-script*--instance*) cat >/dev/null; if [ '{mode}' != kept ]; then echo 'Browser instance not found' >&2; exit 69; fi; echo '{envelope}'; exit 0;;\n  *run-script*) cat >/dev/null; echo '{one_step}'; exit 0;;\nesac\nexit 2\n",
                 calls = calls.display(),
             ),
         )
@@ -885,9 +910,11 @@ mod tests {
     /// instances does not keep the instance `instance new` reports, so
     /// `run-script --instance` exits 69 with nothing on stdout. The runner
     /// names that case, and the fallback reruns the script once in the
-    /// one-step form; a host that keeps the instance never reaches the
-    /// fallback. Falsifying mutation: without the fallback, `run_script`'s
-    /// answer (`instance_not_found`) is all a caller gets.
+    /// one-step form, then ends the instance that run created (not one it
+    /// reused); a host that keeps the instance never reaches the fallback.
+    /// Falsifying mutations: without the fallback, `run_script`'s answer
+    /// (`instance_not_found`) is all a caller gets; without the kill, the
+    /// one-step instance keeps holding the profile.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_page_script_falls_back_to_the_one_step_form_when_the_instance_is_gone() {
@@ -908,6 +935,27 @@ mod tests {
         let runs: Vec<&str> = log.lines().filter(|l| l.contains("run-script")).collect();
         assert_eq!(runs.len(), 2, "the script is rerun once: {log}");
         assert!(runs[0].contains("--instance") && !runs[1].contains("--instance"));
+        // m1-mini, 2026-12-11: the one-step run's instance stayed alive and
+        // held the profile, so every later run was refused as locked. The
+        // instance the one-step run created is killed after it.
+        assert!(
+            log.lines().any(|l| l.contains("instance kill b-one")),
+            "the one-step instance is ended: {log}"
+        );
+
+        // An instance the one-step run reused (someone else's) is left alone.
+        let reused = tempfile::tempdir().unwrap();
+        let (ah, calls) = fake_ah(reused.path(), "reused");
+        let runner = AhBrowserRunner::new(&ah).with_run_bound(Duration::from_secs(30));
+        let (result, form) =
+            runner.run_script_with_fallback("p", BrowserService::Claude, "return 1;").await;
+        assert_eq!(form, ScriptForm::OneStep);
+        assert!(result.is_ok());
+        let log = std::fs::read_to_string(&calls).unwrap();
+        assert!(
+            !log.lines().any(|l| l.contains("instance kill b-one")),
+            "{log}"
+        );
 
         // A host that keeps the instance: no fallback, one run.
         let kept = tempfile::tempdir().unwrap();
