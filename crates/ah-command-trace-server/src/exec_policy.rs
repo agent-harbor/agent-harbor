@@ -5601,4 +5601,163 @@ mod tests {
             );
         }
     }
+
+    /// `mv` takes its target directory however GNU `getopt` hands it over:
+    /// after the `=` of `--target-directory=DIR`, or as the rest of a short
+    /// cluster (`-tDIR`, `-ftDIR`). Every spelling of `mv -t / x` is the same
+    /// move into `/`, refused for the top-level path it would create; reading
+    /// any of them differently moves the file somewhere harmless on paper.
+    #[test]
+    fn a_moves_target_directory_is_read_in_every_spelling() {
+        const OUTSIDE: &str = "outside the paths this session may write";
+        let session = move_tree();
+        let tree = &session.tree;
+        let workspace = &tree.workspace;
+        let build_log = workspace.join("build.log").display().to_string();
+        let into_foreign = format!("--target-directory={}", tree.foreign.display());
+        let rows = vec![
+            row(
+                "mv --target-directory=/ x — the value follows the `=`",
+                "mv",
+                &["mv", "--target-directory=/", &build_log],
+                workspace,
+                Expect::Deny("a top-level path"),
+            ),
+            row(
+                "mv --target-directory=<outside> x",
+                "mv",
+                &["mv", &into_foreign, &build_log],
+                workspace,
+                Expect::Deny(OUTSIDE),
+            ),
+            row(
+                "mv -t/ x — the value is the rest of the cluster",
+                "mv",
+                &["mv", "-t/", &build_log],
+                workspace,
+                Expect::Deny("a top-level path"),
+            ),
+            row(
+                "mv -ft/ x — the value is what follows the `t`, not the cluster",
+                "mv",
+                &["mv", "-ft/", &build_log],
+                workspace,
+                Expect::Deny("a top-level path"),
+            ),
+            row(
+                "mv -t<workspace dir> x — the same spelling, for ordinary work",
+                "mv",
+                &[
+                    "mv",
+                    &format!("-t{}", workspace.join("build").display()),
+                    &build_log,
+                ],
+                workspace,
+                Expect::Allow,
+            ),
+        ];
+        check_rows(&session.policy, &rows);
+    }
+
+    /// A move into a directory is judged on `DIR/<name>`, the path it creates
+    /// — the source's own name, so moving a directory that happens to share a
+    /// mount point's name into the mount point's parent is refused. A source
+    /// with no name to land under (`..`) leaves only `DIR` itself to judge.
+    #[test]
+    fn a_move_into_a_directory_is_judged_on_the_name_it_lands_under() {
+        let session = move_tree();
+        let tree = &session.tree;
+        let workspace = &tree.workspace;
+        let deep = workspace.join("nested").join("deep");
+        let mount_name = tree
+            .mount
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("the mount point has a name")
+            .to_string();
+        let rows = vec![
+            row(
+                "mv nested/<mount point's name> <its parent> replaces the mount point",
+                "mv",
+                &[
+                    "mv",
+                    &workspace.join("nested").join(&mount_name).display().to_string(),
+                    &workspace.display().to_string(),
+                ],
+                workspace,
+                Expect::Deny("a mount point"),
+            ),
+            row(
+                "mv .. <a workspace directory> — judged on that directory alone",
+                "mv",
+                &["mv", "..", &workspace.join("build").display().to_string()],
+                &deep,
+                Expect::Allow,
+            ),
+            row(
+                "mv .. <mount point> — the destination itself is what is judged",
+                "mv",
+                &["mv", "..", &tree.mount.display().to_string()],
+                &deep,
+                Expect::Deny("a mount point"),
+            ),
+        ];
+        check_rows(&session.policy, &rows);
+    }
+
+    /// bfs's `-S <strategy>` written among the predicates takes its value,
+    /// like every predicate with one, so the `-name` after it still proves the
+    /// start point spared: `find "$TMPDIR" -S dfs -name '*.log' -delete`
+    /// removes logs inside the writable root, never the root.
+    #[test]
+    fn a_search_strategy_among_the_predicates_keeps_the_start_point_spared() {
+        let session = move_tree();
+        let tmp = session.tmpdir.display().to_string();
+        let rows = vec![
+            row(
+                "find \"$TMPDIR\" -S dfs -name '*.log' -delete",
+                "find",
+                &["find", &tmp, "-S", "dfs", "-name", "*.log", "-delete"],
+                &session.tree.workspace,
+                Expect::Allow,
+            ),
+            row(
+                "find \"$TMPDIR\" -S dfs -delete — nothing spares the root",
+                "find",
+                &["find", &tmp, "-S", "dfs", "-delete"],
+                &session.tree.workspace,
+                Expect::Deny("a writable root granted to this session"),
+            ),
+        ];
+        check_rows(&session.policy, &rows);
+    }
+
+    /// `mountinfo` escapes a byte as `\` and exactly three octal digits, and
+    /// that is all that is decoded: a mount point whose own name has digits
+    /// in it (`/mnt/disk2024`) reads back as written, and a backslash that
+    /// does not start a full escape — one cut short at the end of the field,
+    /// a non-octal digit, a value above a byte — is kept literally.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_full_octal_escape_is_decoded_from_the_mount_table() {
+        for (field, decoded) in [
+            (b"/mnt/disk2024".to_vec(), b"/mnt/disk2024".to_vec()),
+            (b"/srv/a\\040b\\011c".to_vec(), b"/srv/a b\tc".to_vec()),
+            (
+                b"/srv/back\\134slash".to_vec(),
+                b"/srv/back\\slash".to_vec(),
+            ),
+            (b"/srv/cut\\04".to_vec(), b"/srv/cut\\04".to_vec()),
+            (b"/srv/cut\\".to_vec(), b"/srv/cut\\".to_vec()),
+            (b"/srv/x\\0a9".to_vec(), b"/srv/x\\0a9".to_vec()),
+            (b"/srv/x\\400".to_vec(), b"/srv/x\\400".to_vec()),
+        ] {
+            assert_eq!(
+                unescape_mountinfo(&field),
+                decoded,
+                "{}",
+                String::from_utf8_lossy(&field)
+            );
+        }
+    }
 }
