@@ -14,35 +14,35 @@ in `issues/` or planned in a milestone was not filed again; the table names wher
 
 ## Sections audited (19 of 19)
 
-| Spec                                            | Lines | Result                                                                 |
-| ----------------------------------------------- | ----- | ---------------------------------------------------------------------- |
-| Remote-LLM-Proxy.md                             | 1272  | 1 new (CONTRADICTS); rest OK or already recorded                       |
-| Remote-LLM-Proxy-Launch.md                      | 1557  | 0 new; gaps already recorded or planned (RLPG-M2)                      |
-| Remote-LLM-Proxy-Trust.md                       | 1965  | 3 new (1 DIFFERS, 2 CONTRADICTS)                                       |
-| Remote-LLM-Proxy-Usage-Metrics.md               | 294   | 1 new (CONTRADICTS, stale status)                                      |
-| Remote-LLM-Proxy-Cursor.md                      | 298   | 1 new (DIFFERS)                                                        |
-| Remote-LLM-Proxy-Account-Selection.md           | 1509  | 1 new (CONTRADICTS, status markers); code gaps planned (ABG-M1)        |
-| Remote-LLM-Proxy-Coverage.md                    | 1094  | OK (all evidence symbols except one renamed one exist)                 |
-| Remote-LLM-Proxy-Held-Logins.md                 | 660   | OK; one error code missing from its failure table (not filed)          |
-| Remote-LLM-Proxy-Held-Login-Custody.md          | 914   | 2 new (1 CONTRADICTS, 1 DIFFERS); handover ids planned (RLPG-M5)       |
-| Remote-LLM-Proxy-Google-Logins.md               | 648   | 0 new; replay after 401 already recorded                               |
-| Remote-LLM-Proxy-Placeholder-Logins.md          | 569   | OK                                                                     |
-| Remote-LLM-Proxy-Goose-Qwen-Copilot.md          | 419   | 0 new; gaps planned (RLPG-M1, M4)                                      |
-| Repository-State-Fetcher.md                     | 1574  | 2 new (UNSPECIFIED; one is a security record held until its fix lands) |
-| Repository-Layout.md                            | 656   | 0 new; crate inventory already recorded                                |
-| ReproOS-Integration.md                          | 100   | OK                                                                     |
-| Remote-Mode.md                                  | 426   | 1 new (CONTRADICTS); federation gaps planned (FRD M4-M6, RLPG-M3)      |
-| Remote-Test-Execution.md                        | 328   | 0 new; spec is proposed, nothing implemented (FES milestones)          |
-| Restricted-Sessions-and-Credential-Isolation.md | 364   | 0 new; draft spec, planned (RSCI M1-M6)                                |
-| RunningAgent.md                                 | 315   | 1 new (CONTRADICTS)                                                    |
+| Spec                                            | Lines | Result                                                            |
+| ----------------------------------------------- | ----- | ----------------------------------------------------------------- |
+| Remote-LLM-Proxy.md                             | 1272  | 1 new (CONTRADICTS); rest OK or already recorded                  |
+| Remote-LLM-Proxy-Launch.md                      | 1557  | 0 new; gaps already recorded or planned (RLPG-M2)                 |
+| Remote-LLM-Proxy-Trust.md                       | 1965  | 3 new (1 DIFFERS, 2 CONTRADICTS)                                  |
+| Remote-LLM-Proxy-Usage-Metrics.md               | 294   | 1 new (CONTRADICTS, stale status)                                 |
+| Remote-LLM-Proxy-Cursor.md                      | 298   | 1 new (DIFFERS)                                                   |
+| Remote-LLM-Proxy-Account-Selection.md           | 1509  | 1 new (CONTRADICTS, status markers); code gaps planned (ABG-M1)   |
+| Remote-LLM-Proxy-Coverage.md                    | 1094  | OK (all evidence symbols except one renamed one exist)            |
+| Remote-LLM-Proxy-Held-Logins.md                 | 660   | OK; one error code missing from its failure table (not filed)     |
+| Remote-LLM-Proxy-Held-Login-Custody.md          | 914   | 2 new (1 CONTRADICTS, 1 DIFFERS); handover ids planned (RLPG-M5)  |
+| Remote-LLM-Proxy-Google-Logins.md               | 648   | 0 new; replay after 401 already recorded                          |
+| Remote-LLM-Proxy-Placeholder-Logins.md          | 569   | OK                                                                |
+| Remote-LLM-Proxy-Goose-Qwen-Copilot.md          | 419   | 0 new; gaps planned (RLPG-M1, M4)                                 |
+| Repository-State-Fetcher.md                     | 1574  | 2 new (UNSPECIFIED; one is tracked as #472)                       |
+| Repository-Layout.md                            | 656   | 0 new; crate inventory already recorded                           |
+| ReproOS-Integration.md                          | 100   | OK                                                                |
+| Remote-Mode.md                                  | 426   | 1 new (CONTRADICTS); federation gaps planned (FRD M4-M6, RLPG-M3) |
+| Remote-Test-Execution.md                        | 328   | 0 new; spec is proposed, nothing implemented (FES milestones)     |
+| Restricted-Sessions-and-Credential-Isolation.md | 364   | 0 new; draft spec, planned (RSCI M1-M6)                           |
+| RunningAgent.md                                 | 315   | 1 new (CONTRADICTS)                                               |
 
 ## Findings filed (13)
 
 | #   | Spec §                                                                 | Class       | Severity | Issue                                                                                                                               |
 | --- | ---------------------------------------------------------------------- | ----------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| 1   | —                                                                      | —           | —        | a security record held until its fix lands                                                                                          |
+| 1   | —                                                                      | —           | —        | tracked as #472                                                                                                                     |
 | 2   | Repository-State-Fetcher § Daemon-owned mirrors (gc)                   | UNSPECIFIED | medium   | `issues/2026-12-10-a-daemon-owned-mirrors-gc-is-killed-with-sigkill-at-the-probe-timeout-so-a-large-mirror-is-never-maintained.org` |
-| 3   | —                                                                      | —           | —        | a security record held until its fix lands                                                                                          |
+| 3   | —                                                                      | —           | —        | issues/2026-12-10-serve-remotes-second-ca-signs-a-host-no-device-relay-forwards-and-no-device-trusts.org                            |
 | 4   | RunningAgent § Status, § hybrid ACP item 3                             | CONTRADICTS | medium   | `issues/2026-12-10-runningagent-md-says-implemented-while-model-and-keystroke-inputs-are-only-logged-and-answered-accepted.org`     |
 | 5   | Cursor § Login accounts (Q46)                                          | DIFFERS     | low      | `issues/2026-12-10-a-cursor-logins-expiry-is-checked-only-when-a-connection-opens.org`                                              |
 | 6   | Custody § Sync (`held_accounts` state)                                 | DIFFERS     | low      | `issues/2026-12-10-held-accounts-never-report-the-specified-refreshing-state.org`                                                   |
