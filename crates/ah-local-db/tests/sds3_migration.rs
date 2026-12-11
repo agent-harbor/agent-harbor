@@ -1155,6 +1155,9 @@ async fn left_by_an_older_build(
     originals
 }
 
+/// The key [`encrypt_database`] converts `daemon.sqlite` under.
+const CONVERSION_KEY: [u8; 32] = [0x6b; 32];
+
 /// Run `ah server encrypt-database`'s conversion of `daemon` with a valid key
 /// escrow and a new backup path, both in `outside` (a directory outside the
 /// database's). Returns the refusal's message, if any.
@@ -1165,7 +1168,7 @@ async fn encrypt_database(
     use ah_local_db::daemon_db_conversion::{
         ConversionProgress, ConversionRequest, KeyEscrow, convert_database,
     };
-    let key_bytes = [0x6b; 32];
+    let key_bytes = CONVERSION_KEY;
     let escrow = outside.join("daemon-db.key.escrow");
     std::fs::write(&escrow, key_bytes).expect("write the escrow");
     let backup = outside.join("daemon.sqlite.pre-encrypt");
@@ -1935,6 +1938,90 @@ async fn a_record_an_older_builds_copy_missed_is_copied_from_its_backup() {
         );
         assert!(ah_local_db::history::migration_recorded_beside(&daemon));
     }
+}
+
+/// #71, a host where the older build also converted `daemon.sqlite` to
+/// encryption at rest (`ah server encrypt-database`, which then kept the
+/// pre-migration backup): the database is keyed, the backup is the plaintext
+/// copy from before, and the legacy tables were dropped, so a record the
+/// older build's copy missed exists only in that plaintext backup. The new
+/// build's first start reads the backup as plaintext beside the keyed
+/// database, writes the record back into the keyed database, copies it,
+/// verifies the copy and removes the backup; the database stays keyed.
+#[tokio::test]
+async fn on_a_converted_host_a_record_only_the_plaintext_backup_holds_is_copied_before_it_goes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outside = tempfile::tempdir().expect("a directory outside the database's");
+    let aside = tempfile::tempdir().expect("where the backup waits during the conversion");
+    let daemon = dir.path().join("daemon.sqlite");
+    let originals = left_by_an_older_build(&daemon, 1, true).await;
+    // The older build's conversion neither checked the copy nor removed the
+    // backup. This build's refuses that state, so it runs with the backup set
+    // aside under a verified marker, and both are then put back as the older
+    // build left them.
+    let backup_files = leftover_backup_files(&daemon);
+    let set_aside = |file: &std::path::Path| aside.path().join(file.file_name().expect("a name"));
+    for file in &backup_files {
+        std::fs::rename(file, set_aside(file)).expect("set the backup aside");
+    }
+    std::fs::write(marker_beside(&daemon), b"sds3 copy verified\n")
+        .expect("a marker the conversion accepts");
+    encrypt_database(&daemon, outside.path())
+        .await
+        .expect("the older build's conversion");
+    for file in &backup_files {
+        std::fs::rename(set_aside(file), file).expect("put the backup back");
+    }
+    std::fs::write(marker_beside(&daemon), b"sds3 copy complete\n")
+        .expect("the older build's marker");
+    assert!(
+        !ah_local_db::sqlite_file_is_plaintext(&daemon).expect("header"),
+        "daemon.sqlite is keyed"
+    );
+    assert!(
+        ah_local_db::sqlite_file_is_plaintext(&backup_path_for(&daemon)).expect("header"),
+        "its backup is the plaintext copy from before the conversion"
+    );
+
+    let db = Database::open_sqlite_path_keyed(
+        &daemon,
+        &PoolConfig::default(),
+        SymmetricKey::from_bytes(CONVERSION_KEY),
+    )
+    .await
+    .expect("open the keyed daemon.sqlite");
+    let sync = EncryptedChatHistoryStore::open_with_master_key(
+        db.pool().clone(),
+        SymmetricKey::from_bytes(MASTER_KEY),
+    )
+    .await
+    .expect("open chat store");
+    drop(
+        ah_local_db::history::open_history_backend(sync)
+            .await
+            .expect("open the history"),
+    );
+    db.close().await;
+
+    assert_eq!(
+        open_history_beside(&daemon).await.conversation_count().await.expect("count"),
+        originals.len() as u64,
+        "the conversation only the plaintext backup held is copied"
+    );
+    assert_eq!(
+        std::fs::read_to_string(marker_beside(&daemon)).expect("a marker"),
+        "sds3 copy verified\n",
+        "the copy holds every record of the backup, and is verified"
+    );
+    assert!(
+        leftover_backup_files(&daemon).is_empty(),
+        "the plaintext backup is removed: {:?}",
+        leftover_backup_files(&daemon)
+    );
+    assert!(
+        !ah_local_db::sqlite_file_is_plaintext(&daemon).expect("header"),
+        "daemon.sqlite stays keyed"
+    );
 }
 
 /// #71, FIX A of the lander's assessment: when the check of an older build's
