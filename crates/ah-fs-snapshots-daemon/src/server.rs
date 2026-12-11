@@ -2236,7 +2236,7 @@ impl DaemonState {
                     return Response::error(msg);
                 }
                 let _guard = self.zfs_mutations.lock().await;
-                handle_zfs_snapshot_owned(source_str, snapshot_str, identity).await
+                handle_zfs_snapshot_owned(source_str, snapshot_str, identity, peer_cred).await
             }
             Request::CreateZfsOwned((dataset, identity)) => {
                 let dataset_str = match decode_zfs_wire_target(dataset, "owned ZFS dataset") {
@@ -2265,7 +2265,7 @@ impl DaemonState {
                     return Response::error(msg);
                 }
                 let _guard = self.zfs_mutations.lock().await;
-                handle_zfs_clone_owned(snapshot_str, clone_str, identity).await
+                handle_zfs_clone_owned(snapshot_str, clone_str, identity, peer_cred).await
             }
             Request::DeleteZfsOwned((target, policy)) => {
                 let target_str = match decode_zfs_wire_target(target, "owned ZFS delete target") {
@@ -2276,7 +2276,7 @@ impl DaemonState {
                     return Response::error(msg);
                 }
                 let _guard = self.zfs_mutations.lock().await;
-                handle_zfs_delete_owned(target_str, policy).await
+                handle_zfs_delete_owned(target_str, policy, peer_cred).await
             }
             Request::UnmountZfsOwned((dataset, policy)) => {
                 let dataset_str = match decode_zfs_wire_target(dataset, "owned ZFS unmount target")
@@ -2288,7 +2288,7 @@ impl DaemonState {
                     return Response::error(msg);
                 }
                 let _guard = self.zfs_mutations.lock().await;
-                handle_zfs_unmount_owned(dataset_str, policy).await
+                handle_zfs_unmount_owned(dataset_str, policy, peer_cred).await
             }
             Request::RenewZfsLease(request) => {
                 for target in &request.targets {
@@ -2303,7 +2303,7 @@ impl DaemonState {
                     }
                 }
                 let _guard = self.zfs_mutations.lock().await;
-                handle_zfs_renew_lease(request).await
+                handle_zfs_renew_lease(request, peer_cred).await
             }
             Request::DeleteZfsExact((target, policy)) => {
                 let target = match String::from_utf8(target) {
@@ -2318,7 +2318,7 @@ impl DaemonState {
                     return Response::error(msg);
                 }
                 let _guard = self.zfs_mutations.lock().await;
-                handle_zfs_delete_exact(target, policy).await
+                handle_zfs_delete_exact(target, policy, peer_cred).await
             }
             Request::UnmountZfsExact((target, policy)) => {
                 let target = match String::from_utf8(target) {
@@ -2333,7 +2333,7 @@ impl DaemonState {
                     return Response::error(msg);
                 }
                 let _guard = self.zfs_mutations.lock().await;
-                handle_zfs_unmount_exact(target, policy).await
+                handle_zfs_unmount_exact(target, policy, peer_cred).await
             }
             Request::PrepareZfsCloneTeardownExact((target, policy)) => {
                 let target = match decode_zfs_wire_target(target, "exact ZFS teardown target") {
@@ -2344,7 +2344,10 @@ impl DaemonState {
                     return Response::error(msg);
                 }
                 let _guard = self.zfs_mutations.lock().await;
-                crate::operations::handle_zfs_prepare_clone_teardown_exact(target, policy).await
+                crate::operations::handle_zfs_prepare_clone_teardown_exact(
+                    target, policy, peer_cred,
+                )
+                .await
             }
             Request::ConfirmZfsAbsentExact((target, policy)) => {
                 let target = match decode_zfs_wire_target(target, "exact ZFS absence target") {
@@ -5889,7 +5892,8 @@ exit 99
                     "zfs-renewal-race".to_string(),
                     Vec::new(),
                     ActiveSessions::new(),
-                    None,
+                    // Root: the fence, not the creator-uid rule, is under test.
+                    Some(PeerCred::new(0, 0)),
                 )
                 .await
         });
@@ -5986,7 +5990,7 @@ exit 99
                     "zfs-delete-race".to_string(),
                     Vec::new(),
                     ActiveSessions::new(),
-                    None,
+                    Some(PeerCred::new(0, 0)),
                 )
                 .await
         });

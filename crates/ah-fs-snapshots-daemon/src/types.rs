@@ -255,6 +255,11 @@ pub const ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE: &str = "ephemeral-workspace";
 /// A user-visible `SnapshotRef` time-travel snapshot. It is retained unless
 /// the caller explicitly opts into session-snapshot cleanup.
 pub const ZFS_LIFECYCLE_RETAINED_SNAPSHOT: &str = "retained-snapshot";
+/// ZFS user property recording the uid of the peer an owned request created
+/// a resource for. It is set by the allocating `zfs create`/`clone`/`snapshot`
+/// itself, and the daemon acts on an existing AH resource only for the peer
+/// whose uid it records locally, or for root (audit-mgr #566).
+pub const ZFS_OWNER_UID_PROPERTY: &str = "ah:owner-uid";
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[ssz(enum_behaviour = "union")]
