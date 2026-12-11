@@ -40,6 +40,8 @@
 
 #![cfg(unix)]
 
+#[cfg(all(test, target_os = "linux"))]
+mod cloexec_tests;
 pub mod keeper;
 pub mod log;
 pub mod protocol;

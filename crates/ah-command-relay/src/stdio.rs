@@ -169,19 +169,40 @@ pub fn set_nonblocking(fd: RawFd) -> io::Result<()> {
 
 /// A pipe, both ends close-on-exec: `(read, write)`.
 ///
+/// On Linux both ends are close-on-exec **from the moment they exist**
+/// (`pipe2(O_CLOEXEC)`,
+/// <https://man7.org/linux/man-pages/man2/pipe.2.html>). A pipe made
+/// inheritable and marked close-on-exec afterwards is inherited by any child
+/// another thread of this process forks in between — the recorder, which
+/// creates these in its takeover server, spawns processes from other threads
+/// — and that child could then read or inject the I/O the pipe carries.
+///
+/// macOS has no `pipe2`, so there the flag is set right after `pipe(2)`, as
+/// the Rust standard library does for its own pipes on that platform.
+///
 /// # Errors
 ///
-/// `pipe(2)`'s error.
+/// `pipe2(2)`'s (macOS: `pipe(2)`'s) error.
 pub fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0 as RawFd; 2];
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     // SAFETY: room for two descriptors.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+    let created = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    // SAFETY: room for two descriptors.
+    let created = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    if created != 0 {
         return Err(io::Error::last_os_error());
     }
-    crate::protocol::set_cloexec(fds[0]);
-    crate::protocol::set_cloexec(fds[1]);
     // SAFETY: freshly created and owned here.
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+    let pair = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        use std::os::fd::AsRawFd;
+        crate::protocol::set_cloexec(pair.0.as_raw_fd());
+        crate::protocol::set_cloexec(pair.1.as_raw_fd());
+    }
+    Ok(pair)
 }
 
 /// The descriptors this process has open, by number (best effort: what the

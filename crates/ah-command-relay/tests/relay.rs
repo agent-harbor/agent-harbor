@@ -216,8 +216,20 @@ fn wait_with_timeout(child: &mut std::process::Child, timeout: Duration) -> Opti
 }
 
 /// A pipe, both ends close-on-exec as a harness makes them: `(read, write)`.
+///
+/// Close-on-exec from creation where the platform can (`pipe2`): the tests
+/// run in parallel threads that spawn relays, and a pipe marked in a second
+/// step leaks into a relay another test forks in between, which then holds
+/// it open (no end-of-file where this test waits for one).
 fn pipe() -> (OwnedFd, OwnedFd) {
     let mut fds = [0; 2];
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY: room for two descriptors.
+    unsafe {
+        assert_eq!(libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC), 0);
+    }
+    // macOS has no `pipe2`.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     // SAFETY: room for two descriptors; then marking them close-on-exec.
     unsafe {
         assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
@@ -447,24 +459,26 @@ fn test_relay_is_transparent_for_streams_and_descriptor_types() {
     );
 }
 
-/// Open a pseudo-terminal pair `(master, slave)`.
+/// Open a pseudo-terminal pair `(master, slave)`, both close-on-exec from
+/// creation where the platform can (see [`pipe`]).
 fn open_pty() -> (OwnedFd, OwnedFd) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+    // macOS's `posix_openpt` is documented for O_RDWR and O_NOCTTY only.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let flags = libc::O_RDWR | libc::O_NOCTTY;
     // SAFETY: the POSIX pseudo-terminal calls on fresh descriptors.
     unsafe {
-        let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        let master = libc::posix_openpt(flags);
         assert!(master >= 0, "posix_openpt");
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
         assert_eq!(libc::grantpt(master), 0);
         assert_eq!(libc::unlockpt(master), 0);
         let name = libc::ptsname(master);
         assert!(!name.is_null());
-        let slave = libc::open(name, libc::O_RDWR | libc::O_NOCTTY);
+        let slave = libc::open(name, libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
         assert!(slave >= 0);
-        let set_cloexec = |fd: libc::c_int| {
-            let flags = libc::fcntl(fd, libc::F_GETFD);
-            libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
-        };
-        set_cloexec(master);
-        set_cloexec(slave);
         (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
     }
 }

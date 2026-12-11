@@ -315,9 +315,10 @@ fn check_no_inherited_duplicates(stdio: &[StdioEntry; 3]) -> Result<(), InPlace>
 ///
 /// A connection or protocol failure, or a refusal.
 pub fn hello(socket: &std::path::Path) -> io::Result<OwnedFd> {
+    // The standard library creates the socket close-on-exec (atomically on
+    // Linux: `SOCK_CLOEXEC`), so it needs no marking here.
     let stream = std::os::unix::net::UnixStream::connect(socket)?;
     let fd: OwnedFd = stream.into();
-    crate::protocol::set_cloexec(fd.as_raw_fd());
     crate::protocol::no_sigpipe(fd.as_raw_fd());
     let message = KeeperMessage::Hello {
         version: PROTOCOL_VERSION,

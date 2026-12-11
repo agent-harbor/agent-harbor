@@ -416,8 +416,9 @@ fn accept_loop(listener: &UnixListener, wake: &OwnedFd, shared: &Arc<Shared>) {
         if stream.set_nonblocking(false).is_err() {
             continue;
         }
+        // `accept` made it close-on-exec (atomically on Linux: `accept4`
+        // with `SOCK_CLOEXEC`), so no other thread's child inherits it.
         let socket: OwnedFd = stream.into();
-        crate::protocol::set_cloexec(socket.as_raw_fd());
         crate::protocol::no_sigpipe(socket.as_raw_fd());
         let link = Arc::new(Link {
             socket,

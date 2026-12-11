@@ -1264,15 +1264,28 @@ const SEND_FLAGS: libc::c_int = libc::MSG_NOSIGNAL;
 const SEND_FLAGS: libc::c_int = 0;
 
 /// A new pseudo-terminal: `(master, slave)`, both close-on-exec.
-fn open_pty() -> io::Result<(OwnedFd, OwnedFd)> {
+///
+/// On Linux both are close-on-exec **from the moment they exist**: the
+/// master is opened with `O_CLOEXEC` (glibc's, musl's and bionic's
+/// `posix_openpt` open `/dev/ptmx` with the flags given), the slave too. A
+/// master made inheritable and marked afterwards is inherited by any child
+/// forked in between, which could then read the command's terminal output
+/// and type into it. macOS's `posix_openpt` is documented for `O_RDWR` and
+/// `O_NOCTTY` only, so there the flag is set right after it.
+pub(crate) fn open_pty() -> io::Result<(OwnedFd, OwnedFd)> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let flags = libc::O_RDWR | libc::O_NOCTTY;
     // SAFETY: the POSIX pseudo-terminal calls; ptsname's static buffer is
     // read at once (the keeper is single-threaded).
     unsafe {
-        let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        let master = libc::posix_openpt(flags);
         if master < 0 {
             return Err(io::Error::last_os_error());
         }
         let master = OwnedFd::from_raw_fd(master);
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         crate::protocol::set_cloexec(master.as_raw_fd());
         if libc::grantpt(master.as_raw_fd()) != 0 || libc::unlockpt(master.as_raw_fd()) != 0 {
             return Err(io::Error::last_os_error());

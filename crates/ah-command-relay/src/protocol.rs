@@ -398,6 +398,9 @@ impl FrameReader {
                         / std::mem::size_of::<RawFd>();
                     for index in 0..count {
                         let fd = std::ptr::read_unaligned(data_ptr.cast::<RawFd>().add(index));
+                        // Linux installed it close-on-exec (`RECV_FLAGS`);
+                        // elsewhere it is marked here.
+                        #[cfg(not(any(target_os = "linux", target_os = "android")))]
                         set_cloexec(fd);
                         let received = OwnedFd::from_raw_fd(fd);
                         if self.fds.len() >= MAX_FDS {
@@ -507,8 +510,10 @@ impl FrameReader {
     }
 }
 
-/// `MSG_CMSG_CLOEXEC` where it exists, so a received descriptor is never
-/// inherited across an `exec` in the window before [`set_cloexec`].
+/// `MSG_CMSG_CLOEXEC` where it exists, so a received descriptor is
+/// close-on-exec from the moment it is installed in this process
+/// (<https://man7.org/linux/man-pages/man2/recvmsg.2.html>); without it
+/// (macOS) [`set_cloexec`] marks it right after `recvmsg`.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const RECV_FLAGS: libc::c_int = libc::MSG_CMSG_CLOEXEC;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -546,6 +551,13 @@ pub fn wait_readable(fd: RawFd, timeout: Duration) -> io::Result<bool> {
 }
 
 /// Set `FD_CLOEXEC` on `fd`.
+///
+/// Only for a descriptor that could not be created close-on-exec: on Linux
+/// every descriptor this crate makes or receives already is
+/// (`pipe2(O_CLOEXEC)`, `SOCK_CLOEXEC`, `F_DUPFD_CLOEXEC`,
+/// `MSG_CMSG_CLOEXEC`), because one marked afterwards is inherited by a child
+/// another thread forks in between. Platforms without those flags (macOS)
+/// call this right after the creating system call.
 pub fn set_cloexec(fd: RawFd) {
     // SAFETY: fcntl on an fd the caller owns; a failure leaves it unchanged.
     unsafe {
@@ -558,19 +570,34 @@ pub fn set_cloexec(fd: RawFd) {
 
 /// A connected `AF_UNIX` stream socket pair, both ends close-on-exec.
 ///
+/// On Linux both ends are close-on-exec **from the moment they exist**
+/// (`SOCK_CLOEXEC`, <https://man7.org/linux/man-pages/man2/socket.2.html>):
+/// one made inheritable and marked afterwards is inherited by any child
+/// another thread forks in between, which could then read or inject what
+/// the pair carries. macOS has no `SOCK_CLOEXEC`, so there the flag is set
+/// right after `socketpair(2)`, as the Rust standard library does for its own
+/// socket pairs on that platform.
+///
 /// # Errors
 ///
 /// `socketpair(2)`'s error.
 pub fn socket_pair() -> io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0 as RawFd; 2];
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let kind = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let kind = libc::SOCK_STREAM;
     // SAFETY: `fds` has room for the two descriptors.
-    if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) } != 0 {
+    if unsafe { libc::socketpair(libc::AF_UNIX, kind, 0, fds.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: both descriptors were just created and are owned here.
     let pair = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-    set_cloexec(pair.0.as_raw_fd());
-    set_cloexec(pair.1.as_raw_fd());
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        set_cloexec(pair.0.as_raw_fd());
+        set_cloexec(pair.1.as_raw_fd());
+    }
     no_sigpipe(pair.0.as_raw_fd());
     no_sigpipe(pair.1.as_raw_fd());
     Ok(pair)
@@ -585,13 +612,7 @@ mod tests {
     #[test]
     fn frames_and_descriptors_round_trip_over_a_stream() {
         let (left, right) = socket_pair().expect("socketpair");
-        let (pipe_read, pipe_write) = {
-            let mut fds = [0 as RawFd; 2];
-            // SAFETY: room for two descriptors.
-            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-            // SAFETY: freshly created and owned here.
-            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
-        };
+        let (pipe_read, pipe_write) = crate::stdio::pipe().expect("pipe");
         send(
             left.as_raw_fd(),
             &KeeperMessage::Hello {
