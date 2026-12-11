@@ -1,0 +1,65 @@
+#+TITLE: The shim's exec veto and the recorder's safety gate handshake like a long-lived connection, so a full trace pool denies their checks
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 327417dc93
+  :area: crates/ah-command-trace-shim/src/exec_veto.rs, crates/ah-recorder/src/safety_prompt_gate.rs, crates/ah-command-trace-client/src/lib.rs, crates/ah-command-trace-server/src/lib.rs
+  :kind: gap
+  :severity: high
+  :source: review of the command-trace server's connection pool (SEC-640), 2026-12-11
+  :END:
+
+* Observed
+
+  The command-trace servers in one process share one connection pool, and
+  each session may hold at most a quarter of it. When live sessions fill the
+  pool (four at their shares; on macOS, where the soft open-file limit is
+  raised to at most 10,240, the pool is 4,992 connections and a share 1,024,
+  so five sessions), a server still judges an exec check sent as a
+  connection's first frame, but refuses a handshake with "trace server
+  busy". It cannot tell a one-shot check's handshake from a traced thread's
+  long-lived connection: both send the same handshake (version "1.0", pid,
+  platform).
+
+  The shim's exec-time veto (=exec_veto.rs:352=) and the recorder's safety
+  gate (=safety_prompt_gate.rs:598=) both connect through
+  =CommandTraceClient::connect= (=ah-command-trace-client/src/lib.rs:333=),
+  which handshakes before the check. So at a full pool their checks fail
+  closed: a session's destructive-class commands are denied "trace server
+  busy" because other sessions filled the pool. The shim's allowlist request
+  (=passthrough.rs=) already goes without a handshake and is not affected.
+
+* Expected
+
+  Other sessions filling the pool never deny a session's exec check, the
+  requirement SEC-640 set; only that session's own share being spent may.
+
+* Suggested direction
+
+  One of:
+
+  - mark these one-shot connections at the handshake (for example with a
+    distinct version, through the client builder's =handshake_version=,
+    =lib.rs:106=), and have the server admit a marked connection outside the
+    pool for exactly one request;
+  - send these checks without a handshake, as the allowlist request does.
+
+  Either way, the server's half is in =ah-command-trace-server=, and its
+  full-pool test =at_the_pool_capacity_another_sessions_exec_checks_are_still_judged=
+  (=tests/sessions_share_a_connection_pool.rs=) should then send its exec
+  check after a real handshake.
+
+* Related
+
+  - SEC-640: the command-trace server's frame cap, buffer budget and
+    connection limits.
+
+* Confirmation
+
+  In part: =at_the_pool_capacity_another_sessions_exec_checks_are_still_judged=
+  asserts that at a full pool a third session's handshake is refused "trace
+  server busy". A test that sends the exec check through
+  =CommandTraceClient::connect= at a full pool would show the check failing
+  closed.
