@@ -18,9 +18,8 @@
 use crate::device::{
     DeviceRecord, DeviceRoster, ENROLLMENT_GRANT_FORMAT, EnrollmentGrant, EnrollmentRequest,
     EnrollmentUpload, Fingerprint, GeneratedDevice, InvitedDeviceKeys, PassphraseBackend,
-    PendingDeviceEnrollment, Revocation, RosterAck, RosterAdoption, RosterAudit, RosterObservation,
-    RosterRepair, RotationStatus, ThisDevice, generate_device, sign_device_invite,
-    verify_device_invite,
+    PendingDeviceEnrollment, Revocation, RosterAudit, RosterRepair, ThisDevice, generate_device,
+    sign_device_invite, verify_device_invite,
 };
 use crate::error::{Result, VaultError};
 use crate::object::{
@@ -1281,7 +1280,7 @@ impl Vault {
         roster.advance_and_sign(identity, &wrapped.x25519_public, signed_by)?;
 
         // Re-wrap every per-secret DEK from the old UMK to the new UMK.
-        self.rewrap_objects(old_umk, &new_umk, true)?;
+        self.rewrap_all_objects(old_umk, &new_umk)?;
 
         // Persist the rotated material.
         self.write_wrapped(&new_wrapped)?;
@@ -1482,159 +1481,11 @@ impl Vault {
         Ok(())
     }
 
-    /// Check a roster of this vault synced from another device (`offered`,
-    /// fetched from the relay) without unlocking anything, so a daemon can
-    /// run it on every sync pass. Nothing changes but the record of the
-    /// newest roster seen (`vault/seen-roster.json`).
-    ///
-    /// `offered` must verify as a joining device's roster does
-    /// ([`DeviceRoster::verify`]: every entry, and the whole roster, signed by
-    /// the vault identity) and must not be older than the roster this host
-    /// holds or the newest it has seen ([`VaultError::RosterRollback`]; the
-    /// same version with other contents is [`VaultError::RosterRefused`]). A
-    /// later roster is recorded. While the recorded roster carries a later UMK
-    /// epoch than the held one, sealing is refused with
-    /// [`VaultError::StaleUmkEpoch`] until [`Self::adopt_device_roster`]
-    /// moves this host to its UMK.
-    pub fn observe_device_roster(&mut self, offered: &DeviceRoster) -> Result<RosterObservation> {
-        let wrapped = self.read_wrapped()?;
-        let (identity_x25519, identity_ed25519) = (wrapped.x25519_public, wrapped.ed25519_public);
-        offered.verify(&identity_x25519, &identity_ed25519)?;
-        self.refuse_older_roster(offered, &identity_x25519, &identity_ed25519)?;
-        let held = self.read_devices()?;
-        if offered.roster_version <= held.roster_version {
-            if offered.same_contents(&held, &identity_x25519, &identity_ed25519) {
-                return Ok(RosterObservation::Current);
-            }
-            return Err(VaultError::RosterRollback {
-                held: held.roster_version,
-                offered: offered.roster_version,
-            });
-        }
-        if let Some(seen) = self.read_seen_roster()? {
-            if offered.roster_version < seen.roster_version {
-                return Err(VaultError::RosterRollback {
-                    held: seen.roster_version,
-                    offered: offered.roster_version,
-                });
-            }
-            if offered.roster_version == seen.roster_version
-                && !offered.same_contents(&seen, &identity_x25519, &identity_ed25519)
-            {
-                return Err(VaultError::RosterRefused(format!(
-                    "another roster at version {} than the one this host has seen",
-                    seen.roster_version
-                )));
-            }
-        }
-        self.ensure_vault_dir()?;
-        write_private(
-            &self.paths.seen_roster_file(),
-            &serde_json::to_vec_pretty(offered)?,
-        )?;
-        let own = self.own_device()?;
-        Ok(RosterObservation::Newer {
-            roster_version: offered.roster_version,
-            umk_epoch: offered.umk_epoch,
-            umk_rotated: offered.umk_epoch > held.umk_epoch,
-            lists_this_device: own.as_ref().is_some_and(|own| own_entry(offered, own).is_some()),
-        })
-    }
-
-    /// Adopt the newest roster [observed](Self::observe_device_roster): when
-    /// it carries a UMK another device rotated to, unwrap it from this
-    /// device's own entry with the device key, and re-wrap the identity keys,
-    /// the passphrase path and every local object that opens under the old
-    /// UMK under it; then hold the roster. With nothing observed, or nothing
-    /// newer than the held roster, nothing changes.
-    ///
-    /// A roster that no longer lists this device fails with
-    /// [`VaultError::DeviceRevoked`] (and sealing stays refused). Needs an
-    /// unlocked session and the passphrase that opens this vault's `umk.json`
-    /// to its UMK. Other unlock paths (`unlock.json`, the Emergency Kit
-    /// wrapping) still wrap the old UMK afterwards, as after a revocation.
-    pub fn adopt_device_roster(&mut self, passphrase: &str) -> Result<RosterAdoption> {
-        let wrapped = self.read_wrapped()?;
-        let (identity_x25519, identity_ed25519) = (wrapped.x25519_public, wrapped.ed25519_public);
-        let held = self.read_devices()?;
-        let unchanged = RosterAdoption {
-            roster_version: held.roster_version,
-            umk_epoch: held.umk_epoch,
-            umk_rotated: false,
-            rewrapped_objects: 0,
-        };
-        let seen_path = self.paths.seen_roster_file();
-        let Some(seen) = self.read_seen_roster()? else {
-            return Ok(unchanged);
-        };
-        if seen.roster_version <= held.roster_version {
-            fs::remove_file(&seen_path).map_err(|e| VaultError::io(&seen_path, e))?;
-            return Ok(unchanged);
-        }
-        // Recorded by `observe_device_roster`, but it came from the relay:
-        // checked again before anything is unwrapped from it.
-        seen.verify(&identity_x25519, &identity_ed25519)?;
-        self.refuse_older_roster(&seen, &identity_x25519, &identity_ed25519)?;
-
-        let (old_umk, _identity) = self.session_keys()?;
-        let ruk = verified_root_unlock_key(&wrapped, passphrase, &old_umk)?;
-        let own = self.read_this_device()?;
-        let Some(entry) = own_entry(&seen, &own) else {
-            return Err(VaultError::DeviceRevoked);
-        };
-        let device_keys = own.unlock(&ruk)?;
-        let new_umk =
-            ah_vault_crypto::wrap::unwrap_with_recipient(&device_keys.x25519, &entry.wrapped_umk)?;
-        let umk_rotated = new_umk.as_bytes() != old_umk.as_bytes();
-        let mut rewrapped_objects = 0;
-        if umk_rotated {
-            let (new_wrapped, new_unlocked) = wrapped.rewrap_to_umk(&ruk, &old_umk, &new_umk)?;
-            rewrapped_objects = self.rewrap_objects(&old_umk, &new_umk, false)?;
-            self.write_wrapped(&new_wrapped)?;
-            self.write_devices(&seen)?;
-            self.store_unlocked(new_unlocked)?;
-        } else {
-            self.write_devices(&seen)?;
-        }
-        fs::remove_file(&seen_path).map_err(|e| VaultError::io(&seen_path, e))?;
-        Ok(RosterAdoption {
-            roster_version: seen.roster_version,
-            umk_epoch: seen.umk_epoch,
-            umk_rotated,
-            rewrapped_objects,
-        })
-    }
-
-    /// This device's signed acknowledgement that it holds the roster (and
-    /// UMK epoch) it holds now, for the device that rotated the UMK
-    /// ([`Self::device_rotation_status`]). Signed with this device's own
-    /// Ed25519 key, so it needs the passphrase that opens `this-device.json`.
-    pub fn acknowledge_device_roster(&self, passphrase: &str) -> Result<RosterAck> {
-        let wrapped = self.read_wrapped()?;
-        let roster = self.read_devices()?;
-        let own = self.read_this_device()?;
-        let Some(entry) = own_entry(&roster, &own) else {
-            return Err(VaultError::DeviceRevoked);
-        };
-        let ruk = PassphraseBackend::from_wrapped(&wrapped, passphrase).root_unlock_key()?;
-        let device_keys = own.unlock(&ruk)?;
-        Ok(RosterAck::sign(
-            &device_keys.ed25519,
-            entry,
-            &roster,
-            &wrapped.ed25519_public,
-        ))
-    }
-
-    /// Which devices of the held roster hold its UMK epoch, given the
-    /// acknowledgements collected from them: the rotation is pending on
-    /// every device in [`RotationStatus::pending`]. Unlocks nothing.
-    pub fn device_rotation_status(&self, acks: &[RosterAck]) -> Result<RotationStatus> {
-        let wrapped = self.read_wrapped()?;
-        Ok(self.read_devices()?.rotation_status(&wrapped.ed25519_public, acks))
-    }
-
-    /// The newest roster observed and not adopted yet, if any.
+    /// The newest verified roster of this vault seen from another device
+    /// and not adopted yet (`vault/seen-roster.json`), if any. Nothing in
+    /// this crate writes it yet: the roster sync that will (rosters chained
+    /// to their predecessor, the signing key rotated at revocation) is not
+    /// built, and the sealing guard below is its hook.
     fn read_seen_roster(&self) -> Result<Option<DeviceRoster>> {
         let path = self.paths.seen_roster_file();
         if !path.is_file() {
@@ -1645,9 +1496,10 @@ impl Vault {
     }
 
     /// The unlocked session's UMK, to seal a new object under; refused with
-    /// [`VaultError::StaleUmkEpoch`] while an observed roster carries a later
-    /// UMK epoch than the held one (another device revoked a device and
-    /// rotated the UMK; this host has not adopted it).
+    /// [`VaultError::StaleUmkEpoch`] while a recorded seen roster
+    /// ([`Self::read_seen_roster`]) carries a later UMK epoch than the held
+    /// one: another device revoked a device and rotated the UMK, and the
+    /// revoked device can open what is sealed under the UMK this host holds.
     fn umk_for_sealing(&mut self) -> Result<SymmetricKey> {
         let umk = self.unlocked()?.umk.clone();
         if let Some(seen) = self.read_seen_roster()? {
@@ -1729,26 +1581,11 @@ impl Vault {
     /// Re-wrap every sealed object's DEK from `old_umk` to `new_umk`. The sealed
     /// secret ciphertext is untouched (only the DEK wrapping changes); object
     /// versions/epochs are bumped to reflect the rotation.
-    ///
-    /// `rotation` is a UMK rotation made on this host: every UMK object must
-    /// open under `old_umk`, and each one re-wrapped is a new version of it.
-    /// Otherwise this host adopts a UMK another device rotated to
-    /// ([`Self::adopt_device_roster`]): objects that already open under
-    /// `new_umk` (pulled after that device re-wrapped them) and objects that
-    /// open under neither are left as they are, and versions are not bumped
-    /// (the rotating device publishes the new versions). Returns how many
-    /// objects were re-wrapped.
-    fn rewrap_objects(
-        &mut self,
-        old_umk: &SymmetricKey,
-        new_umk: &SymmetricKey,
-        rotation: bool,
-    ) -> Result<usize> {
+    fn rewrap_all_objects(&mut self, old_umk: &SymmetricKey, new_umk: &SymmetricKey) -> Result<()> {
         let objects_dir = self.paths.objects_dir();
         if !objects_dir.is_dir() {
-            return Ok(0);
+            return Ok(());
         }
-        let mut rewrapped = 0;
         let _ledger = self.lock_ledger()?;
         let mut state = self.read_sync_state()?;
         let entries = fs::read_dir(&objects_dir).map_err(|e| VaultError::io(&objects_dir, e))?;
@@ -1770,25 +1607,18 @@ impl Vault {
             {
                 continue;
             }
-            if !rotation
-                && (unwrap_dek(new_umk, &object.wrapped_dek).is_ok()
-                    || unwrap_dek(old_umk, &object.wrapped_dek).is_err())
-            {
-                continue;
-            }
             // Unwrap the DEK under the old UMK, re-wrap it under the new UMK.
             let dek = unwrap_dek(old_umk, &object.wrapped_dek)?;
             object.wrapped_dek = wrap_dek(new_umk, &dek)?;
             self.write_object(&object)?;
-            rewrapped += 1;
             // Bump the object's epoch (new UMK generation) and version.
-            if let Some(os) = state.objects.get_mut(&object.id).filter(|_| rotation) {
+            if let Some(os) = state.objects.get_mut(&object.id) {
                 os.epoch += 1;
                 os.version += 1;
             }
         }
         self.write_sync_state(&state)?;
-        Ok(rewrapped)
+        Ok(())
     }
 
     /// Build a [`DeviceRecord`] wrapping `umk` to a generated device's pubkey.
@@ -3137,16 +2967,6 @@ impl Drop for Vault {
             p.zeroize();
         }
     }
-}
-
-/// `roster`'s entry for this host's device: its id **and** both public keys
-/// must match `this-device.json`.
-fn own_entry<'r>(roster: &'r DeviceRoster, own: &ThisDevice) -> Option<&'r DeviceRecord> {
-    roster.devices.iter().find(|device| {
-        device.id == own.id
-            && device.x25519_public == own.x25519_public
-            && device.ed25519_public == own.ed25519_public
-    })
 }
 
 /// The id a roster change is signed by ([`DeviceRoster::signed_by`]): this

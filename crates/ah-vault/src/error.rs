@@ -124,12 +124,11 @@ pub enum VaultError {
     #[error("the device roster lists unverified device(s) {0:?}; repair the roster first")]
     UnverifiedDevices(Vec<String>),
 
-    /// This host has seen a verified roster of its vault at a later UMK epoch
-    /// than the one it holds: another device revoked a device and rotated the
-    /// UMK. Sealing under the old UMK is refused until this host adopts the
-    /// new one ([`Vault::adopt_device_roster`](crate::vault::Vault::adopt_device_roster)):
-    /// the revoked device could read such a write, and the devices that moved
-    /// on could not.
+    /// This host has recorded a verified roster of its vault at a later UMK
+    /// epoch than the one it holds (`vault/seen-roster.json`): another device
+    /// revoked a device and rotated the UMK. Sealing under the old UMK is
+    /// refused: the revoked device could read such a write, and the devices
+    /// that moved on could not.
     #[error(
         "refusing to seal under UMK epoch {held}: this host has seen the vault's roster at epoch {seen}; adopt it first"
     )]
@@ -139,11 +138,6 @@ pub enum VaultError {
         /// The later UMK epoch of the roster it has seen.
         seen: u64,
     },
-
-    /// The vault's verified roster at a later UMK epoch does not list this
-    /// device (it was revoked), so it holds no wrapping of the new UMK.
-    #[error("this device is not in the vault's current device roster: it was revoked")]
-    DeviceRevoked,
 
     /// An OS keystore (Keychain / Credential Manager / Secret Service / kernel
     /// keyring) operation failed (no backend configured, access denied, or the
