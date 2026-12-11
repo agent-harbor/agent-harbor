@@ -78,6 +78,10 @@ path = "src/bin/https_origin_client.rs"
 name = "http_canned_backend"
 path = "src/bin/http_canned_backend.rs"
 
+[[bin]]
+name = "proxied_http_client"
+path = "src/bin/proxied_http_client.rs"
+
 [dependencies]
 ah-command-trace-proto = { workspace = true }
 ah-command-trace-server = { workspace = true }
@@ -86,6 +90,8 @@ anyhow = "1.0"
 futures = "0.3"
 libc = "0.2"
 portable-pty = "0.8"
+# `proxied_http_client`: an environment-proxied client, as Codex's.
+reqwest = { workspace = true }
 rustls-pemfile = { workspace = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
