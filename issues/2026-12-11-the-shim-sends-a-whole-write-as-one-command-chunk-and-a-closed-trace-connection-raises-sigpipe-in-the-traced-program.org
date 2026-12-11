@@ -10,13 +10,13 @@
   :area: crates/ah-command-trace-shim/src/posix.rs, crates/ah-command-trace-shim/src/platform/windows.rs, crates/ah-command-trace-client/src/io_trait.rs, crates/ah-command-trace-shim/src/hook_safe_io.rs
   :kind: divergence
   :severity: low
-  :source: found while bounding the command-trace server's frames (agent-harbor #640), 2026-12-11
+  :source: found while bounding the command-trace server's frames (SEC-640), 2026-12-11
   :END:
 
 * Observed
 
   Two properties of the shim's trace connection, read while giving the
-  command-trace server its frame and connection limits (#640, =06a5ccfb8=):
+  command-trace server its frame and connection limits (SEC-640, =06a5ccfb8=):
 
   1. =send_command_chunk= sends the bytes of one hooked write whole, and
      nothing splits them. CPython's =BufferedWriter= and Rust's =BufWriter=
@@ -80,7 +80,7 @@
 
 * Related
 
-  - agent-harbor #640: the command-trace server's frame cap, buffer budget,
+  - SEC-640: the command-trace server's frame cap, buffer budget,
     per-session connection cap and frame deadline (=06a5ccfb8=).
   - specs/Command-Execution-Tracing.md § "2. Fail-Open Connection Strategy",
     which now describes those limits.

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! A frame's length is the client's to declare: the server must not allocate
-//! it on the client's say-so (agent-harbor #640).
+//! it on the client's say-so (SEC-640).
 //!
 //! The command-trace server reads a 4-byte length from whoever connects to
 //! its socket, which is any traced process of the session. It used to

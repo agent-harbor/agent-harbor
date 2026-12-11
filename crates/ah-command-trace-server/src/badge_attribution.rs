@@ -51,7 +51,7 @@ use std::sync::{Arc, Mutex};
 const MAX_CAPTURED_OUTPUT: usize = 64 * 1024;
 
 /// The most started commands the observer keeps at once while they await
-/// their end (agent-harbor #640).
+/// their end (SEC-640).
 ///
 /// The map is filled from the session's own trace, so without a bound a
 /// session could grow it without end: a `CommandStart` for a `git commit`
@@ -466,7 +466,7 @@ mod tests {
         assert!(observer.observe(&end(8, 0)).is_some());
     }
 
-    /// The map of started commands is bounded (agent-harbor #640): a trace
+    /// The map of started commands is bounded (SEC-640): a trace
     /// that starts more commit-creating commands than the limit and never
     /// ends them keeps the limit, the command that started first is the one
     /// dropped, and a command in a directory longer than any path is not

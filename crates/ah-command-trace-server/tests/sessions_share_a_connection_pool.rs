@@ -3,7 +3,7 @@
 
 //! The servers of a process share one pool of connections, each session up
 //! to its share, and idle connections are given back when their session
-//! needs the room (agent-harbor #640). Driven over real sockets with small
+//! needs the room (SEC-640). Driven over real sockets with small
 //! pools and a short idle timeout:
 //!
 //! - at the pool's capacity, a session under its share still has its exec

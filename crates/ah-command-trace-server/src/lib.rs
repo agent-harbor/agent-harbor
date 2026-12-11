@@ -65,7 +65,7 @@ pub mod anti_halting;
 /// the session's traced processes create. @spec specs/Public-Telemetry-Badges.md
 pub mod badge_attribution;
 /// The connection slots every server in a process shares, sized from the
-/// open-file limit (agent-harbor #640).
+/// open-file limit (SEC-640).
 pub mod connection_pool;
 /// The exec-time veto's removal policy: versioned data judged over resolved
 /// paths. @spec specs/Agent-Safety-Prompts.md § "The destructive class and
@@ -1263,7 +1263,7 @@ fn list_cost(list: &Vec<Vec<u8>>) -> usize {
 /// times the frame for a list of one-byte strings, so some 180 MiB for a
 /// 16 MiB frame. Decoding does not yield, so that peak happens at most once
 /// per thread decoding at the time; charging it before decoding, from the
-/// frame's SSZ offsets, is open work for #640.
+/// frame's SSZ offsets, is open work for SEC-640.
 pub fn decoded_request_bytes(request: &Request) -> usize {
     let owned = match request {
         Request::Handshake(handshake) => {

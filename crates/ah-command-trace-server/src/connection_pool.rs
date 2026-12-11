@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The connection slots every command-trace server in a process shares
-//! (agent-harbor #640).
+//! (SEC-640).
 //!
 //! One server serves one session's socket, and some processes host many
 //! sessions' servers at once (the REST executor's per-session bridges, the

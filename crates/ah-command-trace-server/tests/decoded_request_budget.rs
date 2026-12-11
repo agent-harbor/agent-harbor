@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! What a session's requests cost the server once decoded is counted
-//! against the session's buffer budget (agent-harbor #640).
+//! against the session's buffer budget (SEC-640).
 //!
 //! The budget used to count only frame bodies longer than one read chunk,
 //! and only until they were decoded. A decoded request can be several times

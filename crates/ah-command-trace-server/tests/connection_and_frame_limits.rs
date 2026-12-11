@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The limits a command-trace server holds one session's clients to
-//! (agent-harbor #640), driven over a real socket with small, configured
+//! (SEC-640), driven over a real socket with small, configured
 //! limits so each one is reached in a few frames:
 //!
 //! - **connections**: a connection over the per-session cap is answered

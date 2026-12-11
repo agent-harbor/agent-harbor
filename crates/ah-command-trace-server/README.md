@@ -153,7 +153,7 @@ See [`ah-command-trace-proto`](../ah-command-trace-proto) for complete message d
 
 ### Limits
 
-The length prefix is the client's to declare, so the server judges it before it reads or allocates any of the body (`ServerLimits`, defaults on the constants in `src/lib.rs`, agent-harbor #640):
+The length prefix is the client's to declare, so the server judges it before it reads or allocates any of the body (`ServerLimits`, defaults on the constants in `src/lib.rs`, SEC-640):
 
 | Limit                       | Default                 | What happens past it                                                                                                                                                                                                                                                                                                   |
 | --------------------------- | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

@@ -3,7 +3,7 @@
 
 //! The process's connection pool raises the open-file soft limit to the hard
 //! limit when it is first built, and is sized from the raised limit
-//! (agent-harbor #640). A process started with the default soft limit (1024
+//! (SEC-640). A process started with the default soft limit (1024
 //! on Linux, 256 on macOS) would otherwise size its pool, and every
 //! session's share, from a limit it could have raised itself.
 //!

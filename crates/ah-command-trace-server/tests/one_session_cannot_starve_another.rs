@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! One session's connections must not cost another session in the same
-//! process its exec checks (agent-harbor #640).
+//! process its exec checks (SEC-640).
 //!
 //! The REST executor and the in-VM services host many sessions' servers in
 //! one process. Each server capped its connections at 1024, which is the
