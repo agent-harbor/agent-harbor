@@ -337,4 +337,54 @@ mod tests {
         );
         assert_eq!(render_operator_answers(&[]), "(none)");
     }
+
+    /// No more answered requests than the read limit are read: with three
+    /// answered and a read limit of two, the oldest answer is not shown,
+    /// although `limit` would have room for it.
+    #[tokio::test]
+    async fn no_more_answered_requests_than_the_read_limit_are_read() {
+        let db = Database::open_in_memory().await.expect("open the database");
+        let tenant = TenantContext::default();
+        TaskStore::new(db.pool(), &tenant)
+            .create(&CreateTaskParams {
+                id: Some(TaskId("task".to_string())),
+                prompt: "port the cache".to_string(),
+                workspace_path: None,
+                created_by_user_id: None,
+            })
+            .await
+            .expect("create the task");
+        let feedback = FeedbackRequestStore::for_database(&db, &tenant);
+        for n in 0..3 {
+            let record = feedback
+                .create(&CreateFeedbackRequestParams {
+                    task_id: "task".to_string(),
+                    feedback_type: FeedbackType::Question,
+                    question: format!("q{n}"),
+                    options: None,
+                    attachments: None,
+                    context: None,
+                    session_id: Some("session".to_string()),
+                    content_dir: None,
+                    timeout: None,
+                    expires_at: None,
+                    origin: None,
+                    questions: None,
+                })
+                .await
+                .expect("create a request");
+            feedback
+                .respond(record.id, serde_json::json!(format!("a{n}")), None, None)
+                .await
+                .expect("answer the request");
+            // Distinct millisecond answer times keep the order well defined.
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        let answers = read_operator_answers_within(&db, &tenant, "session", 5, 2)
+            .await
+            .expect("read the answers");
+        let questions: Vec<_> = answers.iter().map(|a| a.question.as_str()).collect();
+        assert_eq!(questions, ["q2", "q1"]);
+    }
 }
