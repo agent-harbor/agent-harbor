@@ -321,4 +321,29 @@ mod tests {
             }
         }
     }
+
+    /// `Duration::MAX` is the documented infinite wait: a timeout too long
+    /// for poll(2)'s milliseconds waits until the process exits instead of
+    /// giving up at once.
+    #[test]
+    #[serial_test::parallel(process_state)]
+    fn a_timeout_too_long_for_poll_waits_for_the_exit() {
+        use super::super::fd::pidfd_open_raw;
+
+        let mut child =
+            std::process::Command::new("sleep").arg("0.3").spawn().expect("spawn sleep");
+        let pidfd = match pidfd_open_raw(child.id(), 0) {
+            Ok(pidfd) => pidfd,
+            Err(PidFdError::NotSupported) => {
+                child.wait().expect("reap the child");
+                return;
+            }
+            Err(error) => panic!("pidfd_open: {error:?}"),
+        };
+        let exited = poll_pidfd(pidfd, Duration::MAX);
+        // SAFETY: the descriptor opened above, closed once.
+        unsafe { libc::close(pidfd) };
+        child.wait().expect("reap the child");
+        assert!(matches!(exited, Ok(true)), "{exited:?}");
+    }
 }

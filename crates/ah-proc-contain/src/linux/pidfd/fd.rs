@@ -598,4 +598,36 @@ mod tests {
             }
         }
     }
+
+    /// `kill` sends `SIGKILL`: the process ends, killed by that signal, and
+    /// its pidfd then polls as exited.
+    #[test]
+    #[serial_test::parallel(process_state)]
+    fn kill_ends_the_process_with_sigkill() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().expect("spawn sleep");
+        let pidfd = match PidFd::open(child.id()) {
+            Ok(pidfd) => pidfd,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if matches!(error, PidFdError::NotSupported) {
+                    return;
+                }
+                panic!("pidfd_open: {error:?}");
+            }
+        };
+        let sent = pidfd.kill();
+        let exited = super::super::wait::poll_pidfd(pidfd.as_raw_fd(), Duration::from_secs(10));
+        // Whatever happened, the child does not outlive the test.
+        let _ = child.kill();
+        let status = child.wait().expect("reap the child");
+        assert!(matches!(sent, Ok(())), "{sent:?}");
+        assert!(
+            matches!(exited, Ok(true)),
+            "SIGKILL did not end it: {exited:?}"
+        );
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+    }
 }
