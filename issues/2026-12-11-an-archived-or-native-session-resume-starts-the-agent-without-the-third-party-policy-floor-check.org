@@ -4,14 +4,14 @@
   :PROPERTIES:
   :status: provisional
   :recorded: 2026-12-11
-  :observed_in: agent-harbor agents @ bb2ee510df (code reading; not run)
-  :area: crates/ah-cli/src/session_resume_archived.rs (=run_under_record=, =run_launch_under_record=, =resume_argv=), crates/ah-cli/src/server/archived_resume_executor.rs, crates/ah-cli/src/server/native_resume_executor.rs
+  :observed_in: agent-harbor agents @ 5e4913019b (code reading; not run). The cited files are unchanged since bb2ee510df.
+  :area: crates/ah-cli/src/session_resume_archived.rs (=ResumeAhrArgs::run=, =run_under_record=, =run_launch_under_record=, =resume_argv=), crates/ah-cli/src/server/archived_resume_executor.rs, crates/ah-cli/src/server/native_resume_executor.rs
   :spec: specs/Configuration.md § "Security-critical keys and the monotonic policy floor"
   :kind: gap
-  :severity: medium
+  :severity: high
   :class: security
   :owner: task D (the =ah-cli= half of the silence-detection scope work)
-  :source: launcher audit for the silence-detection scope work, 2026-12-11
+  :source: launcher audit for the silence-detection scope work, 2026-12-11; reachability checked the same day at the manager's request
   :END:
 
 * Observed
@@ -31,12 +31,15 @@
   The session resumes do not reach it. They run the agent's own binary under
   =ah agent record --headless … -- <argv>=. That binary is =claude= or
   =codex=, a pinned version's binary, or Grok Build's resume command. The
-  three paths are:
-  - =ah session resume= of an archived session: =resume_archived_session=,
-    then =run_under_record=, then =run_launch_under_record=;
-  - the server's archived resume, =archived_resume_executor=, which calls
+  four paths are:
+  - =ah session resume-ahr <recording> <agent>=, from a local AHR
+    recording: =ResumeAhrArgs::run=, then =run_under_record=, then
+    =run_launch_under_record=. It needs no hub;
+  - =ah session resume <id> --agent <a>= of an archived session:
+    =resume_archived_session=, then the same two;
+  - the executor's archived resume, =archived_resume_executor=, which calls
     =run_under_record_with_env=;
-  - the server's native resume, =native_resume_executor=, which calls
+  - the executor's native resume, =native_resume_executor=, which calls
     =run_launch_under_record=.
 
   None of these files reads the session policy or applies the floor. They
@@ -45,8 +48,55 @@
   no floor check at all. That covers the silence-detection settings, and the
   monitoring, sandbox and credential keys as well.
 
-  Whether a session under a grant can reach these paths was not checked. If
-  it can, every floor key is skipped, and this is high.
+** A session under a grant reaches them
+
+  Checked by reading code. Nothing was run: this session may not build
+  =ah-cli=. Three facts together make the resumes reachable from inside a
+  session under a grant:
+  1. *The agent can run =ah=.* =ah agent start= puts the running =ah= on the
+     agent's =PATH= on purpose: "Agent child processes and their scripts
+     must be able to invoke =ah= subcommands".
+  2. *The grant marker reaches it.* The grant is the environment variable
+     =AH_THIRD_PARTY_GRANT=. No launcher removes it from the agent's
+     environment. The readers that depend on it resolve it from what one of
+     them calls the "executor-propagated environment marker".
+  3. *A resume needs nothing the agent lacks.* =ah session resume-ahr= takes
+     a local recording, writes a native session into the agent's own store,
+     and spawns =ah agent record= with the inherited environment. It needs
+     no hub and no network, and it runs no floor check.
+
+  So the agent, or whoever steers it through the prompt or the repository,
+  can resume a session with settings the floor refuses under the grant. Two
+  examples: a repository =.agents/config.toml= the agent edited after the
+  launch was checked, or an =AH_*= variable on the resume's command line.
+  A launch refuses both: the repository is an untrusted scope, and the
+  environment layer is the invoking user's own input. A resume skips every
+  refusal =enforce_third_party_policy_floor= makes. That includes its
+  refusal under a grant when the configuration cannot be loaded or has
+  layer errors.
+
+  What a resume keeps:
+  - A resume started inside a sandboxed session stays in that sandbox,
+    since its processes are the agent's children.
+  - The configuration loader computes the floor's clamp under the inherited
+    marker on every load. A reader that takes its value from the clamp is
+    floored on this path too.
+  - The recorder takes the overload resume's settings from trusted scopes
+    only.
+
+  The recorder reads the silence-detection settings from the merged
+  document, unfloored, today. Once task D wires
+  =SilenceDetectionSettings::from_floor= into it, the grant floor applies to
+  them on this path as well, from the inherited marker. That does not close
+  the gap: the other floor refusals still never run.
+
+  The executor route has a second gap. =ResumeAgentRequest= carries no
+  grant and no trust class, and the executor runs the continuation with no
+  floor check. The continuation is under a grant only if the dispatcher's
+  own environment carries the marker. No production code in this workspace
+  sets the marker; every setter found is in a test.
+
+** =ah acp agent claude-web= and =ah acp agent chat=
 
   Two more agents run outside =AgentStartArgs::run=, and neither applies
   the floor: =ah acp agent claude-web= (=cloud::acp_agent::run_with_config=)
@@ -54,37 +104,88 @@
   process: the first drives a Claude Code for web session, the second drives
   =ah ask= turns through the Electron automation host. Reached through
   =ah acp client --acp-agent-cmd=, the outer launch takes the check; an
-  editor driving them directly does not. Whether the floor applies to them
-  was not checked.
+  editor driving them directly does not.
+
+  Neither takes a repository's settings, as far as the code shows:
+  - =claude-web= reads its =[cloud]= section (the account and the approval
+    rules) from the user's configuration file only. From the merged
+    configuration it takes only the server access context. That context
+    holds the user file's path, for the =[servers]= catalog, and the
+    credentials directory. The credentials directory passes its own trust
+    floor: an untrusted value is replaced by the trusted one.
+  - =chat= is handed no configuration, and loads none.
+
+  The command-line entry point loads the merged configuration for every
+  command, with a repository's layers when =--repo= names one. These two use
+  nothing else from it. The silence-detection settings govern a local agent
+  process, and these two run none.
+
+  So by the rule (a launcher that can take a repository's settings takes the
+  floor) these two are exempt today. A floor check at the =ah acp agent=
+  dispatch would cover both, and would keep them covered if either starts
+  reading configuration. Failing closed is the safe default. Task D decides.
 
 * Expected
 
   Every launcher that can start an agent goes through the same floor check,
   and fails closed: the manager's answer of 2026-12-11, for task D. Under a
-  grant, a resume whose configuration the floor refuses is not launched.
+  grant, a resume whose configuration the floor refuses is not launched,
+  whichever of the four paths starts it.
 
 * Evidence
 
-  Found by reading code at agents bb2ee510df. Nothing was run.
+  Found by reading code at agents 5e4913019b. Nothing was run.
   - =crates/ah-cli/src/agent/start.rs=:
     - lines 9867 and 9980: =run=, then =run_launch=, which calls
       =enforce_third_party_policy_floor=;
-    - 9702: the check, with =report.into_result()= at 9827.
-  - =crates/ah-cli/src/session_cmd.rs=: line 1723. =ah session resume=
-    calls =resume_archived_session=.
+    - 9702: the check, with =report.into_result()= at 9827;
+    - 10428-10447: the running =ah= is put on the agent's =PATH=.
+  - =crates/ah-cli/src/session_cmd.rs=:
+    - line 1723: =ah session resume= calls =resume_archived_session=;
+    - 264-265: =ah session resume-ahr=.
   - =crates/ah-cli/src/session_resume_archived.rs=:
-    - lines 379-385: =program=, the agent binary or a pinned one;
+    - lines 246 and 279: =ResumeAhrArgs::run= calls =run_under_record=;
+    - 379-385: =program=, the agent binary or a pinned one;
     - 391 and 405: =resume_argv= for Claude Code and for Codex;
     - 782: =resume_argv=;
     - 1067 and 1113: =resume_archived_session= calls =run_under_record=;
     - 881-913 and 940-985: =run_launch_under_record= spawns
-      =ah agent record --headless … -- <argv>=.
-  - =crates/ah-cli/src/server/archived_resume_executor.rs=: line 225.
+      =ah agent record --headless … -- <argv>=. Lines 963-985 spawn it from
+      =current_exe()= with the inherited environment.
+  - =crates/ah-cli/src/server/archived_resume_executor.rs=: lines 112
+    (=resume_agent_here=) and 225.
   - =crates/ah-cli/src/server/native_resume_executor.rs=: line 182.
-  - =crates/ah-cli/src/acp.rs=: line 165 (=AcpAgentArgs::run=, =ah acp
-    agent=); =crates/ah-cli/src/cloud/acp_agent.rs=: line 129;
-    =crates/ah-cli/src/chat_acp_agent.rs=: line 108. None of the three
-    references the floor.
+  - =crates/ah-cli/src/server/in_vm_local_services.rs=: line 5017 calls
+    =resume_agent_here=.
+  - =crates/ah-executor-control-proto/src/lib.rs=: lines 561-595,
+    =ResumeAgentRequest=, with no grant or trust-class field.
+  - The marker:
+    - =crates/ah-config-types/src/session_trust.rs=: line 48
+      (=THIRD_PARTY_GRANT_ENV=);
+    - =crates/ah-rest-server/src/ahr_events.rs=: lines 1677-1702 resolve it
+      from the process environment;
+    - no =env_remove= or =env_clear= of it in =crates/ah-cli/src= or
+      =crates/ah-agents/src=, and every =set_var= of it is in a test.
+  - The environment layer: =crates/config-core/src/env.rs= line 10 builds
+    it from =AH_*= variables; =crates/config-core/src/provenance.rs= line 337
+    puts it in the invoking user's tier.
+  - =crates/ah-cli/src/config.rs=: lines 957-962 compute the floor's clamp
+    in the loader under =SessionPolicy::from_env()=.
+  - =crates/ah-cli/src/live_anti_halting.rs=:
+    - lines 313-324: the overload resume, from trusted scopes;
+    - 338 and 362: the silence-detection settings, from the merged document.
+  - claude-web and chat:
+    - =crates/ah-cli/src/main.rs=: lines 612 (the merged load) and 959-961
+      (the dispatch);
+    - =crates/ah-cli/src/acp.rs=: lines 164-173 (=AcpAgentArgs::run=; chat is
+      handed no configuration);
+    - =crates/ah-cli/src/cloud/acp_agent.rs=: lines 129-139;
+    - =crates/ah-cli/src/cloud/launch.rs=: line 1660, the =[cloud]= section
+      from the user file;
+    - =crates/ah-cli/src/server_access.rs=: lines 50-67;
+    - =crates/ah-credentials/src/config.rs=: line 356, the trust floor;
+    - =crates/ah-cli/src/chat_acp_agent.rs=: line 108, with no configuration
+      read.
   - No existing issue covers it. Searched =issues/= for these functions,
     and for resume together with the policy floor.
 
@@ -98,7 +199,8 @@
   3. refuse on =into_result()=.
 
   One gate shared by =AgentStartArgs= and the resumes keeps the two from
-  drifting apart.
+  drifting apart. The executor's resume also needs to know whether the
+  session it continues ran under a grant. Today nothing tells it.
 
 * Related
 
@@ -120,5 +222,8 @@
   agent binary. Assert that the resume is refused with the floor's refusal
   id (=third_party_silence_detection_forbidden=), and that the stub never
   ran. Today the stub runs.
+
+  The same through =ResumeAhrArgs::run= with a local recording: the path a
+  session under a grant reaches with no hub.
 
   Control: the same resume with no grant runs.
