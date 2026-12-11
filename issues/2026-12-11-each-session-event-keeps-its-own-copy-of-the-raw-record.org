@@ -1,0 +1,48 @@
+#+TITLE: Each session event keeps its own copy of its raw record, so a queue of events can hold many times the per-line limit
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 400b91c2a8
+  :area: crates/ah-agents/src/session_watchers/mod.rs
+  :kind: security
+  :severity: medium
+  :source: landing-mgr security campaign under #680/#681, 2026-12-11 (follow-up of the session watchers' capped framing)
+  :END:
+
+* Observed
+
+  The capped framing under #680/#681 bounds the line a watcher buffers at
+  32 MiB. A record within that limit is still copied into each event it
+  converts to (=SessionFileEvent::raw_json=, =mod.rs:234=,
+  =with_raw_json=). The events wait in the watcher's channel, which holds 100
+  (=mpsc::channel(100)= in each watcher's =start=). An agent that writes
+  records just under the limit can therefore make one watcher hold about
+  100 × 32 MiB = 3.2 GiB while its consumer is slow, and more when one record
+  converts to several events. The framing's own memory stays bounded. The
+  copies downstream of it are not.
+
+* Expected
+
+  The memory a watcher's queued events take is bounded too: by a byte budget
+  on the channel, by sharing one copy of a record among its events (=Arc<str>=),
+  or by both.
+
+* Evidence
+
+  Inferred by reading the code at 400b91c2a8. Not measured. The hostile-stream
+  tests (=session_watchers/hostile_stream_tests.rs=) feed one over-long line,
+  and records far smaller than the limit, so they do not exercise this.
+
+* Suggested direction
+
+  Measure first: add a hostile-stream case of 200 records of 30 MiB each, read
+  by a consumer that does not drain, and record the peak. Then share the raw
+  text among a record's events, and bound the channel by bytes as well as by
+  count.
+
+* Related
+
+  - #680/#681: the session watchers' capped framing, commit afb2355494.
+  - =issues/2026-12-11-session-watchers-keep-per-session-state-that-grows-with-the-session.org=.

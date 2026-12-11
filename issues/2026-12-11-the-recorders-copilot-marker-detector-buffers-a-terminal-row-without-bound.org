@@ -53,6 +53,15 @@
   =copilot_native_file_tool_marker_detector_caps_a_row_that_never_ends=, is
   the regression test; the fix commit deletes this file.
 
+  The test's gibibyte is its proof: it shows that the buffer stays bounded
+  over a long stream, so keep the full gibibyte in the run that lands it (the
+  owner's answer, 2026-12-11). Record that run's measured time in the fix
+  commit. Only if the measurement shows it is too slow for the suite, make
+  the default smaller and keep the full gibibyte behind an explicit opt-in (an
+  environment variable the test reads, or an =#[ignore]=d twin run by name).
+  The session that wrote the patch could not build =ah-tui=, so it has no
+  measurement of its own.
+
 #+begin_src diff
 From 055c800eafffe0e82bbfcaf927c6baf82e199fa6 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>

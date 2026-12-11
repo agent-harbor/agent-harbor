@@ -1,0 +1,53 @@
+#+TITLE: Session watchers keep per-session state that grows with the session, with no bound
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 400b91c2a8
+  :area: crates/ah-agents/src/session_watchers/
+  :kind: security
+  :severity: medium
+  :source: landing-mgr security campaign under #680/#681, 2026-12-11 (follow-up of the session watchers' capped framing)
+  :END:
+
+* Observed
+
+  The capped framing under #680/#681 bounds what a watcher buffers of one
+  line. Some watchers also remember something of every record they have read,
+  for as long as the session lasts (@400b91c2a8):
+
+  - Claude Code: =ClaudeRecordsSeen= (=claude_code.rs:324=) keeps a 32-byte
+    digest of every threaded record, and =collect_record_uuids= a =HashSet= of
+    every record =uuid=.
+  - Gemini CLI: =GeminiRecordReader= keeps every message's text and its
+    insertion order, so that a later =$patch= or =$rewindTo= record can refer
+    back to it.
+  - Copilot CLI: the set of event ids seen, which the start-from-end seed fills
+    from up to 256 MiB of the prefix.
+
+  An agent that writes many small records makes this state grow without
+  bound. It grows by tens of bytes per record for digests and ids, and by the
+  whole text for Gemini's messages.
+
+* Expected
+
+  Each kind of state has a bound, or a documented reason why the session's
+  own size bounds it. When a bound is reached, the watcher degrades visibly,
+  for example by forgetting the oldest entries and counting what it can no
+  longer match.
+
+* Evidence
+
+  Inferred by reading the code at 400b91c2a8. Not measured.
+
+* Suggested direction
+
+  Measure the growth per record for each watcher with a stream of a million
+  small records. Bound Gemini's message texts first: they are the only state
+  that grows with the size of the records rather than their count.
+
+* Related
+
+  - #680/#681: the session watchers' capped framing, commit afb2355494.
+  - =issues/2026-12-11-each-session-event-keeps-its-own-copy-of-the-raw-record.org=.

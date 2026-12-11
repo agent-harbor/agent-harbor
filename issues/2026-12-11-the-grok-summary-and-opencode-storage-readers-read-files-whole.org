@@ -1,0 +1,52 @@
+#+TITLE: The Grok session summary and the OpenCode storage records are read whole, with no bound on the file's size
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 400b91c2a8
+  :area: crates/ah-agents/src/session_watchers/store_layout.rs, crates/ah-agents/src/session_watchers/store_records.rs
+  :kind: security
+  :severity: high
+  :source: landing-mgr security campaign under #680/#681, 2026-12-11 (follow-up of the session watchers' capped framing)
+  :END:
+
+* Observed
+
+  Two readers of agent-written files outside the session watchers' loops read
+  a file whole with =std::fs::read= (@400b91c2a8):
+
+  - =read_grok_session_summary= (=store_layout.rs:199-200=) reads a Grok
+    =summary.json=. Discovery calls it for every Grok session it lists
+    (=store_layout.rs:256=).
+  - =storage_record= (=store_records.rs:229-230=) reads each OpenCode storage
+    file (session, message and part documents) that =ah session import= keeps
+    as a record (=store_records.rs:256=, =:275=, =:298=).
+
+  Grok and OpenCode write these files, and neither reader bounds the size
+  before reading.
+
+* Expected
+
+  Both read through =session_watchers::read_bounded_blocking= with the
+  per-record limit (=JsonlFramingLimits::SESSION_WATCHERS.max_line_bytes=,
+  32 MiB). A larger summary is =InvalidData=, like a summary that is not JSON.
+  A larger storage file is an error that names the file and its size. It
+  never becomes a silently missing record: the import must account for every
+  record (=specs/Fleet-Session-Archive.md= §6).
+
+* Evidence
+
+  Inferred by reading the code at 400b91c2a8. Not reproduced.
+
+* Suggested direction
+
+  Swap both reads for =read_bounded_blocking= and handle =Ok(None)= (too
+  large) as above. Each gets a test with a sparse file one byte over the
+  limit, as =jsonl_framing.rs='s
+  =a_bounded_whole_read_refuses_a_file_over_its_limit= does.
+
+* Related
+
+  - #680/#681: the session watchers' capped framing, commit afb2355494.
+  - =issues/2026-12-11-the-opencode-watcher-reads-its-json-files-whole.org=.
