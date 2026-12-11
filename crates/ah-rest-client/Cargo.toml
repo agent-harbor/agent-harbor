@@ -29,6 +29,9 @@ futures = "0.3"
 # The pacing of per-session clients (`herd`): the HTTP-date form of
 # `Retry-After`, and the jitter draws.
 httpdate = "1.0"
+# Typed calls percent-encode every path segment and query value
+# (`client::request_path`); the same version `url` already builds on.
+percent-encoding = "2.3"
 # The session-event stream's TLS connector, built once per process and handed
 # to eventsource-client (`ClientBuilder::build_with_conn`). These are the
 # versions eventsource-client 0.13 builds its own connector from, so the

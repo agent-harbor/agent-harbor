@@ -4446,6 +4446,7 @@ dependencies = [
  "httpdate",
  "hyper 0.14.32",
  "hyper-rustls 0.24.2",
+ "percent-encoding",
  "rand 0.8.6",
  "rcgen",
  "reqwest 0.12.28",

@@ -17,6 +17,7 @@ use tokio::sync::mpsc;
 
 use crate::auth::AuthConfig;
 use crate::client::RestClient;
+use crate::client::request_path::api_path;
 use crate::error::{RestClientError, RestClientResult};
 
 /// SSE event stream for session events
@@ -191,11 +192,9 @@ impl SessionEventStream {
         session_id: &str,
         after: Option<usize>,
     ) -> RestClientResult<Self> {
-        let path = match after {
-            Some(after) => format!("/api/v1/sessions/{}/events?after={}", session_id, after),
-            None => format!("/api/v1/sessions/{}/events", session_id),
-        };
-        let url = client.base_url().join(&path).map_err(RestClientError::from)?;
+        let url = api_path!("/api/v1/sessions/{}/events", session_id)?
+            .query_opt("after", after)
+            .url_on(client.base_url())?;
         Self::connect_url(client, url, false).await
     }
 
@@ -224,11 +223,9 @@ impl SessionEventStream {
         session_id: &str,
         after: Option<usize>,
     ) -> RestClientResult<Self> {
-        let path = match after {
-            Some(after) => format!("/api/v1/sessions/{}/events?after={}", session_id, after),
-            None => format!("/api/v1/sessions/{}/events", session_id),
-        };
-        let url = client.base_url().join(&path).map_err(RestClientError::from)?;
+        let url = api_path!("/api/v1/sessions/{}/events", session_id)?
+            .query_opt("after", after)
+            .url_on(client.base_url())?;
         Self::connect_url(client, url, true).await
     }
 
@@ -247,19 +244,10 @@ impl SessionEventStream {
         from: Option<&str>,
         kinds: &[&str],
     ) -> RestClientResult<Self> {
-        let mut url = client
-            .base_url()
-            .join(&format!("/api/v1/sessions/{session_id}/events"))
-            .map_err(RestClientError::from)?;
-        if from.is_some() || !kinds.is_empty() {
-            let mut query = url.query_pairs_mut();
-            if let Some(from) = from {
-                query.append_pair("from", from);
-            }
-            if !kinds.is_empty() {
-                query.append_pair("kinds", &kinds.join(","));
-            }
-        }
+        let url = api_path!("/api/v1/sessions/{}/events", session_id)?
+            .query_opt("from", from)
+            .query_opt("kinds", (!kinds.is_empty()).then(|| kinds.join(",")))
+            .url_on(client.base_url())?;
         Self::connect_url(client, url, false).await
     }
 
@@ -413,15 +401,10 @@ impl SessionEventStream {
         token: &str,
         after: Option<usize>,
     ) -> RestClientResult<Self> {
-        let mut url =
-            base_url.join(&format!("/s/{}", session_id)).map_err(RestClientError::from)?;
-        {
-            let mut qp = url.query_pairs_mut();
-            qp.append_pair("st", token);
-            if let Some(after) = after {
-                qp.append_pair("after", &after.to_string());
-            }
-        }
+        let url = api_path!("/s/{}", session_id)?
+            .query("st", token)
+            .query_opt("after", after)
+            .url_on(base_url)?;
 
         if let Some(refusal) = crate::test_isolation::off_host_refusal(url.as_str()) {
             return Err(RestClientError::RefusedUnderTest(refusal));
@@ -463,8 +446,13 @@ fn authenticated_source(
     if let Some(refusal) = crate::test_isolation::off_host_refusal(url.as_str()) {
         return Err(RestClientError::RefusedUnderTest(refusal));
     }
-    let mut builder =
-        ClientBuilder::for_url(url.as_str()).map_err(|e| RestClientError::Sse(e.to_string()))?;
+    // No redirect is followed (#696): eventsource-client sends every header
+    // given here, the credential included, on to whatever a `301`/`307`
+    // names, on any origin. The session-event routes never redirect, so a
+    // redirect ends the stream with its error instead.
+    let mut builder = ClientBuilder::for_url(url.as_str())
+        .map_err(|e| RestClientError::Sse(e.to_string()))?
+        .redirect_limit(0);
     if let Some(id) = last_event_id {
         builder = builder.last_event_id(id);
     }

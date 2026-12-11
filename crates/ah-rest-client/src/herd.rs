@@ -160,6 +160,17 @@ pub struct HubError {
     pub retry_after: Option<Duration>,
 }
 
+/// A failure without a `Retry-After`: one made before anything was sent (a
+/// request path the client refused), or an answer that named none.
+impl From<RestClientError> for HubError {
+    fn from(error: RestClientError) -> Self {
+        Self {
+            error,
+            retry_after: None,
+        }
+    }
+}
+
 impl HubError {
     /// The failure's class ([`HubFailure::of_error`]).
     pub fn failure(&self) -> HubFailure {

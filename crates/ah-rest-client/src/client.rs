@@ -24,7 +24,9 @@ use crate::team::{
 };
 use std::sync::Arc;
 
+pub(crate) mod request_path;
 mod telemetry_badge;
+use request_path::{ApiPath, api_path, path_url_on};
 pub use telemetry_badge::{
     ORG_TELEMETRY_BADGE_SETTINGS_PATH, TELEMETRY_BADGE_CONFIG_PATH, TelemetryBadgeSvgQuery,
     telemetry_badge_svg_path,
@@ -489,10 +491,13 @@ impl RestClient {
         Ok((response, auth.method))
     }
 
-    /// The HTTP client settings every [`RestClient`] shares.
+    /// The HTTP client settings every [`RestClient`] shares: the server's
+    /// trust anchors, and redirects followed only within the origin a request
+    /// was sent to ([`same_origin_redirects`]). A [`PersistentTransport`]
+    /// then follows none.
     fn http_client_builder(anchors: &[reqwest::Certificate]) -> reqwest::ClientBuilder {
         crate::trust::with_anchors(
-            HttpClient::builder().user_agent("ah-tui/1.0"),
+            HttpClient::builder().user_agent("ah-tui/1.0").redirect(same_origin_redirects()),
             anchors.iter().cloned(),
         )
     }
@@ -527,8 +532,15 @@ impl RestClient {
     /// GET `path` with this client's credential and deserialize the JSON
     /// answer. The generic counterpart of [`Self::post_json`], for callers that
     /// carry their own contract types (a health probe, a federated query).
+    ///
+    /// `path` is a path on this client's server (`/api/v1/...`, or relative
+    /// to the base URL), never a URL: one with a scheme or an authority
+    /// (`https://other/x`, `//other/x`), or holding a dot segment, is refused
+    /// before anything is sent, so the credential is presented only to the
+    /// configured origin ([`path_url_on`]). A caller that interpolates a
+    /// value into `path` percent-encodes it itself.
     pub async fn get_json<T: DeserializeOwned>(&self, path: &str) -> RestClientResult<T> {
-        self.get(path).await
+        self.request(Method::GET, path_url_on(&self.base_url, path)?, None::<&()>).await
     }
 
     /// Open a Server-Sent Events stream at `path` on this client's own
@@ -539,8 +551,11 @@ impl RestClient {
     /// request carries no timeout of its own: the stream lives until the
     /// server ends it, the transport fails, or the caller drops it, so a
     /// caller that needs liveness bounds the time between items itself.
+    ///
+    /// `path` is confined to this client's server as [`Self::get_json`]
+    /// confines it.
     pub async fn open_event_stream(&self, path: &str) -> RestClientResult<EventStream> {
-        let url = self.base_url.join(path)?;
+        let url = path_url_on(&self.base_url, path)?;
         let request =
             self.http_client.get(url).header(reqwest::header::ACCEPT, "text/event-stream");
         let response = self.send_authenticated(request).await?;
@@ -607,13 +622,7 @@ impl RestClient {
     where
         B: serde::Serialize,
     {
-        let base = self.base_for(address)?;
-        let url = base.join(path)?;
-        if url.origin() != base.origin() {
-            return Err(RestClientError::UnexpectedResponse(
-                "the request path names another server".to_string(),
-            ));
-        }
+        let url = path_url_on(self.base_for(address)?, path)?;
         let mut request = self.http_client.request(method, url).headers(headers);
         if let Some(body) = body {
             request = request.json(body);
@@ -686,12 +695,14 @@ impl RestClient {
     ///
     /// This intentionally stays generic so higher-level crates can use their
     /// own contract types without adding those dependencies to `ah-rest-client`.
+    /// `path` is confined to this client's server as [`Self::get_json`]
+    /// confines it.
     pub async fn post_json<T, B>(&self, path: &str, body: &B) -> RestClientResult<T>
     where
         T: DeserializeOwned,
         B: serde::Serialize,
     {
-        self.post(path, body).await
+        self.request(Method::POST, path_url_on(&self.base_url, path)?, Some(body)).await
     }
 
     /// Send an authenticated JSON request (`body` for `POST`/`PUT`, `None`
@@ -699,7 +710,8 @@ impl RestClient {
     /// the JSON response. For a caller whose route needs a non-credential
     /// header of its own, such as a device's `X-AH-Device-Id` with its
     /// account limits batch (milestone AL16). The credential is renewed as
-    /// for every other call.
+    /// for every other call. `path` is confined to this client's server as
+    /// [`Self::get_json`] confines it.
     pub async fn request_json_with_headers<T, B>(
         &self,
         method: Method,
@@ -711,12 +723,25 @@ impl RestClient {
         T: DeserializeOwned,
         B: serde::Serialize,
     {
-        let url = if path.starts_with("http") {
-            path.to_string()
-        } else {
-            self.base_url.join(path)?.to_string()
-        };
-        let mut request = self.http_client.request(method, &url).headers(headers);
+        self.request_with_headers(method, path_url_on(&self.base_url, path)?, headers, body)
+            .await
+    }
+
+    /// [`Self::request`] carrying `headers` besides the credential: the one
+    /// send path of [`Self::request_json_with_headers`] and the typed calls
+    /// whose route needs a header of its own.
+    async fn request_with_headers<T, B>(
+        &self,
+        method: Method,
+        url: Url,
+        headers: reqwest::header::HeaderMap,
+        body: Option<&B>,
+    ) -> RestClientResult<T>
+    where
+        T: DeserializeOwned,
+        B: serde::Serialize,
+    {
+        let mut request = self.http_client.request(method, url).headers(headers);
         if let Some(body) = body {
             request = request.json(body);
         }
@@ -729,12 +754,12 @@ impl RestClient {
         &self,
         request: &CreateTaskRequest,
     ) -> RestClientResult<CreateTaskResponse> {
-        self.post("/api/v1/tasks", request).await
+        self.post(&api_path!("/api/v1/tasks")?, request).await
     }
 
     /// Get a specific task by ID
     pub async fn get_task(&self, task_id: &str) -> RestClientResult<LongHorizonTaskResponse> {
-        let url = format!("/api/v1/tasks/{}", task_id);
+        let url = api_path!("/api/v1/tasks/{}", task_id)?;
         self.get(&url).await
     }
 
@@ -748,18 +773,11 @@ impl RestClient {
         workspace_id: Option<&str>,
         repo_id: Option<i64>,
     ) -> RestClientResult<ExtensionDefaultsResponse> {
-        let mut url = self.base_url.join("/api/v1/extensions/defaults")?;
-        {
-            let mut qp = url.query_pairs_mut();
-            qp.append_pair("scope", scope.as_str());
-            if let Some(id) = workspace_id {
-                qp.append_pair("workspaceId", id);
-            }
-            if let Some(id) = repo_id {
-                qp.append_pair("repoId", &id.to_string());
-            }
-        }
-        self.get(url.as_ref()).await
+        let path = api_path!("/api/v1/extensions/defaults")?
+            .query("scope", scope.as_str())
+            .query_opt("workspaceId", workspace_id)
+            .query_opt("repoId", repo_id);
+        self.get(&path).await
     }
 
     /// Edit a scope's enabled Extra defaults (EX17): add/remove Extras (removals
@@ -769,18 +787,18 @@ impl RestClient {
         &self,
         request: &SetExtensionDefaultsRequest,
     ) -> RestClientResult<ExtensionDefaultsResponse> {
-        self.put("/api/v1/extensions/defaults", request).await
+        self.put(&api_path!("/api/v1/extensions/defaults")?, request).await
     }
 
     /// Get the deprecated task-level workspace diff.
     pub async fn get_task_diff(&self, task_id: &str) -> RestClientResult<TaskDiffResponse> {
-        let url = format!("/api/v1/tasks/{}/diff", task_id);
+        let url = api_path!("/api/v1/tasks/{}/diff", task_id)?;
         self.get(&url).await
     }
 
     /// List sessions belonging to a task.
     pub async fn get_task_sessions(&self, task_id: &str) -> RestClientResult<TaskSessionsResponse> {
-        let url = format!("/api/v1/tasks/{}/sessions", task_id);
+        let url = api_path!("/api/v1/tasks/{}/sessions", task_id)?;
         self.get(&url).await
     }
 
@@ -789,7 +807,7 @@ impl RestClient {
         &self,
         task_id: &str,
     ) -> RestClientResult<MilestoneProgressResponse> {
-        let url = format!("/api/v1/tasks/{}/milestones", task_id);
+        let url = api_path!("/api/v1/tasks/{}/milestones", task_id)?;
         self.get(&url).await
     }
 
@@ -799,7 +817,7 @@ impl RestClient {
         task_id: &str,
         request: &PauseTaskRequest,
     ) -> RestClientResult<TaskControlResponse> {
-        let url = format!("/api/v1/tasks/{}/pause", task_id);
+        let url = api_path!("/api/v1/tasks/{}/pause", task_id)?;
         self.post(&url, request).await
     }
 
@@ -809,19 +827,19 @@ impl RestClient {
         task_id: &str,
         request: &ResumeTaskRequest,
     ) -> RestClientResult<TaskControlResponse> {
-        let url = format!("/api/v1/tasks/{}/resume", task_id);
+        let url = api_path!("/api/v1/tasks/{}/resume", task_id)?;
         self.post(&url, request).await
     }
 
     /// Gracefully stop all actionable sessions belonging to a task.
     pub async fn stop_task(&self, task_id: &str) -> RestClientResult<TaskControlResponse> {
-        let url = format!("/api/v1/tasks/{}/stop", task_id);
+        let url = api_path!("/api/v1/tasks/{}/stop", task_id)?;
         self.post(&url, &()).await
     }
 
     /// Force-cancel all actionable sessions belonging to a task.
     pub async fn cancel_task(&self, task_id: &str) -> RestClientResult<TaskControlResponse> {
-        let url = format!("/api/v1/tasks/{}", task_id);
+        let url = api_path!("/api/v1/tasks/{}", task_id)?;
         self.delete(&url).await
     }
 
@@ -830,16 +848,11 @@ impl RestClient {
         &self,
         query: Option<&ListSnapshotsQuery>,
     ) -> RestClientResult<ListSnapshotsResponse> {
-        let mut url = self.base_url.join("/api/v1/snapshots")?;
-
+        let mut path = api_path!("/api/v1/snapshots")?;
         if let Some(query) = query {
-            let query_params = self.build_query_params(query);
-            if !query_params.is_empty() {
-                url.set_query(Some(&query_params));
-            }
+            path = path.query_params(query);
         }
-
-        self.get(url.as_ref()).await
+        self.get(&path).await
     }
 
     /// Create a task-management AgentHarborFS snapshot.
@@ -847,18 +860,18 @@ impl RestClient {
         &self,
         request: &CreateSnapshotRequest,
     ) -> RestClientResult<SnapshotMetadata> {
-        self.post("/api/v1/snapshots", request).await
+        self.post(&api_path!("/api/v1/snapshots")?, request).await
     }
 
     /// Fetch task-management AgentHarborFS snapshot metadata by local or content ID.
     pub async fn get_snapshot(&self, id: &str) -> RestClientResult<SnapshotMetadata> {
-        let url = format!("/api/v1/snapshots/{}", id);
+        let url = api_path!("/api/v1/snapshots/{}", id)?;
         self.get(&url).await
     }
 
     /// Delete a task-management AgentHarborFS snapshot by local or content ID.
     pub async fn delete_snapshot(&self, id: &str) -> RestClientResult<DeleteSnapshotResponse> {
-        let url = format!("/api/v1/snapshots/{}", id);
+        let url = api_path!("/api/v1/snapshots/{}", id)?;
         self.delete(&url).await
     }
 
@@ -868,9 +881,8 @@ impl RestClient {
         id: &str,
         against: &str,
     ) -> RestClientResult<SnapshotDiffResponse> {
-        let mut url = self.base_url.join(&format!("/api/v1/snapshots/{}/diff", id))?;
-        url.query_pairs_mut().append_pair("against", against);
-        self.get(url.as_ref()).await
+        let path = api_path!("/api/v1/snapshots/{}/diff", id)?.query("against", against);
+        self.get(&path).await
     }
 
     /// List task-management AgentHarborFS branches.
@@ -878,16 +890,11 @@ impl RestClient {
         &self,
         query: Option<&ListAgentHarborFsBranchesQuery>,
     ) -> RestClientResult<ListAgentHarborFsBranchesResponse> {
-        let mut url = self.base_url.join("/api/v1/branches")?;
-
+        let mut path = api_path!("/api/v1/branches")?;
         if let Some(query) = query {
-            let query_params = self.build_query_params(query);
-            if !query_params.is_empty() {
-                url.set_query(Some(&query_params));
-            }
+            path = path.query_params(query);
         }
-
-        self.get(url.as_ref()).await
+        self.get(&path).await
     }
 
     /// Create a task-management AgentHarborFS branch from a snapshot.
@@ -908,16 +915,8 @@ impl RestClient {
         request: &CreateAgentHarborFsBranchRequest,
         executor_id: Option<&str>,
     ) -> RestClientResult<AgentHarborFsBranchInfo> {
-        match executor_id {
-            Some(executor_id) => {
-                let mut path = url::Url::parse("http://localhost/api/v1/branches")
-                    .expect("static path parses");
-                path.query_pairs_mut().append_pair("executorId", executor_id);
-                let path = format!("{}?{}", path.path(), path.query().unwrap_or_default());
-                self.post(&path, request).await
-            }
-            None => self.post("/api/v1/branches", request).await,
-        }
+        let path = api_path!("/api/v1/branches")?.query_opt("executorId", executor_id);
+        self.post(&path, request).await
     }
 
     /// Fetch task-management AgentHarborFS branch metadata.
@@ -925,7 +924,7 @@ impl RestClient {
         &self,
         id: &str,
     ) -> RestClientResult<AgentHarborFsBranchInfo> {
-        let url = format!("/api/v1/branches/{}", id);
+        let url = api_path!("/api/v1/branches/{}", id)?;
         self.get(&url).await
     }
 
@@ -934,7 +933,7 @@ impl RestClient {
         &self,
         id: &str,
     ) -> RestClientResult<DeleteAgentHarborFsBranchResponse> {
-        let url = format!("/api/v1/branches/{}", id);
+        let url = api_path!("/api/v1/branches/{}", id)?;
         self.delete(&url).await
     }
 
@@ -943,7 +942,7 @@ impl RestClient {
         &self,
         id: &str,
     ) -> RestClientResult<AgentHarborFsBranchDiffResponse> {
-        let url = format!("/api/v1/branches/{}/diff", id);
+        let url = api_path!("/api/v1/branches/{}/diff", id)?;
         self.get(&url).await
     }
 
@@ -953,12 +952,8 @@ impl RestClient {
         algorithm: &str,
         hash: &str,
     ) -> RestClientResult<AgentHarborFsBlobDocument> {
-        let url = self
-            .base_url
-            .join(&format!(
-                "/api/v1/agentharborfs/blobs/{}/{}",
-                algorithm, hash
-            ))?
+        let url = api_path!("/api/v1/agentharborfs/blobs/{}/{}", algorithm, hash)?
+            .url_on(&self.base_url)?
             .to_string();
         let request = self.http_client.get(&url);
 
@@ -988,7 +983,7 @@ impl RestClient {
         query: Option<&AgentHarborFsManifestQuery>,
     ) -> RestClientResult<AgentHarborFsManifestDocument> {
         let url = self.agentharborfs_manifest_url(
-            &format!("/api/v1/agentharborfs/branches/{id}/manifest"),
+            &api_path!("/api/v1/agentharborfs/branches/{}/manifest", id)?,
             query,
         )?;
         self.get_agentharborfs_manifest(url.as_ref()).await
@@ -1001,7 +996,7 @@ impl RestClient {
         query: Option<&AgentHarborFsManifestQuery>,
     ) -> RestClientResult<AgentHarborFsManifestDocument> {
         let url = self.agentharborfs_manifest_url(
-            &format!("/api/v1/agentharborfs/snapshots/{id}/manifest"),
+            &api_path!("/api/v1/agentharborfs/snapshots/{}/manifest", id)?,
             query,
         )?;
         self.get_agentharborfs_manifest(url.as_ref()).await
@@ -1013,8 +1008,10 @@ impl RestClient {
         id: &str,
         query: Option<&AgentHarborFsAhrExportQuery>,
     ) -> RestClientResult<AgentHarborFsAhrDocument> {
-        let url =
-            self.agentharborfs_ahr_url(&format!("/api/v1/agentharborfs/branches/{id}/ahr"), query)?;
+        let url = self.agentharborfs_ahr_url(
+            &api_path!("/api/v1/agentharborfs/branches/{}/ahr", id)?,
+            query,
+        )?;
         self.get_agentharborfs_ahr(url.as_ref()).await
     }
 
@@ -1024,8 +1021,10 @@ impl RestClient {
         id: &str,
         query: Option<&AgentHarborFsAhrExportQuery>,
     ) -> RestClientResult<AgentHarborFsAhrDocument> {
-        let url = self
-            .agentharborfs_ahr_url(&format!("/api/v1/agentharborfs/snapshots/{id}/ahr"), query)?;
+        let url = self.agentharborfs_ahr_url(
+            &api_path!("/api/v1/agentharborfs/snapshots/{}/ahr", id)?,
+            query,
+        )?;
         self.get_agentharborfs_ahr(url.as_ref()).await
     }
 
@@ -1034,7 +1033,7 @@ impl RestClient {
         &self,
         id: &str,
     ) -> RestClientResult<AgentHarborFsBranchStatusResponse> {
-        let url = format!("/api/v1/agentharborfs/branches/{}/status", id);
+        let url = api_path!("/api/v1/agentharborfs/branches/{}/status", id)?;
         self.get(&url).await
     }
 
@@ -1043,7 +1042,7 @@ impl RestClient {
         &self,
         request: &CreateAgentHarborFsImportRequest,
     ) -> RestClientResult<CreateAgentHarborFsImportResponse> {
-        self.post("/api/v1/agentharborfs/imports", request).await
+        self.post(&api_path!("/api/v1/agentharborfs/imports")?, request).await
     }
 
     /// Import an AHR file carrying an AgentHarborFS snapshot payload.
@@ -1051,7 +1050,7 @@ impl RestClient {
         &self,
         bytes: Vec<u8>,
     ) -> RestClientResult<CreateAgentHarborFsImportResponse> {
-        let url = self.base_url.join("/api/v1/agentharborfs/imports/ahr")?;
+        let url = api_path!("/api/v1/agentharborfs/imports/ahr")?.url_on(&self.base_url)?;
         let request = self
             .http_client
             .post(url)
@@ -1082,10 +1081,9 @@ impl RestClient {
         device_id: Option<&str>,
         dry_run: bool,
     ) -> RestClientResult<Response> {
-        let mut url = self.base_url.join("/api/v1/chat-history/import")?;
-        if dry_run {
-            url.set_query(Some("dry_run=true"));
-        }
+        let url = api_path!("/api/v1/chat-history/import")?
+            .query_opt("dry_run", dry_run.then_some("true"))
+            .url_on(&self.base_url)?;
         let mut request = self
             .http_client
             .post(url)
@@ -1105,7 +1103,7 @@ impl RestClient {
         &self,
         import_id: &str,
     ) -> RestClientResult<DeleteAgentHarborFsImportResponse> {
-        let url = format!("/api/v1/agentharborfs/imports/{}", import_id);
+        let url = api_path!("/api/v1/agentharborfs/imports/{}", import_id)?;
         self.delete(&url).await
     }
 
@@ -1115,7 +1113,7 @@ impl RestClient {
         branch_id: &str,
         request: &AgentHarborFsPrefetchRequest,
     ) -> RestClientResult<AgentHarborFsPrefetchResponse> {
-        let url = format!("/api/v1/agentharborfs/branches/{}/prefetch", branch_id);
+        let url = api_path!("/api/v1/agentharborfs/branches/{}/prefetch", branch_id)?;
         self.post(&url, request).await
     }
 
@@ -1124,7 +1122,7 @@ impl RestClient {
         &self,
         request: &CreateAgentHarborFsShareRequest,
     ) -> RestClientResult<CreateAgentHarborFsShareResponse> {
-        self.post("/api/v1/agentharborfs/share", request).await
+        self.post(&api_path!("/api/v1/agentharborfs/share")?, request).await
     }
 
     /// Revoke an AgentHarborFS share capability token by revocation ID.
@@ -1132,7 +1130,7 @@ impl RestClient {
         &self,
         token_id: &str,
     ) -> RestClientResult<DeleteAgentHarborFsShareResponse> {
-        let url = format!("/api/v1/agentharborfs/share/{}", token_id);
+        let url = api_path!("/api/v1/agentharborfs/share/{}", token_id)?;
         self.delete(&url).await
     }
 
@@ -1145,7 +1143,7 @@ impl RestClient {
         session_id: &str,
         request: &ah_rest_api_contract::sharing::MintShareRequest,
     ) -> RestClientResult<ah_rest_api_contract::sharing::MintShareResponse> {
-        let url = format!("/api/v1/sessions/{}/shares", session_id);
+        let url = api_path!("/api/v1/sessions/{}/shares", session_id)?;
         self.post(&url, request).await
     }
 
@@ -1155,7 +1153,7 @@ impl RestClient {
         &self,
         session_id: &str,
     ) -> RestClientResult<ah_rest_api_contract::sharing::ShareListResponse> {
-        let url = format!("/api/v1/sessions/{}/shares", session_id);
+        let url = api_path!("/api/v1/sessions/{}/shares", session_id)?;
         self.get(&url).await
     }
 
@@ -1168,7 +1166,7 @@ impl RestClient {
         session_id: &str,
         grant_id: &str,
     ) -> RestClientResult<()> {
-        let url = format!("/api/v1/sessions/{}/shares/{}", session_id, grant_id);
+        let url = api_path!("/api/v1/sessions/{}/shares/{}", session_id, grant_id)?;
         self.delete(&url).await
     }
 
@@ -1210,14 +1208,10 @@ impl RestClient {
         requested_mode: Option<ah_rest_api_contract::sharing::ShareMode>,
         identity: Option<&ah_rest_api_contract::sharing::GranteeIdentity>,
     ) -> RestClientResult<ah_rest_api_contract::sharing::SharedViewDescriptor> {
-        let mut url = self.base_url.join(&format!("/api/v1/shared/{}", session_id))?;
-        {
-            let mut qp = url.query_pairs_mut();
-            qp.append_pair("st", token);
-            if let Some(mode) = requested_mode {
-                qp.append_pair("mode", mode.as_str());
-            }
-        }
+        let url = api_path!("/api/v1/shared/{}", session_id)?
+            .query("st", token)
+            .query_opt("mode", requested_mode.map(|mode| mode.as_str()))
+            .url_on(&self.base_url)?;
         let mut request = self.http_client.get(url);
         if let Some(identity) = identity {
             request = Self::attributed(request, identity)?;
@@ -1247,8 +1241,9 @@ impl RestClient {
         token: &str,
         identity: &ah_rest_api_contract::sharing::GranteeIdentity,
     ) -> RestClientResult<ah_rest_api_contract::sharing::DriveJoinResponse> {
-        let mut url = self.base_url.join(&format!("/api/v1/shared/{}/join", session_id))?;
-        url.query_pairs_mut().append_pair("st", token);
+        let url = api_path!("/api/v1/shared/{}/join", session_id)?
+            .query("st", token)
+            .url_on(&self.base_url)?;
         let response = self
             .send_authenticated(Self::attributed(self.http_client.post(url), identity)?)
             .await?;
@@ -1266,8 +1261,9 @@ impl RestClient {
         display_name: Option<&str>,
         identity: &ah_rest_api_contract::sharing::GranteeIdentity,
     ) -> RestClientResult<ah_rest_api_contract::sharing::DriveMessageResponse> {
-        let mut url = self.base_url.join(&format!("/api/v1/shared/{}/drive", session_id))?;
-        url.query_pairs_mut().append_pair("st", token);
+        let url = api_path!("/api/v1/shared/{}/drive", session_id)?
+            .query("st", token)
+            .url_on(&self.base_url)?;
         let mut body = serde_json::json!({ "message": message });
         if let Some(display_name) = display_name {
             body["displayName"] = serde_json::Value::String(display_name.to_string());
@@ -1287,7 +1283,8 @@ impl RestClient {
         message: &str,
         identity: &ah_rest_api_contract::sharing::GranteeIdentity,
     ) -> RestClientResult<ah_rest_api_contract::suggestions::SubmitSuggestionResponse> {
-        let url = self.base_url.join(&format!("/api/v1/sessions/{}/suggestions", session_id))?;
+        let url =
+            api_path!("/api/v1/sessions/{}/suggestions", session_id)?.url_on(&self.base_url)?;
         let body = ah_rest_api_contract::suggestions::SubmitSuggestionRequest {
             input: message.to_string(),
             display_name: None,
@@ -1316,9 +1313,9 @@ impl RestClient {
         display_name: Option<&str>,
         identity: &ah_rest_api_contract::sharing::GranteeIdentity,
     ) -> RestClientResult<ah_rest_api_contract::suggestions::SubmitSuggestionResponse> {
-        let mut url =
-            self.base_url.join(&format!("/api/v1/sessions/{}/suggestions", session_id))?;
-        url.query_pairs_mut().append_pair("st", token);
+        let url = api_path!("/api/v1/sessions/{}/suggestions", session_id)?
+            .query("st", token)
+            .url_on(&self.base_url)?;
         let body = ah_rest_api_contract::suggestions::SubmitSuggestionRequest {
             input: message.to_string(),
             display_name: display_name.map(|s| s.to_string()),
@@ -1337,12 +1334,9 @@ impl RestClient {
         session_id: &str,
         status: Option<&str>,
     ) -> RestClientResult<ah_rest_api_contract::suggestions::ListSuggestionsResponse> {
-        let mut url =
-            self.base_url.join(&format!("/api/v1/sessions/{}/suggestions", session_id))?;
-        if let Some(status) = status {
-            url.query_pairs_mut().append_pair("status", status);
-        }
-        self.get(url.as_ref()).await
+        let path =
+            api_path!("/api/v1/sessions/{}/suggestions", session_id)?.query_opt("status", status);
+        self.get(&path).await
     }
 
     /// Approve (or **edit-and-approve**) a held moderated-driving proposal
@@ -1359,10 +1353,11 @@ impl RestClient {
         suggestion_id: &str,
         edited_body: Option<&str>,
     ) -> RestClientResult<ah_rest_api_contract::suggestions::ResolveSuggestionResponse> {
-        let url = format!(
+        let url = api_path!(
             "/api/v1/sessions/{}/suggestions/{}/approve",
-            session_id, suggestion_id
-        );
+            session_id,
+            suggestion_id
+        )?;
         let body = ah_rest_api_contract::suggestions::ApproveSuggestionRequest {
             edited_body: edited_body.map(|s| s.to_string()),
         };
@@ -1379,10 +1374,11 @@ impl RestClient {
         suggestion_id: &str,
         reason: Option<&str>,
     ) -> RestClientResult<ah_rest_api_contract::suggestions::ResolveSuggestionResponse> {
-        let url = format!(
+        let url = api_path!(
             "/api/v1/sessions/{}/suggestions/{}/dismiss",
-            session_id, suggestion_id
-        );
+            session_id,
+            suggestion_id
+        )?;
         let body = ah_rest_api_contract::suggestions::DismissSuggestionRequest {
             reason: reason.map(|s| s.to_string()),
         };
@@ -1407,7 +1403,7 @@ impl RestClient {
 
     /// Diff a session through its AgentHarborFS snapshot anchors.
     pub async fn diff_session(&self, session_id: &str) -> RestClientResult<SessionDiffResponse> {
-        let url = format!("/api/v1/sessions/{}/diff", session_id);
+        let url = api_path!("/api/v1/sessions/{}/diff", session_id)?;
         self.get(&url).await
     }
 
@@ -1418,9 +1414,10 @@ impl RestClient {
         from: &str,
         to: &str,
     ) -> RestClientResult<SandboxRetargetResponse> {
-        let mut url = self.base_url.join(&format!("/api/v1/sessions/{}/sandbox-diff", id))?;
-        url.query_pairs_mut().append_pair("from", from).append_pair("to", to);
-        self.post(url.as_ref(), &()).await
+        let path = api_path!("/api/v1/sessions/{}/sandbox-diff", id)?
+            .query("from", from)
+            .query("to", to);
+        self.post(&path, &()).await
     }
 
     /// Call the retired OS-level editor retarget endpoint.
@@ -1432,7 +1429,7 @@ impl RestClient {
         id: &str,
         request: &SandboxRetargetRequest,
     ) -> RestClientResult<SandboxRetargetResponse> {
-        let url = format!("/api/v1/sessions/{}/sandbox-retarget", id);
+        let url = api_path!("/api/v1/sessions/{}/sandbox-retarget", id)?;
         self.post(&url, request).await
     }
 
@@ -1444,10 +1441,10 @@ impl RestClient {
         path: &str,
         bytes: Vec<u8>,
     ) -> RestClientResult<EditorStashResponse> {
-        let mut url = self.base_url.join(&format!("/api/v1/sessions/{}/stash", id))?;
-        url.query_pairs_mut()
-            .append_pair("editor_pid", &editor_pid.to_string())
-            .append_pair("path", path);
+        let url = api_path!("/api/v1/sessions/{}/stash", id)?
+            .query("editor_pid", editor_pid)
+            .query("path", path)
+            .url_on(&self.base_url)?;
         let request = self
             .http_client
             .post(url)
@@ -1476,10 +1473,10 @@ impl RestClient {
         path: &str,
         range: Option<&str>,
     ) -> RestClientResult<EditorStashDocument> {
-        let mut url = self.base_url.join(&format!("/api/v1/sessions/{}/stash", id))?;
-        url.query_pairs_mut()
-            .append_pair("editor_pid", &editor_pid.to_string())
-            .append_pair("path", path);
+        let url = api_path!("/api/v1/sessions/{}/stash", id)?
+            .query("editor_pid", editor_pid)
+            .query("path", path)
+            .url_on(&self.base_url)?;
         let mut request = self.http_client.get(url);
         if let Some(range) = range {
             request = request.header(RANGE, range);
@@ -1514,16 +1511,11 @@ impl RestClient {
         session_id: &str,
         query: Option<&ListSessionFilesQuery>,
     ) -> RestClientResult<ListSessionFilesResponse> {
-        let mut url = self.base_url.join(&format!("/api/v1/sessions/{}/files", session_id))?;
-
+        let mut path = api_path!("/api/v1/sessions/{}/files", session_id)?;
         if let Some(query) = query {
-            let query_params = self.build_query_params(query);
-            if !query_params.is_empty() {
-                url.set_query(Some(&query_params));
-            }
+            path = path.query_params(query);
         }
-
-        self.get(url.as_ref()).await
+        self.get(&path).await
     }
 
     /// Fetch metadata for one file modified in a session diff.
@@ -1533,13 +1525,11 @@ impl RestClient {
         path: &str,
         query: Option<&SessionFileQuery>,
     ) -> RestClientResult<SessionFileMetadata> {
-        let encoded_path = encode_file_path(path);
-        let mut url = self.base_url.join(&format!(
-            "/api/v1/sessions/{}/files/{}",
-            session_id, encoded_path
-        ))?;
-        append_session_file_query(&mut url, query);
-        self.get(url.as_ref()).await
+        let path = with_session_file_query(
+            api_path!("/api/v1/sessions/{}/files/{*}", session_id, path)?,
+            query,
+        );
+        self.get(&path).await
     }
 
     /// Diff one file through a session's AgentHarborFS snapshot anchors.
@@ -1549,18 +1539,11 @@ impl RestClient {
         path: &str,
         query: Option<&SessionFileDiffQuery>,
     ) -> RestClientResult<SessionFileDiffResponse> {
-        let encoded_path = encode_file_path(path);
-        let mut url = self.base_url.join(&format!(
-            "/api/v1/sessions/{}/diff/{}",
-            session_id, encoded_path
-        ))?;
+        let mut path = api_path!("/api/v1/sessions/{}/diff/{*}", session_id, path)?;
         if let Some(query) = query {
-            let query_params = self.build_query_params(query);
-            if !query_params.is_empty() {
-                url.set_query(Some(&query_params));
-            }
+            path = path.query_params(query);
         }
-        self.get(url.as_ref()).await
+        self.get(&path).await
     }
 
     /// Branch a session from a persisted AgentHarborFS snapshot or minimal moment ID.
@@ -1569,7 +1552,7 @@ impl RestClient {
         session_id: &str,
         request: &SessionBranchRequest,
     ) -> RestClientResult<SessionBranchResponse> {
-        let url = format!("/api/v1/sessions/{}/branch", session_id);
+        let url = api_path!("/api/v1/sessions/{}/branch", session_id)?;
         self.post(&url, request).await
     }
 
@@ -1578,7 +1561,7 @@ impl RestClient {
         &self,
         session_id: &str,
     ) -> RestClientResult<SessionTimelineResponse> {
-        let url = format!("/api/v1/sessions/{}/timeline", session_id);
+        let url = api_path!("/api/v1/sessions/{}/timeline", session_id)?;
         self.get(&url).await
     }
 
@@ -1588,15 +1571,11 @@ impl RestClient {
         session_id: &str,
         query: Option<&ListSessionFsSnapshotsQuery>,
     ) -> RestClientResult<ListSessionFsSnapshotsResponse> {
-        let mut url =
-            self.base_url.join(&format!("/api/v1/sessions/{}/fs-snapshots", session_id))?;
+        let mut path = api_path!("/api/v1/sessions/{}/fs-snapshots", session_id)?;
         if let Some(query) = query {
-            let query_params = self.build_query_params(query);
-            if !query_params.is_empty() {
-                url.set_query(Some(&query_params));
-            }
+            path = path.query_params(query);
         }
-        self.get(url.as_ref()).await
+        self.get(&path).await
     }
 
     /// Create a named filesystem snapshot for a session timeline.
@@ -1605,7 +1584,7 @@ impl RestClient {
         session_id: &str,
         request: &CreateSessionFsSnapshotRequest,
     ) -> RestClientResult<SessionFsSnapshot> {
-        let url = format!("/api/v1/sessions/{}/fs-snapshots", session_id);
+        let url = api_path!("/api/v1/sessions/{}/fs-snapshots", session_id)?;
         self.post(&url, request).await
     }
 
@@ -1617,7 +1596,7 @@ impl RestClient {
         session_id: &str,
         request: &ReclaimSessionFsSnapshotsRequest,
     ) -> RestClientResult<ReclaimSessionFsSnapshotsResponse> {
-        let url = format!("/api/v1/sessions/{}/fs-snapshots/reclaim", session_id);
+        let url = api_path!("/api/v1/sessions/{}/fs-snapshots/reclaim", session_id)?;
         self.post(&url, request).await
     }
 
@@ -1627,7 +1606,7 @@ impl RestClient {
         session_id: &str,
         request: &CreateSessionMomentRequest,
     ) -> RestClientResult<SessionMoment> {
-        let url = format!("/api/v1/sessions/{}/moments", session_id);
+        let url = api_path!("/api/v1/sessions/{}/moments", session_id)?;
         self.post(&url, request).await
     }
 
@@ -1637,7 +1616,7 @@ impl RestClient {
         session_id: &str,
         request: &SessionSeekRequest,
     ) -> RestClientResult<SessionSeekResponse> {
-        let url = format!("/api/v1/sessions/{}/seek", session_id);
+        let url = api_path!("/api/v1/sessions/{}/seek", session_id)?;
         self.post(&url, request).await
     }
 
@@ -1647,7 +1626,7 @@ impl RestClient {
         session_id: &str,
         request: &SessionBranchFromMomentRequest,
     ) -> RestClientResult<SessionBranchFromMomentResponse> {
-        let url = format!("/api/v1/sessions/{}/session-branch", session_id);
+        let url = api_path!("/api/v1/sessions/{}/session-branch", session_id)?;
         self.post(&url, request).await
     }
 
@@ -1656,7 +1635,7 @@ impl RestClient {
         &self,
         session_id: &str,
     ) -> RestClientResult<SessionBranchesResponse> {
-        let url = format!("/api/v1/sessions/{}/branches", session_id);
+        let url = api_path!("/api/v1/sessions/{}/branches", session_id)?;
         self.get(&url).await
     }
 
@@ -1666,7 +1645,7 @@ impl RestClient {
         session_id: &str,
         request: &SessionSummarizeRequest,
     ) -> RestClientResult<SessionSummarizeResponse> {
-        let url = format!("/api/v1/sessions/{}/summarize", session_id);
+        let url = api_path!("/api/v1/sessions/{}/summarize", session_id)?;
         self.post(&url, request).await
     }
 
@@ -1676,14 +1655,11 @@ impl RestClient {
         session_id: &str,
         query: Option<&SessionRecordingQuery>,
     ) -> RestClientResult<SessionRecordingResponse> {
-        let mut url = self.base_url.join(&format!("/api/v1/sessions/{}/recording", session_id))?;
+        let mut path = api_path!("/api/v1/sessions/{}/recording", session_id)?;
         if let Some(query) = query {
-            let query_params = self.build_query_params(query);
-            if !query_params.is_empty() {
-                url.set_query(Some(&query_params));
-            }
+            path = path.query_params(query);
         }
-        self.get(url.as_ref()).await
+        self.get(&path).await
     }
 
     /// Session-Sharing M13 follower RPC: list the session's terminal
@@ -1693,7 +1669,7 @@ impl RestClient {
         &self,
         session_id: &str,
     ) -> RestClientResult<RecordingMomentIndexResponse> {
-        let url = format!("/api/v1/sessions/{}/recording/moments", session_id);
+        let url = api_path!("/api/v1/sessions/{}/recording/moments", session_id)?;
         self.get(&url).await
     }
 
@@ -1705,7 +1681,7 @@ impl RestClient {
         session_id: &str,
         request: &RecordingSeekRequest,
     ) -> RestClientResult<RecordingSeekResponse> {
-        let url = format!("/api/v1/sessions/{}/recording/seek", session_id);
+        let url = api_path!("/api/v1/sessions/{}/recording/seek", session_id)?;
         self.post(&url, request).await
     }
 
@@ -1717,17 +1693,11 @@ impl RestClient {
         session_id: &str,
         query: Option<&RecordingHistoryQuery>,
     ) -> RestClientResult<RecordingHistoryResponse> {
-        let mut url = self.base_url.join(&format!(
-            "/api/v1/sessions/{}/recording/history",
-            session_id
-        ))?;
+        let mut path = api_path!("/api/v1/sessions/{}/recording/history", session_id)?;
         if let Some(query) = query {
-            let query_params = self.build_query_params(query);
-            if !query_params.is_empty() {
-                url.set_query(Some(&query_params));
-            }
+            path = path.query_params(query);
         }
-        self.get(url.as_ref()).await
+        self.get(&path).await
     }
 
     /// Read bytes from the selected AgentHarborFS branch head snapshot.
@@ -1746,10 +1716,8 @@ impl RestClient {
         path: &str,
         range: Option<&str>,
     ) -> RestClientResult<AgentHarborFsBranchFileDocument> {
-        let encoded_path = encode_file_path(path);
-        let url = self
-            .base_url
-            .join(&format!("/api/v1/branches/{}/files/{}", id, encoded_path))?
+        let url = api_path!("/api/v1/branches/{}/files/{*}", id, path)?
+            .url_on(&self.base_url)?
             .to_string();
         let mut request = self.http_client.get(&url);
         if let Some(range) = range {
@@ -1787,8 +1755,7 @@ impl RestClient {
         bytes: Vec<u8>,
         expected_head: Option<&str>,
     ) -> RestClientResult<BranchFsMutationResponse> {
-        let encoded_path = encode_file_path(path);
-        let url = self.base_url.join(&format!("/api/v1/branches/{}/files/{}", id, encoded_path))?;
+        let url = api_path!("/api/v1/branches/{}/files/{*}", id, path)?.url_on(&self.base_url)?;
         let mut request = self
             .http_client
             .request(Method::PUT, url)
@@ -1811,11 +1778,8 @@ impl RestClient {
         path: &str,
         expected_head: Option<&str>,
     ) -> RestClientResult<BranchFsMutationResponse> {
-        let encoded_path = encode_file_path(path);
-        let url = self.base_url.join(&format!(
-            "/api/v1/branches/{}/directories/{}",
-            id, encoded_path
-        ))?;
+        let url =
+            api_path!("/api/v1/branches/{}/directories/{*}", id, path)?.url_on(&self.base_url)?;
         let mut request = self.http_client.request(Method::POST, url);
         if let Some(expected_head) = expected_head {
             request = request.header(IF_MATCH, format!("\"{expected_head}\""));
@@ -1834,8 +1798,7 @@ impl RestClient {
         path: &str,
         expected_head: Option<&str>,
     ) -> RestClientResult<BranchFsMutationResponse> {
-        let encoded_path = encode_file_path(path);
-        let url = self.base_url.join(&format!("/api/v1/branches/{}/files/{}", id, encoded_path))?;
+        let url = api_path!("/api/v1/branches/{}/files/{*}", id, path)?.url_on(&self.base_url)?;
         let mut request = self.http_client.request(Method::DELETE, url);
         if let Some(expected_head) = expected_head {
             request = request.header(IF_MATCH, format!("\"{expected_head}\""));
@@ -1854,7 +1817,7 @@ impl RestClient {
         request_body: &BranchFsMoveRequest,
         expected_head: Option<&str>,
     ) -> RestClientResult<BranchFsMutationResponse> {
-        let url = self.base_url.join(&format!("/api/v1/branches/{}/moves", id))?;
+        let url = api_path!("/api/v1/branches/{}/moves", id)?.url_on(&self.base_url)?;
         let mut request = self
             .http_client
             .request(Method::POST, url)
@@ -1887,12 +1850,11 @@ impl RestClient {
         range: Option<&str>,
         query: Option<&SessionFileQuery>,
     ) -> RestClientResult<SessionFileDocument> {
-        let encoded_path = encode_file_path(path);
-        let mut url = self.base_url.join(&format!(
-            "/api/v1/sessions/{}/files/content/{}",
-            session_id, encoded_path
-        ))?;
-        append_session_file_query(&mut url, query);
+        let url = with_session_file_query(
+            api_path!("/api/v1/sessions/{}/files/content/{*}", session_id, path)?,
+            query,
+        )
+        .url_on(&self.base_url)?;
         let mut request = self.http_client.get(url);
         if let Some(range) = range {
             request = request.header(RANGE, range);
@@ -1926,14 +1888,11 @@ impl RestClient {
         &self,
         filters: Option<&FilterQuery>,
     ) -> RestClientResult<SessionListResponse> {
-        let mut url = self.base_url.join("/api/v1/sessions")?;
-
+        let mut path = api_path!("/api/v1/sessions")?;
         if let Some(filters) = filters {
-            let query_params = self.build_query_params(filters);
-            url.set_query(Some(&query_params));
+            path = path.query_params(filters);
         }
-
-        self.get(url.as_ref()).await
+        self.get(&path).await
     }
 
     /// Search the sessions of the caller's tenant
@@ -1945,18 +1904,11 @@ impl RestClient {
         limit: Option<usize>,
         agent: Option<&str>,
     ) -> RestClientResult<ah_rest_api_contract::SessionSearchResponse> {
-        let mut url = self.base_url.join("/api/v1/search/sessions")?;
-        {
-            let mut pairs = url.query_pairs_mut();
-            pairs.append_pair("q", query);
-            if let Some(limit) = limit {
-                pairs.append_pair("limit", &limit.to_string());
-            }
-            if let Some(agent) = agent {
-                pairs.append_pair("agent", agent);
-            }
-        }
-        self.get(url.as_ref()).await
+        let path = api_path!("/api/v1/search/sessions")?
+            .query("q", query)
+            .query_opt("limit", limit)
+            .query_opt("agent", agent);
+        self.get(&path).await
     }
 
     /// The turns of a session around the turns that match `around`
@@ -1969,21 +1921,11 @@ impl RestClient {
         context: Option<usize>,
         max: Option<usize>,
     ) -> RestClientResult<ah_rest_api_contract::SessionExcerptResponse> {
-        let mut url = self.base_url.join(&format!(
-            "/api/v1/sessions/{}/excerpt",
-            encode_path_segment(session_id)
-        ))?;
-        {
-            let mut pairs = url.query_pairs_mut();
-            pairs.append_pair("around", around);
-            if let Some(context) = context {
-                pairs.append_pair("context", &context.to_string());
-            }
-            if let Some(max) = max {
-                pairs.append_pair("max", &max.to_string());
-            }
-        }
-        self.get(url.as_ref()).await
+        let path = api_path!("/api/v1/sessions/{}/excerpt", session_id)?
+            .query("around", around)
+            .query_opt("context", context)
+            .query_opt("max", max);
+        self.get(&path).await
     }
 
     /// List a task's feedback requests (`GET /api/v1/tasks/{id}/feedback`).
@@ -1991,7 +1933,7 @@ impl RestClient {
         &self,
         task_id: &str,
     ) -> RestClientResult<FeedbackListResponse> {
-        let url = format!("/api/v1/tasks/{}/feedback", encode_path_segment(task_id));
+        let url = api_path!("/api/v1/tasks/{}/feedback", task_id)?;
         self.get(&url).await
     }
 
@@ -2003,11 +1945,7 @@ impl RestClient {
         feedback_id: &str,
         request: &RespondToFeedbackRequest,
     ) -> RestClientResult<RespondToFeedbackResponse> {
-        let url = format!(
-            "/api/v1/tasks/{}/feedback/{}/respond",
-            encode_path_segment(task_id),
-            encode_path_segment(feedback_id)
-        );
+        let url = api_path!("/api/v1/tasks/{}/feedback/{}/respond", task_id, feedback_id)?;
         self.post(&url, request).await
     }
 
@@ -2022,15 +1960,14 @@ impl RestClient {
         feedback_id: &str,
         path: &str,
     ) -> RestClientResult<Option<Vec<u8>>> {
-        let url = self
-            .base_url
-            .join(&format!(
-                "/api/v1/tasks/{}/feedback/{}/content/{}",
-                encode_path_segment(task_id),
-                encode_path_segment(feedback_id),
-                encode_file_path(path)
-            ))?
-            .to_string();
+        let url = api_path!(
+            "/api/v1/tasks/{}/feedback/{}/content/{*}",
+            task_id,
+            feedback_id,
+            path
+        )?
+        .url_on(&self.base_url)?
+        .to_string();
         let response = self.send_authenticated(self.http_client.get(&url)).await?;
         let status = response.status();
         if status == StatusCode::NOT_FOUND {
@@ -2045,7 +1982,7 @@ impl RestClient {
 
     /// Get a specific session
     pub async fn get_session(&self, session_id: &str) -> RestClientResult<Session> {
-        let url = format!("/api/v1/sessions/{}", session_id);
+        let url = api_path!("/api/v1/sessions/{}", session_id)?;
         self.get(&url).await
     }
 
@@ -2060,8 +1997,9 @@ impl RestClient {
         &self,
         reference: &str,
     ) -> RestClientResult<SessionResolution> {
-        let mut url = self.base_url.join("/api/v1/sessions/resolve")?;
-        url.query_pairs_mut().append_pair("ref", reference);
+        let url = api_path!("/api/v1/sessions/resolve")?
+            .query("ref", reference)
+            .url_on(&self.base_url)?;
         let response = self.send_authenticated(self.http_client.get(url.as_str())).await?;
         let status = response.status();
         let text = response.text().await?;
@@ -2108,7 +2046,7 @@ impl RestClient {
     pub async fn list_responsibilities(
         &self,
     ) -> RestClientResult<ah_rest_api_contract::ResponsibilityBindingList> {
-        self.get("/api/v1/responsibilities").await
+        self.get(&api_path!("/api/v1/responsibilities")?).await
     }
 
     /// Bind `label` to the full handle `handle`
@@ -2118,10 +2056,7 @@ impl RestClient {
         label: &str,
         handle: &str,
     ) -> RestClientResult<ah_rest_api_contract::ResponsibilityBindingView> {
-        let path = format!(
-            "/api/v1/responsibilities/{}",
-            url::form_urlencoded::byte_serialize(label.as_bytes()).collect::<String>()
-        );
+        let path = api_path!("/api/v1/responsibilities/{}", label)?;
         let body = ah_rest_api_contract::BindResponsibilityRequest {
             handle: handle.to_string(),
         };
@@ -2131,10 +2066,7 @@ impl RestClient {
     /// Remove the binding of `label`
     /// (`DELETE /api/v1/responsibilities/{label}`, SH-AREQ9).
     pub async fn unbind_responsibility(&self, label: &str) -> RestClientResult<()> {
-        let path = format!(
-            "/api/v1/responsibilities/{}",
-            url::form_urlencoded::byte_serialize(label.as_bytes()).collect::<String>()
-        );
+        let path = api_path!("/api/v1/responsibilities/{}", label)?;
         self.delete(&path).await
     }
 
@@ -2143,10 +2075,7 @@ impl RestClient {
     /// Reads only. Returned as JSON: the notification types belong to the
     /// routing crate, which this client does not depend on.
     pub async fn get_notification(&self, id: &str) -> RestClientResult<serde_json::Value> {
-        let path = format!(
-            "/api/v1/notifications/{}",
-            url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>()
-        );
+        let path = api_path!("/api/v1/notifications/{}", id)?;
         self.get(&path).await
     }
 
@@ -2157,34 +2086,28 @@ impl RestClient {
         &self,
         id: &str,
     ) -> RestClientResult<Vec<serde_json::Value>> {
-        let path = format!(
-            "/api/v1/notifications/{}/correlated",
-            url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>()
-        );
+        let path = api_path!("/api/v1/notifications/{}/correlated", id)?;
         self.get(&path).await
     }
 
     /// Acknowledge a notification
     /// (`POST /api/v1/notifications/{id}/acknowledge`).
     pub async fn acknowledge_notification(&self, id: &str) -> RestClientResult<()> {
-        let path = format!(
-            "/api/v1/notifications/{}/acknowledge",
-            url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>()
-        );
+        let path = api_path!("/api/v1/notifications/{}/acknowledge", id)?;
         let _: serde_json::Value = self.post(&path, &serde_json::json!({})).await?;
         Ok(())
     }
 
     /// Get a specific session together with its lifecycle liveness state.
     pub async fn get_session_view(&self, session_id: &str) -> RestClientResult<SessionView> {
-        let url = format!("/api/v1/sessions/{}", session_id);
+        let url = api_path!("/api/v1/sessions/{}", session_id)?;
         self.get(&url).await
     }
 
     /// The items waiting for the operator, in the server's next-item
     /// selector order (`GET /api/v1/inbox`).
     pub async fn get_inbox(&self) -> RestClientResult<ah_rest_api_contract::InboxResponse> {
-        self.get("/api/v1/inbox").await
+        self.get(&api_path!("/api/v1/inbox")?).await
     }
 
     /// The Department SaaS Connector catalog
@@ -2193,7 +2116,7 @@ impl RestClient {
     pub async fn list_saas_connectors(
         &self,
     ) -> RestClientResult<ah_rest_api_contract::ConnectorCatalogResponse> {
-        self.get("/api/v1/extensions?category=saas-connector").await
+        self.get(&api_path!("/api/v1/extensions?category=saas-connector")?).await
     }
 
     /// The Department Preset catalog
@@ -2202,7 +2125,7 @@ impl RestClient {
     pub async fn list_department_presets(
         &self,
     ) -> RestClientResult<ah_rest_api_contract::ConnectorCatalogResponse> {
-        self.get("/api/v1/extensions?category=department-preset").await
+        self.get(&api_path!("/api/v1/extensions?category=department-preset")?).await
     }
 
     /// The state of each credential an Extension declares in the server's
@@ -2213,11 +2136,7 @@ impl RestClient {
         &self,
         name: &str,
     ) -> RestClientResult<ah_rest_api_contract::ExtensionCredentialStatusResponse> {
-        self.get(&format!(
-            "/api/v1/extensions/{}/credential-status",
-            encode_path_segment(name)
-        ))
-        .await
+        self.get(&api_path!("/api/v1/extensions/{}/credential-status", name)?).await
     }
 
     /// Hold a write-gated connector tool call as an approval proposal
@@ -2226,7 +2145,7 @@ impl RestClient {
         &self,
         request: &ah_rest_api_contract::CreateProposalRequest,
     ) -> RestClientResult<ah_rest_api_contract::CreateProposalResponse> {
-        self.post("/api/v1/proposals", request).await
+        self.post(&api_path!("/api/v1/proposals")?, request).await
     }
 
     /// A session's effective capability policy
@@ -2240,10 +2159,10 @@ impl RestClient {
         &self,
         session_id: &str,
     ) -> RestClientResult<ah_rest_api_contract::SessionEffectivePolicy> {
-        self.get(&format!(
+        self.get(&api_path!(
             "/api/v1/sessions/{}/capability-policy",
-            path_component(session_id)
-        ))
+            session_id
+        )?)
         .await
     }
 
@@ -2254,18 +2173,9 @@ impl RestClient {
         department: Option<&str>,
         status: Option<&str>,
     ) -> RestClientResult<ah_rest_api_contract::ProposalListResponse> {
-        let mut query: Vec<String> = Vec::new();
-        if let Some(department) = department {
-            query.push(format!("department={}", path_component(department)));
-        }
-        if let Some(status) = status {
-            query.push(format!("status={}", path_component(status)));
-        }
-        let path = if query.is_empty() {
-            "/api/v1/proposals".to_string()
-        } else {
-            format!("/api/v1/proposals?{}", query.join("&"))
-        };
+        let path = api_path!("/api/v1/proposals")?
+            .query_opt("department", department)
+            .query_opt("status", status);
         self.get(&path).await
     }
 
@@ -2274,11 +2184,7 @@ impl RestClient {
         &self,
         proposal_id: &str,
     ) -> RestClientResult<ah_rest_api_contract::Proposal> {
-        self.get(&format!(
-            "/api/v1/proposals/{}",
-            path_component(proposal_id)
-        ))
-        .await
+        self.get(&api_path!("/api/v1/proposals/{}", proposal_id)?).await
     }
 
     /// Approve a proposal and execute its held call
@@ -2323,9 +2229,9 @@ impl RestClient {
             value.set_sensitive(true);
             headers.insert("x-ah-proposal-approver", value);
         }
-        self.request_json_with_headers(
+        self.request_with_headers(
             Method::POST,
-            &format!("/api/v1/proposals/{}/{verb}", path_component(proposal_id)),
+            api_path!("/api/v1/proposals/{}/{}", proposal_id, verb)?.url_on(&self.base_url)?,
             headers,
             Some(&body),
         )
@@ -2346,10 +2252,7 @@ impl RestClient {
         approver_token: Option<&str>,
     ) -> RestClientResult<ah_rest_api_contract::ApproveBudgetResponse> {
         self.approve_budget(
-            &format!(
-                "/api/v1/sessions/{}/approve-budget",
-                path_component(session_id)
-            ),
+            &api_path!("/api/v1/sessions/{}/approve-budget", session_id)?,
             request,
             approver_token,
         )
@@ -2365,7 +2268,7 @@ impl RestClient {
         approver_token: Option<&str>,
     ) -> RestClientResult<ah_rest_api_contract::ApproveBudgetResponse> {
         self.approve_budget(
-            &format!("/api/v1/tasks/{}/approve-budget", path_component(task_id)),
+            &api_path!("/api/v1/tasks/{}/approve-budget", task_id)?,
             request,
             approver_token,
         )
@@ -2384,10 +2287,7 @@ impl RestClient {
         approver_token: Option<&str>,
     ) -> RestClientResult<ah_rest_api_contract::ApproveWorkspaceBreakerResponse> {
         self.approve_budget(
-            &format!(
-                "/api/v1/workspaces/{}/breaker/approve",
-                path_component(workspace_id)
-            ),
+            &api_path!("/api/v1/workspaces/{}/breaker/approve", workspace_id)?,
             request,
             approver_token,
         )
@@ -2396,7 +2296,7 @@ impl RestClient {
 
     async fn approve_budget<Req, Resp>(
         &self,
-        path: &str,
+        path: &ApiPath,
         request: &Req,
         approver_token: Option<&str>,
     ) -> RestClientResult<Resp>
@@ -2412,7 +2312,8 @@ impl RestClient {
             value.set_sensitive(true);
             headers.insert("x-ah-proposal-approver", value);
         }
-        match self.request_json_with_headers(Method::POST, path, headers, Some(request)).await {
+        let url = path.url_on(&self.base_url)?;
+        match self.request_with_headers(Method::POST, url, headers, Some(request)).await {
             Err(RestClientError::ServerError { status, details }) => {
                 // The refusal's own body (`SpendApprovalErrorBody`) is not a
                 // problem document: keep its code and the next approver in
@@ -2458,19 +2359,10 @@ impl RestClient {
         session_id: Option<&str>,
         repo: Option<&str>,
     ) -> RestClientResult<ah_rest_api_contract::AccountPickerItems> {
-        let mut path =
-            url::Url::parse("http://localhost/api/v1/account-picker").expect("static path parses");
-        {
-            let mut pairs = path.query_pairs_mut();
-            pairs.append_pair("agent", agent);
-            if let Some(session_id) = session_id {
-                pairs.append_pair("sessionId", session_id);
-            }
-            if let Some(repo) = repo {
-                pairs.append_pair("repo", repo);
-            }
-        }
-        let path = format!("{}?{}", path.path(), path.query().unwrap_or_default());
+        let path = api_path!("/api/v1/account-picker")?
+            .query("agent", agent)
+            .query_opt("sessionId", session_id)
+            .query_opt("repo", repo);
         self.get(&path).await
     }
 
@@ -2490,9 +2382,8 @@ impl RestClient {
         session_id: &str,
         request: &ah_rest_api_contract::AccountSwitchRequest,
     ) -> Result<ah_rest_api_contract::AccountSwitchResponse, AccountSwitchClientError> {
-        let url = self
-            .base_url
-            .join(&format!("/api/v1/sessions/{session_id}/account-switch"))
+        let url = api_path!("/api/v1/sessions/{}/account-switch", session_id)
+            .and_then(|path| path.url_on(&self.base_url))
             .map_err(|error| AccountSwitchClientError::transport(error.to_string()))?;
         let response = self
             .send_authenticated(self.http_client.post(url).json(request))
@@ -2545,10 +2436,9 @@ impl RestClient {
             error,
             retry_after: None,
         };
-        let url = self
-            .base_url
-            .join("/api/v1/account-limits")
-            .map_err(|error| unhinted(error.into()))?;
+        let url = api_path!("/api/v1/account-limits")
+            .and_then(|path| path.url_on(&self.base_url))
+            .map_err(unhinted)?;
         let response =
             self.send_authenticated(self.http_client.get(url)).await.map_err(unhinted)?;
         let retry_after = if response.status().is_success() {
@@ -2567,7 +2457,7 @@ impl RestClient {
     /// viewer prices a subscription request's real cost with it
     /// (`specs/Credentials-Management.md` § Plan cost).
     pub async fn get_plan_worth(&self) -> RestClientResult<ah_rest_api_contract::PlanWorthList> {
-        self.get("/api/v1/account-limits/plan-worth").await
+        self.get(&api_path!("/api/v1/account-limits/plan-worth")?).await
     }
 
     /// Change a session's priority (`PATCH /api/v1/sessions/{id}`).
@@ -2579,7 +2469,7 @@ impl RestClient {
         session_id: &str,
         priority: ah_domain_types::SessionPriority,
     ) -> RestClientResult<SessionView> {
-        let url = format!("/api/v1/sessions/{}", session_id);
+        let url = api_path!("/api/v1/sessions/{}", session_id)?;
         let request = UpdateSessionRequest {
             priority: Some(priority),
             ..UpdateSessionRequest::default()
@@ -2597,7 +2487,7 @@ impl RestClient {
         session_id: &str,
         name: &str,
     ) -> RestClientResult<SessionView> {
-        let url = format!("/api/v1/sessions/{}", session_id);
+        let url = api_path!("/api/v1/sessions/{}", session_id)?;
         let request = UpdateSessionRequest {
             name: Some(name.to_string()),
             ..UpdateSessionRequest::default()
@@ -2610,8 +2500,8 @@ impl RestClient {
     /// evaluation scheduler holds the session's waiting item until 60 s after
     /// the last one. See `ah_cli::viewing_heartbeat` for the cadence.
     pub async fn put_session_viewing(&self, session_id: &str) -> RestClientResult<()> {
-        let url = format!("/api/v1/sessions/{}/viewing", session_id);
-        self.request(Method::PUT, &url, None::<&()>).await
+        let url = api_path!("/api/v1/sessions/{}/viewing", session_id)?;
+        self.request(Method::PUT, url.url_on(&self.base_url)?, None::<&()>).await
     }
 
     /// Report this client's attention (UI-Broker § Client Attention Reports).
@@ -2620,14 +2510,14 @@ impl RestClient {
         client_id: &str,
         report: &ah_rest_api_contract::client_attention::ClientAttentionReport,
     ) -> RestClientResult<ah_rest_api_contract::client_attention::ClientAttentionLease> {
-        let url = format!("/api/v1/ui/clients/{client_id}");
-        self.request(Method::PUT, &url, Some(report)).await
+        let url = api_path!("/api/v1/ui/clients/{}", client_id)?;
+        self.request(Method::PUT, url.url_on(&self.base_url)?, Some(report)).await
     }
 
     /// Withdraw this client's attention report.
     pub async fn delete_client_attention(&self, client_id: &str) -> RestClientResult<()> {
-        let url = format!("/api/v1/ui/clients/{client_id}");
-        self.request(Method::DELETE, &url, None::<&()>).await
+        let url = api_path!("/api/v1/ui/clients/{}", client_id)?;
+        self.request(Method::DELETE, url.url_on(&self.base_url)?, None::<&()>).await
     }
 
     /// Stop a session
@@ -2636,7 +2526,7 @@ impl RestClient {
         session_id: &str,
         reason: Option<&str>,
     ) -> RestClientResult<()> {
-        let url = format!("/api/v1/sessions/{}/stop", session_id);
+        let url = api_path!("/api/v1/sessions/{}/stop", session_id)?;
         let body = reason.map(|r| SessionControlRequest {
             reason: Some(r.to_string()),
         });
@@ -2658,13 +2548,13 @@ impl RestClient {
         session_id: &str,
         reason: Option<&str>,
     ) -> RestClientResult<()> {
-        let url = format!("/api/v1/sessions/{}", session_id);
+        let url = api_path!("/api/v1/sessions/{}", session_id)?;
         match reason {
             Some(reason) => {
                 let body = DeleteSessionRequest {
                     reason: Some(reason.to_string()),
                 };
-                self.request(Method::DELETE, &url, Some(&body)).await
+                self.request(Method::DELETE, url.url_on(&self.base_url)?, Some(&body)).await
             }
             None => self.delete(&url).await,
         }
@@ -2672,13 +2562,13 @@ impl RestClient {
 
     /// Pause a session
     pub async fn pause_session(&self, session_id: &str) -> RestClientResult<()> {
-        let url = format!("/api/v1/sessions/{}/pause", session_id);
+        let url = api_path!("/api/v1/sessions/{}/pause", session_id)?;
         self.post_empty(&url).await
     }
 
     /// Resume a session
     pub async fn resume_session(&self, session_id: &str) -> RestClientResult<()> {
-        let url = format!("/api/v1/sessions/{}/resume", session_id);
+        let url = api_path!("/api/v1/sessions/{}/resume", session_id)?;
         self.post_empty(&url).await
     }
 
@@ -2688,7 +2578,7 @@ impl RestClient {
         session_id: &str,
         request: &SessionPromptRequest,
     ) -> RestClientResult<SessionPromptResponse> {
-        let url = format!("/api/v1/sessions/{}/prompt", session_id);
+        let url = api_path!("/api/v1/sessions/{}/prompt", session_id)?;
         self.post(&url, request).await
     }
 
@@ -2698,7 +2588,7 @@ impl RestClient {
         &self,
         session_id: &str,
     ) -> RestClientResult<ah_rest_api_contract::SessionParticipantsResponse> {
-        let url = format!("/api/v1/sessions/{}/participants", session_id);
+        let url = api_path!("/api/v1/sessions/{}/participants", session_id)?;
         self.get(&url).await
     }
 
@@ -2711,10 +2601,11 @@ impl RestClient {
         session_id: &str,
         participant_id: &str,
     ) -> RestClientResult<()> {
-        let url = format!(
+        let url = api_path!(
             "/api/v1/sessions/{}/participants/{}",
-            session_id, participant_id
-        );
+            session_id,
+            participant_id
+        )?;
         self.delete(&url).await
     }
 
@@ -2731,10 +2622,11 @@ impl RestClient {
         participant_id: &str,
         to_mode: Option<&str>,
     ) -> RestClientResult<ah_rest_api_contract::RosterEntry> {
-        let url = format!(
+        let url = api_path!(
             "/api/v1/sessions/{}/participants/{}",
-            session_id, participant_id
-        );
+            session_id,
+            participant_id
+        )?;
         let body = ah_rest_api_contract::DowngradeParticipantRequest {
             to_mode: to_mode.map(|s| s.to_string()),
         };
@@ -2754,7 +2646,7 @@ impl RestClient {
 
     /// `GET /api/v1/orgs/:org/teams` — list the org's active teams (+ member counts).
     pub async fn list_teams(&self, org: &str) -> RestClientResult<Vec<Team>> {
-        let url = format!("/api/v1/orgs/{}/teams", org);
+        let url = api_path!("/api/v1/orgs/{}/teams", org)?;
         self.get(&url).await
     }
 
@@ -2764,7 +2656,7 @@ impl RestClient {
         org: &str,
         request: &CreateTeamRequest,
     ) -> RestClientResult<Team> {
-        let url = format!("/api/v1/orgs/{}/teams", org);
+        let url = api_path!("/api/v1/orgs/{}/teams", org)?;
         self.post(&url, request).await
     }
 
@@ -2775,13 +2667,13 @@ impl RestClient {
         team: &str,
         request: &RenameTeamRequest,
     ) -> RestClientResult<Team> {
-        let url = format!("/api/v1/orgs/{}/teams/{}", org, team);
+        let url = api_path!("/api/v1/orgs/{}/teams/{}", org, team)?;
         self.patch(&url, request).await
     }
 
     /// `DELETE /api/v1/orgs/:org/teams/:team` — soft-delete a team.
     pub async fn delete_team(&self, org: &str, team: &str) -> RestClientResult<()> {
-        let url = format!("/api/v1/orgs/{}/teams/{}", org, team);
+        let url = api_path!("/api/v1/orgs/{}/teams/{}", org, team)?;
         self.delete(&url).await
     }
 
@@ -2791,7 +2683,7 @@ impl RestClient {
         org: &str,
         team: &str,
     ) -> RestClientResult<Vec<TeamMember>> {
-        let url = format!("/api/v1/orgs/{}/teams/{}/members", org, team);
+        let url = api_path!("/api/v1/orgs/{}/teams/{}/members", org, team)?;
         self.get(&url).await
     }
 
@@ -2803,7 +2695,7 @@ impl RestClient {
         team: &str,
         request: &AddTeamMemberRequest,
     ) -> RestClientResult<TeamMember> {
-        let url = format!("/api/v1/orgs/{}/teams/{}/members", org, team);
+        let url = api_path!("/api/v1/orgs/{}/teams/{}/members", org, team)?;
         self.post(&url, request).await
     }
 
@@ -2815,7 +2707,7 @@ impl RestClient {
         user: &str,
         request: &ChangeTeamMemberRoleRequest,
     ) -> RestClientResult<TeamMember> {
-        let url = format!("/api/v1/orgs/{}/teams/{}/members/{}", org, team, user);
+        let url = api_path!("/api/v1/orgs/{}/teams/{}/members/{}", org, team, user)?;
         self.patch(&url, request).await
     }
 
@@ -2826,7 +2718,7 @@ impl RestClient {
         team: &str,
         user: &str,
     ) -> RestClientResult<()> {
-        let url = format!("/api/v1/orgs/{}/teams/{}/members/{}", org, team, user);
+        let url = api_path!("/api/v1/orgs/{}/teams/{}/members/{}", org, team, user)?;
         self.delete(&url).await
     }
 
@@ -2838,7 +2730,7 @@ impl RestClient {
         workspace: &str,
         request: &MoveWorkspaceRequest,
     ) -> RestClientResult<()> {
-        let url = format!("/api/v1/orgs/{}/workspaces/{}/team", org, workspace);
+        let url = api_path!("/api/v1/orgs/{}/workspaces/{}/team", org, workspace)?;
         self.patch(&url, request).await
     }
 
@@ -2850,7 +2742,7 @@ impl RestClient {
         team: &str,
         executor: &str,
     ) -> RestClientResult<()> {
-        let url = format!("/api/v1/orgs/{}/teams/{}/executors/{}", org, team, executor);
+        let url = api_path!("/api/v1/orgs/{}/teams/{}/executors/{}", org, team, executor)?;
         self.post_empty(&url).await
     }
 
@@ -2862,7 +2754,7 @@ impl RestClient {
         team: &str,
         executor: &str,
     ) -> RestClientResult<()> {
-        let url = format!("/api/v1/orgs/{}/teams/{}/executors/{}", org, team, executor);
+        let url = api_path!("/api/v1/orgs/{}/teams/{}/executors/{}", org, team, executor)?;
         self.delete(&url).await
     }
 
@@ -2876,7 +2768,7 @@ impl RestClient {
         org: &str,
         request: &TeamInvitationRequest,
     ) -> RestClientResult<TeamInvitation> {
-        let url = format!("/api/v1/orgs/{}/team/invitations", org);
+        let url = api_path!("/api/v1/orgs/{}/team/invitations", org)?;
         self.post(&url, request).await
     }
 
@@ -2897,7 +2789,7 @@ impl RestClient {
         session_id: &str,
         input_body: &serde_json::Value,
     ) -> RestClientResult<serde_json::Value> {
-        let url = format!("/api/v1/sessions/{}/input", session_id);
+        let url = api_path!("/api/v1/sessions/{}/input", session_id)?;
         self.post(&url, input_body).await
     }
 
@@ -2907,7 +2799,7 @@ impl RestClient {
         session_id: &str,
         model_id: &str,
     ) -> RestClientResult<serde_json::Value> {
-        let url = format!("/api/v1/sessions/{}/model", session_id);
+        let url = api_path!("/api/v1/sessions/{}/model", session_id)?;
         let body = serde_json::json!({ "modelId": model_id });
         self.post(&url, &body).await
     }
@@ -2920,7 +2812,7 @@ impl RestClient {
         req_id: &str,
         allow: bool,
     ) -> RestClientResult<serde_json::Value> {
-        let url = format!("/api/v1/sessions/{}/permissions/{}", session_id, req_id);
+        let url = api_path!("/api/v1/sessions/{}/permissions/{}", session_id, req_id)?;
         let body = serde_json::json!({ "allow": allow });
         self.post(&url, &body).await
     }
@@ -2931,15 +2823,11 @@ impl RestClient {
         session_id: &str,
         query: Option<&LogQuery>,
     ) -> RestClientResult<SessionLogsResponse> {
-        let mut url = format!("/api/v1/sessions/{}/logs", session_id);
-
+        let mut path = api_path!("/api/v1/sessions/{}/logs", session_id)?;
         if let Some(query) = query {
-            let query_params = self.build_query_params(query);
-            url.push('?');
-            url.push_str(&query_params);
+            path = path.query_params(query);
         }
-
-        self.get(&url).await
+        self.get(&path).await
     }
 
     /// Get paginated session event history.
@@ -2949,10 +2837,11 @@ impl RestClient {
         limit: Option<usize>,
     ) -> RestClientResult<serde_json::Value> {
         let limit = limit.unwrap_or(50);
-        let url = format!(
+        let url = api_path!(
             "/api/v1/sessions/{}/events/history?limit={}",
-            session_id, limit
-        );
+            session_id,
+            limit
+        )?;
         self.get(&url).await
     }
 
@@ -3015,8 +2904,12 @@ impl RestClient {
         item_id: &str,
         claimant: &str,
     ) -> RestClientResult<()> {
-        let mut url = self.inbox_item_claim_url(item_id)?;
-        url.query_pairs_mut().append_pair("claimant", claimant);
+        let url = api_path!(
+            "/api/v1/inbox/items/{}/claim?claimant={}",
+            item_id,
+            claimant
+        )?
+        .url_on(&self.base_url)?;
         let response = self.send_authenticated(self.http_client.delete(url)).await?;
         let status = response.status();
         if status.is_success() {
@@ -3050,14 +2943,8 @@ impl RestClient {
         session_id: &str,
         delivery: &ah_rest_api_contract::ManagerDecisionDelivery,
     ) -> RestClientResult<ah_rest_api_contract::ManagerDecisionAnswer> {
-        let mut url = self.base_url.join("/api/v1/sessions/")?;
-        url.path_segments_mut()
-            .map_err(|()| {
-                RestClientError::UnexpectedResponse("the server URL cannot hold a path".to_string())
-            })?
-            .pop_if_empty()
-            .push(session_id)
-            .push("manager-decision");
+        let url = api_path!("/api/v1/sessions/{}/manager-decision", session_id)?
+            .url_on(&self.base_url)?;
         let request = self.http_client.post(url).json(delivery);
         let response = self.send_authenticated(request).await?;
         let status = response.status();
@@ -3085,15 +2972,7 @@ impl RestClient {
 
     /// `/api/v1/inbox/items/{itemId}/{action}`, the item id escaped.
     fn inbox_item_url(&self, item_id: &str, action: &str) -> RestClientResult<Url> {
-        let mut url = self.base_url.join("/api/v1/inbox/items/")?;
-        url.path_segments_mut()
-            .map_err(|()| {
-                RestClientError::UnexpectedResponse("the server URL cannot hold a path".to_string())
-            })?
-            .pop_if_empty()
-            .push(item_id)
-            .push(action);
-        Ok(url)
+        api_path!("/api/v1/inbox/items/{}/{}", item_id, action)?.url_on(&self.base_url)
     }
 
     /// Stream session events via SSE
@@ -3132,19 +3011,13 @@ impl RestClient {
         request_id: Option<&str>,
         refresh: bool,
     ) -> Result<ah_rest_api_contract::ContextBreakdown, ContextBreakdownClientError> {
-        let mut url = self
-            .base_url
-            .join(&format!("/api/v1/sessions/{session_id}/context-breakdown"))
+        let url = api_path!("/api/v1/sessions/{}/context-breakdown", session_id)
+            .and_then(|path| {
+                path.query_opt("requestId", request_id)
+                    .query_opt("refresh", refresh.then_some("true"))
+                    .url_on(&self.base_url)
+            })
             .map_err(|error| ContextBreakdownClientError::transport(error.to_string()))?;
-        {
-            let mut query = url.query_pairs_mut();
-            if let Some(request_id) = request_id {
-                query.append_pair("requestId", request_id);
-            }
-            if refresh {
-                query.append_pair("refresh", "true");
-            }
-        }
         let response = self
             .send_authenticated(self.http_client.get(url))
             .await
@@ -3205,7 +3078,7 @@ impl RestClient {
         session_id: &str,
         body: &RecordingAppendRequest,
     ) -> RestClientResult<RecordingAppendResponse> {
-        let url = format!("/api/v1/sessions/{}/recording/append", session_id);
+        let url = api_path!("/api/v1/sessions/{}/recording/append", session_id)?;
         match self.recording_append_binary(&url, body, None).await {
             Err(RestClientError::ServerError { status, .. })
                 if status == StatusCode::UNSUPPORTED_MEDIA_TYPE =>
@@ -3226,7 +3099,8 @@ impl RestClient {
         body: &RecordingAppendRequest,
         headers: reqwest::header::HeaderMap,
     ) -> RestClientResult<RecordingAppendResponse> {
-        let url = self.base_url.join(&format!("/api/v1/sessions/{session_id}/recording/append"))?;
+        let url = api_path!("/api/v1/sessions/{}/recording/append", session_id)?
+            .url_on(&self.base_url)?;
         let mut request = self
             .http_client
             .post(url)
@@ -3248,9 +3122,10 @@ impl RestClient {
         body: &RecordingFinalizeRequest,
         headers: reqwest::header::HeaderMap,
     ) -> RestClientResult<RecordingFinalizeResponse> {
-        self.request_json_with_headers(
+        self.request_with_headers(
             Method::POST,
-            &format!("/api/v1/sessions/{session_id}/recording/finalize"),
+            api_path!("/api/v1/sessions/{}/recording/finalize", session_id)?
+                .url_on(&self.base_url)?,
             headers,
             Some(body),
         )
@@ -3263,7 +3138,7 @@ impl RestClient {
         path: &str,
         headers: reqwest::header::HeaderMap,
     ) -> RestClientResult<EventStream> {
-        let url = self.base_url.join(path)?;
+        let url = path_url_on(&self.base_url, path)?;
         let request = self
             .http_client
             .get(url)
@@ -3280,7 +3155,8 @@ impl RestClient {
     /// besides the credential, and wait for the answer, which the server sends
     /// once the stream ends (or it stops reading it). The body cannot be
     /// replayed, so a refused credential is renewed before the request rather
-    /// than after it. A non-`2xx` answer is the server's error.
+    /// than after it. A non-`2xx` answer is the server's error. `path` is
+    /// confined to this client's server as [`Self::get_json`] confines it.
     pub async fn post_byte_stream<S>(
         &self,
         path: &str,
@@ -3291,8 +3167,8 @@ impl RestClient {
     where
         S: futures::Stream<Item = Result<Vec<u8>, std::io::Error>> + Send + 'static,
     {
+        let url = path_url_on(&self.base_url, path)?;
         self.ensure_fresh_credential().await?;
-        let url = self.base_url.join(path)?;
         let request = self
             .http_client
             .post(url)
@@ -3313,7 +3189,7 @@ impl RestClient {
         session_id: &str,
         body: &RecordingFinalizeRequest,
     ) -> RestClientResult<RecordingFinalizeResponse> {
-        let url = format!("/api/v1/sessions/{}/recording/finalize", session_id);
+        let url = api_path!("/api/v1/sessions/{}/recording/finalize", session_id)?;
         self.post(&url, body).await
     }
 
@@ -3324,7 +3200,7 @@ impl RestClient {
         &self,
         body: &SessionImportRequest,
     ) -> RestClientResult<SessionImportResponse> {
-        self.post("/api/v1/sessions/import", body).await
+        self.post(&api_path!("/api/v1/sessions/import")?, body).await
     }
 
     /// Which of this host's own import keys the server holds, with its
@@ -3336,7 +3212,7 @@ impl RestClient {
         &self,
         body: &ah_rest_api_contract::SessionImportHeldRequest,
     ) -> RestClientResult<ah_rest_api_contract::SessionImportHeldResponse> {
-        self.post("/api/v1/sessions/import/held", body).await
+        self.post(&api_path!("/api/v1/sessions/import/held")?, body).await
     }
 
     /// [`Self::import_session`], keeping the hub's `Retry-After` of a
@@ -3352,8 +3228,8 @@ impl RestClient {
         &self,
         body: &SessionImportRequest,
     ) -> Result<SessionImportResponse, crate::herd::HubError> {
-        self.post_with_retry_after("/api/v1/sessions/import", body.device_id.as_deref(), body)
-            .await
+        let path = api_path!("/api/v1/sessions/import")?;
+        self.post_with_retry_after(&path, body.device_id.as_deref(), body).await
     }
 
     /// [`Self::session_import_held`], keeping the hub's `Retry-After` of a
@@ -3363,12 +3239,8 @@ impl RestClient {
         &self,
         body: &ah_rest_api_contract::SessionImportHeldRequest,
     ) -> Result<ah_rest_api_contract::SessionImportHeldResponse, crate::herd::HubError> {
-        self.post_with_retry_after(
-            "/api/v1/sessions/import/held",
-            body.device_id.as_deref(),
-            body,
-        )
-        .await
+        let path = api_path!("/api/v1/sessions/import/held")?;
+        self.post_with_retry_after(&path, body.device_id.as_deref(), body).await
     }
 
     /// [`Self::recording_append`] for an imported session: the request names
@@ -3384,7 +3256,7 @@ impl RestClient {
         body: &RecordingAppendRequest,
         recording_generation: u64,
     ) -> RestClientResult<RecordingAppendResponse> {
-        let url = format!("/api/v1/sessions/{}/recording/append", session_id);
+        let url = api_path!("/api/v1/sessions/{}/recording/append", session_id)?;
         self.recording_append_binary(&url, body, Some(recording_generation)).await
     }
 
@@ -3396,10 +3268,8 @@ impl RestClient {
         body: &RecordingFinalizeRequest,
         recording_generation: u64,
     ) -> RestClientResult<RecordingFinalizeResponse> {
-        let url = self.base_url.join(&format!(
-            "/api/v1/sessions/{}/recording/finalize",
-            session_id
-        ))?;
+        let url = api_path!("/api/v1/sessions/{}/recording/finalize", session_id)?
+            .url_on(&self.base_url)?;
         let request = self
             .http_client
             .post(url)
@@ -3417,7 +3287,7 @@ impl RestClient {
         &self,
         session_id: &str,
     ) -> RestClientResult<SessionInfoResponse> {
-        let url = format!("/api/v1/sessions/{}/info", session_id);
+        let url = api_path!("/api/v1/sessions/{}/info", session_id)?;
         self.get(&url).await
     }
 
@@ -3430,12 +3300,9 @@ impl RestClient {
         session_id: &str,
         format: Option<&str>,
     ) -> RestClientResult<ConversationExportResponse> {
-        let mut url = format!("/api/v1/sessions/{}/conversation", session_id);
-        if let Some(format) = format {
-            url.push_str("?format=");
-            url.push_str(format);
-        }
-        self.get(&url).await
+        let path =
+            api_path!("/api/v1/sessions/{}/conversation", session_id)?.query_opt("format", format);
+        self.get(&path).await
     }
 
     /// Export a session's conversation as a downloadable document.
@@ -3460,10 +3327,11 @@ impl RestClient {
             });
         }
 
-        let url = format!(
+        let url = api_path!(
             "/api/v1/sessions/{}/conversation?format={}",
-            session_id, format
-        );
+            session_id,
+            format
+        )?;
         self.get_raw_export(&url).await
     }
 
@@ -3473,7 +3341,7 @@ impl RestClient {
         struct AgentListResponse {
             items: Vec<AgentCapability>,
         }
-        let response: AgentListResponse = self.get("/api/v1/agents").await?;
+        let response: AgentListResponse = self.get(&api_path!("/api/v1/agents")?).await?;
         Ok(response.items)
     }
 
@@ -3483,7 +3351,7 @@ impl RestClient {
         struct RuntimeListResponse {
             items: Vec<RuntimeCapability>,
         }
-        let response: RuntimeListResponse = self.get("/api/v1/runtimes").await?;
+        let response: RuntimeListResponse = self.get(&api_path!("/api/v1/runtimes")?).await?;
         Ok(response.items)
     }
 
@@ -3493,7 +3361,7 @@ impl RestClient {
         struct ExecutorListResponse {
             items: Vec<Executor>,
         }
-        let response: ExecutorListResponse = self.get("/api/v1/executors").await?;
+        let response: ExecutorListResponse = self.get(&api_path!("/api/v1/executors")?).await?;
         Ok(response.items)
     }
 
@@ -3503,7 +3371,7 @@ impl RestClient {
         &self,
         executor_id: &str,
     ) -> RestClientResult<serde_json::Value> {
-        self.get(&format!("/api/v1/executors/{executor_id}/features")).await
+        self.get(&api_path!("/api/v1/executors/{}/features", executor_id)?).await
     }
 
     /// The server's own executor summary, without the executors of servers
@@ -3514,7 +3382,7 @@ impl RestClient {
     pub async fn get_executor_summary(
         &self,
     ) -> RestClientResult<ah_rest_api_contract::ExecutorSummaryResponse> {
-        self.get("/api/v1/executors/summary?scope=local").await
+        self.get(&api_path!("/api/v1/executors/summary?scope=local")?).await
     }
 
     /// `GET /api/v1/executors` — the full discovery envelope.
@@ -3531,29 +3399,16 @@ impl RestClient {
         page: Option<u32>,
         per_page: Option<u32>,
     ) -> RestClientResult<ah_rest_api_contract::ExecutorInventory> {
-        let mut query = Vec::new();
-        if let Some(page) = page {
-            query.push(format!("page={page}"));
-        }
-        if let Some(per_page) = per_page {
-            query.push(format!("perPage={per_page}"));
-        }
-        let path = if query.is_empty() {
-            "/api/v1/executors".to_string()
-        } else {
-            format!("/api/v1/executors?{}", query.join("&"))
-        };
+        let path = api_path!("/api/v1/executors")?
+            .query_opt("page", page)
+            .query_opt("perPage", per_page);
         self.get(&path).await
     }
 
     /// List projects
     pub async fn list_projects(&self, org_id: Option<&str>) -> RestClientResult<Vec<Project>> {
-        let mut url = "/api/v1/projects".to_string();
-        if let Some(org_id) = org_id {
-            url.push('?');
-            url.push_str(&format!("tenantId={}", org_id));
-        }
-        self.get(&url).await
+        let path = api_path!("/api/v1/projects")?.query_opt("tenantId", org_id);
+        self.get(&path).await
     }
 
     /// List repositories
@@ -3562,22 +3417,10 @@ impl RestClient {
         org_id: Option<&str>,
         project_id: Option<&str>,
     ) -> RestClientResult<Vec<ah_rest_api_contract::Repository>> {
-        let mut url = "/api/v1/repositories".to_string();
-        let mut params = Vec::new();
-
-        if let Some(org_id) = org_id {
-            params.push(format!("tenantId={}", org_id));
-        }
-        if let Some(project_id) = project_id {
-            params.push(format!("projectId={}", project_id));
-        }
-
-        if !params.is_empty() {
-            url.push('?');
-            url.push_str(&params.join("&"));
-        }
-
-        self.get(&url).await
+        let path = api_path!("/api/v1/repositories")?
+            .query_opt("tenantId", org_id)
+            .query_opt("projectId", project_id);
+        self.get(&path).await
     }
 
     /// Get branches for a repository
@@ -3585,7 +3428,7 @@ impl RestClient {
         &self,
         repository_id: &str,
     ) -> RestClientResult<Vec<BranchInfo>> {
-        let url = format!("/api/v1/repositories/{}/branches", repository_id);
+        let url = api_path!("/api/v1/repositories/{}/branches", repository_id)?;
         let response: RepositoryBranchesResponse = self.get(&url).await?;
         Ok(response.branches)
     }
@@ -3594,7 +3437,7 @@ impl RestClient {
         &self,
         repository_id: &str,
     ) -> RestClientResult<Vec<RepositoryFile>> {
-        let url = format!("/api/v1/repositories/{}/files", repository_id);
+        let url = api_path!("/api/v1/repositories/{}/files", repository_id)?;
         let response: RepositoryFilesResponse = self.get(&url).await?;
         Ok(response.files)
     }
@@ -3610,27 +3453,19 @@ impl RestClient {
         repository_id: &str,
         query: &AutocompleteQuery,
     ) -> RestClientResult<AutocompleteResponse> {
-        let mut url = self.base_url.join(&format!(
-            "/api/v1/repositories/{}/autocomplete",
-            repository_id
-        ))?;
-
-        let query_params = self.build_query_params(query);
-        if !query_params.is_empty() {
-            url.set_query(Some(&query_params));
-        }
-
-        self.get(url.as_ref()).await
+        let path =
+            api_path!("/api/v1/repositories/{}/autocomplete", repository_id)?.query_params(query);
+        self.get(&path).await
     }
 
     /// List the workspaces of the caller's team (`GET /api/v1/workspaces`).
     pub async fn list_workspaces(&self) -> RestClientResult<Vec<Workspace>> {
-        self.get("/api/v1/workspaces").await
+        self.get(&api_path!("/api/v1/workspaces")?).await
     }
 
     /// Read one workspace by its `ws_<ULID>` identity.
     pub async fn get_workspace(&self, workspace_id: &str) -> RestClientResult<Workspace> {
-        self.get(&format!("/api/v1/workspaces/{workspace_id}")).await
+        self.get(&api_path!("/api/v1/workspaces/{}", workspace_id)?).await
     }
 
     /// Create an unenrolled workspace owned by the caller's team.
@@ -3638,7 +3473,7 @@ impl RestClient {
         &self,
         request: &ah_rest_api_contract::CreateWorkspaceRequest,
     ) -> RestClientResult<Workspace> {
-        self.post("/api/v1/workspaces", request).await
+        self.post(&api_path!("/api/v1/workspaces")?, request).await
     }
 
     /// Enroll workspace `workspace_id` for the caller's team, registering the
@@ -3649,7 +3484,7 @@ impl RestClient {
         request: &ah_rest_api_contract::EnrollWorkspaceRequest,
     ) -> RestClientResult<Workspace> {
         self.put(
-            &format!("/api/v1/workspaces/{workspace_id}/enrollment"),
+            &api_path!("/api/v1/workspaces/{}/enrollment", workspace_id)?,
             request,
         )
         .await
@@ -3657,13 +3492,17 @@ impl RestClient {
 
     /// Revoke the enrollment of workspace `workspace_id`.
     pub async fn unenroll_workspace(&self, workspace_id: &str) -> RestClientResult<Workspace> {
-        self.delete(&format!("/api/v1/workspaces/{workspace_id}/enrollment")).await
+        self.delete(&api_path!(
+            "/api/v1/workspaces/{}/enrollment",
+            workspace_id
+        )?)
+        .await
     }
 
     /// Delete workspace `workspace_id` from the catalog; answers the workspace
     /// as it was. The tasks and sessions that referenced it remain.
     pub async fn delete_workspace(&self, workspace_id: &str) -> RestClientResult<Workspace> {
-        self.delete(&format!("/api/v1/workspaces/{workspace_id}")).await
+        self.delete(&api_path!("/api/v1/workspaces/{}", workspace_id)?).await
     }
 
     /// Read workspace `workspace_id` and its DB workspace configuration layer.
@@ -3671,7 +3510,11 @@ impl RestClient {
         &self,
         workspace_id: &str,
     ) -> RestClientResult<ah_rest_api_contract::WorkspaceConfiguration> {
-        self.get(&format!("/api/v1/workspaces/{workspace_id}/configuration")).await
+        self.get(&api_path!(
+            "/api/v1/workspaces/{}/configuration",
+            workspace_id
+        )?)
+        .await
     }
 
     /// The named starting-point definitions of workspace `workspace_id`
@@ -3680,9 +3523,10 @@ impl RestClient {
         &self,
         workspace_id: &str,
     ) -> RestClientResult<ah_rest_api_contract::NamedStartingPointList> {
-        self.get(&format!(
-            "/api/v1/workspaces/{workspace_id}/starting-points"
-        ))
+        self.get(&api_path!(
+            "/api/v1/workspaces/{}/starting-points",
+            workspace_id
+        )?)
         .await
     }
 
@@ -3692,9 +3536,11 @@ impl RestClient {
         workspace_id: &str,
         name: &str,
     ) -> RestClientResult<ah_rest_api_contract::NamedStartingPoint> {
-        self.get(&format!(
-            "/api/v1/workspaces/{workspace_id}/starting-points/{name}"
-        ))
+        self.get(&api_path!(
+            "/api/v1/workspaces/{}/starting-points/{}",
+            workspace_id,
+            name
+        )?)
         .await
     }
 
@@ -3706,9 +3552,11 @@ impl RestClient {
         workspace_id: &str,
         name: &str,
     ) -> RestClientResult<ah_rest_api_contract::NamedStartingPointResolution> {
-        self.get(&format!(
-            "/api/v1/workspaces/{workspace_id}/starting-points/{name}/resolution"
-        ))
+        self.get(&api_path!(
+            "/api/v1/workspaces/{}/starting-points/{}/resolution",
+            workspace_id,
+            name
+        )?)
         .await
     }
 
@@ -3718,7 +3566,7 @@ impl RestClient {
         &self,
         workspace_id: &str,
     ) -> RestClientResult<ah_rest_api_contract::org::WorkspaceOrgChartResponse> {
-        self.get(&format!("/api/v1/workspaces/{workspace_id}/org-chart")).await
+        self.get(&api_path!("/api/v1/workspaces/{}/org-chart", workspace_id)?).await
     }
 
     /// Preview a launch's execution contract
@@ -3728,7 +3576,7 @@ impl RestClient {
         &self,
         request: &ah_rest_api_contract::ExecutionProfilePreviewRequest,
     ) -> RestClientResult<ah_rest_api_contract::ExecutionProfilePreview> {
-        self.post("/api/v1/execution-profiles/preview", request).await
+        self.post(&api_path!("/api/v1/execution-profiles/preview")?, request).await
     }
 
     /// Publish profile `name` as an immutable revision of the caller's team.
@@ -3738,10 +3586,7 @@ impl RestClient {
         request: &ah_rest_api_contract::PublishExecutionProfileRequest,
     ) -> RestClientResult<ah_rest_api_contract::ExecutionProfileRevision> {
         self.post(
-            &format!(
-                "/api/v1/execution-profiles/{}/publish",
-                encode_path_segment(name)
-            ),
+            &api_path!("/api/v1/execution-profiles/{}/publish", name)?,
             request,
         )
         .await
@@ -3752,10 +3597,10 @@ impl RestClient {
         &self,
         revision: &str,
     ) -> RestClientResult<ah_rest_api_contract::ExecutionProfileRevision> {
-        self.get(&format!(
+        self.get(&api_path!(
             "/api/v1/execution-profile-revisions/{}",
-            encode_path_segment(revision)
-        ))
+            revision
+        )?)
         .await
     }
 
@@ -3764,11 +3609,7 @@ impl RestClient {
         &self,
         task_id: &str,
     ) -> RestClientResult<ah_rest_api_contract::ExecutionContractRecord> {
-        self.get(&format!(
-            "/api/v1/tasks/{}/execution-contract",
-            encode_path_segment(task_id)
-        ))
-        .await
+        self.get(&api_path!("/api/v1/tasks/{}/execution-contract", task_id)?).await
     }
 
     /// The execution contract session `session_id` launches under: its own
@@ -3777,10 +3618,10 @@ impl RestClient {
         &self,
         session_id: &str,
     ) -> RestClientResult<ah_rest_api_contract::ExecutionContractRecord> {
-        self.get(&format!(
+        self.get(&api_path!(
             "/api/v1/sessions/{}/execution-contract",
-            encode_path_segment(session_id)
-        ))
+            session_id
+        )?)
         .await
     }
 
@@ -3791,11 +3632,7 @@ impl RestClient {
         &self,
         binding: &str,
     ) -> RestClientResult<ah_rest_api_contract::BindingLedger> {
-        self.get(&format!(
-            "/api/v1/binding-budgets/{}",
-            encode_path_segment(binding)
-        ))
-        .await
+        self.get(&api_path!("/api/v1/binding-budgets/{}", binding)?).await
     }
 
     /// Set (or top up) `binding`'s lifetime spend ceiling; the ledger under
@@ -3805,11 +3642,7 @@ impl RestClient {
         binding: &str,
         budget: &ah_rest_api_contract::PutBindingBudgetRequest,
     ) -> RestClientResult<ah_rest_api_contract::BindingLedger> {
-        self.put(
-            &format!("/api/v1/binding-budgets/{}", encode_path_segment(binding)),
-            budget,
-        )
-        .await
+        self.put(&api_path!("/api/v1/binding-budgets/{}", binding)?, budget).await
     }
 
     /// The organization's conversation dispatches, optionally in one
@@ -3818,8 +3651,9 @@ impl RestClient {
         &self,
         state: Option<ah_rest_api_contract::ConversationDispatchState>,
     ) -> RestClientResult<ah_rest_api_contract::ConversationDispatchList> {
-        let query = state.map(|state| format!("?state={}", state.as_str())).unwrap_or_default();
-        self.get(&format!("/api/v1/conversation-dispatches{query}")).await
+        let path = api_path!("/api/v1/conversation-dispatches")?
+            .query_opt("state", state.map(|state| state.as_str()));
+        self.get(&path).await
     }
 
     /// Approve (`true`) or reject a draft conversation reply.
@@ -3830,10 +3664,11 @@ impl RestClient {
     ) -> RestClientResult<ah_rest_api_contract::ConversationDispatch> {
         let decision = if approve { "approve" } else { "reject" };
         self.post(
-            &format!(
-                "/api/v1/conversation-dispatches/{}/{decision}",
-                encode_path_segment(dispatch_id)
-            ),
+            &api_path!(
+                "/api/v1/conversation-dispatches/{}/{}",
+                dispatch_id,
+                decision
+            )?,
             &serde_json::json!({}),
         )
         .await
@@ -3844,7 +3679,7 @@ impl RestClient {
         &self,
         session_id: &str,
     ) -> RestClientResult<ah_rest_api_contract::SessionConfiguration> {
-        self.get(&format!("/api/v1/sessions/{session_id}/configuration")).await
+        self.get(&api_path!("/api/v1/sessions/{}/configuration", session_id)?).await
     }
 
     /// Save a draft task
@@ -3924,10 +3759,11 @@ impl RestClient {
         // Otherwise, it's an update, so PUT to the specific draft ID
         if draft_id == "draft-123" || draft_id.is_empty() {
             // Create new draft
-            let _: serde_json::Value = self.post("/api/v1/drafts", &draft_request).await?;
+            let _: serde_json::Value =
+                self.post(&api_path!("/api/v1/drafts")?, &draft_request).await?;
         } else {
             // Update existing draft
-            let url = format!("/api/v1/drafts/{}", draft_id);
+            let url = api_path!("/api/v1/drafts/{}", draft_id)?;
             let _: serde_json::Value = self.put(&url, &draft_request).await?;
         }
 
@@ -3936,16 +3772,19 @@ impl RestClient {
 
     // Private helper methods
 
-    async fn get<T: DeserializeOwned>(&self, path: &str) -> RestClientResult<T> {
-        self.request(Method::GET, path, None::<&()>).await
+    // Every typed call names its route with an [`ApiPath`] (#695), which
+    // these helpers resolve on the base URL's origin only (#696).
+
+    async fn get<T: DeserializeOwned>(&self, path: &ApiPath) -> RestClientResult<T> {
+        self.request(Method::GET, path.url_on(&self.base_url)?, None::<&()>).await
     }
 
     async fn post<T: DeserializeOwned, B: serde::Serialize>(
         &self,
-        path: &str,
+        path: &ApiPath,
         body: &B,
     ) -> RestClientResult<T> {
-        self.request(Method::POST, path, Some(body)).await
+        self.request(Method::POST, path.url_on(&self.base_url)?, Some(body)).await
     }
 
     /// [`Self::post`] of an import route, naming `device_id` (when there is
@@ -3954,7 +3793,7 @@ impl RestClient {
     /// which the generic error drops.
     async fn post_with_retry_after<T: DeserializeOwned, B: serde::Serialize>(
         &self,
-        path: &str,
+        path: &ApiPath,
         device_id: Option<&str>,
         body: &B,
     ) -> Result<T, crate::herd::HubError> {
@@ -3962,7 +3801,7 @@ impl RestClient {
             error,
             retry_after: None,
         };
-        let url = self.base_url.join(path).map_err(|error| unhinted(error.into()))?;
+        let url = path.url_on(&self.base_url).map_err(unhinted)?;
         let mut request = self.http_client.post(url).json(body);
         if let Some(device_id) = device_id.map(str::trim).filter(|id| !id.is_empty()) {
             request = request.header(
@@ -3983,36 +3822,31 @@ impl RestClient {
 
     async fn put<T: DeserializeOwned, B: serde::Serialize>(
         &self,
-        path: &str,
+        path: &ApiPath,
         body: &B,
     ) -> RestClientResult<T> {
-        self.request(Method::PUT, path, Some(body)).await
+        self.request(Method::PUT, path.url_on(&self.base_url)?, Some(body)).await
     }
 
-    async fn post_empty(&self, path: &str) -> RestClientResult<()> {
-        self.request(Method::POST, path, Some(&())).await
+    async fn post_empty(&self, path: &ApiPath) -> RestClientResult<()> {
+        self.request(Method::POST, path.url_on(&self.base_url)?, Some(&())).await
     }
 
     async fn patch<T: DeserializeOwned, B: serde::Serialize>(
         &self,
-        path: &str,
+        path: &ApiPath,
         body: &B,
     ) -> RestClientResult<T> {
-        self.request(Method::PATCH, path, Some(body)).await
+        self.request(Method::PATCH, path.url_on(&self.base_url)?, Some(body)).await
     }
 
-    async fn delete<T: DeserializeOwned>(&self, path: &str) -> RestClientResult<T> {
-        self.request(Method::DELETE, path, None::<&()>).await
+    async fn delete<T: DeserializeOwned>(&self, path: &ApiPath) -> RestClientResult<T> {
+        self.request(Method::DELETE, path.url_on(&self.base_url)?, None::<&()>).await
     }
 
-    async fn get_raw_export(&self, path: &str) -> RestClientResult<ConversationExportDocument> {
-        let url = if path.starts_with("http") {
-            path.to_string()
-        } else {
-            self.base_url.join(path)?.to_string()
-        };
-
-        let response = self.send_authenticated(self.http_client.get(&url)).await?;
+    async fn get_raw_export(&self, path: &ApiPath) -> RestClientResult<ConversationExportDocument> {
+        let url = path.url_on(&self.base_url)?;
+        let response = self.send_authenticated(self.http_client.get(url)).await?;
         let status = response.status();
 
         if !status.is_success() {
@@ -4044,19 +3878,14 @@ impl RestClient {
 
     async fn recording_append_binary(
         &self,
-        path: &str,
+        path: &ApiPath,
         body: &RecordingAppendRequest,
         recording_generation: Option<u64>,
     ) -> RestClientResult<RecordingAppendResponse> {
-        let url = if path.starts_with("http") {
-            path.to_string()
-        } else {
-            self.base_url.join(path)?.to_string()
-        };
-
+        let url = path.url_on(&self.base_url)?;
         let mut request = self
             .http_client
-            .post(&url)
+            .post(url)
             .header(CONTENT_TYPE, AHR_FRAMES_CONTENT_TYPE)
             .header(HEADER_LAST_EVENT_SEQ, body.last_event_seq.to_string())
             .body(body.frames.clone());
@@ -4088,19 +3917,16 @@ impl RestClient {
         self.handle_response(response).await
     }
 
+    /// Send an authenticated JSON request to `url`, which the caller resolved
+    /// on this client's origin ([`ApiPath::url_on`], [`path_url_on`]), and
+    /// deserialize the answer.
     async fn request<T: DeserializeOwned, B: serde::Serialize>(
         &self,
         method: Method,
-        path: &str,
+        url: Url,
         body: Option<&B>,
     ) -> RestClientResult<T> {
-        let url = if path.starts_with("http") {
-            path.to_string()
-        } else {
-            self.base_url.join(path)?.to_string()
-        };
-
-        let mut request = self.http_client.request(method, &url);
+        let mut request = self.http_client.request(method, url);
         if let Some(body) = body {
             request = request.json(body);
         }
@@ -4110,32 +3936,32 @@ impl RestClient {
 
     fn agentharborfs_manifest_url(
         &self,
-        path: &str,
+        path: &ApiPath,
         query: Option<&AgentHarborFsManifestQuery>,
     ) -> RestClientResult<Url> {
-        let mut url = self.base_url.join(path)?;
-        if let Some(query) = query {
-            let query_params = self.build_query_params(query);
-            if !query_params.is_empty() {
-                url.set_query(Some(&query_params));
-            }
-        }
-        Ok(url)
+        self.url_with_query(path, query)
     }
 
     fn agentharborfs_ahr_url(
         &self,
-        path: &str,
+        path: &ApiPath,
         query: Option<&AgentHarborFsAhrExportQuery>,
     ) -> RestClientResult<Url> {
-        let mut url = self.base_url.join(path)?;
+        self.url_with_query(path, query)
+    }
+
+    /// `path` with `query`'s fields added to its query
+    /// ([`ApiPath::query_params`]), as a URL on the base URL's origin.
+    fn url_with_query<Q: serde::Serialize>(
+        &self,
+        path: &ApiPath,
+        query: Option<&Q>,
+    ) -> RestClientResult<Url> {
+        let mut path = path.clone();
         if let Some(query) = query {
-            let query_params = self.build_query_params(query);
-            if !query_params.is_empty() {
-                url.set_query(Some(&query_params));
-            }
+            path = path.query_params(query);
         }
-        Ok(url)
+        path.url_on(&self.base_url)
     }
 
     async fn get_agentharborfs_manifest(
@@ -4205,28 +4031,6 @@ impl RestClient {
             let text = response.text().await?;
             Err(error_for_status(status, text))
         }
-    }
-
-    /// `params` as a query string, each value form-encoded
-    /// (<https://url.spec.whatwg.org/#urlencoded-serializing>), so a value
-    /// holding `&`, `#`, `+` or a space (a handle filter, a status with
-    /// spaces) reaches the server as one value.
-    fn build_query_params<T: serde::Serialize>(&self, params: &T) -> String {
-        let mut query = url::form_urlencoded::Serializer::new(String::new());
-        if let Ok(serde_json::Value::Object(map)) = serde_json::to_value(params) {
-            for (key, val) in map {
-                if !val.is_null() {
-                    let val_str = match val {
-                        serde_json::Value::String(s) => s,
-                        serde_json::Value::Number(n) => n.to_string(),
-                        serde_json::Value::Bool(b) => b.to_string(),
-                        _ => val.to_string().trim_matches('"').to_string(),
-                    };
-                    query.append_pair(&key, &val_str);
-                }
-            }
-        }
-        query.finish()
     }
 }
 
@@ -4414,41 +4218,12 @@ fn sanitize_filename_component(value: &str) -> String {
     }
 }
 
-fn append_session_file_query(url: &mut Url, query: Option<&SessionFileQuery>) {
-    if let Some(query) = query {
-        if let Some(snapshot_id) = query.snapshot_id.as_deref() {
-            url.query_pairs_mut().append_pair("snapshotId", snapshot_id);
-        }
-    }
-}
-
-/// Percent-encode one path segment (RFC 3986 unreserved characters pass
-/// through; everything else, including `/`, is escaped), so an identifier can
-/// never address a different route.
-fn encode_path_segment(segment: &str) -> String {
-    let mut encoded = String::with_capacity(segment.len());
-    for byte in segment.as_bytes() {
-        match *byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                encoded.push(*byte as char)
-            }
-            other => encoded.push_str(&format!("%{other:02X}")),
-        }
-    }
-    encoded
-}
-
-fn encode_file_path(path: &str) -> String {
-    let mut encoded = String::with_capacity(path.len());
-    for byte in path.as_bytes() {
-        match *byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
-                encoded.push(*byte as char)
-            }
-            other => encoded.push_str(&format!("%{other:02X}")),
-        }
-    }
-    encoded
+/// `path` with the `snapshotId` of `query`, when it names one.
+fn with_session_file_query(path: ApiPath, query: Option<&SessionFileQuery>) -> ApiPath {
+    path.query_opt(
+        "snapshotId",
+        query.and_then(|query| query.snapshot_id.as_deref()),
+    )
 }
 
 fn count_length_prefixed_frames(buf: &[u8]) -> Option<usize> {
@@ -4479,18 +4254,8 @@ fn count_length_prefixed_frames(buf: &[u8]) -> Option<usize> {
 /// (<https://url.spec.whatwg.org/#double-dot-path-segment>).
 fn confined_url_on(base_url: &Url, path: &str) -> RestClientResult<Url> {
     let refuse = |why: &str| Err(RestClientError::UnexpectedResponse(why.to_string()));
-    let path_part = path.split(['?', '#']).next().unwrap_or_default();
-    let is_dot_segment = |segment: &str| {
-        let decoded = segment.to_ascii_lowercase().replace("%2e", ".");
-        decoded == "." || decoded == ".."
-    };
-    if path_part.split(['/', '\\']).any(is_dot_segment) {
-        return refuse("the request path holds a dot segment");
-    }
-    let url = base_url.join(path)?;
-    if url.origin() != base_url.origin() {
-        return refuse("the request path names another server");
-    }
+    // Not a URL, no dot segment, the base URL's origin (#696).
+    let url = path_url_on(base_url, path)?;
     // The base's directory: everything up to its last `/`, which is what
     // a relative path resolves under.
     let base_path = base_url.path();
@@ -4501,19 +4266,38 @@ fn confined_url_on(base_url: &Url, path: &str) -> RestClientResult<Url> {
     Ok(url)
 }
 
-/// Percent-encode one URL path segment or query value: every byte outside the
-/// RFC 3986 unreserved set becomes `%XX`, so an id or filter cannot add path
-/// segments or query parameters.
-fn path_component(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            out.push(char::from(byte));
+/// How many redirects one request follows: reqwest's default limit
+/// (<https://docs.rs/reqwest/0.12/reqwest/redirect/struct.Policy.html#method.default>).
+const MAX_REDIRECTS: usize = 10;
+
+/// The redirect policy of a [`RestClient`]'s transport (#696): a redirect is
+/// followed only when its target keeps the origin (scheme, host and port) of
+/// the request's first URL, which is the configured server's since every
+/// request is resolved there, and at most [`MAX_REDIRECTS`] times. A redirect
+/// to any other origin is not followed: the caller gets the `3xx` answer.
+///
+/// reqwest's default policy drops `Authorization` on a redirect to another
+/// host or port, but keeps it across a scheme change on the same host and
+/// port, keeps the identity headers (`X-AH-Tenant`, `X-AH-Team`,
+/// `X-User-Id`), sends a `307`/`308` request's body on to the new origin,
+/// and the redirected request skips the test-run host check
+/// ([`crate::test_isolation`]); none of that leaves the server now.
+/// `Attempt::previous` starts with the request's own URL
+/// (<https://docs.rs/reqwest/0.12/reqwest/redirect/struct.Attempt.html#method.previous>).
+fn same_origin_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let leaves_origin = attempt
+            .previous()
+            .first()
+            .is_some_and(|first| first.origin() != attempt.url().origin());
+        if leaves_origin {
+            attempt.stop()
+        } else if attempt.previous().len() > MAX_REDIRECTS {
+            attempt.error("too many redirects")
         } else {
-            out.push_str(&format!("%{byte:02X}"));
+            attempt.follow()
         }
-    }
-    out
+    })
 }
 
 /// How close to its expiry a bearer JWT is renewed before it is presented
@@ -4759,7 +4543,8 @@ mod tests {
     }
 
     /// Verifies that FilterQuery structs are correctly serialized into URL query parameters,
-    /// including only non-null fields.
+    /// including only non-null fields, through the typed calls' one query
+    /// builder ([`ApiPath::query_params`]).
     #[test]
     fn test_query_params_building() {
         let client = RestClient::from_url("http://localhost:3001", AuthConfig::default()).unwrap();
@@ -4775,7 +4560,12 @@ mod tests {
             ..FilterQuery::default()
         };
 
-        let params = client.build_query_params(&filters);
+        let url = api_path!("/api/v1/sessions")
+            .unwrap()
+            .query_params(&filters)
+            .url_on(client.base_url())
+            .unwrap();
+        let params = url.query().expect("a query").to_string();
         assert!(params.contains("status=running"));
         assert!(params.contains("agent=claude-code"));
         assert!(params.contains("page=2"));

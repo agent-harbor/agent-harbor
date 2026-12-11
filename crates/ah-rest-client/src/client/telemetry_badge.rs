@@ -31,6 +31,7 @@ use ah_rest_api_contract::telemetry_badge::{
 use reqwest::StatusCode;
 use reqwest::header::CONTENT_TYPE;
 
+use super::request_path::api_path;
 use super::{RestClient, error_for_status};
 use crate::error::{RestClientError, RestClientResult};
 
@@ -104,7 +105,7 @@ impl RestClient {
     pub async fn get_telemetry_badge_config(
         &self,
     ) -> RestClientResult<TelemetryBadgeConfigResponse> {
-        self.get(TELEMETRY_BADGE_CONFIG_PATH).await
+        self.get(&api_path!(TELEMETRY_BADGE_CONFIG_PATH)?).await
     }
 
     /// `PUT /api/v1/user/telemetry-badge-config`: replace the signed-in
@@ -119,7 +120,7 @@ impl RestClient {
         &self,
         config: &TelemetryBadgeConfig,
     ) -> RestClientResult<TelemetryBadgeConfigResponse> {
-        self.put(TELEMETRY_BADGE_CONFIG_PATH, config).await
+        self.put(&api_path!(TELEMETRY_BADGE_CONFIG_PATH)?, config).await
     }
 
     /// `GET /api/v1/org/telemetry-badge-settings`: whether the request's
@@ -127,7 +128,7 @@ impl RestClient {
     pub async fn get_org_telemetry_badge_settings(
         &self,
     ) -> RestClientResult<OrgTelemetryBadgeSettings> {
-        self.get(ORG_TELEMETRY_BADGE_SETTINGS_PATH).await
+        self.get(&api_path!(ORG_TELEMETRY_BADGE_SETTINGS_PATH)?).await
     }
 
     /// `PUT /api/v1/org/telemetry-badge-settings`: set the request
@@ -136,7 +137,7 @@ impl RestClient {
         &self,
         settings: &OrgTelemetryBadgeSettings,
     ) -> RestClientResult<OrgTelemetryBadgeSettings> {
-        self.put(ORG_TELEMETRY_BADGE_SETTINGS_PATH, settings).await
+        self.put(&api_path!(ORG_TELEMETRY_BADGE_SETTINGS_PATH)?, settings).await
     }
 
     /// `POST /api/v1/user/badge-observations`: deliver session-less merge
@@ -156,7 +157,7 @@ impl RestClient {
                 request.observations.len()
             )));
         }
-        self.post(BADGE_OBSERVATIONS_PATH, request).await
+        self.post(&api_path!(BADGE_OBSERVATIONS_PATH)?, request).await
     }
 
     /// `GET /api/v1/users/<handle>/telemetry-badge.json`: the public badge
@@ -167,7 +168,7 @@ impl RestClient {
         handle: &str,
     ) -> RestClientResult<TelemetryBadgeJson> {
         let handle = checked_handle(handle)?;
-        self.get(&format!("/api/v1/users/{handle}/telemetry-badge.json")).await
+        self.get(&api_path!("/api/v1/users/{}/telemetry-badge.json", handle)?).await
     }
 
     /// `GET /badges/users/<handle>/telemetry.svg?<query>`: the public SVG
@@ -184,13 +185,13 @@ impl RestClient {
         query: &TelemetryBadgeSvgQuery,
     ) -> RestClientResult<Vec<u8>> {
         let handle = checked_handle(handle)?;
-        let mut path = telemetry_badge_svg_path(&handle);
-        let query = query.to_query_string();
-        if !query.is_empty() {
-            path.push('?');
-            path.push_str(&query);
-        }
-        let response = self.get_response(&path, SVG_MEDIA_TYPE).await?;
+        let url = api_path!("/badges/users/{}/telemetry.svg", handle)?
+            .query_opt("window", query.window.map(|window| window.as_str()))
+            .query_opt("theme", query.theme.map(|theme| theme.as_str()))
+            .query_opt("compact", query.compact.then_some("true"))
+            .url_on(&self.base_url)?;
+        let request = self.http_client.get(url).header(reqwest::header::ACCEPT, SVG_MEDIA_TYPE);
+        let response = self.send_authenticated(request).await?;
         let status = response.status();
         if status == StatusCode::NOT_FOUND {
             // The body is the constant unavailable SVG; its text says nothing
