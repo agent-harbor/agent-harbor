@@ -433,7 +433,7 @@
 *** Deliverables
     - [ ] Install validation refuses a child-audience app that asks for authority, tools or credentials; the forced profile (no workspace, capabilities, credentials, tools or sub-sessions; reply-only; no proposals)
     - [ ] Home residency for every model endpoint with no fallback, checked at start and on every connection; strictest retention (no audio, session-only transcripts, an opt-in of at most 7 days, no memory)
-    - [ ] The product-owned child-safety fragment and output gate: the deny-lists, the classifier contract, an adapter per model VA-P9 measured, =child_safety.classifier= (a model or ="none"=), the classifier running beside synthesis, and the off case (Voice-Apps.md § Child Audiences d); limits, Stop on the trusted device, the parent's end phrase; other listeners paused while the session runs
+    - [ ] The product-owned child-safety fragment and output gate: the deny-lists, the classifier contract, an adapter per model VA-P9 measured, =child_safety.classifier= (a model or ="none"=), the classifier running beside synthesis, the off case, and dangers handled by how immediate they are, with an adult's presence from speaker gating and the parent's alert (Voice-Apps.md § Child Audiences d); limits, Stop on the trusted device, the parent's end phrase; other listeners paused while the session runs
 
 *** Verification
     - test_name: child_audience_enforcement_integration
@@ -450,6 +450,9 @@
       status: pending
     - test_name: child_audience_classifier_beside_synthesis
       description: With a classifier that answers after the audio is ready, playback waits for the verdict and starts at once on safe; with one that answers first, playback starts when the audio is ready, with no added wait; an unsafe or late verdict discards the synthesised audio, which never reaches the speaker, and the neutral line plays; a later segment never plays before an earlier one's verdict
+      status: pending
+    - test_name: child_audience_danger_alert
+      description: With no enrolled adult's voice heard within child_safety.adult_recent the talker's context says no adult is nearby, and with one heard it says one is; a talker reply carrying the alert tag reaches the gate without the tag and sends one alert to the allowed parents' trusted devices, with the app, time and category and no text or audio; the app cannot send or suppress one; an undeliverable alert is counted in the session record; control: a reply without the tag sends nothing
       status: pending
 
 ** VA-I8: Characters in the call engine

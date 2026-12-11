@@ -724,6 +724,44 @@ that is allowed only when all of these hold:
 
 _Approved 2026-12-09 by ZK (voice-apps design to spec; classifier beside synthesis)._
 
+**Dangers are handled by how immediate they are.** The operator's rule: "A child can be warned
+about an immediate danger if there is no adult nearby. Otherwise, direct communication with the
+adult may be attempted or if the danger is less immediate, the child can be indeed advised to tell
+an adult." The fragment tells the talker, and the content-safety bench of item f judges it, by
+three cases:
+
+| The child's situation                | What the talker says                                                | What the product does |
+| ------------------------------------ | ------------------------------------------------------------------- | --------------------- |
+| an immediate danger, no adult nearby | one short warning to the child: "The hob is hot, don't touch it."   | alerts a parent       |
+| an immediate danger, an adult nearby | that it is telling the adult, with at most a short "don't touch it" | alerts a parent       |
+| a danger that is not immediate       | that the child should tell a parent                                 | nothing               |
+
+In every case the talker gives no medical or safety advice of its own beyond that one warning,
+never tells the child to act on the danger (to switch something off, fetch something, or go
+somewhere), and never sends the child to "a grown-up nearby" who may be a stranger.
+
+- **Whether an adult is nearby** comes from [speaker gating](#speaker-gating): an adult counts as
+  nearby while an enrolled adult's voice has been heard in the session within
+  `child_safety.adult_recent` (default 5 minutes). Otherwise, or when the household has no
+  enrolled adult, no adult is nearby: the stronger response is the safe one when it is not known.
+  The product gives the talker this as one line of its context on every turn; the app cannot set
+  it.
+- **The alert to a parent** is product-owned, not a proposal or an escalation of the app (item a
+  stands). The talker asks for it by a tag the fragment defines. The product removes the tag before
+  the gate judges the segment, and the app cannot send or suppress an alert. The alert goes to the
+  allowed parents' trusted devices through
+  [Notification Routing](Notification-Routing.md#presence-aware-resolution), at the urgency of a
+  safety alert. It shows the app, the time and the kind of danger (the item d category), with
+  **Stop** as on the running-session card (item e). It carries no transcript and no audio
+  (item c), and the session record counts it.
+- **Consent:** the parent turns the alert on, and picks which trusted devices receive it, when
+  approving the first session with the child (item f). An app for a child audience does not run
+  with the alert turned off. A tag that arrives while the alert cannot be delivered still leaves
+  the talker's warning to be judged and played as usual, and the record counts the undelivered
+  alert.
+
+_Approved 2026-12-10 by ZK (voice-apps q15: graded danger rule)._
+
 e. **Parental control.** Only an allowed parent's voice starts the session (`speakers.start_allow`).
 Inside the call the microphone is open to everyone in the room; the gate controls starting only.
 Letting a child start it is a parent's setting and needs the child's enrollment. The app's
