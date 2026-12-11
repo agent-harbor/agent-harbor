@@ -154,6 +154,8 @@ ah desktop session new --start-shell
 
 **No implicit login-session desktop.** A verb that resolves no session creates one only when that session is isolated (or a mock). A `local` session drives the operator's real desktop — on macOS it runs an Appium server in the login session, which can type into Terminal — so starting one is the operator's decision: `ah desktop session new`, or `--new` on the verb. Without one, the verb fails with a message naming `ah desktop session new`, and nothing is spawned.
 
+**A missing session is an error, not an exit.** A session named by `--session` or `AH_DESKTOP_SESSION` that does not exist ends an `ah` command with `EX_UNAVAILABLE` (69) and its message on stderr. Inside the daemon, which performs the macOS verbs, the same condition answers that one request with the error; it never ends the daemon.
+
 **Idle reaper trade-off.** Desktop sessions are expensive to spawn (10–60 s) and to retain (whole compositor or RDP session), so the 30-min reaper is a meaningful default. Agent-owned sessions should opt out by passing `--idle-timeout 0` to `session new` — and `ah agent start --with-desktop` does this automatically: any session it allocates is created with the reaper disabled because the agent's lifetime is the right bound there. Manual users running long interactive workflows should also pass `--idle-timeout 0` (or extend the window) when 30 min is too short.
 
 **Platform session limits:**

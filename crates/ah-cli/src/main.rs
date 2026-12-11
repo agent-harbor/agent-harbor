@@ -438,6 +438,18 @@ fn main() -> Result<()> {
             let _ = std::io::stdout().flush();
             std::process::exit(exit.status);
         }
+        // A desktop session that does not exist ends the command with
+        // `EX_UNAVAILABLE`, its message alone on stderr, as it did when the
+        // resolution exited the process itself (#520).
+        if let Some(missing) =
+            error.downcast_ref::<ah_cli::use_cmd::desktop::session::DesktopSessionUnavailable>()
+        {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "{missing}");
+            std::process::exit(
+                ah_cli::use_cmd::desktop::session::DesktopSessionUnavailable::EXIT_STATUS,
+            );
+        }
         if error.downcast_ref::<ah_cli::daemon::runtime::DaemonAlreadyRunning>().is_some() {
             use std::io::Write as _;
             let _ = writeln!(std::io::stderr(), "Error: {error:?}");

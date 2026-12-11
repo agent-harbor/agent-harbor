@@ -1971,8 +1971,9 @@ pub(crate) fn resolve_existing_target_session(
     let entity = match resolve_target_session(&registry, explicit)? {
         Some(entity) => entity,
         None => {
-            eprintln!("No desktop session resolved");
-            std::process::exit(EXIT_UNAVAILABLE);
+            return Err(
+                DesktopSessionUnavailable("No desktop session resolved".to_string()).into(),
+            );
         }
     };
     let entity = registry.touch(&entity.id)?;
@@ -2080,10 +2081,10 @@ fn resolve_target_session(registry: &Registry, explicit: Option<&str>) -> Result
     if let Some(id_or_name) = explicit {
         return match registry.get(id_or_name)? {
             Some(entity) => Ok(Some(entity)),
-            None => {
-                eprintln!("Desktop session not found: {id_or_name}");
-                std::process::exit(EXIT_UNAVAILABLE);
-            }
+            None => Err(DesktopSessionUnavailable(format!(
+                "Desktop session not found: {id_or_name}"
+            ))
+            .into()),
         };
     }
 
@@ -2091,14 +2092,12 @@ fn resolve_target_session(registry: &Registry, explicit: Option<&str>) -> Result
         if !value.trim().is_empty() {
             return match registry.get(value.trim())? {
                 Some(entity) => Ok(Some(entity)),
-                None => {
-                    eprintln!(
-                        "{} points to a missing desktop session: {}",
-                        EntityKind::Desktop.env_var(),
-                        value.trim()
-                    );
-                    std::process::exit(EXIT_UNAVAILABLE);
-                }
+                None => Err(DesktopSessionUnavailable(format!(
+                    "{} points to a missing desktop session: {}",
+                    EntityKind::Desktop.env_var(),
+                    value.trim()
+                ))
+                .into()),
             };
         }
     }
@@ -2752,6 +2751,32 @@ fn terminate_lifecycle_host_process_group(pid: u32) {
 
 #[cfg(not(unix))]
 fn terminate_lifecycle_host_process_group(_pid: u32) {}
+
+/// A desktop session a command named (or the environment named) does not
+/// exist (#520).
+///
+/// Session resolution used to `std::process::exit` here. That is right for the
+/// `ah` process a user typed, but the same resolution runs inside the daemon
+/// (a macOS desktop verb is performed there), where it ended the daemon for
+/// every client: `ah desktop tree --session nope` from any caller stopped it.
+/// It is now an error; `main` reports it and exits with
+/// [`Self::EXIT_STATUS`] (`EX_UNAVAILABLE`), as before, and the daemon answers
+/// the one request with it.
+#[derive(Debug)]
+pub struct DesktopSessionUnavailable(pub String);
+
+impl DesktopSessionUnavailable {
+    /// The exit status of an `ah` command that ends with this error.
+    pub const EXIT_STATUS: i32 = EXIT_UNAVAILABLE;
+}
+
+impl std::fmt::Display for DesktopSessionUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DesktopSessionUnavailable {}
 
 pub(crate) fn exit_session_not_found(target: &str) -> ! {
     eprintln!("Desktop session not found: {target}");
@@ -3636,6 +3661,53 @@ mod tests {
             endpoint_from_entity(&entity, DEFAULT_APPIUM_ENDPOINT),
             DEFAULT_APPIUM_ENDPOINT
         );
+    }
+
+    /// #520: a session that does not exist is an error the caller handles, not
+    /// a process exit. The same resolution runs inside the macOS daemon, where
+    /// the exit ended the daemon for every client. (At the base this test's
+    /// own process exited with status 69 at the first call.)
+    #[tokio::test]
+    #[serial_test::serial(env, desktop_session_env)]
+    async fn a_missing_session_is_an_error_not_a_process_exit() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let dir = tempfile::tempdir().expect("tempdir");
+        // SAFETY: serialised with every environment-touching test.
+        unsafe {
+            std::env::set_var("AH_AUTOMATION_SESSIONS_DIR", dir.path());
+            std::env::remove_var(EntityKind::Desktop.env_var());
+            std::env::set_var("AH_DESKTOP_SESSION_BACKEND", "mock");
+        }
+        let missing = |result: Result<DesktopTargetSession>| -> String {
+            let error = result.expect_err("a missing session must be an error");
+            let unavailable = error
+                .downcast_ref::<DesktopSessionUnavailable>()
+                .expect("the error is the typed one `main` maps to EX_UNAVAILABLE");
+            unavailable.to_string()
+        };
+
+        let named = missing(resolve_existing_target_session(
+            Some("d-nope"),
+            DEFAULT_APPIUM_ENDPOINT,
+        ));
+        assert!(named.contains("d-nope"), "{named}");
+        let named = missing(
+            resolve_or_create_target_session(Some("d-nope2"), false, DEFAULT_APPIUM_ENDPOINT).await,
+        );
+        assert!(named.contains("d-nope2"), "{named}");
+        unsafe { std::env::set_var(EntityKind::Desktop.env_var(), "d-gone") };
+        let from_env = missing(resolve_existing_target_session(
+            None,
+            DEFAULT_APPIUM_ENDPOINT,
+        ));
+        assert!(from_env.contains("d-gone"), "{from_env}");
+        unsafe { std::env::remove_var(EntityKind::Desktop.env_var()) };
+        let none = missing(resolve_existing_target_session(
+            None,
+            DEFAULT_APPIUM_ENDPOINT,
+        ));
+        assert!(none.contains("No desktop session"), "{none}");
+        assert_eq!(DesktopSessionUnavailable::EXIT_STATUS, 69);
     }
 
     fn sample_entity() -> Entity {
