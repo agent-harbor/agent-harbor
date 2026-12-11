@@ -577,6 +577,17 @@ fn run(
     request: &Value,
     target: &Path,
 ) -> (Option<i32>, String, String) {
+    run_with_ssh(program, args, request, target, SSH_STAND_IN)
+}
+
+/// [`run`], with Git running `ssh` for `ssh://` URLs.
+fn run_with_ssh(
+    program: &str,
+    args: &[&str],
+    request: &Value,
+    target: &Path,
+    ssh: &str,
+) -> (Option<i32>, String, String) {
     let mut child = Command::new(program)
         .args(args)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -587,7 +598,7 @@ fn run(
             format!("url.{}.insteadOf", target.display()),
         )
         .env("GIT_CONFIG_VALUE_0", URL)
-        .env("GIT_SSH_COMMAND", SSH_STAND_IN)
+        .env("GIT_SSH_COMMAND", ssh)
         .env("GIT_SSH_VARIANT", "simple")
         .env_remove("GIT_ASKPASS")
         .env_remove("SSH_ASKPASS")
@@ -695,6 +706,10 @@ fn the_binaries_never_report_the_url_userinfo() {
             "ssh, a percent-encoded password",
             resolve_from("ssh://user:se%63ret@host/repo"),
         ),
+        (
+            "ssh, a percent-encoded token as the user name",
+            resolve_from("ssh://se%63ret@host/repo"),
+        ),
     ];
     let mut runs: Vec<(String, &str, &[&str], &Value, &str)> = vec![
         (
@@ -760,4 +775,50 @@ fn the_binaries_never_report_the_url_userinfo() {
             "{path}: an error response: {stdout}"
         );
     }
+
+    // materialize over `ssh://`: the clone succeeds, the commit is not in
+    // it, and the fetch that follows names the remote `origin`, not its
+    // URL, when ssh refuses it with the user information.
+    let path = "ah-git-materializer materialize, ssh: the fetch after the clone";
+    let member = root.join("member");
+    let over_ssh_url = format!("ssh://user:{SECRET}@host{}", member.display());
+    let destination = root.join("destination-ssh");
+    std::fs::create_dir_all(&destination).expect("destination");
+    let materialize = json!({
+        "protocol_version": PROTOCOL_VERSION,
+        "operation": "materialize",
+        "config": {},
+        "params": {
+            "plan": plan_of(&over_ssh_url, ABSENT_COMMIT),
+            "destination": destination.display().to_string(),
+            "invocation_key": "redaction-ssh",
+        },
+    });
+    let ssh = ssh_serving_once(&root.join("ssh-served"));
+    let (code, stdout, stderr) = run_with_ssh(adapter, &[], &materialize, &missing, &ssh);
+    log.line(format!("{path}: exit {code:?}"));
+    log.check(&format!("{path}: stderr"), &stderr, None);
+    log.check(&format!("{path}: stdout"), &stdout, None);
+    // The control: the clone was served, and the fetch after it failed.
+    assert!(
+        stdout.contains("fetch --quiet --no-tags origin") && stdout.contains("Permission denied"),
+        "{path}: not the fetch after the clone: {stdout}"
+    );
+    assert_eq!(
+        code,
+        Some(1),
+        "{path}: a protocol error is exit 1: {stdout}"
+    );
+}
+
+/// A stand-in for ssh that serves the first connection from the local
+/// repository the URL's path names (Git passes `git-upload-pack '<path>'`)
+/// and refuses every later one as [`SSH_STAND_IN`] does. `marker` is the
+/// directory whose creation marks the first connection.
+fn ssh_serving_once(marker: &Path) -> String {
+    format!(
+        "sh -c 'if mkdir {} 2>/dev/null; then exec sh -c \"$2\"; fi; \
+         echo \"$1: Permission denied (publickey).\" >&2; exit 255' --",
+        marker.display()
+    )
 }

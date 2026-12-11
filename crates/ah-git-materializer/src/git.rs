@@ -79,7 +79,8 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 /// then runs to the URL's last `@`. When the user information holds a
 /// password of four characters or more, that password is also removed on
 /// its own, as written and percent-decoded, whole and cut at its first `/`:
-/// Git hands an `ssh://` URL's authority to ssh decoded and cut there.
+/// Git hands an `ssh://` URL's authority to ssh decoded and cut there. The
+/// user information goes percent-decoded too.
 ///
 /// What it cannot tell from a host, and keeps: the user information of a URL
 /// whose password holds an unencoded `/` after nothing but digits
@@ -114,7 +115,9 @@ fn credential_fragments(after_scheme: &str) -> Vec<String> {
         return Vec::new();
     };
     let userinfo = &after_scheme[range];
-    let mut fragments = vec![userinfo.to_string()];
+    // Git hands an `ssh://` authority to ssh percent-decoded: a token
+    // written encoded as the user name reaches ssh's refusal decoded.
+    let mut fragments = vec![userinfo.to_string(), percent_decoded(userinfo)];
     // `userinfo` ends with its `@`.
     if let Some((_, password)) = userinfo[..userinfo.len() - 1].split_once(':') {
         for whole in [password.to_string(), percent_decoded(password)] {
@@ -305,7 +308,11 @@ pub fn clone_at(url: &str, commit: &str, target: &Path) -> Result<(), String> {
         ],
     )?;
     if git(target, &["cat-file", "-e", &format!("{commit}^{{commit}}")]).is_err() {
-        git(target, &["fetch", "--quiet", "--no-tags", "origin", commit])?;
+        // This fetch names the remote `origin`, not its URL, so its error
+        // is redacted with the URL the clone was given: ssh's refusal
+        // repeats the user information without the scheme (#664).
+        git(target, &["fetch", "--quiet", "--no-tags", "origin", commit])
+            .map_err(|e| redact_userinfo(&e, &[url]))?;
     }
     git(
         target,
@@ -499,6 +506,11 @@ mod tests {
                 "user:se@cr: Permission denied (publickey).",
                 "ssh://user:se%40cr%2Fet@host/repo",
                 "user:: Permission denied (publickey).",
+            ),
+            (
+                "secret@host: Permission denied (publickey).",
+                "ssh://se%63ret@host/repo",
+                "host: Permission denied (publickey).",
             ),
             (
                 "git fetch -- https://user:secret x@host/repo failed",
