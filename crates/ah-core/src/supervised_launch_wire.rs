@@ -252,4 +252,48 @@ mod tests {
         let back: SupervisedLaunchResult = serde_json::from_str(&json).unwrap();
         assert_eq!(back, result);
     }
+
+    /// "Check a caller's `control_command_id`: 1 to [`MAX_CONTROL_COMMAND_ID_LEN`] bytes": both
+    /// bounds are accepted and returned as the id, and one byte past either is refused.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_control_command_id_has_one_to_the_maximum_bytes() {
+        for (len, accepted) in [
+            (0, false),
+            (1, true),
+            (MAX_CONTROL_COMMAND_ID_LEN - 1, true),
+            (MAX_CONTROL_COMMAND_ID_LEN, true),
+            (MAX_CONTROL_COMMAND_ID_LEN + 1, false),
+        ] {
+            let id = "a".repeat(len);
+            let checked = validate_control_command_id(id.as_bytes());
+            if accepted {
+                assert_eq!(checked, Ok(id.as_str()), "{len} bytes");
+            } else {
+                assert!(checked.is_err(), "{len} bytes: {checked:?}");
+            }
+        }
+    }
+
+    /// A refusal shows a person what happened ("What happened, for a person.") and which
+    /// refusal it is (its `code`), as the CLI prints it ("the daemon refused the supervised
+    /// launch: {refusal}").
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_refusal_shows_a_person_what_happened_and_its_code() {
+        for (code, message) in [
+            (CODE_REFUSED, "the host has no free agent slot"),
+            (CODE_AMBIGUOUS, "the agent's identity was never verified"),
+        ] {
+            let shown = SupervisedLaunchRefusal::new(code, message).to_string();
+            assert!(
+                shown.contains(message),
+                "{shown:?} does not say what happened"
+            );
+            assert!(
+                shown.contains(code),
+                "{shown:?} does not name the code {code:?}"
+            );
+        }
+    }
 }
