@@ -1,0 +1,117 @@
+#+TITLE: "Create fork" in the task page's snapshot browser does nothing
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b7b7b366b
+  :area: webui/app/src/pages/task-details/TaskDetailsPageView.tsx (the Recorded changes panel), webui/shared/src/components/task-details/SnapshotBrowser.tsx
+  :spec: specs/WebUI-PRD.md § AgentHarborFS Snapshot Browser
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  The task page opens the snapshot browser from the "N changes recorded"
+  chip, in its "Recorded changes" panel
+  (=webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1995-2012@b7b7b366b=).
+  It passes =snapshots=, =branches=, =providerStatus=, =recordedChanges=,
+  =footprint=, =onReclaim= and =onFootprintChange=. It passes no
+  =onCreateBranch= and no =readOnly=.
+
+  =SnapshotBrowser= draws a "Create fork" button on every branch-point
+  snapshot unless =readOnly= is set
+  (=webui/shared/src/components/task-details/SnapshotBrowser.tsx:237-248@b7b7b366b=).
+  The page marks a recorded change as a branch point when a fork already
+  uses it (=webui/shared/src/viewmodel/snapshot-vm.ts:185=,
+  =usedInBranches=, which the server fills from the session store with the
+  sessions forked from this session at that snapshot,
+  =crates/ah-rest-server/src/handlers/sessions.rs:4383-4413= and =:4438=).
+  So the button shows on any snapshot the session was already forked from.
+  It opens a "Create fork" dialog with a name field. Its "Create" button runs
+  (=SnapshotBrowser.tsx:123-130@b7b7b366b=):
+
+  #+begin_example
+  const handleCreateBranch = () => {
+    const snapId = branchDialogSnapshotId();
+    if (snapId && newBranchName().trim()) {
+      props.onCreateBranch?.(snapId, newBranchName().trim());
+      setBranchDialogSnapshotId(null);
+      setNewBranchName('');
+    }
+  };
+  #+end_example
+
+  With no =onCreateBranch=, the call does nothing, the dialog closes, and no
+  fork is made and no error is shown. The fork from the timeline's popup is
+  wired (=TaskDetailsPageView.tsx:1427-1429=, =handleScrubberBranch=); the
+  snapshot browser's is not.
+
+  The only other mount, the shared viewer
+  (=webui/app/src/components/task-details/SharedSessionTimeline.tsx:281-289=),
+  passes =readOnly=, so it draws no "Create fork".
+
+* Expected
+
+  =specs/WebUI-PRD.md:4526@b7b7b366b=: the snapshot browser "Enables users to
+  inspect the snapshot history, understand branching points, create new
+  branches from any snapshot, and *delete snapshots to reclaim disk space*.
+  This is the surface opened by the *N changes recorded · S* chip".
+
+  =specs/WebUI-PRD.md:4534@b7b7b366b=: "\"Create Branch\" action button
+  visible on branch-point snapshots".
+
+  A control that is offered should fork, or not be drawn.
+
+* Evidence
+
+  Found by reading code at b7b7b366b; nothing was run. Inferred from code,
+  not measured.
+
+  - Code read: =SnapshotBrowser.tsx:40-130=, =:230-250=, =:574-606=;
+    =TaskDetailsPageView.tsx:1980-2015= and =:1420-1430=;
+    =snapshot-vm.ts:170-195=.
+  - =rg -n 'onCreateBranch' webui/app/src webui/shared/src= (tests and
+    stories excluded) finds the prop's declaration and call in
+    =SnapshotBrowser.tsx=, the timeline's own =onCreateBranch= in
+    =ActivityStrip.tsx=, and the page's timeline handler; nothing passes it to
+    =SnapshotBrowser=.
+  - A served route exists for the action: =POST /api/v1/branches= with
+    =fromSnapshot= and =name= creates a branch from a snapshot
+    (=crates/ah-rest-server/src/server.rs:2318=,
+    =crates/ah-rest-server/src/handlers/branches.rs:92-111=;
+    =createAgentHarborFsBranch=, =js-libs/rest-client/src/client.ts:4631-4638=),
+    and the timeline's fork goes through =handleScrubberBranch=. The REST
+    client's =createBranchFromSnapshot= (=client.ts:6427-6432=) targets
+    =POST /snapshots/{id}/branch=, which is not mounted.
+  - An independent reader re-checked the quotes and both mounts at
+    b7b7b366b and upheld the finding; its corrections are applied here.
+
+* Suggested direction
+
+  Pass the page's fork handler (the one the timeline's "Fork here" uses) as
+  =onCreateBranch=, so the dialog forks at that snapshot; or pass =readOnly=
+  until it is wired, so the button is not drawn.
+
+* Related
+
+  - specs/WebUI-Task-Details-Page.md TDP-AREQ7 (Fork here from the timeline popup, the wired path)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction: open a session one of whose recorded changes a branch
+  already uses, click the "N changes recorded" chip, click "Create fork" on
+  that change, type a name and press "Create". Expected from the code: the
+  dialog closes, no request is sent, and no fork appears.
+
+  Test idea: a component test of =TaskDetailsPageView= over the stand-in
+  services with a recorded change whose =usedInBranches= is non-empty: open
+  the panel, press "Create fork", fill the name, press "Create", and assert
+  that the stand-in's fork call was made with that snapshot.
+
+  Control: the timeline popup's "Fork here" on the same page calls the
+  stand-in's fork, so the stand-in records forks.

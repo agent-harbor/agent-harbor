@@ -1,0 +1,125 @@
+#+TITLE: The flake's ah-test-guest package cannot build, so just test-in-vm cannot start on aarch64 Linux
+# cspell:ignore unbooted
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b7b7b366b
+  :area: nix/vm-recipes/default.nix (=ah-test-guest=), nix/vm-recipes/ah-test-guest/default.nix (=makeNixosAhTestGuest=, =cloudImageResolved=), nix/vm-recipes/ah-test-guest/README.md, crates/ah-harness-vm/src/test_isolation.rs (=default_vm_package_for_platform=)
+  :spec: specs/VM-Recipes-for-Multi-OS-Testing.md § Prepared Guest Artifacts and Test Pools
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  On aarch64 Linux the test-in-vm harness boots the flake package
+  =ah-test-guest= (=crates/ah-harness-vm/src/test_isolation.rs:1722@b7b7b366b=,
+  =("linux", "aarch64") => Ok(AH_TEST_GUEST_PACKAGE)=). It builds that
+  package with =nix build .#ah-test-guest= (=build_vm_package_at_link=,
+  =crates/ah-harness-vm/src/lib.rs:1198-1210@b7b7b366b=).
+
+  The flake defines the package with no cloud image
+  (=nix/vm-recipes/default.nix:905@b7b7b366b=):
+
+  #+begin_example
+  ah-test-guest = ahTestGuestRecipe.makeNixosAhTestGuest { };
+  #+end_example
+
+  =makeNixosAhTestGuest= defaults =cloudImage ? null=. For =null= it
+  substitutes a derivation that prints "nixos-ah-test-guest (M34, Path C)
+  requires a cloud-image input" and runs =exit 1=
+  (=nix/vm-recipes/ah-test-guest/default.nix:266-290@b7b7b366b=). The disk
+  derivation uses it as the backing image (=:302=, =qemu-img create ... -b
+  ${cloudImageResolved}=). So =nix build .#ah-test-guest= always fails, and
+  =just test-in-vm= stops at its build step on every aarch64 Linux host. A
+  caller cannot pass the image through the harness or the Justfile. No other
+  module in the tree supplies one (=git grep cloudImage= finds only the
+  Ubuntu recipes of =default.nix=). The README's consumer example makes the
+  same call, =makeNixosAhTestGuest { }= (=README.md:122=).
+
+  A build that does supply the image is still not a prepared artifact. Its
+  =disk.qcow2= is an unbooted overlay of the upstream cloud image (=:302=),
+  and every run boots a fresh copy of it (=populate_ephemeral_vm_tree=,
+  =lib.rs:1335-1362=). Cloud-init then installs the toolchain from the
+  network in that run: =apt-get=, the Nix installer, =rustup= piped from
+  =sh.rustup.rs=, =pixi.sh/install.sh=, and the mutagen release
+  (=install-ah-toolchain.sh=, =ah-test-guest/default.nix:66-134=). The
+  harness waits up to its timeout for =/etc/ah-toolchain-installed=
+  (=toolchain_wait_script=, =test_isolation.rs:3451-3470=). The README puts
+  that at about 6 minutes, with versions not pinned.
+
+  The x86_64 default, =ubuntu-2404-vm-with-nix-ci=, is a prepared image:
+  the CI devshell closure is baked into =disk.qcow2= at build time
+  (=nix/vm-recipes/default.nix:600-677=).
+
+* Expected
+
+  =specs/VM-Recipes-for-Multi-OS-Testing.md:31-37@b7b7b366b=:
+  "Container-backed and VM-backed tests use prepared guest artifacts, not
+  one-off operating-system provisioning inside the test body. [...] VM tests
+  lease prepared VMs with maintained base snapshots. Each base artifact
+  contains the operating system, remote access where needed,
+  package-manager tooling, compiler and runtime dependencies, guest tools,
+  and the Agent Harbor development prerequisites required by the tests that
+  target that platform."
+
+  =:61-62=: "Base image and snapshot construction is a separate recipe with
+  its own validation."
+
+  The harness names =ah-test-guest= as the aarch64 Linux package
+  (=test_isolation.rs:1711-1713=: "=ah-test-guest= currently exists only on
+  =aarch64-linux="). So the flake should export a package that builds, with
+  a pinned cloud image and the toolchain already in the image. Failing that,
+  the harness should report aarch64 Linux as unsupported, as it does for
+  other hosts (=LocalVmLifecycleError::UnsupportedHost=), instead of
+  failing inside =nix build=.
+
+* Evidence
+
+  Inferred from code at b7b7b366b, not measured.
+
+  - Read: =nix/vm-recipes/default.nix:895-940=,
+    =nix/vm-recipes/ah-test-guest/default.nix= (=makeNixosAhTestGuest=,
+    =cloudImageResolved=, =vmDisk=, =ahToolchainInstallScript=), its
+    README, =VMInstance::new_ephemeral= and =build_vm_package_at_link=.
+  - Searches: =git grep -n cloudImage b7b7b366b -- '*.nix'= (outside =ah-test-guest/=, only
+    =default.nix:390=, =:408=, =:751=, the three =makeLinuxVM= Ubuntu recipes from
+    nixos-modules); =git grep -n ah-test-guest b7b7b366b -- '*.nix'= (only
+    =default.nix:901-905= and =:938= define or export it);
+    =rg -il 'ah-test-guest|cloudImage' issues/= (no record of this).
+
+* Suggested direction
+
+  Pin the arm64 Ubuntu image with =vmImages.fetchUbuntuCloudImage= (or a
+  =fetchurl= with its hash) and pass it in =default.nix:905=. Then bake the
+  toolchain into the image at build time, as =mkUbuntu2404VmWithNix= does
+  for x86_64 with its CI devshell closure. Until then, map aarch64 Linux to
+  =UnsupportedHost= in =default_vm_package_for_platform=.
+
+* Related
+
+  - A security record held until its fix lands.
+  - issues/2026-11-17-the-in-vm-harness-never-checks-host-ram-and-test-in-vm-skips-the-wrapper.org
+    (another test-in-vm gap)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On an aarch64 Linux host (or any host with an aarch64 builder),
+  =nix build .#packages.aarch64-linux.ah-test-guest= fails, and its log
+  shows "nixos-ah-test-guest (M34, Path C) requires a cloud-image input."
+  =just test-in-vm= on aarch64 Linux fails with =nix build .#ah-test-guest
+  failed= quoting the same text.
+
+  Test idea: a =nix flake check= (or a CI evaluation step) that builds the
+  aarch64 =ah-test-guest= package, or a unit test of
+  =default_vm_package_for_platform= that asserts =("linux", "aarch64")=
+  maps to a package the flake can build. Linux aarch64 only.
+
+  Control: for =("linux", "x86_64")= the same mapping names
+  =ubuntu-2404-vm-with-nix-ci=, which builds, so the test tells the aarch64
+  package apart from the mapping itself.

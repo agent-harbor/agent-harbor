@@ -1,0 +1,145 @@
+#+TITLE: The hub's live domain correction rewrites common words in every transcript it makes ("email" and "mac" become "Emacs", "is code" becomes "VS Code"), and nothing records, shows or switches it off
+# cspell:ignore Jaro Winkler
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b7b7b366b
+  :area: crates/ah-voice/src/correction.rs (=DomainErrorCorrector::correct=, =find_best_match=), crates/ah-rest-server/src/handlers/voice.rs (=default_correction_options=, =default_corrector=, =transcribe_audio_bytes=), crates/ah-rest-server/src/handlers/voice_notes.rs (=upload_note=)
+  :spec: specs/Voice-Transcription.md § Goals, § Stage 2: Domain Error Correction (Correction Strategies, Which strategies are live, The correction log), § Measurements (The bar for going live), § Configuration
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  Every transcript the hub makes passes through =DomainErrorCorrector= with a
+  fixed six-term vocabulary. =transcribe_audio_bytes= uses
+  =default_correction_options()= when a voice configuration is set and
+  =default_corrector()= otherwise
+  (=crates/ah-rest-server/src/handlers/voice.rs:1151-1249@b7b7b366b=); both
+  hold the same list (=:1252-1264=, =:2782-2793=):
+
+  #+begin_example
+  vocabulary: vec![
+      "AgentHarborFS".to_string(),
+      "Agent Harbor".to_string(),
+      "Neovim".to_string(),
+      "Emacs".to_string(),
+      "VS Code".to_string(),
+      "feedback".to_string(),
+  ],
+  #+end_example
+
+  That function serves =POST /voice/transcriptions= and =/json= (=:607=,
+  =:622=), each always-on segment (=:2655=), and rough notes
+  (=handlers/voice_notes.rs:274-279=). Voice calls get the same options
+  (=voice.rs:792=).
+
+  =correct= replaces any word, or any pair of words, whose Jaro-Winkler
+  similarity to a term is at least 0.6 and whose Levenshtein distance is at
+  most 2 (=crates/ah-voice/src/correction.rs:28-35=, =62-116=, =124-155@b7b7b366b=).
+  With strsim 0.11 (the crate's =strsim = "0.11"=), these common words pass
+  both checks:
+
+  | Spoken           | Distance | Jaro-Winkler | Becomes     |
+  |------------------+----------+--------------+-------------|
+  | email            |        2 |         0.81 | Emacs       |
+  | emails           |        2 |         0.88 | Emacs       |
+  | mac              |        2 |         0.87 | Emacs       |
+  | is code, as code |        1 |         0.90 | VS Code     |
+  | its code         |        2 |         0.87 | VS Code     |
+  | feedbacks        |        1 |         0.98 | feedback    |
+
+  So "please email the team" comes back as "please Emacs the team", and "the
+  issue is code duplication" as "the issue VS Code duplication". A matched
+  word also loses its case and any punctuation joined to it ("Feedback:"
+  becomes "feedback"), and =correct= rejoins the words with single spaces.
+
+  The result is what is used: the editors submit =correctedTranscript= to the
+  agent, and a rough note keeps only =response.corrected_transcript=
+  (=voice_notes.rs:278=); the ASR's own text is not stored, and once the
+  note's audio is purged (30 days) the words the user said cannot be
+  recovered. The REST response carries only =correction: { applied, original,
+  corrected }= (=voice.rs:396-401=): no record of which spans changed or why.
+  No configuration key reaches the corrector, so it cannot be turned off.
+
+  The module documents a different contract: "Uses project vocabulary from
+  the Semantic Index to fix common ASR mistakes on domain-specific terms"
+  (=correction.rs:6-7=). The CLI's configured path
+  (=AH_VOICE_TASK_CONFIG=, =crates/ah-cli/src/task.rs:3193-3204=) has the same
+  matcher with =ACP=, =MCP=, =Slint=, =ZFS= and =WebUI=, where "a", "as",
+  "act" and "app" become "ACP", "map" "MCP", "lint" "Slint" and "web"
+  "WebUI"; the default CLI path uses an empty vocabulary and changes nothing
+  (=task.rs:3209-3218=).
+
+* Expected
+
+  =specs/Voice-Transcription.md:78@b7b7b366b=: "The correction stage uses the
+  Semantic Index's vocabulary to fix these errors", errors on
+  "domain-specific terms".
+
+  =:30=: "Every correction recorded, so the read-back can show it." =:163-171=:
+  every correction of a live strategy "is logged (the correction log, below)";
+  after the real-use week "the bar ... decides which strategies stay live; a
+  strategy that does not meet it is switched off by its =[voice.correction]=
+  key". =:214-217=: the log keeps "its original span and text, its corrected
+  text"; "the original stays recoverable from the log".
+
+  =:307-310=: a strategy may go live when "its false-correction rate is at
+  most 2 %".
+
+  The spec's Stage 2 is planned (status line, =:11=), and so are the log and
+  the keys. The corrector above is live now, outside any real-use week, with
+  none of the spec's safeguards. Proposed: until Stage 2 is built, the hub
+  does not apply a correction that the spec's bar and log would not allow:
+  either it corrects only exact (case-insensitive) matches of its terms, or it
+  keeps the uncorrected text as the result and reports the candidates beside
+  it; a rough note keeps the ASR text as well as the corrected one.
+
+* Evidence
+
+  Found by reading code at b7b7b366b; nothing was built or run. The table's
+  distances and similarities were worked by hand from strsim 0.11.1's
+  =generic_jaro= and =generic_jaro_winkler= (=src/lib.rs:90-211=: the match
+  window is half the longer length minus one, the prefix boost applies only
+  above 0.7); inferred, not measured.
+
+  - Code read: the lines above, =crates/ah-voice/src/pipeline.rs:160-168= and
+    =249-255= (=correct_transcript=), =handlers/voice_notes.rs:262-290=.
+  - The only test of the hub's correction checks the known correction
+    ("check agent office metadata" → "check AgentHarborFS metadata",
+    =crates/ah-rest-server/tests/voice.rs:633-659=); the unit tests in
+    =correction.rs:158-323= use domain words only. No test feeds an ordinary
+    sentence with a near-neighbour of a term.
+  - Searched =issues/= for =DomainErrorCorrector=, =default_correction_options=,
+    "false correction" and =jaro=, and the audit claim ledger: no record.
+    VUC-T2's synthetic run of strategy 1 (=milestones/2026-11-21-Voice-Use-Cases.milestones.org=,
+    0 false corrections of 11) measured the prototype's matcher, with
+    vocabulary from each surface's prompt material, not this one.
+
+* Related
+
+  - A security record held until its fix lands.
+  - issues/2026-12-10-a-child-voice-app-sessions-speech-reaches-the-hosted-correction-model-and-the-on-disk-correction-log.org
+    (the planned strategy 4 and log)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea, in =crates/ah-voice/src/correction.rs= beside the existing unit
+  tests, with the hub's vocabulary: =correct("please email the team")= and
+  =correct("the issue is code duplication")= return their input unchanged.
+  Today they return "please Emacs the team" and "the issue VS Code
+  duplication". An integration test in =crates/ah-rest-server/tests/voice.rs=
+  with =AH_VOICE_TRANSCRIPTION_FIXTURE_TEXT="email the team"= asserts
+  =correctedTranscript= equals =transcript=, and the note test asserts that a
+  stored note keeps the uncorrected text. Exact string comparison; no
+  platform dependence.
+
+  Control: a sentence holding a term itself, "open it in VS Code", comes back
+  unchanged today and after the fix, so the test isolates the near-neighbour
+  rewrites.
