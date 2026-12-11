@@ -1,0 +1,67 @@
+#+TITLE: Long-Horizon-Task-Execution.md specifies supervisor decisions (NOTIFY_MANAGEMENT, AWAITING_FEEDBACK, STOP_DEVELOPMENT, notification_message) the loop driver does not accept, and names MILESTONE_COMPLETE, which its own decision list lacks
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =packages/loop-driver/src/types.ts= (=SupervisorDecision=), =packages/loop-driver/src/prompts/supervisor-prompt.ts= (=OUTPUT_FORMAT_SPECIFICATION=), =specs/Long-Horizon-Task-Execution.md= §Execution Loop, §Supervisor
+  :severity: medium
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =SupervisorDecision= (packages/loop-driver/src/types.ts:156-168@0abed1535a) is the
+  zod enum =CONTINUE_DEVELOPMENT=, =NEW_REVIEW_ROUND=, =MILESTONE_COMPLETE=,
+  =DEVELOPMENT_COMPLETE=, =BLOCKED=, =ABANDONED=. The supervisor prompt
+  (packages/loop-driver/src/prompts/supervisor-prompt.ts:120-147) asks for exactly
+  these values in =/tmp/supervisor_decision.json=, with =reasoning= and
+  =statusUpdates=. There is no =NOTIFY_MANAGEMENT=, =AWAITING_FEEDBACK= or
+  =STOP_DEVELOPMENT= value and no =notification_message= field; a decision file
+  carrying one of those values fails the enum.
+
+* Expected
+
+  specs/Long-Horizon-Task-Execution.md@0abed1535a, which describes this engine "as
+  built" (:68):
+
+  - :1496-1504 (§Execution Loop, step 4 diagram): =CONTINUE_DEVELOPMENT=,
+    =NEW_REVIEW_ROUND=, =DEVELOPMENT_COMPLETE=, "=NOTIFY_MANAGEMENT= → pause for human
+    input (blocking feedback)", "=AWAITING_FEEDBACK= → continue other work while
+    waiting", "=STOP_DEVELOPMENT= → exit loop with failure".
+  - :2272-2283 (§Supervisor output format): ="decision": "CONTINUE_DEVELOPMENT |
+    NEW_REVIEW_ROUND | DEVELOPMENT_COMPLETE | NOTIFY_MANAGEMENT | STOP_DEVELOPMENT"=,
+    ="notification_message": "Message to management (required if NOTIFY or STOP)"=.
+  - :2166 (decision flow): "Next Milestone" maps to =CONTINUE_DEVELOPMENT=.
+
+  The spec also contradicts itself: :1514 (§Learned-Context Supplement) says "after
+  the supervisor marks a milestone =MILESTONE_COMPLETE=", a value absent from both
+  of its own lists, while :2166 advances milestones with =CONTINUE_DEVELOPMENT=.
+  The spec's vocabulary must be replaced with the shipped one (including =BLOCKED=
+  and =ABANDONED= and what each does), or the driver must gain the specified
+  values and the operator-notification path.
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged when re-checked at 455b516656 (code read, not run;
+  no diff under packages/loop-driver/ or to the spec). packages/loop-driver tests use the code
+  vocabulary.
+
+* Related
+
+  - issues/2026-11-30-the-supervisor-role-prompts-answer-stop-for-both-a-green-milestone-and-a-fatal-violation-while-the-loop-knows-only-complete-and-reads-stop-as-continue.org:
+    the same three-way vocabulary split for the ah-lib supervisor role and
+    =ah-lib/loops/milestone-execution.ts= (=CONTINUE= / =NEW_REVIEW_ROUND= / =COMPLETE=).
+    It does not cover packages/loop-driver's enum or the spec's =MILESTONE_COMPLETE=
+    inconsistency; one decision on the governing vocabulary should settle both.
+
+* Confirmation
+
+  Not yet confirmed. Reproduction that would show the behaviour the spec expects: have the
+  supervisor session write ={"decision":"STOP_DEVELOPMENT","reasoning":"x"}= to
+  =/tmp/supervisor_decision.json=; parsing with =SupervisorDecision= accepts it and the loop
+  exits with failure. Today parsing rejects it. A test of this kind belongs in the
+  packages/loop-driver test suite. Control: the same file with ="CONTINUE_DEVELOPMENT"=
+  parses, which passes today. The =MILESTONE_COMPLETE= self-contradiction (:1514 against
+  :2272-2283) is checked by reading. Which vocabulary governs must be chosen first.
