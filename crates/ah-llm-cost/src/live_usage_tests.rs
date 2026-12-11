@@ -425,3 +425,49 @@ fn usage_sources_round_trip_their_wire_spelling_and_an_unknown_one_is_a_transcri
     assert_eq!(unknown, UsageSource::Transcript);
     assert!(!unknown.is_proxy());
 }
+
+/// The ledger is empty until it counts a request (`UsageLedger::is_empty`).
+/// A gap marker counts none (`UsageSource::Gap`), so a ledger holding only
+/// one is still empty while its figures are partial. A request's record makes
+/// it non-empty, and it is counted once however often it is delivered
+/// (LRC-AREQ1).
+#[test]
+fn a_ledger_is_empty_until_it_counts_a_request_and_a_gap_marker_counts_none() {
+    let mut ledger = UsageLedger::new();
+    assert!(ledger.is_empty());
+    assert_eq!(ledger.len(), 0);
+
+    // The hub's gap marker: records of the session may have been lost.
+    let gap = ah_domain_types::LlmUsageRecord {
+        source: "gap".to_string(),
+        session_id: Some("01JF8ZQ4V6X2T9K3M5N7P1R3S5".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(ledger.ingest(UsageRecord::from(&gap)), Ingested::Gap);
+    assert!(ledger.is_empty(), "a gap marker counts no request");
+    assert_eq!(ledger.len(), 0);
+    assert!(ledger.figures_partial());
+
+    // The remote proxy's record of one Claude Code turn, delivered twice.
+    let turn = ah_domain_types::LlmUsageRecord {
+        request_id: "req_011CVsBhTq1sWj3dPDpGZ9Qy".to_string(),
+        role: "main".to_string(),
+        model: "claude-sonnet-4-5".to_string(),
+        usage: Some(crate::normalize_usage(
+            crate::UsageDialect::AnthropicMessages,
+            &json!({"input_tokens": 3, "cache_read_input_tokens": 21000,
+                    "cache_creation_input_tokens": 480, "output_tokens": 95}),
+            ah_domain_types::TokenUsageSource::ProxyResponse,
+        )),
+        source: "remote-proxy".to_string(),
+        account: Some("work-api".to_string()),
+        provider_host: Some("api.anthropic.com".to_string()),
+        started_at_ms: 1_796_947_200_000,
+        completed_at_ms: 1_796_947_204_200,
+        ..Default::default()
+    };
+    assert_eq!(ledger.ingest(UsageRecord::from(&turn)), Ingested::New);
+    assert_eq!(ledger.ingest(UsageRecord::from(&turn)), Ingested::Duplicate);
+    assert!(!ledger.is_empty());
+    assert_eq!(ledger.len(), 1);
+}
