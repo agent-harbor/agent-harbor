@@ -456,4 +456,41 @@ mod tests {
         // Age should be very small immediately after creation
         assert!(classification.age().as_millis() < 100);
     }
+
+    fn network_reading() -> Classification {
+        Classification::new(BlockedCategory::Network, 0.75)
+            .with_evidence("connect() to 10.0.0.1:443 in SYN_SENT")
+            .with_thread(BlockedInfo::new(7, BlockedCategory::Network).with_syscall("connect"))
+    }
+
+    /// Two readings of the same thing are equal whenever they were made: the
+    /// timestamp is the one field equality ignores.
+    #[test]
+    fn equal_readings_made_at_different_times_compare_equal() {
+        let first = network_reading();
+        let mut later = network_reading();
+        later.timestamp = first.timestamp + std::time::Duration::from_secs(30);
+        assert_eq!(first, later);
+    }
+
+    /// Every field but the timestamp takes part in equality: a reading that
+    /// differs in any one of them alone is a different reading.
+    #[test]
+    fn readings_differing_in_one_field_compare_unequal() {
+        let base = network_reading();
+
+        let mut category = network_reading();
+        category.category = BlockedCategory::FileIO;
+        assert_ne!(base, category, "a different category");
+
+        let mut confidence = network_reading();
+        confidence.confidence = 0.5;
+        assert_ne!(base, confidence, "a different confidence");
+
+        let evidence = network_reading().with_evidence("and one more line");
+        assert_ne!(base, evidence, "different evidence");
+
+        let threads = network_reading().with_thread(BlockedInfo::new(8, BlockedCategory::Network));
+        assert_ne!(base, threads, "different threads");
+    }
 }

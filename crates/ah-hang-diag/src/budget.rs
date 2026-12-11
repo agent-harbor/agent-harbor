@@ -478,4 +478,44 @@ mod tests {
         // Shared budget should have the same deadline
         assert_eq!(original.deadline(), shared.deadline());
     }
+
+    /// Each level's budget ends exactly its documented time after it is made
+    /// (L0 200 ms, L1 1 s, L2 3 s, L3 10 s: the module documentation and
+    /// `specs/Agent-Anti-Halting.md` § "Diagnostic Escalation Ladder").
+    ///
+    /// The deadline is bracketed by the instants read just before and just
+    /// after the constructor, so the check holds however slowly the test
+    /// runs; comparing `remaining()` values would not tell an L1 budget from
+    /// an L0 one that happened to be read 800 ms earlier.
+    #[test]
+    fn each_level_budget_ends_its_documented_time_after_creation() {
+        fn assert_ends_after(name: &str, make: fn() -> DiagnosticBudget, millis: u64) {
+            let duration = Duration::from_millis(millis);
+            let before = Instant::now();
+            let budget = make();
+            let after = Instant::now();
+            assert!(
+                budget.deadline() >= before + duration && budget.deadline() <= after + duration,
+                "the {name} budget must end {millis} ms after it was created"
+            );
+        }
+        assert_ends_after("L0", DiagnosticBudget::l0, L0_BUDGET_MS);
+        assert_ends_after("L1", DiagnosticBudget::l1, L1_BUDGET_MS);
+        assert_ends_after("L2", DiagnosticBudget::l2, L2_BUDGET_MS);
+        assert_ends_after("L3", DiagnosticBudget::l3, L3_BUDGET_MS);
+    }
+
+    /// An infinite budget "never expires": its deadline lies beyond any
+    /// diagnosis, not a few days or months away.
+    #[test]
+    fn an_infinite_budget_lasts_for_years() {
+        const TEN_YEARS: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
+        let before = Instant::now();
+        let budget = DiagnosticBudget::infinite();
+        assert!(
+            budget.deadline() >= before + TEN_YEARS,
+            "an infinite budget must not end within ten years"
+        );
+        assert!(budget.has_time_for(TEN_YEARS));
+    }
 }
