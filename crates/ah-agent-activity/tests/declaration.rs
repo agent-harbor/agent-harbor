@@ -129,3 +129,43 @@ fn cursor_cli_declares_only_its_measured_composer() {
     }
     assert!(ah_agent_activity::declaration_for_software("cursor-gui").is_none());
 }
+
+/// A launch names its agent by the software name the launcher passes
+/// (`--agent-software`), which is not always the declaration's name: every
+/// name the launcher or the agent's binary uses finds its agent's declaration,
+/// whatever its case and surrounding blanks, and a name the spec does not
+/// name finds none.
+#[test]
+fn every_software_name_a_launch_uses_finds_its_agents_declaration() {
+    for (software, agent) in [
+        ("claude", "claude-code"),
+        ("claude-code", "claude-code"),
+        ("claude code", "claude-code"),
+        ("codex", "codex"),
+        ("grok", "grok"),
+        ("cursor-cli", "cursor-cli"),
+        ("cursor-agent", "cursor-cli"),
+        ("cursor", "cursor-cli"),
+        ("opencode", "opencode"),
+        ("open-code", "opencode"),
+        ("agy", "agy"),
+        ("antigravity", "agy"),
+        ("anti-gravity", "agy"),
+        ("amp", "amp"),
+        (" OpenCode\n", "opencode"),
+        ("GROK", "grok"),
+        ("Amp", "amp"),
+    ] {
+        assert_eq!(
+            ah_agent_activity::declaration_for_software(software).map(|d| d.agent),
+            Some(agent),
+            "{software:?}"
+        );
+    }
+    for unknown in ["", "gemini", "open code", "ampere", "claude-desktop"] {
+        assert!(
+            ah_agent_activity::declaration_for_software(unknown).is_none(),
+            "{unknown:?}"
+        );
+    }
+}
