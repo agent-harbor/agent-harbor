@@ -1,0 +1,72 @@
+#+TITLE: The TUI's Agent Activity view drops technical events, so none can be revealed as Activity-Feed-Presentation requires
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-tui/src/view_model/activity_presentation.rs, crates/ah-tui/src/view_model/task_execution.rs, specs/Activity-Feed-Presentation.md
+  :kind: divergence
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Activity-Feed-Presentation.md vs crates/ah-tui Agent Activity view
+  :END:
+
+* Observed
+  specs/Activity-Feed-Presentation.md (status "☐ Proposed (operator,
+  2026-11-19)", shared by the WebUI GUI view and the TUI's Agent Activity view):
+
+  - AFP-AREQ1 (lines 33-41@0abed1535a): "Any event a rule hides ... can be reached
+    from the place it would have appeared: ... a hidden event can be reached
+    from the rows around it (AFP-AREQ2)."
+  - AFP-AREQ2 (lines 96-104): "a row's context menu (right click, or the row's
+    =⋯= button, or =.= in the TUI) offers *Show hidden events here (N)*"; "a
+    thin, quiet marker =· N hidden ·= ... shown only at Detailed and Full, or
+    always when the run is at the very start of the session".
+  - AFP-AREQ4 table (line 176): "Full | technical events inline as quiet rows".
+
+  The TUI cannot do any of this. crates/ah-tui/src/view_model/activity_presentation.rs
+  module doc (lines 9-11@0abed1535a): "the view model keeps no technical
+  events, so what applies here is the classification ..., the coalescing of
+  runs (AFP-AREQ3) and the levels". =AgentActivityRow=
+  (crates/ah-tui/src/view_model/task_execution.rs:310-402) has only
+  =AgentThought=, =AgentEdit=, =AgentRead=, =AgentDeleted=, =UserInput=,
+  =ToolUse=, =Plan= and =AgentQuestion=: no row for =log=, =llm_request=,
+  =llm_usage=, =orchestration=, =session_activity_observation= or the other
+  =technical= types of assets/activity-presentation.json. =rg -n -i 'hidden'=
+  in activity_presentation.rs finds nothing, and =rg -n -i 'show hidden events'=
+  over crates/ah-tui/src finds nothing. The TUI's LLM view
+  (crates/ah-tui/src/llm_traffic) has no Events tab either (=rg -i 'events tab'=:
+  none), so AFP-AREQ1's fallback path does not exist in the TUI.
+
+  The WebUI implements it (webui/shared/src/lib/activity-presentation.ts:1270
+  "what a row's 'Show hidden events here (N)' reveals";
+  ActivityFeedView.tsx:1756-1768 the hidden marker).
+
+* Expected
+  In the TUI, as in the WebUI: technical events reachable from where they
+  would appear (the =.= menu item and the =· N hidden ·= marker), and shown
+  inline at the fullest level.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Unchanged at
+  origin/agents e7c6710207. No milestone covers AFP (=rg -l 'AFP-AREQ'
+  milestones/= finds only Spec-Review-Campaign data); Executive-Turn-Summary.md's
+  status lists the TUI style gaps (ETS-AREQ13, 17, 18), not this one.
+
+* Suggested direction
+  Keep technical events in the TUI view model as a hidden row kind classified
+  by the shared table, then add the marker, the =.= menu entry and the Full
+  rendering. Or, if the TUI is to stay without them, say so in AFP-AREQ1/2 and
+  the TUI PRD's Presentation note.
+
+* Related
+  - specs/Executive-Turn-Summary.md (status: TUI style picker not built).
+  - Cross-session claim (ah-ds-a, 2026-12-10): the WebUI feed's row menu lacks
+    "Show hidden events" outside LLM-exchange rows; this issue is the TUI side.
+
+* Confirmation
+  Not yet confirmed. Test idea: in crates/ah-tui/tests/agent_activity/, replay
+  a recording whose first events are =session_started=, =orchestration= and
+  =llm_request= followed by a tool call (e.g. a fixture under
+  crates/ah-tui/tests/fixtures/), render at Default and assert a
+  =· 3 hidden ·= marker at the top (AFP-AREQ2's "start of the session" case);
+  at level 3 assert three quiet rows. Exact text match; all platforms.

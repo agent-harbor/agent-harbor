@@ -1,0 +1,75 @@
+#+TITLE: Antigravity discovery assumes the tested version 2.3.0 when it cannot read one, so the untested-version refusal never fires on those paths
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-agents/src/antigravity_gui.rs, specs/Antigravity-Launcher.md
+  :kind: divergence
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Antigravity-Launcher.md vs crates/ah-agents/src/antigravity_gui.rs
+  :END:
+
+* Observed
+  Spec, =specs/Antigravity-Launcher.md= § "Fragility & version pinning"
+  (lines 274-282@0abed1535a): =agentapi=, the handshake, the log format and
+  the project schema "are all **private, undocumented interfaces** observed
+  on Antigravity 2.2.1. The app self-updates (Squirrel.Mac). The integration
+  must therefore: - pin/record the app version at handshake time (available
+  from `window.__APP_CONFIG__.appVersion`) and refuse or warn on untested
+  versions". § "CSRF token" (lines 133-139) ranks the HTTP =__APP_CONFIG__= read,
+  which yields the token and the version in one GET, as the preferred path.
+
+  Code, =crates/ah-agents/src/antigravity_gui.rs=, =DiscoveryModule::discover=:
+  - Process-table path (lines 129-157@0abed1535a): the version is read from a
+    =--override_ide_version= argument; when the process has none,
+    =let version = app_version.unwrap_or_else(|| "2.3.0".to_string());=
+    (line 150).
+  - Log-file path, when =GET /= does not yield =__APP_CONFIG__= but a liveness
+    probe answers (lines 174-181): =csrf_token: "dummy"=,
+    =app_version: "2.3.0"=.
+  - =TESTED_VERSIONS= is =&["2.2.1", "2.3.0"]= (line 19), and
+    =AntigravityGuiAgent::prepare_launch= (lines 693-702) refuses an untested
+    version in non-interactive mode and warns otherwise, by comparing
+    =disc.app_version= with that list.
+
+  So on both fallback paths the launcher records a version it never
+  observed, and it is always a tested one: an Antigravity build that changed
+  its argv or its SPA config (exactly the self-update drift the section is
+  about) passes the gate silently, in CI too, and the session records
+  "2.3.0". On the second path it also proceeds with the CSRF token "dummy",
+  so the first =agentapi= call fails with an authentication error rather
+  than a version or discovery error.
+
+* Expected
+  § "Fragility & version pinning": the version is the one observed at
+  handshake; when none can be observed, the launcher treats it as unknown and
+  refuses (non-interactive) or warns (interactive), as for an untested one.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read
+  =antigravity_gui.rs= (=discover=, =detect_version=, =prepare_launch=) and the
+  spec section. Unchanged at the GitHub tip f358c1fb7f. Milestone
+  =milestones/Antigravity-Launcher.milestones.org= AG0 "Version Pin" is
+  =done=; no issue or claim records this (the claimed
+  =2026-12-10-antigravity-spec-gives-the-gui-model-vocabulary-two-ways.org=
+  is about =--model=).
+
+* Suggested direction
+  Make =app_version= an =Option<String>=; on the process-table path, try the
+  HTTP =__APP_CONFIG__= read before giving up; treat =None= as untested in
+  =prepare_launch=. Drop the ="dummy"= token path, or limit it to the
+  =AH_TEST_ANTIGRAVITY_MOCK= test hook that already exists.
+
+* Related
+  - [[file:../specs/Antigravity-Launcher.md][Antigravity-Launcher.md]] § "Fragility & version pinning", § "CSRF token".
+  - [[file:../milestones/Antigravity-Launcher.milestones.org][Antigravity-Launcher.milestones.org]] AG0, AG1.
+
+* Confirmation
+  Not yet confirmed. A unit test in =crates/ah-agents= (beside
+  =antigravity_discovery.rs=) with a fake log directory announcing an HTTP
+  port whose =GET /= answers =404= and whose liveness probe answers (the
+  second fallback), and a non-interactive =AgentLaunchConfig=: assert
+  =prepare_launch= fails with =VersionDetectionFailed=. Today it accepts the
+  assumed =2.3.0= and goes on with the token ="dummy"=. Exact error-variant
+  check. Runs on any platform (no real app needed).
