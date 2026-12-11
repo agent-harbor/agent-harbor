@@ -42,11 +42,11 @@ ah voice say "All milestone tests passed on Linux, macOS, and Windows."
 
 The background process writes each hold-to-talk (and always-on) clip to a WAV file only while it is transcribed:
 
-| Platform | Directory                                                                                     |
-| :------- | :-------------------------------------------------------------------------------------------- |
+| Platform | Directory                                                                                         |
+| :------- | :------------------------------------------------------------------------------------------------ |
 | Linux    | `$XDG_CACHE_HOME/agent-harbor/voice-captures` (by default `~/.cache/agent-harbor/voice-captures`) |
-| macOS    | `~/Library/Caches/agent-harbor/voice-captures`                                                |
-| Windows  | `%LOCALAPPDATA%\agent-harbor\voice-captures`                                                  |
+| macOS    | `~/Library/Caches/agent-harbor/voice-captures`                                                    |
+| Windows  | `%LOCALAPPDATA%\agent-harbor\voice-captures`                                                      |
 
 - **Private.** The directory is owner-only (`0700`) and every recording owner-only (`0600`), whatever your umask; on Windows the folder inherits your profile's owner-only permissions. Recordings an older version left readable to other users (`0755`/`0644`) are tightened when the background process starts.
 - **Deleted after transcription** by default. Speech the always-on listener heard that was not addressed to Agent Harbor is always deleted.
