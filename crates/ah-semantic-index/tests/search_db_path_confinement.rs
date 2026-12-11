@@ -19,6 +19,16 @@
 //! state directory, also in a checkout reached through a link of the
 //! user's, and a trusted scope's path used as written, links included.
 //!
+//! The daemon reads a workspace's index too, which an agent can write:
+//! `query_index_in_process`, what the foreign-database helper runs for
+//! `/semantic-search`, its status and the Manager prompt. The `search_query_`
+//! tests send it the request those callers send
+//! (`<workspace>/.ah/semantic-index.db`) and check that it follows no link,
+//! reads nothing outside a state directory, leaves a planted journal alone,
+//! and writes nothing: not the database, not beside it, not its schema. Their
+//! control reads an index in the state directory, also while `ah search`
+//! holds it open.
+//!
 //! # Mocks
 //!
 //! None: real directories, files, links and SQLite databases.
@@ -31,7 +41,10 @@ use ah_config_types::policy_floor::{ConfigScopeTier, ScopeRef};
 use ah_config_types::semantic_index::{SemanticIndexLayer, resolve_semantic_index};
 use ah_semantic_index::index_db::IndexDb;
 use ah_semantic_index::settings::{ProcessSecrets, SearchSettings};
-use ah_semantic_index::{DocType, DocumentMeta, SemanticIndex as _};
+use ah_semantic_index::{
+    DocType, DocumentMeta, IndexQueryAnswer, IndexQueryRequest, QueryOptions, SearchMode,
+    SemanticIndex as _, SqliteSemanticIndex, query_index_in_process,
+};
 use common::Log;
 use std::collections::BTreeMap;
 use std::os::unix::ffi::OsStrExt as _;
@@ -495,5 +508,444 @@ async fn search_index_db_from_a_trusted_scope_is_used_as_written() {
         assert!(db.exists().unwrap());
         assert!(db.remove().unwrap());
         assert!(!user_path.exists());
+    }
+}
+
+// The daemon's query of a workspace's index (`query_index_in_process`).
+
+/// The text of an index outside the checkout, which a query that followed a
+/// link, or read outside a state directory, would return.
+const OUTSIDE_SECRET: &str = "The user's private notes: kittiwake larboard.";
+
+/// A document `id` of the checkout.
+fn document(id: &str) -> DocumentMeta {
+    DocumentMeta {
+        id: id.into(),
+        source_path: id.into(),
+        doc_type: DocType::Spec,
+        title: id.into(),
+        last_modified: "2026-12-11T00:00:00Z".into(),
+        tags: Vec::new(),
+    }
+}
+
+/// A real index at `path` holding the document `id` with `text`, closed as
+/// `ah search` leaves one: WAL mode, nothing beside it.
+async fn real_index(path: &Path, id: &str, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let index = SqliteSemanticIndex::open(path).await.unwrap();
+    index.index_document(&document(id), text).await.unwrap();
+}
+
+/// The repository's own index, made as `ah search` makes it, holding
+/// `specs/Harbour.md`; its path.
+async fn repository_index(fixture: &Fixture) -> PathBuf {
+    let db = settings("", "").index_db(&fixture.repo);
+    let index = db.open().await.unwrap();
+    index
+        .index_document(
+            &document("specs/Harbour.md"),
+            "# Harbour\n\nBoats moor at numbered berths.\n",
+        )
+        .await
+        .unwrap();
+    db.path().to_path_buf()
+}
+
+/// What the daemon's helper runs for `/semantic-search` of `text` in the
+/// index the request names `db_path`.
+async fn query(db_path: &Path, text: &str) -> ah_semantic_index::Result<IndexQueryAnswer> {
+    query_index_in_process(IndexQueryRequest {
+        db_path: db_path.to_path_buf(),
+        query: Some(text.into()),
+        options: QueryOptions {
+            limit: Some(5),
+            mode: SearchMode::Keyword,
+            ..Default::default()
+        },
+        embedding: None,
+    })
+    .await
+}
+
+/// Query `db_path` and require the query to be refused, naming `reason`.
+async fn assert_query_refused(db_path: &Path, reason: &str, log: &Log) {
+    let error = query(db_path, "kittiwake larboard berths")
+        .await
+        .expect_err(&format!("the query of {} is refused", db_path.display()));
+    log.write(&format!("{}: {error}", db_path.display()));
+    assert!(
+        error.to_string().contains(reason),
+        "the refusal names {reason:?}: {error}"
+    );
+}
+
+/// Every entry below `dir` with its bytes (a link's target), so that a
+/// file created, written or removed anywhere below it shows.
+fn tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut entries = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let kind = std::fs::symlink_metadata(&path).unwrap().file_type();
+        if kind.is_symlink() {
+            let target = std::fs::read_link(&path).unwrap();
+            entries.insert(path, target.as_os_str().as_bytes().to_vec());
+        } else if kind.is_dir() {
+            entries.extend(tree(&path));
+            entries.insert(path, b"<dir>".to_vec());
+        } else {
+            let bytes = std::fs::read(&path).unwrap();
+            entries.insert(path, bytes);
+        }
+    }
+    entries
+}
+
+/// Require `after` to be `before` ([`tree`]), naming every entry that was
+/// created, written or removed.
+fn assert_unchanged(
+    before: &BTreeMap<PathBuf, Vec<u8>>,
+    after: &BTreeMap<PathBuf, Vec<u8>>,
+    what: &str,
+) {
+    let changed: std::collections::BTreeSet<&PathBuf> = before
+        .keys()
+        .chain(after.keys())
+        .filter(|path| before.get(*path) != after.get(*path))
+        .collect();
+    assert!(
+        changed.is_empty(),
+        "{what}: created, written or removed: {changed:?}"
+    );
+}
+
+/// The file SQLite keeps beside `db` with `suffix`.
+fn side_file(db: &Path, suffix: &str) -> PathBuf {
+    let mut name = db.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// The schema of the database at `path`, its `sqlite_master` rows and
+/// `user_version`, read as an immutable snapshot, which opens no file beside
+/// it (<https://www.sqlite.org/uri.html#uriimmutable>).
+fn schema(path: &Path) -> (Vec<(String, String, Option<String>)>, i64) {
+    let mut uri = url::Url::from_file_path(path).unwrap();
+    uri.set_query(Some("mode=ro&immutable=1"));
+    let conn = rusqlite::Connection::open_with_flags(
+        uri.as_str(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .unwrap();
+    let rows = conn
+        .prepare("SELECT type, name, sql FROM sqlite_master ORDER BY type, name")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let version = conn.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+    (rows, version)
+}
+
+/// Remove the checkout's state directory, a link or a directory.
+fn remove_state_dir(fixture: &Fixture) {
+    let state_dir = fixture.repo.join(".ah");
+    match std::fs::symlink_metadata(&state_dir) {
+        Ok(metadata) if metadata.file_type().is_symlink() => std::fs::remove_file(&state_dir),
+        Ok(_) => std::fs::remove_dir_all(&state_dir),
+        Err(_) => Ok(()),
+    }
+    .unwrap();
+}
+
+/// A checkout can commit `.ah`, a directory below it or the database as a
+/// link to a real index outside it. The daemon's query of the workspace's
+/// index follows none of them: each is refused, naming the link, and nothing
+/// outside is read or changed.
+#[tokio::test]
+async fn search_query_refuses_an_index_reached_through_a_link() {
+    let log = Log::new("search_query_refuses_an_index_reached_through_a_link");
+    let fixture = Fixture::new();
+    let outside_dir = fixture.home.join("other/.ah");
+    real_index(
+        &outside_dir.join("semantic-index.db"),
+        "notes.md",
+        OUTSIDE_SECRET,
+    )
+    .await;
+    let before = tree(&fixture.home);
+    let state_dir = fixture.repo.join(".ah");
+    for (link, target, request, reason) in [
+        (
+            ".ah",
+            outside_dir.clone(),
+            ".ah/semantic-index.db",
+            ".ah is a symbolic link",
+        ),
+        (
+            ".ah/cache",
+            outside_dir.clone(),
+            ".ah/cache/semantic-index.db",
+            ".ah/cache is a symbolic link",
+        ),
+        (
+            ".ah/semantic-index.db",
+            outside_dir.join("semantic-index.db"),
+            ".ah/semantic-index.db",
+            ".ah/semantic-index.db is a symbolic link",
+        ),
+    ] {
+        remove_state_dir(&fixture);
+        if link != ".ah" {
+            std::fs::create_dir_all(&state_dir).unwrap();
+        }
+        symlink(&target, fixture.repo.join(link)).unwrap();
+        assert_query_refused(&fixture.repo.join(request), reason, &log).await;
+        assert_unchanged(
+            &before,
+            &tree(&fixture.home),
+            &format!("{link}: nothing outside changed"),
+        );
+        assert!(
+            std::fs::symlink_metadata(fixture.repo.join(link))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "{link}: the refusal leaves the checkout's link alone"
+        );
+    }
+}
+
+/// A link where SQLite keeps the index's `-wal`, `-shm` or `-journal` file
+/// is refused, naming it, and what it names is untouched.
+#[tokio::test]
+async fn search_query_refuses_a_linked_sqlite_side_file() {
+    let log = Log::new("search_query_refuses_a_linked_sqlite_side_file");
+    let fixture = Fixture::new();
+    for suffix in ["-wal", "-shm", "-journal"] {
+        remove_state_dir(&fixture);
+        let db_path = repository_index(&fixture).await;
+        let before = tree(&fixture.home);
+        let side = format!(".ah/semantic-index.db{suffix}");
+        symlink(fixture.home.join(".bashrc"), fixture.repo.join(&side)).unwrap();
+        assert_query_refused(&db_path, &format!("{side} is a symbolic link"), &log).await;
+        assert_unchanged(
+            &before,
+            &tree(&fixture.home),
+            &format!("{suffix}: nothing outside changed"),
+        );
+    }
+}
+
+/// A request that names a database outside every state directory, or
+/// climbs out of one with `..`, is refused before anything is opened,
+/// though a real index is there; and a query of an index that does not
+/// exist creates none.
+#[tokio::test]
+async fn search_query_refuses_an_index_outside_a_state_directory() {
+    let log = Log::new("search_query_refuses_an_index_outside_a_state_directory");
+    let fixture = Fixture::new();
+    real_index(&fixture.home.join("notes.db"), "notes.md", OUTSIDE_SECRET).await;
+    real_index(
+        &fixture.home.join("other/.ah/semantic-index.db"),
+        "notes.md",
+        OUTSIDE_SECRET,
+    )
+    .await;
+    std::fs::create_dir_all(fixture.repo.join(".ah")).unwrap();
+    let before = tree(fixture.repo.parent().unwrap());
+    for (request, reason) in [
+        (
+            fixture.home.join("notes.db"),
+            "it is not inside a workspace's state directory `.ah/`",
+        ),
+        (
+            fixture.repo.join(".ah/../../home/other/.ah/semantic-index.db"),
+            "a `..` in its path",
+        ),
+        (fixture.repo.join(".ah"), "names no file inside"),
+        (
+            fixture.repo.join(".ah/semantic-index.db"),
+            "Index not found",
+        ),
+        (
+            fixture.repo.join("missing/.ah/semantic-index.db"),
+            "Index not found",
+        ),
+    ] {
+        assert_query_refused(&request, reason, &log).await;
+        assert_unchanged(
+            &before,
+            &tree(fixture.repo.parent().unwrap()),
+            &format!(
+                "{}: nothing was created, written or removed",
+                request.display()
+            ),
+        );
+    }
+}
+
+/// The page size and the page count of the database file at `path`, from
+/// its header (<https://www.sqlite.org/fileformat.html#the_database_header>).
+fn page_size_and_count(path: &Path) -> (u32, u32) {
+    let bytes = std::fs::read(path).unwrap();
+    let page_size = match u16::from_be_bytes([bytes[16], bytes[17]]) {
+        1 => 65536,
+        size => u32::from(size),
+    };
+    (page_size, u32::try_from(bytes.len()).unwrap() / page_size)
+}
+
+/// A checkout can commit a database with a hot rollback journal beside it
+/// that names the user's `.bashrc` as its super-journal: SQLite plays a
+/// journal back before it reads the database, and then deletes the
+/// super-journal it names. The daemon's query neither plays it back nor
+/// removes it: the query is refused, naming the journal, and the journal,
+/// the database and the user's file are byte for byte what they were;
+/// beside a planted database and beside a real index.
+#[tokio::test]
+async fn search_query_leaves_a_planted_rollback_journal_alone() {
+    let log = Log::new("search_query_leaves_a_planted_rollback_journal_alone");
+    for real in [false, true] {
+        let fixture = Fixture::new();
+        let database = fixture.repo.join(".ah/semantic-index.db");
+        let (page_size, pages) = if real {
+            repository_index(&fixture).await;
+            page_size_and_count(&database)
+        } else {
+            std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+            rollback_mode_database(&database)
+        };
+        std::fs::write(
+            side_file(&database, "-journal"),
+            hot_journal(page_size, pages, &fixture.home.join(".bashrc")),
+        )
+        .unwrap();
+        let before = tree(fixture.repo.parent().unwrap());
+        assert_query_refused(&database, ".ah/semantic-index.db-journal", &log).await;
+        assert_unchanged(
+            &before,
+            &tree(fixture.repo.parent().unwrap()),
+            &format!(
+                "real index {real}: the file the journal names, the journal and the database are \
+             as they were"
+            ),
+        );
+    }
+}
+
+/// The daemon's query only reads. The index file is byte for byte what it
+/// was, no `-wal`, `-shm` or `-journal` is left beside it (nor anything else
+/// anywhere in the checkout), and its schema is unchanged: for an index as
+/// `ah search` leaves one (WAL mode, closed), and for one the checkout shaped
+/// so that opening it to write would change it, in rollback-journal mode
+/// (which such an open switches to WAL) and without the vocabulary table
+/// (which it creates). Both answer the query.
+#[tokio::test]
+async fn search_query_never_writes_the_index() {
+    let log = Log::new("search_query_never_writes_the_index");
+    for shaped in [false, true] {
+        let fixture = Fixture::new();
+        let db_path = repository_index(&fixture).await;
+        if shaped {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let mode: String =
+                conn.query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0)).unwrap();
+            assert_eq!(mode, "delete");
+            conn.execute_batch("DROP TABLE vocabulary;").unwrap();
+        }
+        let before = tree(fixture.repo.parent().unwrap());
+        let schema_before = schema(&db_path);
+        let answer = query(&db_path, "numbered berths").await;
+        log.write(&format!("shaped {shaped}: {answer:?}"));
+        let answer = answer.unwrap();
+        assert_eq!(answer.document_count, 1, "shaped {shaped}");
+        assert_eq!(answer.results[0].document.id, "specs/Harbour.md");
+        for suffix in ["-wal", "-shm", "-journal"] {
+            assert!(
+                std::fs::symlink_metadata(side_file(&db_path, suffix)).is_err(),
+                "shaped {shaped}: no {suffix} beside the index"
+            );
+        }
+        assert_unchanged(
+            &before,
+            &tree(fixture.repo.parent().unwrap()),
+            &format!(
+                "shaped {shaped}: the index is byte for byte what it was, and nothing was created \
+             or removed"
+            ),
+        );
+        assert_eq!(schema(&db_path), schema_before, "shaped {shaped}");
+    }
+}
+
+/// Control: the daemon's query reads a workspace's index inside its state
+/// directory, the default place and a repository's own, also in a checkout
+/// reached through a link of the user's; and while `ah search` holds the
+/// index open with a document still only in its write-ahead log, which the
+/// query reads (through the writer's `-shm`) without writing the log, and
+/// the writer goes on writing.
+///
+/// The `-shm` is not compared: SQLite shares one mapping of it between the
+/// connections of a process, so a reader in the writer's own process marks
+/// its read in the writer's read-write mapping. The daemon's reader is the
+/// foreign-database helper, another process, where `readonly_shm` maps the
+/// file read-only.
+#[tokio::test]
+async fn search_query_reads_an_index_inside_the_state_directory() {
+    let log = Log::new("search_query_reads_an_index_inside_the_state_directory");
+    let fixture = Fixture::new();
+    let via = fixture.repo.with_file_name("via-link");
+    symlink(&fixture.repo, &via).unwrap();
+    for (repo_value, relative) in [
+        ("", ".ah/semantic-index.db"),
+        ("db-path = \".ah/indexes/docs.db\"", ".ah/indexes/docs.db"),
+    ] {
+        let db = settings("", repo_value).index_db(&fixture.repo);
+        let writer = db.open().await.unwrap();
+        writer
+            .index_document(
+                &document("specs/Harbour.md"),
+                "# Harbour\n\nBoats moor at numbered berths.\n",
+            )
+            .await
+            .unwrap();
+        drop(writer);
+        for root in [&fixture.repo, &via] {
+            let answer = query(&root.join(relative), "numbered berths").await;
+            log.write(&format!("{relative} in {}: {answer:?}", root.display()));
+            let answer = answer.unwrap();
+            assert_eq!(answer.document_count, 1, "{relative}");
+            assert_eq!(answer.results[0].document.id, "specs/Harbour.md");
+        }
+
+        let writer = db.open().await.unwrap();
+        writer
+            .index_document(
+                &document("specs/Lighthouse.md"),
+                "# Lighthouse\n\nThe lamp turns every ten seconds.\n",
+            )
+            .await
+            .unwrap();
+        let wal = side_file(db.path(), "-wal");
+        let logged = std::fs::read(&wal).unwrap();
+        let answer = query(db.path(), "lamp turns").await;
+        log.write(&format!("{relative} while written: {answer:?}"));
+        let answer = answer.unwrap();
+        assert_eq!(
+            answer.document_count, 2,
+            "{relative}: the document in the log is read"
+        );
+        assert_eq!(answer.results[0].document.id, "specs/Lighthouse.md");
+        assert!(
+            std::fs::read(&wal).unwrap() == logged,
+            "{relative}: the query did not write the writer's -wal"
+        );
+        writer
+            .index_document(&document("specs/Tides.md"), "# Tides\n\nTables.\n")
+            .await
+            .unwrap();
+        assert_eq!(writer.document_count().await.unwrap(), 3);
     }
 }

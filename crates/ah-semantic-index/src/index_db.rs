@@ -26,7 +26,17 @@
 //!   SQLite, which opens files by name, the canonical name with
 //!   `SQLITE_OPEN_NOFOLLOW`, under which SQLite checks every component of the
 //!   name and refuses one that has become a link since
-//!   (<https://www.sqlite.org/c3ref/open.html>).
+//!   (<https://www.sqlite.org/c3ref/open.html>);
+//! - reading it ([`IndexDb::open_read_only`]) is what a process that does
+//!   not own the index runs: the daemon's query ([`crate::query_index`]),
+//!   from a workspace an agent can write, whose request names the index by
+//!   its joined path ([`IndexDb::from_joined_path`]). It creates, writes and
+//!   removes nothing: a link where SQLite puts a side file is refused, and so
+//!   is a `-journal`, which is neither removed nor played back; SQLite then
+//!   reads the database `mode=ro` under the same canonical name, without
+//!   switching it to WAL or giving it a table, and without creating, writing
+//!   or removing a file beside it
+//!   ([`SqliteSemanticIndex::open_read_only`]).
 //!
 //! The rollback journal is removed because SQLite plays back a journal it
 //! finds beside a database before it reads the database, and a journal can
@@ -50,18 +60,76 @@
 //! ([`IndexLocation::AsConfigured`]) is the user's own choice and is used as
 //! written, links followed.
 
+use crate::sqlite_backend::ReadOnlyOpen;
 use crate::{Result, SemanticIndexError, SqliteSemanticIndex};
-use ah_config_types::semantic_index::state_dir_db_path;
+use ah_config_types::semantic_index::{STATE_DIR, state_dir_db_path};
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// The files SQLite keeps beside a database, named after it
 /// (<https://www.sqlite.org/tempfiles.html>).
-const SIDE_FILE_SUFFIXES: [&str; 3] = ["-wal", "-shm", JOURNAL_SUFFIX];
+const SIDE_FILE_SUFFIXES: [&str; 3] = [WAL_SUFFIX, "-shm", JOURNAL_SUFFIX];
+
+/// The suffix of the write-ahead log.
+const WAL_SUFFIX: &str = "-wal";
 
 /// The suffix of the rollback journal, which is removed before SQLite opens
-/// a database inside the state directory (see the module documentation).
+/// a database inside the state directory, and refused by a read (see the
+/// module documentation).
 const JOURNAL_SUFFIX: &str = "-journal";
+
+/// The regular files SQLite keeps beside a database that are there.
+#[derive(Debug, Clone, Copy, Default)]
+struct SideFiles {
+    wal: bool,
+    journal: bool,
+}
+
+/// What the start of a database file says about how to read it.
+#[derive(Debug, Clone, Copy)]
+struct Header {
+    /// The file's length.
+    len: u64,
+    /// Whether the header says WAL mode: the file format write and read
+    /// versions (bytes 18 and 19) are 2 in a WAL database and 1 in a
+    /// rollback-journal one
+    /// (<https://www.sqlite.org/fileformat.html#file_format_version_numbers>).
+    wal_mode: bool,
+}
+
+impl Header {
+    /// The header of the open `file`, refusing anything but a regular file.
+    fn read(file: std::fs::File) -> std::io::Result<Self> {
+        use std::io::Read as _;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "it is not a regular file",
+            ));
+        }
+        let mut start = Vec::with_capacity(20);
+        (&file).take(20).read_to_end(&mut start)?;
+        Ok(Self {
+            len: metadata.len(),
+            wal_mode: start.len() == 20 && (start[18] == 2 || start[19] == 2),
+        })
+    }
+
+    /// How SQLite is to read the database, `wal` telling whether a `-wal` is
+    /// beside it ([`ReadOnlyOpen`] says why).
+    fn read_only_open(self, wal: bool) -> ReadOnlyOpen {
+        if self.len == 0 {
+            ReadOnlyOpen::Immutable
+        } else if wal {
+            ReadOnlyOpen::ReadOnlyShm
+        } else if self.wal_mode {
+            ReadOnlyOpen::Immutable
+        } else {
+            ReadOnlyOpen::Plain
+        }
+    }
+}
 
 /// A file inside the repository's state directory: its components below the
 /// repository root, `.ah` first and the file name last.
@@ -198,6 +266,52 @@ impl IndexDb {
         }
     }
 
+    /// The database a caller names by its joined path, `<root>/.ah/…`, as
+    /// the request of [`crate::query_index`] does
+    /// (`<workspace>/.ah/semantic-index.db`): inside the state directory of
+    /// the repository at `<root>`, the part of `db_path` before its last
+    /// `.ah`. The root is the caller's and is followed as given; the rest is
+    /// reached as [`IndexDb::locate`] reaches [`IndexLocation::StateDir`],
+    /// without following a link.
+    ///
+    /// # Errors
+    ///
+    /// `db_path` has no `.ah`, has a `..` (which could step out of a state
+    /// directory that is a link, back to wherever its target's parent is),
+    /// or names no file inside the state directory
+    /// ([`StateDirPath::new`]).
+    pub fn from_joined_path(db_path: &Path) -> Result<Self> {
+        let refuse = |why: &str| {
+            SemanticIndexError::Other(format!(
+                "refusing the semantic index {}: {why}",
+                db_path.display()
+            ))
+        };
+        let components: Vec<Component<'_>> = db_path.components().collect();
+        if components.contains(&Component::ParentDir) {
+            return Err(refuse(
+                "a `..` in its path could leave the workspace through a link",
+            ));
+        }
+        let Some(at) = components.iter().rposition(|c| c.as_os_str() == STATE_DIR) else {
+            return Err(refuse(&format!(
+                "it is not inside a workspace's state directory `{STATE_DIR}/`"
+            )));
+        };
+        let root: PathBuf = if at == 0 {
+            PathBuf::from(".")
+        } else {
+            components[..at].iter().collect()
+        };
+        let inside = components[at..]
+            .iter()
+            .map(|c| c.as_os_str().to_str())
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| refuse("a name in it is not UTF-8"))?;
+        let path = StateDirPath::new(&inside.join("/")).map_err(|why| refuse(&why))?;
+        Ok(Self::locate(&root, &IndexLocation::StateDir(path)))
+    }
+
     /// The database's path, for messages.
     pub fn path(&self) -> &Path {
         &self.path
@@ -271,6 +385,79 @@ impl IndexDb {
         let name = confined.prepare(&self.path)?;
         SqliteSemanticIndex::open_no_follow(&name).await
     }
+
+    /// Open the index for reading only: what a process that does not own the
+    /// index runs, such as the daemon's [`crate::query_index`] of a workspace
+    /// an agent can write. Nothing is created, written or removed. Inside
+    /// the state directory the database is found as [`IndexDb::exists`]
+    /// finds it, and a link where SQLite keeps a side file is refused. A
+    /// rollback journal beside the database, wherever it is, is refused
+    /// too: it is neither removed nor played back (see the module
+    /// documentation). SQLite then reads the database `mode=ro`, without
+    /// switching it to WAL or giving it a table, and without creating,
+    /// writing or removing a file beside it
+    /// ([`SqliteSemanticIndex::open_read_only`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`IndexDb::exists`]; [`SemanticIndexError::IndexNotFound`] when
+    /// there is no database; a link where SQLite keeps a side file, or a
+    /// rollback journal beside the database; or the database cannot be read,
+    /// or its schema is not [`crate::SCHEMA_VERSION`].
+    pub async fn open_read_only(&self) -> Result<SqliteSemanticIndex> {
+        let (name, how) = match &self.confined {
+            Some(confined) => confined.inspect(&self.path)?,
+            None => inspect_as_written(&self.path)?,
+        };
+        SqliteSemanticIndex::open_read_only(&name, how, self.confined.is_some()).await
+    }
+}
+
+/// [`IndexDb::open_read_only`]'s checks of a database used as written,
+/// links followed: the name SQLite is to open and how.
+fn inspect_as_written(path: &Path) -> Result<(PathBuf, ReadOnlyOpen)> {
+    let file = match open_regular(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Err(SemanticIndexError::IndexNotFound(
+                path.display().to_string(),
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    // `symlink_metadata`: a dangling link is still a name SQLite would use.
+    let beside = |suffix: &str| {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        let name = PathBuf::from(name);
+        std::fs::symlink_metadata(&name).is_ok().then_some(name)
+    };
+    if let Some(journal) = beside(JOURNAL_SUFFIX) {
+        return Err(journal_refusal(path, &journal));
+    }
+    let header = Header::read(file).map_err(|e| {
+        SemanticIndexError::Other(format!(
+            "refusing the semantic index {}: {e}",
+            path.display()
+        ))
+    })?;
+    Ok((
+        std::path::absolute(path)?,
+        header.read_only_open(beside(WAL_SUFFIX).is_some()),
+    ))
+}
+
+/// `path` opened for reading, links followed; on Unix without blocking on a
+/// FIFO, which [`Header::read`] then refuses.
+fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    options.open(path)
 }
 
 impl Confined {
@@ -329,20 +516,14 @@ impl Confined {
             ))
         })?;
         let exists = self.check_database(shown, &dir)?;
-        for suffix in SIDE_FILE_SUFFIXES {
-            let side = format!("{}{suffix}", self.name);
-            match dir.kind(&side)? {
-                None => {}
-                // Played back before the database is read, it could name any
-                // file for SQLite to delete (see the module documentation).
-                Some(Kind::File) if suffix == JOURNAL_SUFFIX => match dir.remove_file(&side) {
-                    Ok(()) => {}
-                    // Its own transaction's end removed it meanwhile.
-                    Err(e) if e.kind() == ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.into()),
-                },
-                Some(Kind::File) => {}
-                Some(other) => return Err(refusal(shown, &self.relative(&side), other)),
+        // Played back before the database is read, a journal could name any
+        // file for SQLite to delete (see the module documentation).
+        if self.side_files(shown, &dir)?.journal {
+            match dir.remove_file(&self.side_name(JOURNAL_SUFFIX)) {
+                Ok(()) => {}
+                // Its own transaction's end removed it meanwhile.
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
             }
         }
         // An existing database is left to SQLite, which opens it for reading
@@ -356,6 +537,70 @@ impl Confined {
                 ))
             })?;
         }
+        self.sqlite_name()
+    }
+
+    /// Check the database and the files beside it for a read
+    /// ([`IndexDb::open_read_only`]), creating, writing and removing
+    /// nothing: the name SQLite is to open, and how.
+    fn inspect(&self, shown: &Path) -> Result<(PathBuf, ReadOnlyOpen)> {
+        let not_found = || SemanticIndexError::IndexNotFound(shown.display().to_string());
+        let dir = match self.walk(shown, false) {
+            Ok(Some(dir)) => dir,
+            Ok(None) => return Err(not_found()),
+            // No repository at the root either.
+            Err(SemanticIndexError::Io(e)) if e.kind() == ErrorKind::NotFound => {
+                return Err(not_found());
+            }
+            Err(e) => return Err(e),
+        };
+        if !self.check_database(shown, &dir)? {
+            return Err(not_found());
+        }
+        let side = self.side_files(shown, &dir)?;
+        if side.journal {
+            return Err(journal_refusal(
+                shown,
+                &self.relative(&self.side_name(JOURNAL_SUFFIX)),
+            ));
+        }
+        let header = dir.open_file(&self.name).and_then(Header::read).map_err(|e| {
+            // Something put in its place since `check_database`.
+            SemanticIndexError::Other(format!(
+                "refusing the semantic index {}: it cannot be read as a regular file without \
+                 following a link: {e}",
+                shown.display()
+            ))
+        })?;
+        Ok((self.sqlite_name()?, header.read_only_open(side.wal)))
+    }
+
+    /// Which of the files SQLite keeps beside the database are in `dir`,
+    /// refusing anything but a regular file at their names.
+    fn side_files(&self, shown: &Path, dir: &sys::Dir) -> Result<SideFiles> {
+        let mut found = SideFiles::default();
+        for suffix in SIDE_FILE_SUFFIXES {
+            let side = self.side_name(suffix);
+            match dir.kind(&side)? {
+                None => {}
+                Some(Kind::File) => {
+                    found.wal |= suffix == WAL_SUFFIX;
+                    found.journal |= suffix == JOURNAL_SUFFIX;
+                }
+                Some(other) => return Err(refusal(shown, &self.relative(&side), other)),
+            }
+        }
+        Ok(found)
+    }
+
+    /// The name of the file SQLite keeps beside the database with `suffix`.
+    fn side_name(&self, suffix: &str) -> String {
+        format!("{}{suffix}", self.name)
+    }
+
+    /// The name SQLite is given for the database, which has no link in it
+    /// when nothing was swapped since the checks.
+    fn sqlite_name(&self) -> Result<PathBuf> {
         let mut name = sqlite_root(&self.root)?;
         name.extend(&self.dirs);
         name.push(&self.name);
@@ -383,6 +628,20 @@ fn sqlite_root(root: &Path) -> Result<PathBuf> {
     {
         Ok(root.to_path_buf())
     }
+}
+
+/// The error for the rollback journal `journal` beside the database `shown`
+/// when it is to be read: SQLite would play the journal back, or delete it,
+/// and a journal can name any file as its super-journal for SQLite to delete
+/// (see the module documentation).
+fn journal_refusal(shown: &Path, journal: &Path) -> SemanticIndexError {
+    SemanticIndexError::Other(format!(
+        "refusing to read the semantic index {}: the rollback journal {} is beside it, and a \
+         read neither plays a journal back nor removes it; `ah search` in the repository \
+         removes it",
+        shown.display(),
+        journal.display()
+    ))
 }
 
 /// The error for `what` found at `at` on the way to the database `shown`.
@@ -536,6 +795,13 @@ mod sys {
             // SAFETY: as in `open_at`.
             check(unsafe { libc::unlinkat(self.0.as_raw_fd(), name.as_ptr(), 0) })
         }
+
+        /// The file `name`, opened for reading. A link there fails
+        /// (`ELOOP`); `O_NONBLOCK`, so that a FIFO swapped in does not block
+        /// the open, which the caller's check of the file's type then refuses.
+        pub(super) fn open_file(&self, name: &str) -> io::Result<std::fs::File> {
+            self.open_at(name, libc::O_RDONLY | libc::O_NONBLOCK).map(std::fs::File::from)
+        }
     }
 }
 
@@ -618,5 +884,185 @@ mod sys {
         pub(super) fn remove_file(&self, name: &str) -> io::Result<()> {
             std::fs::remove_file(self.0.join(name))
         }
+
+        pub(super) fn open_file(&self, name: &str) -> io::Result<std::fs::File> {
+            match self.kind(name)? {
+                Some(Kind::File) => std::fs::File::open(self.0.join(name)),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "it is not a regular file",
+                )),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DocType, DocumentMeta, SemanticIndex as _};
+
+    fn document(id: &str) -> DocumentMeta {
+        DocumentMeta {
+            id: id.into(),
+            source_path: id.into(),
+            doc_type: DocType::Spec,
+            title: id.into(),
+            last_modified: "2026-12-11T00:00:00Z".into(),
+            tags: Vec::new(),
+        }
+    }
+
+    /// A closed index with one document at `db`, as `ah search` leaves one.
+    async fn index_with_a_document(db: &IndexDb) {
+        let index = db.open().await.unwrap();
+        index
+            .index_document(
+                &document("specs/Harbour.md"),
+                "# Harbour\n\nBoats moor at numbered berths.\n",
+            )
+            .await
+            .unwrap();
+    }
+
+    /// The names in `dir`.
+    fn names(dir: &Path) -> Vec<std::ffi::OsString> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_joined_path_is_split_at_its_last_state_directory() {
+        for (path, root, inside) in [
+            ("/w/.ah/semantic-index.db", "/w", ".ah/semantic-index.db"),
+            ("/w/.ah/indexes/docs.db", "/w", ".ah/indexes/docs.db"),
+            // A workspace inside another one's state directory (a worktree)
+            // is its own root.
+            (
+                "/w/.ah/worktrees/t/.ah/semantic-index.db",
+                "/w/.ah/worktrees/t",
+                ".ah/semantic-index.db",
+            ),
+            (".ah/semantic-index.db", ".", ".ah/semantic-index.db"),
+        ] {
+            let db = IndexDb::from_joined_path(Path::new(path)).unwrap();
+            let confined = db.confined.as_ref().expect("reached without following a link");
+            assert_eq!(confined.root, Path::new(root), "{path}");
+            let mut found: PathBuf = confined.dirs.iter().collect();
+            found.push(&confined.name);
+            assert_eq!(found, Path::new(inside), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_joined_path_outside_a_state_directory_is_refused() {
+        for (path, reason) in [
+            (
+                "/w/semantic-index.db",
+                "not inside a workspace's state directory",
+            ),
+            (
+                "/w/.ahx/semantic-index.db",
+                "not inside a workspace's state directory",
+            ),
+            ("/w/.ah", "names no file inside"),
+            ("/w/.ah/../.ah/semantic-index.db", "a `..` in its path"),
+            ("/w/.ah/x/../semantic-index.db", "a `..` in its path"),
+            ("/w/.ah/C:semantic-index.db", "not a plain file name"),
+        ] {
+            let error = IndexDb::from_joined_path(Path::new(path)).unwrap_err().to_string();
+            assert!(error.contains(reason), "{path}: {error}");
+        }
+    }
+
+    /// Which files beside the database SQLite may look at follows from the
+    /// file's length and header and from whether a `-wal` is there
+    /// ([`ReadOnlyOpen`]).
+    #[test]
+    fn the_read_is_picked_from_what_is_beside_the_database() {
+        let header = |len, wal_mode| Header { len, wal_mode };
+        for (len, wal_mode, wal, how) in [
+            (0, false, false, ReadOnlyOpen::Immutable),
+            (0, false, true, ReadOnlyOpen::Immutable),
+            (4096, true, true, ReadOnlyOpen::ReadOnlyShm),
+            (4096, false, true, ReadOnlyOpen::ReadOnlyShm),
+            (4096, true, false, ReadOnlyOpen::Immutable),
+            (4096, false, false, ReadOnlyOpen::Plain),
+        ] {
+            assert_eq!(
+                header(len, wal_mode).read_only_open(wal),
+                how,
+                "length {len}, WAL header {wal_mode}, -wal {wal}"
+            );
+        }
+    }
+
+    /// What `ah voice correct` reads: the vocabulary of the repository's
+    /// index, read without writing the file or leaving one beside it; the
+    /// index refuses a write.
+    #[tokio::test]
+    async fn the_vocabulary_is_read_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = IndexDb::locate(dir.path(), &IndexLocation::default());
+        index_with_a_document(&db).await;
+        let state_dir = dir.path().join(".ah");
+        let (bytes, listing) = (std::fs::read(db.path()).unwrap(), names(&state_dir));
+        let index = db.open_read_only().await.unwrap();
+        assert!(index.vocabulary().await.unwrap().contains(&"berths".to_string()));
+        assert!(
+            index.index_document(&document("specs/Tides.md"), "# Tides\n").await.is_err(),
+            "a read-only index refuses a write"
+        );
+        drop(index);
+        assert_eq!(std::fs::read(db.path()).unwrap(), bytes);
+        assert_eq!(names(&state_dir), listing);
+    }
+
+    /// A workspace inside another one's state directory, reached through a
+    /// link of the user's, is its own root: the link is before the last
+    /// `.ah`, the caller's, and is followed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_workspace_below_a_state_directory_is_read_through_its_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path().join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        index_with_a_document(&IndexDb::locate(&checkout, &IndexLocation::default())).await;
+        let worktrees = dir.path().join("repo/.ah/worktrees");
+        std::fs::create_dir_all(&worktrees).unwrap();
+        std::os::unix::fs::symlink(&checkout, worktrees.join("task")).unwrap();
+        let joined = worktrees.join("task/.ah/semantic-index.db");
+        let index = IndexDb::from_joined_path(&joined).unwrap().open_read_only().await.unwrap();
+        assert_eq!(index.document_count().await.unwrap(), 1);
+    }
+
+    /// A database used as written is read the same way, links followed: a
+    /// rollback journal beside it is refused and left as it is, and a
+    /// database that is not there is not created.
+    #[tokio::test]
+    async fn an_index_used_as_written_is_only_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = IndexDb::at(dir.path().join("user.db"));
+        index_with_a_document(&db).await;
+        let index = db.open_read_only().await.unwrap();
+        assert_eq!(index.document_count().await.unwrap(), 1);
+        drop(index);
+
+        let journal = dir.path().join("user.db-journal");
+        std::fs::write(&journal, b"planted").unwrap();
+        let error = db.open_read_only().await.err().expect("refused").to_string();
+        assert!(error.contains("user.db-journal"), "{error}");
+        assert_eq!(std::fs::read(&journal).unwrap(), b"planted");
+
+        let missing = IndexDb::at(dir.path().join("missing.db"));
+        assert!(matches!(
+            missing.open_read_only().await,
+            Err(SemanticIndexError::IndexNotFound(_))
+        ));
+        assert!(!missing.path().exists());
     }
 }

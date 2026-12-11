@@ -306,6 +306,43 @@ fn doc_type_filter(options: &QueryOptions) -> String {
     }
 }
 
+/// How [`SqliteSemanticIndex::open_read_only`] lets SQLite read a database:
+/// which of the files beside it SQLite may look at. Each is `mode=ro`, and
+/// none creates, writes or removes a file or plays a rollback journal back
+/// (<https://www.sqlite.org/uri.html>, <https://www.sqlite.org/wal.html#readonly>).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadOnlyOpen {
+    /// A rollback-journal database, read under its locks, so that a
+    /// writer's transaction is not seen half done. A hot journal beside it
+    /// fails the read (`SQLITE_READONLY_ROLLBACK`) instead of being played
+    /// back, and none is created.
+    Plain,
+    /// A WAL database with a `-wal` beside it (a writer is running, or one
+    /// stopped without a clean close): the log's committed frames are read
+    /// through the existing `-shm`, which is opened read-only and never
+    /// created (`readonly_shm=1`; SQLite 3.22 and later rebuild a stale
+    /// WAL index in private memory). A plain read-only open would write the
+    /// `-shm`.
+    ReadOnlyShm,
+    /// The main file alone, with no lock and no file beside it opened
+    /// (`immutable=1`): a WAL database with no `-wal` (no connection is
+    /// open, so the file is the whole database; a read-only open would
+    /// create the `-wal` and the `-shm`), or an empty file (beside which
+    /// SQLite deletes a `-wal` even when it only reads).
+    Immutable,
+}
+
+impl ReadOnlyOpen {
+    /// The URI parameters of the open.
+    fn uri_query(self) -> &'static str {
+        match self {
+            Self::Plain => "mode=ro",
+            Self::ReadOnlyShm => "mode=ro&readonly_shm=1",
+            Self::Immutable => "mode=ro&immutable=1",
+        }
+    }
+}
+
 /// SQLite-backed semantic index using FTS5 for keyword search.
 pub struct SqliteSemanticIndex {
     conn: Mutex<Connection>,
@@ -343,8 +380,7 @@ impl SqliteSemanticIndex {
     }
 
     async fn open_with_flags(db_path: &Path, flags: OpenFlags) -> Result<Self> {
-        let db_path = db_path.to_path_buf();
-        let path = db_path.clone();
+        let path = db_path.to_path_buf();
         let chunking = ChunkConfig::default();
         let conn = tokio::task::spawn_blocking(move || -> Result<Connection> {
             let conn = Connection::open_with_flags(&path, flags)?;
@@ -359,15 +395,103 @@ impl SqliteSemanticIndex {
         })
         .await
         .map_err(|e| SemanticIndexError::Other(e.to_string()))??;
+        Ok(Self::from_connection(conn, db_path))
+    }
 
-        Ok(Self {
+    /// Open the index at `db_path` for reading only, as `how` says, for a
+    /// database whose content the caller does not trust: an index in a
+    /// workspace an agent can write ([`crate::index_db::IndexDb::open_read_only`],
+    /// which picks `how` from what is beside the file). The database is
+    /// opened `mode=ro`, never switched to WAL and never given a table or a
+    /// column, so its schema must already be [`SCHEMA_VERSION`]; no file
+    /// beside it is created, written or removed, and a rollback journal is
+    /// never played back. Every write through the returned index fails.
+    /// `no_follow` refuses a name with a symbolic link anywhere in it
+    /// (`SQLITE_OPEN_NOFOLLOW`), as [`SqliteSemanticIndex::open_no_follow`].
+    ///
+    /// # Errors
+    ///
+    /// The database cannot be opened or read, or its schema is not
+    /// [`SCHEMA_VERSION`].
+    pub(crate) async fn open_read_only(
+        db_path: &Path,
+        how: ReadOnlyOpen,
+        no_follow: bool,
+    ) -> Result<Self> {
+        let path = db_path.to_path_buf();
+        let conn = tokio::task::spawn_blocking(move || -> Result<Connection> {
+            match Self::connect_read_only(&path, how, no_follow) {
+                // `readonly_shm` reads the WAL only through a `-shm` file it
+                // can open read-only and never creates: without one (deleted,
+                // or unreadable to this user), the main file is read alone,
+                // as `ah_foreign_sqlite::ForeignOpenMode::NoSideFiles` does.
+                Err(SemanticIndexError::Sqlite(e))
+                    if how == ReadOnlyOpen::ReadOnlyShm
+                        && matches!(
+                            e.sqlite_error_code(),
+                            Some(rusqlite::ErrorCode::CannotOpen | rusqlite::ErrorCode::ReadOnly)
+                        ) =>
+                {
+                    debug!(
+                        path = %path.display(),
+                        error = %e,
+                        "the -shm of the index is unusable read-only; reading the main file alone"
+                    );
+                    Self::connect_read_only(&path, ReadOnlyOpen::Immutable, no_follow)
+                }
+                other => other,
+            }
+        })
+        .await
+        .map_err(|e| SemanticIndexError::Other(e.to_string()))??;
+        Ok(Self::from_connection(conn, db_path))
+    }
+
+    /// One read-only connection to `path` (see
+    /// [`SqliteSemanticIndex::open_read_only`]), checked by its first read.
+    fn connect_read_only(path: &Path, how: ReadOnlyOpen, no_follow: bool) -> Result<Connection> {
+        // A `file:` URI, so that `how`'s parameters apply
+        // (<https://www.sqlite.org/uri.html>); `mode=ro` is the same as
+        // `SQLITE_OPEN_READ_ONLY`, given as well.
+        let mut flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        if no_follow {
+            flags |= OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        }
+        let mut uri = url::Url::from_file_path(path).map_err(|()| {
+            SemanticIndexError::Other(format!(
+                "the semantic index {} cannot be named as a file: URI",
+                path.display()
+            ))
+        })?;
+        uri.set_query(Some(how.uri_query()));
+        let conn = Connection::open_with_flags(uri.as_str(), flags)?;
+        // SQLite opens the database file and what is beside it at the first
+        // read, not at the open: reading the schema version is that read.
+        let version = Self::schema_version(&conn)?;
+        if version < SCHEMA_VERSION {
+            return Err(SemanticIndexError::Other(format!(
+                "the semantic index {} has schema {version}, older than the {SCHEMA_VERSION} \
+                 this Agent Harbor reads, and it is read here without being brought up to \
+                 date; run `ah search` in its repository first",
+                path.display()
+            )));
+        }
+        Ok(conn)
+    }
+
+    /// An index on `conn` with the default chunking and fusion and no
+    /// embedding provider.
+    fn from_connection(conn: Connection, db_path: &Path) -> Self {
+        Self {
             conn: Mutex::new(conn),
-            db_path,
+            db_path: db_path.to_path_buf(),
             embedding_provider: None,
-            chunking,
+            chunking: ChunkConfig::default(),
             fusion: FusionWeights::default(),
             fusion_method: FusionMethod::default(),
-        })
+        }
     }
 
     /// Attach an embedding provider to enable vector search and hybrid mode.
@@ -558,7 +682,9 @@ impl SqliteSemanticIndex {
         Ok(self)
     }
 
-    fn init_schema(conn: &Connection, chunking: &ChunkConfig) -> Result<()> {
+    /// The database's schema version (`PRAGMA user_version`), refusing one
+    /// newer than [`SCHEMA_VERSION`].
+    fn schema_version(conn: &Connection) -> Result<i64> {
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version > SCHEMA_VERSION {
             return Err(SemanticIndexError::Other(format!(
@@ -566,6 +692,11 @@ impl SqliteSemanticIndex {
                  reads {SCHEMA_VERSION}); rebuild it with `ah search reindex`"
             )));
         }
+        Ok(version)
+    }
+
+    fn init_schema(conn: &Connection, chunking: &ChunkConfig) -> Result<()> {
+        let version = Self::schema_version(conn)?;
 
         // Use execute_batch for DDL statements — conn.execute() raises
         // ExecuteReturnedResults for virtual table creation in rusqlite 0.31.

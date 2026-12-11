@@ -35,6 +35,15 @@ fn hybrid(limit: usize) -> QueryOptions {
     }
 }
 
+/// Where a workspace's index is for the daemon's query
+/// (`IndexQueryRequest::db_path`), which reads an index only inside the
+/// workspace's state directory.
+fn state_dir_index(repo: &std::path::Path) -> std::path::PathBuf {
+    let state_dir = repo.join(".ah");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    state_dir.join("semantic-index.db")
+}
+
 /// Three small specs.
 fn fixture_repo() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
@@ -97,7 +106,7 @@ async fn sie3_provider_outage_prints_keyword_only_notice() {
     let stub = StubEmbeddings::start(32);
     let (endpoint, dimension) = (stub.endpoint(), stub.dimension());
     let repo = fixture_repo();
-    let db = repo.path().join("index.db");
+    let db = state_dir_index(repo.path());
     drop(index_corpus_with(repo.path(), &db, Some(provider(&stub, "m"))).await.unwrap());
     // The endpoint goes away: its port now refuses connections.
     stub.stop();
@@ -231,7 +240,7 @@ async fn sie3_repository_config_cannot_set_the_endpoint() {
     );
 
     // Indexing and searching with those settings sends the stub nothing.
-    let db = repo.path().join("index.db");
+    let db = state_dir_index(repo.path());
     drop(index_corpus_with(repo.path(), &db, None).await.unwrap());
     let answer = query_index_in_process(IndexQueryRequest {
         db_path: db.clone(),

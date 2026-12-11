@@ -278,7 +278,9 @@ pub const SEMANTIC_INDEX_QUERY_OPERATION: &str = "semantic-index-query";
 /// document count.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexQueryRequest {
-    /// The index database (`<workspace>/.ah/semantic-index.db`).
+    /// The index database (`<workspace>/.ah/semantic-index.db`): a file
+    /// inside the workspace's state directory, named by its joined path
+    /// ([`index_db::IndexDb::from_joined_path`]). Anything else is refused.
     pub db_path: std::path::PathBuf,
     /// The text to search for; `None` only counts the documents.
     pub query: Option<String>,
@@ -332,11 +334,19 @@ pub async fn query_index(
 
 /// [`query_index`] in this process: what the helper runs.
 ///
+/// The index is the workspace's, which an agent can write, so it is reached
+/// from the workspace root without following a link and only read
+/// ([`index_db::IndexDb::open_read_only`]): nothing is created, written or
+/// removed, in the database or beside it, and a rollback journal beside it is
+/// refused rather than played back.
+///
 /// # Errors
 ///
-/// The index cannot be opened or read.
+/// The request's path is not inside a workspace's state directory, a link or
+/// a rollback journal is in the way, or the index cannot be opened or read
+/// ([`index_db::IndexDb::open_read_only`]).
 pub async fn query_index_in_process(request: IndexQueryRequest) -> Result<IndexQueryAnswer> {
-    let mut index = SqliteSemanticIndex::open(&request.db_path).await?;
+    let mut index = index_db::IndexDb::from_joined_path(&request.db_path)?.open_read_only().await?;
     // A provider that cannot be built is reported like one that fails a
     // request: the query still runs, by keywords, and says why.
     let mut build_failure = None;

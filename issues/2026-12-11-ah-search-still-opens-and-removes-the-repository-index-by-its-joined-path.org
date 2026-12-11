@@ -75,8 +75,10 @@
 
   - =ah voice correct= and =ah voice rebuild-dictionary=
     (=crates/ah-cli/src/voice.rs=, =run_correct= and
-    =run_rebuild_dictionary=) and =query_index_in_process=
+    =run_rebuild_dictionary=) open =<root>/.ah/semantic-index.db= by path
+    as well, read-write: links followed, a planted journal played back.
+    Tracked as #580, whose library half is fixed: =query_index_in_process=
     (=crates/ah-semantic-index/src/lib.rs=), which the daemon's Manager
     query and ah-rest-server's semantic search (=semantic_search.rs=) use,
-    open =<root>/.ah/semantic-index.db= by path as well, read-write: links
-    followed, a planted journal played back. Tracked as #580.
+    reads the index through =IndexDb::from_joined_path= and
+    =IndexDb::open_read_only=, which =voice.rs= can call as well.
