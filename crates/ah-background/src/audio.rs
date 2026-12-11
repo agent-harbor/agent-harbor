@@ -1255,6 +1255,8 @@ mod tests {
     }
 
     #[derive(Clone, Debug)]
+    // The modes are only asserted where POSIX modes exist.
+    #[cfg_attr(not(unix), allow(dead_code))]
     struct ClipProbe {
         path: PathBuf,
         /// `st_mode & 0o7777` of the clip, and of its directory (0 where

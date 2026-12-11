@@ -336,9 +336,11 @@ impl VoiceCaptureStore {
     /// existing one. Returns whether its permissions had to be reset.
     fn ensure_private_dir(&self) -> io::Result<bool> {
         if let Some(parent) = self.dir.parent() {
-            // The parents (`~/.cache/agent-harbor`) are shared with other
-            // caches and keep the default mode; only the leaf holds clips.
-            fs::create_dir_all(parent)?;
+            // Missing parents (`~/.cache/agent-harbor`) are created 0700, as
+            // the XDG Base Directory spec asks of a missing destination
+            // directory; existing ones keep their mode, since other caches
+            // share them.
+            create_owner_only_dir_all(parent)?;
         }
         match create_owner_only_dir(&self.dir) {
             Ok(()) => {}
@@ -401,6 +403,17 @@ fn create_private_file(path: &Path) -> io::Result<File> {
 /// is never more open than owner-only, even for an instant.
 fn create_owner_only_dir(dir: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(VOICE_CAPTURE_DIR_MODE);
+    builder.create(dir)
+}
+
+/// [`create_owner_only_dir`] for every missing directory up to `dir`;
+/// existing ones are not changed
+/// (<https://specifications.freedesktop.org/basedir-spec/latest/>).
+fn create_owner_only_dir_all(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
     #[cfg(unix)]
     builder.mode(VOICE_CAPTURE_DIR_MODE);
     builder.create(dir)
@@ -474,7 +487,6 @@ fn current_user_tag() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serial_test::serial;
 
     fn wav() -> Vec<u8> {
         crate::AudioRecorder::encode_wav(&[0.02_f32; 1_600], 16_000).expect("encode fixture wav")
@@ -496,26 +508,51 @@ mod tests {
         fs::symlink_metadata(path).expect("stat").mode() & 0o7777
     }
 
-    /// Sets the process umask for the guard's lifetime; tests using it are
-    /// `#[serial]` so they do not see each other's umask.
+    /// Set when this test binary runs one test in a child process.
     #[cfg(unix)]
-    struct UmaskGuard(libc::mode_t);
+    const OWN_PROCESS_ENV: &str = "AH_VOICE_CAPTURES_TEST_IN_OWN_PROCESS";
 
+    /// Run `body` in a child process of this test binary that runs only
+    /// `test` (its full path, `voice_captures::tests::<name>`). The umask is
+    /// process-wide and `cargo test` runs tests as threads of one process, so
+    /// a test that changes it would change the modes every concurrently
+    /// running test creates; in its own process it affects nothing else.
     #[cfg(unix)]
-    impl UmaskGuard {
-        fn set(mask: libc::mode_t) -> Self {
-            // SAFETY: umask(2) only swaps the process file-creation mask.
-            Self(unsafe { libc::umask(mask) })
+    fn in_own_process(test: &str, body: impl FnOnce()) {
+        if std::env::var_os(OWN_PROCESS_ENV).is_some() {
+            body();
+            return;
         }
+        let exe = std::env::current_exe().expect("path of this test binary");
+        let output = std::process::Command::new(exe)
+            .args(["--exact", test, "--test-threads=1", "--nocapture"])
+            .env(OWN_PROCESS_ENV, "1")
+            .output()
+            .expect("run the test in its own process");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{test} failed in its own process:\n{stdout}\n{stderr}"
+        );
+        // A filter that matched nothing would pass without running the body.
+        assert!(
+            stdout.contains("1 passed"),
+            "{test} did not run in its own process:\n{stdout}"
+        );
     }
 
+    /// Set this process's umask; only for a body run by [`in_own_process`].
     #[cfg(unix)]
-    impl Drop for UmaskGuard {
-        fn drop(&mut self) {
-            // SAFETY: as in `set`.
-            unsafe {
-                libc::umask(self.0);
-            }
+    fn set_umask(mask: libc::mode_t) {
+        assert!(
+            std::env::var_os(OWN_PROCESS_ENV).is_some(),
+            "umask changed outside a child"
+        );
+        // SAFETY: umask(2) only swaps the file-creation mask of this process,
+        // which runs this one test alone.
+        unsafe {
+            libc::umask(mask);
         }
     }
 
@@ -529,27 +566,44 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[serial]
     fn voice_capture_dir_and_clip_are_owner_only_even_under_an_open_umask() {
-        let _umask = UmaskGuard::set(0o000);
-        let root = tempfile::tempdir().expect("tempdir");
-        let store = store_in(&root, VoiceCaptureRetention::default());
+        in_own_process(
+            "voice_captures::tests::voice_capture_dir_and_clip_are_owner_only_even_under_an_open_umask",
+            || {
+                set_umask(0o000);
+                let root = tempfile::tempdir().expect("tempdir");
+                let store = store_in(&root, VoiceCaptureRetention::default());
 
-        let clip = store.write("hold-to-talk", &wav()).expect("write clip");
+                let clip = store.write("hold-to-talk", &wav()).expect("write clip");
 
-        assert_eq!(mode(store.dir()), 0o700, "capture directory mode");
-        assert_eq!(mode(&clip), 0o600, "clip mode");
-        assert_eq!(fs::read(&clip).expect("read clip"), wav());
+                assert_eq!(mode(store.dir()), 0o700, "capture directory mode");
+                assert_eq!(mode(&clip), 0o600, "clip mode");
+                let parent = store.dir().parent().expect("parent");
+                assert_eq!(
+                    mode(parent),
+                    0o700,
+                    "a missing parent is created owner-only"
+                );
+                assert_eq!(fs::read(&clip).expect("read clip"), wav());
+            },
+        );
     }
 
     #[cfg(unix)]
     #[test]
-    #[serial]
     fn voice_capture_dir_and_clip_are_born_owner_only_before_any_chmod() {
+        in_own_process(
+            "voice_captures::tests::voice_capture_dir_and_clip_are_born_owner_only_before_any_chmod",
+            born_owner_only_body,
+        );
+    }
+
+    #[cfg(unix)]
+    fn born_owner_only_body() {
         // "No window": what mkdir(2) and open(2) themselves create, before
         // the chmod/fchmod that pins the exact mode, is already owner-only
         // under the most open umask.
-        let _umask = UmaskGuard::set(0o000);
+        set_umask(0o000);
         let root = tempfile::tempdir().expect("tempdir");
         let dir = root.path().join(VOICE_CAPTURES_DIR_NAME);
 
@@ -573,14 +627,24 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[serial]
     fn voice_capture_modes_are_exact_under_a_narrow_umask() {
+        in_own_process(
+            "voice_captures::tests::voice_capture_modes_are_exact_under_a_narrow_umask",
+            narrow_umask_body,
+        );
+    }
+
+    #[cfg(unix)]
+    fn narrow_umask_body() {
         // Umask-independent in the other direction too: a mask that strips
         // the owner's write bit must not leave a clip the sweep keeps
         // re-tightening, nor a directory the owner cannot add clips to.
-        let _umask = UmaskGuard::set(0o277);
         let root = tempfile::tempdir().expect("tempdir");
         let store = store_in(&root, VoiceCaptureRetention::default());
+        // The cache directory above the store exists, as `~/.cache` does;
+        // under this mask nothing could create a directory inside a new one.
+        fs::create_dir_all(store.dir().parent().expect("parent")).expect("create parent");
+        set_umask(0o277);
 
         let first = store.write("hold-to-talk", &wav()).expect("write first clip");
         let second = store.write("always-on", &wav()).expect("write second clip");
@@ -593,7 +657,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[serial]
     fn voice_capture_write_refuses_a_planted_symlink() {
         let root = tempfile::tempdir().expect("tempdir");
         let elsewhere = root.path().join("elsewhere");
@@ -613,11 +676,11 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[serial]
     fn voice_capture_store_refuses_a_directory_another_user_owns() {
         // As root (as in CI containers), make one for `nobody`; otherwise
-        // `/` is root's. Either way the store must refuse before it lists,
-        // chmods or writes anything there.
+        // use a system directory root owns (not `/`, where mkdir(2) can fail
+        // with EISDIR instead of EEXIST). Either way the store must refuse
+        // before it lists, chmods or writes anything there.
         let root = tempfile::tempdir().expect("tempdir");
         let foreign = if current_euid() == 0 {
             let dir = root.path().join(VOICE_CAPTURES_DIR_NAME);
@@ -626,7 +689,18 @@ mod tests {
             std::os::unix::fs::chown(&dir, Some(65_534), Some(65_534)).expect("chown to nobody");
             dir
         } else {
-            PathBuf::from("/")
+            let owned_by_someone_else = |dir: &PathBuf| {
+                fs::symlink_metadata(dir)
+                    .is_ok_and(|metadata| metadata.is_dir() && metadata.uid() != current_euid())
+            };
+            match ["/usr", "/etc", "/bin"]
+                .map(PathBuf::from)
+                .into_iter()
+                .find(owned_by_someone_else)
+            {
+                Some(dir) => dir,
+                None => return, // no directory of another user to test against here
+            }
         };
         let mode_before = mode(&foreign);
         let store = VoiceCaptureStore::new(&foreign, VoiceCaptureRetention::default());
@@ -653,7 +727,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[serial]
     fn voice_capture_startup_tightens_legacy_directory_and_clips() {
         let root = tempfile::tempdir().expect("tempdir");
         let store = store_in(&root, keep_days(30));
@@ -719,7 +792,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[serial]
     fn voice_capture_sweep_does_not_follow_symlinks_in_the_directory() {
         let root = tempfile::tempdir().expect("tempdir");
         let store = store_in(&root, VoiceCaptureRetention::default());
