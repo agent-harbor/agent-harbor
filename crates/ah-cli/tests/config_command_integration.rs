@@ -604,3 +604,97 @@ fn obsolete_completions_command_is_removed() {
         "expected stderr to mention removed subcommand\nstderr:\n{stderr}"
     );
 }
+
+/// LRC-AREQ8 (`specs/LLM-Request-Capture.md`): each local capture key of
+/// `[llm-proxy]` is set and read back through `ah config` with its type, and
+/// an invalid value is refused with nothing written: a zero cap or retention,
+/// a relative capture directory, a non-boolean `request-fixtures`.
+///
+/// @tag cli
+/// @tag config
+#[test]
+fn config_sets_and_refuses_the_local_capture_keys() {
+    let home = TempDir::new().expect("temp AH_HOME");
+    let work = home.path().join("work");
+    std::fs::create_dir_all(&work).expect("create work dir");
+    let capture_dir = if cfg!(windows) {
+        r"D:\ah-capture"
+    } else {
+        "/srv/ah-capture"
+    };
+
+    for (key, value, expected) in [
+        (
+            "llm-proxy.capture-dir",
+            capture_dir,
+            toml::Value::String(capture_dir.to_string()),
+        ),
+        (
+            "llm-proxy.capture-max-bytes",
+            "4096",
+            toml::Value::Integer(4096),
+        ),
+        (
+            "llm-proxy.capture-retention-days",
+            "7",
+            toml::Value::Integer(7),
+        ),
+        (
+            "llm-proxy.request-fixtures",
+            "true",
+            toml::Value::Boolean(true),
+        ),
+    ] {
+        let name = key.replace(['.', '-'], "_");
+        assert_success_stdout_contains(
+            run_ah_in(
+                &home,
+                &format!("set_{name}"),
+                &work,
+                &["config", key, value],
+            ),
+            &format!("Set {key}="),
+        );
+        assert_success_stdout_contains(
+            run_ah_in(
+                &home,
+                &format!("get_{name}"),
+                &work,
+                &["config", "get", key],
+            ),
+            value.trim_matches('"'),
+        );
+        let document: toml::Value = std::fs::read_to_string(home.path().join("config.toml"))
+            .expect("read the user config")
+            .parse()
+            .expect("parse the user config");
+        let leaf = key.trim_start_matches("llm-proxy.");
+        assert_eq!(
+            document.get("llm-proxy").and_then(|table| table.get(leaf)),
+            Some(&expected),
+            "{key} is written with its type: {document}"
+        );
+    }
+
+    let before = std::fs::read_to_string(home.path().join("config.toml")).expect("read");
+    for (key, value) in [
+        ("llm-proxy.capture-max-bytes", "0"),
+        ("llm-proxy.capture-retention-days", "0"),
+        ("llm-proxy.capture-dir", "relative/dir"),
+        ("llm-proxy.request-fixtures", "sometimes"),
+    ] {
+        let name = format!("refused_{}", key.replace(['.', '-'], "_"));
+        let output = run_ah_in(&home, &name, &work, &["config", key, value]);
+        let log_path = home.path().join("logs").join(format!("{name}.command.log"));
+        assert!(
+            !output.status.success(),
+            "{key}={value} must be refused; full log: {}",
+            log_path.display()
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("config.toml")).expect("read"),
+        before,
+        "a refused value writes nothing"
+    );
+}

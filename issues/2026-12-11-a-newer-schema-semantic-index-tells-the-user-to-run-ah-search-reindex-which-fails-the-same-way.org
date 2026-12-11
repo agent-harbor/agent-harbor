@@ -1,0 +1,49 @@
+#+TITLE: A semantic index of a newer schema tells the user to run =ah search reindex=, which fails the same way; only =--rebuild= gets past it
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-semantic-index/src/sqlite_backend.rs (init_schema), crates/ah-cli/src/search.rs (run_reindex)
+  :spec: =specs/Semantic-Index.md= "Schema"
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  =init_schema= refuses an index whose =user_version= is above 3 with
+  (crates/ah-semantic-index/src/sqlite_backend.rs:546-550@56b0a9b1b7):
+  "the index was written by a newer Agent Harbor (schema {version}, this one
+  reads 3); rebuild it with `ah search reindex`".
+
+  =run_reindex= deletes the file only with =--rebuild=
+  (crates/ah-cli/src/search.rs:457-458@56b0a9b1b7) and otherwise opens it at
+  once through =open_index= (:460), which hits the same refusal. So the command
+  the message names fails with the same message; =ah search reindex --rebuild=
+  is the one that works.
+
+* Expected
+  specs/Semantic-Index.md:292@56b0a9b1b7 ("Schema"): "An index of a later version
+  is refused with an instruction to rebuild it." The instruction should name
+  =ah search reindex --rebuild= (specs/CLI/search.md: "=--rebuild= Start from an
+  empty index"), or plain =reindex= should rebuild such an index.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading; not run.
+
+* Related
+  - Searched issues/ for "semantic index", "user_version", "reindex": nothing on
+    this.
+
+* Confirmation
+  Not yet confirmed. =sqlite3 .ah/semantic-index.db "PRAGMA
+  user_version = 4"=, then =ah search x=: the refusal. Run =ah search reindex= as
+  told: the same refusal again. =ah search reindex --rebuild=: succeeds.
+  A CLI test asserts that the command the refusal names succeeds on that file
+  (or that the message names =--rebuild=); it fails today. Control: the
+  =--rebuild= run on the same file succeeds, so the fixture is a valid newer
+  index and the test fails only on the advice.

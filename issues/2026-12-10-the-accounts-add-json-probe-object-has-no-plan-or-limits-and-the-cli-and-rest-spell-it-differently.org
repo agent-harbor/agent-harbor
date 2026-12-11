@@ -1,0 +1,69 @@
+#+TITLE: The `ah accounts add --json` probe object has no plan or limits, and the CLI and REST spell it differently
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-credentials/src/onboarding.rs, crates/ah-rest-api-contract/src/types.rs, crates/ah-cli/src/accounts.rs
+  :kind: divergence
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Account-Onboarding.md vs ah_credentials::onboarding / CreateAccountResponse
+  :END:
+
+* Observed
+  - CLI: =crates/ah-cli/src/accounts.rs= =add= (lines 288-293@0abed1535a) prints
+    `serde_json::to_value(&outcome)` of =ah_credentials::onboarding::OnboardOutcome=.
+    =crates/ah-credentials/src/onboarding.rs= =ProbeStatus= (lines 243-259@0abed1535a) is
+    `#[serde(tag = "status", rename_all = "snake_case")]` with `Verified { windows: usize,
+    limits_known: bool }`. The field rename applies only to variant names, so the CLI prints
+    `"probe": {"status": "verified", "windows": N, "limits_known": B}`.
+  - REST: =crates/ah-rest-api-contract/src/types.rs= =AccountProbeView= (lines 16019-16025@0abed1535a)
+    renames the field: `#[serde(rename = "limitsKnown")]`. `POST /api/v1/accounts` therefore
+    returns `"probe": {"status": "verified", "windows": N, "limitsKnown": B}`.
+  - Neither form carries a plan or a limits reading. The probe records only how many windows it
+    read: =probe_status= (onboarding.rs lines 594-625) keeps `collected.windows.len()` and drops the
+    windows themselves.
+  - The text output also shows no plan or limits, only "checked with the provider"
+    (=accounts.rs= lines 295-304).
+
+* Expected
+  specs/Account-Onboarding.md:
+  - §CLI (lines 194-197@0abed1535a): "`--json` prints one object … so an agent can drive the
+    command without parsing prose: `{ "label", "provider", "method", "credentialKind", "probe": {
+    "status", "plan", "limits" }, "policy", "changed" }`."
+  - §Definitions (lines 49-50): the probe "proves the credential works and captures its plan and
+    limit shape when the provider reports one".
+  - §Probe-then-seal, outcome table (line 567): "2xx and parsed | yes, `verified` | plan and limits".
+  - §REST (lines 591-592): "`POST /api/v1/accounts` … returns the `--json` object above."
+
+  So the CLI and REST objects should be the same object, with `plan` and `limits`.
+
+* Evidence
+  Inferred from reading the code at 0abed1535a; nothing was run. Read =OnboardOutcome=,
+  =ProbeStatus=, =probe_status=, =AccountProbeView=, =account_response=
+  (=crates/ah-rest-server/src/handlers/credentials.rs=) and =accounts.rs= =add=.
+
+  The WebUI reads `probe.limitsKnown` (=webui/app/src/viewmodel/onboarding-vm.ts=
+  =describeCreated=, line 154), so it depends on the REST spelling.
+
+  Re-checked at f358c1fb7f: still present. =AccountProbeView= is now at types.rs:16263–16278.
+
+* Suggested direction
+  Two options:
+  - Serialize one type for both surfaces (camelCase `limitsKnown`) and add the plan and windows
+    the collector read.
+  - Amend the spec to the `{status, windows, limitsKnown}` shape the code has settled on.
+
+  The second is cheaper. The first gives agents what the spec promised.
+
+* Related
+  specs/Account-Onboarding.md OB3, OB5.
+
+* Confirmation
+  Not yet confirmed. Test ideas, one assertion each, exact JSON key comparison, all platforms:
+  - =crates/ah-credentials/src/onboarding.rs= tests: `serde_json::to_value(OnboardOutcome { probe:
+    ProbeStatus::Verified { windows: 1, limits_known: true }, .. })` has `probe.limitsKnown`
+    (today it has `probe.limits_known`).
+  - A contract test that the CLI and REST serializations of the same outcome are equal.
+  - Against the loopback MiniMax provider (=minimax_key_and_group_are_probed_then_sealed_where_the_collector_reads_them=):
+    `probe.plan` and `probe.limits` are present.

@@ -1,0 +1,66 @@
+#+TITLE: The --loop smart conflict resolver sees only each reviewer's summary line, not its report
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2ca
+  :area: =crates/ah-cli/src/review/merge.rs= (=review_conflict_side=, =conflict_sides_from_manifest=), =crates/ah-cli/src/session_report.rs= (=harvest_narrative=), =crates/ah-cli/src/review/conflict.rs= (=external_reports_block=)
+  :spec: =specs/Code-Review-Agents/Code-Review-Agents-Overview.md= § Conflicts between reviewers: =--loop=; =specs/CLI/review.md= =--loop=
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cra, spec-vs-implementation audit of specs/Code-Review-Agents, 2026-12-10
+  :END:
+
+* Observed
+
+  Each side's "report" is filled by =harvest_narrative=
+  (crates/ah-cli/src/session_report.rs:1203-1212@70a2eb2ca), which returns only
+  the JSON report's =summary= string:
+
+  #+begin_src rust
+  document.get("summary").and_then(serde_json::Value::as_str)
+  #+end_src
+
+  =review_conflict_side= (merge.rs:728-745@70a2eb2ca) stores that as
+  =report=, and =external_reports_block= (conflict.rs:362-385@70a2eb2ca)
+  renders it. The resolver never sees =fixes_applied= (the per-fix =path=,
+  =description= and =verification=), =blocking_issues= or =warnings=. The
+  template still tells it "The reviewers' own reports are included below"
+  (ah-lib/loops/smart/Review-Merge-Conflict.md:24-25@70a2eb2ca). Inferred from
+  code reading, not run.
+
+  Severity: low. The resolver has to infer intent from diffs and one or two
+  sentences when the report says what each fix was for.
+
+* Expected
+
+  Code-Review-Agents-Overview.md:104@70a2eb2ca: "An agent is launched at that
+  one decision point with the conflicting files, both sides' reviewer reports
+  and the reviewers' verdicts." specs/CLI/review.md:122-124 says the same. The
+  external-content rules (Overview:127-133) apply to whatever prose is passed.
+
+  Proposed: pass each side's =fixes_applied= entries (path, description,
+  verification) for the conflicting paths, and their =blocking_issues=, as
+  External content beneath the same banner, indented and substituted after the
+  placeholder check exactly as =summary= is today. Alternatively, change the
+  Overview, CLI spec and template to say "each reviewer's summary".
+
+* Evidence
+
+  Found by reading code at 70a2eb2ca; nothing was run.
+
+  - =git show 70a2eb2ca:crates/ah-cli/src/session_report.rs | sed -n 1203,1212p=
+
+* Related
+
+  - milestones/2026-09-30-review-loop-modes.milestones.org (deliverable "both sides' reviewer reports", marked done)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea: in =crates/ah-cli/tests/review_loop_modes.rs=, give one side a
+    report whose =fixes_applied[0].description= is a unique token, and assert
+    that the token appears in =<run-dir>/conflict-resolution.prompt.md= below
+    the external banner. Today it does not.

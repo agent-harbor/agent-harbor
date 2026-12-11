@@ -1,0 +1,60 @@
+#+TITLE: A bare session id given to =ah agent command message= is resolved as a responsibility label; the spec lists it without the =id:= prefix the parser needs
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =crates/ah-rest-api-contract/src/cross_agent_messaging.rs= (=parse_recipient=), =crates/ah-cli/src/agent/command.rs= (=MessageArgs=)
+  :spec: =specs/CLI/server.md= § ah agent command message, ARGS, line 1694 @0abed1535a
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =parse_recipient= (crates/ah-rest-api-contract/src/cross_agent_messaging.rs:147@0abed1535a)
+  recognises a session or user id only as =id:<x>= (=RecipientDescriptor::ById=).
+  Anything without =id:=, =role:= or ===, including a bare session id or ah user
+  id, becomes =RecipientDescriptor::ByResponsibility { label }=. The directory
+  matches that only against standing agents' =responsibility= and org members'
+  =responsibilities= (same file, around line 349), so a bare id resolves to no
+  recipient. The clap help of =MessageArgs.recipient= (command.rs:304) does say
+  =id:<session_id|ah_user_id>=.
+
+* Expected
+
+  specs/CLI/server.md:1689-1695@0abed1535a, § ah agent command message, ARGS:
+
+  : <RECIPIENT>  A recipient descriptor resolved through the directory:
+  :               - capability   (e.g. `os=windows`, `hardware=fpga`)
+  :               - responsibility label (e.g. `staging-deploy`, `payments-subsystem`)
+  :               - `role:<org-role>` (e.g. `role:product-owner`) for a person
+  :               - a session id or ah user id
+
+  Every other form gets its syntax; the id form gets none, so a reader writes
+  the bare id. specs/Manager-Agent.md:1296 does write it as =id:<session>=.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run. Line references given
+  @0abed1535a are unchanged at 70a2eb2cae.
+
+  Inferred from code reading of =parse_recipient= (the grammar comment: "=id:<x>=
+  → ById … anything else → ByResponsibility") and the directory's
+  =ByResponsibility= arm. The test =parse_recipient_covers_every_descriptor_form=
+  (line 783) covers =id:= only.
+
+* Related
+
+  specs/Manager-Agent.md:1296 (=id:<session>=). Fix is likely the spec line
+  (=id:<session id|ah user id>=).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah agent command message <a live session id> --message hi= inside a session:
+  the server resolves no recipient (or a responsibility match by accident).
+  With =id:<same id>= it is delivered.

@@ -381,8 +381,11 @@ pub(crate) struct Remedy {
     pub(crate) summary: String,
     #[serde(default)]
     pub(crate) runs_inline: bool,
+    /// Where the remedy opens. `null` (or absent) while the server has no
+    /// page for it (agent-upgrades 2026-12-09: the remedy page is not
+    /// specified yet); the popup then offers no link.
     #[serde(default)]
-    pub(crate) href: String,
+    pub(crate) href: Option<String>,
 }
 
 /// G6: the operator response latency over 24 h.

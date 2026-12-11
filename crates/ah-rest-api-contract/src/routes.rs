@@ -29,7 +29,8 @@ use crate::{
     responses(
         (status = 201, description = "The task and its sessions were created", body = CreateTaskResponse),
         (status = 400, description = "Invalid request", body = ProblemDetails),
-        (status = 409, description = "Fleet requirements cannot be satisfied", body = ProblemDetails)
+        (status = 409, description = "Fleet requirements cannot be satisfied", body = ProblemDetails),
+        (status = 423, description = "The vault is locked, so the task's one-off provider key cannot be held for the session's recovery; the problem's `code` is `vault-locked` and nothing was created", body = ProblemDetails)
     )
 )]
 pub fn create_task() {}

@@ -1,0 +1,143 @@
+#+TITLE: Sign out from the hub's WebUI over plain HTTP is refused, and the session stays live
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ b7b7b366b
+  :area: crates/ah-rest-server/src/webui_session.rs (=sign_out=), webui/app/src/lib/webui-session.ts (=signOut=), webui/app/src/pages/sign-out/SignOutPageView.tsx
+  :spec: specs/WebUI-PRD.md § WSIGN-AREQ3 (Revocation); specs/Self-Hosted-Fleet.md § 3.9 (Plain-HTTP fallback: the Origin check)
+  :kind: divergence
+  :severity: medium
+  :class: security
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  =POST /api/v1/auth/webui/sign-out= accepts only a request that carries
+  =Sec-Fetch-Site: same-origin=
+  (=crates/ah-rest-server/src/webui_session.rs:874-882@b7b7b366b=):
+
+  #+begin_example
+  let same_origin =
+      headers.get("sec-fetch-site").and_then(|value| value.to_str().ok()) == Some("same-origin");
+  if !same_origin {
+      events.record(SignInMethod::SignOut, SignInOutcome::CrossSite, &origin);
+      return json_error(
+          StatusCode::FORBIDDEN,
+          "cross_site_sign_out",
+          "a sign-out must come from the WebUI's own page",
+      );
+  }
+  #+end_example
+
+  A browser sends Fetch Metadata only to a potentially trustworthy origin
+  (HTTPS or =localhost=). The hub's WebUI is served over plain HTTP on the
+  LAN, so the WebUI's own sign-out request carries no =Sec-Fetch-Site=, and
+  the handler answers =403 cross_site_sign_out=. The session is not revoked.
+  The sign-in log records the WebUI's own click as =sign-out cross_site=.
+
+  The request is not stopped before the handler. The data-auth layer passes
+  it through (it is not a data, human-UI or approval route), and the tenant
+  middleware admits the cookie (=crates/ah-rest-server/src/middleware/tenant.rs:327-341=)
+  through =password_session_admits=, which has the plain-HTTP fallback: a
+  request with no =Sec-Fetch-Site= is admitted when its =Origin= is exactly
+  the hub's own (=crates/ah-rest-server/src/data_auth.rs:1074-1088@b7b7b366b=,
+  added 2026-11-14). =sign_out= (written 2026-11-06) was not given that
+  fallback, so the handler refuses what the middleware admitted.
+
+  The page then misreports the cause. =signOut()= treats only a 2xx or a
+  =401= as done (=webui/app/src/lib/webui-session.ts:85@b7b7b366b=), so the
+  =403= makes the sign-out page show "The hub could not be reached, so this
+  browser is still signed in. Try again."
+  (=webui/app/src/pages/sign-out/SignOutPageView.tsx:27@b7b7b366b=). Trying
+  again fails the same way. The menu offers this page as "Sign out"
+  (=webui/app/src/lib/nav-registry.ts:333@b7b7b366b=), and only to a browser
+  signed in to a hub that requires sign-in (=nav-registry.ts:325-328=). HTTPS
+  for the hub is not met yet (SHF-AREQ1, "✗ Not met",
+  =specs/Self-Hosted-Fleet.md:768-770=), so every hub sign-out from another
+  computer takes this path today.
+
+  The test =webui_sign_out_needs_the_webui_origin=
+  (=crates/ah-rest-server/tests/webui_sessions.rs:294-312@b7b7b366b=) asserts
+  that a sign-out with no =Sec-Fetch-Site= and no =Origin= is refused. No test
+  sends the plain-HTTP shape: no =Sec-Fetch-Site= and the hub's own =Origin=.
+
+* Expected
+
+  =specs/WebUI-PRD.md:3101-3103@b7b7b366b= (WSIGN-AREQ3, Revocation):
+  "=POST /api/v1/auth/webui/sign-out= (cookie, same-origin, as every
+  state-changing cookie request) marks the cookie's session revoked, writes
+  that before it answers =204=, and clears the cookie".
+
+  =specs/Self-Hosted-Fleet.md:1637-1659@b7b7b366b= (Plain-HTTP fallback):
+  "for the routes beyond the data endpoints, a cookie request that is not
+  =GET= or =HEAD= and carries *no* =Sec-Fetch-Site= is admitted when its
+  =Origin= header exactly equals the hub's own origin". Only the data
+  endpoints' state-changing routes (step-up, factor enrolment) keep requiring
+  =Sec-Fetch-Site: same-origin=. Sign-out is not one of them
+  (=is_human_ui_route=, =data_auth.rs:543-557=).
+
+  So a sign-out from the WebUI's own page on a plain-HTTP hub should revoke
+  the session, while one from another origin (or with no =Origin=) stays
+  refused.
+
+* Evidence
+
+  Found by reading code at b7b7b366b; nothing was run. Inferred from code,
+  not measured.
+
+  - Code read: =webui_session.rs:863-907= (=sign_out=),
+    =data_auth.rs:1061-1121= (=password_session_admits=,
+    =origin_is_the_hubs_own=), =tenant.rs:320-345=,
+    =webui-session.ts:72-89=, =sign-out-page-vm.ts=, =SignOutPageView.tsx=.
+  - =git blame=: =sign_out= dates from 1b43c3200f7 (2026-11-06); the Origin
+    fallback in =password_session_admits= from 411faee73d8 (2026-11-14).
+  - That the browser sends no =Sec-Fetch-Site= to a plain-HTTP, non-localhost
+    hub is asserted by the project's own e2e test against a real hub at
+    =http://hub.test:<port>=
+    (=webui/e2e-tests/sign-in/test_hub_plain_http_task_page_keeps_signed_in.spec.ts:212-215=
+    and =:233-236=, "a plain-HTTP origin sends no Fetch Metadata").
+  - Sign-out is not the only cookie change without the fallback: the
+    approval-request and connector-proposal decisions accept the WebUI cookie
+    only with =Sec-Fetch-Site: same-origin= too (=ui_cookie_principal=,
+    =data_auth.rs:1313-1344=, used at =:1376-1388= and =:1461-1487=). Those
+    are outside this record; Self-Hosted-Fleet § 3.9 keeps the strict check
+    for the data endpoints' state-changing routes, and sign-out is not one.
+  - An independent reader re-checked the quotes and the request path at
+    b7b7b366b and upheld the finding; its corrections are applied here.
+
+* Suggested direction
+
+  Judge the sign-out by the same rule as the other cookie changes: accept
+  =Sec-Fetch-Site: same-origin=, or, when the header is absent, an =Origin=
+  equal to the hub's own (reuse =origin_is_the_hubs_own=). Keep refusing
+  =none=, =same-site=, =cross-site= and a missing =Origin=. Separately, the
+  page could tell a refusal from an unreachable hub.
+
+* Related
+
+  - issues/2026-11-14-the-hub-webui-over-plain-http-asks-for-the-password-on-every-task-page.org (the same browser behaviour, fixed in the tenant middleware's cookie admission)
+  - specs/Self-Hosted-Fleet.md SHF-AREQ1 (HTTPS for the hub; the fallback goes away with it)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction: sign in to a hub reached as =http://<lan-host>:<port>/=
+  (not =localhost=), open =/auth/sign-out= and press "Sign out". Expected
+  from the code: the request answers =403 cross_site_sign_out=, the page says
+  the hub could not be reached, and =GET /api/v1/auth/webui/session= still
+  answers =200=.
+
+  Test idea: in =crates/ah-rest-server/tests/webui_sessions.rs=, sign in,
+  then send the sign-out with the cookie, no =Sec-Fetch-Site= and
+  =Origin: http://<the server's Host>=; assert =204= and that the session is
+  revoked. The e2e =test_hub_plain_http_task_page_keeps_signed_in.spec.ts=
+  already reaches a real hub as =http://hub.test:<port>=, where the same
+  click can be driven.
+
+  Control: the same request with =Sec-Fetch-Site: same-origin= answers =204=
+  today; one with no =Sec-Fetch-Site= and a foreign =Origin= must stay
+  refused after the fix.

@@ -1,0 +1,70 @@
+#+TITLE: ah branch delete reclaims a branch while a live session works in it or in a descendant
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/rest_branch_cmd.rs= (=reclaim_local_branch=, =reap_ledger_branch=, =reclaim_catalog_only_branch=)
+  :spec: =specs/CLI/snapshot.md= § ah branch, "delete", line 258 @0abed1535a
+  :kind: divergence
+  :severity: high
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The local =ah branch delete= and =ah branch rm= both call
+  =reclaim_local_branch= (=crates/ah-cli/src/rest_branch_cmd.rs:3356=@0abed1535a).
+  It resolves the handle, applies the enclosing-subtree rule, and then
+  reclaims at once: =reap_ledger_branch= (:832) for a ledger branch, or
+  =reclaim_catalog_only_branch= (:3474) through the cleanup token for a git
+  worktree, Btrfs subvolume or in-place branch. Nothing on that path looks
+  for sessions whose workspace is the branch or one of its descendants.
+
+  The only session-related handling is =branch_in_use_hint= (:3415). It
+  adds an "ah session stop" hint after the substrate itself has failed
+  with "dataset is busy" / "target is busy". A provider that does not
+  refuse goes ahead. The git provider's =cleanup= removes the worktree with
+  =git worktree remove --force=, then =remove_dir_all= on the path, ignoring
+  both results (=crates/ah-fs-snapshots/src/git.rs:2075=, =:2097-2109= for a
+  =git:worktree:= token, =:2137-2149= for =git:branch:=), so a running
+  agent's working copy, uncommitted work included, is deleted from under it.
+
+* Expected
+
+  =specs/CLI/snapshot.md:258-262=@0abed1535a, § ah branch, "delete":
+  "It reclaims nothing while a session whose workspace is the branch or one
+  of its descendants is not terminal, on every provider: it fails naming
+  each such session and =ah session stop=, whether or not the substrate
+  would itself refuse (ZFS =dataset is busy=, the interpose daemon's
+  =EBUSY=)." =rm= runs the same reclaim (§ "rm", line 290).
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading. =grep -n "session stop" crates/ah-cli/src/rest_branch_cmd.rs=
+  matches only the hint text (:3427) and its test (:5291). No session store
+  is opened anywhere in =reclaim_local_branch= or in the functions it calls.
+
+* Related
+
+  - =issues/2026-10-12-ah-branch-rm-fails-busy-without-naming-the-process-holding-the-clone.org=
+    (the ZFS busy hint, which only covers substrates that refuse).
+  - Spec commit =d564f58b3= (2026-12-05, "spec(branch): ah branch delete
+    refuses while a session still works in the branch") added the
+    requirement; no implementing commit or tracking record follows it.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah branch create --fs-snapshots git --name b=, then
+  =ah branch exec b -- ah claude ...= (or any session whose workspace is
+  the worktree). While it runs, =ah branch delete b=. Expected: exit 1
+  naming the session and =ah session stop=, nothing removed. Predicted:
+  the worktree is removed and the command exits 0. A test could insert a
+  non-terminal session row whose workspace is the branch's =exec_path=
+  and assert that =reclaim_local_branch= fails without calling the
+  provider.

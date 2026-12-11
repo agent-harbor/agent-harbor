@@ -64,3 +64,18 @@
   - =2026-11-30-the-installer-and-the-served-yum-repo-file-trust-whatever-signing-key-the-repository-host-serves.org=
     covers pinning the fingerprint, which has to name both keys during the
     overlap.
+
+* Status
+
+  2026-12-11: the design is specified and approved by ZK
+  (=specs/Packaging.md= § "Release key rotation"). A separate
+  =agent-harbor-archive-keyring= package owns the keys. It ships first in a
+  release K with the previous key alone, then comes a 60-day overlap in
+  which both keys sign, then the new key alone. Not implemented yet. This
+  issue stays open until release N+1 is signed with the new key alone.
+
+  2026-12-11, later: the operator clarified that there are no end users, so
+  the transition is dropped (☐ Proposed, =specs/Packaging.md= § "The release
+  key and its keyring package"). The next release signs with the sealed key
+  alone and ships =agent-harbor-archive-keyring= with it. This issue closes
+  when that release is published.

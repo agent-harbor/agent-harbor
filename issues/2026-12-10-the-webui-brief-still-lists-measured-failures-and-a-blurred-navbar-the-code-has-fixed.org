@@ -1,0 +1,63 @@
+#+TITLE: The WebUI brief still lists measured failures and a blurred Navbar that the code has fixed
+# cspell:ignore neoncyan
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =specs/Design-System/WebUI-Design-Brief.md= (spec text); checked against =webui/app/src/app.css= (tokens) and =webui/app/src/components/layout/Navbar.tsx=
+  :spec: =specs/Design-System/WebUI-Design-Brief.md= WUI-SH-3, WUI-HF-4, WUI-HF-5
+  :kind: stale
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  Each item can be corrected and ticked off on its own. All lines @70a2eb2cae.
+
+  - [ ] *WUI-SH-3* (=WebUI-Design-Brief.md:99-101=): the =Navbar= "(today it is a taller, blurred,
+    wrapping header)". =Navbar= renders =PageTopBar= (=webui/app/src/components/layout/Navbar.tsx:75-77=):
+    the same 44 px row (=h-11=), no blur, no wrap.
+  - [ ] *WUI-HF-4* (=:358-367=), the table "Measured today and failing":
+    - dark =--text-muted= #475c85 (2.59:1 / 2.39:1): now =#8190b5= (=webui/app/src/app.css:270=);
+    - light =--text-muted= #7c7c7c (3.76:1): now =#626b79= (=app.css:503=);
+    - light =--status-warning= as text (2.94:1): text now uses =--status-warning-text= =#a63c0c=
+      (=app.css:530=).
+    =webui/app/src/__tests__/theme-contrast.test.ts= asserts these pairs. The =--text-ghost= rows
+    (white / black 30 %, =app.css:413=, =:609=) are unchanged; their "fix" is a usage rule, not a
+    value, and can stay as a rule.
+  - [ ] *WUI-HF-5* (=:379-382=), "Measured today": dark =--border-popup= #34476d (1.87:1), dark
+    =--border-interactive= 1.20:1, light =--border-popup= #b8c2d0 (1.80:1), light =--border-interactive=
+    1.47:1. Now dark =--border-popup= =#6579a7= and =--border-interactive= =#5f73a0=
+    (=app.css:398=, =:406=); light both =#7f8a9c= (=app.css:579=, =:603=), the brief's own reference
+    values.
+
+  Severity: low. Spec text; a reader takes fixed tokens for open failures.
+
+* Expected
+
+  The brief states the requirement and the reference tokens; past measurements are dropped or
+  dated ("measured 2026-11-23, fixed in …"). baseline-review.md and campaign-results.md keep the
+  history.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =grep -n -E '^\s+--(text-muted|border-popup|border-interactive|status-warning-text):' webui/app/src/app.css=.
+  - Inferred from source; contrast ratios not recomputed here.
+
+* Related
+
+  - =issues/2026-12-10-theme-dark-neoncyan-md-still-lists-the-pre-fix-token-values-and-glow-and-blur-effects-the-webui-does-not-use.org=
+  - =issues/2026-12-10-theme-light-figma-md-still-lists-the-pre-fix-token-values-and-names-figma-as-the-light-themes-source-of-truth.org=
+  - =issues/2026-12-10-the-webui-briefs-judge-dark-in-neon-cyan-while-the-readme-and-thm-5a-make-graphite-the-default-dark.org=
+
+* Confirmation
+
+  Not yet confirmed. No program run can demonstrate this: it is documentation
+  text the code has moved past. It is confirmed by an independent reader
+  re-checking the quotes in * Observed against the cited code at the current
+  tip, and closed by the edit to the document.

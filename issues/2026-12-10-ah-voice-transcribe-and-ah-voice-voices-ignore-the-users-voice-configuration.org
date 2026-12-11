@@ -1,0 +1,63 @@
+#+TITLE: =ah voice transcribe= and =ah voice voices= ignore the user's voice configuration
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/voice.rs= (=VoiceCommands::Transcribe=, =run_transcribe=, =configured_tts_voices=), =crates/ah-cli/src/main.rs= (=Commands::Voice= dispatch)
+  :spec: =specs/CLI/voice.md= § ah voice transcribe (lines 25-30) and § ah voice voices (lines 50-57) @0abed1535a
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The =ah voice= dispatch (=crates/ah-cli/src/main.rs:1523-1529@0abed1535a=)
+  passes only the repository root to =voice::run=; no configuration reaches the
+  voice commands.
+
+  - =ah voice transcribe=: the backend is the flag =--backend= with default
+    =whisper-local= (=voice.rs:126=), the model =--model= with default =tiny=
+    (=voice.rs:138=), and the language =--language= falling back to ="en"=
+    (=run_transcribe=, =voice.rs:489=). =[voice.transcription]= =provider=,
+    =model= and =language= are never read; any backend other than
+    =whisper-local= is refused ("Unsupported ASR backend").
+  - =ah voice voices=: without =--config <FILE>= it lists the voices of
+    =VoiceConfig::fixture_defaults()= (=configured_tts_voices=, =voice.rs:1102-1113=),
+    the test fixture's voices, not the voices of the user's TTS configuration.
+
+* Expected
+
+  =specs/CLI/voice.md:25-30@0abed1535a=: "=ah voice transcribe <FILE>= —
+  Transcribe an audio file using the configured ASR provider."
+  =specs/CLI/voice.md:50-57=: "=ah voice voices= — List available TTS voices."
+  The configured provider is =[voice.transcription] provider = "whisper_local" |
+  "openai" | "deepgram" | "google"=, with =model= and =language=
+  (=specs/Voice-Transcription.md:394-400= § Configuration); TTS configuration is
+  in =specs/Voice-Backend-System.md= § Configuration Shape.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading: =git show origin/agents:crates/ah-cli/src/voice.rs | sed -n '123,152p;468,500p;1102,1113p'=;
+  =git show origin/agents:crates/ah-cli/src/main.rs | sed -n '1523,1529p'=;
+  =git grep -n "voice.transcription\|\"transcription\"" origin/agents -- crates/ah-cli/src/voice.rs= (no match).
+
+* Related
+
+  - =milestones/CLI-Feature-Implementation.milestones.org= (around line 637:
+    "Implement =ah voice voices= (list TTS voices — stub for future)").
+  - =milestones/Voice-Local-Backends.milestones.md= (the =--backend whisper-local
+    --file= test form).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  With =[voice.transcription] model = "small"= in the user config, run
+  =ah voice transcribe sample.wav= with =RUST_LOG=debug=: the =tiny= model is
+  loaded. With a Piper voice configured, =ah voice voices= prints the fixture
+  voices only.

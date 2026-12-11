@@ -1,0 +1,88 @@
+#+TITLE: The AMPA spec says three adapter SDKs, a conformance suite and `ah adapter` ship with v1; none of them, nor a host that speaks the protocol, exists or is planned
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Messaging-and-Presence-Adapters.md, crates/ah-ampa-manifest, crates/ah-ampa-placement, crates/ah-ampa-ui-adapter-sdk, milestones/AMPA-v1.1.milestones.org
+  :kind: stale
+  :severity: medium
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Messaging-and-Presence-Adapters.md vs crates/ah-ampa-*
+  :END:
+
+* Observed
+  Spec, =specs/Agent-Messaging-and-Presence-Adapters.md= (status "Draft v1.1"):
+  - § 16 "Reference SDKs" (line 1114@0abed1535a): "Three SDKs ship alongside
+    the v1 spec:" — =ah-adapter-sdk= (Rust), =ah_adapter_sdk= (Python),
+    =@ah/adapter-sdk= (TypeScript), each providing "the stdio JSON-RPC loop,
+    the message envelope, credential caching, and the conformance harness".
+  - § 15 "Conformance" (lines 1105-1108): a conformant host "routes all
+    methods of §5; persists state; gates credentials; runs the discovery
+    loop" and "Passes the AMPA Conformance Test Suite published alongside
+    this spec at `specs/Agent-Messaging-and-Presence-Adapters/conformance/v1/`",
+    which "ships as a host-side test harness (`ah adapter conformance <channel_type>`)".
+  - § 13.3 "Operator-facing CLI" (line 1048): "The host provides:" =ah adapter
+    list | logs | restart | inspect | scaffold=.
+  - § 4-§6, § 9.1, § 10.3 describe the host's session lifecycle
+    (=init/initialize= handshake, method routing, =state/save=, the stdio
+    JSON-RPC binding "REQUIRED for v1 reference implementations", and the
+    rule that a host "refuses to start any other adapter whose manifest
+    declares `none`").
+
+  At 0abed1535a:
+  - No crate, package or directory of those names exists
+    (=ls crates | grep adapter-sdk= → only =ah-ampa-ui-adapter-sdk=;
+    =rg -l 'ah_adapter_sdk|@ah/adapter-sdk|ah-adapter-sdk' --glob '!specs/**' .=
+    → nothing; =specs/Agent-Messaging-and-Presence-Adapters/= does not exist).
+  - =ah-cli= has no =adapter= command (searched the command enums in
+    =crates/ah-cli/src/*.rs=).
+  - No code spawns an adapter process or speaks the protocol: the strings
+    =init/initialize= and =outbound/send= appear in Rust only in a doc
+    comment of =crates/ah-ampa-manifest/src/lib.rs= (line 209;
+    =rg -n "init/initialize|outbound/send" crates --glob "*.rs"= finds nothing else). What exists is the v1.1 extension work: the manifest parser
+    (=ah-ampa-manifest=), the placement service (=ah-ampa-placement=, whose
+    =ManifestStore= "ships empty because the in-tree adapters live as Rust
+    modules inside =ah-bot-manager= and carry no AMPA JSON manifests"), the
+    human-attention bridge in =ah-notification-routing=, and the UI-automation
+    SDK =ah-ampa-ui-adapter-sdk=, whose own docs say it leaves the transport
+    to the adapter.
+  - =milestones/AMPA-v1.1.milestones.org= scopes Phase E to § 7.1 and § 8.5
+    and defers only the discovery loader and a reference Mastodon adapter
+    (E.4b). No milestone plans the v1 host runtime, the three SDKs, the
+    conformance suite or =ah adapter= (=rg -n 'ah adapter|adapter-sdk|conformance' milestones/AMPA-v1.1.milestones.org=).
+
+  An implementer or operator reading § 13, § 15 and § 16 is told that tools
+  and libraries exist that do not.
+
+* Expected
+  The spec's present-tense statements hold, or the spec marks § 4-§6, § 9,
+  § 13.3, § 15 and § 16 as not built and names what is (the in-process
+  =ConversationalChannel= adapters, the v1.1 parser/placement/attention/UI
+  SDK), with the plan that will build the rest.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read the spec
+  sections named, the module docs of the three =ah-ampa-*= crates and
+  =milestones/AMPA-v1.1.milestones.org=; searches as quoted. Unchanged at
+  the GitHub tip f358c1fb7f. No issue records it (issue names searched for
+  =ampa= and =adapter=).
+
+* Suggested direction
+  Cheapest: add an implementation-status table to the spec (as
+  Browser-Session-Migration.md has) and change "ship" to "will ship"; then
+  plan the host runtime and SDKs in a milestone if the protocol is still
+  wanted. The Delegated Agent Layer (=milestones/Delegated-Agent-Layer.milestones.org=)
+  already dispatches to "AMPA =outbound/send=", so the gap matters to it.
+
+* Related
+  - [[file:../specs/Agent-Messaging-and-Presence-Adapters.md][Agent-Messaging-and-Presence-Adapters.md]] § 13.3, § 15, § 16.
+  - [[file:../milestones/AMPA-v1.1.milestones.org][AMPA-v1.1.milestones.org]], [[file:../milestones/Delegated-Agent-Layer.milestones.org][Delegated-Agent-Layer.milestones.org]].
+  - =2026-12-10-an-ampa-manifest-with-an-unrecognized-capability-value-fails-to-parse-instead-of-taking-the-default.org= (this audit).
+
+* Confirmation
+  Not yet confirmed. A documentation check rather than a behaviour test:
+  for each artifact § 13.3, § 15 and § 16 name (=ah adapter list=,
+  =ah adapter conformance=, the conformance directory, the three SDK
+  packages), assert it exists in the tree (=ah adapter --help= exits 0; the
+  paths and package names resolve). Today every check fails. Could live as
+  a spec-link check in the docs lint; platform independent.

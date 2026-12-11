@@ -1,0 +1,74 @@
+#+TITLE: Remote-LLM-Proxy-Trust Q29 says the server never terminates TLS, but the hub serves HTTPS with --rest-tls-dir and Q29 accepts it
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 56b0a9b1b7
+  :area: =crates/ah-rest-server/src/handlers/llm_proxy.rs= (=require_token_channel=), =crates/ah-rest-server/src/tls_serve.rs= (=arrived_over_tls=)
+  :spec: =specs/Remote-LLM-Proxy-Trust.md= § Device authentication, decision Q29 (and its Rationale)
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-8, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  The server-side Q29 check accepts a request outright when it arrived on the hub's own TLS
+  listener (=if allow_plain_http || crate::tls_serve::arrived_over_tls(headers)=,
+  crates/ah-rest-server/src/handlers/llm_proxy.rs:211-218@56b0a9b1b7). That listener is
+  =ah server start --rest-tls-dir= (crates/ah-rest-server/src/tls_serve.rs:1-30, marker at
+  57-74@56b0a9b1b7). The marker header is set by the TLS accept loop and stripped from
+  plain-listener requests, so the check is sound.
+
+  Impact: the code is right; the normative text states the opposite premise, so
+  a reader cannot tell from it that a TLS hub accepts token requests from any
+  peer
+
+* Expected
+  specs/Remote-LLM-Proxy-Trust.md:66-70@56b0a9b1b7:
+  #+begin_quote
+  The server refuses to issue either kind to a request that reached it in plain HTTP from a
+  non-loopback peer address (`403` `llm_proxy_plain_http_refused`; the server itself never
+  terminates TLS, so a request from a non-loopback peer crossed a network without it …
+  #+end_quote
+
+  Line 1892 (Q29 Rationale) says: "The server has no TLS listener of its own, so 'not TLS'
+  on the server means 'a non-loopback peer, or a same-host front end that says the client
+  used `http`'".
+
+  Both statements contradict =specs/CLI/server.md:312@56b0a9b1b7=, where =--rest-tls-dir
+  <DIR>= "Serve[s] the REST/SSE listener over HTTPS". The Trust text should name the third
+  accepted case (a request on the hub's own TLS listener) and drop the "never terminates
+  TLS" premise.
+
+* Evidence
+  Inferred from reading the specifications and the code at `agents` 56b0a9b1b7; nothing
+  was built or run (code reading during the ah-top-8 spec/implementation audit; not
+  measured in a process).
+
+  - =git grep -n 'never terminates TLS\|no TLS listener' origin/agents -- specs/Remote-LLM-Proxy-Trust.md=
+    finds lines 68 and 1892.
+  - The handler's doc comment (llm_proxy.rs:187-210) already describes the three cases
+    correctly.
+
+* Related
+  - =specs/REST-Service/API.md= / =specs/CLI/server.md= (REST TLS, milestone M7).
+  - =specs/Configuration.md= § =[llm-proxy]= Section (server), =allow-plain-http=.
+
+* Confirmation
+
+  Not yet confirmed. The code is right and the defect is in the text, so the
+  audit's test idea was: none needed for the code. A doc check is to read
+  § Device authentication beside =specs/CLI/server.md= § REST TLS.
+  What would demonstrate the contradiction against the code: a test in
+  =crates/ah-rest-server/tests/= that starts the hub with =--rest-tls-dir=
+  and requests a device token over its own HTTPS listener from a
+  non-loopback peer address.
+  - Assertion: per Trust lines 66-70 and 1892 ("the server itself never
+    terminates TLS"; "The server has no TLS listener of its own"), no such
+    listener exists and the request cannot be served over TLS by the hub.
+    It fails today: the request is accepted through =arrived_over_tls=.
+  Control: the same request over the plain listener from a non-loopback
+  peer is refused with =403 llm_proxy_plain_http_refused=, today and after
+  the text is corrected; and a forged marker header on the plain listener is
+  stripped and refused. Linux.

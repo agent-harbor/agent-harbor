@@ -1,0 +1,59 @@
+#+TITLE: No share surface shows the owner what an external link will reveal before minting it
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: webui/shared/src/components/task-details/ShareControl.tsx (doMintAndCopy); crates/ah-tui/src/view_model/share_modal.rs; crates/ah-cli/src/session_cmd.rs (session_share_mint)
+  :spec: =specs/Session-Sharing.md= "Baseline (enforced by the OSS server)" (Redaction for external scopes)
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  The server can compute the preview: =POST /api/v1/sessions/{id}/shares?dryRun=true=
+  returns =visibility_preview(scope)= without minting
+  (=crates/ah-rest-server/src/handlers/sharing.rs:402-413@56b0a9b1b7=). No
+  client asks for it before minting:
+  - WebUI: /Copy link/ mints at once (=doMintAndCopy=,
+    =webui/shared/src/components/task-details/ShareControl.tsx:388-407@56b0a9b1b7=).
+    The only notice is a fixed sentence for /Anyone with the link/, "Secrets
+    and credentials are redacted. Continue?" (=ShareControl.tsx:752-753@56b0a9b1b7=).
+    A /Signed-in users/ link, also external and also redacted, is minted
+    with no notice. The sentence does not reflect the operator's
+    =sharing.redact-categories= opt-in.
+  - TUI: the Share popup has no preview or redaction text; the preview
+    appears only in its test double (=crates/ah-tui/src/view_model/share_modal.rs:572@56b0a9b1b7=,
+    under =#[cfg(test)]= from line 523).
+  - CLI: =ah session share= mints and prints the link; it prints no preview
+    (=crates/ah-cli/src/session_cmd.rs:4885-4936@56b0a9b1b7=).
+
+* Expected
+  =specs/Session-Sharing.md:650-652@56b0a9b1b7= ("Baseline (enforced by the
+  OSS server)"): "When scope is broader than =org_members=,
+  secret/credential scrubbing is forced on and the owner is shown what will
+  be visible before the link is minted."
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  - =milestones/Session-Sharing.milestones.org= M6 (completed) delivers the
+    server-side preview and its dry-run; no milestone wires it into a client.
+  - Searched =issues/= for "preview", =dryRun=, =visibility_preview= and the
+    cross-session ledger; no record.
+
+* Confirmation
+  Not yet confirmed. Test idea: in the WebUI Share menu on a server
+  whose =max-scope= allows =signed_in=, choose /Signed-in users/ and press
+  /Copy link/. Expected: a preview of what a signed-in grantee will see
+  (redacted categories) before the grant exists. Actual: the grant is
+  minted and copied with no preview; =GET .../shares= lists it. Same with
+  =ah session share <id> --scope signed-in=. Control: on the same server,
+  =POST /api/v1/sessions/{id}/shares?dryRun=true= with that scope returns the
+  =visibility_preview= and leaves =GET .../shares= empty, so the server side
+  works and the failure is the clients not asking for it.

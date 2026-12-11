@@ -1,0 +1,110 @@
+#+TITLE: Hosted analytics rollups may be empty: the replay reads =session_events= through the store's unsigned pool (unverified)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor agents b7b7b366bb (code read only; nothing run)
+  :area: =crates/ah-rest-server/src/handlers/analytics.rs= (=get_analytics=), =crates/ah-rest-server/src/models.rs= (=DatabaseSessionStore::get_session_events=, =load_session_events_from_sqlite=), =crates/ah-local-db/src/session_events.rs= (=SessionEventStore::read_after=)
+  :kind: gap
+  :severity: low
+  :related: audit-mgr #484 (found while drafting its fix); Session-Analytics M6 =test_analytics_global_counts_only_readable_sessions=
+  :END:
+
+  *Unverified.* This is a suspicion from reading the code. It may be wrong:
+  see "Evidence against" below. It is not a security issue. If it is real,
+  hosted analytics shows less than it should, never more.
+
+* Expected
+
+  On a hosted (multi-tenant PostgreSQL) server, =GET /api/v1/analytics=
+  replays each in-scope session's recorded events and returns their counters
+  and samples, the same as on a single-user SQLite server
+  (=specs/Session-Analytics.md=).
+
+* Suspected
+
+  =get_analytics= reads each session's events with
+  =state.session_store.get_session_events(&session.id).await.unwrap_or_default()=.
+  For the database store, that is =load_session_events_from_sqlite=, which runs
+  =SessionEventStore::new(self.db.pool()).read_after(session_id, 0)=. That is a
+  plain =SELECT ... FROM session_events WHERE session_id = ? AND seq > ?= on
+  the pool, with no =begin_tenant_tx= and so no signed organization context.
+
+  The comment on =load_delivery_projection_events=, a few lines below in
+  =models.rs=, says: "Hosted request roles cannot use the raw event pool
+  because =session_events= is behind forced RLS". That function signs its
+  read with =self.db.begin_tenant_tx(org_id)= for exactly that reason.
+
+  If the request login's unsigned read of =session_events= returns no rows,
+  or fails, every hosted rollup is empty:
+  - a failure is swallowed by =unwrap_or_default()= in =get_analytics=;
+  - zero rows simply replay as nothing.
+
+  A hosted rollup would then show zero counters and zero samples, at every
+  tier.
+
+* Evidence against
+
+  - =crates/ah-rest-server/tests/hosted_boot_pg.rs= seeds a =session_events=
+    row as the database owner. It then reads that row back over the hosted
+    raw and SSE session routes ("alpha cross-org selected-team native event").
+    Those routes load history through the same
+    =SessionStore::get_session_events= (=handlers/session_history.rs=
+    =load_session_events_from=). If that test passes, the unsigned read does
+    return rows on the hosted server, and this issue is false. Its last
+    passing run was not checked.
+  - The same test file lists =session_events= among
+    =WORKER_NON_RLS_TABLES=. That is about the worker login, not the request
+    login, so it neither confirms nor refutes this.
+
+* How to verify
+
+  Run on the ephemeral PostgreSQL the hosted tests use
+  (=scripts/with-ephemeral-postgres.sh=), with the hosted fixture of
+  =crates/ah-rest-server/tests/common/hosted_pg_hub.rs=
+  (=start_with_control(1, false)=).
+
+  1. *Table posture.* As the database owner (=HostedControl::admin=), run:
+     #+begin_src sql
+     SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = 'session_events';
+     SELECT policyname, roles, cmd, qual FROM pg_policies WHERE tablename = 'session_events';
+     #+end_src
+     Then read from these which roles may see which rows.
+  2. *The exact unsigned read, on the connection the server uses.* Connect
+     with the server's request login (the =database_path= /
+     =serving_database_url= the fixture boots the server with). Set no org
+     context. Run the statement =read_after= runs:
+     #+begin_src sql
+     SELECT session_id, seq, kind, payload, created_at
+       FROM session_events WHERE session_id = $1 AND seq > 0 ORDER BY seq ASC;
+     #+end_src
+     Run it for a session that has rows (seed one as the owner: a
+     =sessions= row with the tenant's =org_id= and =team_id=, plus one
+     =session_events= row whose =payload= is
+     =serde_json::to_string(&SessionEvent::session_deep_research_completed(id, Perplexity, "b".repeat(64), 1_800_000_000))=).
+     Then observe whether it returns the row, returns zero rows, or errors.
+     For comparison, run the same statement inside the signed transaction
+     =Database::begin_tenant_tx(org_id)= opens.
+  3. *End to end.* As the tenant's member with its team selected (the
+     fixture's bearer, =X-AH-Tenant=, =X-AH-Team=), call
+     =GET /api/v1/analytics?scope=session&id=<that session>=. Observe whether
+     =counters= holds =deep_research_briefs= with
+     =bucket = "provider=perplexity"= and =value = 1=. An empty =counters=
+     array confirms the issue.
+  4. Also check the server log for an error from =get_session_events= for
+     that session. =get_analytics= discards that error, so add a temporary
+     =tracing::warn!= there, or call the store directly, to see it.
+
+  If step 3 shows the counter, close this issue as not reproduced and record
+  the run.
+
+* Next
+
+  - If confirmed: replay analytics events through a signed read, the way
+    =load_delivery_projection_events= does (=begin_tenant_tx= for the
+    session's organization), or through a store method that does. Stop
+    discarding the error with =unwrap_or_default()=.
+  - Add a hosted PostgreSQL analytics test. M6's pending
+    =test_analytics_global_counts_only_readable_sessions= is the natural
+    home for it.
