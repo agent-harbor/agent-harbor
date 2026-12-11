@@ -150,6 +150,9 @@ const RESUME_OPTION_SOURCE_REMOVED: &str = "The entry no longer lists \"ah-cli \
 /// each entry that cited it. The Copilot CLI 1.0.40 entry's r1 was recorded
 /// from M2 P6 (1c320ce1b7) up to that removal, which made it r2, and the
 /// Cursor CLI 2026.9.28 entry's r2 from M2 P7 up to it, which made it r3.
+/// An entry it bumped that declares no tested range needs no pair: no probe
+/// ever selected one (SS-7), and recovery refuses a launch whose selection
+/// was refused, whatever this table lists (SS-8).
 ///
 /// A pair is listed only when the two revisions agree on every field a
 /// resume reads (the resume argv, identity discovery, state authority,

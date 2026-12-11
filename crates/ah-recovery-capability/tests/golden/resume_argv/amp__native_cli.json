@@ -160,7 +160,7 @@
   },
   "key": "amp/native_cli@undeclared",
   "program": "amp",
-  "revision_id": "amp/native_cli@undeclared#r1+sha256:416e05028a571668937d16e222550404c638935eb0d285e3e679df89a063e003",
+  "revision_id": "amp/native_cli@undeclared#r2+sha256:3218979d36e74c42be6db540c023dd48a7b546f57ff605bce89354fc2f0ce120",
   "version_boundaries": {
     "any": {
       "refused": {

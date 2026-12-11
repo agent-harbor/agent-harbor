@@ -1999,6 +1999,10 @@ fn grok_native_0_2_82() -> RecoveryCapability {
 fn amp_native() -> RecoveryCapability {
     let software = AgentSoftware::Amp;
     let mut entry = base(software, Backend::NativeCli, IdentityKind::ServerThread);
+    // r2 (2026-12-11): the sources no longer cite `ah-cli resume_launch.rs
+    // RESUME_OPTION` (`--resume <id>`), a constant gone since M2 P2 and never
+    // this entry's recipe.
+    entry.revision = 2;
     entry.state_authority = StateAuthority::Remote;
     entry.identity.discovery = DiscoveryMethod::OutputStream {
         field: s("stream-JSON session_id"),
@@ -2053,7 +2057,6 @@ fn amp_native() -> RecoveryCapability {
     entry.probe = version_probe("amp");
     entry.sources = vec![
         s("specs/3rd-Party-Agents/Amp.md § Live-upgrade declaration (`amp threads continue`)"),
-        s("ah-cli resume_launch.rs RESUME_OPTION (`--resume <id>`)"),
         s("ah-agents amp.rs launcher (--dangerously-allow-all)"),
     ];
     entry
