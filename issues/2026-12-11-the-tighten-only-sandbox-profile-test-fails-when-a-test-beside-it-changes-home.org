@@ -1,0 +1,93 @@
+#+TITLE: The tighten-only sandbox profile test fails when a test beside it changes HOME
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor agents @ bb2ee510df, and branch claude/silence-detection-security-keys-4h43yq @ 6055bbdb84; Linux; =cargo test -p ah-config-types --lib=, no Nix shell
+  :area: crates/ah-config-types/src/server.rs (=tests::key_file_path_expands_tilde=), crates/ah-config-types/src/sandbox_profiles/tests.rs (=test_tighten_only_profile_refuses_each_widening_override=)
+  :kind: defect
+  :severity: low
+  :owner: follow-up for the manager
+  :source: package runs for the silence-detection scope work, 2026-12-10 and 2026-12-11
+  :END:
+
+* Observed
+
+  =sandbox_profiles::tests::test_tighten_only_profile_refuses_each_widening_override=
+  fails now and then under =cargo test -p ah-config-types --lib=. It passes
+  when run alone. It fails at =sandbox_profiles/tests.rs= line 597. That
+  assertion compares two resolutions of the same profile, made one after
+  the other, and each resolution adds hidden paths built from =HOME=.
+
+  In every failing run the two sides differ only in those paths. One side
+  has them under =/root=, the other under a temporary directory:
+
+  #+begin_example
+  left:  /root/.local/state/agent-harbor/daemon.sqlite
+  right: /tmp/.tmpKbfzSN/.local/state/agent-harbor/daemon.sqlite
+  #+end_example
+
+  One run differed in the client stores instead: =/root/.config/Slack=
+  against =/tmp/.tmpFCz4c9/.config/Slack=.
+
+  =server::tests::key_file_path_expands_tilde= sets =HOME= to a temporary
+  directory and never restores it. =cargo test= runs a binary's tests as
+  threads of one process, so the change reaches every test running at the
+  same time. When it lands between the two resolutions, they disagree. It
+  also leaves =HOME= naming a deleted directory for the rest of the run.
+
+  Five runs on each tree, 2026-12-11:
+
+  | Tree                                      | Tests | Failed runs | Exit statuses     |
+  |-------------------------------------------+-------+-------------+-------------------|
+  | agents @ bb2ee510df (the crate's sources) |   434 | 2 of 5      | 0, 0, 101, 0, 101 |
+  | branch @ 6055bbdb84                       |   441 | 1 of 5      | 101, 0, 0, 0, 0   |
+
+  Every failure was this test. The flake predates the branch, which adds
+  seven tests and touches neither of these two.
+
+  The project's =just test-*= recipes run tests through =cargo nextest=,
+  which by default runs each test in its own process. The race needs two
+  tests in one process, so it should not show there. That was not checked:
+  =cargo-nextest= is not installed in the container that saw it.
+
+* Expected
+
+  A test's result does not depend on which other tests run beside it. A
+  test that changes =HOME= does not run at the same time as a test that
+  reads it, and it puts =HOME= back when it ends.
+
+* Evidence
+
+  - =crates/ah-config-types/src/server.rs=: lines 535-546,
+    =key_file_path_expands_tilde=. Line 537 calls
+    =std::env::set_var("HOME", home.path())=. It is the only test in the
+    crate that sets =HOME=.
+  - =crates/ah-config-types/src/sandbox_profiles/tests.rs=:
+    - line 510: the test;
+    - lines 589-602: the two resolutions, =applied= (590) and =direct=
+      (592), and the assertion at 597.
+  - =crates/ah-domain-types/src/client_stores.rs=: line 148,
+    =communication_client_stores=, which joins the client stores to =HOME=
+    at lines 158 and 163.
+  - The logs of the ten runs were kept outside the repository, in the
+    session that saw them.
+
+* Suggested direction
+
+  The manager's answer of 2026-12-11: tests that change =HOME= must not run
+  in parallel with tests that read it. There are two ways to get there:
+  - pass the home directory into =ServerEntry::resolve_api_key=, or into
+    the helper it uses, so the test needs no environment change at all;
+  - or take one process-wide lock in every test that changes or reads
+    =HOME=, and restore it with a guard.
+
+  The first removes the race. The second works only if every reader takes
+  part.
+
+* Confirmation
+
+  Not yet confirmed. After the fix, run =cargo test -p ah-config-types
+  --lib= ten times: no run fails. Before it, five runs here failed once or
+  twice.
