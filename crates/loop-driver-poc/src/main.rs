@@ -50,6 +50,7 @@ use ah_config_types::sandbox::{SandboxConfig, SandboxMode};
 use ah_core::task_manager::SessionEvent;
 use ah_domain_types::{AcpLaunchCommand, AgentActivitySource, SessionState};
 use ah_fs_snapshots_traits::SnapshotProviderKind;
+use ah_logging::{CliLogLevel, CliLoggingArgs};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use clap::{Parser, ValueEnum};
@@ -265,6 +266,10 @@ struct Args {
     /// Default is 500ms to balance granularity with overhead.
     #[arg(long, default_value = "500")]
     snapshot_min_interval_ms: u64,
+
+    /// `--log-level`, `--log-format`, `--log-dir` and `--log-file`.
+    #[command(flatten)]
+    logging: CliLoggingArgs,
 }
 
 impl Args {
@@ -327,15 +332,15 @@ impl Args {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Initialize tracing
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::from_default_env()
-                .add_directive(tracing::Level::INFO.into()),
-        )
-        .init();
-
     let args = Args::parse();
+    // Through ah_logging, so that every record passes its credential-scrubbing
+    // writer (specs/Logging-Guidelines.md § "Implementation Requirements").
+    // Records go to stderr; stdout carries the run summary.
+    let _logging_guard = args.logging.clone().init_with_default_level(
+        "loop-driver-poc",
+        false,
+        CliLogLevel::Info,
+    )?;
 
     // Resolve agent configurations
     let implementation_agent = args.resolve_implementation_agent();
@@ -444,6 +449,8 @@ async fn run_from_task_prompt(args: &Args, task: &str, agent: &AgentConfig) -> R
         _ => 1,
     };
 
+    // `exit` skips the logging guard's drop, which would flush a file log.
+    ah_logging::flush_before_exit();
     std::process::exit(exit_code);
 }
 
@@ -572,6 +579,8 @@ async fn run_full_loop(
         loop_driver::LoopResult::Error(_) => 1,
     };
 
+    // `exit` skips the logging guard's drop, which would flush a file log.
+    ah_logging::flush_before_exit();
     std::process::exit(exit_code);
 }
 
@@ -662,6 +671,8 @@ async fn run_from_status_file(
         _ => 1,
     };
 
+    // `exit` skips the logging guard's drop, which would flush a file log.
+    ah_logging::flush_before_exit();
     std::process::exit(exit_code);
 }
 

@@ -1,6 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use ah_logging::{CliLogLevel, CliLoggingArgs};
 use anyhow::{Context, Result, bail};
 use blake3::Hasher;
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -37,11 +38,15 @@ const DEFAULT_KILL_SIGNAL: i32 = libc::SIGKILL;
 const DEFAULT_KILL_SIGNAL: i32 = 9;
 
 fn main() -> Result<()> {
-    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(env_filter).with_target(false).init();
-
     let cli = Cli::parse();
+    // Through ah_logging, so that every record passes its credential-scrubbing
+    // writer (specs/Logging-Guidelines.md § "Implementation Requirements").
+    // Records go to stderr; stdout carries only the JSON report.
+    let _logging_guard = cli.logging.init_with_default_level(
+        "agentharborfs-fuse-stress",
+        false,
+        CliLogLevel::Info,
+    )?;
     match cli.command {
         Command::Run(args) => {
             let report = run_workload(args)?;
@@ -52,6 +57,7 @@ fn main() -> Result<()> {
             require_passed(&report.report.status, &report.report.phase)?;
         }
         Command::Fingerprint(args) => {
+            tracing::debug!(path = %args.path.display(), "fingerprinting tree");
             let fp = compute_tree_fingerprint(&args.path)?;
             write_json_to_stdout(&fp)?;
         }
@@ -92,6 +98,10 @@ fn write_json_to_stdout<T: serde::Serialize>(value: &T) -> Result<()> {
 #[derive(Parser)]
 #[command(author, version, about = "AgentHarborFS FUSE stress workload runner")]
 struct Cli {
+    /// `--log-level`, `--log-format`, `--log-dir` and `--log-file`.
+    #[command(flatten)]
+    logging: CliLoggingArgs,
+
     #[command(subcommand)]
     command: Command,
 }

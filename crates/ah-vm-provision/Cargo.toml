@@ -21,6 +21,7 @@ path = "src/bin/main.rs"
 [dependencies]
 # Workspace dependencies
 ah-domain-types = { workspace = true }
+ah-logging = { workspace = true }
 ah-process-output = { workspace = true }
 ah-remote-exec = { workspace = true }
 anyhow = { workspace = true }
@@ -33,10 +34,10 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full", "process", "fs", "io-util"] }
 toml = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true, features = ["env-filter"] }
 uuid = { workspace = true }
 
 [dev-dependencies]
+ah-logging = { workspace = true, features = ["test-utils"] }
 rstest = { workspace = true }
 tempfile = { workspace = true }
 tokio-test = "0.4"

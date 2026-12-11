@@ -19,6 +19,7 @@ name = "ah-cred-test-server"
 path = "src/bin/ah-cred-test-server.rs"
 
 [dependencies]
+ah-logging = { workspace = true }
 anyhow = { workspace = true }
 axum = { version = "0.7", features = ["tokio", "macros"] }
 chrono = { workspace = true }
@@ -50,11 +51,11 @@ sha2 = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 toml = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
 # Loopback redirect-URI validation (RFC 8252) in the vendor OAuth fixtures.
 url = { workspace = true }
 
 [dev-dependencies]
+ah-logging = { workspace = true, features = ["test-utils"] }
 reqwest = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full"] }

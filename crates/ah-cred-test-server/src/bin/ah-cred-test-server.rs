@@ -15,6 +15,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use ah_cred_test_server::{AppState, ServerConfig, serve};
+use ah_logging::{CliLogLevel, CliLoggingArgs};
 use clap::Parser;
 
 #[derive(Debug, Parser)]
@@ -67,6 +68,10 @@ struct Cli {
     /// (`*-consumer-lineage`), the `push --include-rotating` opt-in.
     #[arg(long)]
     include_rotating: bool,
+
+    /// `--log-level`, `--log-format`, `--log-dir` and `--log-file`.
+    #[command(flatten)]
+    logging: CliLoggingArgs,
 }
 
 /// The reference names `--print-secret-refs` prints, in registry order.
@@ -82,14 +87,18 @@ fn secret_refs_for(tier: &str, include_rotating: bool) -> Vec<String> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
-
     let cli = Cli::parse();
+    // Through ah_logging, so that every record passes its credential-scrubbing
+    // writer (specs/Logging-Guidelines.md § "Implementation Requirements"):
+    // this server is sent credentials, and a rejected request's body is logged
+    // (axum's `axum::rejection` TRACE event). Records go to stderr; stdout
+    // keeps only its contract lines (the listening address and the
+    // `--print-secret-refs` names).
+    let _logging_guard = cli.logging.clone().init_with_default_level(
+        "ah-cred-test-server",
+        false,
+        CliLogLevel::Info,
+    )?;
     if let Some(tier) = cli.print_secret_refs.as_deref() {
         for name in secret_refs_for(tier, cli.include_rotating) {
             println!("{name}");

@@ -30,10 +30,10 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use ah_domain_types::OperatingSystem;
+use ah_logging::{CliLogLevel, CliLoggingArgs};
 use ah_remote_build::{RemoteBuild, RemoteBuildConfig, RemoteBuildError};
 use ah_remote_exec::{MockRemoteExecutor, RemoteHost, ScriptedResponse};
 use clap::{Parser, Subcommand};
-use tracing_subscriber::EnvFilter;
 
 /// CLI for remote build execution on VM fleets.
 #[derive(Parser, Debug)]
@@ -82,6 +82,12 @@ struct Args {
     /// Use mock executor for testing (does not actually connect).
     #[arg(long, global = true, hide = true)]
     mock: bool,
+
+    /// The standard `--log-level`, `--log-format`, `--log-dir` and
+    /// `--log-file` flags (specs/Logging-Guidelines.md § Required CLI
+    /// Parameters). Unlike the flags above they precede the subcommand.
+    #[command(flatten)]
+    logging: CliLoggingArgs,
 }
 
 /// CLI subcommands.
@@ -199,17 +205,27 @@ fn get_workspace_path(args: &Args) -> Result<String, RemoteBuildError> {
 async fn main() -> ExitCode {
     let args = Args::parse();
 
-    // Initialize logging
-    let filter = if args.verbose {
-        EnvFilter::from_default_env()
-            .add_directive("ah_remote_build=debug".parse().unwrap())
-            .add_directive("ah_remote_exec=debug".parse().unwrap())
-            .add_directive("ah_mutagen_sync=debug".parse().unwrap())
+    // Logging goes through ah_logging, whose writer scrubs credentials from
+    // every record (FOBS-AREQ4), to stderr unless `--log-file`/`--log-dir`
+    // name a file, so stdout carries only the results (`--json`). `--verbose`
+    // lowers the default level to DEBUG; `--log-level` and `RUST_LOG` win.
+    let default_level = if args.verbose {
+        CliLogLevel::Debug
     } else {
-        EnvFilter::from_default_env().add_directive("ah_remote_build=info".parse().unwrap())
+        CliLogLevel::Info
     };
-
-    tracing_subscriber::fmt().with_env_filter(filter).with_target(false).init();
+    let _logging_guard =
+        match args
+            .logging
+            .clone()
+            .init_with_default_level("ah-remote-build", false, default_level)
+        {
+            Ok(guard) => guard,
+            Err(error) => {
+                eprintln!("Error: cannot initialise logging: {error:#}");
+                return ExitCode::FAILURE;
+            }
+        };
 
     let result = run_command(&args).await;
 

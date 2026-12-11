@@ -31,13 +31,14 @@ agentharborfs-core = { workspace = true }
 # already excludes this package from macOS workspace builds.
 agentharborfs-fuse-host = { workspace = true }
 
+ah-logging = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+ah-logging = { workspace = true, features = ["test-utils"] }
 tempfile = { workspace = true }
 
 # --- Platform-specific dependencies -----------------------------------------

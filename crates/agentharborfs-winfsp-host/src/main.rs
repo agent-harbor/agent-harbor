@@ -6,6 +6,7 @@
 //! This adapter exposes AgentHarborFS branches under `\\branches\\<branch-id>` and a minimal
 //! control namespace under `\\.agentharborfs`.
 
+use ah_logging::{CliLogLevel, CliLoggingArgs};
 use anyhow::Result;
 use clap::Parser;
 use std::path::PathBuf;
@@ -150,6 +151,9 @@ struct Args {
     /// already owned the mount point (`agentharborfs_proto::host_identity`).
     #[arg(long = "instance-nonce", value_parser = parse_instance_nonce)]
     instance_nonce: Option<String>,
+    /// `--log-level`, `--log-format`, `--log-dir` and `--log-file`.
+    #[command(flatten)]
+    logging: CliLoggingArgs,
 }
 
 /// `clap` parser for `--instance-nonce`: the protocol crate's rule, so the
@@ -6080,6 +6084,18 @@ fn config_banner(config: &agentharborfs_core::FsConfig) -> String {
 }
 
 fn main() -> Result<()> {
+    let args = Args::parse();
+    // Through ah_logging, so that every record passes its credential-scrubbing
+    // writer; AgentHarborFS daemons default to `warn`
+    // (specs/Logging-Guidelines.md § "Implementation Requirements"). Set up
+    // before the platform check, so the host logs alike everywhere.
+    let _logging_guard = args.logging.clone().init_with_default_level(
+        "agentharborfs-winfsp-host",
+        false,
+        CliLogLevel::Warn,
+    )?;
+    tracing::info!(mount_point = %args.mount_point, "AgentHarborFS WinFsp host starting");
+
     #[cfg(not(target_os = "windows"))]
     {
         anyhow::bail!("agentharborfs-winfsp-host is Windows-only");
@@ -6087,9 +6103,6 @@ fn main() -> Result<()> {
 
     #[cfg(target_os = "windows")]
     {
-        tracing_subscriber::fmt::init();
-        let args = Args::parse();
-
         // This process is normally spawned detached with stderr redirected
         // into `target/<profile>/agentharborfs-winfsp-host-<mount-hash>.log` (see
         // `ah_fs_snapshots::winfsp_host::host_log_path`).  That log is

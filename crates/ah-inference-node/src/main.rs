@@ -32,6 +32,7 @@ use ah_inference_node::gpu::GpuTool;
 use ah_inference_node::models::{ModelManager, ModelState};
 use ah_inference_node::server::{AppState, router};
 use ah_inference_node::supervisor::{self, Supervisor, engine_name};
+use ah_logging::{CliLogLevel, CliLoggingArgs};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
@@ -48,6 +49,11 @@ struct Cli {
     /// The node's configuration file.
     #[arg(long, global = true, env = "AH_INFERENCE_NODE_CONFIG", default_value = DEFAULT_CONFIG)]
     config: PathBuf,
+    /// The standard `--log-level`, `--log-format`, `--log-dir` and
+    /// `--log-file` flags (specs/Logging-Guidelines.md § Required CLI
+    /// Parameters). Unlike `--config` they precede the subcommand.
+    #[command(flatten)]
+    logging: CliLoggingArgs,
     #[command(subcommand)]
     command: Command,
 }
@@ -106,11 +112,25 @@ enum CatalogCommand {
 }
 
 fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .with_writer(std::io::stderr)
-        .init();
     let cli = Cli::parse();
+    // Logging goes through ah_logging, whose writer scrubs credentials from
+    // every record (FOBS-AREQ4): an upstream's error echoing a token cannot
+    // reach the journal through the log. Default INFO on stderr, as for the
+    // other servers (specs/Logging-Guidelines.md § Default Values by Binary
+    // Type); `--log-file`/`--log-dir` write a file instead.
+    let _logging_guard = match cli.logging.clone().init_with_default_level(
+        "ah-inference-node",
+        false,
+        CliLogLevel::Info,
+    ) {
+        Ok(guard) => guard,
+        Err(e) => {
+            note(format_args!(
+                "ah-inference-node: cannot initialise logging: {e:#}"
+            ));
+            return ExitCode::FAILURE;
+        }
+    };
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(r) => r,
         Err(e) => {
@@ -356,6 +376,9 @@ async fn run_engine(config: &std::path::Path, name: &str) -> Result<()> {
         lease.keep_across_exec().context("keeping the model leases across exec")?;
     }
     tracing::info!(engine = %name, settings = %prepared.settings_digest, "exec-ing the engine");
+    // exec replaces the process and runs no destructors: write the records
+    // still queued for a log file first.
+    ah_logging::flush_before_exit();
     // exec only returns on failure.
     let err = std::process::Command::new(&prepared.launch.program)
         .args(&prepared.launch.args)
@@ -484,6 +507,8 @@ fn say(line: impl Display) {
     let mut out = std::io::stdout().lock();
     if let Err(e) = writeln!(out, "{line}") {
         if e.kind() == std::io::ErrorKind::BrokenPipe {
+            // `process::exit` runs no destructors: write the queued records.
+            ah_logging::flush_before_exit();
             std::process::exit(0);
         }
     }

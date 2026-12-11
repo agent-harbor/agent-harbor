@@ -10,6 +10,7 @@ description = "Browser automation worker binary for Agent Harbor cloud agents"
 
 [dependencies]
 agent-browser-profiles = { path = "../../crates/agent-browser-profiles" }
+ah-logging = { workspace = true }
 chrono = { workspace = true }
 cloud-automation-core = { path = "../../crates/cloud-automation-core" }
 cloud-providers = { path = "../../crates/cloud-providers" }
@@ -17,4 +18,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+ah-logging = { workspace = true, features = ["test-utils"] }

@@ -39,6 +39,7 @@
 //!   to the regular stdout forwarding). Useful for shell pipelines
 //!   that want machine-readable progress.
 
+use ah_logging::{CliLogLevel, CliLoggingArgs};
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 use std::path::PathBuf;
@@ -97,6 +98,12 @@ struct Cli {
     #[arg(long)]
     json_events: bool,
 
+    /// The standard `--log-level`, `--log-format`, `--log-dir` and
+    /// `--log-file` flags (specs/Logging-Guidelines.md § Required CLI
+    /// Parameters). They precede the `--` that starts the command.
+    #[command(flatten)]
+    logging: CliLoggingArgs,
+
     /// The command + args to execute on the remote host. Everything
     /// after `--` is treated as the command.
     #[arg(last = true, required = true)]
@@ -137,17 +144,17 @@ fn parse_host(s: &str) -> Result<(String, String, u16)> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Lightweight logging: respect RUST_LOG, default INFO. The CLI
-    // itself doesn't log noisily; the library does, mostly at debug.
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
-        )
-        .with_writer(std::io::stderr)
-        .init();
-
     let cli = Cli::parse();
+
+    // Logging goes through ah_logging, whose writer scrubs credentials from
+    // every record (FOBS-AREQ4): an ssh error echoing a token cannot reach
+    // the log. Default WARN on stderr (`RUST_LOG` and `--log-level` raise
+    // it): the CLI itself doesn't log noisily; the library does, mostly at
+    // debug.
+    let _logging_guard =
+        cli.logging
+            .clone()
+            .init_with_default_level("ah-remote-exec", false, CliLogLevel::Warn)?;
 
     // Validate auth combinations: at most one of identity/password/agent.
     let auth_count = [
@@ -234,6 +241,9 @@ async fn main() -> Result<()> {
     // returns.
     let _ = event_task.await;
 
+    // `process::exit` runs no destructors, so the logging guard would never
+    // write the records still queued for a log file.
+    ah_logging::flush_before_exit();
     match result {
         Ok(output) => std::process::exit(output.exit_code),
         Err(e) => {

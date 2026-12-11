@@ -16,6 +16,7 @@ name = "amp-poc-backend"
 path = "src/main.rs"
 
 [dependencies]
+ah-logging = { workspace = true }
 # For the `${match:…}` substituter, which lives beside the matcher that
 # produces the captures. `ah-scenario-format` is a leaf model crate and does
 # not depend on this one, so there is no cycle; `llm-api-proxy` (which depends
@@ -30,3 +31,6 @@ tokio = { version = "1.47", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+ah-logging = { workspace = true, features = ["test-utils"] }

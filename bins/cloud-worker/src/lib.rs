@@ -3,6 +3,7 @@
 
 // Library entry points for cloud-worker to keep the binary thin.
 
+use ah_logging::{CliLogLevel, CliLoggingArgs};
 use cloud_automation_core::{
     AutomationEvent, BackendKind, DriverEvent, LaunchRequest, LoginSelector, PlaywrightConfig,
     SessionOutcome, launch_playwright, load_named_profile,
@@ -56,10 +57,32 @@ enum EventPayload {
     Provider(ProviderEvent),
 }
 
+/// Runs the worker with the process's command line.
+///
+/// Logging is set up first, through `ah_logging`, so that every record passes
+/// its credential-scrubbing writer (specs/Logging-Guidelines.md §
+/// "Implementation Requirements"). The worker's own flags are read by hand, so
+/// the `--log-*` flags are split off before [`parse_args`] sees the rest.
+// Allow eprintln! for the one error that has no logger to go to.
+#[allow(clippy::disallowed_methods)]
 pub fn run_cli() {
-    let cfg = parse_args(env::args());
+    let (logging, args) = match CliLoggingArgs::split_from(env::args()) {
+        Ok(split) => split,
+        Err(err) => err.exit(),
+    };
+    let _logging_guard =
+        match logging.init_with_default_level("cloud-worker", false, CliLogLevel::Info) {
+            Ok(guard) => guard,
+            Err(err) => {
+                eprintln!("cloud-worker: cannot initialise logging: {err:#}");
+                std::process::exit(1);
+            }
+        };
+    let cfg = parse_args(args);
     if let Err(err) = run_and_stream(cfg, io::stdout()) {
         error!("worker failed: {err}");
+        // `exit` skips the guard's drop, which would flush a file log.
+        ah_logging::flush_before_exit();
         std::process::exit(1);
     }
 }

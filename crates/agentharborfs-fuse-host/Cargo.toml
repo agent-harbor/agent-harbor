@@ -30,6 +30,7 @@ fuse = ["dep:fuser"]
 [dependencies]
 agentharborfs-core = { workspace = true }
 agentharborfs-proto = { workspace = true }
+ah-logging = { workspace = true }
 ahash = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
@@ -41,10 +42,10 @@ libc = "0.2"
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 ah-fs-snapshots-daemon = { workspace = true }
+ah-logging = { workspace = true, features = ["test-utils"] }
 ah-process-output = { workspace = true }
 ah-test-paths = { workspace = true }
 ci-skip-tracker = { workspace = true }

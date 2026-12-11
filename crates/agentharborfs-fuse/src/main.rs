@@ -30,6 +30,7 @@
 use agentharborfs_core::FsConfig;
 #[cfg(any(target_os = "linux", all(target_os = "macos", feature = "fuse")))]
 use agentharborfs_fuse_host::AgentHarborFsFuse;
+use ah_logging::{CliLogLevel, CliLoggingArgs};
 use anyhow::Result;
 #[cfg(any(target_os = "linux", all(target_os = "macos", feature = "fuse")))]
 use anyhow::anyhow;
@@ -108,6 +109,9 @@ struct Args {
     /// Overlay lower-root override (default: workspace root).
     #[arg(long)]
     overlay_lower_root: Option<PathBuf>,
+    /// `--log-level`, `--log-format`, `--log-dir` and `--log-file`.
+    #[command(flatten)]
+    logging: CliLoggingArgs,
 }
 
 /// Parse materialization mode from CLI string
@@ -210,9 +214,15 @@ fn load_config(args: &Args) -> Result<FsConfig> {
 }
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt::init();
-
     let args = Args::parse();
+    // Through ah_logging, so that every record passes its credential-scrubbing
+    // writer; AgentHarborFS daemons default to `warn`
+    // (specs/Logging-Guidelines.md § "Implementation Requirements").
+    let _logging_guard = args.logging.clone().init_with_default_level(
+        "agentharborfs-fuse",
+        false,
+        CliLogLevel::Warn,
+    )?;
 
     info!("Starting AgentHarborFS FUSE");
     info!("Mount point: {}", args.mount_point.display());

@@ -35,6 +35,7 @@ use ah_harness_vm::test_isolation::{
     HostFsExposure, ResourceCaps, TestIsolationConfig, TestIsolationPlan,
     run_test_isolation_until_cancelled,
 };
+use ah_logging::{CliLogLevel, CliLoggingArgs};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -73,6 +74,10 @@ OPTIONS:
                          exported as AH_TEST_IN_VM_SAFETY_NONCE
     --allow-mock-smoke   Permit --backend mock as a harness smoke test only
     --dry-run            Validate the plan + print it; do not invoke backend
+    --log-level <LEVEL>  Log verbosity: error, warn, info, debug or trace (default: info)
+    --log-format <FMT>   Log format: plaintext or json (default: plaintext)
+    --log-dir <PATH>     Directory for the log file
+    --log-file <PATH>    Log into this file instead of stderr
     --help               Print this help
 
 ARGS:
@@ -90,15 +95,25 @@ SAFETY:
 ";
 
 fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_writer(std::io::stderr)
-        .init();
+    // Through ah_logging, so that every record passes its credential-scrubbing
+    // writer (specs/Logging-Guidelines.md § "Implementation Requirements").
+    // The command line is read by hand, so the `--log-*` flags are split off
+    // first, from before or after `test-in-vm`: the Just recipes append the
+    // caller's arguments after it.
+    let (logging, argv) = match CliLoggingArgs::split_from(std::env::args()) {
+        Ok(split) => split,
+        Err(err) => err.exit(),
+    };
+    let _logging_guard =
+        match logging.init_with_default_level("ah-harness-vm-test", false, CliLogLevel::Info) {
+            Ok(guard) => guard,
+            Err(err) => {
+                eprintln!("cannot initialise logging: {err:#}");
+                return ExitCode::FAILURE;
+            }
+        };
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = argv.into_iter().skip(1).collect();
 
     let harness_args_end = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
     if args.is_empty() || args[..harness_args_end].iter().any(|arg| arg == "--help" || arg == "-h")
@@ -121,6 +136,14 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    tracing::debug!(
+        workspace = %parsed.workspace.display(),
+        junit = ?parsed.junit_output,
+        crate_selector = ?parsed.crate_selector,
+        backend = ?parsed.backend,
+        nextest_args = ?parsed.nextest_args,
+        "test-in-vm arguments"
+    );
 
     // Build the config from parsed args.
     let mut config = TestIsolationConfig::new(parsed.workspace);

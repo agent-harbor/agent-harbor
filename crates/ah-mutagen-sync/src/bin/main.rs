@@ -31,12 +31,12 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use ah_domain_types::OperatingSystem;
+use ah_logging::{CliLogLevel, CliLoggingArgs};
 use ah_mutagen_sync::{
     FleetSyncConfig, MutagenConfig, MutagenProject, MutagenSyncError, SyncEntry, SyncState,
     generate_yaml_string,
 };
 use clap::{Parser, Subcommand};
-use tracing_subscriber::EnvFilter;
 
 /// CLI for Mutagen-based file synchronization to VM fleets.
 #[derive(Parser, Debug)]
@@ -69,6 +69,12 @@ struct Args {
     /// Verbose output.
     #[arg(short, long, global = true)]
     verbose: bool,
+
+    /// The standard `--log-level`, `--log-format`, `--log-dir` and
+    /// `--log-file` flags (specs/Logging-Guidelines.md § Required CLI
+    /// Parameters). Unlike the flags above they precede the subcommand.
+    #[command(flatten)]
+    logging: CliLoggingArgs,
 }
 
 /// CLI subcommands.
@@ -241,14 +247,27 @@ fn print_status_text(statuses: &[ah_mutagen_sync::SyncStatus]) {
 async fn main() -> ExitCode {
     let args = Args::parse();
 
-    // Initialize logging
-    let filter = if args.verbose {
-        EnvFilter::from_default_env().add_directive("ah_mutagen_sync=debug".parse().unwrap())
+    // Logging goes through ah_logging, whose writer scrubs credentials from
+    // every record (FOBS-AREQ4), to stderr unless `--log-file`/`--log-dir`
+    // name a file, so stdout carries only the results (`--json`). `--verbose`
+    // lowers the default level to DEBUG; `--log-level` and `RUST_LOG` win.
+    let default_level = if args.verbose {
+        CliLogLevel::Debug
     } else {
-        EnvFilter::from_default_env().add_directive("ah_mutagen_sync=info".parse().unwrap())
+        CliLogLevel::Info
     };
-
-    tracing_subscriber::fmt().with_env_filter(filter).with_target(false).init();
+    let _logging_guard =
+        match args
+            .logging
+            .clone()
+            .init_with_default_level("ah-mutagen-sync", false, default_level)
+        {
+            Ok(guard) => guard,
+            Err(error) => {
+                eprintln!("Error: cannot initialise logging: {error:#}");
+                return ExitCode::FAILURE;
+            }
+        };
 
     let result = run_command(&args).await;
 

@@ -24,6 +24,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use ah_logging::{CliLogLevel, CliLoggingArgs};
 use amp_poc_backend::amp_proto::{AmpProtoConfig, AmpScenarioTool, AmpState, amp_routes};
 use axum::response::IntoResponse;
 use clap::Parser;
@@ -44,6 +45,9 @@ struct Args {
     /// single Bash-`touch <marker>` fallback (primarily for protocol recon).
     #[arg(long, env = "AMP_POC_SCENARIO_TOOLS")]
     scenario_tools: Option<String>,
+    /// `--log-level`, `--log-format`, `--log-dir` and `--log-file`.
+    #[command(flatten)]
+    logging: CliLoggingArgs,
 }
 
 async fn fallback(method: axum::http::Method, uri: axum::http::Uri) -> impl IntoResponse {
@@ -53,15 +57,24 @@ async fn fallback(method: axum::http::Method, uri: axum::http::Uri) -> impl Into
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,amp_proto=debug".into()),
-        )
-        .with_writer(std::io::stderr)
-        .init();
-
     let args = Args::parse();
+    // Through ah_logging, so that every record, the wire frames included,
+    // passes its credential-scrubbing writer (specs/Logging-Guidelines.md §
+    // "Implementation Requirements").
+    let _logging_guard = match args.logging.clone().init_with_default_level(
+        "amp-poc-backend",
+        false,
+        CliLogLevel::Info,
+    ) {
+        Ok(guard) => guard,
+        Err(err) => {
+            #[allow(clippy::disallowed_methods)]
+            {
+                eprintln!("amp-poc-backend: cannot initialise logging: {err:#}");
+            }
+            std::process::exit(1);
+        }
+    };
     let addr: SocketAddr = args.addr.parse().expect("valid addr");
 
     let scenario_tools: Vec<AmpScenarioTool> = args

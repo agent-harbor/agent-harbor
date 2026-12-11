@@ -1,6 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use ah_logging::{CliLogLevel, CliLoggingArgs};
 use ah_recorder::AhrEvent;
 use ah_recorder::reader::AhrReader;
 use serde::{Deserialize, Serialize};
@@ -41,10 +42,23 @@ enum EventJson {
 }
 
 fn main() -> std::io::Result<()> {
-    tracing_subscriber::fmt::init();
-    let args: Vec<String> = env::args().collect();
+    // Through ah_logging, so that every record, with the terminal output a
+    // recording holds, passes its credential-scrubbing writer
+    // (specs/Logging-Guidelines.md § "Implementation Requirements"). The one
+    // argument is read by hand, so the `--log-*` flags are split off first.
+    // The events are INFO records, so INFO is the default.
+    let (logging, args) = match CliLoggingArgs::split_from(env::args()) {
+        Ok(split) => split,
+        Err(err) => err.exit(),
+    };
+    let _logging_guard = logging
+        .init_with_default_level("inspect_ahr", false, CliLogLevel::Info)
+        .map_err(std::io::Error::other)?;
     if args.len() != 2 {
-        error!(usage = %format!("{} <ahr_file>", args[0]), "invalid arguments");
+        let program = args.first().map_or("inspect_ahr", String::as_str);
+        error!(usage = %format!("{program} [--log-*] <ahr_file>"), "invalid arguments");
+        // `exit` skips the guard's drop, which would flush a file log.
+        ah_logging::flush_before_exit();
         std::process::exit(1);
     }
 

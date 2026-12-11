@@ -678,13 +678,13 @@ version = "0.6.19"
 dependencies = [
  "agentharborfs-core",
  "agentharborfs-fuse-host",
+ "ah-logging",
  "anyhow",
  "clap",
  "fuser",
  "serde_json",
  "tempfile",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -694,6 +694,7 @@ dependencies = [
  "agentharborfs-core",
  "agentharborfs-proto",
  "ah-fs-snapshots-daemon",
+ "ah-logging",
  "ah-process-output",
  "ah-test-paths",
  "ahash",
@@ -710,13 +711,13 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
 name = "agentharborfs-fuse-stress"
 version = "0.6.19"
 dependencies = [
+ "ah-logging",
  "anyhow",
  "blake3",
  "chrono",
@@ -727,7 +728,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tracing",
- "tracing-subscriber",
  "walkdir",
 ]
 
@@ -805,6 +805,7 @@ version = "0.6.19"
 dependencies = [
  "agentharborfs-core",
  "agentharborfs-proto",
+ "ah-logging",
  "ah-process-output",
  "ah-win-short-names",
  "anyhow",
@@ -814,7 +815,6 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tracing",
- "tracing-subscriber",
  "windows-sys 0.59.0",
  "winfsp",
  "winfsp-sys 0.12.1+winfsp-2.1",
@@ -2205,6 +2205,7 @@ dependencies = [
 name = "ah-cred-test-server"
 version = "0.6.19"
 dependencies = [
+ "ah-logging",
  "anyhow",
  "axum 0.7.9",
  "chrono",
@@ -2225,7 +2226,6 @@ dependencies = [
  "tokio",
  "toml 0.8.2",
  "tracing",
- "tracing-subscriber",
  "url",
 ]
 
@@ -2654,6 +2654,7 @@ version = "0.6.19"
 dependencies = [
  "ah-domain-types",
  "ah-followerd",
+ "ah-logging",
  "ah-mutagen-sync",
  "ah-remote-build",
  "ah-remote-exec",
@@ -2670,7 +2671,6 @@ dependencies = [
  "tokio-test",
  "toml 0.8.2",
  "tracing",
- "tracing-subscriber",
  "uuid",
 ]
 
@@ -2954,6 +2954,7 @@ version = "0.1.0"
 dependencies = [
  "ah-domain-types",
  "ah-followerd",
+ "ah-logging",
  "ah-process-output",
  "ah-recorder",
  "ah-remote-exec",
@@ -3110,6 +3111,7 @@ dependencies = [
 name = "ah-inference-node"
 version = "0.6.19"
 dependencies = [
+ "ah-logging",
  "ah-voice",
  "anyhow",
  "axum 0.8.9",
@@ -3129,7 +3131,6 @@ dependencies = [
  "tokio",
  "toml 0.8.2",
  "tracing",
- "tracing-subscriber",
  "url",
 ]
 
@@ -3634,6 +3635,7 @@ name = "ah-mutagen-sync"
 version = "0.6.19"
 dependencies = [
  "ah-domain-types",
+ "ah-logging",
  "ah-proc-contain",
  "ah-process-output",
  "anyhow",
@@ -3649,7 +3651,6 @@ dependencies = [
  "tokio-test",
  "toml 0.8.2",
  "tracing",
- "tracing-subscriber",
  "uuid",
  "which 7.0.3",
 ]
@@ -4127,6 +4128,7 @@ dependencies = [
  "ah-hang-diag",
  "ah-identifiers",
  "ah-ipc",
+ "ah-logging",
  "ah-otel",
  "ah-passthrough-protocol",
  "ah-proc-contain",
@@ -4155,7 +4157,6 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "tui-textarea",
  "vt100",
  "winapi",
@@ -4176,6 +4177,7 @@ name = "ah-remote-build"
 version = "0.6.19"
 dependencies = [
  "ah-domain-types",
+ "ah-logging",
  "ah-mutagen-sync",
  "ah-remote-exec",
  "anyhow",
@@ -4191,7 +4193,6 @@ dependencies = [
  "tokio-test",
  "toml 0.8.2",
  "tracing",
- "tracing-subscriber",
  "uuid",
 ]
 
@@ -4200,6 +4201,7 @@ name = "ah-remote-exec"
 version = "0.6.19"
 dependencies = [
  "ah-domain-types",
+ "ah-logging",
  "ah-proc-contain",
  "ah-process-output",
  "anyhow",
@@ -5710,6 +5712,7 @@ name = "ah-vm-provision"
 version = "0.6.19"
 dependencies = [
  "ah-domain-types",
+ "ah-logging",
  "ah-process-output",
  "ah-remote-exec",
  "anyhow",
@@ -5725,7 +5728,6 @@ dependencies = [
  "tokio-test",
  "toml 0.8.2",
  "tracing",
- "tracing-subscriber",
  "uuid",
 ]
 
@@ -6021,6 +6023,7 @@ checksum = "e9d4ee0d472d1cd2e28c97dfa124b3d8d992e10eb0a035f33f5d12e3a177ba3b"
 name = "amp-poc-backend"
 version = "0.1.0"
 dependencies = [
+ "ah-logging",
  "ah-scenario-format",
  "axum 0.8.9",
  "clap",
@@ -8338,6 +8341,7 @@ name = "cloud-worker"
 version = "0.1.0"
 dependencies = [
  "agent-browser-profiles",
+ "ah-logging",
  "chrono",
  "cloud-automation-core",
  "cloud-providers",
@@ -8345,7 +8349,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -13962,6 +13965,7 @@ dependencies = [
  "ah-fs-snapshots",
  "ah-fs-snapshots-traits",
  "ah-lib-loader",
+ "ah-logging",
  "ah-otel",
  "ah-process-output",
  "ah-rest-api-contract",
@@ -13973,7 +13977,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "uuid",
 ]
 

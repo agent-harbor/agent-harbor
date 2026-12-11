@@ -12,6 +12,7 @@ publish = false
 
 # Fleet domain types
 ah-followerd.workspace = true
+ah-logging = { workspace = true }
 ah-process-output = { workspace = true }
 ah-source-snapshot.workspace = true
 # Error handling
@@ -42,7 +43,6 @@ tokio = { workspace = true, features = [
 
 # Logging and tracing
 tracing.workspace = true
-tracing-subscriber.workspace = true
 # Per-run safety nonce (`--safety-nonce`, safety-prompt test layer 1).
 uuid.workspace = true
 
@@ -54,6 +54,7 @@ path = "src/bin/ah-harness-vm-test.rs"
 
 [dev-dependencies]
 ah-domain-types.workspace = true
+ah-logging = { workspace = true, features = ["test-utils"] }
 # M13 (SSH-Remote-Sessions Test B): drive a real in-place `ah ssh` remote
 # session against a genuine Ubuntu guest VM.
 ah-recorder.workspace = true

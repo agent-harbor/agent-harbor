@@ -45,6 +45,7 @@ ah-core = { workspace = true }
 ah-credentials = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-ipc = { workspace = true }
+ah-logging = { workspace = true }
 ah-otel = { workspace = true }
 ah-passthrough-protocol = { workspace = true }
 ah-proc-contain = { workspace = true }
@@ -85,7 +86,6 @@ sysinfo = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = "0.3"
 tui-textarea = { workspace = true }
 vt100 = { workspace = true }
 
@@ -106,6 +106,7 @@ ah-config-types = { workspace = true }
 # stage on this crate's vt100 model against a full-size fixture registry
 # (specs/Clickable-Identifiers.md § "Measurements").
 ah-identifiers = { workspace = true, features = ["fixtures"] }
+ah-logging = { workspace = true, features = ["test-utils"] }
 ah-otel = { workspace = true, features = ["test-support"] }
 ah-passthrough-protocol = { workspace = true }
 ah-safety-harness = { workspace = true }

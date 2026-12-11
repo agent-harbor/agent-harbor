@@ -553,6 +553,72 @@ impl CliLoggingArgs {
             && self.log_file.is_none()
     }
 
+    /// Takes the logging flags out of a command line for a binary that parses
+    /// the rest of it by hand.
+    ///
+    /// Every binary takes `--log-level`, `--log-format`, `--log-dir` and
+    /// `--log-file` (specs/Logging-Guidelines.md § "Implementation
+    /// Requirements"). A binary whose own parser is not clap cannot flatten
+    /// this struct, so it calls this first and hands the rest to its parser.
+    /// The flags are taken from anywhere before a `--` terminator, in either
+    /// the `--flag value` or the `--flag=value` spelling. Clap parses them, so
+    /// they are validated, and errors are worded, exactly as for a binary that
+    /// flattens the struct. The other arguments come back in their order,
+    /// program name first.
+    ///
+    /// # Errors
+    ///
+    /// Returns clap's error for an unknown level or format, a repeated flag or
+    /// a flag without its value. [`clap::Error::exit`] prints it and exits
+    /// with clap's usage status.
+    pub fn split_from<I, T>(args: I) -> Result<(Self, Vec<String>), clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<String>,
+    {
+        use clap::Parser as _;
+
+        /// The logging flags alone, so that they parse as they would when
+        /// flattened into the binary's own clap struct.
+        #[derive(clap::Parser)]
+        struct LoggingOnly {
+            #[command(flatten)]
+            logging: CliLoggingArgs,
+        }
+
+        const FLAGS: [&str; 4] = ["--log-level", "--log-format", "--log-dir", "--log-file"];
+
+        let mut args = args.into_iter().map(Into::into);
+        let mut logging = Vec::new();
+        let mut rest = Vec::new();
+        // Clap reads the first argument as the program name, as the binary's
+        // own parser does.
+        if let Some(program) = args.next() {
+            logging.push(program.clone());
+            rest.push(program);
+        }
+        while let Some(arg) = args.next() {
+            if arg == "--" {
+                rest.push(arg);
+                rest.extend(args.by_ref());
+                break;
+            }
+            let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+            if !FLAGS.contains(&name) {
+                rest.push(arg);
+                continue;
+            }
+            let value_follows = name.len() == arg.len();
+            logging.push(arg);
+            if value_follows {
+                // A missing value is left for clap to report.
+                logging.extend(args.next());
+            }
+        }
+        let parsed = LoggingOnly::try_parse_from(logging)?;
+        Ok((parsed.logging, rest))
+    }
+
     fn should_log_to_file(&self, is_tui: bool) -> bool {
         is_tui
             || self.log_file.is_some()
@@ -1182,6 +1248,10 @@ impl TracingExt for tracing::Span {
 /// Test utilities for working with log output
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils {
+    /// Run a binary through its logging path with a planted credential and
+    /// check its log (each binary's own redaction test).
+    pub mod planted_secret;
+
     /// Strip ANSI escape sequences from a string
     ///
     /// This is useful for testing log output that may contain ANSI color codes.
@@ -2095,6 +2165,93 @@ mod tests {
         match prev_log_file {
             Some(val) => std::env::set_var(AH_LOG_FILE_ENV, val),
             None => std::env::remove_var(AH_LOG_FILE_ENV),
+        }
+    }
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    /// A hand-parsed binary gets the logging flags in both spellings, from
+    /// anywhere on its command line, and the rest of it unchanged.
+    #[test]
+    fn split_from_takes_the_logging_flags_out_of_a_hand_parsed_command_line() {
+        let (logging, rest) = CliLoggingArgs::split_from([
+            "worker",
+            "--origin",
+            "https://example.com",
+            "--log-level",
+            "debug",
+            "--headful",
+            "--log-file=/tmp/worker.log",
+            "--log-format=json",
+            "--log-dir",
+            "/tmp/logs",
+            "--task-id",
+            "t1",
+        ])
+        .expect("valid logging flags");
+        assert_eq!(logging.log_level, Some(CliLogLevel::Debug));
+        assert_eq!(logging.log_format, Some(LogFormat::Json));
+        assert_eq!(logging.log_file.as_deref(), Some("/tmp/worker.log"));
+        assert_eq!(logging.log_dir.as_deref(), Some("/tmp/logs"));
+        assert_eq!(
+            rest,
+            strings(&[
+                "worker",
+                "--origin",
+                "https://example.com",
+                "--headful",
+                "--task-id",
+                "t1"
+            ])
+        );
+    }
+
+    /// Arguments after `--` belong to whatever the binary passes them to, so
+    /// a `--log-level` there is left alone.
+    #[test]
+    fn split_from_leaves_logging_flags_after_the_terminator_alone() {
+        let (logging, rest) = CliLoggingArgs::split_from([
+            "tool",
+            "--log-level=warn",
+            "run",
+            "--",
+            "--log-level",
+            "trace",
+        ])
+        .expect("valid logging flags");
+        assert_eq!(logging.log_level, Some(CliLogLevel::Warn));
+        assert_eq!(
+            rest,
+            strings(&["tool", "run", "--", "--log-level", "trace"])
+        );
+    }
+
+    /// Without logging flags nothing is taken, and the binary keeps the
+    /// default level it passes to `init_with_default_level`.
+    #[test]
+    fn split_from_without_logging_flags_changes_nothing() {
+        let (logging, rest) =
+            CliLoggingArgs::split_from(["tool", "--other", "value"]).expect("no logging flags");
+        assert!(logging.is_empty());
+        assert_eq!(rest, strings(&["tool", "--other", "value"]));
+    }
+
+    /// A bad value or a missing one is clap's error, as it is for a binary
+    /// that flattens the struct.
+    #[test]
+    fn split_from_rejects_bad_logging_flags() {
+        for args in [
+            strings(&["tool", "--log-level", "loud"]),
+            strings(&["tool", "--log-format=xml"]),
+            strings(&["tool", "--log-file"]),
+            strings(&["tool", "--log-level", "debug", "--log-level", "info"]),
+        ] {
+            assert!(
+                CliLoggingArgs::split_from(args.clone()).is_err(),
+                "{args:?} should be rejected"
+            );
         }
     }
 }

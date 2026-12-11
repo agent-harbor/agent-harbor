@@ -33,9 +33,9 @@ use std::time::Duration;
 use ah_fleet_orchestrator::selector::TestSelector;
 use ah_fleet_orchestrator::table::{TableStyle, format_summary, format_table};
 use ah_fleet_orchestrator::{FleetConfig, FleetOrchestratorBuilder};
+use ah_logging::{CliLogLevel, CliLoggingArgs};
 use clap::{Parser, Subcommand};
 use tracing::{error, info};
-use tracing_subscriber::EnvFilter;
 
 /// Fleet orchestration CLI for multi-OS VM testing.
 #[derive(Parser, Debug)]
@@ -57,6 +57,12 @@ struct Cli {
     /// Verbosity level (-v, -vv, -vvv).
     #[arg(short, long, action = clap::ArgAction::Count)]
     verbose: u8,
+
+    /// The standard `--log-level`, `--log-format`, `--log-dir` and
+    /// `--log-file` flags (specs/Logging-Guidelines.md § Required CLI
+    /// Parameters). Like the flags above they precede the subcommand.
+    #[command(flatten)]
+    logging: CliLoggingArgs,
 
     /// Subcommand to execute.
     #[command(subcommand)]
@@ -126,20 +132,27 @@ enum Command {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
 
-    // Initialize logging
-    let filter = match cli.verbose {
-        0 => "warn,ah_fleet_orchestrator=info",
-        1 => "info,ah_fleet_orchestrator=debug",
-        2 => "debug",
-        _ => "trace",
+    // Logging goes through ah_logging, whose writer scrubs credentials from
+    // every record (FOBS-AREQ4), to stderr unless `--log-file`/`--log-dir`
+    // name a file, so stdout carries only the summary (`--json`). `-v`
+    // lowers the default level (INFO, then DEBUG, then TRACE); `--log-level`
+    // and `RUST_LOG` win.
+    let default_level = match cli.verbose {
+        0 => CliLogLevel::Info,
+        1 | 2 => CliLogLevel::Debug,
+        _ => CliLogLevel::Trace,
     };
-
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(filter)),
-        )
-        .with_target(false)
-        .init();
+    let _logging_guard = match cli.logging.clone().init_with_default_level(
+        "ah-fleet-orchestrator",
+        false,
+        default_level,
+    ) {
+        Ok(guard) => guard,
+        Err(err) => {
+            eprintln!("Error: cannot initialise logging: {err:#}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     // Load configuration
     info!("Loading configuration from {:?}", cli.config);

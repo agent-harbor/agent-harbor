@@ -28,6 +28,7 @@
 // Allow println!/eprintln! for CLI user interface output per Logging Guidelines.
 #![allow(clippy::disallowed_methods)]
 
+use ah_logging::{CliLogLevel, CliLoggingArgs};
 use ah_remote_exec::{RemoteExecutor, RemoteHost, SshConfig, SshRemoteExecutor};
 use ah_vm_provision::{
     AuthMethod, OperatingSystem, PlanSummary, ProvisionConfig, ProvisionError, ProvisionPlan,
@@ -36,7 +37,6 @@ use ah_vm_provision::{
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use tracing_subscriber::EnvFilter;
 
 /// VM provisioning CLI for Agent Harbor fleets.
 #[derive(Parser, Debug)]
@@ -127,6 +127,12 @@ struct Args {
     /// `--version`.
     #[arg(long, global = true, hide = true)]
     verify: bool,
+
+    /// The standard `--log-level`, `--log-format`, `--log-dir` and
+    /// `--log-file` flags (specs/Logging-Guidelines.md § Required CLI
+    /// Parameters). Unlike the flags above they precede the subcommand.
+    #[command(flatten)]
+    logging: CliLoggingArgs,
 }
 
 /// CLI subcommands.
@@ -420,18 +426,29 @@ fn run_sipoff_doctor(
 async fn main() -> ExitCode {
     let args = Args::parse();
 
-    // Initialize logging.
-    let filter = if args.verbose {
-        EnvFilter::from_default_env()
-            .add_directive("ah_vm_provision=debug".parse().unwrap())
-            .add_directive("ah_remote_exec=debug".parse().unwrap())
+    // Logging goes through ah_logging, whose writer scrubs credentials from
+    // every record (FOBS-AREQ4): a password or key echoed in an ssh error
+    // cannot reach the log. It writes to stderr unless `--log-file` or
+    // `--log-dir` name a file, so stdout carries only the summary (`--json`).
+    // `--verbose` lowers the default level to DEBUG; `--log-level` and
+    // `RUST_LOG` win.
+    let default_level = if args.verbose {
+        CliLogLevel::Debug
     } else {
-        EnvFilter::from_default_env()
-            .add_directive("ah_vm_provision=info".parse().unwrap())
-            .add_directive("ah_remote_exec=warn".parse().unwrap())
+        CliLogLevel::Info
     };
-
-    tracing_subscriber::fmt().with_env_filter(filter).with_target(false).init();
+    let _logging_guard =
+        match args
+            .logging
+            .clone()
+            .init_with_default_level("ah-vm-provision", false, default_level)
+        {
+            Ok(guard) => guard,
+            Err(error) => {
+                eprintln!("Error: cannot initialise logging: {error:#}");
+                return ExitCode::FAILURE;
+            }
+        };
 
     // The SIP-off doctor subcommand talks to `tart` directly and bypasses the
     // SSH target setup entirely.
