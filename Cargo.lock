@@ -5388,6 +5388,7 @@ dependencies = [
  "ah-hang-diag",
  "ah-intents",
  "ah-ipc",
+ "ah-l10n",
  "ah-llm-cost",
  "ah-llm-traffic",
  "ah-llm-usage",
