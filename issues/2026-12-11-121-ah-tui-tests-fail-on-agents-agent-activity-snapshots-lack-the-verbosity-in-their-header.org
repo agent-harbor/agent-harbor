@@ -1,0 +1,176 @@
+#+TITLE: 121 ah-tui tests fail on agents: Agent Activity snapshots lack the "· Default" verbosity in their header, and more
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 1b6366b311 (agents 24a7217766 plus L10N.T5, which does not touch ah-tui), nixos-ci-bare-001
+  :area: crates/ah-tui tests (agent_activity, scenario_tests, snapshot_indicator_integration, dashboard and question-answer tests)
+  :kind: bug
+  :severity: medium
+  :source: l10n-ah@cloud-mgr, baseline run for L10N.F1
+  :END:
+
+* Observed
+
+  =just test-rust-package-focused ah-tui= over the twelve test binaries below, at the
+  base of the L10N.F1 TUI work (no ah-tui change), with =AH_LOCALE=en=: 1828 tests run,
+  1707 passed, 121 failed (3075 s).
+
+  #+begin_example
+     74 ah-tui::agent_activity
+     19 ah-tui::scenario_tests
+     10 ah-tui::snapshot_indicator_integration
+      4 ah-tui::native_question_answer_followups
+      4 ah-tui::dashboard_integration_tests
+      2 ah-tui::model_viewmodel_tests
+      2 ah-tui::dashboard_view_render
+      2 ah-tui::arena_opponent_defaults_tests
+      1 ah-tui::prd_input_tests
+      1 ah-tui::event_loop_harness_tests
+      1 ah-tui::dashboard_defaults_tests
+      1 ah-tui
+  #+end_example
+
+  The 74 =agent_activity= failures are insta snapshots whose header line now ends in the
+  verbosity level, which the committed snapshots lack:
+
+  #+begin_example
+  -║ Agent Activity  code-bash-snap                                                 ║
+  +║ Agent Activity  code-bash-snap  · Default                                      ║
+  #+end_example
+
+  The header (=crates/ah-tui/src/view/agent_session_view.rs=, "The verbosity (AFP-AREQ4)")
+  and =level_name= (=assets/activity-presentation.json=, levels Summary/Default/Detailed/
+  Everything) date from 2026-11-20; the snapshots were last updated 2026-12-03, so the
+  mismatch has another cause not yet found. The other groups were not investigated.
+
+  The failing tests:
+
+  #+begin_example
+ah-tui::agent_activity code_block::test_code_block_bash_snapshot
+ah-tui::agent_activity code_block::test_code_block_in_conversation
+ah-tui::agent_activity code_block::test_code_block_indentation
+ah-tui::agent_activity code_block::test_code_block_javascript_snapshot
+ah-tui::agent_activity code_block::test_code_block_long_snapshot
+ah-tui::agent_activity code_block::test_code_block_multiple_snapshot
+ah-tui::agent_activity code_block::test_code_block_plain_snapshot
+ah-tui::agent_activity code_block::test_code_block_python_snapshot
+ah-tui::agent_activity code_block::test_code_block_rust_snapshot
+ah-tui::agent_activity code_block::test_code_blocks_multiple_languages_sequence
+ah-tui::agent_activity code_block::test_code_block_special_characters
+ah-tui::agent_activity command_syntax::test_command_chained_snapshot
+ah-tui::agent_activity command_syntax::test_command_complex_snapshot
+ah-tui::agent_activity command_syntax::test_command_long_wrapping_snapshot
+ah-tui::agent_activity command_syntax::test_command_pipeline_snapshot
+ah-tui::agent_activity command_syntax::test_command_running_snapshot
+ah-tui::agent_activity command_syntax::test_command_sequence_snapshot
+ah-tui::agent_activity command_syntax::test_command_simple_snapshot
+ah-tui::agent_activity command_syntax::test_command_with_flags_snapshot
+ah-tui::agent_activity command_syntax::test_command_with_output_snapshot
+ah-tui::agent_activity command_trace_e2e::test_command_empty_output
+ah-tui::agent_activity command_trace_e2e::test_command_interleaved_output_ordering
+ah-tui::agent_activity command_trace_e2e::test_command_large_output_truncation
+ah-tui::agent_activity command_trace_e2e::test_command_lifecycle_failed
+ah-tui::agent_activity command_trace_e2e::test_command_lifecycle_multiple_failures
+ah-tui::agent_activity command_trace_e2e::test_command_lifecycle_running_state
+ah-tui::agent_activity command_trace_e2e::test_command_lifecycle_single_success
+ah-tui::agent_activity command_trace_e2e::test_command_long_command_line
+ah-tui::agent_activity command_trace_e2e::test_command_sequence
+ah-tui::agent_activity command_trace_e2e::test_command_special_characters
+ah-tui::agent_activity command_trace_e2e::test_command_stderr_before_stdout
+ah-tui::agent_activity command_trace_e2e::test_long_running_command_status
+ah-tui::agent_activity command_trace_e2e::test_pipeline_all_succeed
+ah-tui::agent_activity command_trace_e2e::test_pipeline_first_fails_rest_skipped
+ah-tui::agent_activity command_trace_e2e::test_pipeline_partial_failure
+ah-tui::agent_activity command_trace_e2e::test_rapid_command_execution
+ah-tui::agent_activity diff::test_diff_basic_snapshot
+ah-tui::agent_activity diff::test_diff_large_snapshot
+ah-tui::agent_activity diff::test_diff_multiple_files_snapshot
+ah-tui::agent_activity diff::test_diff_with_hunk_headers_snapshot
+ah-tui::agent_activity dimmed::e2e_forking_golden
+ah-tui::agent_activity dimmed::test_cards_dimmed_fork_and_scroll_snapshot
+ah-tui::agent_activity dimmed::test_cards_dimmed_fork_point_snapshot
+ah-tui::agent_activity dimmed::test_cards_dimmed_scroll_up_snapshot
+ah-tui::agent_activity dimmed::test_cards_dimmed_with_fork_tooltip_snapshot
+ah-tui::agent_activity dimmed::test_cards_normal_state_snapshot
+ah-tui::agent_activity dimmed::test_dimmed_different_card_types_snapshot
+ah-tui::agent_activity footer::test_footer_all_context_thresholds_snapshot
+ah-tui::agent_activity footer::test_footer_critical_context_snapshot
+ah-tui::agent_activity footer::test_footer_instructions_focus_snapshot
+ah-tui::agent_activity footer::test_footer_normal_context_snapshot
+ah-tui::agent_activity footer::test_footer_timeline_focus_snapshot
+ah-tui::agent_activity footer::test_footer_warning_context_snapshot
+ah-tui::agent_activity fork_tooltip::test_fork_tooltip_hidden_snapshot
+ah-tui::agent_activity fork_tooltip::test_fork_tooltip_positions_snapshot
+ah-tui::agent_activity fork_tooltip::test_fork_tooltip_visible_snapshot
+ah-tui::agent_activity hero_card::test_hero_chronological_position
+ah-tui::agent_activity hero_card::test_hero_docked_position
+ah-tui::agent_activity hero_card::test_hero_fork_bottom_position
+ah-tui::agent_activity hero_card::test_hero_thinking_state
+ah-tui::agent_activity hero_card::test_hero_tool_completed
+ah-tui::agent_activity hero_card::test_hero_tool_running
+ah-tui::agent_activity instructions_card::test_instructions_confirmed_snapshot
+ah-tui::agent_activity instructions_card::test_instructions_idle_snapshot
+ah-tui::agent_activity instructions_card::test_instructions_running_tool_snapshot
+ah-tui::agent_activity instructions_card::test_instructions_turn_complete_snapshot
+ah-tui::agent_activity instructions_card::test_instructions_unconfirmed_snapshot
+ah-tui::agent_activity output_modal::test_output_modal_binary_snapshot
+ah-tui::agent_activity output_modal::test_output_modal_long_content_snapshot
+ah-tui::agent_activity output_modal::test_output_modal_stderr_snapshot
+ah-tui::agent_activity output_modal::test_output_modal_text_snapshot
+ah-tui::agent_activity pipeline::test_pipeline_all_succeed
+ah-tui::agent_activity pipeline::test_pipeline_first_fails
+ah-tui::agent_activity pipeline::test_pipeline_middle_fails
+ah-tui::arena_opponent_defaults_tests arena_opponent_prefers_claude_opus_when_available
+ah-tui::arena_opponent_defaults_tests arena_opponent_prefers_gpt_5_2_codex_for_claude_primary
+ah-tui::dashboard_defaults_tests test_default_fallback_labels_include_claude_opus
+ah-tui::dashboard_integration_tests ds011_draft_card_text_entry
+ah-tui::dashboard_integration_tests e2e_tui_analytics_screen_from_dashboard
+ah-tui::dashboard_integration_tests settings_dialog_via_options_click
+ah-tui::dashboard_integration_tests shift_enter_multiline_pty
+ah-tui::dashboard_view_render renders_footer_bar_settings_modal
+ah-tui::dashboard_view_render renders_settings_dialog_general_tab
+ah-tui::event_loop_harness_tests ds030_claude_opus_in_model_list
+ah-tui::model_viewmodel_tests viewmodel_tests::test_model_selection_groups_codex_models_under_provider_in_descending_order
+ah-tui::model_viewmodel_tests viewmodel_tests::test_model_selection_modal_creation
+ah-tui::native_question_answer_followups duplicate_answer_during_confirmation_preserves_the_park
+ah-tui::native_question_answer_followups human_answer_rejects_an_option_scrolled_out_of_view
+ah-tui::native_question_answer_followups human_answer_timeout_keeps_the_same_question_retryable
+ah-tui::native_question_answer_followups human_answer_uses_latest_terminal_focus
+ah-tui::prd_input_tests mouse::deselect_agent_enter_preserves_remaining_selection
+ah-tui record::foreground_resource_sampler_tests::foreground_recorder_samples_its_agents_cpu_and_io_to_the_otlp_collector
+ah-tui::scenario_tests scenarios::command_execution::test_command_failure
+ah-tui::scenario_tests scenarios::command_execution::test_command_start_chunk_end_flow
+ah-tui::scenario_tests scenarios::command_execution::test_command_with_thoughts
+ah-tui::scenario_tests scenarios::file_operations::test_file_edit
+ah-tui::scenario_tests scenarios::file_operations::test_file_edit_with_thoughts
+ah-tui::scenario_tests scenarios::file_operations::test_large_file_edit
+ah-tui::scenario_tests scenarios::file_operations::test_multiple_file_edits
+ah-tui::scenario_tests scenarios::thought_card::test_interleaved_thoughts_and_commands
+ah-tui::scenario_tests scenarios::thought_card::test_long_thought
+ah-tui::scenario_tests scenarios::thought_card::test_multiple_thoughts
+ah-tui::scenario_tests scenarios::thought_card::test_single_thought
+ah-tui::scenario_tests scenarios::thought_card::test_thought_with_reasoning
+ah-tui::scenario_tests scenarios::user_input::test_conversation_flow
+ah-tui::scenario_tests scenarios::user_input::test_long_user_input
+ah-tui::scenario_tests scenarios::user_input::test_mixed_authors
+ah-tui::scenario_tests scenarios::user_input::test_multiline_user_input
+ah-tui::scenario_tests scenarios::user_input::test_multiple_user_inputs
+ah-tui::scenario_tests scenarios::user_input::test_user_input
+ah-tui::scenario_tests scenarios::user_input::test_user_input_custom_author
+ah-tui::snapshot_indicator_integration snapshot_indicator_claude_code
+ah-tui::snapshot_indicator_integration snapshot_indicator_codex_transparent_request_capture
+ah-tui::snapshot_indicator_integration snapshot_indicator_codex_tui
+ah-tui::snapshot_indicator_integration snapshot_indicator_cursor_agent_start_transparent_request_capture
+ah-tui::snapshot_indicator_integration snapshot_indicator_cursor_transparent_request_capture
+ah-tui::snapshot_indicator_integration snapshot_indicator_opencode
+ah-tui::snapshot_indicator_integration snapshot_indicator_opencode_agent_start_transparent_request_capture
+ah-tui::snapshot_indicator_integration snapshot_indicator_opencode_transparent_request_capture
+ah-tui::snapshot_indicator_integration snapshot_indicator_opencode_tui
+ah-tui::snapshot_indicator_integration snapshot_indicator_qwen_tui
+  #+end_example
+
+* Expected
+
+  The ah-tui package tests pass on =agents=, so a change in ah-tui can be judged by them.

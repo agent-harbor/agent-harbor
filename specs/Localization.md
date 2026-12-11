@@ -154,6 +154,33 @@ writes XLIFF 2 that round-trips; the TUI's and the launcher's Rust catalogs are 
 pass the same checker's Fluent rules; and no Fluent dependency is reachable from the
 WebUI's bundle.
 
+### L10N-AREQ5: Pseudo-locales behave the same in every product `[status:approved]`
+
+_Source: campaign manager's ruling D-L10N-PSEUDO, 2026-12-11._ ◐ Implemented in `ah-l10n`.
+
+The `en-XA` and `ar-XB` pseudo-locales produce the same text in every product that
+implements them, so one set of vectors checks all of them byte for byte. `en-XA` replaces
+each ASCII letter by the look-alike of the shared character map and pads the whole
+message (not each text run) with the shared filler, inside `[` and `]`. `ar-XB` wraps
+each run of message text in U+202E … U+202C and isolates each placeholder in U+2068 …
+U+2069, except in a message that is a lone placeholder, which stays bare, as Fluent
+leaves it. The character map, the filler, the expansion rule and the vectors are those
+`l10n/tools/l10n_vectors.py` writes to `l10n/pseudo-vectors.toml`; every product keeps a
+byte-identical copy of that file.
+
+The ruling's words: "pseudo-locales behave the same in every repo so the shared vectors
+match byte for byte. en-XA pads the whole message, ar-XB wraps placeholders in FSI/PDI
+isolates, and l10n_vectors.py's character map applies", and, on a lone placeholder:
+"Keep the exemption: a message that is a lone placeholder stays bare in ar-XB, as Fluent
+does, and the shared vector pins it ({$name} -> World)."
+
+_Why:_ Agent Harbor, IsoNim and GRIP test their pseudo-locales against shared vectors,
+which only works when the transforms are one rule.
+
+_Observed by:_ `ah_l10n_pseudo_vectors` reproduces every vector of
+`l10n/pseudo-vectors.toml` and its character map; `ah_l10n_vector_files_are_current`
+fails when the committed file is not what the script writes.
+
 ## Decisions Needed
 
 D-L10N-4 is decided and records its answer. The four other blocks are open, and each
@@ -359,7 +386,7 @@ TypeScript), never for an ambient default the user did not choose.
 
 ### Pseudo-locales
 
-Serves: L10N-AREQ1, L10N-AREQ4.
+Serves: L10N-AREQ1, L10N-AREQ4, L10N-AREQ5.
 
 Two pseudo-locales, named after Android's, find layout faults before any translation
 exists:
@@ -796,6 +823,16 @@ keyboard-operation descriptions become `tui` messages. The spinner's `Alt` text 
 correctly. Under a right-to-left locale the TUI mirrors its panel order and alignment;
 shaping text inside a cell is left to the terminal.
 
+- **One localizer per process.** `ah_tui::l10n` resolves the interface language once,
+  when `ah tui` starts (`init`, from `locale` and `l10n.dir`; refusals are logged), and
+  falls back to the environment when nothing called it (an attach). Views format a
+  `Msg` with `l10n::tr` where ratatui needs text. A test renders another locale with
+  `with_localizer`, which overrides the localizer on its own thread only.
+- **Keyboard operations.** Each `KeyboardOperation` has a `tui-keyboard-<operation>`
+  typed ID; `description()` returns it. `english_description()` formats it with an
+  English localizer for the surfaces that stay English (the CLIs under D-L10N-2 A), so
+  the English catalog is the only copy of the text.
+
 #### Slint launcher
 
 Serves: L10N-AREQ1, L10N-AREQ4 (Slint's own `.po` is platform-mandated).
@@ -998,5 +1035,6 @@ this spec.
 ◐ `crates/ah-l10n`, `crates/ah-l10n-macros` and the fixture consumer `crates/ah-l10n-tests`
 implement [ah-l10n](#ah-l10n-rust) (L10N.T5); `l10n/tools/l10n_vectors.py` writes
 `l10n/key-vectors.toml` and `l10n/pseudo-vectors.toml`; the `locale` and `l10n.dir` keys
-are declared ([Configuration.md](Configuration.md)). Not yet implemented:
+are declared ([Configuration.md](Configuration.md)). The TUI (L10N.F1) is in progress: `ah_tui::l10n`
+and the keyboard-operation descriptions are `tui` messages; its other text is not. Not yet implemented:
 `webui/shared/src/l10n/` and every surface's catalogs ([Catalog layout](#catalog-layout)).

@@ -862,6 +862,19 @@ impl TuiArgs {
         crate::tmux_binary::prefer_healthy_tmux_binary_on_path();
 
         let tui_config = config.tui().clone();
+        // The interface language, once per process, before anything renders
+        // (specs/Localization.md § TUI). A refused catalog entry is logged and
+        // its text falls back to the next provider or English.
+        for refusal in ah_tui::l10n::init(
+            tui_config.locale.as_deref(),
+            tui_config
+                .l10n
+                .as_ref()
+                .and_then(|l| l.dir.as_ref())
+                .map(std::path::PathBuf::from),
+        ) {
+            tracing::warn!(%refusal, "localization catalog entry refused");
+        }
         let repositories_config = config.repositories().cloned();
         match self.subcommand {
             Some(TuiSubcommands::Dashboard {
