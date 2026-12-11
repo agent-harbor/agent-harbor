@@ -538,6 +538,39 @@ mod tests {
         assert!(take(&link).is_err(), "a link is not followed");
     }
 
+    /// The size bound on the file is above any environment `execve` accepts,
+    /// so an environment a runner could be started with is never refused for
+    /// its size. Linux takes at most 3/4 of `_STK_LIM` (6 MiB) of argument
+    /// and environment strings, each at most `MAX_ARG_STRLEN` (128 KiB) with
+    /// its NUL
+    /// (<https://github.com/torvalds/linux/blob/master/fs/exec.c>,
+    /// `bprm_stack_limits`; `include/uapi/linux/binfmts.h`): so 48 such
+    /// entries.
+    #[test]
+    fn an_environment_as_large_as_exec_accepts_is_taken() {
+        const LARGEST_STRING: usize = 128 * 1024;
+        const ENTRIES: usize = 48;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("runner.env");
+        // `Vnn=` and the NUL take five bytes of each entry.
+        let value = "v".repeat(LARGEST_STRING - 5);
+        let env: Vec<(OsString, OsString)> =
+            (0..ENTRIES).map(|n| (os(&format!("V{n:02}")), os(&value))).collect();
+        write_file(&path, &env).expect("write");
+        assert_eq!(
+            std::fs::metadata(&path).expect("metadata").len(),
+            (6 * 1024 * 1024) as u64,
+            "the file holds the largest environment execve takes"
+        );
+        let environment = take(&path).expect("an environment execve accepts is taken");
+        for (name, value) in &env {
+            assert!(
+                environment.iter().any(|(n, v)| n == name && v == value),
+                "{name:?} was not taken"
+            );
+        }
+    }
+
     /// The service manager's own variables are never taken from the file:
     /// the file comes from a launcher hosted in another unit.
     #[test]
@@ -705,5 +738,34 @@ mod tests {
         )
         .expect_err("no systemd-run");
         assert!(refused.contains("cannot be run"), "{refused}");
+    }
+
+    /// The mode runs only when this process was started with [`ARGUMENT`]
+    /// first; a test binary never is.
+    #[test]
+    fn without_its_argument_the_mode_is_not_entered() {
+        assert_eq!(run_if_requested(), None);
+    }
+
+    /// The mode fails closed with [`ENVIRONMENT_FAILED_EXIT`] when it is not
+    /// given a file and a command, or when the file cannot be taken: it then
+    /// starts nothing. (The command named here does not exist, so not even a
+    /// mode that wrongly took the file could replace this test process.)
+    #[test]
+    fn a_runner_whose_environment_cannot_be_taken_is_not_started() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("missing-environment");
+        let program = dir.path().join("no-such-program");
+        assert_eq!(take_and_exec(&[]), ENVIRONMENT_FAILED_EXIT);
+        assert_eq!(
+            take_and_exec(&[missing.clone().into_os_string()]),
+            ENVIRONMENT_FAILED_EXIT,
+            "a file but no command"
+        );
+        assert_eq!(
+            take_and_exec(&[missing.into_os_string(), program.into_os_string()]),
+            ENVIRONMENT_FAILED_EXIT,
+            "a file that does not exist"
+        );
     }
 }
